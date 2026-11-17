@@ -85,6 +85,12 @@ const COVERAGE: &[(&str, &str, Lang, &str)] = &[
         "#include <stdio.h>\n#include \"settings.h\"\n#pragma once\n\nint print_count(int n) {\n    return printf(\"%d\", n);\n}\n",
     ),
     (
+        "a linkage header inside a C++ guard",
+        "cpp",
+        Lang::Cpp,
+        "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\nint api_version(void);\nint api_open(const char *path);\n\n#ifdef __cplusplus\n}\n#endif\n",
+    ),
+    (
         "a call written inside a continued macro body",
         "c",
         Lang::C,
