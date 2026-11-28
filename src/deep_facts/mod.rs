@@ -36,6 +36,7 @@
 mod c_family;
 mod go;
 mod java;
+mod lane3;
 mod rust;
 
 use crate::deep::syntax::Language;
@@ -1024,6 +1025,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_pascal();
         walker.augment_pascal_r43();
         walker.augment_pascal_r49b();
+        walker.augment_pascal_lane3_control();
     }
     if lang == Lang::CSharp {
         walker.augment_csharp_r30();
