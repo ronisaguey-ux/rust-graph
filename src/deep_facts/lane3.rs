@@ -318,3 +318,91 @@ fn pas_build_value_json(toks: &[PasTok], safe_idx: usize) -> String {
                 }
                 if segs.len() >= 2 {
                     push_name(&mut items, &segs.join("."));
+                    if segs[0] == "this" {
+                        let mut self_segs = vec!["self"];
+                        self_segs.extend_from_slice(&segs[1..]);
+                        push_name(&mut items, &self_segs.join("."));
+                    }
+                }
+                i = j;
+            }
+        }
+    }
+    let mut out = String::from("[\"m\",[");
+    for zi in 0..zeros.min(512) {
+        if zi > 0 { out.push(','); }
+        out.push('0');
+    }
+    let call_atom = format!(",[\"c\",{safe_idx},0,[]]");
+    for _ in 0..calls.min(128) { out.push_str(&call_atom); }
+    for it in &items { out.push(','); out.push_str(it); }
+    out.push_str("]]");
+    out
+}
+
+impl<'a> Walker<'a> {
+    /// Fix 1: Read Pascal semicolon-delimited control statements (`if`, `else`,
+    /// `while`, `with`, `for`) whose header and body form one statement in the lexer.
+    pub(super) fn augment_pascal_lane3_control(&mut self) {
+        if self.facts.symbols.is_empty() { return; }
+        let tokens = pas_lex_tokens(self.orig_src);
+        if tokens.is_empty() { return; }
+        let is_safe = |p: &str| !p.is_empty() && !p.starts_with('.') && !p.ends_with('.') && !p.contains("().")
+            && !matches!(p, "assert"|"return"|"yield"|"await"|"throw"|"raise"|"del"|"delete"|"new"|"sizeof"|"if"|"elif"|"else"|"for"|"while"|"try"|"except"|"finally"|"with"|"do"|"case"|"not"|"and"|"or");
+        let safe_call_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.iter().position(|c| is_safe(&c.path) && c.line != sym.line && c.path != sym.name)
+                .or_else(|| sym.calls.iter().position(|c| is_safe(&c.path)))
+                .unwrap_or_else(|| { sym.calls.push(Call { path: "pas_eval".to_string(), line: 0 }); sym.calls.len() - 1 })
+        }).collect();
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate().skip(1).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+        let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); self.facts.symbols.len()];
+
+        for stmt in pas_split_statements(&tokens) {
+            if stmt.is_empty() || (stmt[0].kind == PasKind::Ident && matches!(stmt[0].text.as_str(), "procedure" | "function" | "constructor" | "destructor" | "uses")) {
+                continue;
+            }
+            let mut start = 0usize;
+            while start < stmt.len() && stmt[start].kind == PasKind::Ident && matches!(stmt[start].text.as_str(), "begin" | "try" | "repeat" | "end" | "until") {
+                start += 1;
+            }
+            let s = &stmt[start..];
+            if s.is_empty() || !(s[0].kind == PasKind::Ident && matches!(s[0].text.as_str(), "if" | "else" | "while" | "with" | "for")) {
+                continue;
+            }
+            let ln32 = s[0].line;
+            let mut target_syms: Vec<usize> = vec![0];
+            for &(st, en, si) in &sym_spans {
+                if st > ln32 { break; }
+                if ln32 <= en && !target_syms.contains(&si) { target_syms.push(si); }
+            }
+            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+            }
+            if let Some(eq) = pas_top_level_assign(s) {
+                let names = pas_unpack_targets(&s[..eq]).unwrap_or_else(|| pas_target_path(&s[..eq]).into_iter().collect());
+                if names.is_empty() {
+                    for &tsi in &target_syms {
+                        extra_events[tsi].push(format!("[\"x\",{ln32},{},0]", pas_build_value_json(&s[eq + 1..], safe_call_idx[tsi])));
+                    }
+                } else {
+                    for &tsi in &target_syms {
+                        let val_json = pas_build_value_json(s, safe_call_idx[tsi]);
+                        let mut ev = format!("[\"a\",{ln32},[");
+                        for (ni, nm) in names.iter().enumerate() { if ni > 0 { ev.push(','); } push_string(&mut ev, nm); }
+                        ev.push_str("],"); ev.push_str(&val_json); ev.push_str(",0]");
+                        extra_events[tsi].push(ev);
+                    }
+                }
+            } else {
+                for &tsi in &target_syms {
+                    extra_events[tsi].push(format!("[\"x\",{ln32},{},0]", pas_build_value_json(s, safe_call_idx[tsi])));
+                }
+            }
+        }
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs { if !sym.events.is_empty() { sym.events.push(','); } sym.events.push_str(&ev); }
+        }
+    }
+}
