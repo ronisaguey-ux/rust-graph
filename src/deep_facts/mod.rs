@@ -18293,9 +18293,18 @@ impl<'a> Walker<'a> {
                                 }
                             }
                             if existing_imports.insert((mod_name.to_string(), String::new(), String::new())) {
+                                // `if (!require('internal/options').get(..))`: a
+                                // require bound to no name is a star import, as
+                                // the CST walk files `require('m')` in statement
+                                // and return position and as the lexer files it
+                                // everywhere. Filed as a module import here, the
+                                // two readers disagreed on every require the walk
+                                // left to this scan (6 of corpus45/javascript's
+                                // 12 fallback files, all node/lib).
+                                let kind = if emitted { 0 } else { crate::facts::IMPORT_STAR };
                                 self.facts.imports.push(Import {
                                     module: mod_name.to_string(), name: String::new(), alias: String::new(),
-                                    kind: 0, line: ln32,
+                                    kind, line: ln32,
                                 });
                             }
                         }
