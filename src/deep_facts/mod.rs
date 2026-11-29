@@ -910,6 +910,15 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Fortran {
         walker.augment_fortran_r36();
     }
+    if lang == Lang::Cpp {
+        walker.augment_cpp_r37();
+    }
+    if lang == Lang::C {
+        walker.augment_c_r37();
+    }
+    if lang == Lang::Go {
+        walker.augment_go_r37();
+    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
     }
