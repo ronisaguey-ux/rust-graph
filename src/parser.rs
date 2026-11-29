@@ -6615,6 +6615,30 @@ impl<'a> Parser<'a> {
     }
 
     fn target_path(&self, toks: &[Token]) -> Option<String> {
+        // `swatch.textBlock!.verticalAlignment = v`: TypeScript's non-null
+        // assertion is erased at runtime, so the binding is
+        // `swatch.textBlock.verticalAlignment`, as the CST writes it. The walk
+        // below stopped at the `!` and named the target `.verticalAlignment`
+        // (5 corpus45-large/typescript files). A `!` after a name or a group
+        // and before a member or a subscript is that assertion, never a `not`.
+        let unasserted: Vec<Token>;
+        let toks = if matches!(self.lang.tag, "TS" | "TSX")
+            && toks.windows(3).any(|w| self.is_non_null_assertion(&w[0], &w[1], &w[2]))
+        {
+            unasserted = toks
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| {
+                    !(*at > 0
+                        && *at + 1 < toks.len()
+                        && self.is_non_null_assertion(&toks[at - 1], &toks[*at], &toks[at + 1]))
+                })
+                .map(|(_, token)| token.clone())
+                .collect();
+            unasserted.as_slice()
+        } else {
+            toks
+        };
         let mut end = toks.len();
         let mut depth = 0;
         for (index, token) in toks.iter().enumerate() {
@@ -6862,6 +6886,16 @@ impl<'a> Parser<'a> {
             }
         }
         (!path.is_empty()).then_some(path)
+    }
+
+    /// `x!.y` / `f()![0]`: a `!` straight after a name or a closing bracket
+    /// and straight before `.` or `[`.
+    fn is_non_null_assertion(&self, before: &Token, bang: &Token, after: &Token) -> bool {
+        self.is_op(bang, b"!")
+            && (before.kind == Kind::Ident || self.is_op(before, b")") || self.is_op(before, b"]"))
+            && (self.is_op(after, b".") || self.is_op(after, b"["))
+            && before.end == bang.start
+            && bang.end == after.start
     }
 
     fn is_join(&self, token: &Token) -> bool {
