@@ -1767,6 +1767,25 @@ impl<'a> Parser<'a> {
                 return false;
             }
         }
+        // `s.prototype.m = function (): void {`: a function expression with a
+        // return type ends its header on the type (`void`, `T`, `Promise<T>`),
+        // not on `)`, so the assignment rule below read the body as an object
+        // literal: the symbol vanished and its body merged into the value of
+        // an assignment event the CST never writes (babylon's
+        // `sceneClass.prototype.sortActiveAnimatables = function (): void {`).
+        // The operators that keep a type open (`:`, `|`, `(`) were turned
+        // away above.
+        if matches!(self.lang.tag, "TS" | "TSX") {
+            if let Some(equal) = self.top_level_assign(&self.stmt) {
+                let mut at = equal + 1;
+                if self.word_at(&self.stmt, at).as_deref() == Some("async") {
+                    at += 1;
+                }
+                if self.word_at(&self.stmt, at).as_deref() == Some("function") {
+                    return true;
+                }
+            }
+        }
         let last_word = self.word_at(&self.stmt, self.stmt.len() - 1);
         // `int sides() const {`: in C++ a trailing `const` before `{` qualifies
         // a member function, never a JS-style `const { a } = x` destructuring.
