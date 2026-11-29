@@ -312,6 +312,14 @@ impl<'a> Lexer<'a> {
                 self.skip_to_newline();
                 continue;
             }
+            // Fixed-form Fortran: `*` in column 1 makes the whole line a comment
+            // (the deep grammar's `line_prefix` reads it the same way). Free form
+            // cannot start a statement with `*`, so the rule needs no extension
+            // check. Read as code, `*>  I = 1 or I = 2.` became an assignment.
+            if self.lang.tag == "F90" && byte == b'*' && self.pos == self.line_start {
+                self.skip_to_newline();
+                continue;
+            }
             return;
         }
     }

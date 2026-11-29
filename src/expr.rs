@@ -2407,6 +2407,11 @@ impl Emit<'_> {
                 // type keyword, and a parenthesised element type after it is
                 // not a call to `chan`.
                 || (self.lang.tag == "GO" && word == "chan")
+                // `static(default(T))` and `type(fut).T`: in Nim both words are
+                // keywords (a compile-time expression and typeof), so the group
+                // after them is not a call to `static` / `type`. The CST files no
+                // such call; read as one it cost six corpus45-large files.
+                || (self.lang.tag == "NIM" && matches!(word.as_str(), "static" | "type") && self.op_byte(1) == b'(')
         };
         if noise && !go_word {
             self.pos += 1;
