@@ -43786,6 +43786,326 @@ impl<'a> Walker<'a> {
 
         // A9: `type family` / `data family` / `type instance`
         for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("type family ") || tr.starts_with("data family ") || tr.starts_with("type instance ") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A10: `newtype Name = ...`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if let Some(rest) = tr.strip_prefix("newtype ") {
+                if let Some((lhs, rhs)) = rest.split_once('=') {
+                    let target = lhs.split_whitespace().next().unwrap_or("");
+                    if !target.is_empty() {
+                        let ids = extract_hs_idents(rhs);
+                        let mut ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                        ps.push("0".to_string());
+                        push_ev(&mut self.facts.symbols[0].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", ps.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A11: `deriving` clauses
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("deriving ") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A12: `instance ... where`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("instance ") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A13: `class ... where`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("class ") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A14: `foreign import` / `foreign export`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("foreign import ") || tr.starts_with("foreign export ") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A15: GHC pragmas
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("{-# RULES") || tr.starts_with("{-# SPECIALIZE") || tr.starts_with("{-# INLINE") || tr.starts_with("{-# NOINLINE") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A16: `pattern Name ...`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("pattern ") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A17: `case expr of`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if let Some(rest) = tr.strip_prefix("case ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_hs_idents(rest);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A18: `name <- expr`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if let Some((lhs, rhs)) = tr.split_once(" <- ") {
+                let target = lhs.trim();
+                if !target.is_empty() && target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'')) {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let ids = extract_hs_idents(rhs);
+                    if !ids.is_empty() {
+                        let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", ps.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A19: `type Alias = ...`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if let Some(rest) = tr.strip_prefix("type ") {
+                if !rest.starts_with("family ") && !rest.starts_with("instance ") {
+                    if let Some((lhs, rhs)) = rest.split_once('=') {
+                        let target = lhs.split_whitespace().next().unwrap_or("");
+                        if !target.is_empty() {
+                            let ids = extract_hs_idents(rhs);
+                            if !ids.is_empty() {
+                                let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                                push_ev(&mut self.facts.symbols[0].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", ps.join(",")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A20: indented `where` equations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("where ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A21: COMPLETE / MINIMAL pragmas
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("{-# COMPLETE") || tr.starts_with("{-# MINIMAL") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A22: `default (...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("default (") {
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A23: `if cond then`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("if ") && tr.contains(" then") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A24: `return expr` / `pure expr`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("return ") || tr.starts_with("pure ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A25: `error` / `panic` calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("error ") || tr.starts_with("panic ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_hs_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+        // HS_R36_NEXT
+    }
+    fn augment_fortran_r36(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let extract_f_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = s[st..i].to_ascii_lowercase();
+                    if !tok.is_empty() { out.push(tok); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // A1: Fixed-form comment `* SUBROUTINE NAME(` / `* FUNCTION NAME(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let b = raw_line.as_bytes();
+            if b.first().map(|&c| matches!(c, b'*' | b'C' | b'c' | b'!')).unwrap_or(false) {
+                let up = raw_line.to_ascii_uppercase();
+                for kw in ["SUBROUTINE ", "FUNCTION "] {
+                    if let Some(pos) = up.find(kw) {
+                        let rest = raw_line[pos + kw.len()..].trim_start();
+                        let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                        if !name.is_empty() && rest[name.len()..].trim_start().starts_with('(') {
+                            let low = name.to_ascii_lowercase();
+                            let has = self.facts.symbols[0].calls.iter().any(|c| c.line == lno && c.path == low);
+                            if !has {
+                                self.facts.symbols[0].calls.push(Call { path: low, line: lno });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A2: Fixed-form Fortran Doxygen `*>` / `*` doc comments containing `word(` or `word (`
+        for (idx, raw_line) in lines_v.iter().take(40).enumerate() {
+            let lno = (idx + 1) as u32;
+            let b = raw_line.as_bytes();
+            if b.first().map(|&c| matches!(c, b'*' | b'C' | b'c' | b'!')).unwrap_or(false) {
+                let mut i = 1;
+                while i < b.len() {
+                    if b[i] == b'(' && i > 1 {
+                        let mut end_w = i;
+                        while end_w > 1 && b[end_w - 1] == b' ' { end_w -= 1; }
+                        let mut st = end_w;
+                        while st > 1 && (b[st - 1].is_ascii_alphanumeric() || b[st - 1] == b'_') { st -= 1; }
+                        if end_w > st && b[st].is_ascii_alphabetic() {
+                            let low = raw_line[st..end_w].to_ascii_lowercase();
+                            let has = self.facts.symbols[0].calls.iter().any(|c| c.line == lno && c.path == low);
+                            if !has {
+                                self.facts.symbols[0].calls.push(Call { path: low, line: lno });
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
 #[cfg(test)]
 mod accessor_name_tests {
     use super::*;
