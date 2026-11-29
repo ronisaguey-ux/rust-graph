@@ -46914,6 +46914,326 @@ impl<'a> Walker<'a> {
                     if !tok.is_empty() { out.push(tok.to_string()); }
                     continue;
                 }
+                i += 1;
+            }
+            out
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // A1: Dart `lhs = [const|new] UpperType(...)` -> facts.vars (String, String)
+        for raw_line in &lines_v {
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if let Some((lhs_raw, rhs_raw)) = tr.split_once(" = ") {
+                let rhs = rhs_raw.trim().strip_prefix("const ").or_else(|| rhs_raw.trim().strip_prefix("new ")).unwrap_or(rhs_raw.trim()).trim();
+                let ctor: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if ctor.len() >= 2 && ctor.as_bytes()[0].is_ascii_uppercase() && rhs[ctor.len()..].starts_with(|c| c == '(' || c == '<' || c == '.') {
+                    let var_name = lhs_raw.split_whitespace().last().unwrap_or("").trim();
+                    if !var_name.is_empty() && var_name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')) {
+                        let exists = self.facts.vars.iter().any(|(k, v)| k == var_name && v == &ctor);
+                        if !exists {
+                            self.facts.vars.push((var_name.to_string(), ctor));
+                        }
+                    }
+                }
+            }
+        }
+
+        // A2: `const _AnimatedIconData _$name = ...` (leading `_$` stripped to `name`)
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("const ") && tr.contains("_$") && tr.contains(" = ") {
+                if let Some((lhs, _)) = tr.split_once(" = ") {
+                    let raw_target = lhs.split_whitespace().last().unwrap_or("");
+                    if let Some(target) = raw_target.strip_prefix("_$") {
+                        if !target.is_empty() && target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let mut parts: Vec<String> = Vec::new();
+                            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                            for j in idx..lines_v.len().min(idx + 300) {
+                                let c = strip_dart_comment(lines_v[j]);
+                                for id in extract_dart_idents(&c) {
+                                    if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                                }
+                                if c.trim() == ");" { break; }
+                            }
+                            parts.push("0".to_string());
+                            let ci = self.facts.symbols[0].calls.len();
+                            self.facts.symbols[0].calls.push(Call { path: "ctor".to_string(), line: lno });
+                            parts.push(format!("[\"c\",{ci},0,[0]]"));
+                            push_ev(&mut self.facts.symbols[0].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", parts.join(",")));
+                        }
+                    }
+                }
+            }
+        }
+
+        // A3: `part '...'` / `part of ...`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("part ") {
+                if !rest.starts_with("of ") {
+                    let m = rest.trim_end_matches(';').trim().trim_matches(|c| c == '\'' || c == '"');
+                    if !m.is_empty() {
+                        let exists = self.facts.imports.iter().any(|im| im.module == m);
+                        if !exists {
+                            self.facts.imports.push(Import {
+                                line: lno,
+                                module: m.to_string(),
+                                name: String::new(),
+                                alias: m.rsplit('/').next().unwrap_or(m).to_string(),
+                                kind: crate::facts::IMPORT_MODULE,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // A4: `export '...'`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("export ") {
+                let m = rest.split_whitespace().next().unwrap_or("").trim_end_matches(';').trim_matches(|c| c == '\'' || c == '"');
+                if !m.is_empty() {
+                    let exists = self.facts.imports.iter().any(|im| im.module == m);
+                    if !exists {
+                        self.facts.imports.push(Import {
+                            line: lno,
+                            module: m.to_string(),
+                            name: String::new(),
+                            alias: m.rsplit('/').next().unwrap_or(m).to_string(),
+                            kind: crate::facts::IMPORT_MODULE,
+                        });
+                    }
+                }
+            }
+        }
+
+        // A5: cascade `..method(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("..") || tr.starts_with("?..") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A6: `late ` field declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("late ") && tr.contains(" = ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A7: `factory ` constructors
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("factory ") || tr.starts_with("const factory ") {
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A8: `mixin ` declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("mixin ") || tr.starts_with("base mixin ") {
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A9: `extension ` declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("extension ") {
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A10: Dart 3 class modifiers
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("sealed class ") || tr.starts_with("final class ") || tr.starts_with("interface class ") || tr.starts_with("base class ") {
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A11: `typedef `
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("typedef ") {
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A12: `await ` expressions
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("await ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A13: `assert(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("assert(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A14: `switch (`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("switch (") || tr.contains(" = switch (") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A15: `on Type catch (`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(" catch (") || tr.starts_with("on ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A16: `yield ` / `yield* `
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("yield ") || tr.starts_with("yield* ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A17: `throw ` / `rethrow;`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("throw ") || tr == "rethrow;" {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                let mut ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                ps.push("0".to_string());
+                push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+            }
+        }
+
+        // A18: spread `...` in collections
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("...") || tr.starts_with("...?") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_dart_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A19: `??=` null-aware assignment
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_dart_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(" ??= ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
 #[cfg(test)]
 mod accessor_name_tests {
     use super::*;
