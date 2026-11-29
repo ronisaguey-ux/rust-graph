@@ -44426,6 +44426,67 @@ impl<'a> Walker<'a> {
         // A21: `NAMELIST` / `DIMENSION`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if (tr.len() > 9 && tr[..9].eq_ignore_ascii_case("namelist ")) || (tr.len() > 10 && tr[..10].eq_ignore_ascii_case("dimension ")) {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_f_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A22: `IMPLICIT `
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.len() > 9 && tr[..9].eq_ignore_ascii_case("implicit ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},0]"));
+            }
+        }
+
+        // A23: `STOP` / `ERROR STOP`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if (tr.len() >= 4 && tr[..4].eq_ignore_ascii_case("stop")) || (tr.len() >= 10 && tr[..10].eq_ignore_ascii_case("error stop")) {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},0]"));
+            }
+        }
+
+        // A24: `PURE` / `ELEMENTAL` / `RECURSIVE`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if (tr.len() > 5 && tr[..5].eq_ignore_ascii_case("pure ")) || (tr.len() > 10 && tr[..10].eq_ignore_ascii_case("elemental ")) || (tr.len() > 10 && tr[..10].eq_ignore_ascii_case("recursive ")) {
+                let ids = extract_f_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A25: `!$OMP` directives
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.len() > 5 && tr[..5].eq_ignore_ascii_case("!$omp") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_f_idents(&tr[5..]);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+        // F90_R36_NEXT
+    }
+}
+
 #[cfg(test)]
 mod accessor_name_tests {
     use super::*;
