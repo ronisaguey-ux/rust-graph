@@ -2701,7 +2701,17 @@ impl<'a> Walker<'a> {
                 self.bound.push((value, name));
             }
         }
-        self.assignment_parts(targets, value, self.line(id), false);
+        // `@serializeAsTexture()` / `@expandToProperty(..)` / `public accessor
+        // t: T = null;`: the node starts at its first decorator, and the
+        // member's own line is where the first non-decorator child sits. With
+        // two decorators the event was stamped two lines above the statement
+        // the lexer reads, past the guard's one-line window.
+        let line = children
+            .iter()
+            .find(|&&child| !self.is_layout(child) && !matches!(self.kind(child), "decorator" | "decorator_call_expression"))
+            .map(|&child| self.line(child))
+            .unwrap_or_else(|| self.line(id));
+        self.assignment_parts(targets, value, line, false);
     }
 
     /// A `for` header's initializer. The grammar wraps a non-declaration init in
