@@ -40638,3 +40638,323 @@ impl<'a> Walker<'a> {
                     _ => walk.push(child),
                 }
             }
+        }
+        out
+    }
+
+    /// The leftmost identifier under a node: for a generic type that is the
+    /// constructor, which is the name the type goes by — `JsonString<LogEntry>`
+    /// is `JsonString`, not the argument inside the angle brackets.
+    pub(crate) fn first_name(&self, id: u32) -> Option<String> {
+        let mut walk = vec![id];
+        while let Some(node) = walk.pop() {
+            let kind = self.kind(node);
+            if matches!(kind, "identifier" | "property_identifier" | "type_identifier") {
+                return Some(self.text_string(node));
+            }
+            let mut kids = Vec::new();
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                kids.push(child);
+                child = self.node(child).next_sibling;
+            }
+            for &child in kids.iter().rev() {
+                walk.push(child);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn last_name(&self, id: u32) -> Option<String> {
+        let mut last = None;
+        let mut walk = vec![id];
+        while let Some(node) = walk.pop() {
+            let kind = self.kind(node);
+            if matches!(kind, "identifier" | "property_identifier" | "type_identifier") {
+                last = Some(self.text_string(node));
+            }
+            // Depth-first in source order, so the last name assigned is the
+            // rightmost one: `func.placeholder` is `placeholder`. Pushing the
+            // children left to right popped them right to left and left the
+            // caller with `func`.
+            let mut kids = Vec::new();
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                kids.push(child);
+                child = self.node(child).next_sibling;
+            }
+            for &child in kids.iter().rev() {
+                walk.push(child);
+            }
+        }
+        last
+    }
+
+    /// `def f(a, b=1, *c)`, `function f(a, {b}, ...c)`, `(a, b) => {}`,
+    /// `func f(id int)`, `Item find(int id)`.
+    pub(crate) fn params(&self, def: u32, list: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        let list_kind = self.kind(list);
+        // JS class heritage shares the slot but is not a parameter list.
+        if list_kind == "class_heritage" {
+            return out;
+        }
+        // Java and C-family declarations are `type name`, so the name is the
+        // last identifier of the parameter, not the first (which is the type).
+        let type_first = self.kinds.family == Family::Java;
+        for child in self.children(list) {
+            let kind = self.kind(child);
+            match kind {
+                "(" | ")" | "," | "[" | "]" | "{" | "}" | ":" => {}
+                "parameter" | "identifier" | "required_parameter" | "optional_parameter" | "rest_parameter"
+                | "typed_parameter" | "default_parameter" | "typed_default_parameter" | "list_splat_pattern"
+                | "dictionary_splat_pattern" => {
+                    if let Some(name) = self.parameter_name(child, type_first) {
+                        out.push(name);
+                    }
+                }
+                "object_pattern" | "array_pattern" => {
+                    out.extend(self.pattern_names(child));
+                }
+                _ => {
+                    if let Some(name) = self.parameter_name(child, type_first) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        let _ = def;
+        out
+    }
+
+    /// The value of one enum member as a flow form: a literal is `0`, and a
+    /// reference is its name - the same shapes the lexer writes.
+    pub(crate) fn enum_member_value(&mut self, id: u32) -> String {
+        if self.language.name == "csharp" {
+            let children = self.children(id);
+            if let Some(at) = children.iter().position(|&c| self.kind(c) == "=") {
+                if let Some(&val) = children[at + 1..].iter().find(|&&c| !self.is_layout(c)) {
+                    let f = self.form(val);
+                    return if f.is_empty() { "0".to_string() } else { f };
+                }
+            }
+            // Do not fall through to the member's own identifier when `=` has
+            // a constant RHS (`Binary = 0x00`) or no `=` at all.
+            return "0".to_string();
+        }
+        for child in self.children(id) {
+            let kind = self.kind(child);
+            if matches!(kind, "identifier") {
+                let text = self.text_string(child);
+                let mut form = String::from("[\"n\",");
+                push_string(&mut form, &text);
+                form.push(']');
+                return form;
+            }
+            if kind.contains("literal") || kind == "number" || kind == "integer" {
+                return "0".to_string();
+            }
+        }
+        "0".to_string()
+    }
+
+    pub(crate) fn first_identifier(&self, id: u32) -> Option<String> {
+        if matches!(self.kind(id), "identifier" | "property_identifier")
+            || self.kinds.soft.contains(&self.kind(id))
+        {
+            return Some(self.text_string(id));
+        }
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if let Some(name) = self.first_identifier(child) {
+                return Some(name);
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
+    }
+
+    /// The parameter's own name: the first identifier of a `name type` list
+    /// (Go) and the last of a `type name` one (Java, `List<Item> items`).
+    pub(crate) fn parameter_name(&self, id: u32, type_first: bool) -> Option<String> {
+        if !type_first {
+            return self.first_identifier(id);
+        }
+        let mut leaves = Vec::new();
+        self.collect_leaves(id, &mut leaves);
+        leaves
+            .into_iter()
+            .filter(|&leaf| matches!(self.kind(leaf), "identifier"))
+            .next_back()
+            .map(|leaf| self.text_string(leaf))
+    }
+
+}
+
+/// Byte offset of the start of each line, so a node's line is a binary search.
+fn line_starts(src: &[u8]) -> Vec<u32> {
+    let mut out = vec![0u32];
+    for (index, byte) in src.iter().enumerate() {
+        if *byte == b'\n' {
+            out.push(index as u32 + 1);
+        }
+    }
+    out
+}
+
+impl<'a> Walker<'a> {
+    fn augment_lua_r34(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let is_lua_kw = |w: &str| -> bool {
+            matches!(
+                w,
+                "and" | "break" | "do" | "else" | "elseif" | "end" | "for"
+                    | "function" | "goto" | "if" | "in" | "local" | "not" | "or"
+                    | "repeat" | "return" | "then" | "until" | "while" | "global"
+            )
+        };
+        let strip_lua_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+                    return s[..i].to_string();
+                }
+                if b[i] == b'\\' && (in_sq || in_dq) {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; }
+                else if b[i] == b'"' && !in_sq { in_dq = !in_dq; }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_lua_names = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+                    break;
+                }
+                if b[i] == b'\\' && (in_sq || in_dq) {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                        if b[i] == b'.' && i + 1 < b.len() && b[i + 1] == b'.' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let tok = s[st..i].trim_end_matches('.');
+                    if !tok.is_empty() && !is_lua_kw(tok) {
+                        out.push(tok.to_string());
+                        if let Some(dot) = tok.find('.') {
+                            let head = &tok[..dot];
+                            if !head.is_empty() && !is_lua_kw(head) {
+                                out.push(head.to_string());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let fmt_names_expr = |names: &[String], calls_json: &[String], has_const: bool| -> String {
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for n in names {
+                if seen.insert(n.clone()) {
+                    let esc = n.replace('\\', "\\\\").replace('"', "\\\"");
+                    parts.push(format!("[\"n\",\"{esc}\"]"));
+                }
+            }
+            for c in calls_json {
+                parts.push(c.clone());
+            }
+            if has_const {
+                parts.push("0".to_string());
+            }
+            if parts.is_empty() {
+                "0".to_string()
+            } else if parts.len() == 1 {
+                parts.remove(0)
+            } else {
+                format!("[\"m\",[{}]]", parts.join(","))
+            }
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // A1: local name = function(...) ... end
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("local ") {
+                if let Some(eq) = rest.find('=') {
+                    let lhs = rest[..eq].trim();
+                    let rhs = rest[eq + 1..].trim();
+                    if rhs.starts_with("function") && !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let mut calls_j: Vec<String> = Vec::new();
+                        let mut names = extract_lua_names(rhs);
+                        // Also detect dotted calls like helpers.dnsSRV(...)
+                        let rb = rhs.as_bytes();
+                        let mut i = 0;
+                        while i < rb.len() {
+                            if rb[i] == b'(' && i > 0 {
+                                let mut j = i;
+                                while j > 0 && (rb[j - 1].is_ascii_alphanumeric() || rb[j - 1] == b'_' || rb[j - 1] == b'.' || rb[j - 1] == b':') {
+                                    j -= 1;
+                                }
+                                let callee = &rhs[j..i];
+                                if !callee.is_empty() && callee != "function" && !is_lua_kw(callee) {
+                                    let recv = if let Some(pos) = callee.rfind(|c| c == '.' || c == ':') {
+                                        let r = &callee[..pos];
+                                        if !r.is_empty() { format!("[\"n\",\"{r}\"]") } else { "0".to_string() }
+                                    } else { "0".to_string() };
+                                    // extract args inside (...)
+                                    let mut depth = 1usize;
+                                    let mut k = i + 1;
+                                    while k < rb.len() && depth > 0 {
+                                        if rb[k] == b'(' { depth += 1; } else if rb[k] == b')' { depth -= 1; }
+                                        k += 1;
+                                    }
+                                    let arg_slice = if k > i + 1 { &rhs[i + 1..k - 1] } else { "" };
+                                    let anames = extract_lua_names(arg_slice);
+                                    let mut a_parts: Vec<String> = anames.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                                    a_parts.push("0".to_string());
+                                    let ci = self.facts.symbols[owner_idx].calls.len();
+                                    self.facts.symbols[owner_idx].calls.push(Call { path: callee.replace(':', "."), line: lno });
+                                    calls_j.push(format!("[\"c\",{ci},{recv},[{}]]", a_parts.join(",")));
+                                }
+                            }
+                            i += 1;
+                        }
