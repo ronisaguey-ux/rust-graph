@@ -901,6 +901,15 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Clojure {
         walker.augment_clojure_r34();
     }
+    if lang == Lang::Perl {
+        walker.augment_perl_r36();
+    }
+    if lang == Lang::Haskell {
+        walker.augment_haskell_r36();
+    }
+    if lang == Lang::Fortran {
+        walker.augment_fortran_r36();
+    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
     }
