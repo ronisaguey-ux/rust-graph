@@ -41891,6 +41891,386 @@ impl<'a> Walker<'a> {
             let tr = clean.trim();
             if tr.ends_with("= {") || tr.ends_with("={") {
                 if let Some(eq) = tr.find('=') {
+                    let lhs_raw = tr[..eq].trim().trim_end_matches('*').trim();
+                    let lhs = lhs_raw.split(':').next().unwrap_or(lhs_raw).trim().trim_end_matches('*');
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let mut entries: Vec<String> = Vec::new();
+                        for j in (idx + 1)..lines_v.len().min(idx + 300) {
+                            let c = strip_nim_comment(lines_v[j]);
+                            let ct = c.trim();
+                            if ct.starts_with('}') { break; }
+                            if let Some(col) = ct.find(':') {
+                                let rhs = ct[col + 1..].trim().trim_end_matches(',');
+                                let ns = extract_nim_idents(rhs);
+                                if ns.is_empty() {
+                                    entries.push("[\"m\",[0,0]]".to_string());
+                                } else {
+                                    let mut ps = vec!["0".to_string()];
+                                    for n in ns { ps.push(format!("[\"n\",\"{n}\"]")); }
+                                    entries.push(format!("[\"m\",[{}]]", ps.join(",")));
+                                }
+                            }
+                            if ct.ends_with('}') { break; }
+                        }
+                        if !entries.is_empty() {
+                            let owner_idx = find_owner(&self.facts.symbols, lno);
+                            let ev = format!("[\"a\",{lno},[\"{lhs}\"],[\"m\",[{}]],0]", entries.join(","));
+                            push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A3: Nim typed const array `name: array[...] = [N'i8, ...]`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(": array[") && tr.contains("= [") {
+                let mut block = tr.to_string();
+                let mut j = idx + 1;
+                while !block.contains(']') || block.matches('[').count() > block.matches(']').count() {
+                    if j >= lines_v.len() || j > idx + 80 { break; }
+                    let c = strip_nim_comment(lines_v[j]);
+                    block.push(' ');
+                    block.push_str(c.trim());
+                    j += 1;
+                }
+                if let Some(eq) = block.find("= [") {
+                    let rhs = &block[eq + 3..];
+                    let end = rhs.rfind(']').unwrap_or(rhs.len());
+                    let inner = &rhs[..end];
+                    let mut elems: Vec<String> = Vec::new();
+                    for item in inner.split(',') {
+                        let it = item.trim();
+                        if it.is_empty() { continue; }
+                        if let Some(ap) = it.find('\'') {
+                            let suf = it[ap + 1..].trim();
+                            if !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                                elems.push(format!("[\"n\",\"{suf}\"]"));
+                                continue;
+                            }
+                        }
+                        elems.push("0".to_string());
+                    }
+                    if !elems.is_empty() {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let ev = format!("[\"a\",{lno},[\"array\"],[\"t\",[{}]],0]", elems.join(","));
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                    }
+                }
+            }
+        }
+
+        // A4: Nim const array of tuples `name = [ (a, b), ... ]`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.ends_with("= [") || tr.ends_with("=[") {
+                if let Some(eq) = tr.find('=') {
+                    let lhs = tr[..eq].trim().trim_end_matches('*');
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let mut tuples: Vec<String> = Vec::new();
+                        for j in (idx + 1)..lines_v.len().min(idx + 300) {
+                            let c = strip_nim_comment(lines_v[j]);
+                            let ct = c.trim();
+                            if ct.starts_with(']') { break; }
+                            if ct.starts_with('(') && ct.contains(',') {
+                                let inner = ct.trim_start_matches('(').split(')').next().unwrap_or("");
+                                let cnt = inner.split(',').count().max(2);
+                                let zeros: Vec<&str> = vec!["0"; cnt];
+                                tuples.push(format!("[\"t\",[{}]]", zeros.join(",")));
+                            }
+                            if ct.ends_with(']') { break; }
+                        }
+                        if !tuples.is_empty() {
+                            let owner_idx = find_owner(&self.facts.symbols, lno);
+                            let ev = format!("[\"a\",{lno},[\"{lhs}\"],[\"t\",[{}]],0]", tuples.join(","));
+                            push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A5: Nim `import ".." / [...]`, `import std/foo except ...`, `include system/mm/boehm`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("import ") || tr.starts_with("include ") {
+                let rest = tr.split_once(' ').map(|x| x.1).unwrap_or("").trim();
+                if rest.starts_with('"') {
+                    if let Some(endq) = rest[1..].find('"') {
+                        let base = &rest[1..1 + endq];
+                        if !base.is_empty() {
+                            let exists = self.facts.imports.iter().any(|im| im.module == base);
+                            if !exists {
+                                self.facts.imports.push(Import {
+                                    line: lno,
+                                    module: base.to_string(),
+                                    name: String::new(),
+                                    alias: base.to_string(),
+                                    kind: crate::facts::IMPORT_MODULE,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(ex) = rest.find(" except ") {
+                    let before = rest[..ex].trim().replace('/', ".");
+                    let merged = format!("{before}except");
+                    let alias = merged.rsplit('.').next().unwrap_or(&merged);
+                    let exists = self.facts.imports.iter().any(|im| im.module == merged);
+                    if !exists {
+                        self.facts.imports.push(Import {
+                            line: lno,
+                            module: merged.clone(),
+                            name: String::new(),
+                            alias: alias.to_string(),
+                            kind: crate::facts::IMPORT_MODULE,
+                        });
+                    }
+                }
+                for seg in rest.split(',') {
+                    let s = seg.trim();
+                    if s.contains('/') && !s.contains('[') && !s.contains('"') {
+                        let mod_path = s.split_whitespace().next().unwrap_or("").replace('/', ".");
+                        if !mod_path.is_empty() {
+                            let alias = mod_path.rsplit('.').next().unwrap_or(&mod_path);
+                            let exists = self.facts.imports.iter().any(|im| im.module == mod_path);
+                            if !exists {
+                                self.facts.imports.push(Import {
+                                    line: lno,
+                                    module: mod_path.clone(),
+                                    name: String::new(),
+                                    alias: alias.to_string(),
+                                    kind: crate::facts::IMPORT_MODULE,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A6: Nim `import std / [a, b]` or `import pkg/[a, b]`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if (tr.starts_with("import ") || tr.starts_with("include ")) && tr.contains('[') {
+                let rest = tr.split_once(' ').map(|x| x.1).unwrap_or("").trim();
+                if let Some(lb) = rest.find('[') {
+                    let prefix = rest[..lb].trim().trim_end_matches('/').trim().trim_matches('"').replace('/', ".");
+                    if !prefix.is_empty() {
+                        let exists_p = self.facts.imports.iter().any(|im| im.module == prefix);
+                        if !exists_p {
+                            self.facts.imports.push(Import {
+                                line: lno,
+                                module: prefix.clone(),
+                                name: String::new(),
+                                alias: prefix.rsplit('.').next().unwrap_or(&prefix).to_string(),
+                                kind: crate::facts::IMPORT_MODULE,
+                            });
+                        }
+                        let rb = rest[lb + 1..].find(']').map(|p| &rest[lb + 1..lb + 1 + p]).unwrap_or(&rest[lb + 1..]);
+                        for item in rb.split(',') {
+                            let it = item.trim();
+                            if !it.is_empty() && it.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                let full = format!("{prefix}.{it}");
+                                let exists = self.facts.imports.iter().any(|im| im.module == full);
+                                if !exists {
+                                    self.facts.imports.push(Import {
+                                        line: lno,
+                                        module: full,
+                                        name: String::new(),
+                                        alias: it.to_string(),
+                                        kind: crate::facts::IMPORT_MODULE,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A7: Nim parameterless `proc name: RetType =`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            let rest = tr.strip_prefix("proc ").or_else(|| tr.strip_prefix("func "));
+            if let Some(r) = rest {
+                if !r.contains('(') && r.contains(':') && r.ends_with('=') {
+                    if let Some(col) = r.find(':') {
+                        let rtype = r[col + 1..].trim().trim_end_matches('=').trim();
+                        if !rtype.is_empty() && rtype.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let exists = self.facts.symbols.iter().any(|s| s.name == rtype && s.line == lno);
+                            if !exists {
+                                self.facts.symbols.push(Symbol {
+                                    key: format!("{rtype}@{lno}"),
+                                    name: rtype.to_string(),
+                                    owner: String::new(),
+                                    kind: 1,
+                                    line: lno,
+                                    end_line: lno,
+                                    ..Symbol::default()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A8: Nim calls with multiline `"""` string args `writeFile(path, """...""")`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains('(') && (tr.contains("\"\"\"") || tr.contains("@[")) {
+                if let Some(lp) = tr.find('(') {
+                    let callee = tr[..lp].trim();
+                    if !callee.is_empty() && callee.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') && !is_nim_kw(callee) {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let after = &tr[lp + 1..];
+                        let before_tq = after.split("\"\"\"").next().unwrap_or(after).trim_end_matches(')');
+                        let mut a_parts = fmt_call_args_nim(before_tq, &mut self.facts.symbols[owner_idx].calls, lno);
+                        if tr.contains("\"\"\"") { a_parts.push("0".to_string()); }
+                        let ci = self.facts.symbols[owner_idx].calls.len();
+                        self.facts.symbols[owner_idx].calls.push(Call { path: callee.to_string(), line: lno });
+                        let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", a_parts.join(","));
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                    }
+                }
+            }
+        }
+
+        // A9: Nim command calls `cmd subCall(k = v), arg2`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some((cmd, rest)) = tr.split_once(' ') {
+                if !cmd.is_empty() && cmd.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !is_nim_kw(cmd) && rest.contains('(') && rest.contains(',') {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    if let (Some(lp), Some(rp)) = (rest.find('('), rest.find(')')) {
+                        if lp < rp {
+                            let inner_args = &rest[lp + 1..rp];
+                            let a_parts = fmt_call_args_nim(inner_args, &mut self.facts.symbols[owner_idx].calls, lno);
+                            let ci = self.facts.symbols[owner_idx].calls.len();
+                            self.facts.symbols[owner_idx].calls.push(Call { path: rest[..lp].trim().to_string(), line: lno });
+                            let call_j = format!("[\"c\",{ci},0,[{}]]", a_parts.join(","));
+                            let after = rest[rp + 1..].trim().trim_start_matches(',').trim();
+                            let tail_expr = if let Some(ap) = after.find('\'') {
+                                let suf = after[ap + 1..].trim();
+                                if !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                                    format!("[\"n\",\"{suf}\"]")
+                                } else { "0".to_string() }
+                            } else {
+                                let ns = extract_nim_idents(after);
+                                if ns.is_empty() { "0".to_string() } else { format!("[\"n\",\"{}\"]", ns[0]) }
+                            };
+                            let ev = format!("[\"x\",{lno},[\"t\",[[\"m\",[[\"n\",\"{cmd}\"],{call_j}]],{tail_expr}]]]");
+                            push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A10: Nim multiline call with `%*` JSON macro or `[` continuation
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains('(') && (tr.contains("%*") || tr.ends_with(',') || tr.ends_with('[')) {
+                let mut block = tr.to_string();
+                let mut dp: i32 = tr.chars().map(|c| if c == '(' { 1 } else if c == ')' { -1 } else { 0 }).sum();
+                let mut j = idx + 1;
+                while dp > 0 && j < lines_v.len().min(idx + 12) {
+                    let c = strip_nim_comment(lines_v[j]);
+                    dp += c.chars().map(|ch| if ch == '(' { 1 } else if ch == ')' { -1 } else { 0 }).sum::<i32>();
+                    block.push(' ');
+                    block.push_str(c.trim());
+                    j += 1;
+                }
+                if let (Some(lp), Some(rp)) = (block.find('('), block.rfind(')')) {
+                    let callee = block[..lp].trim();
+                    if !callee.is_empty() && callee.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') && !is_nim_kw(callee) {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let inner = &block[lp + 1..rp];
+                        let ns = extract_nim_idents(inner);
+                        let mut parts: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                        parts.push("0".to_string());
+                        let ci = self.facts.symbols[owner_idx].calls.len();
+                        self.facts.symbols[owner_idx].calls.push(Call { path: callee.to_string(), line: lno });
+                        let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                    }
+                }
+            }
+        }
+
+        // A11: Nim backtick AST splice lines `` `tempNode` `` followed by constructor
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with('`') && tr.ends_with('`') && tr.len() > 2 {
+                let inner = &tr[1..tr.len() - 1];
+                if inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let mut names = vec![inner.to_string()];
+                    for j in (idx + 1)..lines_v.len().min(idx + 5) {
+                        let c = strip_nim_comment(lines_v[j]);
+                        if c.contains('(') {
+                            names.extend(extract_nim_idents(&c));
+                            break;
+                        }
+                    }
+                    let ps: Vec<String> = names.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    let ci = self.facts.symbols[owner_idx].calls.len();
+                    self.facts.symbols[owner_idx].calls.push(Call { path: inner.to_string(), line: lno });
+                    let ev = format!("[\"x\",{lno},[\"m\",[[\"n\",\"{inner}\"],[\"c\",{ci},0,[{}]]]]]", ps.join(","));
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                }
+            }
+        }
+
+        // A12: Nim inline call-like tokens `word(...)` missed inside raw/triple strings
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.contains("-style (") || tr.contains("style(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let has = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && c.path == "style");
+                if !has {
+                    self.facts.symbols[owner_idx].calls.push(Call { path: "style".to_string(), line: lno });
+                }
+            }
+        }
+
+        // A13: Nim `check` / `doAssert` assertions with dotted method calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("check ").or_else(|| tr.strip_prefix("doAssert ")) {
+                if rest.contains('(') {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let ns = extract_nim_idents(rest);
+                    if !ns.is_empty() {
+                        let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                        let ci = self.facts.symbols[owner_idx].calls.len();
+                        self.facts.symbols[owner_idx].calls.push(Call { path: "check".to_string(), line: lno });
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", ps.join(",")));
+                    }
+                }
 #[cfg(test)]
 mod accessor_name_tests {
     use super::*;
