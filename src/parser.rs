@@ -2826,12 +2826,19 @@ impl<'a> Parser<'a> {
         self.add_symbol(name, owner, KIND_FUNCTION, line, params)
     }
 
-    fn pop_frame(&mut self) -> Frame {
-        let frame = self.frames.pop().expect("a frame to pop");
+    /// The module frame is never popped. A braceless `else` arm closed by its
+    /// own statement and then by a `}` the reader had already matched
+    /// (`} else\n    f();\n}`, two C files in corpus45-large) asked for one pop
+    /// too many, and the next `top()` panicked and aborted the whole build.
+    fn pop_frame(&mut self) -> Option<Frame> {
+        if self.frames.len() <= 1 {
+            return None;
+        }
+        let frame = self.frames.pop()?;
         if let Some(index) = frame.defines {
             self.facts.symbols[index].end_line = self.last_line;
         }
-        frame
+        Some(frame)
     }
 
     fn continues_after_brace(&mut self) -> bool {
@@ -2848,7 +2855,7 @@ impl<'a> Parser<'a> {
             self.closed_branch = true;
             return;
         }
-        let frame = self.pop_frame();
+        let Some(frame) = self.pop_frame() else { return };
         match frame.saved {
             Some(SavedStmt::Expr(stmt, brackets)) => {
                 self.stmt = stmt;
@@ -4168,7 +4175,9 @@ impl<'a> Parser<'a> {
                 let named = index > 0 && rest[index - 1].kind == Kind::Ident;
                 let last = module.rsplit('/').next().unwrap_or("").to_string();
                 let alias = if named { self.text(&rest[index - 1]) } else { last };
-                let kind = if self.lang.tag == "GO" || named { IMPORT_MODULE } else { IMPORT_STAR };
+                // Nim's `include "system/inclrtl"` names a module exactly as the
+                // unquoted `import std/os` does, and the CST files both as one.
+                let kind = if matches!(self.lang.tag, "GO" | "NIM") || named { IMPORT_MODULE } else { IMPORT_STAR };
                 self.facts.imports.push(Import { line, module, alias, kind, ..Import::default() });
                 if self.lang.tag == "LUA" {
                     break;
