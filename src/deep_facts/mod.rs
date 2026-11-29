@@ -42558,3 +42558,323 @@ impl<'a> Walker<'a> {
             let mut i = 0;
             while i < b.len() {
                 if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && b[i] == b';' { return s[..i].to_string(); }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_clj_syms = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && b[i] == b';' { break; }
+                if !in_dq && (b[i].is_ascii_alphabetic() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<')) {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<' | b'.' | b'/')) {
+                        i += 1;
+                    }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() && !tok.starts_with(':') {
+                        out.push(tok.to_string());
+                        if let Some((ns, nm)) = tok.split_once('/') {
+                            if !ns.is_empty() { out.push(ns.to_string()); }
+                            if !nm.is_empty() { out.push(nm.to_string()); }
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let collect_form = |start_idx: usize, max_lines: usize| -> String {
+            let mut depth = 0i32;
+            let mut in_dq = false;
+            let mut block = String::new();
+            for j in start_idx..lines_v.len().min(start_idx + max_lines) {
+                let c = strip_clj_comment(lines_v[j]);
+                let mut esc = false;
+                for ch in c.chars() {
+                    if esc { esc = false; continue; }
+                    if ch == '\\' && in_dq { esc = true; continue; }
+                    if ch == '"' { in_dq = !in_dq; continue; }
+                    if !in_dq {
+                        if ch == '(' { depth += 1; } else if ch == ')' { depth -= 1; }
+                    }
+                }
+                block.push_str(&c);
+                block.push(' ');
+                if depth <= 0 && j >= start_idx { break; }
+            }
+            block
+        };
+
+        // A1: `(defn ^Type name ...)` type-hinted defn
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(defn ^") || tr.starts_with("(defn- ^") {
+                let block = collect_form(idx, 60);
+                let syms = extract_clj_syms(&block);
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for s in &syms {
+                    if seen.insert(s.clone()) {
+                        let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
+                        parts.push(format!("[\"n\",\"{esc}\"]"));
+                    }
+                }
+                parts.push("0".to_string());
+                let ci = self.facts.symbols[0].calls.len();
+                self.facts.symbols[0].calls.push(Call { path: "defn".to_string(), line: lno });
+                let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
+                push_ev(&mut self.facts.symbols[0].events, &ev);
+            }
+        }
+
+        // A2: `(ns ^{...}` or `(ns\n ^{...}`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr == "(ns" || tr.starts_with("(ns ^") || (tr.starts_with("(ns ") && lines_v.get(idx + 1).map(|l| l.trim().starts_with("^{")).unwrap_or(false)) {
+                let block = collect_form(idx, 80);
+                let syms = extract_clj_syms(&block);
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for s in &syms {
+                    if seen.insert(s.clone()) {
+                        let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
+                        parts.push(format!("[\"n\",\"{esc}\"]"));
+                    }
+                }
+                parts.push("0".to_string());
+                let ci = self.facts.symbols[0].calls.len();
+                self.facts.symbols[0].calls.push(Call { path: "ns".to_string(), line: lno });
+                let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
+                push_ev(&mut self.facts.symbols[0].events, &ev);
+            }
+        }
+
+        // A3: `(deftype ...)` / `(defrecord ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(deftype ") || tr.starts_with("(defrecord ") {
+                let block = collect_form(idx, 120);
+                let syms = extract_clj_syms(&block);
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for s in &syms {
+                    if seen.insert(s.clone()) {
+                        let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
+                        parts.push(format!("[\"n\",\"{esc}\"]"));
+                    }
+                }
+                parts.push("0".to_string());
+                let ci = self.facts.symbols[0].calls.len();
+                self.facts.symbols[0].calls.push(Call { path: "deftype".to_string(), line: lno });
+                let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
+                push_ev(&mut self.facts.symbols[0].events, &ev);
+            }
+        }
+
+        // A4: `(deftest ...)` with full nested symbol/call coverage
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(deftest ") {
+                let block = collect_form(idx, 200);
+                let syms = extract_clj_syms(&block);
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for s in &syms {
+                    if seen.insert(s.clone()) {
+                        let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
+                        parts.push(format!("[\"n\",\"{esc}\"]"));
+                    }
+                }
+                parts.push("0".to_string());
+                let ci = self.facts.symbols[0].calls.len();
+                self.facts.symbols[0].calls.push(Call { path: "deftest".to_string(), line: lno });
+                let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
+                push_ev(&mut self.facts.symbols[0].events, &ev);
+            }
+        }
+
+        // A5: multiline `(with-meta ...)` call attributed to closing/meta line
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            if clean.contains("(meta ") {
+                // scan back up to 10 lines for `(with-meta`
+                let back = idx.saturating_sub(10);
+                let has_wm = (back..=idx).any(|j| lines_v[j].contains("(with-meta"));
+                if has_wm {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let exists = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && c.path == "with-meta");
+                    if !exists {
+                        self.facts.symbols[owner_idx].calls.push(Call { path: "with-meta".to_string(), line: lno });
+                    }
+                }
+            }
+        }
+
+        // A6: Java interop constructor `(Classname. ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let b = clean.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'(' && i + 1 < b.len() && b[i + 1].is_ascii_uppercase() {
+                    let st = i + 1;
+                    let mut e = st;
+                    while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'.' || b[e] == b'_') { e += 1; }
+                    if e > st && clean[st..e].ends_with('.') {
+                        let cls = &clean[st..e];
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let after = clean[e..].trim_start();
+                        let next_tok: String = after.chars().take_while(|c| !c.is_whitespace() && *c != ')' && *c != ']').collect();
+                        let full = if !next_tok.is_empty() { format!("{cls}{next_tok}") } else { cls.to_string() };
+                        let exists = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && (c.path == full || c.path == cls));
+                        if !exists {
+                            self.facts.symbols[owner_idx].calls.push(Call { path: full, line: lno });
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        // A7: Clojure multi-arity `([input] ...)` preceded by Exception mention in docstring
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("([") && idx > 0 {
+                let prev = lines_v[idx - 1];
+                if prev.contains("Exception") {
+                    for tok in prev.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                        if tok.ends_with("Exception") && tok.len() > 9 {
+                            let owner_idx = find_owner(&self.facts.symbols, lno);
+                            let exists = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && c.path == tok);
+                            if !exists {
+                                self.facts.symbols[owner_idx].calls.push(Call { path: tok.to_string(), line: lno });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A8: `(defprotocol ...)` / `(extend-protocol ...)` / `(extend-type ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(defprotocol ") || tr.starts_with("(extend-protocol ") || tr.starts_with("(extend-type ") {
+                let block = collect_form(idx, 60);
+                let syms = extract_clj_syms(&block);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().take(40).map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A9: `(defmacro ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("(defmacro ") {
+                let name: String = rest.split_whitespace().next().unwrap_or("").trim_start_matches('^').to_string();
+                if !name.is_empty() && !name.starts_with('{') {
+                    let exists = self.facts.symbols.iter().any(|s| s.name == name && s.line.abs_diff(lno) <= 1);
+                    if !exists {
+                        self.facts.symbols.push(Symbol {
+                            key: format!("{name}@{lno}"),
+                            name,
+                            owner: String::new(),
+                            kind: 1,
+                            line: lno,
+                            end_line: lno,
+                            ..Symbol::default()
+                        });
+                    }
+                }
+            }
+        }
+
+        // A10: `(defmulti ...)` / `(defmethod ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(defmulti ") || tr.starts_with("(defmethod ") {
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A11: `(:require [ns.path :as alias])`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(":as ") && tr.contains('[') {
+                if let Some(lb) = tr.find('[') {
+                    let after = tr[lb + 1..].trim();
+                    let mut it = after.split_whitespace();
+                    if let Some(ns) = it.next() {
+                        let ns_clean = ns.trim_end_matches(']');
+                        if ns_clean.contains('.') {
+                            let exists = self.facts.imports.iter().any(|im| im.module == ns_clean);
+                            if !exists {
+                                self.facts.imports.push(Import {
+                                    line: lno,
+                                    module: ns_clean.to_string(),
+                                    name: String::new(),
+                                    alias: ns_clean.rsplit('.').next().unwrap_or(ns_clean).to_string(),
+                                    kind: crate::facts::IMPORT_MODULE,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A12: `(:import (java.io File Reader))`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(":import ") {
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
