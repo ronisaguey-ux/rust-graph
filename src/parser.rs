@@ -1440,6 +1440,16 @@ impl<'a> Parser<'a> {
         // read that as an assignment rather than a block opener, so the whole
         // body became one merged value.
         if self.lang.tag == "RS" {
+            // `use {anyhow::Context as AnyhowContext, bstr::ByteVec};`: a use
+            // tree may open on a bare brace. Read as a block, the statement
+            // ended at `use`, both imports were lost and the group was filed as
+            // a tuple value the CST never writes (23 of corpus45/rust's 24
+            // fallback files, all in ripgrep).
+            if self.stmt.last().is_some_and(|token| token.kind == Kind::Ident && self.raw(token) == b"use")
+                && self.stmt.iter().find(|token| token.kind == Kind::Ident).is_some_and(|token| matches!(self.raw(token), b"use" | b"pub"))
+            {
+                return false;
+            }
             // `let digits = |c: &mut Cursor| {` and
             // `let render = |out: &mut dyn Write| -> io::Result<()> {`: a
             // closure's block is statements of its own, whether the header
