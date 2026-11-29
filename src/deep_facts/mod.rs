@@ -12158,3 +12158,323 @@ impl<'a> Walker<'a> {
                     let after_c = rest[colon + 1..].trim();
                     let ty: String = after_c.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                     if !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase() {
+                        target_opt = Some(ty);
+                    }
+                }
+            } else if !check_str.starts_with("def ") && !check_str.starts_with("type ") && !check_str.starts_with("case ") {
+                if let Some(eq_p) = check_str.find('=') {
+                    let prev_b = if eq_p > 0 { check_str.as_bytes()[eq_p - 1] } else { 0 };
+                    let next_b = check_str.as_bytes().get(eq_p + 1).copied().unwrap_or(0);
+                    if !matches!(prev_b, b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/') && next_b != b'=' && next_b != b'>' {
+                        let lhs = check_str[..eq_p].trim();
+                        if !lhs.is_empty()
+                            && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                            && !lhs.starts_with('.')
+                            && !lhs.ends_with('.')
+                        {
+                            target_opt = Some(lhs.to_string());
+                            rhs_opt = Some(check_str[eq_p + 1..].trim());
+                        }
+                    }
+                }
+            }
+
+            if let Some(tgt) = target_opt {
+                if let Some(ty) = type_ann_opt.as_ref() {
+                    if existing_vars.insert((tgt.clone(), ty.clone())) {
+                        self.facts.vars.push((tgt.clone(), ty.clone()));
+                    }
+                }
+                if let Some(rhs) = rhs_opt {
+                    let r_clean = rhs.strip_prefix("new ").map(|x| x.trim_start()).unwrap_or(rhs);
+                    let r_sb = strip_brackets(r_clean);
+                    let r_head: String = r_sb
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                        .collect();
+                    let last_seg = r_head.rsplit('.').next().unwrap_or("");
+                    if !last_seg.is_empty() && last_seg.as_bytes()[0].is_ascii_uppercase() {
+                        if existing_vars.insert((tgt.clone(), last_seg.to_string())) {
+                            self.facts.vars.push((tgt.clone(), last_seg.to_string()));
+                        }
+                        if let Some(ty) = type_ann_opt.as_ref() {
+                            if existing_vars.insert((ty.clone(), last_seg.to_string())) {
+                                self.facts.vars.push((ty.clone(), last_seg.to_string()));
+                            }
+                        }
+                    }
+                }
+                let has_tq = raw_lines[ln - 1].contains("\"\"\"") || (ln < n_lines && raw_lines[ln].contains("\"\"\""));
+                let extra_m = if has_tq { 14 } else { 2 };
+                let val_json = gather_stmt(ln, extra_m);
+                let mut tgts: Vec<String> = vec![tgt.clone()];
+                if let Some(rest_this) = tgt.strip_prefix("this.") {
+                    tgts.push(format!("self.{rest_this}"));
+                }
+                for tname in tgts {
+                    let mut ev = format!(r#"["a",{ln32},["#);
+                    push_string(&mut ev, &tname);
+                    ev.push_str("],");
+                    ev.push_str(&val_json);
+                    ev.push_str(",0]");
+                    for &si in &syms {
+                        let sidx = safe_call_idx[si]; extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
+                    }
+                }
+            }
+
+            if rest.starts_with("return ") || rest.contains(" return ") {
+                let val_json = gather_stmt(ln, 2);
+                let ev = format!(r#"["r",{ln32},{val_json},0]"#);
+                for &si in &syms {
+                    let sidx = safe_call_idx[si]; extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
+                }
+            }
+
+            if !per_line_tokens[ln].is_empty() {
+                let has_tq2 = raw_lines[ln - 1].contains("\"\"\"") || (ln < n_lines && raw_lines[ln].contains("\"\"\""));
+                let extra_min = if has_tq2 { 14 } else if rest.starts_with("val `") || rest.starts_with("var `") { 6 } else { 2 };
+                let val_json = gather_stmt(ln, extra_min);
+                let ev = format!(r#"["x",{ln32},{val_json},0]"#);
+                for &si in &syms {
+                    let sidx = safe_call_idx[si]; extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
+                }
+            }
+        }
+
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+
+    fn augment_swift_v2(&mut self) {
+        let src_owned = String::from_utf8_lossy(self.src);
+        let raw_lines: Vec<&str> = src_owned.lines().collect();
+        let n_lines = raw_lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() {
+            return;
+        }
+
+        let mut code_lines: Vec<String> = vec![String::new(); n_lines + 1];
+        let mut block_depth: i32 = 0;
+        let mut in_tq = false;
+        for (idx, &raw) in raw_lines.iter().enumerate() {
+            let b = raw.as_bytes();
+            let mut out = String::with_capacity(b.len());
+            let mut i = 0usize;
+            let mut in_dq = false;
+            while i < b.len() {
+                if block_depth > 0 {
+                    if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                        block_depth += 1;
+                        i += 2;
+                    } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                        block_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if in_tq {
+                    if i + 2 < b.len() && b[i] == b'"' && b[i + 1] == b'"' && b[i + 2] == b'"' {
+                        in_tq = false;
+                        out.push('"');
+                        i += 3;
+                    } else if b[i] == b'\\' && i + 1 < b.len() {
+                        if b[i + 1] == b'(' {
+                            out.push('(');
+                            i += 2;
+                        } else {
+                            out.push(' ');
+                            if b[i + 1].is_ascii_alphabetic() {
+                                out.push(b[i + 1] as char);
+                            }
+                            i += 2;
+                        }
+                    } else {
+                        out.push(b[i] as char);
+                        i += 1;
+                    }
+                    continue;
+                }
+                if in_dq {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        if b[i + 1] == b'(' {
+                            out.push('(');
+                            i += 2;
+                        } else {
+                            out.push(' ');
+                            if b[i + 1].is_ascii_alphabetic() {
+                                out.push(b[i + 1] as char);
+                            }
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if b[i] == b'"' {
+                        in_dq = false;
+                        out.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    out.push(b[i] as char);
+                    i += 1;
+                    continue;
+                }
+                if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    break;
+                }
+                if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < b.len() && b[i] == b'"' && b[i + 1] == b'"' && b[i + 2] == b'"' {
+                    in_tq = true;
+                    out.push('"');
+                    i += 3;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    in_dq = true;
+                    out.push('"');
+                    i += 1;
+                    continue;
+                }
+                out.push(b[i] as char);
+                i += 1;
+            }
+            code_lines[idx + 1] = out;
+        }
+
+        let strip_generics = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut out = String::with_capacity(s.len());
+            let mut i = 0usize;
+            while i < b.len() {
+                if b[i] == b'<' {
+                    let mut j = i + 1;
+                    let mut d = 1i32;
+                    let mut ok = true;
+                    while j < b.len() && d > 0 {
+                        let ch = b[j];
+                        if ch == b'<' { d += 1; }
+                        else if ch == b'>' { d -= 1; }
+                        else if !(ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'.' | b',' | b' ' | b'?' | b':' | b'[' | b']' | b'&')) {
+                            ok = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if ok && d == 0 && j < b.len() && (b[j] == b'(' || b[j] == b'.') {
+                        i = j;
+                        continue;
+                    }
+                }
+                out.push(b[i] as char);
+                i += 1;
+            }
+            out
+        };
+
+        let find_block_end = |start_ln: usize| -> u32 {
+            let mut depth = 0i32;
+            let mut seen_open = false;
+            let limit = (start_ln + 500).min(n_lines);
+            for k in start_ln..=limit {
+                for ch in code_lines[k].bytes() {
+                    if ch == b'{' {
+                        depth += 1;
+                        seen_open = true;
+                    } else if ch == b'}' {
+                        depth -= 1;
+                        if seen_open && depth <= 0 {
+                            return k as u32;
+                        }
+                    }
+                }
+                if !seen_open && k >= start_ln + 6 {
+                    return k as u32;
+                }
+            }
+            start_ln as u32
+        };
+
+        // 1. Symbols: missing `func <name>`
+        let mut existing_syms: std::collections::HashSet<(String, u32)> = self
+            .facts
+            .symbols
+            .iter()
+            .map(|s| (s.name.clone(), s.line))
+            .collect();
+        for ln in 1..=n_lines {
+            let t = code_lines[ln].trim();
+            if t.is_empty() { continue; }
+            let ln32 = ln as u32;
+            let mut rest = t.trim_start_matches('}').trim_start();
+            while rest.starts_with('@') {
+                let mut ai = 1usize;
+                let rb = rest.as_bytes();
+                let mut pd = 0i32;
+                while ai < rb.len() {
+                    if rb[ai] == b'(' { pd += 1; }
+                    else if rb[ai] == b')' { pd -= 1; }
+                    else if rb[ai] == b' ' && pd <= 0 { break; }
+                    ai += 1;
+                }
+                rest = rest[ai..].trim_start();
+            }
+            loop {
+                let mut changed = false;
+                for kw in [
+                    "public ", "private ", "internal ", "fileprivate ", "open ", "static ",
+                    "class ", "override ", "final ", "mutating ", "nonmutating ", "convenience ",
+                    "required ", "optional ", "dynamic ", "lazy ", "weak ", "unowned ",
+                    "nonisolated ", "isolated ", "consuming ", "borrowing ", "package ",
+                ] {
+                    if let Some(r) = rest.strip_prefix(kw) {
+                        rest = r.trim_start();
+                        changed = true;
+                    }
+                }
+                if rest.starts_with("private(") || rest.starts_with("internal(") || rest.starts_with("public(") {
+                    if let Some(cp) = rest.find(')') {
+                        rest = rest[cp + 1..].trim_start();
+                        changed = true;
+                    }
+                }
+                if !changed { break; }
+            }
+            if let Some(after_f) = rest.strip_prefix("func ") {
+                let af = after_f.trim_start();
+                let nm: String = if let Some(bt) = af.strip_prefix('`') {
+                    bt.chars().take_while(|c| *c != '`').collect()
+                } else {
+                    af.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect()
+                };
+                if !nm.is_empty() && !existing_syms.contains(&(nm.clone(), ln32)) {
+                    existing_syms.insert((nm.clone(), ln32));
+                    let end_ln = find_block_end(ln);
+                    self.facts.symbols.push(Symbol {
+                        key: nm.clone(),
+                        name: nm,
+                        owner: String::new(),
+                        kind: 1,
+                        line: ln32,
+                        end_line: end_ln,
+                        bases: Vec::new(),
+                        calls: Vec::new(),
+                        events: String::new(),
+                        ..Symbol::default()
+                    });
+                }
+            }
+        }
+
