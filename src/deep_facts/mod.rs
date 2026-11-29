@@ -919,6 +919,15 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Go {
         walker.augment_go_r37();
     }
+    if lang == Lang::Php {
+        walker.augment_php_r38();
+    }
+    if lang == Lang::Ruby {
+        walker.augment_ruby_r38();
+    }
+    if lang == Lang::Dart {
+        walker.augment_dart_r38();
+    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
     }
