@@ -2390,6 +2390,12 @@ impl<'a> Lines<'a> {
         self.rows.get(line.saturating_sub(1) as usize).copied()
     }
 
+    /// The rows from index `skip` on: what `src.lines().skip(skip)` yields,
+    /// without walking the file from its first byte to get there.
+    fn rows_from(&self, skip: usize) -> impl Iterator<Item = &'a str> + '_ {
+        self.rows[skip.min(self.rows.len())..].iter().copied()
+    }
+
     /// The statement's neighbourhood as one string, for checks that look a line
     /// or two either side. Constant time in the file's size, unlike the
     /// `src.lines().skip(..)` it replaces.
@@ -2429,8 +2435,7 @@ fn is_positional_call(src: &Lines<'_>, macro_lines: &[bool], name: &str, line: u
 fn is_visibility_call(src: &Lines<'_>, line: u32, name: &str) -> bool {
     name == "pub"
         && src
-            .lines()
-            .nth(line.saturating_sub(1) as usize)
+            .get(line)
             .is_some_and(|text| text.trim_start().starts_with("pub("))
 }
 
@@ -2556,8 +2561,7 @@ fn is_erlang_clause_line(src: &Lines<'_>, line: u32) -> bool {
 
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn is_attribute_call(src: &Lines<'_>, line: u32) -> bool {
-    src.lines()
-        .nth(line.saturating_sub(1) as usize)
+    src.get(line)
         .map(|text| {
             // An attribute may sit mid-line: `pub field: u64, #[cfg(..)] pub
             // other: Mode,` is one line with an attribute in the middle, and
@@ -2793,7 +2797,7 @@ fn is_tail_expression_line(src: &Lines<'_>, line: u32) -> bool {
         return false;
     }
     let indent = text.len() - text.trim_start().len();
-    let mut rest = src.lines().skip(line as usize).filter(|next| !next.trim().is_empty());
+    let mut rest = src.rows_from(line as usize).filter(|next| !next.trim().is_empty());
     let Some(next) = rest.next() else {
         return false;
     };
@@ -2894,7 +2898,7 @@ fn is_export_statement_line(src: &Lines<'_>, line: u32) -> bool {
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn is_method_declaration_line(tag: &str, src: &Lines<'_>, line: u32) -> bool {
     let limit = if matches!(tag, "JS" | "JSX" | "TS" | "TSX") { 64 } else { 16 };
-    let lines: Vec<&str> = src.lines().skip(line.saturating_sub(1) as usize).take(limit).collect();
+    let lines: Vec<&str> = src.rows_from(line.saturating_sub(1) as usize).take(limit).collect();
     let Some(first) = lines.first() else {
         return false;
     };
@@ -2990,7 +2994,7 @@ fn is_member_signature_line(tag: &str, src: &Lines<'_>, line: u32, name: &str) -
         return false;
     }
     let limit = 64;
-    let lines: Vec<&str> = src.lines().skip(line.saturating_sub(1) as usize).take(limit).collect();
+    let lines: Vec<&str> = src.rows_from(line.saturating_sub(1) as usize).take(limit).collect();
     let Some(first) = lines.first() else {
         return false;
     };
@@ -3576,7 +3580,7 @@ fn name_list(text: &str) -> Vec<String> {
     out
 }
 #[cfg(all(feature = "deep", feature = "parser"))]
-fn annotation_targets(lexer: &Facts, want: &(u8, Shape), found: &[(u8, Shape)], src: &str) -> bool {
+fn annotation_targets(lexer: &Facts, want: &(u8, Shape), found: &[(u8, Shape)], src: &Lines<'_>) -> bool {
     if want.0 != b'a' {
         return false;
     }
@@ -3684,7 +3688,7 @@ fn same_targets(deep: &str, lexer: &str) -> bool {
 }
 
 #[cfg(all(feature = "deep", feature = "parser"))]
-fn covers(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(), Miss> {
+fn covers(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Result<(), Miss> {
     // A lexer statement and the CST node it sits on can disagree by a line (a
     // signature stamped where it ends against where it starts), so an event is
     // paired near its line, never across the file: a duplicate target on
@@ -3699,7 +3703,7 @@ fn covers(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(), Miss>
 }
 
 #[cfg(all(feature = "deep", feature = "parser"))]
-fn covers_value(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(), Miss> {
+fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Result<(), Miss> {
     if lexer.value == "0" {
         return Ok(());
     }
@@ -3713,7 +3717,7 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(),
     // both read the same construction, so the shape difference is not a fact
     // the CST dropped.
     if tag == "SCALA" && deep.value.starts_with("c(") && deep.value.ends_with(";[])") {
-        if let Some(text) = src.lines().nth(lexer.line.saturating_sub(1) as usize) {
+        if let Some(text) = src.get(lexer.line) {
             let name = if let Some(rest) = lexer.value.strip_prefix("n:") {
                 rest
             } else if let Some(rest) = lexer.value.strip_prefix("m:[n:") {
@@ -3779,8 +3783,7 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(),
         // can only be the raise-from or an import, and an import writes the
         // name in both readings, so the wider window cannot excuse a real loss.
         let window: String = src
-            .lines()
-            .skip(lexer.line.saturating_sub(1) as usize)
+            .rows_from(lexer.line.saturating_sub(1) as usize)
             .take(4)
             .collect::<Vec<_>>()
             .join(" ");
@@ -3840,7 +3843,7 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(),
 /// iterable in its value, while the lexer writes both as one merge; the row
 /// still carries every name the lexer read, only in two fields.
 #[cfg(all(feature = "deep", feature = "parser"))]
-fn a_row_covers(row: &Shape, want: &Shape, src: &str, tag: &str) -> bool {
+fn a_row_covers(row: &Shape, want: &Shape, src: &Lines<'_>, tag: &str) -> bool {
     if covers_value(row, want, src, tag).is_ok() {
         return true;
     }
