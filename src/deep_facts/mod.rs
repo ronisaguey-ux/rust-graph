@@ -46078,3 +46078,323 @@ impl<'a> Walker<'a> {
                                 ..Symbol::default()
                             });
                         }
+                    }
+                }
+            }
+        }
+
+        // A3: Blade / inline PHP `<?php` / `<?=` / `<div>` template blocks
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.contains("<?php") || tr.contains("<?=") || tr.starts_with("@php") || tr.starts_with("<div ") {
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for j in idx..lines_v.len().min(idx + 10) {
+                    for id in extract_php_idents(lines_v[j]) {
+                        if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                    }
+                }
+                parts.push("0".to_string());
+                push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", parts.join(",")));
+            }
+        }
+
+        // A4: `return` with `->` or `::` or `fn(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rhs) = tr.strip_prefix("return ") {
+                if rhs.contains("->") || rhs.contains("::") || rhs.contains("match ") || rhs.contains("fn ") {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for j in idx..lines_v.len().min(idx + 8) {
+                        let c = strip_php_comment(lines_v[j]);
+                        for id in extract_php_idents(&c) {
+                            if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                        }
+                        if c.contains(';') { break; }
+                    }
+                    parts.push("0".to_string());
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"r\",{lno},[\"m\",[{}]]]", parts.join(",")));
+                }
+            }
+        }
+
+        // A5: `protected/public/private $prop = [` multiline array initializers
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if (tr.starts_with("protected ") || tr.starts_with("public ") || tr.starts_with("private ")) && tr.contains('$') && tr.contains('=') {
+                if let Some(dp) = tr.find('$') {
+                    if let Some(eq) = tr[dp..].find('=') {
+                        let target = tr[dp + 1..dp + eq].trim();
+                        if !target.is_empty() && target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let mut parts: Vec<String> = Vec::new();
+                            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                            for j in idx..lines_v.len().min(idx + 25) {
+                                let c = strip_php_comment(lines_v[j]);
+                                for id in extract_php_idents(&c) {
+                                    if id != target && seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                                }
+                                if c.contains("];") || (j == idx && c.contains(';')) { break; }
+                            }
+                            parts.push("0".to_string());
+                            let owner_idx = find_owner(&self.facts.symbols, lno);
+                            push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", parts.join(",")));
+                            if owner_idx != 0 {
+                                push_ev(&mut self.facts.symbols[0].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", parts.join(",")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A6: `$var = match (`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with('$') && tr.contains("= match") {
+                if let Some((lhs, _)) = tr.split_once('=') {
+                    let target = lhs.trim().trim_start_matches('$');
+                    if !target.is_empty() && target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let mut parts: Vec<String> = Vec::new();
+                        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for j in idx..lines_v.len().min(idx + 20) {
+                            let c = strip_php_comment(lines_v[j]);
+                            for id in extract_php_idents(&c) {
+                                if id != target && seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                            }
+                            if c.contains("};") { break; }
+                        }
+                        parts.push("0".to_string());
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", parts.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A7: `use Foo\Bar as Baz;`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("use ") {
+                let r = rest.trim_end_matches(';').trim();
+                if r.contains('\\') && !r.contains('(') {
+                    let (path, alias) = if let Some((p, a)) = r.split_once(" as ") {
+                        (p.trim(), a.trim())
+                    } else {
+                        (r, r.rsplit('\\').next().unwrap_or(r))
+                    };
+                    let dotted = path.replace('\\', ".");
+                    let exists = self.facts.imports.iter().any(|im| im.module == dotted);
+                    if !exists && !dotted.is_empty() {
+                        self.facts.imports.push(Import {
+                            line: lno,
+                            module: dotted,
+                            name: String::new(),
+                            alias: alias.to_string(),
+                            kind: crate::facts::IMPORT_MODULE,
+                        });
+                    }
+                }
+            }
+        }
+
+        // A8: `$this->prop = expr;`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("$this->") {
+                if let Some((lhs, rhs)) = rest.split_once(" = ") {
+                    let target = lhs.trim();
+                    if !target.is_empty() && target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let ids = extract_php_idents(rhs);
+                        let mut ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                        ps.push("0".to_string());
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", ps.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A9: `#[Attribute(...)]`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("#[") && tr.ends_with(']') {
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A10: nullsafe `?->` calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            if clean.contains("?->") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(&clean);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A11: named arguments in calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(": $") && tr.contains('(') {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A12: `enum Name`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("enum ") {
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A13: `yield` / `yield from`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("yield ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A14: `throw new`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("throw ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A15: `foreach (`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("foreach (") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A16: `catch (`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("catch (") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A17: `array_map` / `array_filter` / `array_reduce`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("array_map(") || tr.contains("array_filter(") || tr.contains("array_reduce(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A18: `static::` / `self::`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("static::") || tr.contains("self::") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A19: `isset(` / `empty(` / `unset(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("isset(") || tr.contains("unset(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A20: `[$a, $b] = ...` destructuring
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("[$") && tr.contains("] = ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
