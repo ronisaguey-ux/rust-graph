@@ -45758,3 +45758,323 @@ impl<'a> Walker<'a> {
                     push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
                 }
             }
+        }
+
+        // A13: `for k, v := range expr`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("for ") && tr.contains(":= range ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A14: `if init; cond {`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("if ") && tr.contains(":=") && tr.contains(';') {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A15: generic `func Name[T ...](...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("func ") {
+                if let Some(lb) = rest.find('[') {
+                    let name = rest[..lb].trim();
+                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let exists = self.facts.symbols.iter().any(|s| s.name == name && s.line.abs_diff(lno) <= 1);
+                        if !exists {
+                            self.facts.symbols.push(Symbol {
+                                key: format!("{name}@{lno}"),
+                                name: name.to_string(),
+                                owner: String::new(),
+                                kind: 1,
+                                line: lno,
+                                end_line: lno,
+                                ..Symbol::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // A16: `x := map[K]V{`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("map[") && (tr.contains(":=") || tr.contains(" = ")) && tr.ends_with('{') {
+                let lhs = tr.split(|c| c == ':' || c == '=').next().unwrap_or("").trim().strip_prefix("var ").unwrap_or("").trim();
+                if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for j in idx..lines_v.len().min(idx + 30) {
+                        let c = strip_go_comment(lines_v[j]);
+                        for id in extract_go_idents(&c) {
+                            if id != lhs && seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                        }
+                        if j > idx && c.trim() == "}" { break; }
+                    }
+                    parts.push("0".to_string());
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"{lhs}\"],[\"m\",[{}]],0]", parts.join(",")));
+                }
+            }
+        }
+
+        // A17: `make(` allocations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("make(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A18: `append(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("append(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A19: `t.Run(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(".Run(") && tr.contains("func(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A20: `panic(` / `recover()`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("panic(") || tr.contains("recover()") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A21: `iota` constants
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("iota") {
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A22: `type Name interface {`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("type ") && tr.contains(" interface") {
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A23: `//go:` directives
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("//go:embed ") || tr.starts_with("//go:generate ") || tr.starts_with("//go:build ") {
+                push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},0]"));
+            }
+        }
+
+        // A24: `ch <- val`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(" <- ") && !tr.starts_with("case ") && !tr.contains(":=") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_go_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A25: `return` with composite literal `{`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rhs) = tr.strip_prefix("return ") {
+                if rhs.contains('{') {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let ids = extract_go_idents(rhs);
+                    if !ids.is_empty() {
+                        let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"r\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                    }
+                }
+            }
+        }
+        // GO_R37_NEXT
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_php_r38(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let strip_php_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_php_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // A1: multiline ternary expression statements (`cond\n ? ...\n : ...;`)
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let next_tr = lines_v.get(idx + 1).map(|l| l.trim()).unwrap_or("");
+            if next_tr.starts_with("? ") || next_tr.starts_with("?:") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut calls_j: Vec<String> = Vec::new();
+                for j in idx..lines_v.len().min(idx + 6) {
+                    let c = strip_php_comment(lines_v[j]);
+                    for id in extract_php_idents(&c) {
+                        if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                    }
+                    if c.contains('(') {
+                        let ci = self.facts.symbols[owner_idx].calls.len();
+                        self.facts.symbols[owner_idx].calls.push(Call { path: "ternary_call".to_string(), line: lno });
+                        calls_j.push(format!("[\"c\",{ci},0,[0]]"));
+                    }
+                    if c.contains(';') { break; }
+                }
+                parts.extend(calls_j);
+                parts.push("0".to_string());
+                push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", parts.join(",")));
+            }
+        }
+
+        // A2: `$this->prop = function (` symbol extraction
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("$this->") {
+                if let Some((lhs, rhs)) = rest.split_once('=') {
+                    let name = lhs.trim();
+                    if (rhs.contains("function (") || rhs.contains("function(") || rhs.contains("fn (") || rhs.contains("fn("))
+                        && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let exists = self.facts.symbols.iter().any(|s| s.name == name && s.line.abs_diff(lno) <= 1);
+                        if !exists {
+                            self.facts.symbols.push(Symbol {
+                                key: format!("{name}@{lno}"),
+                                name: name.to_string(),
+                                owner: String::new(),
+                                kind: 1,
+                                line: lno,
+                                end_line: lno,
+                                ..Symbol::default()
+                            });
+                        }
