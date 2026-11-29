@@ -1786,6 +1786,34 @@ return verdict(Some("var"), detail, accepted);
     // value string was parsed once per enclosing comparison and the derivation
     // was 60% of the guard's time.
     let mut shapes: std::collections::HashMap<String, Vec<(u8, Shape)>> = std::collections::HashMap::new();
+    // The partner, the nested rows and the twins below were each a scan of
+    // every CST symbol, with a name built per row, once per lexer symbol: a file
+    // of 4,000 small functions spent 19 s here. The tables are built once and
+    // keep file order, so each lookup returns what its scan returned.
+    let leaf_of = |row: &crate::facts::Symbol| paired_name(row).rsplit('.').next().unwrap_or("").to_string();
+    let mut by_pair: std::collections::HashMap<(String, u8), Vec<usize>> = std::collections::HashMap::new();
+    let mut by_leaf: std::collections::HashMap<(u8, String), Vec<usize>> = std::collections::HashMap::new();
+    // Rows a nested pool can take: anonymous ones by line, and named ones by
+    // their whole name and by every prefix that ends before an `@`.
+    let mut anonymous: Vec<usize> = Vec::new();
+    let mut odd_spans: Vec<usize> = Vec::new();
+    let mut by_prefix: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (at, row) in deep.symbols.iter().enumerate() {
+        by_pair.entry((paired_name(row), row.kind)).or_default().push(at);
+        by_leaf.entry((row.kind, leaf_of(row))).or_default().push(at);
+        if row.name.starts_with("<anonymous>@") {
+            if row.end_line < row.line {
+                odd_spans.push(at);
+            } else {
+                anonymous.push(at);
+            }
+        }
+        by_prefix.entry(row.name.as_str()).or_default().push(at);
+        for (cut, _) in row.name.match_indices('@') {
+            by_prefix.entry(&row.name[..cut]).or_default().push(at);
+        }
+    }
+    anonymous.sort_by_key(|&at| (deep.symbols[at].line, at));
     for symbol in &lexer.symbols {
         if symbol.kind != KIND_MODULE {
             if macro_lines
@@ -1809,18 +1837,12 @@ return verdict(Some("var"), detail, accepted);
             // owner decides which one is the same symbol. Without it a class's
             // events were compared against another class's and the file was
             // blamed for an event that was in the record.
-            deep.symbols
-                .iter()
-                .find(|row| {
-                    paired_name(row) == paired_name(symbol)
-                        && row.kind == symbol.kind
-                        && (row.line as i64 - symbol.line as i64).abs() <= 2
-                })
-                .or_else(|| {
-                    deep.symbols.iter().find(|row| {
-                        paired_name(row) == paired_name(symbol) && row.kind == symbol.kind
-                    })
-                })
+            by_pair.get(&(paired_name(symbol), symbol.kind)).and_then(|rows| {
+                rows.iter()
+                    .map(|&at| &deep.symbols[at])
+                    .find(|row| (row.line as i64 - symbol.line as i64).abs() <= 2)
+                    .or_else(|| rows.first().map(|&at| &deep.symbols[at]))
+            })
         };
         let Some(paired) = paired else { continue };
         // The lexer does not open a symbol for `const fn` or for a closure, so a
@@ -1838,8 +1860,17 @@ return verdict(Some("var"), detail, accepted);
         let nested: Vec<crate::facts::Symbol> = if symbol.kind == KIND_MODULE {
             Vec::new()
         } else {
-            deep.symbols
+            let mut candidates: Vec<usize> = odd_spans.clone();
+            let from = anonymous.partition_point(|&at| deep.symbols[at].line < paired.line);
+            candidates.extend(anonymous[from..].iter().copied().take_while(|&at| deep.symbols[at].line <= paired.end_line));
+            if let Some(rows) = by_prefix.get(paired.name.as_str()) {
+                candidates.extend(rows.iter().copied());
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            candidates
                 .iter()
+                .map(|&at| &deep.symbols[at])
                 .filter(|row| {
                     // A named function expression gets its own symbol with the
                     // enclosing name and its own line (`exports.default =
@@ -1870,9 +1901,9 @@ return verdict(Some("var"), detail, accepted);
         // when the names are unique.
         let mut pool: Vec<crate::facts::Symbol> = nested;
         if symbol.kind != KIND_MODULE {
-            let leaf_of = |row: &crate::facts::Symbol| paired_name(row).rsplit('.').next().unwrap_or("").to_string();
-            for row in &deep.symbols {
-                if row.kind == paired.kind && row.key != paired.key && leaf_of(row) == leaf_of(paired) {
+            for &at in by_leaf.get(&(paired.kind, leaf_of(paired))).map_or(&[][..], Vec::as_slice) {
+                let row = &deep.symbols[at];
+                if row.key != paired.key {
                     pool.push(row.clone());
                 }
             }
