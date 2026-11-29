@@ -1026,6 +1026,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_pascal_r43();
         walker.augment_pascal_r49b();
         walker.augment_pascal_lane3_control();
+        walker.augment_pascal_lane3_control_v2();
     }
     if lang == Lang::CSharp {
         walker.augment_csharp_r30();
