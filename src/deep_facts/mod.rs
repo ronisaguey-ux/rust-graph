@@ -1665,7 +1665,13 @@ impl<'a> Walker<'a> {
                 //    - If renamed fields `field: var` appear inside `{...}`, emit `event a` with first field name as target.
                 if trimmed.starts_with(b"let ") && trimmed.contains(&b'{') && trimmed.contains(&b'=') {
                     if let (Some(lb), Some(eq_p)) = (trimmed.iter().position(|&b| b == b'{'), trimmed.iter().rposition(|&b| b == b'=')) {
-                        if eq_p > lb && !matches!(trimmed[eq_p - 1], b'=' | b'!' | b'<' | b'>') {
+                        // `let var = format!("!!{name}!!", name = x);`: an `=`
+                        // before the brace puts the brace in the value, not in
+                        // the pattern. Read as a destructuring, the text up to
+                        // the brace became a path atom (`var = format!("!!`)
+                        // written into the event unescaped, and the record
+                        // `build --stdout` printed was not JSON.
+                        if eq_p > lb && !matches!(trimmed[eq_p - 1], b'=' | b'!' | b'<' | b'>') && !trimmed[4..lb].contains(&b'=') {
                             let path_str = String::from_utf8_lossy(&trimmed[4..lb]).trim().replace("::", ".");
                             let rhs = &trimmed[eq_p + 1..];
                             let mut parts: Vec<String> = Vec::new();
