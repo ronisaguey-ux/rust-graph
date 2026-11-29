@@ -49918,3 +49918,43 @@ impl<'a> Walker<'a> {
                 let owner = find_owner(&self.facts.symbols, lno);
                 let ids = extract_java_idents(tr);
                 emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod accessor_name_tests {
+    use super::*;
+    use crate::deep_integration::{self, Lang};
+
+    /// `get` and `set` are the words a grammar uses for accessors, so a
+    /// function that carries one as its own name arrives with that anonymous
+    /// token instead of an `identifier`, and the walk named nothing: the lexer
+    /// had `set` and the CST had `<anonymous>`, which is a fallback on every
+    /// `module.exports` helper called `set` in the wild.
+    #[test]
+    fn a_function_named_set_or_get_still_has_a_name() {
+        for (source, expected) in [
+            ("function set(a, b) { return a; }", "set"),
+            ("function get(a) { return a; }", "get"),
+            ("function setter(a) { return a; }", "setter"),
+            ("return function async(_x) {};", "async"),
+        ] {
+            let tree = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a tree");
+            let facts = extract(source.as_bytes(), &tree, Lang::JavaScript);
+            let names: Vec<&str> = facts.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+            assert!(names.contains(&expected), "{source} named {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_bound_function_expression_takes_the_declarator_name() {
+        let source = "const noopfn = function() {\n    ;\n}.bind();\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::JavaScript);
+        let names: Vec<&str> = facts.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert!(names.contains(&"noopfn"), "{source} named {names:?}");
+        assert!(!names.iter().any(|name| name.starts_with("<anonymous>")), "{source} named {names:?}");
+    }
+}
