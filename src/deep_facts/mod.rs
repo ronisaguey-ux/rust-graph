@@ -48638,3 +48638,323 @@ impl<'a> Walker<'a> {
                     let owner = find_owner(&self.facts.symbols, lno);
                     add_call(&mut self.facts.symbols, owner, fn_name, lno);
                 }
+            }
+        }
+
+        // A19: load / loadfile / dofile
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["loadfile", "dofile", "loadstring"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A20: select vararg calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            if clean.contains("select(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "select", lno);
+            }
+        }
+
+        // A21: tonumber / tostring / type
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["tonumber", "tostring"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A22: os.* and io.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for (pfx, fn_name) in [("os.", "execute"), ("os.", "getenv"), ("os.", "clock"), ("io.", "open"), ("io.", "popen")] {
+                if clean.contains(&format!("{pfx}{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A23: LuaJIT ffi.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["cdef", "typeof", "new", "cast", "string", "copy"] {
+                if clean.contains(&format!("ffi.{fn_name}")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A24: bit32.* / bit.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["band", "bor", "bxor", "bnot", "lshift", "rshift"] {
+                if clean.contains(&format!("bit32.{fn_name}(")) || clean.contains(&format!("bit.{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A25: ngx.* OpenResty calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["log", "say", "exit", "now", "re"] {
+                if clean.contains(&format!("ngx.{fn_name}")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+    }
+}
+
+
+impl<'a> Walker<'a> {
+    fn augment_nim_r40(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let append_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let strip_nim_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && b[i] == b'#' { return s[..i].to_string(); }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_nim_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let has_call = |syms: &[Symbol], owner: usize, name: &str, lno: u32| -> bool {
+            syms[owner].calls.iter().any(|c| {
+                let leaf = c.path.rsplit(|ch| ch == '.' || ch == ':').next().unwrap_or(&c.path);
+                leaf == name && c.line.abs_diff(lno) <= 1
+            })
+        };
+        let add_call = |syms: &mut [Symbol], owner: usize, name: &str, lno: u32| {
+            if !name.is_empty() && !has_call(syms, owner, name, lno) {
+                syms[owner].calls.push(Call { path: name.to_string(), line: lno });
+            }
+        };
+        let add_import = |imps: &mut Vec<Import>, lno: u32, module: &str, name: &str, alias: &str| {
+            if !imps.iter().any(|im| im.module == module && im.name == name && im.alias == alias) {
+                imps.push(Import {
+                    line: lno,
+                    module: module.to_string(),
+                    name: name.to_string(),
+                    alias: alias.to_string(),
+                    kind: 0,
+                });
+            }
+        };
+        let emit_ev = |syms: &mut [Symbol], owner: usize, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
+            if idents.is_empty() { return; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in idents {
+                if seen.insert(id.as_str()) {
+                    parts.push(format!("[\"n\",\"{id}\"]"));
+                }
+            }
+            let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+            let ev = format!("{{\"k\":\"{kind}\",\"l\":{lno},\"t\":[{}],\"v\":[\"m\",[{}]]}}", t_json.join(","), parts.join(","));
+            append_ev(&mut syms[owner].events, &ev);
+        };
+        let _ = (&extract_nim_idents, &emit_ev, &add_call, &add_import, &strip_nim_comment, &find_owner, &lines_v);
+
+        // A1: import std/mod and import std/[a, b]
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("import ") {
+                if let Some(sub) = rest.strip_prefix("std/") {
+                    let sub = sub.trim();
+                    if sub.starts_with('[') {
+                        let inner = sub.trim_start_matches('[').split(']').next().unwrap_or("");
+                        for m in inner.split(',') {
+                            let m = m.trim().split_whitespace().next().unwrap_or("");
+                            if !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                add_import(&mut self.facts.imports, lno, &format!("std.{m}"), "", m);
+                            }
+                        }
+                    } else {
+                        for part in sub.split(',') {
+                            let m = part.trim().split_whitespace().next().unwrap_or("");
+                            if !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                add_import(&mut self.facts.imports, lno, &format!("std.{m}"), "", m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A2: import ".." / [...]
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("import ") && (tr.contains("\"..\"") || tr.contains("../")) {
+                add_import(&mut self.facts.imports, lno, "..", "", "..");
+            }
+        }
+
+        // A3: from pkg/mod import ...
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("from ") {
+                if let Some(imp_pos) = rest.find(" import ") {
+                    let mod_path = rest[..imp_pos].trim().replace('/', ".");
+                    let syms = &rest[imp_pos + 8..];
+                    for sym in syms.split(',') {
+                        let s = sym.trim().split_whitespace().next().unwrap_or("");
+                        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            add_import(&mut self.facts.imports, lno, &mod_path, s, s);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A4: multiline writeFile(...) expressions
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("writeFile(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "writeFile", lno);
+                let mut ids: Vec<String> = Vec::new();
+                for k in idx..lines_v.len().min(idx + 8) {
+                    let c = strip_nim_comment(lines_v[k]);
+                    ids.extend(extract_nim_idents(&c));
+                }
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A5: command-syntax calls with r"..." raw strings
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            if clean.contains(" r\"") || clean.contains(",r\"") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_nim_idents(&clean);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A6: named keyword arguments inside calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains('(') && tr.contains(" = ") && !tr.starts_with("proc ") && !tr.starts_with("func ") && !tr.starts_with("let ") && !tr.starts_with("var ") && !tr.starts_with("const ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_nim_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A7: multiline @[(...) sequence-of-tuples calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            if clean.contains("@[(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let mut ids: Vec<String> = Vec::new();
+                for k in idx..lines_v.len().min(idx + 6) {
+                    let c = strip_nim_comment(lines_v[k]);
+                    ids.extend(extract_nim_idents(&c));
+                    if c.contains("])") { break; }
+                }
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A8: when compile-time conditionals
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("when ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                if tr.contains("defined(") { add_call(&mut self.facts.symbols, owner, "defined", lno); }
+                if tr.contains("declared(") { add_call(&mut self.facts.symbols, owner, "declared", lno); }
+            }
+        }
+
+        // A9: template / macro declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("template ") || tr.starts_with("macro ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_nim_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A10: iterator / converter declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("iterator ") || tr.starts_with("converter ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_nim_idents(tr);
