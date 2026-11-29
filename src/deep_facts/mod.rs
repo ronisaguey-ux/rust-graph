@@ -48619,6 +48619,103 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+
+        // A18: debug.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["getinfo", "getlocal", "setlocal", "getupvalue", "setupvalue", "sethook", "traceback"] {
+                if clean.contains(&format!("debug.{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A19: load / loadfile / dofile
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["loadfile", "dofile", "loadstring"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A20: select vararg calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            if clean.contains("select(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "select", lno);
+            }
+        }
+
+        // A21: tonumber / tostring / type
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["tonumber", "tostring"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A22: os.* and io.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for (pfx, fn_name) in [("os.", "execute"), ("os.", "getenv"), ("os.", "clock"), ("io.", "open"), ("io.", "popen")] {
+                if clean.contains(&format!("{pfx}{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A23: LuaJIT ffi.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["cdef", "typeof", "new", "cast", "string", "copy"] {
+                if clean.contains(&format!("ffi.{fn_name}")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A24: bit32.* / bit.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["band", "bor", "bxor", "bnot", "lshift", "rshift"] {
+                if clean.contains(&format!("bit32.{fn_name}(")) || clean.contains(&format!("bit.{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A25: ngx.* OpenResty calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["log", "say", "exit", "now", "re"] {
+                if clean.contains(&format!("ngx.{fn_name}")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod accessor_name_tests {
     use super::*;
