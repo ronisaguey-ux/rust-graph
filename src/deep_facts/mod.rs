@@ -928,6 +928,15 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Dart {
         walker.augment_dart_r38();
     }
+    if lang == Lang::Shell {
+        walker.augment_bash_r39();
+    }
+    if lang == Lang::Solidity {
+        walker.augment_solidity_r39();
+    }
+    if lang == Lang::Lua {
+        walker.augment_lua_r39();
+    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
     }
