@@ -406,8 +406,9 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Fix 2: Read calls, single-line string escapes, and `^=`/`self` receiver chains
-    /// inside Pascal semicolon-delimited control statements (`if`/`else`/`while`/`with`/`for`).
+    /// Fix 2: Read all non-definition/non-uses semicolon-delimited Pascal statements
+    /// (`const`/`type`/`var`/`implementation`/`finally`, control headers, and `^.field :=`),
+    /// matching `Parser::pascal_statement` in `src/parser.rs`.
     pub(super) fn augment_pascal_lane3_control_v2(&mut self) {
         if self.facts.symbols.is_empty() { return; }
         let tokens = pas_lex_tokens_v2(self.orig_src);
@@ -430,7 +431,7 @@ impl<'a> Walker<'a> {
                 start += 1;
             }
             let s = &stmt[start..];
-            if s.is_empty() || !(s[0].kind == PasKind::Ident && matches!(s[0].text.as_str(), "if" | "else" | "while" | "with" | "for")) {
+            if s.is_empty() || (s[0].kind == PasKind::Ident && s[0].text == "uses") {
                 continue;
             }
             pas_emit_stmt_events(s, &sym_spans, &safe_call_idx, &mut extra_events);
@@ -638,18 +639,15 @@ fn pas_emit_stmt_events(
     }
     if let Some(eq) = pas_top_level_assign_v2(s) {
         let names = pas_unpack_targets(&s[..eq]).unwrap_or_else(|| pas_target_path(&s[..eq]).into_iter().collect());
-        if names.is_empty() {
-            for &tsi in &target_syms {
-                extra_events[tsi].push(format!("[\"x\",{ln32},{},0]", pas_build_value_json_v2(s, safe_call_idx[tsi])));
-            }
-        } else {
-            for &tsi in &target_syms {
-                let val_json = pas_build_value_json_v2(s, safe_call_idx[tsi]);
+        for &tsi in &target_syms {
+            let val_json = pas_build_value_json_v2(s, safe_call_idx[tsi]);
+            if !names.is_empty() {
                 let mut ev = format!("[\"a\",{ln32},[");
                 for (ni, nm) in names.iter().enumerate() { if ni > 0 { ev.push(','); } push_string(&mut ev, nm); }
                 ev.push_str("],"); ev.push_str(&val_json); ev.push_str(",0]");
                 extra_events[tsi].push(ev);
             }
+            extra_events[tsi].push(format!("[\"x\",{ln32},{val_json},0]"));
         }
     } else {
         for &tsi in &target_syms {
