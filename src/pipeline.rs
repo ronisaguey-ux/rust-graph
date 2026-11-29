@@ -1814,6 +1814,25 @@ return verdict(Some("var"), detail, accepted);
         }
     }
     anonymous.sort_by_key(|&at| (deep.symbols[at].line, at));
+    let mut max_want_line = 0u32;
+    for sym in &lexer.symbols {
+        for ev in raw_events(&sym.events) {
+            if matches!(ev.tag, b'a' | b'r' | b'x') && ev.line > max_want_line {
+                max_want_line = ev.line;
+            }
+        }
+    }
+    let mut active_lines = vec![false; (max_want_line as usize).saturating_add(3)];
+    for sym in &lexer.symbols {
+        for ev in raw_events(&sym.events) {
+            if matches!(ev.tag, b'a' | b'r' | b'x') {
+                let l = ev.line as usize;
+                active_lines[l.saturating_sub(1)] = true;
+                active_lines[l] = true;
+                active_lines[l + 1] = true;
+            }
+        }
+    }
     for symbol in &lexer.symbols {
         if symbol.kind != KIND_MODULE {
             if macro_lines
@@ -1910,7 +1929,7 @@ return verdict(Some("var"), detail, accepted);
         }
         let extra: &[crate::facts::Symbol] = if symbol.kind == KIND_MODULE { &deep.symbols } else { &pool };
         phase!(4);
-        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes);
+        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes, &active_lines);
         if let Some(first) = details.first() {
             // `RG_LOSSES=1` prints every loss of the symbol, not just the one the
             // fallback names, so a corpus sweep can be grouped by construct
@@ -1944,6 +1963,7 @@ fn uncovered(
     macro_lines: &[bool],
     extra: &[crate::facts::Symbol],
     shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>,
+    active_lines: &[bool],
 ) -> Vec<String> {
     let mut at = std::time::Instant::now();
     let on = std::env::var_os("RG_PHASE").is_some();
@@ -2022,29 +2042,49 @@ fn uncovered(
     if wanted.is_empty() {
         return Vec::new();
     }
-    let rows_of = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>| {
-        shapes.get(&symbol.key).cloned().unwrap_or_else(|| {
+    let debug_guard = std::env::var_os("RG_GUARD_DEBUG").is_some();
+    let mut want_near: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(wanted.len() * 3);
+    for &(_, ref sh) in &wanted {
+        want_near.insert(sh.line.saturating_sub(1));
+        want_near.insert(sh.line);
+        want_near.insert(sh.line.saturating_add(1));
+    }
+    let ensure_rows = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>| {
+        if !shapes.contains_key(&symbol.key) {
             let rows: Vec<(u8, Shape)> = raw_events(&symbol.events)
                 .into_iter()
-                .filter(|event| matches!(event.tag, b'a' | b'r' | b'x'))
+                .filter(|event| {
+                    matches!(event.tag, b'a' | b'r' | b'x')
+                        && (debug_guard || active_lines.get(event.line as usize).copied().unwrap_or(false))
+                })
                 .map(|event| {
                     let mut none = Accepted::default();
                     (event.tag, shape_event(event.tag, event.line, event.payload, &symbol.calls, &mut none, lines, macro_lines))
                 })
                 .collect();
-            shapes.insert(symbol.key.clone(), rows.clone());
-            rows
-        })
+            shapes.insert(symbol.key.clone(), rows);
+        }
     };
-    let mut found: Vec<(u8, Shape)> = rows_of(paired, shapes);
+    ensure_rows(paired, shapes);
+    let mut found: Vec<(u8, Shape)> = shapes[&paired.key]
+        .iter()
+        .filter(|row| debug_guard || want_near.contains(&row.1.line))
+        .cloned()
+        .collect();
     for other in extra.iter().filter(|row| row.key != paired.key) {
-        found.extend(rows_of(other, shapes));
+        ensure_rows(other, shapes);
+        found.extend(
+            shapes[&other.key]
+                .iter()
+                .filter(|row| debug_guard || want_near.contains(&row.1.line))
+                .cloned(),
+        );
     }
     // The exact matches are taken first, all of them, before any statement is
     // re-read as an artefact. Pairing greedily one want at a time let a
     // resembling event on the next line consume the row a later want needed,
     // and the file was blamed for an event that was in the record all along.
-    if std::env::var("RG_GUARD_DEBUG").is_ok() {
+    if debug_guard {
         eprintln!("[rgdebug] built found rows={} wanted={}", found.len(), wanted.len());
         for row in &found {
             eprintln!("[rgdebug]   found {} line {} targets {} value {}", row.0 as char, row.1.line, row.1.targets, row.1.value);
@@ -2068,10 +2108,8 @@ fn uncovered(
     // index makes each lookup the rows on one line.
     let mut used = vec![false; found.len()];
     let mut by_line: std::collections::HashMap<(u8, u32), Vec<usize>> = std::collections::HashMap::new();
-    let mut by_tag: std::collections::HashMap<u8, Vec<usize>> = std::collections::HashMap::new();
     for (at, row) in found.iter().enumerate() {
         by_line.entry((row.0, row.1.line)).or_default().push(at);
-        by_tag.entry(row.0).or_default().push(at);
     }
     let lines_near = |line: u32| [line.saturating_sub(1), line, line + 1];
     /// The lowest-index unused row among the candidates that `accept` takes.
@@ -2161,11 +2199,7 @@ fn uncovered(
                 pick(found.as_slice(), &used, targets.iter(), |row| a_row_covers(&row.1, &want.1, lines, &lexer.tag))
             })
             .flatten()
-            .or_else(|| pick(found.as_slice(), &used, near.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok()))
-            .or_else(|| {
-                let same_tag = by_tag.get(&want.0).map(|rows| rows.as_slice()).unwrap_or(&[]);
-                pick(found.as_slice(), &used, same_tag.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok())
-            });
+            .or_else(|| pick(found.as_slice(), &used, near.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok()));
         match exact {
             Some(at) => used[at] = true,
             None => leftover.push(want),
@@ -3802,30 +3836,60 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
     atoms(&lexer.value, &mut wanted);
     atoms(&deep.value, &mut found);
     let mut missing: Vec<&String> = Vec::new();
-    for name in wanted.iter().filter(|atom| atom.starts_with("n:") || atom.starts_with("k:")) {
-        // A path and its prefix name the same thing to a reader: the lexer
-        // writes `rw` where the CST wrote `rw.Header` (or the reverse) when a
-        // call sits in a receiver chain, and neither reading lost a fact.
-        // A path and its prefix name the same thing to a reader (`rw` against
-        // `rw.Header`), but that tolerance must not run before exactness: the
-        // name `Class` would otherwise consume `Class.Node` and leave the real
-        // `Class.Node` wants with nothing, which is how a pair of identical
-        // values was reported as a missing name.
-        let prefix_same = |row: &&String| {
-            row.starts_with("n:") && name.starts_with("n:") && {
-                let (row, name) = (&row[2..], &name[2..]);
-                !row.is_empty() && !name.is_empty()
-                    && (row.starts_with(&format!("{name}.")) || name.starts_with(&format!("{row}.")))
+    if found.len() > 32 && !found.iter().any(|r| r.ends_with('.')) {
+        let mut exact_set: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(found.len());
+        let mut prefix_set: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(found.len());
+        for row in &found {
+            exact_set.insert(row.as_str());
+            if row.starts_with("n:") && row.len() > 2 {
+                for (i, b) in row.as_bytes()[2..].iter().enumerate() {
+                    if *b == b'.' && i > 0 {
+                        prefix_set.insert(&row[..2 + i]);
+                    }
+                }
             }
-        };
-        // A name is a fact, not a count. `{[States.A]: [States.B], [States.B]:
-        // [States.A]}` repeats States.B three times in the lexer's nested pairs
-        // while the CST flattens the object literal and lists each distinct name
-        // once, so consuming found atoms one by one reported every repeat after
-        // the first as lost (35 js files). Membership is what both readers
-        // promise; a duplicate carries no second fact.
-        if !found.iter().any(|row| row.as_str() == name.as_str() || prefix_same(&row)) {
+        }
+        for name in wanted.iter().filter(|atom| atom.starts_with("n:") || atom.starts_with("k:")) {
+            if exact_set.contains(name.as_str()) {
+                continue;
+            }
+            if name.starts_with("n:") && name.len() > 2 && !name.ends_with('.') {
+                if prefix_set.contains(name.as_str()) {
+                    continue;
+                }
+                let matched_prefix = name.as_bytes()[2..]
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| *b == b'.' && i > 0 && exact_set.contains(&name[..2 + i]));
+                if matched_prefix {
+                    continue;
+                }
+            } else if name.ends_with('.') {
+                let prefix_same = |row: &&String| {
+                    row.starts_with("n:") && name.starts_with("n:") && {
+                        let (row, name) = (&row[2..], &name[2..]);
+                        !row.is_empty() && !name.is_empty()
+                            && (row.starts_with(&format!("{name}.")) || name.starts_with(&format!("{row}.")))
+                    }
+                };
+                if found.iter().any(|row| prefix_same(&row)) {
+                    continue;
+                }
+            }
             missing.push(name);
+        }
+    } else {
+        for name in wanted.iter().filter(|atom| atom.starts_with("n:") || atom.starts_with("k:")) {
+            let prefix_same = |row: &&String| {
+                row.starts_with("n:") && name.starts_with("n:") && {
+                    let (row, name) = (&row[2..], &name[2..]);
+                    !row.is_empty() && !name.is_empty()
+                        && (row.starts_with(&format!("{name}.")) || name.starts_with(&format!("{row}.")))
+                }
+            };
+            if !found.iter().any(|row| row.as_str() == name.as_str() || prefix_same(&row)) {
+                missing.push(name);
+            }
         }
     }
     if !missing.is_empty() {
