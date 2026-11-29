@@ -3042,6 +3042,17 @@ impl<'a> Walker<'a> {
                     match self.kind(child) {
                         "identifier" | "member_expression" | "attribute" | "name" => Some(self.path_of(child)),
                         "qualified_name" => Some(self.text_string(child)),
+                        // The C++ grammar spells the constructed type
+                        // `plain_type_name` (`new EwxCursor(x)`, `new T<int>(x)`) or
+                        // `scoped_type_name` (`new ns::T(x)`); the class is its last
+                        // identifier. Unread, every plain assignment of a `new` lost
+                        // the binding the lexer makes (8 cpp corpus45-large files).
+                        "plain_type_name" | "scoped_type_name" if self.facts.tag == "CPP" => self
+                            .children(child)
+                            .into_iter()
+                            .filter(|&part| self.kind(part) == "identifier")
+                            .last()
+                            .map(|part| self.text_string(part)),
                         _ => None,
                     }
                 })?

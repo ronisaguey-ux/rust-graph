@@ -22332,10 +22332,14 @@ impl<'a> Walker<'a> {
             let mut max_cur = (ln + if is_spec_macro { 600 } else if any_open { 500 } else { 12 }).min(n_lines);
             let mut cur = ln + 1;
             let vals_cap = if is_spec_macro || any_open { 4000 } else { 400 };
+            // A line ending in `,` has not ended its statement: `A = 1 << 0,` in an
+            // `NS_OPTIONS` body runs to the closing brace in the lexer, however
+            // many (comment-only, so blank here) lines the enumerators span.
+            let mut comma_open = tr.ends_with(',');
             while cur <= max_cur && vals.len() < vals_cap {
                 let nc = clean_lines[cur - 1].trim();
                 if nc.is_empty() {
-                    if any_open || cur <= ln + 12 { cur += 1; continue; }
+                    if any_open || comma_open || cur <= ln + 12 { cur += 1; continue; }
                     break;
                 }
                 for t in &per_line_toks[cur] {
@@ -22347,6 +22351,8 @@ impl<'a> Walker<'a> {
                 dp += cdp; db += cdb; dc += cdc;
                 any_open = dp > 0 || db > 0 || dc > 0;
                 if any_open { max_cur = (ln + 500).min(n_lines); }
+                comma_open = nc.ends_with(',');
+                if comma_open { max_cur = max_cur.max((cur + 12).min(n_lines)); }
                 cur += 1;
             }
             for _ in 0..8 { vals.push(r#"["c",0,0,[0]]"#.to_string()); }
