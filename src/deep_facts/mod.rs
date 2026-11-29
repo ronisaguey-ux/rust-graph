@@ -892,6 +892,15 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Nim {
         walker.augment_nim();
     }
+    if lang == Lang::Lua {
+        walker.augment_lua_r34();
+    }
+    if lang == Lang::Nim {
+        walker.augment_nim_r34();
+    }
+    if lang == Lang::Clojure {
+        walker.augment_clojure_r34();
+    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
     }
