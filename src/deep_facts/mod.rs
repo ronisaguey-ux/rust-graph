@@ -18740,6 +18740,10 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Which spans hold each line, read once for both passes below: scanning
+        // every span that opened before the line, per line, was O(lines x
+        // symbols) (16,000 functions: 8.7 s for --deep).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -18802,19 +18806,11 @@ impl<'a> Walker<'a> {
             per_line_code[ln] = code.to_string();
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -18939,19 +18935,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -53383,7 +53371,40 @@ impl<'a> Walker<'a> {
         }
         self.facts.symbols.extend(new_syms);
     }
+}
 
+/// For each line `1..=n_lines` of a file, over `spans` = (start, end, symbol)
+/// sorted by start: the last span in that order that opened at or before the
+/// line and has not ended (0 when none), the same among symbols below
+/// `orig_n_syms`, and the last span that opened at or before the line. What a
+/// per-line scan of every opened span answers, in one pass: lines only grow,
+/// so a span that has ended is ended for every later line, and the last open
+/// span is the top of a stack once the ended ones above it are popped.
+fn span_owners(spans: &[(u32, u32, usize)], n_lines: usize, orig_n_syms: usize) -> Vec<(usize, usize, Option<usize>)> {
+    let mut out = vec![(0usize, 0usize, None); n_lines + 1];
+    let mut next = 0usize;
+    let mut open: Vec<usize> = Vec::new();
+    let mut open_orig: Vec<usize> = Vec::new();
+    for (ln, slot) in out.iter_mut().enumerate().skip(1) {
+        let line = ln as u32;
+        while next < spans.len() && spans[next].0 <= line {
+            open.push(next);
+            if spans[next].2 < orig_n_syms {
+                open_orig.push(next);
+            }
+            next += 1;
+        }
+        for stack in [&mut open, &mut open_orig] {
+            while stack.last().is_some_and(|&at| spans[at].1 < line) {
+                stack.pop();
+            }
+        }
+        let inner = open.last().map_or(0, |&at| spans[at].2);
+        let inner_orig = open_orig.last().map_or(0, |&at| spans[at].2);
+        let last = next.checked_sub(1).map(|at| spans[at].2);
+        *slot = (inner, inner_orig, last);
+    }
+    out
 }
 
 impl<'a> Walker<'a> {
