@@ -6089,8 +6089,10 @@ impl<'a> Parser<'a> {
         if names.len() < 2 {
             return None;
         }
-        let joined = names.iter().map(|name| format!("n:{name}")).collect::<Vec<_>>().join(",");
-        Some(format!("m:[{joined}]"))
+        // Written in the record's JSON form, like every other value: the guard's
+        // shorthand (`m:[n:get,n:throws]`) here made the whole graph invalid JSON.
+        let joined = names.iter().map(|name| format!("[\"n\",{name:?}]")).collect::<Vec<_>>().join(",");
+        Some(format!("[\"m\",[{joined}]]"))
     }
 
     fn swift_declares_only(&self, stmt: &[Token]) -> bool {
