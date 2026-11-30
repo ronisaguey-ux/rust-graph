@@ -946,6 +946,9 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Java {
         walker.augment_java_r40();
     }
+    if lang == Lang::CSharp {
+        walker.augment_csharp_r41();
+    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
     }
@@ -49918,6 +49921,127 @@ impl<'a> Walker<'a> {
                 let owner = find_owner(&self.facts.symbols, lno);
                 let ids = extract_java_idents(tr);
                 emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+    }
+}
+
+
+impl<'a> Walker<'a> {
+    fn augment_csharp_r41(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let append_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let strip_cs_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_cs_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let has_call = |syms: &[Symbol], owner: usize, name: &str, lno: u32| -> bool {
+            syms[owner].calls.iter().any(|c| {
+                let leaf = c.path.rsplit(|ch| ch == '.' || ch == ':').next().unwrap_or(&c.path);
+                leaf == name && c.line.abs_diff(lno) <= 1
+            })
+        };
+        let add_call = |syms: &mut [Symbol], owner: usize, name: &str, lno: u32| {
+            if !name.is_empty() && !has_call(syms, owner, name, lno) {
+                syms[owner].calls.push(Call { path: name.to_string(), line: lno });
+            }
+        };
+        let add_var = |vars: &mut Vec<(String, String)>, k: &str, ty: &str| {
+            if !k.is_empty() && !ty.is_empty() && !vars.iter().any(|(a, b)| a == k && b == ty) {
+                vars.push((k.to_string(), ty.to_string()));
+            }
+        };
+        let emit_ev = |syms: &mut [Symbol], owner: usize, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
+            if idents.is_empty() { return; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in idents {
+                if seen.insert(id.as_str()) {
+                    parts.push(format!("[\"n\",\"{id}\"]"));
+                }
+            }
+            let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+            let ev = format!("{{\"k\":\"{kind}\",\"l\":{lno},\"t\":[{}],\"v\":[\"m\",[{}]]}}", t_json.join(","), parts.join(","));
+            append_ev(&mut syms[owner].events, &ev);
+        };
+        let _ = (&extract_cs_idents, &emit_ev, &add_call, &add_var, &strip_cs_comment, &find_owner, &lines_v);
+
+        // A1: LINQ select (...) projection calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_cs_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("select ") && tr.contains('(') {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "select", lno);
+            }
+        }
+
+        // A3: explicit Type var = new Type(...)
+        for raw_line in &lines_v {
+            let clean = strip_cs_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(pos) = tr.find(" = new ") {
+                let lhs = tr[..pos].trim();
+                let toks: Vec<&str> = lhs.split_whitespace().collect();
+                if toks.len() >= 2 {
+                    let ty = toks[toks.len() - 2];
+                    let var = toks[toks.len() - 1];
+                    if !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase()
+                        && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        add_var(&mut self.facts.vars, var, ty);
+                    }
+                }
             }
         }
     }
