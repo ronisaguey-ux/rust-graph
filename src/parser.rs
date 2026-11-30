@@ -2413,7 +2413,9 @@ impl<'a> Parser<'a> {
                     self.control_condition(&stmt);
                 }
                 self.event("[\"j\"]");
-                self.pop_frame();
+                if self.frames.len() > 1 {
+                    self.pop_frame();
+                }
             }
             let head = self.lambda_head(&stmt);
             let brackets = std::mem::take(&mut self.brackets);
@@ -2911,7 +2913,9 @@ impl<'a> Parser<'a> {
 
     /// After a closed branch: an arm word reopens it, anything else ends it.
     fn settle_branch(&mut self, next: Option<&Token>) {
-        let is_arm = next.is_some_and(|token| token.kind == Kind::Ident && ARMS.contains(&self.text(token).as_str()));
+        let arm_word = next.filter(|token| token.kind == Kind::Ident).map(|token| self.text(token));
+        let is_arm = arm_word.as_deref().is_some_and(|w| ARMS.contains(&w));
+        let is_switch_arm = matches!(arm_word.as_deref(), Some("case" | "when"));
         // An arm continues the branch it names, and that branch is the one that
         // opened at or outside the arm's column. A closed `if` sitting deeper
         // than the `case` that follows it is not that branch: `case a:` whose
@@ -2922,12 +2926,15 @@ impl<'a> Parser<'a> {
         // (http2.go, trace.go, transport.go: 20 rows of "no event on a line
         // both readers can mean"). Popping it here writes the branch-close the
         // if's own `}` owed and leaves the arm to the switch above it. Only a
-        // branch whose `}` was just read is closed: an open frame deeper than
-        // the arm is the arm's own body, and popping it unbalanced the stack.
+        // switch arm (`case`/`when`) with an outer `Control` frame beneath can
+        // step out of a closed `if`; `else`/`catch`/`finally` always belong to
+        // the block whose `}` immediately precedes them, even when tabs mix
+        // with spaces or minified lines wrap before `else`.
         while self.closed_branch
-            && is_arm
-            && self.frames.len() > 1
+            && is_switch_arm
+            && self.frames.len() >= 3
             && self.top().kind == FrameKind::Control
+            && self.frames[self.frames.len() - 2].kind == FrameKind::Control
             && next.is_some_and(|token| token.col < self.top().col)
         {
             self.event("[\"j\"]");
@@ -2938,6 +2945,9 @@ impl<'a> Parser<'a> {
             return;
         }
         self.closed_branch = false;
+        if self.frames.len() <= 1 || self.top().kind != FrameKind::Control {
+            return;
+        }
         if is_arm {
             self.event("[\"e\"]");
             self.rearmed = true;
@@ -3296,7 +3306,9 @@ impl<'a> Parser<'a> {
             self.final_arm(&stmt[..1]);
             self.brace_statement(&stmt[1..]);
             self.event("[\"j\"]");
-            self.pop_frame();
+            if self.frames.len() > 1 {
+                self.pop_frame();
+            }
             return;
         }
         if word.as_deref() == Some("else") && stmt.len() > 1 {
@@ -7272,5 +7284,19 @@ mod brace_context_tests {
         let go_facts = parse(go_src, lang);
         let f_sym = go_facts.symbols.iter().find(|sym| sym.key == "f").expect("f symbol");
         assert!(f_sym.events.starts_with("[\"r\",3,") && !f_sym.events.contains("[\"x\","), "expected 1 return event in f, got {:?}", f_sym.events);
+    }
+
+    #[test]
+    fn tab_or_wrapped_else_never_pops_enclosing_function_or_module() {
+        let c_src = b"static void f(int a, int b) {\n    if (a) {\n        if (b) {\n\t    g();\n\t}\n\telse\n\t    a = h();\n    }\n}\nstatic int next_fn(void) {\n    return 1;\n}\n";
+        let c_lang = crate::langs::by_content("c", c_src).unwrap();
+        let c_facts = parse(c_src, c_lang);
+        assert!(c_facts.symbols.iter().any(|s| s.name == "f" && s.end_line == 9));
+        assert!(c_facts.symbols.iter().any(|s| s.name == "next_fn"));
+
+        let js_src = b"                    if (a) { b(); }\nelse c();\nfunction after() { return 1; }\n";
+        let js_lang = crate::langs::by_content("js", js_src).unwrap();
+        let js_facts = parse(js_src, js_lang);
+        assert!(js_facts.symbols.iter().any(|s| s.name == "after"));
     }
 }
