@@ -397,6 +397,7 @@ pub const LANGUAGES: &[Language] = &[
         member_calls: true,
         tag: "DART",
         extensions: &["dart"],
+        triple_quotes: true,
         interp: Interp::Dollar,
         classes: &["class", "mixin", "extension"],
         imports: Imports::Path,
