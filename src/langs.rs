@@ -261,6 +261,9 @@ pub const LANGUAGES: &[Language] = &[
         classes: &["impl", "trait", "struct", "enum", "mod"],
         imports: Imports::Path,
         import_words: &["use"],
+        // Rust nests block comments: `src/**/foo.rs` in a `/*!` crate doc
+        // opens and closes an inner one, it does not end the outer.
+        nested_comments: true,
         ..BASE
     },
     Language {
