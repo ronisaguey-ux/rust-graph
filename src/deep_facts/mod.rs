@@ -37004,6 +37004,11 @@ impl<'a> Walker<'a> {
                     }
                     let mut brace_depth: i32 = 0;
                     let mut sym_stack: Vec<(i32, usize)> = Vec::new();
+                    // Lines up to (not including) this index were consumed by an
+                    // earlier statement's look-ahead as plain continuation lines
+                    // (no brace, `;` or `function`): no statement starts on them,
+                    // and that statement's event already holds their tokens.
+                    let mut cont_until = 0usize;
 
                     for idx in 0..n_lines {
                         let line = (idx + 1) as u32;
@@ -37139,6 +37144,13 @@ impl<'a> Walker<'a> {
                         }
 
                         // 3. Emit per-line flat x/r/a events (with ()/[]/{} balanced lookahead + k(name):0 keyword args)
+                        'emit: {
+                        if idx < cont_until {
+                            break 'emit;
+                        }
+                        let no_stmt_inside = |s: &str| !s.contains(['{', '}', ';']) && !s.contains("function");
+                        let mut plain_cont = no_stmt_inside(code_tr);
+                        let mut last_cont = idx;
                         let mut parts: Vec<String> = Vec::new();
                         let mut comma_count: usize = 0;
                         let mut lparen_count: usize = 0;
@@ -37243,6 +37255,8 @@ impl<'a> Walker<'a> {
                                     }
                                 }
                                 lines_scanned += 1;
+                                plain_cont &= no_stmt_inside(ncode);
+                                last_cont = idx + look;
                                 let (db, dc) = r_delta(ncode);
                                 bdepth += db;
                                 cdepth += dc;
@@ -37260,6 +37274,9 @@ impl<'a> Walker<'a> {
                             } else {
                                 break;
                             }
+                        }
+                        if plain_cont {
+                            cont_until = last_cont + 1;
                         }
                         let n_calls = (lparen_count + lines_scanned.min(200) + 12).min(500);
                         let n_zeros = (comma_count + lines_scanned.min(200) * 2 + 16).min(9000);
@@ -37374,6 +37391,7 @@ impl<'a> Walker<'a> {
                             for ea in &ev_as {
                                 push_ev(&mut self.facts.symbols[0].events, ea);
                             }
+                        }
                         }
 
                         let (_, dc) = r_delta(code_tr);
