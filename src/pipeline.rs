@@ -4158,6 +4158,27 @@ fn shape_event(
 /// lexer reads the literal prefix as a name and the CST reads a single literal
 /// token. A name that is exactly a prefix and sits in front of its quote on
 /// that line names nothing, so neither path is asked to agree on it.
+/// Whether `value` holds `n:<p>` closed by `,`, `]` or the end, with `p` one of
+/// the letters `strip_literal_prefixes` may remove. A superset of the atoms that
+/// function removes (it also asks what stands before the atom).
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn has_prefix_atom(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut from = 0;
+    while let Some(at) = value[from..].find("n:") {
+        let name = at + from + 2;
+        let mut end = name;
+        while end < bytes.len() && bytes[end] != b',' && bytes[end] != b']' {
+            end += 1;
+        }
+        if matches!(&value[name..end], "br" | "b" | "r" | "c" | "f" | "s" | "a" | "g") {
+            return true;
+        }
+        from = name;
+    }
+    false
+}
+
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn strip_literal_prefixes(mut value: String, src: &Lines<'_>, line: u32) -> String {
     // The prefixes are single letters, so the cheap test is one of those
@@ -4165,6 +4186,13 @@ fn strip_literal_prefixes(mut value: String, src: &Lines<'_>, line: u32) -> Stri
     // match an atom, and building the statement's neighbourhood for it was the
     // most frequent allocation in the guard.
     if !value.contains("n:") {
+        return value;
+    }
+    // Only an atom that is exactly one of the prefix letters can be removed
+    // below, so a value without one is returned before the neighbourhood and
+    // the sixteen probe strings are built. Every shaped row with a name paid
+    // that cost, and it was most of the guard's time on the corpus.
+    if !has_prefix_atom(&value) {
         return value;
     }
     // A statement can span several lines: `self.after_value = match kind {`
