@@ -5211,6 +5211,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -5255,19 +5257,11 @@ impl<'a> Walker<'a> {
             per_line_pdelta[ln] = pdelta;
 
             // Active symbols
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -5448,6 +5442,8 @@ impl<'a> Walker<'a> {
         let mut sym_spans: Vec<(u32, u32, usize)> = self
             .facts.symbols.iter().enumerate().skip(1).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
         let mut existing_vars: std::collections::HashSet<(String, String)> =
             self.facts.vars.iter().cloned().collect();
         let mut in_ml_dq = false;
@@ -5616,19 +5612,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -17734,6 +17722,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
@@ -17741,19 +17731,11 @@ impl<'a> Walker<'a> {
             if tr.is_empty() || tr.starts_with("//") || tr.starts_with("\\") {
                 continue;
             }
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -17989,19 +17971,11 @@ impl<'a> Walker<'a> {
                 continue;
             }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -19354,6 +19328,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -19384,19 +19360,11 @@ impl<'a> Walker<'a> {
             }
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -19507,19 +19475,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -19895,6 +19855,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -19925,19 +19887,11 @@ impl<'a> Walker<'a> {
             }
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -20046,19 +20000,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -20257,6 +20203,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -20324,19 +20272,11 @@ impl<'a> Walker<'a> {
             per_line_code[ln] = code.clone();
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -20504,19 +20444,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -21146,6 +21078,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -21167,19 +21101,11 @@ impl<'a> Walker<'a> {
             }
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -21336,19 +21262,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -21589,6 +21507,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -21608,19 +21528,11 @@ impl<'a> Walker<'a> {
             }
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -21730,19 +21642,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -25133,6 +25037,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_indent: Vec<usize> = vec![0; n_lines + 1];
@@ -25170,19 +25076,11 @@ impl<'a> Walker<'a> {
             }
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -25432,19 +25330,11 @@ impl<'a> Walker<'a> {
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
             let cur_ind = per_line_indent[ln];
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -25644,6 +25534,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -25665,19 +25557,11 @@ impl<'a> Walker<'a> {
             }
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -25811,19 +25695,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -26038,6 +25914,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -26091,19 +25969,11 @@ impl<'a> Walker<'a> {
             per_line_code[ln] = code.to_string();
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -26221,19 +26091,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -26366,6 +26228,8 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
@@ -26407,19 +26271,11 @@ impl<'a> Walker<'a> {
             per_line_code[ln] = code.clone();
             per_line_pdelta[ln] = pdelta;
 
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -26593,19 +26449,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -26865,25 +26713,19 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
         let mut in_bc2 = false;
         let mut in_pc2 = false;
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
             let bytes = raw_line.as_bytes();
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
@@ -27079,19 +26921,11 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
-                }
-            }
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
             if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+            if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
