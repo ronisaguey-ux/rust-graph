@@ -771,6 +771,12 @@ struct Walker<'a> {
     /// `func_literal` node to the function symbol created for its binding so
     /// the walk enters that symbol's frame for the literal's body.
     go_literal_frames: std::collections::HashMap<u32, usize>,
+    /// The keys of `facts.symbols[..keys_upto]`, for `add_symbol`'s "is this
+    /// key taken" test. Symbols are only ever appended and no key is rewritten
+    /// once pushed, so indexing the tail before each test answers exactly what
+    /// a scan of every symbol answered, without the O(symbols) scan per add.
+    keys: std::collections::HashSet<String>,
+    keys_upto: usize,
 }
 
 /// The deep language for a lexer tag (`langs::Language::tag`), or `None` when
@@ -1463,6 +1469,8 @@ impl<'a> Walker<'a> {
             in_kotlin_expr_body: false,
             delim_depth: 0,
             go_literal_frames: std::collections::HashMap::new(),
+            keys: std::collections::HashSet::new(),
+            keys_upto: 0,
         }
     }
 
@@ -32115,7 +32123,11 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn add_symbol(&mut self, name: String, owner: String, kind: u8, line: u32, params: Vec<String>) -> usize {
         let base = if owner.is_empty() { name.clone() } else { format!("{owner}.{name}") };
-        let taken = self.facts.symbols.iter().any(|symbol| symbol.key == base);
+        for symbol in &self.facts.symbols[self.keys_upto..] {
+            self.keys.insert(symbol.key.clone());
+        }
+        self.keys_upto = self.facts.symbols.len();
+        let taken = self.keys.contains(&base);
         let key = if taken { format!("{base}@{line}") } else { base };
         self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, ..Symbol::default() });
         self.facts.symbols.len() - 1
