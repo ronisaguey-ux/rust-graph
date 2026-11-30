@@ -3456,33 +3456,69 @@ fn closure_parameter(text: &str, name_at: usize) -> bool {
 /// the CST's record, so the cost does not touch a clean file.
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn wide_pattern(src: &Lines<'_>, line: u32, name: &str) -> bool {
-    let window = src.around(line, 0, 24);
-    let Some(at) = window.find(&format!("{name}(")) else { return false };
-    let body = &window[at + name.len()..];
+    // The window is rows `start..end` joined by newlines, read in place: the
+    // needle holds no newline, so its first match is in the first row that
+    // holds it, and a newline is only ever whitespace to the scan below. The
+    // joined window was built for every call the guard shaped (a third of the
+    // guard on a test file, where nearly every line calls `expect(`).
+    let needle = format!("{name}(");
+    let rows = &src.rows;
+    let start = (line.saturating_sub(1) as usize).min(rows.len());
+    let end = (line as usize + 24).min(rows.len()).max(start);
+    let Some(first) = rows[start..end].iter().position(|row| row.contains(&needle)) else { return false };
+    let first = start + first;
+    let at = rows[first].find(&needle).unwrap_or(0) + name.len();
     let mut depth = 0i32;
-    for (index, ch) in body.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth != 0 {
-                    continue;
+    for (row, from) in (first..end).map(|row| (row, if row == first { at } else { 0 })) {
+        for (index, ch) in rows[row][from..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth != 0 {
+                        continue;
+                    }
+                    return pattern_tail(&rows[row..end], from + index + 1);
                 }
-                let tail = body[index + 1..].trim_start();
-                let tail = tail.trim_start_matches(|ch: char| matches!(ch, ')' | ']') || ch.is_whitespace());
-                if tail.starts_with("=>") || (tail.starts_with('=') && !tail.starts_with("==")) {
-                    return true;
-                }
-                // `Some(v) if v.is_ok()` newline `=>`: the guard is not a value
-                // and the arm still ends at the arrow.
-                if tail.starts_with("if ") || tail.starts_with("if(") {
-                    let guarded = &tail[..tail.find(';').unwrap_or(tail.len())];
-                    return guarded.contains("=>");
-                }
-                return false;
+                _ => {}
             }
-            _ => {}
         }
+    }
+    false
+}
+
+/// What `wide_pattern` asks of the text after a pattern's closing `)`: the
+/// rows from `rows[0][offset..]` on, as if joined by newlines.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn pattern_tail(rows: &[&str], offset: usize) -> bool {
+    // Skip whitespace (row ends included) and closing brackets, as the joined
+    // `trim_start().trim_start_matches(..)` did. A test that would have read
+    // across a row end saw a newline there, which no literal below holds, so
+    // reading the rest of one row answers the same.
+    let mut found = None;
+    for (row, text) in rows.iter().enumerate() {
+        let from = if row == 0 { offset } else { 0 };
+        let lead = text[from..].trim_start_matches(|ch: char| matches!(ch, ')' | ']') || ch.is_whitespace());
+        if !lead.is_empty() {
+            found = Some((row, text.len() - lead.len()));
+            break;
+        }
+    }
+    let Some((row, at)) = found else { return false };
+    let tail = &rows[row][at..];
+    if tail.starts_with("=>") || (tail.starts_with('=') && !tail.starts_with("==")) {
+        return true;
+    }
+    // `Some(v) if v.is_ok()` newline `=>`: the guard is not a value
+    // and the arm still ends at the arrow.
+    if tail.starts_with("if ") || tail.starts_with("if(") {
+        let mut joined = tail.to_string();
+        for text in &rows[row + 1..] {
+            joined.push('\n');
+            joined.push_str(text);
+        }
+        let guarded = &joined[..joined.find(';').unwrap_or(joined.len())];
+        return guarded.contains("=>");
     }
     false
 }
