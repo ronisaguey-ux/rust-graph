@@ -356,6 +356,9 @@ impl<'a> Lexer<'a> {
 
     /// `<<EOF`, `<<-EOF`, `<<~EOF`, `<<'EOF'`, `<<<EOF`. Leaves pos alone if not one.
     fn try_heredoc(&mut self) -> bool {
+        if self.lang.tag == "SH" {
+            return self.try_shell_heredoc();
+        }
         let mut at = self.pos + 2;
         let bytes = self.src;
         if bytes.get(at) == Some(&b'<') {
@@ -379,6 +382,81 @@ impl<'a> Lexer<'a> {
         self.heredocs.push(word.to_vec());
         self.pos = if quote { at + 1 } else { at };
         true
+    }
+
+    fn try_shell_heredoc(&mut self) -> bool {
+        let bytes = self.src;
+        let mut at = self.pos + 2;
+        if bytes.get(at) == Some(&b'<') {
+            return false;
+        }
+        let prefix = &bytes[self.line_start..self.pos];
+        if let Some(open) = prefix.windows(2).rposition(|w| w == b"((") {
+            if !prefix[open + 2..].windows(2).any(|w| w == b"))") {
+                return false;
+            }
+        }
+        let strip_tabs = bytes.get(at) == Some(&b'-');
+        if strip_tabs {
+            at += 1;
+        }
+        while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+            at += 1;
+        }
+        match bytes.get(at).copied() {
+            Some(quote @ (b'\'' | b'"')) => {
+                at += 1;
+                let start = at;
+                while bytes.get(at).is_some_and(|&b| b != quote && b != b'\n' && b != b'\r') {
+                    at += 1;
+                }
+                if bytes.get(at) != Some(&quote) || at == start {
+                    return false;
+                }
+                self.heredocs.push(bytes[start..at].to_vec());
+                self.pos = at + 1;
+                true
+            }
+            Some(b'\\') => {
+                at += 1;
+                let start = at;
+                while bytes
+                    .get(at)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'!' | b'.'))
+                {
+                    at += 1;
+                }
+                if at == start {
+                    return false;
+                }
+                self.heredocs.push(bytes[start..at].to_vec());
+                self.pos = at;
+                true
+            }
+            _ => {
+                let start = at;
+                while bytes
+                    .get(at)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'!'))
+                {
+                    at += 1;
+                }
+                let word = &bytes[start..at];
+                if word.is_empty() || word[0].is_ascii_digit() || bytes.get(at..at + 2) == Some(b">>") {
+                    return false;
+                }
+                let shaped = strip_tabs
+                    || word[0].is_ascii_uppercase()
+                    || word.starts_with(b"__")
+                    || (word.len() > 2 && word.starts_with(b"!") && word.ends_with(b"!"));
+                if !shaped {
+                    return false;
+                }
+                self.heredocs.push(word.to_vec());
+                self.pos = at;
+                true
+            }
+        }
     }
 
     fn scan_verbatim(&mut self, interp: Interp) -> Vec<(u32, u32)> {
@@ -758,6 +836,66 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+        if self.lang.tag == "SH" && byte == b'$' {
+            if matches!(self.peek(1), b'#' | b'?' | b'!' | b'$' | b'*' | b'@' | b'-') {
+                self.pos += 2;
+                return self.token(Kind::Op, start, line, col);
+            }
+            if self.peek(1) == b'{' {
+                if self.peek(2) == b'#' {
+                    let mut depth = 1i32;
+                    let mut at = start + 3;
+                    while let Some(&b) = self.src.get(at) {
+                        if b == b'\n' {
+                            break;
+                        }
+                        if b == b'{' {
+                            depth += 1;
+                        } else if b == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                self.pos = at + 1;
+                                return self.token(Kind::Str, start, line, col);
+                            }
+                        }
+                        at += 1;
+                    }
+                } else if is_ident_start(self.peek(2)) {
+                    let name_start = start + 2;
+                    let mut name_end = name_start + 1;
+                    while self.src.get(name_end).is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_') {
+                        name_end += 1;
+                    }
+                    if self.src.get(name_end) == Some(&b'#') {
+                        let mut depth = 1i32;
+                        let mut at = name_end + 1;
+                        while let Some(&b) = self.src.get(at) {
+                            if b == b'\n' {
+                                break;
+                            }
+                            if b == b'{' {
+                                depth += 1;
+                            } else if b == b'}' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    self.pos = at + 1;
+                                    self.after_value = true;
+                                    return Token {
+                                        kind: Kind::Ident,
+                                        start: name_start as u32,
+                                        end: name_end as u32,
+                                        line,
+                                        col,
+                                        interp: None,
+                                    };
+                                }
+                            }
+                            at += 1;
+                        }
+                    }
+                }
+            }
+        }
         if self.lang.sigils && matches!(byte, b'$' | b'@') {
             let next = self.peek(1);
             if is_ident_start(next) || (byte == b'$' && next.is_ascii_digit()) {
@@ -1021,5 +1159,16 @@ mod tests {
         let regex_tok = Lexer::new(regex_body, lang).next();
         let regex_parts = regex_tok.interp.unwrap();
         assert_eq!(&regex_body[regex_parts[0].0 as usize..regex_parts[0].1 as usize], b"s.replace(/\"/g, '')");
+    }
+
+    #[test]
+    fn shell_heredocs_and_hash_parameters_stay_balanced() {
+        assert_eq!(
+            words(
+                "sh",
+                "while [[ $# -gt 0 ]]; do\n  x=${path#*/}\n  n=${#arr[@]}\n  cat << EOF\n  inside_space\nEOF\n  cat <<\\EOF\n  inside_backslash\nEOF\n  cat <<'__USAGE__'\n  inside_quoted\n__USAGE__\ndone\nafter\n"
+            ),
+            ["while", "gt", "do", "x", "path", "n", "cat", "cat", "cat", "done", "after"]
+        );
     }
 }
