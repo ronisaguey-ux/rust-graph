@@ -67,3 +67,26 @@ fn rust_this_is_a_name_not_the_receiver() {
     assert!(lexer.contains("\"this\""), "the lexer did not write `this`: {lexer}");
     assert!(!lexer.contains("\"self\""), "the lexer read `this` as the receiver: {lexer}");
 }
+
+// `let mut this = self.project(); *this.is_terminated`: a field access on a
+// binding is written as the receiver by the CST (`self.is_terminated`), so
+// the lexer keeps writing it that way; only a `this::` path keeps the word.
+const FIELD: &str = "impl F for X {\n    fn poll(self: Pin<&mut Self>) {\n        let mut this = self.project();\n        if *this.is_terminated {\n            return;\n        }\n    }\n}\n";
+
+#[test]
+fn rust_this_field_access_stays_the_receiver() {
+    let (lexer, deep) = both(FIELD);
+    assert!(deep.contains("self.is_terminated"), "the cst no longer writes the receiver: {deep}");
+    assert!(lexer.contains("self.is_terminated"), "the lexer wrote the binding, not the receiver: {lexer}");
+}
+
+// `unsafe fn base_ptr(this: *const Self)` then `(*this).base`: a parameter
+// named `this` keeps its name in the CST, so the lexer must not turn it into
+// the receiver.
+const PARAM: &str = "struct S;\nimpl S {\n    unsafe fn base_ptr(this: *const Self) -> *const u8 {\n        unsafe { &raw const (*this).base }\n    }\n}\n";
+
+#[test]
+fn rust_this_parameter_is_a_name() {
+    let (lexer, _deep) = both(PARAM);
+    assert!(!lexer.contains("\"self\""), "the lexer read the parameter `this` as the receiver: {lexer}");
+}

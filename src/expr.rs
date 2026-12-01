@@ -2625,10 +2625,12 @@ impl Emit<'_> {
                 return;
             }
         }
-        // `this::this_type(cont)`, `let this = self.project();`: Rust has no
-        // `this` keyword, so the word is an ordinary name (a module, a
-        // binding) and the CST writes it as `this`, not as the receiver.
-        let this_is_receiver = word == "this" && self.lang.tag != "RS";
+        // Rust has no `this` keyword. The CST keeps the word in a path
+        // (`this::this_type(cont)`) and in a parameter (`(*this).base`), but
+        // writes a field access on it as the receiver (`let this =
+        // self.project(); this.done` -> `self.done`), so only a `this`
+        // directly before `.` is read as the receiver.
+        let this_is_receiver = word == "this" && (self.lang.tag != "RS" || self.is_op(0, b"."));
         let head = if this_is_receiver || word == "self" || (!self.receiver.is_empty() && word == self.receiver) {
             "self".to_string()
         } else if self.lang.tag == "SWIFT"
