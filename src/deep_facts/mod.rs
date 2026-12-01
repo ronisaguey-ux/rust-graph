@@ -44357,7 +44357,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 5 && tr[..5].eq_ignore_ascii_case("call ") {
+            if tr.len() > 5 && tr.as_bytes()[..5].eq_ignore_ascii_case(b"call ") {
                 let rest = tr[5..].trim_start();
                 let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                 if !name.is_empty() {
@@ -44375,7 +44375,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 4 && tr[..4].eq_ignore_ascii_case("use ") {
+            if tr.len() > 4 && tr.as_bytes()[..4].eq_ignore_ascii_case(b"use ") {
                 let rest = tr[4..].trim_start();
                 let m: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                 if !m.is_empty() {
@@ -44398,7 +44398,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 8 && tr[..8].eq_ignore_ascii_case("include ") {
+            if tr.len() > 8 && tr.as_bytes()[..8].eq_ignore_ascii_case(b"include ") {
                 let m = tr[8..].trim().trim_matches(|c| c == '\'' || c == '"');
                 if !m.is_empty() {
                     let exists = self.facts.imports.iter().any(|im| im.module == m);
@@ -44419,7 +44419,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if (tr.len() > 9 && tr[..9].eq_ignore_ascii_case("external ")) || (tr.len() > 10 && tr[..10].eq_ignore_ascii_case("intrinsic ")) {
+            if (tr.len() > 9 && tr.as_bytes()[..9].eq_ignore_ascii_case(b"external ")) || (tr.len() > 10 && tr.as_bytes()[..10].eq_ignore_ascii_case(b"intrinsic ")) {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44433,7 +44433,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 10 && tr[..10].eq_ignore_ascii_case("parameter(") || (tr.len() > 10 && tr[..10].eq_ignore_ascii_case("parameter ")) {
+            if tr.len() > 10 && tr.as_bytes()[..10].eq_ignore_ascii_case(b"parameter(") || (tr.len() > 10 && tr.as_bytes()[..10].eq_ignore_ascii_case(b"parameter ")) {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44447,7 +44447,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 7 && tr[..7].eq_ignore_ascii_case("common ") {
+            if tr.len() > 7 && tr.as_bytes()[..7].eq_ignore_ascii_case(b"common ") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44495,7 +44495,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 5 && tr[..5].eq_ignore_ascii_case("type ") && tr.contains("::") {
+            if tr.len() > 5 && tr.as_bytes()[..5].eq_ignore_ascii_case(b"type ") && tr.contains("::") {
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
                     let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
@@ -44508,7 +44508,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 6 && tr[..6].eq_ignore_ascii_case("entry ") {
+            if tr.len() > 6 && tr.as_bytes()[..6].eq_ignore_ascii_case(b"entry ") {
                 let rest = tr[6..].trim_start();
                 let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                 if !name.is_empty() {
@@ -44533,7 +44533,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 5 && tr[..5].eq_ignore_ascii_case("data ") && tr.contains('/') {
+            if tr.len() > 5 && tr.as_bytes()[..5].eq_ignore_ascii_case(b"data ") && tr.contains('/') {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44547,7 +44547,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 11 && tr[..11].eq_ignore_ascii_case("equivalence") {
+            if tr.len() > 11 && tr.as_bytes()[..11].eq_ignore_ascii_case(b"equivalence") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44561,7 +44561,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if (tr.len() > 9 && tr[..9].eq_ignore_ascii_case("allocate(")) || (tr.len() > 11 && tr[..11].eq_ignore_ascii_case("deallocate(")) {
+            if (tr.len() > 9 && tr.as_bytes()[..9].eq_ignore_ascii_case(b"allocate(")) || (tr.len() > 11 && tr.as_bytes()[..11].eq_ignore_ascii_case(b"deallocate(")) {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44575,7 +44575,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 11 && tr[..11].eq_ignore_ascii_case("select case") {
+            if tr.len() > 11 && tr.as_bytes()[..11].eq_ignore_ascii_case(b"select case") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44620,7 +44620,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 8 && tr[..8].eq_ignore_ascii_case("do while") {
+            if tr.len() > 8 && tr.as_bytes()[..8].eq_ignore_ascii_case(b"do while") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44634,7 +44634,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if (tr.len() > 6 && tr[..6].eq_ignore_ascii_case("write(")) || (tr.len() > 5 && tr[..5].eq_ignore_ascii_case("read(")) {
+            if (tr.len() > 6 && tr.as_bytes()[..6].eq_ignore_ascii_case(b"write(")) || (tr.len() > 5 && tr.as_bytes()[..5].eq_ignore_ascii_case(b"read(")) {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44648,7 +44648,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if (tr.len() > 5 && tr[..5].eq_ignore_ascii_case("open(")) || (tr.len() > 6 && tr[..6].eq_ignore_ascii_case("close(")) || (tr.len() > 8 && tr[..8].eq_ignore_ascii_case("inquire(")) {
+            if (tr.len() > 5 && tr.as_bytes()[..5].eq_ignore_ascii_case(b"open(")) || (tr.len() > 6 && tr.as_bytes()[..6].eq_ignore_ascii_case(b"close(")) || (tr.len() > 8 && tr.as_bytes()[..8].eq_ignore_ascii_case(b"inquire(")) {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44672,7 +44672,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if (tr.len() > 9 && tr[..9].eq_ignore_ascii_case("namelist ")) || (tr.len() > 10 && tr[..10].eq_ignore_ascii_case("dimension ")) {
+            if (tr.len() > 9 && tr.as_bytes()[..9].eq_ignore_ascii_case(b"namelist ")) || (tr.len() > 10 && tr.as_bytes()[..10].eq_ignore_ascii_case(b"dimension ")) {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
@@ -44686,7 +44686,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 9 && tr[..9].eq_ignore_ascii_case("implicit ") {
+            if tr.len() > 9 && tr.as_bytes()[..9].eq_ignore_ascii_case(b"implicit ") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},0]"));
             }
@@ -44696,7 +44696,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if (tr.len() >= 4 && tr[..4].eq_ignore_ascii_case("stop")) || (tr.len() >= 10 && tr[..10].eq_ignore_ascii_case("error stop")) {
+            if (tr.len() >= 4 && tr.as_bytes()[..4].eq_ignore_ascii_case(b"stop")) || (tr.len() >= 10 && tr.as_bytes()[..10].eq_ignore_ascii_case(b"error stop")) {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},0]"));
             }
@@ -44706,7 +44706,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if (tr.len() > 5 && tr[..5].eq_ignore_ascii_case("pure ")) || (tr.len() > 10 && tr[..10].eq_ignore_ascii_case("elemental ")) || (tr.len() > 10 && tr[..10].eq_ignore_ascii_case("recursive ")) {
+            if (tr.len() > 5 && tr.as_bytes()[..5].eq_ignore_ascii_case(b"pure ")) || (tr.len() > 10 && tr.as_bytes()[..10].eq_ignore_ascii_case(b"elemental ")) || (tr.len() > 10 && tr.as_bytes()[..10].eq_ignore_ascii_case(b"recursive ")) {
                 let ids = extract_f_idents(tr);
                 if !ids.is_empty() {
                     let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
@@ -44719,7 +44719,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
-            if tr.len() > 5 && tr[..5].eq_ignore_ascii_case("!$omp") {
+            if tr.len() > 5 && tr.as_bytes()[..5].eq_ignore_ascii_case(b"!$omp") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
                 let ids = extract_f_idents(&tr[5..]);
                 if !ids.is_empty() {
