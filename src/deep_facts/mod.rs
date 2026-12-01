@@ -51253,7 +51253,7 @@ impl<'a> Walker<'a> {
             }
         }
     }
-}
+}}}}}
 
 impl<'a> Walker<'a> {
     fn augment_scala_r43(&mut self) {
@@ -51389,7 +51389,7 @@ impl<'a> Walker<'a> {
                 let owner = find_owner(&self.facts.symbols, lno);
                 let ids = extract_sc_idents(&tr[2..]);
                 patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
-}
+}}}}
 
 impl<'a> Walker<'a> {
     fn augment_pascal_r43(&mut self) {
@@ -51503,4 +51503,4 @@ impl<'a> Walker<'a> {
                 if ids.len() >= 2 {
                     patch_or_emit_ev(&mut self.facts.symbols[0].events, "x", lno, &[], &ids);
                 }
-}
+}}}}
