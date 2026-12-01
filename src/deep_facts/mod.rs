@@ -1000,6 +1000,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Pascal {
         walker.augment_pascal();
+        walker.augment_pascal_r43();
     }
     if lang == Lang::CSharp {
         walker.augment_csharp_r30();
@@ -51388,4 +51389,118 @@ impl<'a> Walker<'a> {
                 let owner = find_owner(&self.facts.symbols, lno);
                 let ids = extract_sc_idents(&tr[2..]);
                 patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
+}
+
+impl<'a> Walker<'a> {
+    fn augment_pascal_r43(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let strip_pas_directives = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            let b = s.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'{' {
+                    while i < b.len() && b[i] != b'}' { i += 1; }
+                    if i < b.len() { i += 1; }
+                    continue;
+                }
+                if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' { break; }
+                out.push(b[i] as char);
+                i += 1;
+            }
+            out
+        };
+        let extract_pas_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\'' { in_sq = !in_sq; i += 1; continue; }
+                if !in_sq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_ascii_lowercase()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let has_call = |syms: &[Symbol], owner: usize, name: &str, lno: u32| -> bool {
+            let nl = name.to_ascii_lowercase();
+            syms[owner].calls.iter().any(|c| c.path.to_ascii_lowercase() == nl && c.line.abs_diff(lno) <= 1)
+        };
+        let add_call = |syms: &mut [Symbol], owner: usize, name: &str, lno: u32| {
+            let nl = name.to_ascii_lowercase();
+            if !nl.is_empty() && !has_call(syms, owner, &nl, lno) {
+                syms[owner].calls.push(Call { path: nl, line: lno });
+            }
+        };
+        let patch_or_emit_ev = |events: &mut String, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
+            if idents.is_empty() { return; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in idents {
+                if seen.insert(id.as_str()) {
+                    parts.push(format!("[\"n\",\"{id}\"]"));
+                }
+            }
+            let val_s = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                format!("[\"m\",[{}]]", parts.join(","))
+            };
+            // Always emit in native array format: ["a",lno,[targets],val,0] or ["x"/"r",lno,val]
+            let ev = if kind == "a" {
+                let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+                format!("[\"a\",{lno},[{}],{val_s},0]", t_json.join(","))
+            } else {
+                format!("[\"{kind}\",{lno},{val_s}]")
+            };
+            // Also upgrade any existing ["a",lno,[...],0,0] or ["x",lno,0] in-place if present
+            let zero_a = format!("[\"a\",{lno},");
+            if kind == "a" {
+                if let Some(st) = events.find(&zero_a) {
+                    if let Some(rb) = events[st..].find("],0,0]") {
+                        let end = st + rb + 6;
+                        let prefix = &events[st..st + rb + 2]; // ["a",lno,[...],
+                        let repl = format!("{prefix}{val_s},0]");
+                        events.replace_range(st..end, &repl);
+                        return;
+                    }
+                }
+            } else {
+                let zero_xr = format!("[\"{kind}\",{lno},0]");
+                if let Some(st) = events.find(&zero_xr) {
+                    events.replace_range(st..st + zero_xr.len(), &ev);
+                    return;
+                }
+            }
+            if !events.is_empty() { events.push(','); }
+            events.push_str(&ev);
+        };
+        let _ = (&extract_pas_idents, &patch_or_emit_ev, &add_call, &strip_pas_directives, &find_owner, &lines_v);
+
+        // A9: record field declarations Field: Type;
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pas_directives(raw_line);
+            let tr = clean.trim();
+            if tr.contains(": ") && tr.ends_with(';') && !tr.contains(":=") && !tr.contains('(') {
+                let ids = extract_pas_idents(tr);
+                if ids.len() >= 2 {
+                    patch_or_emit_ev(&mut self.facts.symbols[0].events, "x", lno, &[], &ids);
+                }
 }
