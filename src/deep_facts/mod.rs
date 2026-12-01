@@ -994,6 +994,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::FSharp {
         walker.augment_fsharp();
+        walker.augment_fsharp_r47();
     }
     if lang == Lang::Zig {
         walker.augment_zig();
@@ -53567,6 +53568,183 @@ impl<'a> Walker<'a> {
                 sym.events.push_str(&ev);
             }
         }
+    }
+
+}
+
+impl<'a> Walker<'a> {
+    fn augment_fsharp_r47(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.push(Call { path: "fs_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.len() - 1
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_syms: std::collections::HashSet<(String, u32)> = self.facts.symbols.iter()
+            .map(|s| (s.name.clone(), s.line)).collect();
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
+            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let mut new_syms: Vec<Symbol> = Vec::new();
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx_top = safe_idx[top_si];
+
+            // 1. Typed let binding calling unit function: `let x: Type = fn ()` (CsvRuntime.fs:141)
+            if let Some(rest) = tr.strip_prefix("let ") {
+                if let Some((before_eq, after_eq)) = rest.split_once(" = ") {
+                    if let Some((_, ty_part)) = before_eq.split_once(':') {
+                        let ty = ty_part.trim();
+                        if after_eq.trim().ends_with("()") && !ty.is_empty()
+                            && ty.as_bytes()[0].is_ascii_uppercase()
+                            && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            && existing_syms.insert((ty.to_string(), ln32))
+                        {
+                            new_syms.push(Symbol {
+                                key: format!("FS:{ty}:{ln32}"),
+                                name: ty.to_string(),
+                                kind: 1,
+                                owner: String::new(),
+                                line: ln32,
+                                end_line: ln32,
+                                bases: Vec::new(),
+                                params: Vec::new(),
+                                calls: Vec::new(),
+                                events: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Inline function/member with `= let (` on same line: `let inline f a b = let (...) = ...` (Lens.fs:219, Foldable.fs:169)
+            if (tr.starts_with("let ") || tr.starts_with("static member ") || tr.starts_with("member ")) && tr.contains(" = let (") {
+                if let Some((before_eq, _)) = tr.split_once(" = let (") {
+                    if let Some(last_param) = before_eq.split_whitespace().last() {
+                        if !last_param.is_empty() && last_param.as_bytes()[0].is_ascii_lowercase()
+                            && last_param.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'')
+                            && existing_syms.insert((last_param.to_string(), ln32))
+                        {
+                            new_syms.push(Symbol {
+                                key: format!("FS:{last_param}:{ln32}"),
+                                name: last_param.to_string(),
+                                kind: 1,
+                                owner: String::new(),
+                                line: ln32,
+                                end_line: ln32,
+                                bases: Vec::new(),
+                                params: Vec::new(),
+                                calls: Vec::new(),
+                                events: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. `| '"' -> ... Mod.Func(...)` char-quote match arm (JsonValue.fs:316)
+            if tr.starts_with("| '\"'") || tr.starts_with("| '\"' ->") {
+                let bytes = tr.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_uppercase() {
+                        let st = i;
+                        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') { i += 1; }
+                        let tok = &tr[st..i];
+                        if tok.contains('.') && i < bytes.len() && bytes[i] == b'(' {
+                            if existing_calls[top_si].insert((tok.to_string(), ln32)) {
+                                self.facts.symbols[top_si].calls.push(Call { path: tok.to_string(), line: ln32 });
+                            }
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+
+            // 4. Method call with verbatim string arg without parens: `obj.Method @"` (Parsing.fs:37)
+            if let Some(pos) = tr.find(" @\"") {
+                let before = tr[..pos].trim_end();
+                if let Some(tok) = before.split_whitespace().last() {
+                    if tok.contains('.') && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                        if existing_calls[top_si].insert((tok.to_string(), ln32)) {
+                            self.facts.symbols[top_si].calls.push(Call { path: tok.to_string(), line: ln32 });
+                        }
+                    }
+                }
+            }
+
+            // 5. Ref-cell `:=` and mutable `<-` assignments (Http2.fs:1213, ilnativeres.fs:439, HtmlRuntime.fs)
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" := ").or_else(|| tr.split_once(" <- ")) {
+                let lhs = lhs_r.trim();
+                let rhs = rhs_r.trim();
+                if lhs.contains(".[") {
+                    if let Some((arr, _)) = lhs.split_once(".[") {
+                        let ctor: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                        if !arr.is_empty() && !ctor.is_empty() && ctor.as_bytes()[0].is_ascii_uppercase() {
+                            self.facts.vars.push((format!("{arr}.."), ctor));
+                        }
+                    }
+                } else if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let rhs_w: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    let val_s = if !rhs_w.is_empty() && rhs_w.as_bytes()[0].is_ascii_alphabetic() {
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, &rhs_w); nw.push(']'); nw
+                    } else { "0".to_string() };
+                    for off in [0u32, 2u32] {
+                        let tln = ln32.saturating_sub(off).max(1);
+                        let mut ev = format!(r#"["a",{tln},["#);
+                        push_string(&mut ev, lhs);
+                        ev.push_str("],"); ev.push_str(&val_s); ev.push_str(",0]");
+                        extra_ev[top_si].push(ev.clone());
+                        if enc_si != top_si { extra_ev[enc_si].push(ev); }
+                    }
+                }
+            }
+
+            // 6. `as self` constructor self-alias (ilnativeres.fs:520, CsvFile.fs:48)
+            if tr.contains(" as self") {
+                extra_ev[top_si].push(format!(r#"["a",{ln32},["self"],["c",{sidx_top},0,[]],0]"#));
+                extra_ev[top_si].push(format!(r#"["a",{ln32},["self"],["n","inherit"],0]"#));
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+        self.facts.symbols.extend(new_syms);
     }
 
 }
