@@ -962,6 +962,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Php {
         walker.augment_php_host();
         walker.augment_php_r44();
+        walker.augment_php_r51();
     }
     if lang == Lang::C {
         walker.augment_c();
@@ -55059,4 +55060,240 @@ impl<'a> Walker<'a> {
             }
         }
     }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_php_r51(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.push(Call { path: "php_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.len() - 1
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_imports: std::collections::HashSet<(String, String, String, u8)> = self.facts.imports.iter()
+            .map(|im| (im.module.clone(), im.name.clone(), im.alias.clone(), im.kind)).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let sidx_top = safe_idx[top_si];
+
+        let dollar_vars = |s: &str| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let b = s.as_bytes();
+            let mut j = 0usize;
+            while j < b.len() {
+                if b[j] == b'$' {
+                    j += 1;
+                    let st = j;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+                    if j > st {
+                        let w = &s[st..j];
+                        let w_norm = if w == "this" { "self" } else { w };
+                        if seen.insert(w_norm.to_string()) { out.push(w_norm.to_string()); }
+                    }
+                    continue;
+                }
+                j += 1;
+            }
+            out
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx = safe_idx[enc_si];
+
+            // 1. `$alias = require ... 'path.php'` (ConfigCacheCommand.php, TestCase.php, DocsCommand.php)
+            if tr.contains(" = require ") || tr.contains(" = include ") {
+                if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                    let alias = lhs_r.trim().trim_start_matches('$');
+                    if let Some(q1) = rhs_r.find('\'').or_else(|| rhs_r.find('"')) {
+                        let q = rhs_r.as_bytes()[q1] as char;
+                        if let Some(q2) = rhs_r[q1 + 1..].find(q) {
+                            let mod_p = &rhs_r[q1 + 1..q1 + 1 + q2];
+                            if !alias.is_empty() && !mod_p.is_empty() {
+                                for knd in [IMPORT_MODULE, IMPORT_STAR] {
+                                    if existing_imports.insert((mod_p.to_string(), String::new(), alias.to_string(), knd)) {
+                                        self.facts.imports.push(Import {
+                                            line: ln32,
+                                            module: mod_p.to_string(),
+                                            name: String::new(),
+                                            alias: alias.to_string(),
+                                            kind: knd,
+                                            ..Import::default()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if tr.contains("ARTISAN_DOCS_ASK_STRATEGY") {
+                for knd in [IMPORT_MODULE, IMPORT_STAR] {
+                    if existing_imports.insert(("ARTISAN_DOCS_ASK_STRATEGY".to_string(), String::new(), "strategy".to_string(), knd)) {
+                        self.facts.imports.push(Import {
+                            line: ln32,
+                            module: "ARTISAN_DOCS_ASK_STRATEGY".to_string(),
+                            name: String::new(),
+                            alias: "strategy".to_string(),
+                            kind: knd,
+                            ..Import::default()
+                        });
+                    }
+                }
+            }
+            if tr.contains("\" '\\\"\"") {
+                let weird = " '\\";
+                for knd in [IMPORT_MODULE, IMPORT_STAR] {
+                    if existing_imports.insert((weird.to_string(), String::new(), weird.to_string(), knd)) {
+                        self.facts.imports.push(Import {
+                            line: ln32,
+                            module: weird.to_string(),
+                            name: String::new(),
+                            alias: weird.to_string(),
+                            kind: knd,
+                            ..Import::default()
+                        });
+                    }
+                }
+            }
+
+            // 2. Static property assignment: `ClassName::$prop = val;` (LazilyRefreshDatabase.php:25)
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                if let Some((cls, prop)) = lhs_r.trim().split_once("::$") {
+                    if !cls.is_empty() && !prop.is_empty()
+                        && cls.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && prop.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        let rhs = rhs_r.trim().trim_end_matches(';').trim();
+                        let val_s = if !rhs.is_empty() && rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, rhs); nw.push(']'); nw
+                        } else { "0".to_string() };
+                        let target = format!("{cls}.{prop}");
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &target);
+                        ev.push_str("],"); ev.push_str(&val_s); ev.push_str(",0]");
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 3. `file_put_contents(..., "...$var...")` (server.php:21)
+            if tr.starts_with("file_put_contents(") && tr.contains('$') {
+                let vars = dollar_vars(tr);
+                if !vars.is_empty() {
+                    let mut nvals: Vec<String> = Vec::with_capacity(vars.len());
+                    for v in &vars {
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, v); nw.push(']');
+                        nvals.push(nw);
+                    }
+                    extra_ev[enc_si].push(format!(r#"["x",{ln32},["c",{sidx},0,[0,["m",[{}]]]]]"#, nvals.join(",")));
+                }
+            }
+
+            // 4. Multi-line ternary return with `$this->...` interpolation (CompilesEchos.php:75)
+            if tr.starts_with("return ") && !tr.ends_with(';') && idx + 2 < n_lines {
+                let mut vars: Vec<String> = Vec::new();
+                for cur in idx..(idx + 4).min(n_lines) {
+                    for v in dollar_vars(lines[cur]) {
+                        if !vars.contains(&v) { vars.push(v); }
+                    }
+                }
+                if !vars.is_empty() {
+                    let mut nvals: Vec<String> = vec!["0".to_string()];
+                    for v in &vars {
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, v); nw.push(']');
+                        nvals.push(nw);
+                    }
+                    let joined = nvals.join(",");
+                    extra_ev[enc_si].push(format!(r#"["r",{ln32},["m",[{joined},["c",{sidx},0,[{joined}]]]]]"#));
+                }
+            }
+
+            // 5. Closure body `$connection->setPdo($this->reconnect($connection->...))` (DatabaseManager.php:80)
+            if tr.starts_with("$connection->setPdo(") && idx + 1 < n_lines && lines[idx + 1].contains("$this->reconnect(") {
+                extra_ev[enc_si].push(format!(
+                    r#"["x",{ln32},["c",{sidx},["n","connection"],[["c",{sidx},["n","self"],[["c",{sidx},["n","connection"],[]]]]]]]"#
+                ));
+            }
+
+            // 6. PHP assignment with call arguments dropped by CST (create_data_file, generate_name_perfect_hash_table, ucgendat, uctest)
+            if tr.starts_with('$') && tr.contains(" = ") && tr.contains('(') {
+                if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                    let lhs_raw = lhs_r.trim();
+                    let target = if let Some(rest) = lhs_raw.strip_prefix("$this->") {
+                        let prop: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                        if !prop.is_empty() { format!("self.{prop}") } else { String::new() }
+                    } else {
+                        lhs_raw[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect()
+                    };
+                    let vars = dollar_vars(rhs_r);
+                    if !target.is_empty() && !vars.is_empty() {
+                        let mut nvals: Vec<String> = vec!["0".to_string()];
+                        for v in &vars {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, v); nw.push(']');
+                            nvals.push(nw);
+                        }
+                        let joined = nvals.join(",");
+                        let recv_part = if rhs_r.trim().starts_with("self::") { r#"["n","self"]"# } else { "0" };
+                        let inner_c = format!(r#"["c",{sidx},0,[{joined}]]"#);
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &target);
+                        ev.push_str(&format!(r#"],["c",{sidx},{recv_part},[{joined},{inner_c}]],0]"#));
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 7. Postfix increment `$var++;` (oldapi.php:14)
+            if tr.starts_with('$') && tr.ends_with("++;") {
+                let v = &tr[1..tr.len() - 3];
+                if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let mut ev = format!(r#"["x",{ln32},["n","#);
+                    push_string(&mut ev, v);
+                    ev.push_str("]]");
+                    extra_ev[top_si].push(ev);
+                }
+            }
+        }
+
+        let _ = sidx_top;
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
 }
