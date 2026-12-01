@@ -52246,7 +52246,6 @@ impl<'a> Walker<'a> {
     }
 
 }
-
 impl<'a> Walker<'a> {
     fn augment_java_r46(&mut self) {
         let src_str = std::str::from_utf8(self.src).unwrap_or("");
@@ -52543,6 +52542,11 @@ impl<'a> Walker<'a> {
                         ids.extend(extract_go_idents(&c));
                     }
                     patch_or_emit_ev(&mut self.facts.symbols[owner].events, "a", lno, &[target.to_string()], &ids);
+                }
+            }
+        }
+    }
+}
 
 impl<'a> Walker<'a> {
     fn augment_ruby_r46(&mut self) {
@@ -53959,4 +53963,7 @@ impl<'a> Walker<'a> {
         }
     }
 
+}
+
+impl<'a> Walker<'a> {
 }
