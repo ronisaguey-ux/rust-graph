@@ -558,7 +558,7 @@ impl<'a> Walker<'a> {
             // every cast-receiver call in musl lost its call (3 shapes, 8 rows).
             // C++ `static_cast<T>(f(x))` is a `named_cast` in this grammar, and
             // `return static_cast<T>(f(x));` lost `f` the same way (swap header).
-            "cast_expression" | "user_cast_expression" | "named_cast" => {
+            "cast_expression" | "user_cast_expression" | "named_cast" | "compound_literal" => {
                 let mut calls = Vec::new();
                 self.c_calls_in_pub(id, &mut calls);
                 for call in calls {
@@ -1150,22 +1150,28 @@ impl<'a> Walker<'a> {
         // went missing (2 files of the C corpus).
         if !matches!(
             self.kind(id),
-            "cast_expression" | "user_cast_expression" | "compound_literal_expression" | "named_cast"
+            "cast_expression"
+                | "user_cast_expression"
+                | "compound_literal_expression"
+                | "compound_literal"
+                | "named_cast"
         ) {
             return None;
         }
         let children = self.children(id);
-        let ty = children
-            .iter()
-            .copied()
-            .find(|&child| matches!(self.kind(child), "cast_type" | "user_cast_head" | "named_cast_head"))?;
+        let ty = children.iter().copied().find(|&child| {
+            matches!(
+                self.kind(child),
+                "cast_type" | "user_cast_head" | "compound_head" | "named_cast_head"
+            )
+        })?;
         let operand = children
             .iter()
             .copied()
             .rev()
             .find(|&child| !self.is_layout(child) && child != ty)?;
         let words = self.c_words_of(ty);
-        if words.is_empty() {
+        if words.is_empty() && self.kind(id) != "compound_literal" {
             return None;
         }
         let name_form = |text: &str| {
@@ -1174,7 +1180,9 @@ impl<'a> Walker<'a> {
             out.push(']');
             out
         };
-        let ty_form = if words.len() == 1 {
+        let ty_form = if words.is_empty() {
+            "0".to_string()
+        } else if words.len() == 1 {
             name_form(&words[0])
         } else {
             let parts: Vec<String> = words.iter().map(|word| name_form(word)).collect();
@@ -2002,7 +2010,7 @@ impl<'a> Walker<'a> {
         while let Some(node) = stack.pop() {
             if matches!(
                 self.kind(node),
-                "string" | "char_literal" | "parenthesized_expression" | "initializer_list"
+                "string" | "char_literal" | "parenthesized_expression" | "initializer_list" | "compound_literal"
             ) {
                 return true;
             }
@@ -2432,6 +2440,21 @@ mod designated_initializer_tests {
             events.contains("[\"m\",[[\"n\",\"hidden\"],[\"n\",\"FILE\"],[\"n\",\"__stdin_used\"]]]"),
             "{events}"
         );
+    }
+
+    #[test]
+    fn a_compound_literal_keeps_its_head_and_elements() {
+        let source = "int f(long s, long ns) {\n\treturn g(((long long[]){s, ns}), ((syscall_arg_t[]){0, _NSIG / 8}));\n}\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::C).expect("a C tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::C);
+        let events = facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "f")
+            .map(|symbol| symbol.events.clone())
+            .unwrap_or_default();
+        assert!(events.contains("[\"m\",[0,[\"m\",[[\"n\",\"s\"],[\"n\",\"ns\"]]]]]"), "{events}");
+        assert!(events.contains("[\"m\",[[\"n\",\"syscall_arg_t\"],[\"m\",[0,[\"n\",\"_NSIG\"]]]]]"), "{events}");
     }
 }
 
