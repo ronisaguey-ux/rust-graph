@@ -3199,15 +3199,19 @@ impl<'a> Parser<'a> {
             return false;
         }
         if !stmt.iter().any(|token| self.is_op(token, b"(")) {
-            return false;
+            return stmt.len() == 1
+                && stmt[0].kind == Kind::Ident
+                && matches!(self.raw(&stmt[0]), b"__packed" | b"__aligned");
         }
         let mut at = 0;
         // `__attribute__((__visibility__("hidden"))) int f(void);` and
         // `__declspec(dllexport) int exported(void);`: an attribute is part of
-        // the declaration it precedes, not a value or call of it.
+        // the declaration it precedes, not a value or call of it. A trailing
+        // `} __attribute__((packed));` after an aggregate body leaves only the
+        // attribute clause before `;`, and it names no runtime call or value.
         while at < stmt.len()
             && stmt[at].kind == Kind::Ident
-            && matches!(self.raw(&stmt[at]), b"__attribute__" | b"__attribute" | b"__declspec")
+            && matches!(self.raw(&stmt[at]), b"__attribute__" | b"__attribute" | b"__declspec" | b"__aligned")
         {
             let mut depth = 0i32;
             at += 1;
@@ -3223,6 +3227,9 @@ impl<'a> Parser<'a> {
                 }
                 at += 1;
             }
+        }
+        if at == stmt.len() {
+            return true;
         }
         // `return callee(y);` also opens with two words in a row, and the
         // "two words declare a type" rule below read it as a prototype: the
@@ -7298,5 +7305,15 @@ mod brace_context_tests {
         let js_lang = crate::langs::by_content("js", js_src).unwrap();
         let js_facts = parse(js_src, js_lang);
         assert!(js_facts.symbols.iter().any(|s| s.name == "after"));
+    }
+
+    #[test]
+    fn trailing_c_struct_attributes_emit_no_value_or_call() {
+        let c_src = b"struct HFSExtentKey {\n    unsigned char keyLength;\n    unsigned int startBlock;\n} __attribute__((aligned(2), packed));\n";
+        let c_lang = crate::langs::by_content("c", c_src).unwrap();
+        let c_facts = parse(c_src, c_lang);
+        let module = &c_facts.symbols[0];
+        assert!(module.calls.is_empty(), "unexpected calls: {:?}", module.calls);
+        assert!(!module.events.contains("packed"), "unexpected attribute event: {}", module.events);
     }
 }
