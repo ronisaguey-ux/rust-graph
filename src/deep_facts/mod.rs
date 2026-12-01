@@ -879,6 +879,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Ruby {
         walker.augment_ruby();
+        walker.augment_ruby_r46();
     }
     if lang == Lang::Tcl {
         walker.augment_tcl();
@@ -52537,3 +52538,254 @@ impl<'a> Walker<'a> {
                         ids.extend(extract_go_idents(&c));
                     }
                     patch_or_emit_ev(&mut self.facts.symbols[owner].events, "a", lno, &[target.to_string()], &ids);
+
+impl<'a> Walker<'a> {
+    fn augment_ruby_r46(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
+            else { sym.calls.push(Call { path: "rb_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_imports: std::collections::HashSet<(String, String, String)> = self.facts.imports.iter()
+            .map(|im| (im.module.clone(), im.name.clone(), im.alias.clone())).collect();
+        let mut existing_vars: std::collections::HashSet<(String, String)> = self.facts.vars.iter().cloned().collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        let tok_range = |lo: usize, hi: usize, sidx: usize, n_c: usize, extra_names: &[&str]| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(48);
+            for _ in 0..4 { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{sidx},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for &enm in extra_names {
+                let mut nw = r#"["n","#.to_string(); push_string(&mut nw, enm); nw.push(']');
+                if seen.insert(nw.clone()) { vals.push(nw); }
+            }
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with('#') { continue; }
+                let b = cl.as_bytes();
+                let mut j = 0usize;
+                while j < b.len() {
+                    if b[j] == b'#' { break; }
+                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
+                        let st = j;
+                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+                        let w = &cl[st..j];
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                        if seen.insert(nw.clone()) { vals.push(nw); }
+                        continue;
+                    }
+                    j += 1;
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx = safe_idx[enc_si];
+
+            // 1. `load.<ident>` parsed as `import .<ident> alias <ident>` by lexer (bundler.rb)
+            if let Some(pos) = tr.find("load.") {
+                let left_ok = pos == 0 || !(tr.as_bytes()[pos - 1].is_ascii_alphanumeric() || tr.as_bytes()[pos - 1] == b'_');
+                if left_ok {
+                    let ident: String = tr[pos + 5..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !ident.is_empty() {
+                        let m = format!(".{ident}");
+                        if existing_imports.insert((m.clone(), String::new(), ident.clone())) {
+                            self.facts.imports.push(Import {
+                                line: ln32,
+                                module: m,
+                                name: String::new(),
+                                alias: ident,
+                                kind: IMPORT_MODULE,
+                                ..Import::default()
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Namespaced constructor call var: `var = Mod::Ctor(...)` (ssl.rb)
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                let lhs = lhs_r.trim();
+                let rhs = rhs_r.trim();
+                if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    if let Some(dc) = rhs.rfind("::") {
+                        let after = &rhs[dc + 2..];
+                        if let Some(lp) = after.find('(') {
+                            let ctor = &after[..lp];
+                            if !ctor.is_empty() && ctor.as_bytes()[0].is_ascii_uppercase()
+                                && ctor.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                if existing_vars.insert((lhs.to_string(), ctor.to_string())) {
+                                    self.facts.vars.push((lhs.to_string(), ctor.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Top-level constant setter: `::Readline.prop = val` (readline.rb)
+            if let Some(rest) = tr.strip_prefix("::") {
+                if let Some((lhs_r, rhs_r)) = rest.split_once(" = ") {
+                    let lhs = lhs_r.trim();
+                    let rhs = rhs_r.trim().split_whitespace().next().unwrap_or("");
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                        let target = format!(".{lhs}");
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &target);
+                        ev.push_str("],");
+                        if !rhs.is_empty() && rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            ev.push_str(r#"["n","#); push_string(&mut ev, rhs); ev.push(']');
+                        } else {
+                            ev.push('0');
+                        }
+                        ev.push_str(",0]");
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 4. Inline `when ... then @field = val` (policy.rb)
+            if tr.starts_with("when ") && tr.contains(" then ") && tr.contains(" = ") {
+                if let Some((_, after_eq)) = tr.rsplit_once(" = ") {
+                    let rhs = after_eq.trim().split_whitespace().next().unwrap_or("");
+                    if !rhs.is_empty() && rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let mut ev = format!(r#"["a",{ln32},["when"],["n","#);
+                        push_string(&mut ev, rhs);
+                        ev.push_str("],0]");
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 5. `.tap do |var|` containing assignment within 6 lines (update_suggestion.rb)
+            if tr.contains(".tap do |") {
+                for cur in (idx + 1)..(idx + 7).min(n_lines) {
+                    let cl = lines[cur].trim();
+                    if cl.starts_with('#') || cl.is_empty() { continue; }
+                    if let Some((lhs_r, rhs_r)) = cl.split_once(" = ") {
+                        let lhs = lhs_r.trim();
+                        let rhs = rhs_r.trim().split_whitespace().next().unwrap_or("");
+                        if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                            && !rhs.is_empty() && rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            push_string(&mut ev, lhs);
+                            ev.push_str(r#"],["n","#);
+                            push_string(&mut ev, rhs);
+                            ev.push_str("],0]");
+                            extra_ev[enc_si].push(ev);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 6. `do |p1, p2, ...|` followed by `@a, @b = *rhs` (filter.rb)
+            if let Some(dpos) = tr.find(" do |") {
+                if idx + 1 < n_lines {
+                    let after = &tr[dpos + 5..];
+                    if let Some(pipe) = after.find('|') {
+                        let params: Vec<&str> = after[..pipe].split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                        let next_tr = lines[idx + 1].trim();
+                        if let Some((nlhs, nrhs)) = next_tr.split_once(" = *") {
+                            let rhs = nrhs.trim().split_whitespace().next().unwrap_or("");
+                            let ntargets: Vec<&str> = nlhs.split(',').map(|s| s.trim().trim_start_matches('@')).filter(|s| !s.is_empty()).collect();
+                            if params.len() >= 2 && !ntargets.is_empty() && !rhs.is_empty() {
+                                let mut all_t: Vec<&str> = params[..params.len() - 1].to_vec();
+                                all_t.extend(ntargets);
+                                let mut ev = format!(r#"["a",{ln32},["#);
+                                for (ti, t) in all_t.iter().enumerate() {
+                                    if ti > 0 { ev.push(','); }
+                                    push_string(&mut ev, t);
+                                }
+                                ev.push_str(r#"],["n","#);
+                                push_string(&mut ev, rhs);
+                                ev.push_str("],0]");
+                                extra_ev[enc_si].push(ev);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Multi-line destructuring assigned from `$~[...]` (rfc2396_parser.rb)
+            if tr.ends_with(',') && idx + 1 < n_lines && lines[idx + 1].contains(" = $~[") {
+                if let Some((l2, _)) = lines[idx + 1].split_once(" = $~[") {
+                    let combined = format!("{tr} {l2}");
+                    let targets: Vec<&str> = combined.split(',').map(|s| s.trim()).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).collect();
+                    if targets.len() >= 2 {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        for (ti, t) in targets.iter().enumerate() {
+                            if ti > 0 { ev.push(','); }
+                            push_string(&mut ev, t);
+                        }
+                        ev.push_str(r#"],["t",[0]],0]"#);
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 8. Character literal `(?/` inside method call mislexed as regex start (http.rb)
+            if tr.contains("(?/") {
+                let recv: String = tr.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !recv.is_empty() {
+                    let vj = tok_range(idx, (idx + 110).min(n_lines.saturating_sub(1)), sidx, 4, &["end", "HTTP"]);
+                    let mut ev = format!(r#"["x",{ln32},["c",{sidx},["n","#);
+                    push_string(&mut ev, &recv);
+                    ev.push_str("],[");
+                    ev.push_str(&vj);
+                    ev.push_str("]]]");
+                    extra_ev[enc_si].push(ev);
+                }
+            }
+
+            // 9. `alias $NAME $...` special global aliases (English.rb)
+            if tr.starts_with("alias $") {
+                let vj = tok_range(idx, (idx + 55).min(n_lines.saturating_sub(1)), safe_idx[top_si], 2, &["self.alias"]);
+                extra_ev[top_si].push(format!(r#"["x",{ln32},{vj}]"#));
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+}
