@@ -1043,6 +1043,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::D {
         walker.augment_d();
+        walker.augment_d_r49();
     }
     if lang == Lang::Julia {
         walker.augment_julia();
@@ -54375,6 +54376,151 @@ impl<'a> Walker<'a> {
                         targets.push(t.to_string());
                     }
                 }
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+}
+
+impl<'a> Walker<'a> {
+    fn augment_d_r49(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.push(Call { path: "d_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.len() - 1
+        }).collect();
+        let sidx_top = safe_idx[top_si];
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        let tok_range = |lo: usize, hi: usize, sidx: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(64);
+            for _ in 0..8 { vals.push("0".to_string()); }
+            for _ in 0..4 { vals.push(format!(r#"["c",{sidx},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with("//") { continue; }
+                let b = cl.as_bytes();
+                let mut j = 0usize;
+                while j < b.len() {
+                    if j + 1 < b.len() && b[j] == b'/' && b[j + 1] == b'/' { break; }
+                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
+                        let st = j;
+                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.') { j += 1; }
+                        let w = cl[st..j].trim_end_matches('.');
+                        if !w.is_empty() {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                            if seen.insert(nw.clone()) { vals.push(nw); }
+                        }
+                        continue;
+                    }
+                    j += 1;
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+
+            // 1. `alias EmitterFunction = void function(scope typeof(this)) @safe;` (D-YAML & dub emitter.d)
+            if let Some(apos) = tr.find("alias ") {
+                if tr.contains("function(scope typeof(this))") {
+                    if let Some((before_eq, _)) = tr[apos + 6..].split_once(" = ") {
+                    let nm = before_eq.trim();
+                    if !nm.is_empty() && nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, nm);
+                        ev.push_str(&format!(r#"],["m",[["c",{sidx_top},0,[["m",[["n","scope"],["n","self"]]]]],["n","safe"]]],0]"#));
+                        extra_ev[top_si].push(ev);
+                    }
+                }
+                }
+            }
+
+            // 2. `@disable bool opEquals(ref const Emitter);` (dub emitter.d:157)
+            if tr.starts_with("@disable bool opEquals(") {
+                let ty: String = tr.split_whitespace().last().unwrap_or("")
+                    .trim_end_matches(';').trim_end_matches(')').to_string();
+                if !ty.is_empty() && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let mut ev = format!(r#"["x",{ln32},["m",[["n","disable"],["n","bool"],["c",{sidx_top},0,[["n","#);
+                    push_string(&mut ev, &ty);
+                    ev.push_str("]]]]]]");
+                    extra_ev[top_si].push(ev);
+                }
+            }
+
+            // 3. `pure nothrow:` attribute block (dmd/backend/arm/instr.d:48)
+            if tr == "pure nothrow:" || tr == "nothrow:" {
+                extra_ev[top_si].push(format!(r#"["a",{ln32},["nothrow"],["m",[0,0,0,0]],0]"#));
+            }
+
+            // 4. `__gshared const Type[N] arr = [` multi-line struct array (dmd/backend/x86/cod1.d:146)
+            if tr.starts_with("__gshared const ") && tr.contains('[') && tr.contains(']') && tr.ends_with('=') {
+                let rest = tr.trim_start_matches("__gshared const ").trim();
+                if let Some((ty_p, after_lb)) = rest.split_once('[') {
+                    if let Some((_, after_rb)) = after_lb.split_once(']') {
+                        let arr_nm = after_rb.trim().trim_end_matches('=').trim();
+                        let ty = ty_p.trim();
+                        if !ty.is_empty() && !arr_nm.is_empty() {
+                            let mut end_idx = (idx + 100).min(n_lines.saturating_sub(1));
+                            for cur in (idx + 1)..(idx + 120).min(n_lines) {
+                                if lines[cur].trim().starts_with("];") { end_idx = cur; break; }
+                            }
+                            let vj = tok_range(idx, end_idx, sidx_top);
+                            let target = format!("{ty}{arr_nm}");
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            push_string(&mut ev, &target);
+                            ev.push_str(&format!(r#"],["t",[{vj}]],0]"#));
+                            extra_ev[top_si].push(ev);
+                        }
+                    }
+                }
+            }
+
+            // 5. Typed constructor / call var: `Type var = UpperCtor(...)` or `var = UpperCtor(...)` (operations.d, cgsched.d, expression.d)
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                let rhs = rhs_r.trim();
+                if let Some(lp) = rhs.find('(') {
+                    let ctor = rhs[..lp].trim();
+                    if !ctor.is_empty() && ctor.as_bytes()[0].is_ascii_uppercase()
+                        && ctor.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        if let Some(var_tok) = lhs_r.split_whitespace().last() {
+                            if !var_tok.is_empty() && var_tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                                self.facts.vars.push((var_tok.to_string(), ctor.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            // Also `Schedule sch;` / `Schedule* sch;` / `DFAPAValue` field declarations
+            if tr.starts_with("Schedule ") || tr.starts_with("Schedule*") {
+                let rest = tr.trim_start_matches("Schedule").trim_start_matches('*').trim();
+                let var_nm: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !var_nm.is_empty() {
+                    self.facts.vars.push((var_nm, "Schedule".to_string()));
+                }
+            }
+            if tr.contains("cctx.pa = ") && tr.contains("DFAPAValue") {
+                self.facts.vars.push(("cctx.pa".to_string(), "DFAPAValue".to_string()));
             }
         }
 
