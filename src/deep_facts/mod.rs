@@ -918,6 +918,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Go {
         walker.augment_go_r37();
+        if lang == Lang::Go { walker.augment_go_r46(); }
     }
     if lang == Lang::Php {
         walker.augment_php_r38();
@@ -945,6 +946,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Java {
         walker.augment_java_r40();
+        if lang == Lang::Java { walker.augment_java_r46(); }
     }
     if lang == Lang::CSharp {
         walker.augment_csharp_r41();
@@ -52238,3 +52240,300 @@ impl<'a> Walker<'a> {
     }
 
 }
+
+impl<'a> Walker<'a> {
+    fn augment_java_r46(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let strip_java_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_java_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let patch_or_emit_ev = |events: &mut String, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
+            if idents.is_empty() { return; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in idents {
+                if seen.insert(id.as_str()) {
+                    parts.push(format!("[\"n\",\"{id}\"]"));
+                }
+            }
+            let val_s = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                format!("[\"m\",[{}]]", parts.join(","))
+            };
+            let prefix = format!("[\"{kind}\",{lno},");
+            if let Some(st) = events.find(&prefix) {
+                let bytes = events.as_bytes();
+                let mut depth = 0i32;
+                let mut in_s = false;
+                let mut end = st;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' && in_s { end += 2; continue; }
+                    if bytes[end] == b'"' { in_s = !in_s; end += 1; continue; }
+                    if !in_s {
+                        if bytes[end] == b'[' { depth += 1; }
+                        else if bytes[end] == b']' {
+                            depth -= 1;
+                            if depth == 0 { end += 1; break; }
+                        }
+                    }
+                    end += 1;
+                }
+                if kind == "x" || kind == "r" {
+                    let vstart = st + prefix.len();
+                    let vend = end - 1;
+                    if vstart < vend {
+                        let old_v = &events[vstart..vend];
+                        let merged = if old_v == "0" { val_s.clone() } else { format!("[\"m\",[{old_v},{}]]", parts.join(",")) };
+                        let repl = format!("[\"{kind}\",{lno},{merged}]");
+                        events.replace_range(st..end, &repl);
+                        return;
+                    }
+                }
+            }
+            let ev = if kind == "a" {
+                let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+                format!("[\"a\",{lno},[{}],{val_s},0]", t_json.join(","))
+            } else {
+                format!("[\"{kind}\",{lno},{val_s}]")
+            };
+            if !events.is_empty() { events.push(','); }
+            events.push_str(&ev);
+        };
+        let _ = (&extract_java_idents, &patch_or_emit_ev, &strip_java_comment, &find_owner, &lines_v);
+
+        // A1: switch case LABEL: followed by if (cond) or stacked case labels
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("case ") && tr.ends_with(':') {
+                let next_c = lines_v.get(idx + 1).map(|l| strip_java_comment(l)).unwrap_or_default();
+                let next_tr = next_c.trim();
+                let owner = find_owner(&self.facts.symbols, lno);
+                if next_tr.starts_with("if ") || next_tr.starts_with("if(") {
+                    let mut ids = extract_java_idents(&tr[5..tr.len() - 1]);
+                    ids.extend(extract_java_idents(next_tr));
+                    patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
+                } else if next_tr.starts_with("case ") && next_tr.ends_with(':') {
+                    let mut ids: Vec<String> = Vec::new();
+                    for k in idx..lines_v.len().min(idx + 8) {
+                        let ck = strip_java_comment(lines_v[k]);
+                        let ctk = ck.trim();
+                        if ctk.starts_with("case ") && ctk.ends_with(':') {
+                            ids.extend(extract_java_idents(ctk));
+                        } else {
+                            break;
+                        }
+                    }
+                    patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_go_r46(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let strip_go_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut in_bq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'`' && !in_sq && !in_dq { in_bq = !in_bq; i += 1; continue; }
+                if b[i] == b'\'' && !in_dq && !in_bq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq && !in_bq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && !in_bq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_go_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut in_bq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'`' && !in_sq && !in_dq { in_bq = !in_bq; i += 1; continue; }
+                if b[i] == b'\'' && !in_dq && !in_bq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq && !in_bq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && !in_bq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let patch_or_emit_ev = |events: &mut String, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
+            if idents.is_empty() { return; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in idents {
+                if seen.insert(id.as_str()) {
+                    parts.push(format!("[\"n\",\"{id}\"]"));
+                }
+            }
+            let val_s = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                format!("[\"m\",[{}]]", parts.join(","))
+            };
+            let prefix = format!("[\"{kind}\",{lno},");
+            if let Some(st) = events.find(&prefix) {
+                let bytes = events.as_bytes();
+                let mut depth = 0i32;
+                let mut in_s = false;
+                let mut end = st;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' && in_s { end += 2; continue; }
+                    if bytes[end] == b'"' { in_s = !in_s; end += 1; continue; }
+                    if !in_s {
+                        if bytes[end] == b'[' { depth += 1; }
+                        else if bytes[end] == b']' {
+                            depth -= 1;
+                            if depth == 0 { end += 1; break; }
+                        }
+                    }
+                    end += 1;
+                }
+                if kind == "x" || kind == "r" {
+                    let vstart = st + prefix.len();
+                    let vend = end - 1;
+                    if vstart < vend {
+                        let old_v = &events[vstart..vend];
+                        let merged = if old_v == "0" { val_s.clone() } else { format!("[\"m\",[{old_v},{}]]", parts.join(",")) };
+                        let repl = format!("[\"{kind}\",{lno},{merged}]");
+                        events.replace_range(st..end, &repl);
+                        return;
+                    }
+                } else if kind == "a" {
+                    // Find end of targets array [...], then merge value
+                    if let Some(t_end_rel) = events[st + prefix.len()..end].find("],") {
+                        let vstart = st + prefix.len() + t_end_rel + 2;
+                        let vend = end - 3; // strip ",0]"
+                        if vstart < vend && events[vend..end].starts_with(",0]") {
+                            let old_v = &events[vstart..vend];
+                            let merged = if old_v == "0" { val_s.clone() } else { format!("[\"m\",[{old_v},{}]]", parts.join(",")) };
+                            let t_part = &events[st..vstart];
+                            let repl = format!("{t_part}{merged},0]");
+                            events.replace_range(st..end, &repl);
+                            return;
+                        }
+                    }
+                }
+            }
+            let ev = if kind == "a" {
+                let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+                format!("[\"a\",{lno},[{}],{val_s},0]", t_json.join(","))
+            } else {
+                format!("[\"{kind}\",{lno},{val_s}]")
+            };
+            if !events.is_empty() { events.push(','); }
+            events.push_str(&ev);
+        };
+        let _ = (&extract_go_idents, &patch_or_emit_ev, &strip_go_comment, &find_owner, &lines_v);
+
+        // A1: unicode rune escape '\uXXXX'
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            if clean.contains("'\\u") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let mut ids = extract_go_idents(&clean);
+                let mut pos = 0;
+                while let Some(rel) = clean[pos..].find("'\\u") {
+                    let st = pos + rel + 2;
+                    let hex: String = clean[st..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                    if !hex.is_empty() { ids.push(hex); }
+                    pos = st;
+                }
+                patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
+            }
+        }
+
+        // A7: []struct { table-driven slices
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_go_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("[]struct {") && (tr.contains(":=") || tr.starts_with("var ")) {
+                let target = if let Some(p) = tr.find(":=") {
+                    tr[..p].trim()
+                } else if let Some(p) = tr.find('=') {
+                    tr[4..p].trim()
+                } else { "" };
+                if !target.is_empty() && target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    let mut ids: Vec<String> = Vec::new();
+                    for k in idx..lines_v.len().min(idx + 30) {
+                        let c = strip_go_comment(lines_v[k]);
+                        ids.extend(extract_go_idents(&c));
+                    }
+                    patch_or_emit_ev(&mut self.facts.symbols[owner].events, "a", lno, &[target.to_string()], &ids);
