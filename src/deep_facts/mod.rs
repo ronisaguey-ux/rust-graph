@@ -1023,6 +1023,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Pascal {
         walker.augment_pascal();
         walker.augment_pascal_r43();
+        walker.augment_pascal_r49b();
     }
     if lang == Lang::CSharp {
         walker.augment_csharp_r30();
@@ -1082,6 +1083,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Kotlin {
         walker.augment_kotlin();
+        walker.augment_crystal_r49b();
         walker.augment_kotlin_r42();
     }
     if lang == Lang::Java {
@@ -55920,4 +55922,269 @@ impl<'a> Walker<'a> {
         }
         // end augment_sql_r52
     }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_crystal_r49b(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let extract_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let w = String::from_utf8_lossy(&b[st..i]).to_string();
+                    if !out.contains(&w) { out.push(w); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let make_val_json = |ids: &[String]| -> String {
+            if ids.is_empty() { return "0".to_string(); }
+            if ids.len() == 1 { return format!("[\"n\",\"{}\"]", ids[0]); }
+            let inner: Vec<String> = ids.iter().map(|w| format!("[\"n\",\"{}\"]", w)).collect();
+            format!("[\"m\",[{}]]", inner.join(","))
+        };
+        let patch_or_emit_ev = |syms: &mut [Symbol], owner_idx: usize, kind: &str, lno: u32, targets: &[String], val_json: &str| {
+            let Some(sym) = syms.get_mut(owner_idx) else { return; };
+            let (prefix, new_ev) = if kind == "a" {
+                let tjson: Vec<String> = targets.iter().map(|t| format!("\"{}\"", t)).collect();
+                let p = format!("[\"a\",{},[{}],", lno, tjson.join(","));
+                let ev = format!("{}{},0]", p, val_json);
+                (p, ev)
+            } else {
+                let p = format!("[\"{}\",{},", kind, lno);
+                let ev = format!("{}{}]", p, val_json);
+                (p, ev)
+            };
+            if let Some(pos) = sym.events.find(&prefix) {
+                // find matching closing bracket of this event array
+                let eb = sym.events.as_bytes();
+                let mut depth = 0i32;
+                let mut in_s = false;
+                let mut end = pos;
+                while end < eb.len() {
+                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
+                    else if !in_s {
+                        if eb[end] == b'[' { depth += 1; }
+                        else if eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
+                    }
+                    end += 1;
+                }
+                if end > pos && depth == 0 {
+                    sym.events.replace_range(pos..end, &new_ev);
+                    return;
+                }
+            }
+            if !sym.events.is_empty() {
+                sym.events.push(',');
+            }
+            sym.events.push_str(&new_ev);
+        };
+
+        // A1: Crystal `def self.name : RetType` emitting return-type symbol kind 1
+        {
+            for (idx, raw) in lines_v.iter().enumerate() {
+                let lno = (idx + 1) as u32;
+                let tr = raw.trim();
+                if tr.starts_with("def self.") {
+                    if let Some(col) = tr.find(" : ") {
+                        let rty: String = tr[col + 3..].trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                        if !rty.is_empty() && !self.facts.symbols.iter().any(|s| s.name == rty && s.line == lno && s.kind == 1) {
+                            self.facts.symbols.push(Symbol {
+                                key: rty.clone(), name: rty, owner: String::new(), kind: 1, line: lno, end_line: lno, ..Symbol::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // A3: Crystal `CONST = {` hash table with Char or String unicode values
+        {
+            for (idx, raw) in lines_v.iter().enumerate() {
+                let lno = (idx + 1) as u32;
+                let tr = raw.trim();
+                if let Some(eq) = tr.find(" = {") {
+                    let lhs = tr[..eq].trim();
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && idx + 1 < lines_v.len() {
+                        let next_l = lines_v[idx + 1];
+                        if next_l.contains("=> '") {
+                            patch_or_emit_ev(&mut self.facts.symbols, 0, "a", lno, &[lhs.to_string()], "[\"n\",\"Char\"]");
+                        } else if next_l.contains("=> \"") {
+                            patch_or_emit_ev(&mut self.facts.symbols, 0, "a", lno, &[lhs.to_string()], "[\"n\",\"String\"]");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+    fn augment_pascal_r49b(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let extract_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\'' { in_sq = !in_sq; i += 1; continue; }
+                if !in_sq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let w = String::from_utf8_lossy(&b[st..i]).to_ascii_lowercase();
+                    if !out.contains(&w) { out.push(w); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let make_val_json = |ids: &[String]| -> String {
+            if ids.is_empty() { return "0".to_string(); }
+            if ids.len() == 1 { return format!("[\"n\",\"{}\"]", ids[0]); }
+            let inner: Vec<String> = ids.iter().map(|w| format!("[\"n\",\"{}\"]", w)).collect();
+            format!("[\"m\",[{}]]", inner.join(","))
+        };
+        let patch_or_emit_ev = |syms: &mut [Symbol], owner_idx: usize, kind: &str, lno: u32, targets: &[String], val_json: &str| {
+            let Some(sym) = syms.get_mut(owner_idx) else { return; };
+            let (prefix, new_ev) = if kind == "a" {
+                let tjson: Vec<String> = targets.iter().map(|t| format!("\"{}\"", t)).collect();
+                let p = format!("[\"a\",{},[{}],", lno, tjson.join(","));
+                let ev = format!("{}{},0]", p, val_json);
+                (p, ev)
+            } else {
+                let p = format!("[\"{}\",{},", kind, lno);
+                let ev = format!("{}{}]", p, val_json);
+                (p, ev)
+            };
+            if let Some(pos) = sym.events.find(&prefix) {
+                // find matching closing bracket of this event array
+                let eb = sym.events.as_bytes();
+                let mut depth = 0i32;
+                let mut in_s = false;
+                let mut end = pos;
+                while end < eb.len() {
+                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
+                    else if !in_s {
+                        if eb[end] == b'[' { depth += 1; }
+                        else if eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
+                    }
+                    end += 1;
+                }
+                if end > pos && depth == 0 {
+                    sym.events.replace_range(pos..end, &new_ev);
+                    return;
+                }
+            }
+            if !sym.events.is_empty() {
+                sym.events.push(',');
+            }
+            sym.events.push_str(&new_ev);
+        };
+
+        // A4: Pascal `const` section header followed by blank/comment line then `NAME = VAL;`
+        {
+            for (idx, raw) in lines_v.iter().enumerate() {
+                let lno = (idx + 1) as u32;
+                let tr = raw.trim();
+                if !tr.eq_ignore_ascii_case("const") { continue; }
+                let mut j = idx + 1;
+                while j < lines_v.len() && j <= idx + 6 {
+                    let nt = lines_v[j].trim();
+                    if nt.is_empty() || nt.starts_with("//") || nt.starts_with('{') || nt.starts_with("(*") {
+                        j += 1;
+                        continue;
+                    }
+                    if let Some(eq) = nt.find('=') {
+                        if !nt[..eq].contains(':') {
+                            let lhs = nt[..eq].trim().to_ascii_lowercase();
+                            let rhs = nt[eq + 1..].trim().trim_end_matches(';').trim();
+                            if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                let val_json = if let Some(hex) = rhs.strip_prefix('$') {
+                                    let h: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_lowercase();
+                                    if h.chars().any(|c| c.is_ascii_alphabetic()) {
+                                        format!("[\"n\",\"{}\"]", h)
+                                    } else {
+                                        "0".to_string()
+                                    }
+                                } else {
+                                    let ids = extract_idents(rhs);
+                                    make_val_json(&ids)
+                                };
+                                patch_or_emit_ev(&mut self.facts.symbols, 0, "a", lno, &[lhs], &val_json);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // A5: Pascal dotted calls Obj.Method(...) on if/assignment lines
+        {
+            for (idx, raw) in lines_v.iter().enumerate() {
+                let lno = (idx + 1) as u32;
+                let tr = raw.trim();
+                if tr.starts_with("//") || tr.starts_with('{') || tr.starts_with("(*") || !tr.contains('.') || !tr.contains('(') { continue; }
+                let b = tr.as_bytes();
+                let mut k = 0;
+                let mut in_sq = false;
+                while k < b.len() {
+                    if b[k] == b'\'' { in_sq = !in_sq; k += 1; continue; }
+                    if !in_sq && (b[k].is_ascii_alphabetic() || b[k] == b'_') {
+                        let st = k;
+                        while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_' || b[k] == b'.') { k += 1; }
+                        if k < b.len() && b[k] == b'(' {
+                            let path = tr[st..k].trim_matches('.').to_ascii_lowercase();
+                            if path.contains('.') && !path.starts_with("inherited") {
+                                let owner_idx = find_owner(&self.facts.symbols, lno);
+                                if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                    if !sym.calls.iter().any(|c| c.line == lno && c.path == path) {
+                                        sym.calls.push(Call { path, line: lno });
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    k += 1;
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
 }
