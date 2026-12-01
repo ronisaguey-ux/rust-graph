@@ -48582,7 +48582,7 @@ impl<'a> Walker<'a> {
                     parts.push(format!("[\"n\",\"{id}\"]"));
                 }
             }
-            let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+            let t_json: Vec<String> = targets.iter().map(|t| { let mut s = String::new(); push_string(&mut s, t); s }).collect();
             let ev = format!("{{\"k\":\"{kind}\",\"l\":{lno},\"t\":[{}],\"v\":[\"m\",[{}]]}}", t_json.join(","), parts.join(","));
             append_ev(&mut syms[owner].events, &ev);
         };
