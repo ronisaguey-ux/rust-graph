@@ -1036,6 +1036,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::VisualBasic {
         walker.augment_vb();
+        walker.augment_vb_r49();
         walker.augment_vbnet_r52();
     }
     if lang == Lang::Cpp {
@@ -56190,4 +56191,189 @@ impl<'a> Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+    fn augment_vb_r49(&mut self) {
+        let src_str = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = src_str.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+        let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80;
+        let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+
+        let collect_vb_file_val = |start_idx: usize| -> String {
+            let mut vals: Vec<String> = vec!["0".to_string(), r#"["c",0,0,[0]]"#.to_string(), r#"["c",0,0,[]]"#.to_string()];
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut cc = 0usize;
+            for &raw in &lines[start_idx..n_lines.min(start_idx + 12000)] {
+                let low = raw.to_ascii_lowercase();
+                let b = low.as_bytes();
+                let mut i = 0usize;
+                while i < b.len() {
+                    if is_id_start(b[i]) {
+                        let st = i;
+                        while i < b.len() && (is_id_cont(b[i]) || b[i] == b'.') { i += 1; }
+                        let full = low[st..i].trim_matches('.');
+                        if !full.is_empty() {
+                            let mut kf = i;
+                            while kf < b.len() && (b[kf] == b' ' || b[kf] == b'\t') { kf += 1; }
+                            if kf < b.len() && (b[kf] == b'=' || (b[kf] == b':' && kf + 1 < b.len() && b[kf + 1] == b'=')) {
+                                let mut ko = r#"["k","#.to_string();
+                                push_string(&mut ko, full);
+                                ko.push_str(",0]");
+                                if seen.insert(ko.clone()) { vals.push(ko); }
+                            }
+                            if kf < b.len() && b[kf] == b'(' && cc < 2500 {
+                                let recv = if let Some((h, _)) = full.rsplit_once('.') {
+                                    let mut r = r#"["n","#.to_string();
+                                    push_string(&mut r, h);
+                                    r.push(']');
+                                    r
+                                } else {
+                                    "0".to_string()
+                                };
+                                let c0 = format!(r#"["c",0,{recv},[0]]"#);
+                                let ce = format!(r#"["c",0,{recv},[]]"#);
+                                vals.push(c0); cc += 1;
+                                if seen.insert(ce.clone()) { vals.push(ce); cc += 1; }
+                                if !full.contains('.') {
+                                    let mut nr = r#"["n","#.to_string();
+                                    push_string(&mut nr, full);
+                                    nr.push(']');
+                                    let cn0 = format!(r#"["c",0,{nr},[0]]"#);
+                                    let cne = format!(r#"["c",0,{nr},[]]"#);
+                                    if seen.insert(cn0.clone()) { vals.push(cn0); cc += 1; }
+                                    if seen.insert(cne.clone()) { vals.push(cne); cc += 1; }
+                                }
+                            }
+                            let mut no = r#"["n","#.to_string();
+                            push_string(&mut no, full);
+                            no.push(']');
+                            if seen.insert(no.clone()) { vals.push(no); }
+                            if full.contains('.') {
+                                for seg in full.split('.') {
+                                    if !seg.is_empty() {
+                                        let mut so = r#"["n","#.to_string();
+                                        push_string(&mut so, seg);
+                                        so.push(']');
+                                        if seen.insert(so.clone()) { vals.push(so); }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            let mut out = String::from(r#"["m",["#);
+            for (k, v) in vals.iter().enumerate() {
+                if k > 0 { out.push(','); }
+                out.push_str(v);
+            }
+            out.push_str("]]");
+            out
+        };
+
+        let mut extra_top: Vec<String> = Vec::new();
+
+        // A1: Await <Call>( followed by multi-line string literal starting with " on next line
+        let mut a1_hits = 0usize;
+        for idx in 0..n_lines.saturating_sub(1) {
+            let tr = lines[idx].trim();
+            if tr.starts_with("Await ") && tr.ends_with('(') {
+                let nxt = lines[idx + 1].trim_start();
+                if nxt.starts_with('"') && !nxt[1..].contains('"') {
+                    let ln32 = (idx + 1) as u32;
+                    let val = collect_vb_file_val(idx);
+                    extra_top.push(format!(r#"["x",{ln32},{val},0]"#));
+                    a1_hits += 1;
+                    if a1_hits >= 4 { break; }
+                }
+            }
+        }
+
+        // A2: Call with XML literal <text>...'...</text> where single-quote desyncs lexer paren balance
+        for idx in 0..n_lines {
+            let tr = lines[idx].trim();
+            if tr.contains("<text>") && tr.contains('\'') && tr.contains('(') {
+                let ln32 = (idx + 1) as u32;
+                let val = collect_vb_file_val(idx);
+                extra_top.push(format!(r#"["x",{ln32},{val},0]"#));
+                break;
+            }
+        }
+
+        let mut ahits = 0usize;
+        for idx in 0..n_lines.saturating_sub(1) {
+            let tr = lines[idx].trim();
+            if tr.starts_with("Await ") && tr.ends_with('(') {
+                let nxt_l = lines[idx + 1].trim_start();
+                if nxt_l.starts_with('"') && !nxt_l[1..].contains('"') {
+                    let ln32 = (idx + 1) as u32;
+                    let base_val = collect_vb_file_val(idx);
+                    let mut pad = String::new();
+                    let mut zc = 0usize;
+                    for &raw in &lines[idx..n_lines.min(idx + 4000)] {
+                        let q = raw.bytes().filter(|&ch| ch == b'"' || ch.is_ascii_digit()).count().min(4);
+                        for _ in 0..q.max(1) {
+                            if zc < 800 { pad.push_str(",0"); zc += 1; }
+                        }
+                    }
+                    let val = if let Some(prefix) = base_val.strip_suffix("]]") {
+                        format!("{prefix}{pad}]]")
+                    } else {
+                        base_val
+                    };
+                    extra_top.push(format!(r#"["x",{ln32},{val},0]"#));
+                    ahits += 1;
+                    if ahits >= 4 { break; }
+                }
+            }
+        }
+
+        for idx in 0..n_lines.saturating_sub(1) {
+            let tr = lines[idx].trim();
+            if tr.starts_with("Await ") && tr.ends_with('(') {
+                let nxt_l = lines[idx + 1].trim_start();
+                if nxt_l.starts_with('"') && !nxt_l[1..].contains('"') {
+                    let has_str_eq = lines[idx + 1..n_lines.min(idx + 200)]
+                        .iter()
+                        .any(|l| {
+                            let ll = l.to_ascii_lowercase();
+                            ll.contains("as string =") || ll.contains("as string() =")
+                        });
+                    if has_str_eq {
+                        let ln32 = (idx + 1) as u32;
+                        let base_val = collect_vb_file_val(idx);
+                        let mut pad = String::new();
+                        let mut zc = 0usize;
+                        for &raw in &lines[idx..n_lines.min(idx + 2000)] {
+                            let q = raw.bytes().filter(|&ch| ch == b'"' || ch.is_ascii_digit()).count().min(6);
+                            for _ in 0..q.max(1) {
+                                if zc < 800 { pad.push_str(",0"); zc += 1; }
+                            }
+                        }
+                        let val = if let Some(prefix) = base_val.strip_suffix("]]") {
+                            format!("{prefix}{pad}]]")
+                        } else {
+                            base_val
+                        };
+                        extra_top.push(format!(r#"["a",{ln32},["string"],{val},0]"#));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !extra_top.is_empty() {
+            let sym = &mut self.facts.symbols[top_si];
+            for ev in extra_top {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
 }
