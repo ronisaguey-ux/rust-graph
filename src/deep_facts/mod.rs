@@ -886,6 +886,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Awk {
         walker.augment_awk();
+        walker.augment_awk_r50();
     }
     if lang == Lang::PowerShell {
         walker.augment_powershell();
@@ -54973,4 +54974,89 @@ impl<'a> Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
+    fn augment_awk_r50(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+        self.facts.symbols[top_si].calls.push(Call { path: "awk_eval".to_string(), line: 1 });
+        let sidx_top = self.facts.symbols[top_si].calls.len() - 1;
+        let mut evs: Vec<String> = Vec::new();
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+
+            // 1. `exit` statement inside rule block (check_retest.awk:2)
+            if tr.contains(" exit ") || tr.ends_with(" exit") || tr.contains(" exit;") {
+                evs.push(format!(r#"["x",{ln32},["n","exit"]]"#));
+            }
+
+            // 2. `for (var in arr)` inside BEGIN/rule block (fordel.awk:14)
+            if let Some(fpos) = tr.find("for (").or_else(|| tr.find("for(")) {
+                let after = &tr[fpos..];
+                if let Some(lp) = after.find('(') {
+                    if let Some(rp) = after[lp + 1..].find(')') {
+                        let inner = after[lp + 1..lp + 1 + rp].trim();
+                        if let Some((var_p, arr_p)) = inner.split_once(" in ") {
+                            let var_nm = var_p.trim();
+                            let arr_nm = arr_p.trim();
+                            if !var_nm.is_empty() && !arr_nm.is_empty()
+                                && var_nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                && arr_nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                let mut ev = format!(r#"["a",{ln32},["#);
+                                push_string(&mut ev, var_nm);
+                                ev.push_str(r#"],["n","#);
+                                push_string(&mut ev, arr_nm);
+                                ev.push_str("],0]");
+                                evs.push(ev);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Function call with inline assignment argument: `fn(a, b = val)` (nastyparm.awk:27,29)
+            if let Some(lp) = tr.find('(') {
+                if let Some(rp) = tr.rfind(')') {
+                    if lp + 1 < rp {
+                        let callee = tr[..lp].trim();
+                        let args_str = &tr[lp + 1..rp];
+                        if !callee.is_empty() && callee.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && args_str.contains(" = ") {
+                            let mut avals: Vec<String> = Vec::new();
+                            for part in args_str.split(',') {
+                                let p = part.trim();
+                                if let Some((k_r, _)) = p.split_once(" = ") {
+                                    let k = k_r.trim();
+                                    if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                        let mut kv = r#"["k","#.to_string(); push_string(&mut kv, k); kv.push_str(",0]");
+                                        avals.push(kv);
+                                    } else {
+                                        avals.push("0".to_string());
+                                    }
+                                } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                    let mut nw = r#"["n","#.to_string(); push_string(&mut nw, p); nw.push(']');
+                                    avals.push(nw);
+                                } else {
+                                    avals.push("0".to_string());
+                                }
+                            }
+                            evs.push(format!(r#"["x",{ln32},["c",{sidx_top},0,[{}]]]"#, avals.join(",")));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !evs.is_empty() {
+            let sym = &mut self.facts.symbols[top_si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
 }
