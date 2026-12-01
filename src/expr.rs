@@ -2625,7 +2625,11 @@ impl Emit<'_> {
                 return;
             }
         }
-        let head = if word == "this" || word == "self" || (!self.receiver.is_empty() && word == self.receiver) {
+        // `this::this_type(cont)`, `let this = self.project();`: Rust has no
+        // `this` keyword, so the word is an ordinary name (a module, a
+        // binding) and the CST writes it as `this`, not as the receiver.
+        let this_is_receiver = word == "this" && self.lang.tag != "RS";
+        let head = if this_is_receiver || word == "self" || (!self.receiver.is_empty() && word == self.receiver) {
             "self".to_string()
         } else if self.lang.tag == "SWIFT"
             && self.op_byte(0) != b'('
