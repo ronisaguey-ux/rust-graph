@@ -1516,6 +1516,31 @@ impl<'a> Walker<'a> {
                     k += 1;
                     continue;
                 }
+                // `r#"{"value":"\"Inter\""}"#` (and `br"…"`): a raw string ends
+                // only at `"` plus its own hashes, so the quotes inside it do
+                // not toggle the string state. Counted one by one, an odd
+                // count left a `/*` inside the string reading as a comment
+                // that never closed, and no line after it was recovered.
+                if !in_str && raw[k] == b'r' && (k == 0 || !(raw[k - 1].is_ascii_alphanumeric() || raw[k - 1] == b'_') || (raw[k - 1] == b'b' && (k == 1 || !(raw[k - 2].is_ascii_alphanumeric() || raw[k - 2] == b'_')))) {
+                    let mut q = k + 1;
+                    while q < raw.len() && raw[q] == b'#' {
+                        q += 1;
+                    }
+                    if q < raw.len() && raw[q] == b'"' {
+                        let hashes = q - k - 1;
+                        let mut e = q + 1;
+                        let mut end = raw.len();
+                        while e < raw.len() {
+                            if raw[e] == b'"' && raw.len() - e - 1 >= hashes && raw[e + 1..e + 1 + hashes].iter().all(|&h| h == b'#') {
+                                end = e + 1 + hashes;
+                                break;
+                            }
+                            e += 1;
+                        }
+                        k = end;
+                        continue;
+                    }
+                }
                 if raw[k] == b'"' && (k == 0 || raw[k - 1] != b'\\') {
                     in_str = !in_str;
                     k += 1;
