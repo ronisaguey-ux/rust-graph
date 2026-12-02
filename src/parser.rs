@@ -1134,6 +1134,13 @@ impl<'a> Parser<'a> {
             let initialiser = self.lang.tag == "CS" && self.cs_new_initialiser();
             let before = self.frames.len();
             self.open_block();
+            // `const a = 1, d = function (e, t) { this.type = e, this.x = t; };`:
+            // a body starts outside the declarator list its function is a value
+            // in. Left set, the body's comma operator was split as declarators,
+            // so `this.x = t` moved to its own statement the CST never writes.
+            if self.frames.len() > before {
+                self.declaring = false;
+            }
             if (type_body || macro_body) && self.frames.len() > before {
                 self.frames[before].type_only = true;
             }

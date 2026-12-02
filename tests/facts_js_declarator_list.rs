@@ -54,3 +54,18 @@ fn a_declarator_list_goes_on_after_a_function_body() {
     let verdict = pipeline::loses_in(&lexer, &deep, source);
     assert!(!verdict.lost(), "{}", verdict.detail());
 }
+
+#[test]
+fn a_function_body_starts_outside_the_declarator_list() {
+    // `this.type = e, this.x = t` is one statement with the comma operator:
+    // the list the function is a value in does not reach into its body.
+    for head in ["const a = g(o), d = function (e, t) {", "const a = 1, d = (e, t) => {"] {
+        let source = format!("function f(o) {{\n  {head}\n    this.type = e, this.x = t;\n  }};\n}}\n");
+        let language = langs::by_content("js", source.as_bytes()).expect("a JavaScript row");
+        let lexer = parser::parse(source.as_bytes(), language);
+        let cst = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a JavaScript tree");
+        let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::JavaScript);
+        let verdict = pipeline::loses_in(&lexer, &deep, &source);
+        assert!(!verdict.lost(), "{head}: {}", verdict.detail());
+    }
+}
