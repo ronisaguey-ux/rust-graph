@@ -2466,6 +2466,15 @@ impl Emit<'_> {
             return;
         }
         self.pos += 1;
+        // `break (Operation::Read(Err(e)), buf);` (tokio fs/file.rs): in Rust
+        // `break` carries the loop's value, and a parenthesised value is a
+        // tuple, not arguments. Left to `chain()` it filed a call to `break`
+        // the CST never writes; the word stays a name, as in `break a(x)`, and
+        // the group is read next as the value.
+        if self.lang.tag == "RS" && word == "break" && self.op_byte(0) == b'(' {
+            out.push_str("[\"n\",\"break\"]");
+            return;
+        }
         // `strings.FieldsFunc(line, func(r rune) bool { … })`: in Go `func`
         // introduces a function literal or type, never a call. Left to
         // `chain()` it read the parameter list as arguments to a callee named
