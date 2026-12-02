@@ -88,3 +88,19 @@ fn a_declarator_list_goes_on_after_a_callback_body() {
         assert!(!verdict.lost(), "{value}: {}", verdict.detail());
     }
 }
+
+#[test]
+fn a_keyword_spelled_binder_is_a_declarator_name() {
+    // d3: `var document = this.ownerDocument, namespace = this.namespaceURI;`.
+    // `namespace` and `interface` lex as keywords in the CST, which bound
+    // nothing for them, so the lexer's event looked lost.
+    for name in ["namespace", "interface"] {
+        let source = format!("function create() {{\n  var document = this.ownerDocument, {name} = this.namespaceURI;\n  return {name};\n}}\n");
+        let language = langs::by_content("js", source.as_bytes()).expect("a JavaScript row");
+        let lexer = parser::parse(source.as_bytes(), language);
+        let cst = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a JavaScript tree");
+        let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::JavaScript);
+        let verdict = pipeline::loses_in(&lexer, &deep, &source);
+        assert!(!verdict.lost(), "{name}: {}", verdict.detail());
+    }
+}

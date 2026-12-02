@@ -2239,6 +2239,12 @@ impl<'a> Walker<'a> {
                 | "from" | "of" | "module" | "keyof" => {
                     out.push(self.text_string(node))
                 }
+                // `var document = …, namespace = this.namespaceURI;`: in a
+                // JavaScript or TypeScript binding position `namespace` and
+                // `interface` are names (the grammar's `_name` takes both), but
+                // each lexes as its own keyword kind, so the declarator bound
+                // nothing and its event vanished from the CST record.
+                "namespace" | "interface" if self.is_js() => out.push(self.text_string(node)),
                 _ => {
                     // Children are pushed in reverse so the stack pops them in
                     // source order: the binding order is part of the record.
