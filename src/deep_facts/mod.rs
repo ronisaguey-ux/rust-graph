@@ -957,6 +957,9 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
     }
+    if lang == Lang::Crystal {
+        walker.augment_crystal_r51();
+    }
     if lang == Lang::Java {
         walker.augment_java_r40();
         if lang == Lang::Java { walker.augment_java_r46(); }
@@ -41013,6 +41016,67 @@ fn line_starts(src: &[u8]) -> Vec<u32> {
         }
     }
     out
+}
+
+impl<'a> Walker<'a> {
+    fn augment_crystal_r51(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let patch_or_emit_ev = |syms: &mut [Symbol], owner_idx: usize, lno: u32, target: &str, val_json: &str| {
+            let Some(sym) = syms.get_mut(owner_idx) else { return; };
+            let prefix = format!("[\"a\",{},[\"{}\"],", lno, target);
+            let new_ev = format!("{}{},0]", prefix, val_json);
+            if let Some(pos) = sym.events.find(&prefix) {
+                let eb = sym.events.as_bytes();
+                let (mut depth, mut in_s, mut end) = (0i32, false, pos);
+                while end < eb.len() {
+                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
+                    else if !in_s {
+                        if eb[end] == b'[' { depth += 1; }
+                        else if eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
+                    }
+                    end += 1;
+                }
+                if end > pos && depth == 0 {
+                    sym.events.replace_range(pos..end, &new_ev);
+                    return;
+                }
+            }
+            if !sym.events.is_empty() { sym.events.push(','); }
+            sym.events.push_str(&new_ev);
+        };
+        // A1: Crystal `def self.name : RetType` emitting return-type symbol kind 1
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.starts_with("def self.") {
+                if let Some(col) = tr.find(" : ") {
+                    let rty: String = tr[col + 3..].trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !rty.is_empty() && !self.facts.symbols.iter().any(|s| s.name == rty && s.line == lno && s.kind == 1) {
+                        self.facts.symbols.push(Symbol {
+                            key: rty.clone(), name: rty, owner: String::new(), kind: 1, line: lno, end_line: lno, ..Symbol::default()
+                        });
+                    }
+                }
+            }
+        }
+        // A2: Crystal `CONST = {` hash table with Char or String unicode values
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if let Some(eq) = tr.find(" = {") {
+                let lhs = tr[..eq].trim();
+                if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && idx + 1 < lines_v.len() {
+                    let next_l = lines_v[idx + 1];
+                    if next_l.contains("=> '") {
+                        patch_or_emit_ev(&mut self.facts.symbols, 0, lno, lhs, "[\"n\",\"Char\"]");
+                    } else if next_l.contains("=> \"") {
+                        patch_or_emit_ev(&mut self.facts.symbols, 0, lno, lhs, "[\"n\",\"String\"]");
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Walker<'a> {
