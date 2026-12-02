@@ -4747,6 +4747,10 @@ fn is_keyword_callee(tag: &str, name: &str) -> bool {
             "case", "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or",
             "orelse", "receive", "rem", "try", "when", "xor",
         ],
+        // `iterator! {struct IterMut -> *mut T, …}`: inside a macro's token
+        // tree the one-pass reader keeps `struct` as a word and the CST, which
+        // names the tree's identifiers, does not. No value is called `struct`.
+        "RS" => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def", "struct"],
         _ => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def"],
     };
     keywords.contains(&name)
