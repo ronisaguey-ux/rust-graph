@@ -4666,6 +4666,14 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            // `impl MemRead for &mut (dyn Read + Unpin) {`: a parenthesised
+            // trait object names no type at its `(`, so no class opened and
+            // the function rule read `mut (…) {` as a function called `mut`.
+            // The CST names the block by the last bound, `Unpin`.
+            if self.lang.tag == "RS" && toks.get(at).is_some_and(|token| self.is_op(token, b"(")) {
+                let close = self.matching_close(toks, at)?;
+                at = (at + 1..close).rev().find(|&i| toks[i].kind == Kind::Ident && self.text(&toks[i]) != "dyn")?;
+            }
         }
         // `struct __attribute__ ((__packed__)) hdr { … }`: the attribute is not
         // the struct's name. Read as one it opened a class symbol called
