@@ -10685,6 +10685,14 @@ fn dotted_piece(text: &str) -> bool {
             "array_type" | "slice_type" | "reference_type" | "pointer_type" => {
                 let mut parts = Vec::new();
                 for child in self.children(id) {
+                    // `self as *const Self as usize`: `Self` is a keyword token
+                    // here, so the layout test below dropped it, while
+                    // `*const Foo` keeps `Foo` and the lexer reads both as the
+                    // type's name.
+                    if self.is_rust() && self.kind(child) == "Self" {
+                        parts.push("[\"n\",\"Self\"]".to_string());
+                        continue;
+                    }
                     if matches!(self.kind(child), "[" | "]" | "&" | "*" | ";")
                         || (self.is_layout(child) && !(self.language.name == "csharp" && self.leaf_name(child).is_some()))
                     {
