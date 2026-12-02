@@ -52,3 +52,19 @@ fn rust_break_with_a_tuple_value_is_not_a_call() {
         assert!(!verdict.lost(), "{statement}: {}", verdict.detail());
     }
 }
+
+#[test]
+fn rust_labelled_break_with_a_tuple_value_is_not_a_call() {
+    for statement in ["break 'outer (a(x), b);", "break 'outer (a, b);", "break 'outer a(x);"] {
+        let source = format!("fn f() -> u8 {{\n    'outer: loop {{\n        {statement}\n    }}\n}}\n");
+        let language = langs::by_content("rs", source.as_bytes()).expect("a Rust row");
+        let lexer = parser::parse(source.as_bytes(), language);
+        for symbol in &lexer.symbols {
+            assert!(symbol.calls.iter().all(|call| call.path != "outer"), "{statement}: the lexer called the label");
+        }
+        let cst = deep_integration::parse_file(source.as_bytes(), Lang::Rust).expect("a Rust tree");
+        let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::Rust);
+        let verdict = pipeline::loses_in(&lexer, &deep, &source);
+        assert!(!verdict.lost(), "{statement}: {}", verdict.detail());
+    }
+}

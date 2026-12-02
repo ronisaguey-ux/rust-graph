@@ -2475,6 +2475,19 @@ impl Emit<'_> {
             out.push_str("[\"n\",\"break\"]");
             return;
         }
+        // `break 'outer (a, b);`: the same tuple after a loop label. The label
+        // is read as the word after its quote, and a label or lifetime is never
+        // a callee, so the group is the value, as above, not its arguments.
+        if self.lang.tag == "RS"
+            && self.op_byte(0) == b'('
+            && self.toks[self.pos - 1].start > 0
+            && self.src[self.toks[self.pos - 1].start as usize - 1] == b'\''
+        {
+            out.push_str("[\"n\",");
+            push_string(out, &word);
+            out.push(']');
+            return;
+        }
         // `strings.FieldsFunc(line, func(r rune) bool { … })`: in Go `func`
         // introduces a function literal or type, never a call. Left to
         // `chain()` it read the parameter list as arguments to a callee named
