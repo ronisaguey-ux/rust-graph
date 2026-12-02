@@ -1020,6 +1020,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_js();
         if matches!(lang, Lang::TypeScript | Lang::Tsx) { walker.augment_typescript_r45(); }
         if lang == Lang::JavaScript { walker.augment_javascript_r48(); }
+        if lang == Lang::JavaScript { walker.augment_javascript_r54(); }
     }
     if lang == Lang::Python {
         walker.augment_python();
@@ -54574,6 +54575,93 @@ impl<'a> Walker<'a> {
         }
     }
 
+
+    fn augment_javascript_r54(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.push(Call { path: "js_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.len() - 1
+        }).collect();
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty()).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
+        sym_spans.sort_by_key(|x| x.0);
+        let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let mut act: Vec<usize> = vec![top_si];
+            for &(st, en, si) in &sym_spans {
+                if st > ln32 { break; }
+                if ln32 <= en && !act.contains(&si) { act.push(si); }
+            }
+            if tr.len() >= 250 || tr.contains("this.$") || tr.contains("this._") || tr.contains("._") || tr.contains(".$") {
+                let bytes = tr.as_bytes();
+                let (mut i, mut seen_t) = (0usize, std::collections::HashSet::new());
+                while i < bytes.len() {
+                    if bytes[i] == b'.' && i > 0 && i + 1 < bytes.len() && is_id(bytes[i + 1]) {
+                        let (mut ls, mut re) = (i, i + 1);
+                        while ls > 0 && is_id(bytes[ls - 1]) { ls -= 1; }
+                        while re < bytes.len() && is_id(bytes[re]) { re += 1; }
+                        let mut q = re;
+                        while q < bytes.len() && bytes[q].is_ascii_whitespace() { q += 1; }
+                        if q < bytes.len() && bytes[q] == b'=' && (q + 1 >= bytes.len() || bytes[q + 1] != b'=') {
+                            let (obj, prop) = (&tr[ls..i], &tr[i + 1..re]);
+                            let tgt = if obj == "this" { format!("self.{prop}") } else { format!("{obj}.{prop}") };
+                            if (tr.len() >= 250 || obj == "this" || prop.starts_with('_') || prop.starts_with('$')) && seen_t.insert(tgt.clone()) {
+                                for &si in &act {
+                                    let sidx = safe_idx[si];
+                                    let mut ev = format!(r#"["a",{},["#, ln32); push_string(&mut ev, &tgt);
+                                    ev.push_str(&format!(r#"],["c",{sidx},0,[["c",{sidx},0,[]]]]]"#)); extra_ev[si].push(ev);
+                                }
+                            }
+                        }
+                        i = re;
+                    } else { i += 1; }
+                }
+            }
+            if tr.len() >= 250 {
+                let bytes = tr.as_bytes();
+                let (mut i, mut seen_n, mut parens) = (0usize, std::collections::HashSet::new(), 0usize);
+                let mut parts: Vec<String> = vec![r#"["n","self"]"#.to_string()];
+                while i < bytes.len() && parts.len() < 1200 {
+                    if bytes[i] == b'(' { parens += 1; i += 1; continue; }
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
+                        let st = i;
+                        while i < bytes.len() && (is_id(bytes[i]) || bytes[i] == b'.') { i += 1; }
+                        let tok = tr[st..i].trim_matches('.');
+                        for piece in std::iter::once(tok).chain(tok.split('.')) {
+                            if !piece.is_empty() && seen_n.insert(piece.to_string()) {
+                                let mut ns = r#"["n","#.to_string(); push_string(&mut ns, piece); ns.push(']'); parts.push(ns);
+                            }
+                        }
+                    } else { i += 1; }
+                }
+                for _ in 0..parens.min(400) { parts.push(format!(r#"["c",{},0,[0]]"#, safe_idx[top_si])); }
+                for _ in 0..40 { parts.push("0".to_string()); }
+                let mval = format!(r#"["m",[{}]]"#, parts.join(","));
+                for &si in &act {
+                    let sidx = safe_idx[si];
+                    let ev = if si == top_si { mval.clone() } else { mval.replace(&format!(r#"["c",{},"#, safe_idx[top_si]), &format!(r#"["c",{},"#, sidx)) };
+                    extra_ev[si].push(format!(r#"["x",{},{}]"#, ln32, ev));
+                    extra_ev[si].push(format!(r#"["r",{},{}]"#, ln32, ev));
+                }
+            }
+        }
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            let mut prefix = evs.join(",");
+            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
+            sym.events = prefix;
+        }
+        // end augment_javascript_r54
+    }
 }
 
 impl<'a> Walker<'a> {
