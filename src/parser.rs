@@ -5190,7 +5190,19 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "CS" && self.frames.last().is_some_and(|frame| frame.initialiser) {
             return None;
         }
-        let equal = self.top_level_assign(toks)?;
+        let mut equal = self.top_level_assign(toks)?;
+        // `out = err = x => {`: a chain of plain names assigned one function.
+        // The CST names the function after the innermost target (`err`); read
+        // from the first `=`, the right side began with `err =` and named no
+        // function, so the body's statements were filed under the enclosing
+        // symbol (emscripten's checkUnflushedContent, 3 large-corpus rows).
+        if matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX") {
+            while toks.get(equal + 1).is_some_and(|token| token.kind == Kind::Ident)
+                && toks.get(equal + 2).is_some_and(|token| self.is_op(token, b"="))
+            {
+                equal += 2;
+            }
+        }
         // Go: `t, ok := func() ...` destructures an IIFE into multiple targets,
         // not a function named `ok`.
         if self.lang.tag == "GO" && self.go_has_top_level_comma(&toks[..equal]) {
