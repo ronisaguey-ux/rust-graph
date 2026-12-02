@@ -1900,7 +1900,25 @@ impl<'a> Parser<'a> {
                 return false;
             }
         }
-        let after = self.peek_word(1);
+        // `let B {\n ref a,\n ref mut c,\n } = *b;`: in a Rust pattern `ref`
+        // and `mut` are binding modes in front of a shorthand field, so the
+        // key is the word after them. Read as the key, `ref` made the brace a
+        // block and the destructuring statement lost its targets.
+        let mut key = 0;
+        if self.lang.tag == "RS" {
+            while key < 2 {
+                let token = self.peek_word(key);
+                if token.kind == Kind::Ident && matches!(self.raw(&token), b"ref" | b"mut") {
+                    key += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.peek_word(key).kind != Kind::Ident {
+                return false;
+            }
+        }
+        let after = self.peek_word(key + 1);
         let field = self.is_op(&after, b":") || self.is_op(&after, b",") || self.is_op(&after, b"}");
         field && !self.statements_ahead()
     }
