@@ -76,7 +76,9 @@ enum FrameKind {
 }
 
 enum SavedStmt {
-    Expr(Vec<Token>, Vec<u8>),
+    /// A statement interrupted by a block, with whether it was inside a
+    /// `var`/`let`/`const` declarator list (`Parser::declaring`).
+    Expr(Vec<Token>, Vec<u8>, bool),
     /// `window.onerror = function(...) { ... }.bind()`: an assigned function
     /// expression whose enclosing statement may continue past `}`. The flag
     /// is whether it was a `var`/`let`/`const` declarator (see `close_block`).
@@ -2920,7 +2922,7 @@ impl<'a> Parser<'a> {
             class: name,
             receiver: String::new(),
             col,
-            saved: saved.map(|(stmt, brackets)| SavedStmt::Expr(stmt, brackets)),
+            saved: saved.map(|(stmt, brackets)| SavedStmt::Expr(stmt, brackets, self.declaring)),
             defines: Some(index),
             type_only: false,
             initialiser: false,
@@ -2936,7 +2938,7 @@ impl<'a> Parser<'a> {
             class,
             receiver: head.receiver,
             col,
-            saved: saved.map(|(stmt, brackets)| SavedStmt::Expr(stmt, brackets)),
+            saved: saved.map(|(stmt, brackets)| SavedStmt::Expr(stmt, brackets, self.declaring)),
             defines: Some(index),
         type_only: false,
         initialiser: false,
@@ -2986,9 +2988,15 @@ impl<'a> Parser<'a> {
         }
         let Some(frame) = self.pop_frame() else { return };
         match frame.saved {
-            Some(SavedStmt::Expr(stmt, brackets)) => {
+            Some(SavedStmt::Expr(stmt, brackets, declaring)) => {
                 self.stmt = stmt;
                 self.brackets = brackets;
+                // `v = e => n.some((t => { … })), O = (e, t) => {`: the `}` of the
+                // callback ended nothing, the statement goes on, and so does its
+                // declarator list - else the comma after it was the comma
+                // operator and O and every later arrow lost its name (corpus45-
+                // large local_script_rules.js, three copies).
+                self.declaring = declaring;
                 self.stmt.push(Token { kind: Kind::Lambda, start: 0, end: 0, line: self.last_line, col: 0, interp: None });
             }
             Some(SavedStmt::Assigned(stmt, brackets, _)) if self.continues_after_brace() => {

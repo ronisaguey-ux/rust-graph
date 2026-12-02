@@ -69,3 +69,22 @@ fn a_function_body_starts_outside_the_declarator_list() {
         assert!(!verdict.lost(), "{head}: {}", verdict.detail());
     }
 }
+
+#[test]
+fn a_declarator_list_goes_on_after_a_callback_body() {
+    // The `}` of a callback inside a declarator's value ended nothing: the
+    // statement went on, but the list did not, so `q` lost its name.
+    for value in ["n.some((t => {\n  }))", "g(function () {\n  })", "g(() => {\n    a();\n  }), y = 2"] {
+        let source = format!("function f() {{\n  const x = 1, v = {value}, q = (t, n = new WeakMap) => {{\n  }};\n}}\n");
+        let language = langs::by_content("js", source.as_bytes()).expect("a JavaScript row");
+        let lexer = parser::parse(source.as_bytes(), language);
+        assert!(lexer.symbols.iter().any(|symbol| symbol.name == "q"), "{value}: the lexer lost the name q");
+        for symbol in &lexer.symbols {
+            assert!(symbol.calls.iter().all(|call| call.path != "WeakMap"), "{value}: a parameter default was filed as a call");
+        }
+        let cst = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a JavaScript tree");
+        let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::JavaScript);
+        let verdict = pipeline::loses_in(&lexer, &deep, &source);
+        assert!(!verdict.lost(), "{value}: {}", verdict.detail());
+    }
+}
