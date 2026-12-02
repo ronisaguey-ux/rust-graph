@@ -6622,6 +6622,19 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
+        // `var {user: t} = Uo()`: an object pattern binds each property to its
+        // own name, and none of them holds a `Uo`. target_path cut the pattern
+        // at its first `:` as if it were an annotation and bound `user`, a key
+        // the CST never declares (corpus45-large iife.js, 4 rows).
+        if matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX") {
+            let mut at = 0;
+            while self.word_at(targets, at).is_some_and(|word| matches!(word.as_str(), "var" | "let" | "const")) {
+                at += 1;
+            }
+            if targets.get(at).is_some_and(|token| self.is_op(token, b"{")) {
+                return;
+            }
+        }
         let target_parts = self.top_commas(targets);
         if target_parts.len() > 1 {
             let value_parts = self.top_commas(value);
