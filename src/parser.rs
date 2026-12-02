@@ -972,8 +972,31 @@ impl<'a> Parser<'a> {
     /// assignment the source contains.
     fn macro_rules_head(&self) -> bool {
         self.lang.tag == "RS"
-            && self.stmt.first().is_some_and(|token| self.text(token) == "macro_rules")
-            && self.stmt.get(1).is_some_and(|token| self.is_op(token, b"!"))
+            && ((self.stmt.first().is_some_and(|token| self.text(token) == "macro_rules")
+                && self.stmt.get(1).is_some_and(|token| self.is_op(token, b"!")))
+                || self.decl_macro_head(&self.stmt))
+    }
+
+    /// `macro marker_impls { (…) => {…}, }` (unstable `decl_macro`, with an
+    /// optional `pub` / `pub(crate)` in front): a macro definition whose body is
+    /// rules, exactly as in `macro_rules!`. Read as statements, `macro name`
+    /// became an expression and every transcriber line a call the source does
+    /// not make. Only the brace form: `macro m($x:expr) { … }` already reads
+    /// as a definition.
+    fn decl_macro_head(&self, stmt: &[Token]) -> bool {
+        let mut at = 0;
+        if stmt.first().is_some_and(|token| self.text(token) == "pub") {
+            at = 1;
+            if stmt.get(1).is_some_and(|token| self.is_op(token, b"(")) {
+                let Some(close) = stmt.iter().position(|token| self.is_op(token, b")")) else {
+                    return false;
+                };
+                at = close + 1;
+            }
+        }
+        stmt.len() == at + 2
+            && self.text(&stmt[at]) == "macro"
+            && stmt[at + 1].kind == Kind::Ident
     }
 
     /// `enum urlreject {` in C and C++: the body holds enumerators, which are
@@ -2529,7 +2552,10 @@ impl<'a> Parser<'a> {
                 && after_lambda
                 && stmt.len() == 1
                 && stmt[0].kind == Kind::Ident;
-            if !infix_tail {
+            // `macro name {`: a definition header names no value; the
+            // rules are read as a type body (see `decl_macro_head`).
+            let decl_macro = self.lang.tag == "RS" && self.decl_macro_head(&stmt);
+            if !infix_tail && !decl_macro {
                 self.statement(&stmt);
             }
             let symbol = self.top().symbol;
