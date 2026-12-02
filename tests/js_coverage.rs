@@ -223,6 +223,16 @@ const COVERAGE: &[(&str, &str)] = &[
         "a JSX element's value",
         "const el = <div className={x}>{y}</div>;\n",
     ),
+    (
+        // Both readers already agreed on these two at 6f475e6a4 (measured on
+        // its binary): the rows moved here from KNOWN_GAPS.
+        "declare field without an initialiser",
+        "class D {\n  declare field: string;\n}\n",
+    ),
+    (
+        "labelled statement",
+        "function f(xs) {\n  outer: for (const x of xs) {\n    if (x) continue outer;\n  }\n}\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.
@@ -235,16 +245,6 @@ const KNOWN_GAPS: &[(&str, &str, &str)] = &[
         "arrow returning a class expression",
         "const r = x => class { m() {} };\n",
         "the lexer writes the value as the one-item merge `m:[0]`; the CST writes the constant 0",
-    ),
-    (
-        "declare field without an initialiser",
-        "class D {\n  declare field: string;\n}\n",
-        "the lexer reads `declare` as a name and writes `m:[n:declare,n:field,n:string]`; the CST writes nothing",
-    ),
-    (
-        "labelled statement",
-        "function f(xs) {\n  outer: for (const x of xs) {\n    if (x) continue outer;\n  }\n}\n",
-        "the CST drops the label name; the lexer writes it beside the loop binding",
     ),
 ];
 
