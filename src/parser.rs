@@ -1318,6 +1318,17 @@ impl<'a> Parser<'a> {
         if self.brackets.last() == Some(&b'{') {
             self.brackets.pop();
             self.stmt.push(token);
+            // `add_impl! { usize u8 }` then `pub trait Sub<Rhs = Self> {`: a
+            // brace-delimited macro call is a whole statement in Rust and
+            // needs no `;`. Kept open, the next item was folded into it and
+            // `Rhs = Self` read as an assignment the CST never wrote.
+            if self.rust_brace_macro_closed() && {
+                let next = self.peek_word(0);
+                !(next.kind == Kind::Op && matches!(self.raw(&next), b"." | b"?"))
+            } {
+                self.declaring = false;
+                self.end_statement();
+            }
             return;
         }
         if !self.uses_braces() {
@@ -1343,6 +1354,36 @@ impl<'a> Parser<'a> {
         if conditional {
             self.suppress_event = true;
         }
+    }
+
+    /// Whether the `}` just pushed closes the brace group of a statement that
+    /// is exactly `name! { … }` (Rust): an identifier, `!`, then `{` whose
+    /// group ends at the last token, with no bracket left open around it.
+    fn rust_brace_macro_closed(&self) -> bool {
+        if self.lang.tag != "RS" || !self.brackets.is_empty() {
+            return false;
+        }
+        let [head, bang, open, .., _] = self.stmt.as_slice() else { return false };
+        if head.kind != Kind::Ident || !self.is_op(bang, b"!") || !self.is_op(open, b"{") || self.text(head) == "macro_rules" {
+            return false;
+        }
+        let mut depth = 0i32;
+        for (at, token) in self.stmt.iter().enumerate().skip(2) {
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.raw(token) {
+                b"{" | b"(" | b"[" => depth += 1,
+                b"}" | b")" | b"]" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at + 1 == self.stmt.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Whether the brace just read closes a block that a postfix chain
