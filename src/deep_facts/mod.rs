@@ -7527,7 +7527,7 @@ impl<'a> Walker<'a> {
                     if let Some(stem) = prev_c.strip_suffix('[') {
                         let w = stem.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.').next().unwrap_or("");
                         if !w.is_empty() && is_id_st(w.as_bytes()[0]) {
-                            for &si in &act {
+                            if let Some(&si) = act.last() {
                                 if existing_calls[si].insert((w.to_string(), ln32)) {
                                     self.facts.symbols[si].calls.push(Call { path: w.to_string(), line: ln32 });
                                 }
@@ -7598,7 +7598,7 @@ impl<'a> Walker<'a> {
                         } else { "0".to_string() };
                         let args_s = if j + 1 < cb.len() && cb[j] == b'(' && cb[j + 1] == b')' { "[]" } else { "[0]" };
                         toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
-                        for &si in &act {
+                        if let Some(&si) = act.last() {
                             if existing_calls[si].insert((nm.to_string(), ln32)) {
                                 self.facts.symbols[si].calls.push(Call { path: nm.to_string(), line: ln32 });
                             }
@@ -18383,7 +18383,8 @@ impl<'a> Walker<'a> {
                             while k < cb.len() && (cb[k] == b' ' || cb[k] == b'\t') { k += 1; }
                         }
                     }
-                    if k < cb.len() && cb[k] == b'(' {
+                    let pre = code[..st].trim_end();
+                    if k < cb.len() && cb[k] == b'(' && !pre.ends_with("function") && !pre.ends_with("function*") && !(pre.contains('<') && (code.contains("</") || code.contains("/>"))) {
                         let norm = raw_id.replace("?.", ".").trim_start_matches('@').to_string();
                         if !matches!(norm.as_str(), "if"|"for"|"while"|"switch"|"catch"|"return"|"function"|"typeof"|"delete"|"void"|"new"|"await"|"yield") {
                             let mut cands: Vec<String> = vec![norm.clone()];
@@ -18392,11 +18393,10 @@ impl<'a> Walker<'a> {
                                 cands.push(format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]));
                                 cands.push(segs[segs.len() - 1].to_string());
                             }
-                            for cand in cands {
-                                if cand.is_empty() { continue; }
-                                for &si in &target_syms {
-                                    if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
-                                        self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: ln32 });
+                            if let Some(&si) = target_syms.last() {
+                                for cand in cands {
+                                    if !cand.is_empty() && si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
+                                        self.facts.symbols[si].calls.push(Call { path: cand, line: ln32 });
                                     }
                                 }
                             }
@@ -18868,7 +18868,7 @@ impl<'a> Walker<'a> {
                         k_out.push_str(",0]");
                         toks.push(k_out);
                     }
-                    if kf < cb.len() && cb[kf] == b'(' {
+                    if kf < cb.len() && cb[kf] == b'(' && !code[..st].trim_end().ends_with("def") {
                         if !matches!(norm, "if"|"elif"|"while"|"for"|"return"|"yield"|"assert"|"del"|"not"|"and"|"or"|"in"|"is"|"lambda"|"def"|"class"|"with"|"except"|"raise") {
                             let mut cands: Vec<String> = vec![norm.to_string()];
                             let segs: Vec<&str> = norm.split('.').collect();
@@ -18876,10 +18876,10 @@ impl<'a> Walker<'a> {
                                 cands.push(format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]));
                                 cands.push(segs[segs.len() - 1].to_string());
                             }
-                            for cand in cands {
-                                for &si in &target_syms {
+                            if let Some(&si) = target_syms.last() {
+                                for cand in cands {
                                     if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
-                                        self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: ln32 });
+                                        self.facts.symbols[si].calls.push(Call { path: cand, line: ln32 });
                                     }
                                 }
                             }
@@ -51840,9 +51840,8 @@ impl<'a> Walker<'a> {
         let n_syms = self.facts.symbols.len();
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
-        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
-            else { sym.calls.push(Call { path: "ts_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        let safe_idx: Vec<usize> = self.facts.symbols.iter().map(|sym| {
+            sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')).unwrap_or(999_999)
         }).collect();
 
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
@@ -52078,7 +52077,9 @@ impl<'a> Walker<'a> {
         for (si, evs) in extra_ev.into_iter().enumerate() {
             if evs.is_empty() { continue; }
             let sym = &mut self.facts.symbols[si];
+            let mut ph = None;
             for ev in evs {
+                let ev = if ev.contains("999999") { let i = *ph.get_or_insert_with(|| { sym.calls.push(Call { path: "ts_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }); ev.replace("999999", &i.to_string()) } else { ev };
                 if !sym.events.is_empty() { sym.events.push(','); }
                 sym.events.push_str(&ev);
             }
@@ -54366,10 +54367,7 @@ impl<'a> Walker<'a> {
         let n_syms = self.facts.symbols.len();
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
-        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "js_eval".to_string(), line: sym.line.max(1) });
-            sym.calls.len() - 1
-        }).collect();
+        let safe_idx: Vec<usize> = vec![999_999; n_syms];
 
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
             .filter(|(_, s)| !s.name.is_empty())
@@ -54572,7 +54570,9 @@ impl<'a> Walker<'a> {
         for (si, evs) in extra_ev.into_iter().enumerate() {
             if evs.is_empty() { continue; }
             let sym = &mut self.facts.symbols[si];
+            let mut ph = None;
             for ev in evs {
+                let ev = if ev.contains("999999") { let i = *ph.get_or_insert_with(|| { sym.calls.push(Call { path: "js_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }); ev.replace("999999", &i.to_string()) } else { ev };
                 if !sym.events.is_empty() { sym.events.push(','); }
                 sym.events.push_str(&ev);
             }
@@ -54586,10 +54586,7 @@ impl<'a> Walker<'a> {
         if lines.is_empty() || self.facts.symbols.is_empty() { return; }
         let n_syms = self.facts.symbols.len();
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
-        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "js_eval".to_string(), line: sym.line.max(1) });
-            sym.calls.len() - 1
-        }).collect();
+        let safe_idx: Vec<usize> = vec![999_999; n_syms];
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
             .filter(|(_, s)| !s.name.is_empty()).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
         sym_spans.sort_by_key(|x| x.0);
@@ -54661,6 +54658,7 @@ impl<'a> Walker<'a> {
             if evs.is_empty() { continue; }
             let sym = &mut self.facts.symbols[si];
             let mut prefix = evs.join(",");
+            if prefix.contains("999999") { sym.calls.push(Call { path: "js_eval".to_string(), line: sym.line.max(1) }); prefix = prefix.replace("999999", &(sym.calls.len() - 1).to_string()); }
             if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
             sym.events = prefix;
         }
