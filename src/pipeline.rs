@@ -471,7 +471,18 @@ fn resolve_file(
             calls.push('[');
             push_string(&mut calls, &call.path);
             calls.push_str(&format!(",{},", call.line));
-            match resolver.call_at(&call.path, symbol, position, id, facts, scope) {
+            // The per-language augmenters reserve a call SLOT (`js_eval`, `d_eval`) purely to
+            // own a stable index that their emitted events can reference. Those slots are not
+            // calls that exist in the source, so binding one fabricated a self-edge on every
+            // symbol (lane 4 report, 2026-12-02: "the JavaScript reader puts a js_eval call
+            // into every symbol"). The slot stays in the array so indices do not shift, but it
+            // never resolves: an invented call is worse than a missing one.
+            let reserved = call.path == "js_eval" || call.path == "d_eval";
+            match if reserved {
+                Outcome::Unknown
+            } else {
+                resolver.call_at(&call.path, symbol, position, id, facts, scope)
+            } {
                 Outcome::Bound(bound) => {
                     let target = index.id(&bound.row);
                     let mut edge = String::from("{\"caller\":");
