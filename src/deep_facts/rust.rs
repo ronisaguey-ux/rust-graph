@@ -1210,6 +1210,61 @@ impl<'a> Walker<'a> {
                     at = next + 1;
                     continue;
                 }
+                // `use std::{thread::sleep, time::Duration};` in a macro body
+                // (ripgrep's `rgtest!(…, |dir| { … })`): a grouped use is a
+                // prefix, `::` and a brace tree, and the single-path arm above
+                // stops at the brace, so none of the imports was written while
+                // the one-pass reader wrote each. One import per item; a nested
+                // group falls through.
+                if !module.is_empty()
+                    && next + 2 < kids.len()
+                    && self.text_string(kids[next]) == "::"
+                    && self.kind(kids[next + 1]) == "token_tree_brace"
+                    && self.text_string(kids[next + 2]) == ";"
+                {
+                    let inner = self.children(kids[next + 1]);
+                    let mut items: Vec<(String, String)> = Vec::new();
+                    let mut ok = true;
+                    let mut i = 0;
+                    while i < inner.len() {
+                        let text = self.text_string(inner[i]);
+                        if matches!(text.as_str(), "{" | "}" | ",") {
+                            i += 1;
+                            continue;
+                        }
+                        let item = self.rust_tt_path(&inner, &mut i);
+                        if item.is_empty() {
+                            ok = false;
+                            break;
+                        }
+                        let full = if item == "self" { module.clone() } else { format!("{module}.{item}") };
+                        let mut alias = full.rsplit('.').next().unwrap_or("").to_string();
+                        if i + 1 < inner.len() && self.text_string(inner[i]) == "as" {
+                            alias = self.text_string(inner[i + 1]);
+                            i += 2;
+                        }
+                        if i < inner.len() && !matches!(self.text_string(inner[i]).as_str(), "," | "}") {
+                            ok = false;
+                            break;
+                        }
+                        items.push((full, alias));
+                    }
+                    if ok && !items.is_empty() {
+                        let line = self.line(kids[start]);
+                        // Spelled as the one-pass reader spells a grouped
+                        // item: the path up to its last segment is the
+                        // module and the segment is the name.
+                        for (full, alias) in items {
+                            let (module, name) = match full.rsplit_once('.') {
+                                Some((module, name)) => (module.to_string(), name.to_string()),
+                                None => (String::new(), full),
+                            };
+                            self.facts.imports.push(Import { line, module, name, alias, kind: IMPORT_MODULE, ..Import::default() });
+                        }
+                        at = next + 3;
+                        continue;
+                    }
+                }
             }
             let mut path = self.rust_tt_path(&kids, &mut at);
             // `size_of::<Node>()`: the turbofish sits between the path and the
