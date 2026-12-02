@@ -959,6 +959,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Crystal {
         walker.augment_crystal_r51();
+        walker.augment_crystal_r52();
     }
     if lang == Lang::Java {
         walker.augment_java_r40();
@@ -50315,6 +50316,86 @@ impl<'a> Walker<'a> {
                     {
                         add_var(&mut self.facts.vars, var, ty);
                     }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_crystal_r52(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter().enumerate().skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line).map(|(i, _)| i).unwrap_or(0)
+        };
+        let patch_ev = |syms: &mut [Symbol], oi: usize, prefix: &str, new_ev: &str| {
+            let Some(sym) = syms.get_mut(oi) else { return; };
+            if let Some(pos) = sym.events.find(prefix) {
+                let eb = sym.events.as_bytes();
+                let (mut depth, mut in_s, mut end) = (0i32, false, pos);
+                while end < eb.len() {
+                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
+                    else if !in_s {
+                        if eb[end] == b'[' { depth += 1; }
+                        else if eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
+                    }
+                    end += 1;
+                }
+                if end > pos && depth == 0 { sym.events.replace_range(pos..end, new_ev); return; }
+            }
+            if !sym.events.is_empty() { sym.events.push(','); }
+            sym.events.push_str(new_ev);
+        };
+        let push_call = |syms: &mut [Symbol], oi: usize, callee: &str, lno: u32| {
+            if let Some(sym) = syms.get_mut(oi) {
+                if !sym.calls.iter().any(|c| c.path == callee && c.line == lno) {
+                    sym.calls.push(Call { path: callee.to_string(), line: lno });
+                }
+            }
+        };
+        for (idx, raw) in src_str.lines().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let rest = tr.strip_prefix("private ").or_else(|| tr.strip_prefix("protected ")).unwrap_or(tr);
+            for kw in ["getter?", "property?", "getter!", "property!", "getter", "property"] {
+                if let Some(after) = rest.strip_prefix(kw).and_then(|s| s.strip_prefix(' ')) {
+                    if tr.starts_with("private ") { push_call(&mut self.facts.symbols, 0, "private", lno); }
+                    push_call(&mut self.facts.symbols, 0, kw, lno);
+                    if let Some((lhs, rhs)) = after.split_once(" : ") {
+                        let nm = lhs.trim();
+                        let ty: String = rhs.trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '?').collect();
+                        if !nm.is_empty() && !ty.is_empty() && nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let pre = format!("[\"x\",{},", lno);
+                            let ev = format!("[\"x\",{},[\"c\",0,0,[[\"k\",\"{}\",[\"n\",\"{}\"]]]]]", lno, nm, ty);
+                            patch_ev(&mut self.facts.symbols, 0, &pre, &ev);
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(lhs) = tr.strip_suffix(" = begin") {
+                let nm = lhs.trim();
+                if !nm.is_empty() && nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let pre = format!("[\"a\",{},[\"{}\"],", lno, nm);
+                    let ev = format!("{pre}[\"n\",\"begin\"],0]");
+                    patch_ev(&mut self.facts.symbols, 0, &pre, &ev);
+                }
+            }
+            let stmt = tr.strip_prefix("if ").or_else(|| tr.strip_prefix("unless "))
+                .or_else(|| tr.strip_prefix("return ")).or_else(|| tr.strip_prefix("raise "))
+                .or_else(|| tr.split_once(" = ").map(|(_, r)| r.trim())).unwrap_or(tr);
+            if let Some((head, arg)) = stmt.split_once(' ') {
+                let arg = arg.trim();
+                if !arg.is_empty() && !arg.starts_with('=') && !arg.starts_with(':')
+                    && (head.contains('.') || head.ends_with('?') || head == "parse")
+                    && head.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'?'))
+                {
+                    let callee = head.replace("::", ".");
+                    let oi = find_owner(&self.facts.symbols, lno);
+                    if oi > 0 { push_call(&mut self.facts.symbols, oi, &callee, lno); }
                 }
             }
         }
