@@ -739,6 +739,24 @@ impl<'a> Walker<'a> {
             // and the call left the record.
             "field_expression" if self.rust_block_method(id) => Some(self.rust_call(id)),
             "macro_invocation" => Some(self.rust_macro(id)),
+            // `use crate::HttpMessage as _;` folded into a block's value (an
+            // `async { … }` argument): the lexer writes the path and the alias,
+            // `n:crate.HttpMessage, n:_`; reading the clause as its path alone
+            // dropped the alias from the value the guard compares.
+            "use_as_clause" => {
+                let inner = self.children(id);
+                let &path = inner.first()?;
+                let path_form = self.form(path);
+                Some(match inner.last().filter(|&&last| last != path) {
+                    Some(&alias) => {
+                        let mut name = "[\"n\",".to_string();
+                        push_string(&mut name, &self.text_string(alias));
+                        name.push(']');
+                        format!("[\"m\",[{path_form},{name}]]")
+                    }
+                    None => path_form,
+                })
+            }
             // `Facts { tag, lines }`: the constructor and its fields.
             "struct_expression" => Some(self.rust_struct_expression(id)),
             "field_initializer_list" => {
