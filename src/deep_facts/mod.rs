@@ -960,6 +960,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Crystal {
         walker.augment_crystal_r51();
         walker.augment_crystal_r52();
+        walker.augment_crystal_r54();
     }
     if lang == Lang::Java {
         walker.augment_java_r40();
@@ -56881,6 +56882,86 @@ impl<'a> Walker<'a> {
             if let Some(sym) = self.facts.symbols.get_mut(si) {
                 if !sym.events.is_empty() { sym.events.push(','); }
                 sym.events.push_str(&ev);
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_crystal_r54(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let find_owner = |syms: &[Symbol], lno: u32| syms.iter().enumerate().skip(1)
+            .filter(|(_, s)| s.line <= lno && lno <= s.end_line).max_by_key(|(_, s)| s.line).map(|(i, _)| i).unwrap_or(0);
+        let patch_ev = |syms: &mut [Symbol], oi: usize, prefix: &str, new_ev: &str| {
+            let Some(sym) = syms.get_mut(oi) else { return; };
+            if let Some(pos) = sym.events.find(prefix) {
+                let (eb, mut depth, mut in_s, mut end) = (sym.events.as_bytes(), 0i32, false, pos);
+                while end < eb.len() {
+                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
+                    else if !in_s && eb[end] == b'[' { depth += 1; }
+                    else if !in_s && eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
+                    end += 1;
+                }
+                if end > pos && depth == 0 { sym.events.replace_range(pos..end, new_ev); return; }
+            }
+            if !sym.events.is_empty() { sym.events.push(','); }
+            sym.events.push_str(new_ev);
+        };
+        let is_id = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b':'));
+        let norm = |s: &str| { let s = s.replace("::", "."); s.strip_prefix('@').map(|r| format!("self.{r}")).unwrap_or(s) };
+        for (idx, raw) in src_str.lines().enumerate() {
+            let (lno, tr) = ((idx + 1) as u32, raw.trim());
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let oi = find_owner(&self.facts.symbols, lno);
+            if oi > 0 && matches!(tr, "exit" | "false") {
+                let pre = format!("[\"x\",{lno},");
+                if !self.facts.symbols[oi].events.contains(&pre) { patch_ev(&mut self.facts.symbols, oi, &pre, &format!("[\"x\",{lno},[\"n\",\"{tr}\"]]")); }
+            } else if let Some((nm, ty)) = tr.strip_prefix('$').and_then(|r| r.split_once(" : ")) {
+                if is_id(nm.trim()) && is_id(ty.trim()) {
+                    patch_ev(&mut self.facts.symbols, 0, &format!("[\"x\",{lno},"), &format!("[\"x\",{lno},[\"m\",[[\"n\",\"{}\"],[\"n\",\"{}\"]]]]", nm.trim(), ty.trim()));
+                }
+            } else if oi > 0 && tr.starts_with("super(\"") && tr.contains("#{") {
+                let (mut parts, mut cur) = (Vec::new(), tr);
+                while let Some(i) = cur.find("#{") {
+                    cur = &cur[i + 2..];
+                    let Some(j) = cur.find('}') else { break; };
+                    if is_id(cur[..j].trim()) { parts.push(format!("[\"n\",\"{}\"]", norm(cur[..j].trim()))); }
+                    cur = &cur[j + 1..];
+                }
+                if !parts.is_empty() {
+                    let arg = if parts.len() == 1 { parts[0].clone() } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                    patch_ev(&mut self.facts.symbols, oi, &format!("[\"x\",{lno},"), &format!("[\"x\",{lno},[\"c\",0,0,[{arg}]]]"));
+                }
+            } else if oi > 0 && tr.contains(" << \"") && tr.contains(" << @") {
+                let segs: Vec<&str> = tr.split(" << ").map(|s| s.trim()).collect();
+                if segs.len() == 3 && is_id(segs[0]) && segs[1].starts_with('"') && is_id(segs[2]) {
+                    patch_ev(&mut self.facts.symbols, oi, &format!("[\"x\",{lno},"), &format!("[\"x\",{lno},[\"m\",[[\"n\",\"{}\"],0,[\"n\",\"{}\"]]]]", norm(segs[0]), norm(segs[2])));
+                }
+            } else if oi > 0 && tr.contains(".unsafe_fetch(") && tr.ends_with(')') {
+                if let Some((a, b)) = tr.find('(').and_then(|lp| tr.rfind(')').and_then(|rp| tr[lp + 1..rp].split_once(" - "))) {
+                    if is_id(a.trim()) && is_id(b.trim()) {
+                        if let Some(sym) = self.facts.symbols.get_mut(oi) {
+                            if let Some(pos) = sym.events.find(&format!("[\"x\",{lno},")).and_then(|p| sym.events[p..].find(",[0]]]").map(|z| p + z)) {
+                                sym.events.replace_range(pos..pos + 6, &format!(",[[\"m\",[[\"n\",\"{}\"],[\"n\",\"{}\"]]]]]", norm(a.trim()), norm(b.trim())));
+                            }
+                        }
+                    }
+                }
+            } else if oi > 0 && !tr.contains('(') {
+                if let Some((lhs, rhs)) = tr.split_once(" = ") {
+                    if let Some((call, arg)) = rhs.trim().split_once(' ') {
+                        if call.contains('.') && is_id(lhs.trim()) && is_id(call) && is_id(arg.trim()) {
+                            let pre = format!("[\"a\",{lno},[\"{}\"],", lhs.trim());
+                            patch_ev(&mut self.facts.symbols, oi, &pre, &format!("{pre}[\"c\",0,0,[[\"n\",\"{}\"]]],0]", norm(arg.trim())));
+                        }
+                    }
+                } else if let Some((call, arg)) = tr.split_once(' ') {
+                    if call.contains('.') && is_id(call) && is_id(arg.trim()) {
+                        let ev = if call.starts_with('@') { format!("[\"x\",{lno},[\"m\",[[\"n\",\"{}\"],[\"n\",\"{}\"]]]]", norm(call), norm(arg.trim())) }
+                            else { format!("[\"x\",{lno},[\"c\",0,0,[[\"n\",\"{}\"]]]]", norm(arg.trim())) };
+                        patch_ev(&mut self.facts.symbols, oi, &format!("[\"x\",{lno},"), &ev);
+                    }
+                }
             }
         }
     }
