@@ -1355,8 +1355,22 @@ impl<'a> Walker<'a> {
             // and inside a macro token tree (`json!({ "a": match … })`) the
             // grammar keeps `match` as a keyword leaf; without this arm the
             // layout filter drops it and the lexer's `n:match` has no match.
+            // `iterator! {struct IterMut -> *mut T, …, mut, {mut}, as_mut, …}`
+            // (core slice/iter.rs): a bare `mut` standing alone between
+            // separators is a whole macro argument, and the one-pass reader
+            // writes an argument with no value as the constant `0`. Dropped as
+            // a keyword here, the CST's value held one constant fewer. `*mut T`
+            // and `&'a mut T` keep `mut` as a modifier and are not touched.
+            let alone = |at: usize| {
+                let before = at.checked_sub(1).map(|prev| self.text_string(kids[prev]));
+                let after = kids.get(at + 1).map(|&next| self.text_string(next));
+                before.as_deref().is_none_or(|text| matches!(text, "," | "(" | "[" | "{"))
+                    && after.as_deref().is_none_or(|text| matches!(text, "," | ")" | "]" | "}"))
+            };
             if self.kind(node) == "match" {
                 parts.push("[\"n\",\"match\"]".to_string());
+            } else if self.kind(node) == "mut" && alone(start) {
+                parts.push("0".to_string());
             } else if !self.is_layout(node) {
                 parts.push(self.form(node));
             }
