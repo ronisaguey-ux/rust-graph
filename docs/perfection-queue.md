@@ -1,4 +1,15 @@
 
+## OPEN — a member call still lands twice: `["res.setHeader","setHeader"]` (found 2026-12-02, Gideon)
+
+After the lane-1 fix (8172aa72f) a member call is bound only to the innermost
+symbol, but it is still emitted twice inside that symbol: once as the member
+path (`res.setHeader`) and once as the bare name (`setHeader`).
+`tests/deep_facts.rs::deep_facts_a_member_call_from_the_corpus_is_one_path`
+expects exactly `["res.setHeader"]` and fails on 65f467d65 and on 8172aa72f
+(269 vs 271 passing — the lane fix closed two other corpus tests, so this is the
+remaining half of the same defect). Fix: when a receiver is present, do not also
+push the bare callee name.
+
 ## OPEN — JS reader attaches calls to every enclosing symbol (found 2026-12-02, Gideon)
 
 Repro (binary at HEAD, `--stdout --no-cache`):
