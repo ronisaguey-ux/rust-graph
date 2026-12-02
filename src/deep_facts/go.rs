@@ -2666,7 +2666,19 @@ impl<'a> Walker<'a> {
             return;
         }
         let Some(&target) = children.first() else { return };
-        let Some(name) = self.last_name(target) else { return };
+        // `t.g = function(){}, t.satisfies = function(e){}`: a property named
+        // with a keyword (`as`, `satisfies`) is a keyword leaf, not a
+        // `property_identifier`, so last_name skipped it and named the function
+        // `t`. The member's last child is the property as written.
+        let property = (self.kind(target) == "member_expression")
+            .then(|| self.children(target).last().copied())
+            .flatten()
+            .map(|prop| self.text_string(prop))
+            .filter(|text| {
+                text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+                    && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            });
+        let Some(name) = property.or_else(|| self.last_name(target)) else { return };
         self.bound.push((value, name));
     }
 
