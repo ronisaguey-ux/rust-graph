@@ -6029,16 +6029,27 @@ impl<'a> Parser<'a> {
             if self.lang.tag == "GO" && equal == 0 && self.is_op(&stmt[0], b"<-") {
                 return;
             }
-            if self.lang.tag == "SH"
-                && equal >= 2
-                && stmt[equal - 1].kind == Kind::Ident
-                && stmt[equal - 2].kind == Kind::Ident
-                && !matches!(
-                    self.word_at(stmt, 0).as_deref(),
-                    Some("local" | "export" | "readonly" | "declare" | "typeset" | "let")
-                )
-            {
-                return;
+            if self.lang.tag == "SH" && equal >= 1 && stmt[equal - 1].kind == Kind::Ident {
+                let cmd_start = stmt[..equal]
+                    .iter()
+                    .rposition(|tok| {
+                        (tok.kind == Kind::Op
+                            && matches!(self.raw(tok), b"&&" | b"||" | b"|" | b";" | b"&" | b"!"))
+                            || (tok.kind == Kind::Ident
+                                && matches!(self.raw(tok), b"then" | b"else" | b"do"))
+                    })
+                    .map_or(0, |idx| idx + 1);
+                if equal - cmd_start >= 2
+                    && !matches!(
+                        self.word_at(stmt, cmd_start).as_deref(),
+                        Some(
+                            "local" | "export" | "readonly" | "declare" | "typeset" | "let"
+                                | "if" | "elif" | "while" | "until"
+                        )
+                    )
+                {
+                    return;
+                }
             }
             // In Kotlin, `->` separates a `when` arm or lambda parameter header
             // from its body: `pat -> lhs = rhs` assigns `lhs`, not `pat.lhs`.
@@ -7341,5 +7352,18 @@ mod brace_context_tests {
         let module = &c_facts.symbols[0];
         assert!(module.calls.is_empty(), "unexpected calls: {:?}", module.calls);
         assert!(!module.events.contains("packed"), "unexpected attribute event: {}", module.events);
+    }
+
+    #[test]
+    fn shell_command_flag_and_argument_equals_emit_no_assignment() {
+        let sh_src = b"xcodebuild -archivePath \"${ARCHIVE_PATH}\" CODE_SIGN_IDENTITY=\"-\"\n${KUBECTL} --kubeconfig=\"${CERT_DIR}/admin.kubeconfig\" logs\n() { echo ok; } &|\nalias k=kubectl\n[[ -z \"$FOO\" ]] && FOO=bar\nlocal BAR=baz\n";
+        let sh_lang = crate::langs::by_content("sh", sh_src).unwrap();
+        let sh_facts = parse(sh_src, sh_lang);
+        let module = &sh_facts.symbols[0];
+        assert!(!module.events.contains("CODE_SIGN_IDENTITY"), "unexpected arg target: {}", module.events);
+        assert!(!module.events.contains("kubeconfig"), "unexpected flag target: {}", module.events);
+        assert!(!module.events.contains("\"k\""), "unexpected alias target after &|: {}", module.events);
+        assert!(module.events.contains("\"FOO\""), "expected && assignment target FOO: {}", module.events);
+        assert!(module.events.contains("\"BAR\""), "expected local assignment target BAR: {}", module.events);
     }
 }
