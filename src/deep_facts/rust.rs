@@ -911,12 +911,19 @@ impl<'a> Walker<'a> {
             // `value >>= 7` / `bytes += src.len()`: the lexer reads the target
             // as the value, but the right side is still evaluated and its calls
             // are facts — reading only the target dropped `src.len` here.
+            // Folded into a block's value (a closure or `async` body passed as an
+            // argument), the lexer writes the statement as target and right
+            // side, `m:[n:received, c(n:bytes;[])]`; returning the target
+            // alone dropped `bytes` from the value the guard compares. A bare
+            // constant on the right (`+= 1`) still reads as the target.
             "compound_assignment_expr" => {
                 let children = self.children(id);
-                if let Some(&value) = children.last() {
-                    self.form(value);
-                }
-                Some(children.first().map(|&first| self.form(first)).unwrap_or_else(|| "0".to_string()))
+                let rhs = if children.len() > 1 { children.last().map(|&value| self.form(value)) } else { None };
+                let target = children.first().map(|&first| self.form(first)).unwrap_or_else(|| "0".to_string());
+                Some(match rhs {
+                    Some(rhs) if rhs != "0" => format!("[\"m\",[{target},{rhs}]]"),
+                    _ => target,
+                })
             }
             "break_expression" | "continue_expression" => {
                 let word = if self.kind(id) == "break_expression" { "break" } else { "continue" };
