@@ -78,8 +78,9 @@ enum FrameKind {
 enum SavedStmt {
     Expr(Vec<Token>, Vec<u8>),
     /// `window.onerror = function(...) { ... }.bind()`: an assigned function
-    /// expression whose enclosing statement may continue past `}`.
-    Assigned(Vec<Token>, Vec<u8>),
+    /// expression whose enclosing statement may continue past `}`. The flag
+    /// is whether it was a `var`/`let`/`const` declarator (see `close_block`).
+    Assigned(Vec<Token>, Vec<u8>, bool),
 }
 
 struct Frame {
@@ -216,7 +217,11 @@ impl<'a> Parser<'a> {
     /// keep several bindings behind top-level commas; anywhere else a comma is
     /// the comma operator and belongs to the expression.
     fn declarator_list(&self) -> bool {
-        for token in &self.stmt {
+        self.declarator_list_in(&self.stmt)
+    }
+
+    fn declarator_list_in(&self, stmt: &[Token]) -> bool {
+        for token in stmt {
             if token.kind == Kind::Ident {
                 return matches!(self.raw(token), b"var" | b"let" | b"const");
             }
@@ -2580,8 +2585,9 @@ impl<'a> Parser<'a> {
             let assigned = head.assigned_name && matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX");
             self.push_function(head, start_col, None);
             if assigned {
+                let declarator = self.declaring || self.declarator_list_in(&stmt);
                 if let Some(frame) = self.frames.last_mut() {
-                    frame.saved = Some(SavedStmt::Assigned(std::mem::take(&mut stmt), std::mem::take(&mut self.brackets)));
+                    frame.saved = Some(SavedStmt::Assigned(std::mem::take(&mut stmt), std::mem::take(&mut self.brackets), declarator));
                 }
             }
         } else if self.head_word(&stmt).is_some_and(|word| self.is_control(word.as_str())) {
@@ -2978,7 +2984,7 @@ impl<'a> Parser<'a> {
                 self.brackets = brackets;
                 self.stmt.push(Token { kind: Kind::Lambda, start: 0, end: 0, line: self.last_line, col: 0, interp: None });
             }
-            Some(SavedStmt::Assigned(stmt, brackets)) if self.continues_after_brace() => {
+            Some(SavedStmt::Assigned(stmt, brackets, _)) if self.continues_after_brace() => {
                 // The function expression is the receiver/callee of `.bind()` / `()`,
                 // not the value assigned to the LHS, so it stays anonymous.
                 if let Some(index) = frame.defines {
@@ -2991,6 +2997,19 @@ impl<'a> Parser<'a> {
                 self.stmt = stmt;
                 self.brackets = brackets;
                 self.stmt.push(Token { kind: Kind::Lambda, start: 0, end: 0, line: self.last_line, col: 0, interp: None });
+            }
+            // `const E = () => {` … `}, x = 1, N = e => {`: the `}` ended the
+            // statement and with it the declarator list, so the next comma was
+            // the comma operator, `x = 1, N = e =>` one statement, and every
+            // later arrow in the list lost its name - its parameter defaults
+            // were then filed as calls of the enclosing symbol (corpus45-large
+            // local_script_rules.js, `n = new WeakMap`). A comma after the body
+            // of a declarator's function goes on with the list.
+            Some(SavedStmt::Assigned(_, _, true)) => {
+                let next = self.peek_word(0);
+                if next.kind == Kind::Op && self.raw(&next) == b"," {
+                    self.declaring = true;
+                }
             }
             Some(SavedStmt::Assigned(..)) | None => {}
         }
