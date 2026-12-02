@@ -497,8 +497,7 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         add: left "+" | "-" => binary_expression,
         mul: left "*" | "/" | "%" => binary_expression,
         exp: right "**" => binary_expression,
-        unary: prefix "!" | "~" | "-" | "+" | "typeof" | "void" | "delete" => unary_expression,
-        prefix "await" => await_expression,
+        unary: prefix "await" => await_expression,
         prefix "++" | "--" => update_expression,
         postfix "++" | "--" => update_expression,
         member: postfix "!" => non_null_expression,
@@ -533,7 +532,6 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         postfix ("+" | "-") _expression@mul => binary_expression,
         postfix ("*" | "/" | "%") _expression@exp => binary_expression,
         postfix "**" _expression@exp => binary_expression,
-        prefix "!" | "~" | "-" | "+" | "typeof" | "void" | "delete" => unary_expression,
         prefix "await" => await_expression,
         prefix "++" | "--" => update_expression,
         postfix "++" | "--" => update_expression,
@@ -570,7 +568,14 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         | meta_property
         | yield_expression
         | type_assertion
+        | unary_expression
         | _dynamic_import,
+    /// A unary operator's operand is a full expression at the unary level:
+    /// only a statement's first token may not be `function`, `class` or `{`,
+    /// so the UMD/minified `!function () { ... }();` is a statement. As prefix
+    /// rows of `_expression_st` the operand came from `_primary_st` and that
+    /// statement was three error nodes.
+    unary_expression: ("!" | "~" | "-" | "+" | "typeof" | "void" | "delete") _expression@unary,
     /// `<T>x`, in TypeScript; JavaScript and TSX read `<T>` as JSX.
     type_assertion: type_arguments _expression@unary,
     _dynamic_import: "import" arguments,
