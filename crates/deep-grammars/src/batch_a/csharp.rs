@@ -651,7 +651,12 @@ rust_graph_deep::grammar! { CSHARP {
     lambda_parameter: [attributes] [_local_modifiers] _type _name | _name,
     cast_type: "(" _type ")",
     cast_expression: cast_type _expression@unary,
-    _cast_operand: _literal | _name | "this" | "base" | "new" | "typeof" | "sizeof" | "!" | "~",
+    // `(OverrideMode)(_mode & ModeMask)`, `(ExpressionType)(-1)`: the spec reads
+    // `(x)(y)` as a cast whatever `x` is (12.9.7). With no parenthesised operand
+    // here the pair was an invocation of a parenthesised name: the cast type was
+    // lost and the lexer's return value never paired. `(T)(object)v` is a cast
+    // of a cast, and `(object)` is a type, not a parenthesised expression.
+    _cast_operand: _literal | _name | "this" | "base" | "new" | "typeof" | "sizeof" | "!" | "~" | &(cast_type) cast_type | parenthesized_expression,
     // `ref x` is an expression that may only stand where a value is stored or
     // returned: `ref int a = ref b;`, `return ref x;`, `=> ref x`. Written as a
     // prefix operator of the expression table it collided with an argument's
