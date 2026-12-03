@@ -18298,7 +18298,12 @@ impl<'a> Walker<'a> {
                                     }
                                 } else {
                                     let al = lhs.split_whitespace().last().unwrap_or("").trim_end_matches(';');
-                                    if !al.is_empty() && is_id_start(al.as_bytes()[0]) {
+                                    // Minified `return c?d:d.toString();na||(na=require("fs"))`
+                                    // has no space before the name, so the last word was the
+                                    // whole run `c?d:d.toString();na||(na`. An alias is a name
+                                    // path (`fs`, `module.exports.p`) or nothing.
+                                    let name_path = al.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'));
+                                    if !al.is_empty() && is_id_start(al.as_bytes()[0]) && name_path {
                                         if existing_imports.insert((mod_name.to_string(), String::new(), al.to_string())) {
                                             self.facts.imports.push(Import {
                                                 module: mod_name.to_string(), name: String::new(), alias: al.to_string(),
