@@ -3836,7 +3836,43 @@ impl<'a> Parser<'a> {
             }
             return;
         }
+        // `def look; attributes end`: the one-line body is split at `;`, so the
+        // `end` that closes the method arrives as the last word of a plain
+        // statement. Read as a word it was an argument (`attributes(end)`) and
+        // the method stayed open to the end of the file, taking every later
+        // statement with it.
+        if self.lang.tag == "RB" && self.trailing_closer(stmt) {
+            self.simple_statement(&stmt[..stmt.len() - 1]);
+            self.close_end_block();
+            return;
+        }
         self.simple_statement(stmt);
+    }
+
+    /// Whether the last word of `stmt` is an `end` that closes a block opened
+    /// before the statement: more closers than openers in the statement, so
+    /// `y = if c then 1 else 2 end` (which closes its own `if`) is not one.
+    /// `.end`, `&.end`, `::end` and `:end` are names, not closers.
+    fn trailing_closer(&self, stmt: &[Token]) -> bool {
+        let word = |index: usize| -> Option<&[u8]> {
+            let token = stmt.get(index).filter(|token| token.kind == Kind::Ident)?;
+            let named = index > 0 && [&b"."[..], b"&.", b"::", b":"].iter().any(|op| self.is_op(&stmt[index - 1], op));
+            (!named).then(|| self.raw(token))
+        };
+        let is = |list: &[&str], text: &[u8]| list.iter().any(|w| w.as_bytes() == text);
+        if stmt.len() < 2 || !word(stmt.len() - 1).is_some_and(|text| is(self.lang.closers, text)) {
+            return false;
+        }
+        let (mut opens, mut closes) = (0usize, 0usize);
+        for index in 0..stmt.len() {
+            let Some(text) = word(index) else { continue };
+            if is(self.lang.closers, text) {
+                closes += 1;
+            } else if is(self.lang.openers, text) || is(self.lang.inline_openers, text) || is(self.lang.defs, text) || is(self.lang.classes, text) {
+                opens += 1;
+            }
+        }
+        closes > opens
     }
 
     fn close_end_block(&mut self) {
