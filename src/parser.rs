@@ -3497,6 +3497,13 @@ impl<'a> Parser<'a> {
             Some(bound) => self.assignment(&rest[..bound], &rest[bound + 1..], line, false),
             None => {
                 let init = &rest[..semi];
+                // `for(var o=…,\n a=…;…)`: the CST files each declarator on
+                // its own line, as a plain `var` list is read here; stamping
+                // every part with the `for` line put a declarator two lines
+                // down out of the guard's one-line window (a template
+                // literal in an earlier initializer holds the newlines).
+                let js = matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX");
+                let line_of = |part: &[Token]| if js { part.first().map_or(line, |token| token.line) } else { line };
                 let mut depth = 0i32;
                 let mut start = 0usize;
                 for (i, token) in init.iter().enumerate() {
@@ -3507,7 +3514,7 @@ impl<'a> Parser<'a> {
                             b"," if depth == 0 => {
                                 let part = &init[start..i];
                                 if let Some(eq) = part.iter().position(|t| self.is_op(t, b"=")) {
-                                    self.assignment(&part[..eq], &part[eq + 1..], line, false);
+                                    self.assignment(&part[..eq], &part[eq + 1..], line_of(part), false);
                                 } else if has_decl && part.len() == 1 && part[0].kind == Kind::Ident {
                                     self.expression_event("x", part);
                                 }
@@ -3519,11 +3526,11 @@ impl<'a> Parser<'a> {
                 }
                 let part = &init[start..];
                 if let Some(eq) = part.iter().position(|t| self.is_op(t, b"=")) {
-                    self.assignment(&part[..eq], &part[eq + 1..], line, false);
+                    self.assignment(&part[..eq], &part[eq + 1..], line_of(part), false);
                 } else if has_decl && part.len() == 1 && part[0].kind == Kind::Ident {
                     self.expression_event("x", part);
                 } else if start == 0 && !part.is_empty() {
-                    self.assignment(part, &[], line, false);
+                    self.assignment(part, &[], line_of(part), false);
                 }
                 if semi < rest.len() {
                     let _ = self.values(&rest[semi..]);
