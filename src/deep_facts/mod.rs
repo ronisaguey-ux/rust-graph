@@ -39972,6 +39972,7 @@ impl<'a> Walker<'a> {
                         for &child in &inner[..semi] {
                             self.for_init(child);
                         }
+                        let mut formed = Vec::new();
                         for &child in &inner[semi + 1..] {
                             if !self.is_layout(child) {
                                 let value = self.form(child);
@@ -39979,6 +39980,12 @@ impl<'a> Walker<'a> {
                                     let line = self.line(child);
                                     self.event(&format!("[\"x\",{line},{value}]"));
                                 }
+                                formed.push((child, value));
+                            }
+                        }
+                        if self.is_js() {
+                            if let Some(row) = self.js_for_header_row(id, &inner[..semi], &formed) {
+                                self.event(&row);
                             }
                         }
                     }
@@ -40161,6 +40168,61 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn is_js(&self) -> bool {
         self.kinds.family == Family::Js
+    }
+
+    /// `for (var i = 0; i < a.length; i++) {`: the one-pass lexer reads the
+    /// header as one statement on the `for` line, a flat merge of the init's
+    /// binder, the condition's names and `0` for the update. The `for_header`
+    /// arm writes the condition on its own and drops the update's `0`, so on
+    /// a minified line holding two functions nothing paired with the lexer's
+    /// row. Only the shape the lexer reads that way is written: an init that
+    /// is empty or one binder with a number, a condition with no constants,
+    /// one update expression and a braced body. `formed` holds the forms the
+    /// arm already computed (forming twice would record the calls twice).
+    fn js_for_header_row(&self, id: u32, init: &[u32], formed: &[(u32, String)]) -> Option<String> {
+        let body = self.children(id).into_iter().rev().find(|&c| !self.is_layout(c))?;
+        if self.kind(body) != "statement_block" {
+            return None;
+        }
+        let mut items = Vec::new();
+        let mut binders = 0;
+        for &child in init {
+            match self.kind(child) {
+                "(" | "var" | "let" | "const" => {}
+                "variable_declarator" | "assignment_expression" => {
+                    binders += 1;
+                    let all = self.children(child);
+                    if !all.iter().any(|&c| self.kind(c) == "=") {
+                        return None;
+                    }
+                    let parts: Vec<u32> = all.into_iter().filter(|&c| !self.is_layout(c) && self.kind(c) != "=").collect();
+                    let [target, value] = parts.as_slice() else { return None };
+                    if self.kind(*target) != "identifier" || self.kind(*value) != "number" {
+                        return None;
+                    }
+                    let mut name = String::from("[\"n\",");
+                    crate::json::push_string(&mut name, &self.text_string(*target));
+                    name.push(']');
+                    items.push(name);
+                }
+                _ => return None,
+            }
+        }
+        if binders > 1 {
+            return None;
+        }
+        let [(_, condition), (update, _)] = formed else { return None };
+        if self.kind(*update) != "update_expression" {
+            return None;
+        }
+        let start = items.len();
+        flat_merge(condition, &mut items);
+        if items[start..].iter().any(|item| item == "0") {
+            return None;
+        }
+        items.push("0".to_string());
+        let line = self.line(id);
+        Some(format!("[\"x\",{line},[\"m\",[{}]]]", items.join(",")))
     }
 
     /// `true` for Kotlin: it is the only grammar here whose imports table
@@ -41032,6 +41094,42 @@ impl<'a> Walker<'a> {
             .map(|leaf| self.text_string(leaf))
     }
 
+}
+
+/// Append the items of a value to `out`, flattening nested merges: the
+/// one-pass lexer writes `i < n && j` as one flat merge, the tree nests one
+/// per operator.
+fn flat_merge(form: &str, out: &mut Vec<String>) {
+    let Some(inner) = form.strip_prefix("[\"m\",[").and_then(|s| s.strip_suffix("]]")) else {
+        out.push(form.to_string());
+        return;
+    };
+    let bytes = inner.as_bytes();
+    let (mut depth, mut start, mut quoted, mut escaped) = (0usize, 0usize, false, false);
+    for (at, &b) in bytes.iter().enumerate() {
+        if quoted {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => quoted = true,
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                flat_merge(&inner[start..at], out);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        flat_merge(&inner[start..], out);
+    }
 }
 
 /// Byte offset of the start of each line, so a node's line is a binary search.
