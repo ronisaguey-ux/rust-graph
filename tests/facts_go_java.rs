@@ -195,3 +195,16 @@ fn java_facts_are_read_off_the_tree() {
     let module = symbol(&facts, "<module>");
     assert!(module.events.contains("\"x\",7,"), "{}", module.events);
 }
+
+/// `int i; for (i = beg; i < end; i++)`: the loop's init assigns a variable
+/// declared before the loop. That is an assignment event on the loop's line,
+/// as the lexer files it, not nothing (jdk PriorityQueue.bulkRemove).
+#[test]
+fn a_java_for_init_that_assigns_is_an_assignment() {
+    let src = b"class Q {\n    boolean bulk(int end) {\n        int i;\n        for (i = 0; i < end; i++)\n            use(i);\n        for (i = size = w; i < end; i++)\n            use(i);\n        return true;\n    }\n}\n";
+    let cst = parse_file(src, Lang::Java).expect("parses");
+    let facts = extract(src, &cst, Lang::Java);
+    let bulk = symbol(&facts, "Q.bulk");
+    assert!(bulk.events.contains("[\"a\",4,[\"i\"],0,"), "{}", bulk.events);
+    assert!(bulk.events.contains("[\"a\",6,[\"i\"],[\"m\",[[\"n\",\"size\"],[\"n\",\"w\"]]]"), "{}", bulk.events);
+}
