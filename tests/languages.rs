@@ -123,3 +123,17 @@ fn hostile_input_does_not_crash_the_parser() {
         }
     }
 }
+
+/// `def look; attributes end`: the `end` that closes a one-line method is the
+/// last word of the statement after `;`. Read as an argument it left the method
+/// open to the end of the file, and the next method lost its class.
+#[test]
+fn a_ruby_one_line_method_closes_at_its_end() {
+    let body = "class A\n  def look; attributes end\n\n  def other\n    call_me\n  end\nend\n";
+    let out = graph("a.rb", body);
+    assert!(out.contains("\"id\":\"a.rb:A.other\""), "{out}");
+    assert!(out.contains("\"id\":\"a.rb:A.look\",\"name\":\"look\",\"owner\":\"A\",\"file\":\"a.rb\",\"line\":2,\"end_line\":2"), "{out}");
+    // An `end` that closes an `if` opened in the same statement is not a closer.
+    let inline = "class B\n  def pick(c); y = if c then 1 else 2 end; y; end\n  def later\n  end\nend\n";
+    assert!(graph("b.rb", inline).contains("\"id\":\"b.rb:B.later\""));
+}
