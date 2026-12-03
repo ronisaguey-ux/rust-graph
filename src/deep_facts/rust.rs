@@ -425,7 +425,14 @@ impl<'a> Walker<'a> {
                 _ => self.first_name(id).unwrap_or_default(),
             },
             "dynamic_type" => self.first_name(id).unwrap_or_default(),
-            "reference_type" | "scoped_type_identifier" | "tuple_type" => {
+            // `&'de Map<String, Value>` names the referenced type, `Map`: the
+            // last name in the node is a type argument (`Value`). The type is
+            // the node's last child, after `&`, a lifetime and `mut`.
+            "reference_type" => match self.children(id).last().map(|&inner| self.rust_type_name(inner)) {
+                Some(name) if !name.is_empty() => name,
+                _ => self.last_name(id).unwrap_or_default(),
+            },
+            "scoped_type_identifier" | "tuple_type" => {
                 self.last_name(id).unwrap_or_default()
             }
             _ => String::new(),
