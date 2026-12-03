@@ -1786,6 +1786,14 @@ return verdict(Some("var"), detail, accepted);
     // value string was parsed once per enclosing comparison and the derivation
     // was 60% of the guard's time.
     let mut shapes: std::collections::HashMap<String, Vec<(u8, Shape)>> = std::collections::HashMap::new();
+    // Two CST symbols can share a key: `o` declared in three functions of one
+    // minified line is `o`, `o@1` and `o@1`. Keyed by that alone, the cache
+    // handed the second `o@1` the first one's rows, and its own statements
+    // were reported lost while they sat in the record. Only those keys are
+    // told apart, by their events; every other key caches as before.
+    let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let shared_keys: std::collections::HashSet<String> =
+        deep.symbols.iter().filter(|row| !seen_keys.insert(row.key.as_str())).map(|row| row.key.clone()).collect();
     // The partner, the nested rows and the twins below were each a scan of
     // every CST symbol, with a name built per row, once per lexer symbol: a file
     // of 4,000 small functions spent 19 s here. The tables are built once and
@@ -1929,7 +1937,7 @@ return verdict(Some("var"), detail, accepted);
         }
         let extra: &[crate::facts::Symbol] = if symbol.kind == KIND_MODULE { &deep.symbols } else { &pool };
         phase!(4);
-        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes, &active_lines);
+        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes, &shared_keys, &active_lines);
         if let Some(first) = details.first() {
             // `RG_LOSSES=1` prints every loss of the symbol, not just the one the
             // fallback names, so a corpus sweep can be grouped by construct
@@ -1963,6 +1971,7 @@ fn uncovered(
     macro_lines: &[bool],
     extra: &[crate::facts::Symbol],
     shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>,
+    shared_keys: &std::collections::HashSet<String>,
     active_lines: &[bool],
 ) -> Vec<String> {
     let mut at = std::time::Instant::now();
@@ -2049,8 +2058,19 @@ fn uncovered(
         want_near.insert(sh.line);
         want_near.insert(sh.line.saturating_add(1));
     }
-    let ensure_rows = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>| {
-        if !shapes.contains_key(&symbol.key) {
+    let shape_key = |symbol: &crate::facts::Symbol| -> String {
+        if shared_keys.contains(&symbol.key) {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            symbol.events.hash(&mut hasher);
+            format!("{}\u{1}{:x}", symbol.key, hasher.finish())
+        } else {
+            symbol.key.clone()
+        }
+    };
+    let ensure_rows = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>| -> String {
+        let key = shape_key(symbol);
+        if !shapes.contains_key(&key) {
             let rows: Vec<(u8, Shape)> = raw_events(&symbol.events)
                 .into_iter()
                 .filter(|event| {
@@ -2062,19 +2082,20 @@ fn uncovered(
                     (event.tag, shape_event(event.tag, event.line, event.payload, &symbol.calls, &mut none, lines, macro_lines))
                 })
                 .collect();
-            shapes.insert(symbol.key.clone(), rows);
+            shapes.insert(key.clone(), rows);
         }
+        key
     };
-    ensure_rows(paired, shapes);
-    let mut found: Vec<(u8, Shape)> = shapes[&paired.key]
+    let paired_rows = ensure_rows(paired, shapes);
+    let mut found: Vec<(u8, Shape)> = shapes[&paired_rows]
         .iter()
         .filter(|row| debug_guard || want_near.contains(&row.1.line))
         .cloned()
         .collect();
     for other in extra.iter().filter(|row| row.key != paired.key) {
-        ensure_rows(other, shapes);
+        let other_rows = ensure_rows(other, shapes);
         found.extend(
-            shapes[&other.key]
+            shapes[&other_rows]
                 .iter()
                 .filter(|row| debug_guard || want_near.contains(&row.1.line))
                 .cloned(),
