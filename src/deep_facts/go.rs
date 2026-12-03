@@ -10209,15 +10209,17 @@ fn dotted_piece(text: &str) -> bool {
                     _ => format!("[\"m\",[{}]]", parts.join(",")),
                 }
             }
-            "collection_literal" | "tuple" | "list" | "set" | "pattern_list" | "array" | "tuple_pattern" | "list_pattern" | "array_pattern" => {
+            "collection_literal" | "tuple" | "list" | "set" | "pattern_list" | "array" | "tuple_pattern" | "list_pattern" | "array_pattern"
+            | "collection_expression" => {
                 // Swift wraps a literal's elements in one `collection_body`
                 // node, so `[1, 2, 3]` had one child and formed as `[0]`. The
-                // elements are that node's children, one per element.
+                // elements are that node's children, one per element. C#'s
+                // `[a, ..rest]` wraps them in `collection_items` the same way.
                 let items: Vec<u32> = self
                     .children(id)
                     .into_iter()
                     .flat_map(|child| {
-                        if self.kind(child) == "collection_body" {
+                        if matches!(self.kind(child), "collection_body" | "collection_items") {
                             self.children(child)
                         } else {
                             vec![child]

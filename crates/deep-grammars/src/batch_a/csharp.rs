@@ -520,6 +520,13 @@ rust_graph_deep::grammar! { CSHARP {
     list_pattern_items: list_pattern_item ("," list_pattern_item)* [","],
     list_pattern_item: spread_element | _pattern,
     spread_element: SPREAD [_expression],
+    // `_items = [];`, `return [a, ..rest];`: C# 12's collection expression. The
+    // expression table had no `[` at all, so every one was an error node, and
+    // the recovery after it filed the next `_items[index] = value` under the
+    // target `index`.
+    collection_expression: "[" [collection_items] "]",
+    collection_items: _collection_item ("," _collection_item)* [","],
+    _collection_item: spread_element | _expression,
     pattern_object: "{" [pattern_members] "}",
     pattern_members: _pattern_member ("," _pattern_member)*,
     _pattern_member: _name ":" _pattern,
@@ -606,6 +613,7 @@ rust_graph_deep::grammar! { CSHARP {
         | &("@" _name) _name
         | &(cast_type _cast_operand) cast_expression
         | parenthesized_expression
+        | collection_expression
         | _literal
         | _name
         | "this"
