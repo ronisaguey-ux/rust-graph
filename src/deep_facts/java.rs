@@ -796,6 +796,19 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
+                // `for (i = beg; i < end; i++)`: an init that assigns a variable
+                // declared before the loop is an assignment, and the lexer files
+                // it as one. Only a declarator was read, so every such loop lost
+                // its init (jdk PriorityQueue/PriorityBlockingQueue bulkRemove).
+                if !found_decl {
+                    for fc in self.children(child) {
+                        match self.kind(fc) {
+                            ";" => break,
+                            "assignment_expression" => self.for_init(fc),
+                            _ => {}
+                        }
+                    }
+                }
                 if !found_decl && self.text(child).contains(&b':') {
                     let non_layout: Vec<u32> = self.children(child).into_iter().filter(|&n| !self.is_layout(n)).collect();
                     if non_layout.len() >= 2 {
