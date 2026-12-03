@@ -2906,7 +2906,20 @@ impl<'a> Parser<'a> {
     fn add_symbol(&mut self, name: String, owner: String, kind: u8, line: u32, params: Vec<String>) -> usize {
         let base = if owner.is_empty() { name.clone() } else { format!("{owner}.{name}") };
         let taken = !self.taken.insert(base.clone());
-        let key = if taken { format!("{base}@{line}") } else { base };
+        let mut key = if taken { format!("{base}@{line}") } else { base };
+        // A third symbol of one name on one line (three anonymous functions
+        // in a minified line) would repeat `base@line`, and a key is unique
+        // within the file: the graph merged the two symbols under one id.
+        // The CST's add_symbol numbers them the same way.
+        if taken && !self.taken.insert(key.clone()) {
+            let stem = key;
+            let mut n = 2u32;
+            key = format!("{stem}#{n}");
+            while !self.taken.insert(key.clone()) {
+                n += 1;
+                key = format!("{stem}#{n}");
+            }
+        }
         self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, ..Symbol::default() });
         self.facts.symbols.len() - 1
     }

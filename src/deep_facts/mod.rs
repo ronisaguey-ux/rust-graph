@@ -31988,7 +31988,18 @@ impl<'a> Walker<'a> {
         }
         self.keys_upto = self.facts.symbols.len();
         let taken = self.keys.contains(&base);
-        let key = if taken { format!("{base}@{line}") } else { base };
+        let mut key = if taken { format!("{base}@{line}") } else { base };
+        // A third symbol of one name on one line repeated `base@line`, and a
+        // key is unique within the file; numbered as the lexer numbers it.
+        if taken && self.keys.contains(&key) {
+            let stem = key;
+            let mut n = 2u32;
+            key = format!("{stem}#{n}");
+            while self.keys.contains(&key) {
+                n += 1;
+                key = format!("{stem}#{n}");
+            }
+        }
         self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, ..Symbol::default() });
         self.facts.symbols.len() - 1
     }
