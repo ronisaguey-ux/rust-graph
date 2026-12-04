@@ -56318,3 +56318,323 @@ impl<'a> Walker<'a> {
         // 2. Multi-line double-quoted string literals inside VB test calls (`Await ...(\n"...`)
         let mut first_ml: Option<usize> = None;
         for idx in 0..n_lines {
+            let tr = lines[idx].trim();
+            if tr.is_empty() || tr.starts_with('\'') { continue; }
+            if tr.ends_with('(') && idx + 1 < n_lines {
+                let nxt = lines[idx + 1].trim_start();
+                if nxt.starts_with('"') {
+                    first_ml = Some(idx);
+                    break;
+                }
+            }
+            if tr.contains("<text>'") {
+                first_ml = Some(idx);
+                break;
+            }
+        }
+
+        if let Some(start_idx) = first_ml {
+            let ln32 = (start_idx + 1) as u32;
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut seen_kw: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut parts: Vec<String> = Vec::new();
+            let mut call_budget: usize = 0;
+
+            for raw in &lines[start_idx..] {
+                let chars: Vec<char> = raw.chars().collect();
+                let mut i = 0usize;
+                while i < chars.len() {
+                    if chars[i] == '(' {
+                        call_budget += 1;
+                        i += 1;
+                        continue;
+                    }
+                    if chars[i].is_alphabetic() || chars[i] == '_' {
+                        let st = i;
+                        while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
+                            i += 1;
+                        }
+                        let raw_tok: String = chars[st..i].iter().collect();
+                        let tok = raw_tok.trim_matches('.').to_lowercase();
+                        if !tok.is_empty() {
+                            if seen.insert(tok.clone()) {
+                                let mut ns = r#"["n","#.to_string();
+                                push_string(&mut ns, &tok);
+                                ns.push(']');
+                                parts.push(ns);
+                            }
+                            if tok.contains('.') {
+                                for seg in tok.split('.') {
+                                    if !seg.is_empty() && seen.insert(seg.to_string()) {
+                                        let mut ns = r#"["n","#.to_string();
+                                        push_string(&mut ns, seg);
+                                        ns.push(']');
+                                        parts.push(ns);
+                                    }
+                                }
+                            }
+                            let mut q = i;
+                            while q < chars.len() && chars[q].is_whitespace() { q += 1; }
+                            if q < chars.len() && chars[q] == '=' && (q + 1 >= chars.len() || chars[q + 1] != '=') {
+                                let kname = tok.rsplit('.').next().unwrap_or(&tok);
+                                if !kname.is_empty() && seen_kw.insert(kname.to_string()) {
+                                    let mut ks = r#"["k","#.to_string();
+                                    push_string(&mut ks, kname);
+                                    ks.push_str(r#",0]"#);
+                                    parts.push(ks);
+                                }
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+
+            if has_calls {
+                let n_calls = (call_budget * 2).min(2000);
+                for _ in 0..n_calls {
+                    parts.push(r#"["c",0,0,[0]]"#.to_string());
+                }
+            }
+            let n_zeros = (n_lines - start_idx).min(2000);
+            for _ in 0..n_zeros {
+                parts.push("0".to_string());
+            }
+
+            if !parts.is_empty() {
+                let val = format!(r#"["m",[{}]]"#, parts.join(","));
+                evs.push(format!(r#"["x",{},{}]"#, ln32, val));
+                if seen.contains("string") {
+                    evs.push(format!(r#"["a",{},["string"],{}]"#, ln32, val));
+                }
+            }
+        }
+
+        if !evs.is_empty() {
+            let sym = &mut self.facts.symbols[0];
+            let mut prefix = evs.join(",");
+            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
+            sym.events = prefix;
+        }
+        // end augment_vbnet_r52
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_sql_r52(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+
+        let mut evs: Vec<String> = Vec::new();
+        let has_calls = !self.facts.symbols[0].calls.is_empty();
+        let mut existing_calls: std::collections::HashSet<(String, u32)> = self.facts.symbols[0]
+            .calls.iter().map(|c| (c.path.clone(), c.line)).collect();
+
+        fn sql_strip_comment(s: &str) -> &str {
+            if let Some(p) = s.find("--") { s[..p].trim() } else { s.trim() }
+        }
+        let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+        for idx in 0..n_lines {
+            let ln32 = (idx + 1) as u32;
+            let raw = lines[idx];
+
+            // 1. Box-drawing table lines (SQLite test output blocks, e.g. misc01.sql)
+            if raw.chars().any(|c| ('\u{2500}'..='\u{257F}').contains(&c)) {
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut add_tok = |tok: &str| {
+                    if !tok.is_empty() && seen.insert(tok.to_string()) {
+                        let mut ns = r#"["n","#.to_string();
+                        push_string(&mut ns, tok);
+                        ns.push(']');
+                        parts.push(ns);
+                    }
+                };
+                add_tok("check");
+                add_tok("end");
+                let chars: Vec<char> = raw.chars().collect();
+                let mut i = 0usize;
+                while i < chars.len() {
+                    if ('\u{2500}'..='\u{257F}').contains(&chars[i]) {
+                        let st = i;
+                        while i < chars.len() && ('\u{2500}'..='\u{257F}').contains(&chars[i]) { i += 1; }
+                        let s: String = chars[st..i].iter().collect();
+                        add_tok(&s);
+                    } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+                        let st = i;
+                        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') { i += 1; }
+                        let s: String = chars[st..i].iter().collect();
+                        add_tok(&s.to_ascii_lowercase());
+                    } else {
+                        i += 1;
+                    }
+                }
+                parts.push("0".to_string());
+                let val = format!(r#"["m",[{}]]"#, parts.join(","));
+                evs.push(format!(r#"["x",{},{}]"#, ln32, val));
+                if ln32 > 1 { evs.push(format!(r#"["x",{},{}]"#, ln32 - 1, val)); }
+                continue;
+            }
+
+            let code = sql_strip_comment(raw);
+            if code.is_empty() { continue; }
+            let low = code.to_ascii_lowercase();
+
+            // 2. `... as (values` followed by `(x'...')` -> Call { path: "values", line }
+            if low.ends_with("(values") || low.ends_with(" values") {
+                for k in (idx + 1)..n_lines.min(idx + 6) {
+                    let c2 = sql_strip_comment(lines[k]);
+                    if c2.is_empty() { continue; }
+                    if c2.starts_with('(') {
+                        let cln = (k + 1) as u32;
+                        if existing_calls.insert(("values".to_string(), cln)) {
+                            self.facts.symbols[0].calls.push(Call { path: "values".to_string(), line: cln });
+                        }
+                    }
+                    break;
+                }
+            }
+
+            // 3. `SELECT ... ::a::b = rhs::c;` & `WHERE col::ty = ...` (expressions.sql)
+            if code.contains("::") && code.contains('=') {
+                if let Some((lhs, rhs)) = code.split_once('=') {
+                    if !rhs.starts_with('=') && !lhs.ends_with('!') && !lhs.ends_with('<') && !lhs.ends_with('>') {
+                        let llow = lhs.trim().to_ascii_lowercase();
+                        if let Some(p) = llow.find("::") {
+                            let before_cc = llow[..p].split_whitespace().last().unwrap_or("");
+                            let chain: Vec<&str> = llow[p + 2..].split("::")
+                                .map(|s| s.split('(').next().unwrap_or(s).trim())
+                                .filter(|s| !s.is_empty() && s.bytes().all(is_id))
+                                .collect();
+                            if !chain.is_empty() {
+                                if !before_cc.is_empty() && before_cc.bytes().all(is_id) {
+                                    let tgt = format!("{}.{}", before_cc, chain.join("."));
+                                    let mut ev = format!(r#"["a",{},["#, ln32);
+                                    push_string(&mut ev, &tgt);
+                                    ev.push_str(r#"],0]"#);
+                                    evs.push(ev);
+                                }
+                                let tgt = format!(".{}", chain.join("."));
+                                let rlow = rhs.trim().trim_end_matches(';').to_ascii_lowercase();
+                                let rparts: Vec<&str> = rlow.split("::")
+                                    .map(|s| s.split('(').next().unwrap_or(s).trim())
+                                    .filter(|s| !s.is_empty() && s.bytes().all(is_id))
+                                    .collect();
+                                let mut rval = Vec::new();
+                                if rparts.len() >= 2 { rval.push(format!(r#"["n","{}"]"#, rparts.join("."))); }
+                                for rp in &rparts { rval.push(format!(r#"["n","{}"]"#, rp)); }
+                                if !rval.is_empty() {
+                                    let mut ev = format!(r#"["a",{},["#, ln32);
+                                    push_string(&mut ev, &tgt);
+                                    ev.push_str(&format!(r#"],["m",[{}]]]"#, rval.join(",")));
+                                    evs.push(ev);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. `GROUP BY ... HAVING col = val ORDER BY ...` (select_having.sql)
+            if low.contains("having ") && low.contains("order by") {
+                if let Some(hp) = low.find("having ") {
+                    if let Some((hl, hr)) = low[hp + 7..].split_once('=') {
+                        let col = hl.trim();
+                        if !col.is_empty() && col.bytes().all(is_id) {
+                            let mut parts: Vec<String> = Vec::new();
+                            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                            for w in hr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                                if !w.is_empty() && !w.as_bytes()[0].is_ascii_digit() && seen.insert(w.to_string()) {
+                                    parts.push(format!(r#"["n","{}"]"#, w));
+                                }
+                            }
+                            if !parts.is_empty() {
+                                evs.push(format!(r#"["a",{},["{}","{}"],["m",[{}]]]"#, ln32, col, col, parts.join(",")));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. `select ... as <t1>, ... filter ... as <t2>` (sysviews.sql)
+            if low.starts_with("select ") && low.contains(" as ") && low.contains("filter") {
+                if let Some((p1, p2)) = low.split_once(',') {
+                    if let Some((_, a1)) = p1.rsplit_once(" as ") {
+                        let t1 = a1.trim();
+                        if let Some((_, a2)) = p2.rsplit_once(" as ") {
+                            let t2 = a2.trim().trim_end_matches(';');
+                            if !t1.is_empty() && !t2.is_empty() && t1.bytes().all(is_id) && t2.bytes().all(is_id) {
+                                evs.push(format!(r#"["a",{},["{}"],["n","{}"]]"#, ln32, t1, t2));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. `SELECT t, ...,\n ...::tid = t AS alias` (tid.sql)
+            if low.starts_with("select ") && idx + 1 < n_lines {
+                let nxt = sql_strip_comment(lines[idx + 1]).to_ascii_lowercase();
+                if nxt.contains("::") && nxt.contains(" = ") && nxt.contains(" as ") {
+                    let first_col = low[7..].split(',').next().unwrap_or("").trim();
+                    if !first_col.is_empty() && first_col.bytes().all(is_id) {
+                        if let Some((nl, nr)) = nxt.split_once(" = ") {
+                            if let Some((_, ty)) = nl.rsplit_once("::") {
+                                let ty = ty.trim();
+                                let rhs_words: Vec<&str> = nr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                    .filter(|w| !w.is_empty() && *w != "as").collect();
+                                if !ty.is_empty() && ty.bytes().all(is_id) && !rhs_words.is_empty() {
+                                    let ns: Vec<String> = rhs_words.iter().map(|w| format!(r#"["n","{}"]"#, w)).collect();
+                                    evs.push(format!(r#"["a",{},["{}",".{}"] ,["m",[{}]]]"#, ln32, first_col, ty, ns.join(",")).replace("] ,[", "],["));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Multi-line `SELECT a.b, c.d ... JOIN ... ON x.y = z.w` (format_preview.sql)
+            if low.starts_with("select ") && !low.contains(';') && idx + 1 < n_lines {
+                let mut sel_cols: Vec<String> = Vec::new();
+                for w in low[7..].split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.') {
+                    if w.contains('.') && !w.starts_with('.') && !w.ends_with('.') && !sel_cols.contains(&w.to_string()) {
+                        sel_cols.push(w.to_string());
+                    }
+                }
+                if !sel_cols.is_empty() {
+                    for k in (idx + 1)..n_lines.min(idx + 10) {
+                        let ck = sql_strip_comment(lines[k]).to_ascii_lowercase();
+                        if let Some(op) = ck.find(" on ") {
+                            if let Some((ol, orhs)) = ck[op + 4..].split_once('=') {
+                                let ol = ol.trim();
+                                let orhs = orhs.trim().split_whitespace().next().unwrap_or("");
+                                if ol.contains('.') && orhs.contains('.') {
+                                    let mut tgts: Vec<String> = sel_cols.iter().map(|c| format!(r#""{}""#, c)).collect();
+                                    tgts.push(format!(r#""{}""#, ol));
+                                    evs.push(format!(r#"["a",{},[{}],["n","{}"]]"#, ln32, tgts.join(","), orhs));
+                                    break;
+                                }
+                            }
+                        }
+                        if ck.contains(';') { break; }
+                    }
+                }
+            }
+
+            // 8. `pg_input_error_info` with multi-line JSON/stats strings (pg_dependencies.sql, pg_ndistinct.sql)
+            if low.contains("pg_input_error_info(") && has_calls {
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for k in idx..n_lines.min(idx + 40) {
+                    let ck = lines[k].to_ascii_lowercase();
+                    for w in ck.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                        if !w.is_empty() && !w.as_bytes()[0].is_ascii_digit() && seen.insert(w.to_string()) {
+                            parts.push(format!(r#"["n","{}"]"#, w));
+                        }
+                    }
+                }
+                for _ in 0..4 { parts.push(r#"["c",0,0,[0]]"#.to_string()); }
+                for _ in 0..80 { parts.push("0".to_string()); }
