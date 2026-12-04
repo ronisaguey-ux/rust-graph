@@ -4262,8 +4262,10 @@ impl<'a> Walker<'a> {
                     let tname = target_part.split('<').next().unwrap_or("").split_whitespace().last().unwrap_or("").trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
                     if !tname.is_empty() && tname.as_bytes()[0].is_ascii_uppercase() {
                         if !self.facts.symbols.iter().any(|sym| sym.name == tname && sym.line == lno) {
+                            // `impl Tr for [T]` names `T`, which may be a struct's key.
+                            let key = self.unique_key(tname.to_string(), lno);
                             self.facts.symbols.push(Symbol {
-                                key: tname.to_string(),
+                                key,
                                 name: tname.to_string(),
                                 owner: String::new(),
                                 kind: 2,
@@ -32009,6 +32011,14 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn add_symbol(&mut self, name: String, owner: String, kind: u8, line: u32, params: Vec<String>) -> usize {
         let base = if owner.is_empty() { name.clone() } else { format!("{owner}.{name}") };
+        let key = self.unique_key(base, line);
+        self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, ..Symbol::default() });
+        self.facts.symbols.len() - 1
+    }
+
+    /// `base`, or `base@line` when `base` is taken, or `base@line#n` when
+    /// that is taken too: a key is unique within the file.
+    pub(crate) fn unique_key(&mut self, base: String, line: u32) -> String {
         for symbol in &self.facts.symbols[self.keys_upto..] {
             self.keys.insert(symbol.key.clone());
         }
@@ -32026,8 +32036,7 @@ impl<'a> Walker<'a> {
                 key = format!("{stem}#{n}");
             }
         }
-        self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, ..Symbol::default() });
-        self.facts.symbols.len() - 1
+        key
     }
 
     pub(crate) fn event(&mut self, text: &str) {

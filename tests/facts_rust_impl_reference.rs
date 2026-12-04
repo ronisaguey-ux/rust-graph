@@ -85,3 +85,19 @@ fn an_impl_for_a_reference_to_a_slice_is_not_named_by_its_element() {
         deep.symbols.iter().map(|row| (&row.key, row.line)).collect::<Vec<_>>()
     );
 }
+
+/// The rust augmenter recovers `impl Tr for [T]` as a symbol `T`; its key
+/// was the bare name, which is `pub struct T`'s own key, so the graph merged
+/// the impl and the struct under one id.
+const SHARED: &str = "pub trait Tr { fn f(&self); }\npub struct T;\nimpl<T> Tr for [T] {\n    fn f(&self) {}\n}\nimpl<T> Tr for *const T {\n    fn f(&self) {}\n}\n";
+
+#[test]
+fn a_recovered_impl_symbol_keeps_a_unique_key() {
+    let cst = deep_integration::parse_file(SHARED.as_bytes(), Lang::Rust).expect("a Rust tree");
+    let deep = deep_facts::extract(SHARED.as_bytes(), &cst, Lang::Rust);
+    let mut keys: Vec<&String> = deep.symbols.iter().map(|row| &row.key).collect();
+    let all = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), all, "a key repeats: {:?}", deep.symbols.iter().map(|row| (&row.key, row.line)).collect::<Vec<_>>());
+}
