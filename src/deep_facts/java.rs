@@ -619,8 +619,8 @@ impl<'a> Walker<'a> {
                 _ => {}
             }
             let bytes = text.as_bytes();
-            if bytes.first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
-                && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            if bytes.first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte == b'$')
+                && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$')
             {
                 if let Some(last) = parts.last_mut() {
                     last.push(text);
