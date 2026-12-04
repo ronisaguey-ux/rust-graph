@@ -428,8 +428,11 @@ impl<'a> Walker<'a> {
             // `&'de Map<String, Value>` names the referenced type, `Map`: the
             // last name in the node is a type argument (`Value`). The type is
             // the node's last child, after `&`, a lifetime and `mut`.
-            "reference_type" => match self.children(id).last().map(|&inner| self.rust_type_name(inner)) {
-                Some(name) if !name.is_empty() => name,
+            // `&[T]`, `&[T; N]`, `&*const T` name what the bare type names
+            // (nothing), not the element `T` / length `N`: only a primitive
+            // (`&str`) falls back to the node's last name.
+            "reference_type" => match self.children(id).last().copied() {
+                Some(inner) if self.kind(inner) != "primitive_type" => self.rust_type_name(inner),
                 _ => self.last_name(id).unwrap_or_default(),
             },
             "scoped_type_identifier" | "tuple_type" => {

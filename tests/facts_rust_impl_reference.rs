@@ -66,3 +66,22 @@ fn the_readers_agree_on_an_impl_for_a_reference() {
     let verdict = pipeline::loses_in(&lexer, &deep, SOURCE);
     assert!(!verdict.lost(), "{}", verdict.detail());
 }
+
+/// `&'a [T]`, `&[T; N]` and `&*const T` name what the bare `[T]` / `*const T`
+/// names (nothing, so the impl takes the trait's name), not the element `T`
+/// or the length `N`; a primitive behind a reference (`&str`) keeps its name.
+const SLICES: &str = "pub trait Tr { fn f(&self); }\nimpl<'a, T> Tr for &'a [T] {\n    fn f(&self) {}\n}\nimpl<T, const N: usize> Tr for &[T; N] {\n    fn f(&self) {}\n}\nimpl<T> Tr for &*const T {\n    fn f(&self) {}\n}\nimpl<T> Tr for [T] {\n    fn f(&self) {}\n}\nimpl Tr for &str {\n    fn f(&self) {}\n}\n";
+
+#[test]
+fn an_impl_for_a_reference_to_a_slice_is_not_named_by_its_element() {
+    let cst = deep_integration::parse_file(SLICES.as_bytes(), Lang::Rust).expect("a Rust tree");
+    let deep = deep_facts::extract(SLICES.as_bytes(), &cst, Lang::Rust);
+    let owners: Vec<(u32, String)> =
+        deep.symbols.iter().filter(|row| row.name == "f" && row.line > 1).map(|row| (row.line, row.owner.clone())).collect();
+    assert_eq!(
+        owners,
+        vec![(3, "Tr".to_string()), (6, "Tr".to_string()), (9, "Tr".to_string()), (12, "Tr".to_string()), (15, "str".to_string())],
+        "symbols {:?}",
+        deep.symbols.iter().map(|row| (&row.key, row.line)).collect::<Vec<_>>()
+    );
+}
