@@ -41278,3 +41278,323 @@ impl<'a> Walker<'a> {
             }
             s.to_string()
         };
+        let extract_lua_names = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+                    break;
+                }
+                if b[i] == b'\\' && (in_sq || in_dq) {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                        if b[i] == b'.' && i + 1 < b.len() && b[i + 1] == b'.' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let tok = s[st..i].trim_end_matches('.');
+                    if !tok.is_empty() && !is_lua_kw(tok) {
+                        out.push(tok.to_string());
+                        if let Some(dot) = tok.find('.') {
+                            let head = &tok[..dot];
+                            if !head.is_empty() && !is_lua_kw(head) {
+                                out.push(head.to_string());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let fmt_names_expr = |names: &[String], calls_json: &[String], has_const: bool| -> String {
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for n in names {
+                if seen.insert(n.clone()) {
+                    let esc = n.replace('\\', "\\\\").replace('"', "\\\"");
+                    parts.push(format!("[\"n\",\"{esc}\"]"));
+                }
+            }
+            for c in calls_json {
+                parts.push(c.clone());
+            }
+            if has_const {
+                parts.push("0".to_string());
+            }
+            if parts.is_empty() {
+                "0".to_string()
+            } else if parts.len() == 1 {
+                parts.remove(0)
+            } else {
+                format!("[\"m\",[{}]]", parts.join(","))
+            }
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // A1: local name = function(...) ... end
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("local ") {
+                if let Some(eq) = rest.find('=') {
+                    let lhs = rest[..eq].trim();
+                    let rhs = rest[eq + 1..].trim();
+                    if rhs.starts_with("function") && !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let mut calls_j: Vec<String> = Vec::new();
+                        let mut names = extract_lua_names(rhs);
+                        // Also detect dotted calls like helpers.dnsSRV(...)
+                        let rb = rhs.as_bytes();
+                        let mut i = 0;
+                        while i < rb.len() {
+                            if rb[i] == b'(' && i > 0 {
+                                let mut j = i;
+                                while j > 0 && (rb[j - 1].is_ascii_alphanumeric() || rb[j - 1] == b'_' || rb[j - 1] == b'.' || rb[j - 1] == b':') {
+                                    j -= 1;
+                                }
+                                let callee = &rhs[j..i];
+                                if !callee.is_empty() && callee != "function" && !is_lua_kw(callee) {
+                                    let recv = if let Some(pos) = callee.rfind(|c| c == '.' || c == ':') {
+                                        let r = &callee[..pos];
+                                        if !r.is_empty() { format!("[\"n\",\"{r}\"]") } else { "0".to_string() }
+                                    } else { "0".to_string() };
+                                    // extract args inside (...)
+                                    let mut depth = 1usize;
+                                    let mut k = i + 1;
+                                    while k < rb.len() && depth > 0 {
+                                        if rb[k] == b'(' { depth += 1; } else if rb[k] == b')' { depth -= 1; }
+                                        k += 1;
+                                    }
+                                    let arg_slice = if k > i + 1 { &rhs[i + 1..k - 1] } else { "" };
+                                    let anames = extract_lua_names(arg_slice);
+                                    let mut a_parts: Vec<String> = anames.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                                    a_parts.push("0".to_string());
+                                    let ci = self.facts.symbols[owner_idx].calls.len();
+                                    self.facts.symbols[owner_idx].calls.push(Call { path: callee.replace(':', "."), line: lno });
+                                    calls_j.push(format!("[\"c\",{ci},{recv},[{}]]", a_parts.join(",")));
+                                }
+                            }
+                            i += 1;
+                        }
+                        names.retain(|n| n != lhs);
+                        let expr = fmt_names_expr(&names, &calls_j, true);
+                        let ev = format!("[\"a\",{lno},[\"{lhs}\"],{expr},0]");
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                    }
+                }
+            }
+        }
+
+        // A2: local<const> / local<close> prefix attributes
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("local<") || tr.starts_with("local <") || tr.starts_with("global<") || tr.starts_with("global <") {
+                if let Some(gt) = tr.find('>') {
+                    let after = tr[gt + 1..].trim();
+                    if let Some(eq) = after.find('=') {
+                        let lhs = after[..eq].trim();
+                        let rhs = after[eq + 1..].trim();
+                        let targets: Vec<String> = lhs
+                            .split(',')
+                            .map(|t| {
+                                let t = t.trim();
+                                if let Some(lt) = t.find('<') { t[..lt].trim() } else { t }
+                            })
+                            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                            .map(|t| format!("\"{t}\""))
+                            .collect();
+                        if !targets.is_empty() {
+                            let owner_idx = find_owner(&self.facts.symbols, lno);
+                            let rhs_items: Vec<String> = rhs
+                                .split(',')
+                                .map(|part| {
+                                    let ns = extract_lua_names(part);
+                                    fmt_names_expr(&ns, &[], ns.is_empty())
+                                })
+                                .collect();
+                            let val = if rhs_items.len() > 1 {
+                                format!("[\"t\",[{}]]", rhs_items.join(","))
+                            } else {
+                                rhs_items.into_iter().next().unwrap_or_else(|| "0".to_string())
+                            };
+                            let ev = format!("[\"a\",{lno},[{}],{val},0]", targets.join(","));
+                            push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A3: obj:method { ... } multiline table literal method call
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(':') && tr.ends_with('{') {
+                // collect up to matching '}' (max 40 lines)
+                let mut depth = 0i32;
+                let mut block = String::new();
+                for j in idx..lines_v.len().min(idx + 40) {
+                    let c = strip_lua_comment(lines_v[j]);
+                    for ch in c.chars() {
+                        if ch == '{' { depth += 1; } else if ch == '}' { depth -= 1; }
+                    }
+                    block.push_str(&c);
+                    block.push(' ');
+                    if depth <= 0 && j > idx { break; }
+                }
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                // Check if assignment `local res = ...` or `res = ...`
+                let target = if let Some(rest) = tr.strip_prefix("local ") {
+                    rest.find('=').map(|e| rest[..e].trim()).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                } else {
+                    tr.find('=').filter(|&e| !tr[..e].contains('(') && !tr[..e].contains('{')).map(|e| tr[..e].trim()).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                };
+                let rhs_block = if let Some(eq) = block.find('=') { &block[eq + 1..] } else { block.as_str() };
+                let mut names = extract_lua_names(rhs_block);
+                // Also extract method names after ':'
+                let rb = rhs_block.as_bytes();
+                let mut k = 0;
+                let mut calls_j: Vec<String> = Vec::new();
+                while k < rb.len() {
+                    if rb[k] == b':' {
+                        let st = k + 1;
+                        let mut e = st;
+                        while e < rb.len() && (rb[e].is_ascii_alphanumeric() || rb[e] == b'_') { e += 1; }
+                        if e > st {
+                            let m = &rhs_block[st..e];
+                            if !is_lua_kw(m) { names.push(m.to_string()); }
+                        }
+                    } else if rb[k] == b'(' && k > 0 {
+                        let mut j = k;
+                        while j > 0 && (rb[j - 1].is_ascii_alphanumeric() || rb[j - 1] == b'_' || rb[j - 1] == b'.') { j -= 1; }
+                        let callee = &rhs_block[j..k];
+                        if !callee.is_empty() && !is_lua_kw(callee) && callee.contains('.') {
+                            if let Some(dp) = callee.rfind('.') {
+                                let recv = &callee[..dp];
+                                let ci = self.facts.symbols[owner_idx].calls.len();
+                                self.facts.symbols[owner_idx].calls.push(Call { path: callee.to_string(), line: lno });
+                                let mut a_parts: Vec<String> = names.iter().take(12).map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                                a_parts.push("0".to_string());
+                                calls_j.push(format!("[\"c\",{ci},[\"n\",\"{recv}\"],[{}]]", a_parts.join(",")));
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+                let expr = fmt_names_expr(&names, &calls_j, true);
+                if let Some(t) = target {
+                    let ev = format!("[\"a\",{lno},[\"{t}\"],{expr},0]");
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                } else {
+                    let ev = format!("[\"x\",{lno},{expr}]");
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                }
+            }
+        }
+
+        // A4: single-line `for i = start, lim do ... end`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("for ") {
+                if let (Some(eq), Some(do_pos)) = (rest.find('='), rest.find(" do ")) {
+                    if eq < do_pos {
+                        let var = rest[..eq].trim();
+                        if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let owner_idx = find_owner(&self.facts.symbols, lno);
+                            let rhs_full = &rest[eq + 1..];
+                            let names = extract_lua_names(rhs_full);
+                            let mut calls_j: Vec<String> = Vec::new();
+                            let rb = rhs_full.as_bytes();
+                            let mut i = 0;
+                            while i < rb.len() {
+                                if rb[i] == b'(' && i > 0 {
+                                    let mut j = i;
+                                    while j > 0 && (rb[j - 1].is_ascii_alphanumeric() || rb[j - 1] == b'_' || rb[j - 1] == b'.' || rb[j - 1] == b':') { j -= 1; }
+                                    let callee = &rhs_full[j..i];
+                                    if !callee.is_empty() && !is_lua_kw(callee) {
+                                        let recv = if let Some(p) = callee.rfind(|c| c == '.' || c == ':') {
+                                            format!("[\"n\",\"{}\"]", &callee[..p])
+                                        } else { "0".to_string() };
+                                        let mut depth = 1usize;
+                                        let mut k = i + 1;
+                                        while k < rb.len() && depth > 0 {
+                                            if rb[k] == b'(' { depth += 1; } else if rb[k] == b')' { depth -= 1; }
+                                            k += 1;
+                                        }
+                                        let an = if k > i + 1 { extract_lua_names(&rhs_full[i + 1..k - 1]) } else { Vec::new() };
+                                        let mut ap: Vec<String> = an.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                                        ap.push("0".to_string());
+                                        let ci = self.facts.symbols[owner_idx].calls.len();
+                                        self.facts.symbols[owner_idx].calls.push(Call { path: callee.replace(':', "."), line: lno });
+                                        calls_j.push(format!("[\"c\",{ci},{recv},[{}]]", ap.join(",")));
+                                    }
+                                }
+                                i += 1;
+                            }
+                            let body_expr = fmt_names_expr(&names, &calls_j, true);
+                            let ev = format!("[\"a\",{lno},[\"{var}\"],[\"t\",[0,{body_expr}]],0]");
+                            push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A5: while / if condition with chained method calls `a.b:m1(...):m2(...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            let cond = tr.strip_prefix("while ").and_then(|s| s.strip_suffix(" do"))
+                .or_else(|| tr.strip_prefix("if ").and_then(|s| s.strip_suffix(" then")))
+                .or_else(|| tr.strip_prefix("elseif ").and_then(|s| s.strip_suffix(" then")));
+            if let Some(c) = cond {
+                if c.matches(':').count() >= 1 && c.contains('(') {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let names = extract_lua_names(c);
+                    let mut calls_j: Vec<String> = Vec::new();
+                    let cb = c.as_bytes();
+                    let mut i = 0;
+                    while i < cb.len() {
+                        if cb[i] == b':' {
+                            // receiver before ':'
+                            let mut rs = i;
+                            while rs > 0 && (cb[rs - 1].is_ascii_alphanumeric() || cb[rs - 1] == b'_' || cb[rs - 1] == b'.') { rs -= 1; }
+                            let recv_s = &c[rs..i];
+                            let mut me = i + 1;
+                            while me < cb.len() && (cb[me].is_ascii_alphanumeric() || cb[me] == b'_') { me += 1; }
+                            let meth = &c[i + 1..me];
+                            if !recv_s.is_empty() && !meth.is_empty() && me < cb.len() && cb[me] == b'(' {
+                                let mut depth = 1usize;
+                                let mut k = me + 1;
+                                while k < cb.len() && depth > 0 {
+                                    if cb[k] == b'(' { depth += 1; } else if cb[k] == b')' { depth -= 1; }
+                                    k += 1;
+                                }
+                                let an = if k > me + 1 { extract_lua_names(&c[me + 1..k - 1]) } else { Vec::new() };
