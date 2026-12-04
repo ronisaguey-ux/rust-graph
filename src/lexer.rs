@@ -1024,7 +1024,7 @@ impl<'a> Lexer<'a> {
                 return self.token(Kind::Ident, start, line, col);
             }
         }
-        if is_ident_start(byte) || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT")) {
+        if is_ident_start(byte) || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA")) {
             while self.is_ident(self.peek(0)) {
                 self.pos += 1;
             }
