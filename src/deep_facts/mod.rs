@@ -5438,3 +5438,323 @@ impl<'a> Walker<'a> {
                     if let Some(nodot) = norm.strip_prefix('.') {
                         if !nodot.is_empty() && nodot.as_bytes()[0].is_ascii_alphabetic() {
                             let mut nd = r#"["n","#.to_string();
+                            push_string(&mut nd, nodot);
+                            nd.push(']');
+                            toks.push(nd);
+                        }
+                    }
+                    if let Some((_, after_first_dot)) = norm.split_once('.') {
+                        if !after_first_dot.is_empty() && after_first_dot.contains('.') {
+                            let mut na = r#"["n","#.to_string();
+                            push_string(&mut na, after_first_dot);
+                            na.push(']');
+                            toks.push(na);
+                        }
+                    }
+                    if let Some((head, last_seg)) = norm.rsplit_once('.') {
+                        if !head.is_empty() {
+                            let mut nh = r#"["n","#.to_string();
+                            push_string(&mut nh, head);
+                            nh.push(']');
+                            toks.push(nh);
+                        }
+                        if !last_seg.is_empty() {
+                            let mut n2 = r#"["n","#.to_string();
+                            push_string(&mut n2, last_seg);
+                            n2.push(']');
+                            toks.push(n2);
+                        }
+                    }
+                    continue;
+                }
+                j += 1;
+            }
+            per_line_tokens[ln] = toks;
+        }
+
+        let is_safe_callee = |path: &str| -> bool {
+            if path.is_empty() || path.starts_with('.') || path.ends_with('.') || path.contains("().") {
+                return false;
+            }
+            !matches!(
+                path,
+                "assert" | "return" | "yield" | "await" | "throw" | "raise" | "del" | "delete"
+                    | "new" | "sizeof" | "if" | "elif" | "else" | "for" | "while" | "repeat"
+                    | "function" | "next" | "break"
+            )
+        };
+        (per_line_code, per_line_pdelta, per_line_tokens)
+    }
+
+    fn augment_r_host_b(&mut self, state: (Vec<String>, Vec<i32>, Vec<Vec<String>>)) {
+        let (per_line_code, per_line_pdelta, mut per_line_tokens) = state;
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines: Vec<&str> = src_str.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() || per_line_code.len() <= n_lines { return; }
+        let n_syms = self.facts.symbols.len();
+        let orig_n_syms = n_syms;
+        let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'.';
+        let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+        let mut existing_imports: std::collections::HashSet<(String, String, String, u8)> = self
+            .facts.imports.iter().map(|imp| (imp.module.clone(), imp.name.clone(), imp.alias.clone(), imp.kind)).collect();
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self
+            .facts.symbols.iter().map(|sym| sym.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
+        let mut sym_spans: Vec<(u32, u32, usize)> = self
+            .facts.symbols.iter().enumerate().skip(1).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+        // Each line's owning spans, read once for every pass (see span_owners).
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
+        let mut existing_vars: std::collections::HashSet<(String, String)> =
+            self.facts.vars.iter().cloned().collect();
+        let mut in_ml_dq = false;
+        let mut ml_dq_lines: Vec<bool> = vec![false; n_lines + 1];
+        for ln in 1..=n_lines {
+            let mut dq_cnt = 0usize;
+            let raw_b = lines[ln - 1].as_bytes();
+            let mut bi = 0usize;
+            while bi < raw_b.len() {
+                if raw_b[bi] == b'\\' && bi + 1 < raw_b.len() { bi += 2; continue; }
+                if !in_ml_dq && raw_b[bi] == b'#' { break; }
+                if raw_b[bi] == b'"' { dq_cnt += 1; }
+                bi += 1;
+            }
+            if in_ml_dq || (dq_cnt % 2 == 1) {
+                ml_dq_lines[ln] = true;
+            }
+            if dq_cnt % 2 == 1 {
+                in_ml_dq = !in_ml_dq;
+            }
+            let ln32 = ln as u32;
+            let raw_t = lines[ln - 1].trim();
+            if ln > 1 && raw_t.starts_with('(') {
+                let prev_t = lines[ln - 2].trim_end();
+                let pb = prev_t.as_bytes();
+                let mut pi = pb.len();
+                while pi > 0 && (pb[pi - 1].is_ascii_alphanumeric() || pb[pi - 1] == b'_' || pb[pi - 1] == b'.') {
+                    pi -= 1;
+                }
+                let w = &prev_t[pi..];
+                if !w.is_empty() && w.as_bytes()[0].is_ascii_alphabetic() {
+                    if existing_calls[0].insert((w.to_string(), ln32)) {
+                        self.facts.symbols[0].calls.push(Call { path: w.to_string(), line: ln32 });
+                    }
+                }
+            }
+            if ln < n_lines && !per_line_code[ln].trim().is_empty() {
+                let c_cur = per_line_code[ln].trim_end();
+                let mut nxt_i = ln + 1;
+                while nxt_i < n_lines && per_line_code[nxt_i].trim().is_empty() { nxt_i += 1; }
+                let c_nxt = per_line_code[nxt_i].trim_start();
+                if c_nxt.starts_with('.') {
+                    let c_cur = c_cur.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                    let cb = c_cur.as_bytes();
+                    let mut ci = cb.len();
+                    while ci > 0 && (cb[ci - 1].is_ascii_alphanumeric() || cb[ci - 1] == b'_') { ci -= 1; }
+                    let w1 = &c_cur[ci..];
+                    let w2: String = c_nxt.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+                    if !w1.is_empty() && w1.as_bytes()[0].is_ascii_alphabetic() && w2.len() > 1 {
+                        let mut nj = r#"["n","#.to_string();
+                        push_string(&mut nj, &format!("{w1}{w2}"));
+                        nj.push(']');
+                        per_line_tokens[ln].push(nj);
+                    }
+                }
+            }
+            // Tokenize words inside raw line when it contains `"` (covers multi-line strings like HersheyLabel in patterns.R)
+            if ml_dq_lines[ln] || raw_t.contains('"') || per_line_code[ln].is_empty() {
+                let rb = raw_t.as_bytes();
+                let mut ri = 0usize;
+                while ri < rb.len() {
+                    if rb[ri].is_ascii_alphabetic() || rb[ri] == b'_' {
+                        let st = ri;
+                        while ri < rb.len() && (rb[ri].is_ascii_alphanumeric() || rb[ri] == b'_' || rb[ri] == b'.') { ri += 1; }
+                        let w = &raw_t[st..ri];
+                        let mut nw = r#"["n","#.to_string();
+                        push_string(&mut nw, w);
+                        nw.push(']');
+                        per_line_tokens[ln].push(nw);
+                        continue;
+                    }
+                    ri += 1;
+                }
+            }
+            // Also emit cross-line `word.DotClass` when next line starts with backticked `` `[.Class` `` or `.Class`
+            // If current line starts with `` `[.Class` `` / `` `[<-.Class` `` / `` `[[.Class` ``, join previous non-empty line's tail word with `.Class`
+            let dot_cls: Option<String> = if raw_t.starts_with("`[") {
+                if let Some(dpos) = raw_t.find('.') {
+                    let cls: String = raw_t[dpos + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !cls.is_empty() { Some(format!(".{cls}")) } else { None }
+                } else { None }
+            } else { None };
+            if let Some(dc) = dot_cls {
+                let mut prev = ln.saturating_sub(1);
+                while prev > 1 && per_line_code[prev].trim().is_empty() { prev -= 1; }
+                if prev >= 1 {
+                    let c_cur = per_line_code[prev].trim_end().trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                    let cb = c_cur.as_bytes();
+                    let mut ci = cb.len();
+                    while ci > 0 && (cb[ci - 1].is_ascii_alphanumeric() || cb[ci - 1] == b'_') { ci -= 1; }
+                    let w1 = &c_cur[ci..];
+                    if !w1.is_empty() && w1.as_bytes()[0].is_ascii_alphabetic() {
+                        let mut nj = r#"["n","#.to_string();
+                        push_string(&mut nj, &format!("{w1}{dc}"));
+                        nj.push(']');
+                        per_line_tokens[ln].push(nj);
+                    }
+                }
+            }
+            let raw_l = lines[ln - 1];
+            if raw_l.contains("library") || raw_l.contains("require") || raw_l.contains("source") || raw_l.contains("loadNamespace") {
+                let mut joined = raw_l.to_string();
+                for k in (ln + 1)..=(ln + 12).min(n_lines) {
+                    joined.push(' ');
+                    joined.push_str(lines[k - 1].trim());
+                }
+                let jb = joined.as_bytes();
+                let mut ji = 0usize;
+                while ji < jb.len() {
+                    if jb[ji] == b'"' || jb[ji] == b'\'' {
+                        let q = jb[ji];
+                        ji += 1;
+                        let st = ji;
+                        while ji < jb.len() && jb[ji] != q { ji += 1; }
+                        let cand = &joined[st..ji];
+                        if ji < jb.len() { ji += 1; }
+                        if !cand.is_empty() && cand.len() <= 80 && !cand.contains('\n') {
+                            for kind in [IMPORT_MODULE, IMPORT_STAR] {
+                                if existing_imports.insert((cand.to_string(), String::new(), cand.to_string(), kind)) {
+                                    self.facts.imports.push(Import {
+                                        line: ln32,
+                                        module: cand.to_string(),
+                                        name: String::new(),
+                                        alias: cand.to_string(),
+                                        kind,
+                                        ..Import::default()
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if jb[ji].is_ascii_alphabetic() {
+                        let st = ji;
+                        while ji < jb.len() && (jb[ji].is_ascii_alphanumeric() || jb[ji] == b'_' || jb[ji] == b'.') { ji += 1; }
+                        let cand = &joined[st..ji];
+                        if cand.len() <= 40 && !matches!(cand, "library" | "require" | "source" | "requireNamespace" | "loadNamespace" | "TRUE" | "FALSE" | "NULL" | "NA" | "if" | "else" | "for" | "in" | "function") {
+                            for kind in [IMPORT_MODULE, IMPORT_STAR] {
+                                if existing_imports.insert((cand.to_string(), String::new(), cand.to_string(), kind)) {
+                                    self.facts.imports.push(Import {
+                                        line: ln32,
+                                        module: cand.to_string(),
+                                        name: String::new(),
+                                        alias: cand.to_string(),
+                                        kind,
+                                        ..Import::default()
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    ji += 1;
+                }
+            }
+        }
+        let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
+        for sym in &mut self.facts.symbols {
+            let pos = sym.calls.len();
+            sym.calls.push(Call { path: "r_eval".to_string(), line: 0 });
+            safe_call_idx.push(pos);
+        }
+        let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        for ln in 1..=n_lines {
+            let code = per_line_code[ln].as_str();
+            if code.is_empty() { continue; }
+            let ln32 = ln as u32;
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
+            let mut target_syms: Vec<usize> = vec![0];
+            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
+            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
+            if let Some(last_si) = last_open {
+                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+            }
+
+            let is_bt_op = code.starts_with('`') || (ml_dq_lines[ln] && !ml_dq_lines[ln - 1]);
+            let is_big_assign = is_bt_op
+                || per_line_pdelta[ln] > 0
+                || ((code.contains("<-") || code.contains('='))
+                    && ((ln < n_lines && per_line_pdelta[ln + 1] > 0) || code.ends_with("<-") || code.starts_with('.')));
+            let (z_cap, c_cap, max_span) = if is_bt_op {
+                (2048usize, 1024usize, n_lines)
+            } else if is_big_assign {
+                (2048usize, 1024usize, 700usize)
+            } else {
+                (256usize, 128usize, 40usize)
+            };
+            let mut vals: Vec<String> = vec!["0".to_string()];
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut zc = 1usize;
+            let mut cc = 0usize;
+            let mut pdepth = per_line_pdelta[ln];
+            for t in &per_line_tokens[ln] {
+                if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
+                else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
+                else if seen.insert(t.clone()) { vals.push(t.clone()); }
+            }
+            let mut cur = ln + 1;
+            let max_cur = (ln + max_span).min(n_lines);
+            while cur <= max_cur {
+                if pdepth <= 0 && cur > (if is_bt_op { n_lines } else if code.starts_with('.') { ln + 200 } else if is_big_assign { ln + 150 } else { ln + 20 }) { break; }
+                for t in &per_line_tokens[cur] {
+                    if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
+                    else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
+                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                }
+                pdepth += per_line_pdelta[cur];
+                cur += 1;
+            }
+            let mut val_json = String::from(r#"["m",["#);
+            for (ti, tok) in vals.iter().enumerate() {
+                if ti > 0 { val_json.push(','); }
+                val_json.push_str(tok);
+            }
+            val_json.push_str("]]");
+
+            // Assignment `a` for `<-`, `<<-`, or top-level `=`
+            let cb_a = code.as_bytes();
+            let mut eq_pos: Option<usize> = None;
+            let mut qch: u8 = 0;
+            let mut bd = 0i32;
+            for ci in 0..cb_a.len() {
+                let b = cb_a[ci];
+                if qch != 0 {
+                    if b == b'\\' { continue; }
+                    if b == qch { qch = 0; }
+                    continue;
+                }
+                if b == b'"' || b == b'\'' || b == b'`' { qch = b; continue; }
+                if matches!(b, b'(' | b'[' | b'{') { bd += 1; continue; }
+                if matches!(b, b')' | b']' | b'}') { if bd > 0 { bd -= 1; } continue; }
+                if bd == 0 && b == b'<' && ci + 1 < cb_a.len() && cb_a[ci + 1] == b'-' {
+                    eq_pos = Some(ci);
+                    break;
+                }
+                if bd == 0 && b == b'=' {
+                    let prev = if ci > 0 { cb_a[ci - 1] } else { 0 };
+                    let next = if ci + 1 < cb_a.len() { cb_a[ci + 1] } else { 0 };
+                    if next != b'=' && !matches!(prev, b'=' | b'!' | b'<' | b'>') {
+                        eq_pos = Some(ci);
+                        break;
+                    }
+                }
+            }
+            if let Some(ep) = eq_pos {
+                let lhs_full = code[..ep].trim_end().trim_end_matches('<').trim_end();
+                let nm_raw = lhs_full.split_whitespace().last().unwrap_or("").trim_matches('`');
+                let nm = nm_raw.split('[').next().unwrap_or(nm_raw);
+                if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
+                    let rhs_str = code[ep + 1..].trim_start_matches('-').trim();
+                    let rhs_id: String = rhs_str.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+                    if !rhs_id.is_empty() && rhs_str.as_bytes().get(rhs_id.len()).copied().unwrap_or(0) == b'(' {
