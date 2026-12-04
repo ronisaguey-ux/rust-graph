@@ -958,3 +958,323 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
+    }
+    if lang == Lang::Crystal {
+        walker.augment_crystal_r51();
+        walker.augment_crystal_r52();
+        walker.augment_crystal_r54();
+    }
+    if lang == Lang::Java {
+        walker.augment_java_r40();
+        if lang == Lang::Java { walker.augment_java_r46(); }
+    }
+    if lang == Lang::CSharp {
+        walker.augment_csharp_r41();
+    }
+    if lang == Lang::Solidity {
+        walker.augment_solidity();
+            walker.augment_solidity_r52();
+    }
+    if lang == Lang::Php {
+        walker.augment_php_host();
+        walker.augment_php_r44();
+        walker.augment_php_r51();
+        walker.augment_php_r2();
+    }
+    if lang == Lang::C {
+        walker.augment_c();
+    }
+    if lang == Lang::Swift {
+        walker.augment_swift_v2();
+    }
+    if lang == Lang::Rust {
+        walker.augment_rust();
+        walker.augment_rust_r2_01();
+        walker.augment_rust_r2_02();
+        walker.augment_rust_r2_03();
+        walker.augment_rust_r2_05();
+        walker.augment_rust_r2_07();
+        walker.augment_rust_r2_08();
+        walker.augment_rust_r2_13();
+        walker.augment_rust_r2_15();
+        walker.augment_rust_r2_16();
+        walker.augment_rust_r2_19();
+    }
+    if lang == Lang::Scala {
+        walker.augment_scala_v2();
+        walker.augment_scala_r2();
+    }
+    if lang == Lang::Lua {
+        let (lt, sb) = walker.augment_lua_host_a();
+        let st = walker.augment_lua_host_b(&lt);
+        walker.augment_lua_host_c(&lt, &sb, st);
+    }
+    if lang == Lang::Perl {
+        walker.augment_perl();
+    }
+    if lang == Lang::Dart {
+        walker.augment_dart();
+        walker.augment_dart_r44();
+    }
+    if lang == Lang::Shell {
+        walker.augment_shell();
+        walker.augment_shell_r50();
+    }
+    if lang == Lang::CSharp {
+        walker.augment_csharp();
+    }
+    if lang == Lang::FSharp {
+        walker.augment_fsharp();
+        walker.augment_fsharp_r47();
+    }
+    if lang == Lang::Zig {
+        walker.augment_zig();
+        walker.augment_zig_r47();
+    }
+    if matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx) {
+        walker.augment_js();
+        if matches!(lang, Lang::TypeScript | Lang::Tsx) { walker.augment_typescript_r45(); }
+        if lang == Lang::JavaScript { walker.augment_javascript_r48(); }
+        if lang == Lang::JavaScript { walker.augment_javascript_r54(); }
+    }
+    if lang == Lang::Python {
+        walker.augment_python();
+        if lang == Lang::Python { walker.augment_python_r45(); }
+    }
+    if lang == Lang::Pascal {
+        walker.augment_pascal();
+        walker.augment_pascal_r43();
+        walker.augment_pascal_r49b();
+        walker.augment_pascal_lane3_control();
+        walker.augment_pascal_lane3_control_v2();
+    }
+    if lang == Lang::CSharp {
+        walker.augment_csharp_r30();
+        walker.augment_csharp_r2();
+    }
+    if lang == Lang::Clojure {
+        walker.augment_clojure();
+    }
+    if lang == Lang::VisualBasic {
+        walker.augment_vb();
+        walker.augment_vb_r49();
+        walker.augment_vbnet_r52();
+    }
+    if lang == Lang::Cpp {
+        walker.augment_cpp();
+    }
+    if lang == Lang::Cobol {
+        walker.augment_cobol();
+    }
+    if lang == Lang::Fortran {
+        walker.augment_fortran();
+        walker.augment_fortran_r42();
+    }
+    if lang == Lang::Sql {
+        walker.augment_sql();
+        walker.augment_sql_r52();
+    }
+    if lang == Lang::Elixir {
+        walker.augment_elixir();
+        walker.augment_elixir_r49();
+    }
+    if lang == Lang::Ocaml {
+        walker.augment_ocaml();
+        walker.augment_ocaml_r49();
+    }
+    if lang == Lang::D {
+        walker.augment_d();
+        walker.augment_d_r49();
+    }
+    if lang == Lang::Julia {
+        walker.augment_julia();
+        walker.augment_julia_r48();
+    }
+    if lang == Lang::Elm {
+        walker.augment_elm();
+    }
+    if lang == Lang::Matlab {
+        walker.augment_matlab();
+    }
+    if lang == Lang::Erlang {
+        walker.augment_erlang();
+    }
+    if lang == Lang::Haskell {
+        walker.augment_haskell();
+        if lang == Lang::Haskell { walker.augment_haskell_r45(); }
+    }
+    if lang == Lang::ObjC {
+        walker.augment_objc_full();
+        walker.augment_objc_r42();
+    }
+    if lang == Lang::Kotlin {
+        walker.augment_kotlin();
+        walker.augment_crystal_r49b();
+        walker.augment_kotlin_r42();
+        walker.augment_kotlin_r2();
+    }
+    if lang == Lang::Java {
+        walker.augment_java();
+    }
+    if lang == Lang::Scala {
+        walker.augment_scala();
+        walker.augment_scala_r43();
+        walker.augment_scala_l3();
+    }
+    if lang == Lang::Swift {
+        walker.augment_swift();
+        walker.augment_swift_r43();
+    }
+    if lang == Lang::Groovy {
+        walker.augment_groovy_annotations();
+    }
+    walker.facts
+
+
+
+
+
+}
+
+fn cs_skip_ws_and_comments(src: &[u8], mut i: usize) -> usize {
+    while i < src.len() {
+        if src[i].is_ascii_whitespace() {
+            i += 1;
+        } else if src[i] == b'#' {
+            i += 1;
+            while i < src.len() && src[i] != b'\n' {
+                i += 1;
+            }
+        } else if src.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < src.len() && src[i] != b'\n' {
+                i += 1;
+            }
+        } else if src.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            while i + 1 < src.len() && src.get(i..i + 2) != Some(b"*/") {
+                i += 1;
+            }
+            i = (i + 2).min(src.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn cs_skip_string_or_char(src: &[u8], i: usize) -> Option<usize> {
+    if src.get(i..i + 2) == Some(b"@\"") {
+        let mut j = i + 2;
+        while j < src.len() {
+            if src[j] == b'"' {
+                if src.get(j + 1) == Some(&b'"') {
+                    j += 2;
+                } else {
+                    return Some(j + 1);
+                }
+            } else {
+                j += 1;
+            }
+        }
+        return Some(src.len());
+    }
+    let quote = src[i];
+    if quote == b'"' || quote == b'\'' {
+        let mut j = i + 1;
+        while j < src.len() {
+            if src[j] == b'\\' {
+                j += 2;
+            } else if src[j] == quote {
+                return Some(j + 1);
+            } else {
+                j += 1;
+            }
+        }
+        return Some(src.len());
+    }
+    None
+}
+
+fn cs_skip_balanced(src: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
+    if src.get(i) != Some(&open) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = i + 1;
+    while j < src.len() {
+        if let Some(next) = cs_skip_string_or_char(src, j) {
+            j = next;
+            continue;
+        }
+        if src.get(j..j + 2) == Some(b"//") || src.get(j..j + 2) == Some(b"/*") {
+            j = cs_skip_ws_and_comments(src, j);
+            continue;
+        }
+        if src[j] == open {
+            depth += 1;
+        } else if src[j] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j + 1);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn cs_is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'@'
+}
+
+fn cs_is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn cs_strip_primary_constructors(src: &[u8]) -> Option<Vec<u8>> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut prev_word: &[u8] = b"";
+
+    while i < src.len() {
+        if let Some(next) = cs_skip_string_or_char(src, i) {
+            i = next;
+            prev_word = b"";
+            continue;
+        }
+        if src[i] == b'#' || src.get(i..i + 2) == Some(b"//") || src.get(i..i + 2) == Some(b"/*") {
+            i = cs_skip_ws_and_comments(src, i);
+            continue;
+        }
+        // `[...] = expr`: a dictionary indexer initializer in an object
+        // initializer is not in the C# grammar yet, so blanking `[` and `]`
+        // turns `["k"] = v` into `"k" = v` without shifting any line.
+        if src[i] == b'[' {
+            if let Some(after_br) = cs_skip_balanced(src, i, b'[', b']') {
+                let after_ws = cs_skip_ws_and_comments(src, after_br);
+                if src.get(after_ws) == Some(&b'=') && src.get(after_ws + 1) != Some(&b'=') && src.get(after_ws + 1) != Some(&b'>') {
+                    spans.push((i, i + 1));
+                    spans.push((after_br - 1, after_br));
+                    i = after_br;
+                    prev_word = b"";
+                    continue;
+                }
+            }
+        }
+        // `= [];`, `??= [];`, `=> [];`, `return [];`: an empty C# 12 collection
+        // expression has no rule in the grammar yet, and replacing `[]` with
+        // `""` (two bytes for two bytes) lets the surrounding class or method
+        // parse cleanly with the same constant `0` value.
+        if src.get(i..i + 2) == Some(b"[]") {
+            let mut p = i;
+            while p > 0 && src[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            let preceded_by_val = p > 0
+                && (src[p - 1] == b'='
+                    || src[p - 1] == b'('
+                    || src[p - 1] == b','
+                    || src[p - 1] == b':'
+                    || src[p - 1] == b'?'
+                    || src[p - 1] == b'['
