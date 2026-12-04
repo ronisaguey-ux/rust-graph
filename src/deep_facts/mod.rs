@@ -43518,3 +43518,323 @@ impl<'a> Walker<'a> {
 
 impl<'a> Walker<'a> {
     fn augment_perl_r36(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let strip_pl_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && b[i] == b'#' { return s[..i].to_string(); }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_pl_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && b[i] == b'#' { break; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b':') { i += 1; }
+                    let tok = s[st..i].trim_matches(':');
+                    if !tok.is_empty() {
+                        let dotted = tok.replace("::", ".");
+                        out.push(dotted.clone());
+                        if let Some(last) = dotted.rsplit('.').next() {
+                            if last != dotted && !last.is_empty() {
+                                out.push(last.to_string());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // A1: `use 5.006;` / `use v5.10;` version pragmas
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("use ") {
+                let first = rest.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("");
+                if first.starts_with('5') || first.starts_with("v5") || first.as_bytes().first().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+                    let exists = self.facts.symbols[0].calls.iter().any(|c| c.line == lno && c.path == "use");
+                    if !exists {
+                        self.facts.symbols[0].calls.push(Call { path: "use".to_string(), line: lno });
+                    }
+                }
+            }
+        }
+
+        // A2: `use Module qw(...);` imports
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("use ") {
+                if let Some(qw_pos) = rest.find("qw(") {
+                    let mod_part = rest[..qw_pos].trim();
+                    let alias = mod_part.split("::").last().unwrap_or(mod_part).trim();
+                    if let Some(end_p) = rest[qw_pos..].find(')') {
+                        let qw_expr = &rest[qw_pos..qw_pos + end_p + 1];
+                        if !alias.is_empty() && !qw_expr.is_empty() {
+                            let exists = self.facts.imports.iter().any(|im| im.module == qw_expr && im.alias == alias);
+                            if !exists {
+                                self.facts.imports.push(Import {
+                                    line: lno,
+                                    module: qw_expr.to_string(),
+                                    name: String::new(),
+                                    alias: alias.to_string(),
+                                    kind: crate::facts::IMPORT_MODULE,
+                                });
+                            }
+                            let merged = format!("{alias}qw");
+                            let ex2 = self.facts.imports.iter().any(|im| im.module == merged);
+                            if !ex2 && alias == "vars" {
+                                self.facts.imports.push(Import {
+                                    line: lno,
+                                    module: merged.clone(),
+                                    name: String::new(),
+                                    alias: merged,
+                                    kind: crate::facts::IMPORT_MODULE,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A3: `use Module;` / `use Module::Sub;` imports missed after POD or inside blocks
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("use ") {
+                let tok = rest.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("");
+                if !tok.is_empty() && tok.as_bytes()[0].is_ascii_alphabetic() && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':') {
+                    let mod_dot = tok.replace("::", ".");
+                    let alias = mod_dot.rsplit('.').next().unwrap_or(&mod_dot).to_string();
+                    let exists = self.facts.imports.iter().any(|im| im.module == mod_dot || im.module == tok);
+                    if !exists {
+                        self.facts.imports.push(Import {
+                            line: lno,
+                            module: mod_dot,
+                            name: String::new(),
+                            alias,
+                            kind: crate::facts::IMPORT_MODULE,
+                        });
+                    }
+                }
+            }
+        }
+
+        // A4: `+{` anonymous hashref expression with fat-comma entries & coderefs
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if tr == "+{" || tr.starts_with("+{ ") {
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for j in (idx + 1)..lines_v.len().min(idx + 30) {
+                    let c = strip_pl_comment(lines_v[j]);
+                    let ct = c.trim();
+                    if ct.starts_with("};") || ct == "}" { break; }
+                    for id in extract_pl_idents(ct) {
+                        if seen.insert(id.clone()) {
+                            parts.push(format!("[\"n\",\"{id}\"]"));
+                        }
+                    }
+                    if ct.contains("<<") { break; }
+                }
+                parts.push("0".to_string());
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", parts.join(",")));
+            }
+        }
+
+        // A5: `sub name { ... }` single-line subroutines
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("sub ") {
+                let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() {
+                    let exists = self.facts.symbols.iter().any(|s| s.name == name && s.line.abs_diff(lno) <= 1);
+                    if !exists {
+                        self.facts.symbols.push(Symbol {
+                            key: format!("{name}@{lno}"),
+                            name,
+                            owner: String::new(),
+                            kind: 1,
+                            line: lno,
+                            end_line: lno,
+                            ..Symbol::default()
+                        });
+                    }
+                }
+            }
+        }
+
+        // A6: `%Pkg::Sub::var = (...)` / `@Pkg::var = (...)` / `$Pkg::var = ...`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if (tr.starts_with('%') || tr.starts_with('@') || tr.starts_with('$')) && tr.contains("::") && tr.contains('=') {
+                if let Some(eq) = tr.find('=') {
+                    let lhs = tr[1..eq].trim();
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':') {
+                        let target = lhs.replace("::", ".");
+                        let mut parts: Vec<String> = Vec::new();
+                        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for j in idx..lines_v.len().min(idx + 20) {
+                            let c = strip_pl_comment(lines_v[j]);
+                            let slice = if j == idx { &c[eq + 1..] } else { c.as_str() };
+                            for id in extract_pl_idents(slice) {
+                                if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                            }
+                            if slice.contains(");") { break; }
+                        }
+                        parts.push("0".to_string());
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", parts.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A7: `package Name 1.29;` versioned package declaration
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("package ") {
+                let mut it = rest.split_whitespace();
+                if let (Some(pkg), Some(ver)) = (it.next(), it.next()) {
+                    if ver.as_bytes().first().map(|b| b.is_ascii_digit() || *b == b'v').unwrap_or(false) {
+                        let exists = self.facts.symbols[0].calls.iter().any(|c| c.line == lno && c.path == pkg);
+                        if !exists {
+                            self.facts.symbols[0].calls.push(Call { path: pkg.to_string(), line: lno });
+                        }
+                    }
+                }
+            }
+        }
+
+        // A8: `use constant NAME => expr;`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("use constant ") {
+                let ids = extract_pl_idents(rest);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A9: `require Module;`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("require ") {
+                let tok = rest.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("").trim_matches(|c| c == '\'' || c == '"');
+                if !tok.is_empty() && tok.as_bytes()[0].is_ascii_alphabetic() {
+                    let mod_dot = tok.replace("::", ".");
+                    let alias = mod_dot.rsplit('.').next().unwrap_or(&mod_dot).to_string();
+                    let exists = self.facts.imports.iter().any(|im| im.module == mod_dot);
+                    if !exists {
+                        self.facts.imports.push(Import {
+                            line: lno,
+                            module: mod_dot,
+                            name: String::new(),
+                            alias,
+                            kind: crate::facts::IMPORT_MODULE,
+                        });
+                    }
+                }
+            }
+        }
+
+        // A10: `my ($a, $b) = ...;` / `our ($a, $b) = ...;`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            let rest = tr.strip_prefix("my (").or_else(|| tr.strip_prefix("our ("));
+            if let Some(r) = rest {
+                if let Some((lhs, rhs)) = r.split_once(") =") {
+                    let targets: Vec<String> = lhs
+                        .split(',')
+                        .map(|t| t.trim().trim_start_matches(|c| matches!(c, '$' | '@' | '%')))
+                        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        .map(|t| format!("\"{t}\""))
+                        .collect();
+                    if !targets.is_empty() {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let ids = extract_pl_idents(rhs);
+                        let mut ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                        ps.push("0".to_string());
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[{}],[\"m\",[{}]],0]", targets.join(","), ps.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A11: `BEGIN {` / `END {` / `CHECK {` / `INIT {`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("BEGIN ") || tr.starts_with("END ") || tr.starts_with("INIT ") || tr.starts_with("CHECK ") {
+                let ids = extract_pl_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A12: arrow method calls `->method(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_pl_comment(raw_line);
+            if clean.contains("->") && clean.contains('(') {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let b = clean.as_bytes();
