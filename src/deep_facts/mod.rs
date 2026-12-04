@@ -43198,3 +43198,323 @@ impl<'a> Walker<'a> {
                             self.facts.symbols[owner_idx].calls.push(Call { path: full, line: lno });
                         }
                     }
+                }
+                i += 1;
+            }
+        }
+
+        // A7: Clojure multi-arity `([input] ...)` preceded by Exception mention in docstring
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.starts_with("([") && idx > 0 {
+                let prev = lines_v[idx - 1];
+                if prev.contains("Exception") {
+                    for tok in prev.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                        if tok.ends_with("Exception") && tok.len() > 9 {
+                            let owner_idx = find_owner(&self.facts.symbols, lno);
+                            let exists = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && c.path == tok);
+                            if !exists {
+                                self.facts.symbols[owner_idx].calls.push(Call { path: tok.to_string(), line: lno });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A8: `(defprotocol ...)` / `(extend-protocol ...)` / `(extend-type ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(defprotocol ") || tr.starts_with("(extend-protocol ") || tr.starts_with("(extend-type ") {
+                let block = collect_form(idx, 60);
+                let syms = extract_clj_syms(&block);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().take(40).map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A9: `(defmacro ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("(defmacro ") {
+                let name: String = rest.split_whitespace().next().unwrap_or("").trim_start_matches('^').to_string();
+                if !name.is_empty() && !name.starts_with('{') {
+                    let exists = self.facts.symbols.iter().any(|s| s.name == name && s.line.abs_diff(lno) <= 1);
+                    if !exists {
+                        self.facts.symbols.push(Symbol {
+                            key: format!("{name}@{lno}"),
+                            name,
+                            owner: String::new(),
+                            kind: 1,
+                            line: lno,
+                            end_line: lno,
+                            ..Symbol::default()
+                        });
+                    }
+                }
+            }
+        }
+
+        // A10: `(defmulti ...)` / `(defmethod ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(defmulti ") || tr.starts_with("(defmethod ") {
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A11: `(:require [ns.path :as alias])`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(":as ") && tr.contains('[') {
+                if let Some(lb) = tr.find('[') {
+                    let after = tr[lb + 1..].trim();
+                    let mut it = after.split_whitespace();
+                    if let Some(ns) = it.next() {
+                        let ns_clean = ns.trim_end_matches(']');
+                        if ns_clean.contains('.') {
+                            let exists = self.facts.imports.iter().any(|im| im.module == ns_clean);
+                            if !exists {
+                                self.facts.imports.push(Import {
+                                    line: lno,
+                                    module: ns_clean.to_string(),
+                                    name: String::new(),
+                                    alias: ns_clean.rsplit('.').next().unwrap_or(ns_clean).to_string(),
+                                    kind: crate::facts::IMPORT_MODULE,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A12: `(:import (java.io File Reader))`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains(":import ") {
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A13: reader conditionals `#?(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("#?(") || tr.contains("#?@(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A14: threading macros
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(-> ") || tr.starts_with("(->> ") || tr.starts_with("(some-> ") || tr.starts_with("(cond-> ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A15: `(reify ...)` / `(proxy ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(reify") || tr.starts_with("(proxy ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A16: `(catch Ex e ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(catch ") || tr.starts_with("(throw ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A17: `(loop [` / `(recur `
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(loop [") || tr.starts_with("(recur ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A18: `(letfn [`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(letfn [") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A19: `(defonce ...)` / `(def ^:dynamic ...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(defonce ") || tr.starts_with("(def ^") {
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A20: `#(...)` anonymous fn literals
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("#(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A21: `(cond ` / `(case ` / `(condp `
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(cond ") || tr.starts_with("(case ") || tr.starts_with("(condp ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A22: `(for [` / `(doseq [` / `(dotimes [`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(for [") || tr.starts_with("(doseq [") || tr.starts_with("(dotimes [") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A23: `(if-let [` / `(when-let [` / `(if-some [`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(if-let [") || tr.starts_with("(when-let [") || tr.starts_with("(if-some [") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A24: `(with-open [` / `(binding [`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(with-open [") || tr.starts_with("(binding [") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A25: `(testing ` / `(is ` / `(are `
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(testing ") || tr.starts_with("(is ") || tr.starts_with("(are ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let syms = extract_clj_syms(tr);
+                if !syms.is_empty() {
+                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+        // CLJ_R34_NEXT
+    }
+
+}
+
+impl<'a> Walker<'a> {
+    fn augment_perl_r36(&mut self) {
