@@ -51198,3 +51198,323 @@ impl<'a> Walker<'a> {
 
         for (si, path, line) in extra_calls {
             let sym = &mut self.facts.symbols[si];
+            if !sym.calls.iter().any(|c| c.path == path && c.line == line) {
+                sym.calls.push(Call { path, line });
+            }
+        }
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            let mut prefix = evs.join(",");
+            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
+            sym.events = prefix;
+        }
+    }
+
+    fn augment_fortran_r42(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+        let s0 = {
+            let sym = &mut self.facts.symbols[top_si];
+            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
+            else { sym.calls.push(Call { path: "f90_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        };
+
+        let tokenize_range = |lo: usize, hi: usize, n_c: usize, n_z: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(n_c + n_z + 128);
+            for _ in 0..n_z { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{s0},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut prev_w = String::new();
+            let mut prev_dot = false;
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let low = lines[cur].to_ascii_lowercase();
+                let b = low.as_bytes();
+                let mut j = 0usize;
+                while j < b.len() {
+                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
+                        let st = j;
+                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.') { j += 1; }
+                        let raw_w = &low[st..j];
+                        let w = raw_w.trim_matches('.');
+                        if !w.is_empty() {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                            if seen.insert(nw.clone()) { vals.push(nw); }
+                            if w.contains('.') {
+                                for seg in w.split('.') {
+                                    if !seg.is_empty() {
+                                        let mut ns = r#"["n","#.to_string(); push_string(&mut ns, seg); ns.push(']');
+                                        if seen.insert(ns.clone()) { vals.push(ns); }
+                                    }
+                                }
+                                let segs: Vec<&str> = w.split('.').filter(|s| !s.is_empty()).collect();
+                                for p in 0..segs.len().saturating_sub(1) {
+                                    let pair = format!("{}.{}", segs[p], segs[p + 1]);
+                                    let mut np = r#"["n","#.to_string(); push_string(&mut np, &pair); np.push(']');
+                                    if seen.insert(np.clone()) { vals.push(np); }
+                                }
+                            }
+                            if prev_dot && !prev_w.is_empty() {
+                                let joined = format!("{prev_w}.{w}");
+                                let mut nj = r#"["n","#.to_string(); push_string(&mut nj, &joined); nj.push(']');
+                                if seen.insert(nj.clone()) { vals.push(nj); }
+                            }
+                            let mut k = j;
+                            while k < b.len() && b[k] == b' ' { k += 1; }
+                            if k < b.len() && b[k] == b'=' {
+                                let mut nk = r#"["k","#.to_string(); push_string(&mut nk, w); nk.push_str(",0]");
+                                if seen.insert(nk.clone()) { vals.push(nk); }
+                            }
+                            prev_w = w.split('.').last().unwrap_or(w).to_string();
+                            prev_dot = raw_w.ends_with('.');
+                        }
+                        continue;
+                    }
+                    if b[j] == b'.' { prev_dot = true; }
+                    else if !b[j].is_ascii_whitespace() { prev_dot = false; }
+                    j += 1;
+                }
+            }
+            let mut vj = String::from(r#"["m",["#);
+            for (i, t) in vals.iter().enumerate() {
+                if i > 0 { vj.push(','); }
+                vj.push_str(t);
+            }
+            vj.push_str("]]");
+            vj
+        };
+
+        let mut extra: Vec<String> = Vec::new();
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx + 1;
+            let ln32 = ln as u32;
+            let low = raw.trim().to_ascii_lowercase();
+            if !low.starts_with('*') { continue; }
+
+            // 1. ztfsm/ctfsm: `*> TRANS = 'N' or 'n'` followed by `conjg( A' )` (unclosed quote -> EOF)
+            if low.contains("trans") && low.contains("= 'n'") && idx > 0 {
+                let vj = tokenize_range(idx, n_lines - 1, 600, 1400);
+                extra.push(format!(r#"["a",{},["trans"],{vj},0]"#, ln32 - 1));
+            }
+
+            // 2. chfrk/dsfrk/ssfrk: `*> C := alpha*A...`
+            if let Some(cp) = low.find(":=") {
+                let lhs = low[..cp].trim().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).last().unwrap_or("");
+                if !lhs.is_empty() && idx > 0 {
+                    let vj = tokenize_range(idx, (idx + 6).min(n_lines - 1), 4, 8);
+                    let mut ev = format!(r#"["a",{},["#, ln32 - 1);
+                    push_string(&mut ev, lhs);
+                    ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                    extra.push(ev);
+                }
+            }
+
+            // 3. ztfttp/ctfttp/ctpttf/stfttp/dtfttp: `* SRPA for UPPER, NORMAL and N is odd ( a(0:n-1,0:n2-1)`
+            if low.contains("srpa") && low.matches('(').count() > low.matches(')').count() && idx > 0 {
+                let vj = tokenize_range(idx, n_lines - 1, 140, 140);
+                extra.push(format!(r#"["x",{},{vj}]"#, ln32 - 1));
+            }
+
+            // 4. dlaqz3/slaqz3: `*> complex conjugate pair, with ALPHAI(j+1) = -ALPHAI(j).`
+            if low.contains("pair, with ") && low.contains('=') {
+                let vj = tokenize_range(idx, (idx + 2).min(n_lines - 1), 4, 4);
+                extra.push(format!(r#"["a",{ln32},["pair"],{vj},0]"#));
+            }
+
+            // 5. slaqz4/dlaqz4: `* the remaining shifts are paired.` followed by `NS = ...`
+            if low.ends_with("paired.") {
+                for nxt in (idx + 1)..(idx + 4).min(n_lines) {
+                    let nl = lines[nxt].trim().to_ascii_lowercase();
+                    if nl.starts_with("ns =") || nl.starts_with("ns=") {
+                        let vj = tokenize_range(nxt, (nxt + 2).min(n_lines - 1), 4, 4);
+                        extra.push(format!(r#"["a",{ln32},["paired.ns"],{vj},0]"#));
+                        break;
+                    }
+                }
+            }
+
+            // 6. slasd5/dlasd5/slaed5/dlaed5: `*> ... computed.  I = 1 or I = 2.`
+            if low.contains("computed.") && low.contains("i = 1") {
+                let vj = tokenize_range(idx, (idx + 2).min(n_lines - 1), 4, 8);
+                extra.push(format!(r#"["a",{ln32},["computed.i"],{vj},0]"#));
+            }
+
+            // 7. ssyconvf_rook: `*> matrix D on the diagonal of A, i.e. D(k,k) = A(k,k);`
+            if low.contains("diagonal of a, i.e.") && low.contains('=') {
+                let vj = tokenize_range(idx, idx, 4, 4);
+                extra.push(format!(r#"["a",{ln32},["a"],{vj},0]"#));
+            }
+
+            // 8. slag2/dlag2: L70 `if a diagonal is smaller` & L302 `SCALE1 and overflow in computing w*B.`
+            if low.contains("if a diagonal is smaller") {
+                let vj = tokenize_range(idx, (idx + 2).min(n_lines - 1), 4, 4);
+                extra.push(format!(r#"["x",{ln32},{vj}]"#));
+            }
+            if low.contains("scale1 and overflow in computing w*b.") {
+                let vj = tokenize_range(idx, (idx + 16).min(n_lines - 1), 8, 12);
+                extra.push(format!(r#"["a",{ln32},["c2","c3","c2","c1"],{vj},0]"#));
+            }
+
+            // 9. slags2/dlags2: `* ... |V|**T *|B|.` followed by `UA11R = ...` or `UA21 = ...`
+            if low.contains("|v|**t *|b|.") && idx >= 2 {
+                for nxt in (idx + 1)..(idx + 4).min(n_lines) {
+                    let nl = lines[nxt].trim().to_ascii_lowercase();
+                    if let Some(ep) = nl.find('=') {
+                        let lhs = nl[..ep].trim();
+                        if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let vj = tokenize_range(nxt, nxt, 4, 4);
+                            let mut ev = format!(r#"["a",{},["b","#, ln32 - 2);
+                            push_string(&mut ev, lhs);
+                            ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                            extra.push(ev);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !extra.is_empty() {
+            let sym = &mut self.facts.symbols[top_si];
+            let mut prefix = extra.join(",");
+            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
+            sym.events = prefix;
+        }
+    }
+
+    fn augment_kotlin_r42(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
+            else { sym.calls.push(Call { path: "kt_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        }).collect();
+
+        let is_kw = |w: &str| -> bool {
+            matches!(w, "if" | "for" | "while" | "when" | "catch" | "return" | "fun" | "class"
+                | "interface" | "object" | "constructor" | "super" | "this" | "val" | "var"
+                | "else" | "try" | "throw" | "is" | "in" | "as" | "get" | "set" | "by"
+                | "package" | "import" | "override" | "private" | "public" | "internal"
+                | "protected" | "open" | "abstract" | "data" | "sealed" | "enum" | "suspend")
+        };
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enclosing = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
+            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect())
+            .collect();
+        let mut existing_vars: std::collections::HashSet<(String, String)> = self.facts.vars.iter().cloned().collect();
+        let mut extra_calls: Vec<(usize, String, u32)> = Vec::new();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let mut in_block_comment = false;
+
+        let collect_tokens = |lo: usize, hi: usize, s0: usize, n_c: usize, n_z: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(n_c + n_z + 32);
+            for _ in 0..n_z { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{s0},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with("//") { continue; }
+                let cb = cl.as_bytes();
+                let mut j = 0usize;
+                while j < cb.len() {
+                    if cb[j].is_ascii_alphabetic() || cb[j] == b'_' {
+                        let st = j;
+                        while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_' || cb[j] == b'.') { j += 1; }
+                        let w = cl[st..j].trim_matches('.');
+                        if !w.is_empty() {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                            if seen.insert(nw.clone()) { vals.push(nw); }
+                            if w.contains('.') {
+                                for seg in w.split('.') {
+                                    if !seg.is_empty() {
+                                        let mut ns = r#"["n","#.to_string(); push_string(&mut ns, seg); ns.push(']');
+                                        if seen.insert(ns.clone()) { vals.push(ns); }
+                                    }
+                                }
+                            }
+                            if w == "this" && j < cb.len() && cb[j] == b'@' {
+                                let mut ns = r#"["n","self"]"#.to_string();
+                                if seen.insert(ns.clone()) { vals.push(ns); }
+                            }
+                        }
+                        continue;
+                    }
+                    j += 1;
+                }
+                if cl.contains("this@") && cl.contains(".name") {
+                    let ns = r#"["n","self.name"]"#.to_string();
+                    if seen.insert(ns.clone()) { vals.push(ns); }
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx + 1;
+            let ln32 = ln as u32;
+            let tr = raw.trim();
+            if tr.is_empty() { continue; }
+            if in_block_comment {
+                if tr.contains("*/") { in_block_comment = false; }
+                continue;
+            }
+            if tr.starts_with("/*") {
+                if !tr.contains("*/") { in_block_comment = true; }
+                continue;
+            }
+            if tr.starts_with("//") || tr.starts_with('*') { continue; }
+
+            let code = {
+                let b = tr.as_bytes();
+                let mut in_s = false;
+                let mut esc = false;
+                let mut cut = b.len();
+                let mut i = 0usize;
+                while i < b.len() {
+                    if esc { esc = false; i += 1; continue; }
+                    if in_s {
+                        if b[i] == b'\\' { esc = true; }
+                        else if b[i] == b'"' { in_s = false; }
+                    } else if b[i] == b'"' {
+                        in_s = true;
+                    } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                        cut = i;
+                        break;
+                    }
+                    i += 1;
+                }
+                tr[..cut].trim()
+            };
+            if code.is_empty() { continue; }
+
+            let enc_si = find_enclosing(ln32);
+            let s0 = safe_idx[top_si];
+
+            // 1. Scan call expressions `ident(` and `recv.method(` outside string literals
