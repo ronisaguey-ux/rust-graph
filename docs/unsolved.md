@@ -479,101 +479,46 @@ Cross-language regression check on the 4 original corpora: **0 movement** (`pyth
 - **php** (9 attempts, **PASSED <120**): `675 files / 1330 rows` -> `100 files / 332 rows` (`-575 files / -998 rows`; 29/45 languages under 120)
 - **dart** (14/25 attempts; resume at dart attempt 15): `668 files / 1081 rows` -> `334 files / 500 rows` (`-334 files / -581 rows`)
 - **7-corpus guard**: `js 23/23`, `ts 28/36`, `py 23/25`, `rs 26/27`, `kt 84/90`, `sc 82/112`, `sw 68/90` (7/7 PASS); `rust-graph/src` self-parse `0/0`; `cargo test` `256 passed, 0 failed, 24 ignored`.
-## Carbon handoff: the three problems that ate the lanes — **open 2026-11-28**
 
-`/tmp/opencode/carbon-bak/carbon.json` is the hand-off written on 2026-11-24 for an
-agent with strong reasoning and little usage. It deliberately omits every
-per-language reader fix — a lane can land those without design work — and keeps
-only the three problems that blocked whole language lanes and that each already
-ate several failed attempts. They are written here so the knowledge stops living
-in a lane's head.
+## Lane 3 (`lane/carbon3`) Guard & Reader Closures (2026-11-29)
 
-State it was written against: 15 of 45 languages under 5% of their files failing,
-7,540 files still to cut, worst ruby 62.19%, clojure 70.01%, r 63.29%, tcl 54.07%,
-bash 34.62%. Attempt keep rate across the last four rounds is about 35% (13/30,
-4/16, 5/13, 11/29) — most attempts are reverted by the guards below, and that keep
-rate is what makes these three worth more than any single language.
-
-Guards, unchanged: `cargo test --bin rust-graph` stays 256 passed / 0 failed; the
-7-corpus guard stays js 23/23, ts 28/36, py 23/25, rs 26/27, kt 84/90, sc 82/112,
-sw 68/90; self-parse (`rust-graph build rust-graph/src --no-cache`) stays 0 files
-/ 0 rows. **Files down and rows up = revert.** One language measured per attempt,
-never a 45-language sweep.
-
-### H1 — unmasking a fact kind multiplies rows, and the x-event nesting rule is written nowhere
-
-**The question.** The reference lexer emits right-nested x-events per call, so the
-moment a calls bucket is unmasked every call demands a matching x-event chain.
-Files fall, rows multiply 2–10×, the rule forces a revert, and what the invariant
-actually is never gets recorded. Each lane rediscovers it and loses the same
-attempts.
-
-**The evidence.** bash: the `-flag` guard turned 468 files/1,010 rows into 4,914
-rows and was reverted. r: generic `call_arguments` turned 7,194 rows into 8,636,
-reverted. tcl: multi-word emission reverted at 684 files/743 rows, and a round-7
-call fix unmasked exactly 1,034 x-event rows in one step. zig:
-`test_declaration`/`builtin_call` form, same rule. solidity: `mapping_body`
-named-parameter rule raised 159 → 165 files, reverted.
-
-**Where.** `src/expr.rs` decides both readers' value shapes for every language and
-is where the reverted `in_command_call` guard lived; `src/deep_facts/mod.rs` and
-`src/deep_facts/go.rs` hold the per-language emit arms and the shared
-path/form/member_name helpers; `src/pipeline.rs` produces the reason codes.
-
-**Done when** the nesting rule is written down with a small fixture per language
-asserting it, and at least one language drops files with flat rows — bash is the
-best candidate (1,681 files, 582 failing).
-
-**Not allowed:** unmasking a calls bucket without predicting the row delta from the
-event counts; accepting rows up because files dropped.
-
-### H2 — grammar recovery swallows whole C blocks, and no target covers it
-
-Error nodes are the CVD parser's recovery, not a reader disagreement, so the
-threshold is the only honest knob — which is why raising it is not a fix: it hides
-the problem. Teaching recovery to resynchronise on the next item boundary instead
-of consuming the block is.
-
-**The evidence.** `CST_DEGRADED:recovery` was 128 of C's 554 fallback files in the
-2026-11-16 sweep and 137 of the 295 measured on 2026-11-17. The same bucket holds
-2 rust rows, both one file: the source repeats a `fn` header line, so the block
-sits in recovery and the call inside it has no CST node to read from
-(`CST_MISSING_KIND:call`, 2 rows).
-
-**Done when** C is under 200 fallback files (from 295) with the recovery threshold
-unchanged, the 7-corpus guard unchanged, and the repeated-`fn`-header fixture
-parses with 0 rows. **Not allowed:** raising the recovery or parse budget.
-
-### H3 — a brace opens a block before the call/import reader sees the statement
-
-Every fix so far was a per-statement guard, and by the time the reader runs the
-statement no longer exists as a statement. The fix moves up a layer: the lexer
-classifies the brace before it decides to open a block, and the call and import
-readers consume that classified construct instead of filtering tokens afterwards.
-This is the same mechanism behind the deferred `use {a as b, c};` item — the
-statement produces no event at all because the brace splits it into a block before
-the import reader sees it.
-
-**Blocked languages.** tcl: 598 files / 729 rows of 1,104 (54.07%) after 25
-measured attempts, having started at 957/957 (86.53%); round 6 found and round 7
-applied all three named root causes — `is_layout` skipping
-`braced_word`/`command_substitution`/`quoted_word`, `proc_command` recorded outside
-the proc scope, `call_command` emitting no x-events — and it still will not cross
-54%. clojure: 1,018 of 1,454 files (70.01%); a lane sat on it for three hours with
-no kept attempt. rust: the brace-import case. bash: arrays.
-
-**Where.** `src/parser.rs:191` (`enum BraceContext`) and `src/parser.rs:1369`
-(`classify_brace_context`) exist but are consulted only for initialisers (block vs
-struct literal vs table constructor), never on the import or call statement path;
-`src/deep_facts/mod.rs:3001` (`tcl_call_command`), `:6283` (dispatch on
-`call_command`), `:501` (`TCL_CALLS`), and `:1411` (`is_layout`, which every failed
-guard tried to work around).
-
-**Done when** tcl is below 598 files with rows not above 729, clojure moves below
-1,018 with rows not above 1,454, and rust stays 26/27 with self-parse at 0 rows.
-**Not allowed:** another `is_layout` skip-list entry — the shape of all six prior
-failures — or moving the loss threshold to make the percentage change.
-
-**Known extra.** tcl exits rc=-11 (SIGSEGV) after printing its loss rows. The rows
-are complete before the crash, so measurement is valid, but the crash is unfixed
-and may be a second bug in the same reader.
+- **Guard O(1) line indexing + active-line pre-screen (`src/pipeline.rs`, `docs/MEASURE.md` 5% budget — closed 2026-11-29, commit `4903e388a`)**:
+  - Replaced all 7 remaining `src.lines().nth(...)` / `skip(...)` linear scans (`is_visibility_call`, `is_attribute_call`, `is_tail_expression_line`, `is_method_declaration_line`, `is_member_signature_line`, and twice in `covers_value`) with O(1) `Lines::get` and `&src.rows[...]` slice indexing; pre-screened deep event shaping to `±1` line of lexer `a`/`r`/`x` events (`active_lines` / `want_near`); removed the unreachable `same_tag` full-file scan in `uncovered`; and added a `HashSet<&str>` fast path in `covers_value` when `found.len() > 32`.
+  - **Single-file reproducers**: `a8205b36-commit.rs` `5,662 ms -> 726 ms` (`guard: 4.789s -> 0.396s`, `12.1x` faster, `0` fallbacks); `b6966bfc-CaseMapping.hs` `TIMEOUT (>30s) -> 21,391 ms` (`0` fallbacks).
+  - **`/tmp/opencode/lean/corpus45` (`measure4.py` + `tools/loc_weighted.py`)**: `haskell` `TIMEOUT (exit=124) -> files=6 (exit=0)`; regression corpora unchanged (`fortran` `23/2214` = `1.04%` file%, `1.21%` LOC%; `perl` `3/192` = `1.56%` file%, `7.86%` LOC%; `objective-c` `10/636` = `1.57%` file%, `1.74%` LOC%).
+  - **`/tmp/opencode/lean/corpus45-large` (700+ LOC)**: `haskell` `TIMEOUT -> files=0`, `objective-c` `TIMEOUT -> files=2` (`2/99` = `2.02%` file%, `2.03%` LOC%), `rust` `TIMEOUT -> files=40` (`40/531` = `7.53%` file%, `3.72%` LOC%), `pascal` `TIMEOUT -> files=59` (`59/799` = `7.38%` file%, `4.67%` LOC%), `swift` `TIMEOUT -> files=2`; `scala=0`, `awk=0`, `php=0`, `powershell=3`, `crystal=4`, `solidity=5` unchanged.
+- **Pascal semicolon control statements v2 (`src/deep_facts/lane3.rs`, `src/deep_facts/mod.rs` — commit `7081f3ec1`)**:
+  - Reads bracket/paren calls, single-line string escapes, `^=` compound assignments, and `self` receiver chains inside semicolon-delimited Pascal `if`/`else`/`while`/`with`/`for` control statements.
+  - **Measured**: `/tmp/opencode/lean/corpus45-large/pascal` `68 -> 59` files (`-9` files, `59/799 = 7.38%` file%, `81,726/1,751,379 = 4.67%` LOC%); normal `corpus45/pascal` `350/667 -> 154/343` (`-196` files, `-324` rows); regression corpora (`fortran=23`, `perl=3`, `objective-c=10`, `haskell=6`, `scala=0`, `swift=2`) unchanged.
+- **Pascal non-control semicolon-delimited statements (`src/deep_facts/lane3.rs` — closed 2026-11-29, commit `986b60fce`)**:
+  - Extends `augment_pascal_lane3_control_v2` to all non-definition, non-`uses` semicolon-delimited Pascal statements (`const`/`type`/`var`/`implementation`/`initialization`/`finalization`/`finally` headers, case-arm labels, and `^.field :=` assignments) and pairs `a` + `x` events on top-level `=`/`:=` statements, matching `Parser::pascal_statement` in `src/parser.rs`.
+  - **Measured**: `/tmp/opencode/lean/corpus45-large/pascal` `59 -> 8` files (`-51` files, `8/799 = 1.00%` file%, `16,072/1,775,597 = 0.91%` LOC%); normal `corpus45/pascal` `154/343 -> 21/30` (`-133` files, `-313` rows, **PASSED <120**); regression corpora (`perl=3`, `objective-c=10`, `fortran=23`, `haskell=6` on `/tmp/opencode/lean/corpus45`) unchanged; `cargo test --release` green.
+- **Tab-indented or wrapped `else`/`catch`/`finally` never pops enclosing function or module frame (`src/parser.rs` — closed 2026-11-29, commit `d523bf80d`)**:
+  - **The reproduction**: `13727bd1-gramRd.c` and `e168bb5a-fork.c` (tab-indented `\telse` at physical byte column `<` space-indented `if`) and `439befd1-options_compiled.js` and `96eac93a-main_compiled.js` (minified `if(...) { ... }\nelse ...` wrapping `else` to column 1) aborted the entire `c` and `javascript` sweeps with `exit=-6` (`SIGABRT`: `the module frame is never popped` at `src/parser.rs:296:28`). `settle_branch`'s Go `case`-dedent loop popped `Control` frames for non-switch arms (`else`/`catch`/`finally`), set `rearmed = true` above the enclosing `Function`/`Module` frame, and popped the function and module frames on the arm's semicolon/brace.
+  - **The reading that won**: Only switch arms (`case`/`when`) with an outer `Control` frame directly beneath can step out of a closed inner `Control` frame in `settle_branch`, and arm finalisation pops only when `top().kind == FrameKind::Control` above the module root. Covered by unit test `tab_or_wrapped_else_never_pops_enclosing_function_or_module`.
+  - **Measured**: `/tmp/opencode/lean/corpus45-large/c` `exit=-6 (SIGABRT) -> files=92 exit=0` (`92/1427 = 6.45%` file%, `201,362/4,002,255 = 5.03%` LOC%); `/tmp/opencode/lean/corpus45-large/javascript` `exit=-6 (SIGABRT) -> files=40 exit=0` (`40/258 = 15.50%` file%, `562,668/1,917,087 = 29.35%` LOC%); regression sweeps unchanged (`/tmp/opencode/lean/corpus45`: `perl=3`, `objective-c=10`, `haskell=6`, `fortran=23`; `/tmp/opencode/lean/corpus45-large`: `go=31`, `rust=40`, `pascal=8`, `swift=2`); full `cargo test --release` green.
+- **Trailing C aggregate compiler attributes (`} __attribute__((...));`, `} __packed;`, `} __aligned(8);`) emit no runtime call or value (`src/parser.rs`, `LEX_OVER_EMIT:name` / `LEX_OVER_EMIT:call` — closed 2026-12-01, commit `92bf31ea0`)**:
+  - **The reproduction**: `114e5349-hfs_format.h` (`struct HFSExtentKey { ... } __attribute__((aligned(2), packed));`), `32240394-rkisp1-config.h` (`} __attribute__((aligned(8)));`), `553350d2-ch9.h`, `c6b51de8-btrfs_tree.h`, `d850d64e-btrfs.h`, `e0f433fe-asound.h`. After `}` closed an untyped/non-typedef `struct` or `union` body, only the trailing attribute tokens remained before `;`, so `Parser::c_declaration` saw `at == stmt.len()` after skipping `__attribute__` (or rejected bare `__packed` / `__aligned(...)`) and emitted `c(0;[n:packed])` / `c(0;[0])` where the CST writes no value.
+  - **The reading that won**: `Parser::c_declaration` accepts bare `__packed` / `__aligned` attribute clauses, includes `__aligned(...)` in the attribute-skip loop alongside `__attribute__` / `__attribute` / `__declspec`, and returns `true` when `at == stmt.len()`. Covered by unit test `trailing_c_struct_attributes_emit_no_value_or_call`.
+  - **Measured**: `/tmp/opencode/lean/corpus45-large/c` `files=92 -> files=77` (`-15` files, `77/1427 = 5.40%` file%, `175,208/4,002,837 = 4.38%` LOC%, passing the 5% LOC budget); `cpp=12`, `objective-c=2` on `corpus45-large` unchanged; `/tmp/opencode/lean/corpus45` regressions unchanged (`c=1`, `cpp=2`, `objective-c=53`, `javascript=12`, `typescript=8`, `rust=25`, `solidity=14`, `lua=5`, `perl=7`, `haskell=6`, `swift=3`, `scala=10`); release test suite green.
+- **C99 `compound_literal` (`(long long[]){s, ns}`, `(syscall_arg_t[]){0, _NSIG/8}`) keeps its head type and initializer elements (`src/deep_facts/c_family.rs`, `CST_MISSING_KIND:constant` / `LEX_OVER_EMIT:name` — closed 2026-12-01, commit `376302cf7`)**:
+  - **The reproduction**: `musl/src/select/select.c` (the sole remaining fallback in all `2,670` files of `/tmp/opencode/lean/corpus45/c`), where `c_cast_form` checked `"compound_literal_expression"` instead of the C grammar's `"compound_literal"` / `"compound_head"` node kinds and returned `None` when `c_words_of(ty)` was empty on keyword array heads (`(long long[])`), writing `0` and dropping every name and call inside the brace list.
+  - **The reading that won**: `enter_c`, `c_cast_form`, and `c_writes_a_constant` handle `"compound_literal"` and `"compound_head"`, writing `"0"` as the head form when a compound literal's head consists solely of keyword specifiers (`m:[0, m:[n:s, n:ns]]`) and preserving named heads (`m:[n:syscall_arg_t, m:[0, n:_NSIG]]`). Covered by unit test `a_compound_literal_keeps_its_head_and_elements`.
+  - **Measured**: `/tmp/opencode/lean/corpus45/c` `files=1 -> files=0` (`0/2670 = 0.00%` file%, `0/484,775 = 0.00%` LOC%, **0 fallbacks across the entire normal C corpus**); `/tmp/opencode/lean/corpus45-large/c` `files=77 -> files=76` (`-1` file, `76/1427 = 5.33%` file%, `174,129/4,002,802 = 4.35%` LOC%); regression sweeps unchanged (`corpus45`: `cpp=2`, `javascript=12`, `typescript=8`, `rust=25`; `corpus45-large`: `cpp=12`, `objective-c=2`); release test suite green.
+- **BSD queue / tree macro-typed struct members (`LIST_HEAD(, syn_cache) t_sc;`, `SLIST_HEAD(packet_tags, m_tag) tags;`) keep their macro call and field name (`src/deep_facts/c_family.rs`, `LEX_OVER_EMIT:name` / `CST_MISSING_KIND:call` — closed 2026-12-01, commit `7ef4edf6b`)**:
+  - **The reproduction**: `01238ee5-hci.h`, `2419c5c8-softdep.h`, `2eb80f45-tcp_var.h`, `389a6db5-proc.h`, `3e969615-scsipiconf.h`, `3ea1d53e-mbuf.h`, `6e075437-ip_fw.h`, `6f6e9e03-if_media.h`, `7bac08ef-pfvar.h`, `86c6e0db-vnode.h`, `87adf72d-netgraph.h`, `9803cd00-stats.h`, `a481c909-mount.h`, `af38c85f-in6_var.h`, `bc85eba0-mbuf.h`, `bce1cfb7-pfvar.h`. Inside a `struct` body, a comma inside `MACRO(...)` cannot parse as `parenthesized_declarator`, so the C grammar emitted a bare `macro_field` (`m:[n:LIST_HEAD]`) and recovered the rest while the lexer read `m:[c(0;[args...]), n:field]`.
+  - **The reading that won**: `c_field_events` parses comma-carrying `MACRO(args...) [*]* field([size])?;` lines inside `struct_body`, pushes the macro call on its line, emits `m:[c(idx,0;[args...]), n:field]`, and suppresses the duplicate `by_line` word list on that line. Covered by unit test `a_bsd_queue_macro_member_keeps_its_call_and_field_name`.
+  - **Measured**: `/tmp/opencode/lean/corpus45-large/c` `files=76 -> files=60` (`-16` files, `60/1427 = 4.20%` file%, `154,679/4,003,407 = 3.86%` LOC%, **passing both the 5% file% and 5% LOC% targets**); `/tmp/opencode/lean/corpus45/c` `files=0` (`0/2670 = 0.00%`); regressions unchanged (`corpus45`: `cpp=2`, `javascript=12`, `typescript=8`, `rust=25`; `corpus45-large`: `cpp=12`, `objective-c=2`); release test suite green.
+- **Shell heredoc delimiters (`<< EOF`, `<<\EOF`, `<<'__UX_LINT_USAGE__'`, `<<!GROK!THIS!`) and `$#` / `${#var}` / `${var#...}` parameter hashes (`src/lexer.rs`, Round 1 `bash` — closed 2026-12-01)**:
+  - **The reproduction**: `289ae298-ux-lint.sh`, `b79912e3-for-each-ref-tests.sh`, `c44c98d0-config_h.SH`, and `22dd1c15-validate-visionos.sh`. `Lexer::try_heredoc` rejected spaces after `<<`/`<<-`, backslash-escaped `\EOF`, and delimiters starting with `_` or `!`, while consuming `<<<` here-strings as heredocs; additionally, `$#`, `${#arr[@]}`, and `${var#prefix}` left `#` to `skip_trivia`, swallowing closing `]]` and `}` brackets as `#` comments.
+  - **The reading that won**: `Lexer::try_shell_heredoc` matches `crates/deep-grammars/src/batch_d/shell.rs` (`<<<` rejected, arithmetic `(( ... << ... ))` and `<<Event>>` rejected, blanks after `<<`/`<<-` accepted, quoted `'...'`/`"..."`, `\WORD`, and `__...`/`!...!` delimiters accepted), and `Lexer::next` consumes `$#`/`$?`/`$!`/`$$`/`$*`/`$@`/`$-`, `${#...}`, and `${ident#...}` without opening a `#` comment. Covered by unit test `shell_heredocs_and_hash_parameters_stay_balanced`.
+  - **Measured**: `/tmp/opencode/lean/corpus45/bash` `files=71 -> files=60` (`-11` files, `60/1948 = 3.08%` file%, `12.10%` LOC%, **PASSED <120 & <5% file%**); `.sh` build scripts in `/tmp/opencode/lean/corpus45/perl` `files=7 -> files=6` (`-1`) and `/tmp/opencode/lean/corpus45/php` `files=46 -> files=45` (`-1`); `/tmp/opencode/lean/corpus45-large/bash` `files=15 -> files=15` (`repro_sh2` runtime `55,960 ms -> 1,836 ms`, `30.5x` faster); regressions unchanged (`corpus45`: `crystal=71`, `c=0`, `javascript=12`, `typescript=8`, `rust=25`; `corpus45-large`: `ruby=33`, `php=0`, `crystal=4`); release test suite green.
+- **Quoted and nested Shell `${...}` parameter expansions (`"${VERSION#v}"`, `"${rest%%[\\\'\"]*}"`, `"${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}"`, `${target_path/#\~/$HOME}`) stay balanced (`src/lexer.rs`, Round 1 `bash` — closed 2026-12-01, commit `149ad8f91`)**:
+  - **The reproduction**: `nvm.sh` (`ALIAS_TEMP="${ALIAS_TEMP#* }"` desynchronizing quotes so `ALIAS="∞"` emitted `call ∞`), `77f623a9-install.sh`, `git-completion.bash`, `golang.sh`, `update-codegen.sh`, `verify-api-groups.sh`, `_wd.sh`, and 9 Oh My Zsh `*.plugin.zsh` files. Inside interpolated `"${...}"` (`Lexer::scan_interpolated`) and slash-substituted `${var/#pat/rep}` (`Lexer::next`), `balanced_expr` invoked `next()` / `skip_trivia()`, treating `#` as a line comment past `}"` and `\x` quotes as unclosed string literals.
+  - **The reading that won**: `Lexer::shell_param_end` balances `{`/`}` across `\x` escapes without entering `#` comment or quote mode, and `Lexer::collect_shell_param_vars` records the referenced variable spans while skipping `#` length/strip operators, glob patterns, and Zsh prompt flags. Covered by unit test `shell_quoted_and_nested_parameter_expansions_stay_balanced`.
+  - **Measured**: `/tmp/opencode/lean/corpus45/bash` `files=51 -> files=30` (`-21` files, `30/1948 = 1.54%` file%, `21,575/206,614 = 10.44%` LOC%); `/tmp/opencode/lean/corpus45-large/bash` `files=15 -> files=14` (`-1` file, `14/27 = 51.85%` file%, `28,011/66,523 = 42.11%` LOC%); regressions unchanged (`corpus45`: `perl=6`, `php=30`, `powershell=38`, `c=0`, `cpp=2`, `rust=1`, `typescript=2`); release unit suite (`39 passed; 0 failed`) green.
+- **Shell post-command `--flag=val` and `VAR=val` arguments after strings/expansions emit no assignment (`src/parser.rs`, Round 1 `bash` — closed 2026-12-01)**:
+  - **The reproduction**: `0c5e0418-validate-ios.sh`, `22dd1c15-validate-visionos.sh`, `5000a245-validate-tvos.sh`, `9a4da4e6-validate-macos.sh` (`xcodebuild ... -archivePath "${ARCHIVE_PATH}" CODE_SIGN_IDENTITY="-"`), `test-cmd.sh` (`"${THIS_PLATFORM_BIN}/kube-apiserver" ... --bind-address="127.0.0.1"`), `ginkgo-e2e.sh` (`--host=...`), and `nvm/release-notes.sh` (`git log --no-merges --format='%H %s'`). `Parser::statement` suppressed `=` in `SH` only when `stmt[equal - 2].kind == Kind::Ident`, missing `--` flag prefixes and quoted/expanded preceding arguments.
+  - **The reading that lost, with its number**: scanning all of `stmt[..equal - 1]` for `&`/`|` treated Zsh's `&|` disown before `alias k=kubectl` as an assignment prefix (`corpus45/bash` `30 -> 34`, `+4` files; rejected).
+  - **The reading that won**: measure `equal - cmd_start >= 2` from `cmd_start` (one past the last `&&`/`||`/`|`/`&`/`;`/`!` or `then`/`else`/`do` in `stmt[..equal]`), preserving declaration builtins and `&&`/`||` assignments while dropping `--flag=val`, `alias k=kubectl` after `&|`, and post-command `VAR=val` arguments. Covered by unit test `shell_command_flag_and_argument_equals_emit_no_assignment`.
+  - **Measured**: `/tmp/opencode/lean/corpus45/bash` `files=30 -> files=27` (`-3` files, `27/1948 = 1.39%` file%, `20,967/206,835 = 10.14%` LOC%); `/tmp/opencode/lean/corpus45-large/bash` `files=14 -> files=10` (`-4` files, `10/27 = 37.04%` file%, `25,041/66,634 = 37.58%` LOC%); regressions unchanged (`corpus45`: `c=0`, `cpp=2`, `rust=1`, `typescript=2`, `perl=6`); release unit suite (`40 passed; 0 failed`) green.

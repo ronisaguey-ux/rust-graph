@@ -425,7 +425,17 @@ impl<'a> Walker<'a> {
                 _ => self.first_name(id).unwrap_or_default(),
             },
             "dynamic_type" => self.first_name(id).unwrap_or_default(),
-            "reference_type" | "scoped_type_identifier" | "tuple_type" => {
+            // `&'de Map<String, Value>` names the referenced type, `Map`: the
+            // last name in the node is a type argument (`Value`). The type is
+            // the node's last child, after `&`, a lifetime and `mut`.
+            // `&[T]`, `&[T; N]`, `&*const T` name what the bare type names
+            // (nothing), not the element `T` / length `N`: only a primitive
+            // (`&str`) falls back to the node's last name.
+            "reference_type" => match self.children(id).last().copied() {
+                Some(inner) if self.kind(inner) != "primitive_type" => self.rust_type_name(inner),
+                _ => self.last_name(id).unwrap_or_default(),
+            },
+            "scoped_type_identifier" | "tuple_type" => {
                 self.last_name(id).unwrap_or_default()
             }
             _ => String::new(),
@@ -739,6 +749,24 @@ impl<'a> Walker<'a> {
             // and the call left the record.
             "field_expression" if self.rust_block_method(id) => Some(self.rust_call(id)),
             "macro_invocation" => Some(self.rust_macro(id)),
+            // `use crate::HttpMessage as _;` folded into a block's value (an
+            // `async { … }` argument): the lexer writes the path and the alias,
+            // `n:crate.HttpMessage, n:_`; reading the clause as its path alone
+            // dropped the alias from the value the guard compares.
+            "use_as_clause" => {
+                let inner = self.children(id);
+                let &path = inner.first()?;
+                let path_form = self.form(path);
+                Some(match inner.last().filter(|&&last| last != path) {
+                    Some(&alias) => {
+                        let mut name = "[\"n\",".to_string();
+                        push_string(&mut name, &self.text_string(alias));
+                        name.push(']');
+                        format!("[\"m\",[{path_form},{name}]]")
+                    }
+                    None => path_form,
+                })
+            }
             // `Facts { tag, lines }`: the constructor and its fields.
             "struct_expression" => Some(self.rust_struct_expression(id)),
             "field_initializer_list" => {
@@ -911,12 +939,19 @@ impl<'a> Walker<'a> {
             // `value >>= 7` / `bytes += src.len()`: the lexer reads the target
             // as the value, but the right side is still evaluated and its calls
             // are facts — reading only the target dropped `src.len` here.
+            // Folded into a block's value (a closure or `async` body passed as an
+            // argument), the lexer writes the statement as target and right
+            // side, `m:[n:received, c(n:bytes;[])]`; returning the target
+            // alone dropped `bytes` from the value the guard compares. A bare
+            // constant on the right (`+= 1`) still reads as the target.
             "compound_assignment_expr" => {
                 let children = self.children(id);
-                if let Some(&value) = children.last() {
-                    self.form(value);
-                }
-                Some(children.first().map(|&first| self.form(first)).unwrap_or_else(|| "0".to_string()))
+                let rhs = if children.len() > 1 { children.last().map(|&value| self.form(value)) } else { None };
+                let target = children.first().map(|&first| self.form(first)).unwrap_or_else(|| "0".to_string());
+                Some(match rhs {
+                    Some(rhs) if rhs != "0" => format!("[\"m\",[{target},{rhs}]]"),
+                    _ => target,
+                })
             }
             "break_expression" | "continue_expression" => {
                 let word = if self.kind(id) == "break_expression" { "break" } else { "continue" };
@@ -1210,6 +1245,61 @@ impl<'a> Walker<'a> {
                     at = next + 1;
                     continue;
                 }
+                // `use std::{thread::sleep, time::Duration};` in a macro body
+                // (ripgrep's `rgtest!(…, |dir| { … })`): a grouped use is a
+                // prefix, `::` and a brace tree, and the single-path arm above
+                // stops at the brace, so none of the imports was written while
+                // the one-pass reader wrote each. One import per item; a nested
+                // group falls through.
+                if !module.is_empty()
+                    && next + 2 < kids.len()
+                    && self.text_string(kids[next]) == "::"
+                    && self.kind(kids[next + 1]) == "token_tree_brace"
+                    && self.text_string(kids[next + 2]) == ";"
+                {
+                    let inner = self.children(kids[next + 1]);
+                    let mut items: Vec<(String, String)> = Vec::new();
+                    let mut ok = true;
+                    let mut i = 0;
+                    while i < inner.len() {
+                        let text = self.text_string(inner[i]);
+                        if matches!(text.as_str(), "{" | "}" | ",") {
+                            i += 1;
+                            continue;
+                        }
+                        let item = self.rust_tt_path(&inner, &mut i);
+                        if item.is_empty() {
+                            ok = false;
+                            break;
+                        }
+                        let full = if item == "self" { module.clone() } else { format!("{module}.{item}") };
+                        let mut alias = full.rsplit('.').next().unwrap_or("").to_string();
+                        if i + 1 < inner.len() && self.text_string(inner[i]) == "as" {
+                            alias = self.text_string(inner[i + 1]);
+                            i += 2;
+                        }
+                        if i < inner.len() && !matches!(self.text_string(inner[i]).as_str(), "," | "}") {
+                            ok = false;
+                            break;
+                        }
+                        items.push((full, alias));
+                    }
+                    if ok && !items.is_empty() {
+                        let line = self.line(kids[start]);
+                        // Spelled as the one-pass reader spells a grouped
+                        // item: the path up to its last segment is the
+                        // module and the segment is the name.
+                        for (full, alias) in items {
+                            let (module, name) = match full.rsplit_once('.') {
+                                Some((module, name)) => (module.to_string(), name.to_string()),
+                                None => (String::new(), full),
+                            };
+                            self.facts.imports.push(Import { line, module, name, alias, kind: IMPORT_MODULE, ..Import::default() });
+                        }
+                        at = next + 3;
+                        continue;
+                    }
+                }
             }
             let mut path = self.rust_tt_path(&kids, &mut at);
             // `size_of::<Node>()`: the turbofish sits between the path and the
@@ -1275,8 +1365,22 @@ impl<'a> Walker<'a> {
             // and inside a macro token tree (`json!({ "a": match … })`) the
             // grammar keeps `match` as a keyword leaf; without this arm the
             // layout filter drops it and the lexer's `n:match` has no match.
+            // `iterator! {struct IterMut -> *mut T, …, mut, {mut}, as_mut, …}`
+            // (core slice/iter.rs): a bare `mut` standing alone between
+            // separators is a whole macro argument, and the one-pass reader
+            // writes an argument with no value as the constant `0`. Dropped as
+            // a keyword here, the CST's value held one constant fewer. `*mut T`
+            // and `&'a mut T` keep `mut` as a modifier and are not touched.
+            let alone = |at: usize| {
+                let before = at.checked_sub(1).map(|prev| self.text_string(kids[prev]));
+                let after = kids.get(at + 1).map(|&next| self.text_string(next));
+                before.as_deref().is_none_or(|text| matches!(text, "," | "(" | "[" | "{"))
+                    && after.as_deref().is_none_or(|text| matches!(text, "," | ")" | "]" | "}"))
+            };
             if self.kind(node) == "match" {
                 parts.push("[\"n\",\"match\"]".to_string());
+            } else if self.kind(node) == "mut" && alone(start) {
+                parts.push("0".to_string());
             } else if !self.is_layout(node) {
                 parts.push(self.form(node));
             }
