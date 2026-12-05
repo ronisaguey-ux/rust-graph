@@ -170,6 +170,18 @@ impl<'a> Walker<'a> {
                 let value = format!("[\"m\",[{}]]", parts.join(","));
                 self.lexer_event(b'x', line, &[], &value, false);
             }
+            "objc_class_declaration" => {
+                let line = self.line(id);
+                let mut parts: Vec<String> = vec!["[\"n\",\"class\"]".to_string()];
+                for name in self.c_words_of(id) {
+                    let mut form = String::from("[\"n\",");
+                    push_string(&mut form, &name);
+                    form.push(']');
+                    parts.push(form);
+                }
+                let value = format!("[\"m\",[{}]]", parts.join(","));
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
             // `ShaderDesignerWindowController *windowController;` in an ivar
             // block is a declaration statement to the lexer.
             "ivar_declaration" => {
@@ -255,6 +267,25 @@ impl<'a> Walker<'a> {
             // `@property (nonatomic, strong) UILabel *label;`: the lexer reads
             // `property` as a call of that name, and the node was never read -
             // 155 one-loss files on the Objective-C corpus.
+            "objc_dynamic" => {
+                let names: Vec<String> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| self.kind(child) == "identifier")
+                    .map(|child| self.text_string(child))
+                    .collect();
+                if !names.is_empty() {
+                    let line = self.line(id);
+                    let mut parts = vec!["[\"n\",\"dynamic\"]".to_string()];
+                    for name in &names {
+                        let mut out = String::from("[\"n\",");
+                        push_string(&mut out, name);
+                        out.push(']');
+                        parts.push(out);
+                    }
+                    self.event(&format!("[\"x\",{line},[\"m\",[{}]]]", parts.join(",")));
+                }
+            }
             "objc_property_declaration" => {
                 let line = self.line(id);
                 let index = self.push_call("property".to_string(), line);
@@ -528,9 +559,9 @@ impl<'a> Walker<'a> {
             // `return (void *)a_cas((volatile int *)p, (int)t, (int)s);`: the
             // call sits behind a cast and nothing descended into that node, so
             // every cast-receiver call in musl lost its call (3 shapes, 8 rows).
-            // A C99 compound literal `(long[]){CLAMP(s), ns}` is the same
-            // shape: its initializer holds calls the node itself never read.
-            "cast_expression" | "user_cast_expression" | "compound_literal" => {
+            // C++ `static_cast<T>(f(x))` is a `named_cast` in this grammar, and
+            // `return static_cast<T>(f(x));` lost `f` the same way (swap header).
+            "cast_expression" | "user_cast_expression" | "named_cast" | "compound_literal" => {
                 let mut calls = Vec::new();
                 self.c_calls_in_pub(id, &mut calls);
                 for call in calls {
@@ -1142,22 +1173,28 @@ impl<'a> Walker<'a> {
         // went missing (2 files of the C corpus).
         if !matches!(
             self.kind(id),
-            "cast_expression" | "user_cast_expression" | "compound_literal_expression" | "named_cast"
+            "cast_expression"
+                | "user_cast_expression"
+                | "compound_literal_expression"
+                | "compound_literal"
+                | "named_cast"
         ) {
             return None;
         }
         let children = self.children(id);
-        let ty = children
-            .iter()
-            .copied()
-            .find(|&child| matches!(self.kind(child), "cast_type" | "user_cast_head" | "named_cast_head"))?;
+        let ty = children.iter().copied().find(|&child| {
+            matches!(
+                self.kind(child),
+                "cast_type" | "user_cast_head" | "compound_head" | "named_cast_head"
+            )
+        })?;
         let operand = children
             .iter()
             .copied()
             .rev()
             .find(|&child| !self.is_layout(child) && child != ty)?;
         let words = self.c_words_of(ty);
-        if words.is_empty() {
+        if words.is_empty() && self.kind(id) != "compound_literal" {
             return None;
         }
         let name_form = |text: &str| {
@@ -1166,7 +1203,9 @@ impl<'a> Walker<'a> {
             out.push(']');
             out
         };
-        let ty_form = if words.len() == 1 {
+        let ty_form = if words.is_empty() {
+            "0".to_string()
+        } else if words.len() == 1 {
             name_form(&words[0])
         } else {
             let parts: Vec<String> = words.iter().map(|word| name_form(word)).collect();
@@ -1832,13 +1871,42 @@ impl<'a> Walker<'a> {
             // would write are not part of the value the lexer reads.
             pointer_lines.push(line);
         }
+        // `LIST_HEAD(, syn_cache) t_sc;` and `SLIST_HEAD(packet_tags, m_tag) tags;`:
+        // BSD queue / tree head macros inside a struct body carry a comma in the
+        // macro argument list, which cannot parse as a parenthesised declarator,
+        // so the grammar leaves a bare `macro_field` and recovers the rest. The
+        // one-pass reader writes `m:[c(0;[args...]), n:field]`.
+        let mut macro_typed_lines: Vec<u32> = Vec::new();
+        for line in self.line(body)..=self.end_line(body) {
+            if pointer_lines.contains(&line) {
+                continue;
+            }
+            let Some(raw) = self.line_text(line) else { continue };
+            if let Some((macro_name, arg_names, field_name)) = parse_c_macro_typed_field(&raw) {
+                let index = self.push_call(macro_name, line);
+                let mut args = Vec::with_capacity(arg_names.len());
+                for arg in arg_names {
+                    let mut form = String::from("[\"n\",");
+                    push_string(&mut form, &arg);
+                    form.push(']');
+                    args.push(form);
+                }
+                let mut field_form = String::from("[\"n\",");
+                push_string(&mut field_form, &field_name);
+                field_form.push(']');
+                let value = format!("[\"m\",[[\"c\",{index},0,[{}]],{field_form}]]", args.join(","));
+                self.lexer_event(b'x', line, &[], &value, false);
+                pointer_lines.push(line);
+                macro_typed_lines.push(line);
+            }
+        }
         let mut by_line: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
             // `BIT(persist);` in a struct body: a member the lexer reads as a
             // call, because a macro member is a call to anyone reading tokens.
             // 48 files of the C++ corpus are curl's bit fields alone.
-            if self.kind(node) == "call_expression" {
+            if self.kind(node) == "call_expression" && !macro_typed_lines.contains(&self.line(node)) {
                 if let Some(callee) = self.children(node).first().copied() {
                     let path = self.path_of(callee);
                     if !path.is_empty() {
@@ -1994,7 +2062,7 @@ impl<'a> Walker<'a> {
         while let Some(node) = stack.pop() {
             if matches!(
                 self.kind(node),
-                "string" | "char_literal" | "parenthesized_expression" | "initializer_list"
+                "string" | "char_literal" | "parenthesized_expression" | "initializer_list" | "compound_literal"
             ) {
                 return true;
             }
@@ -2126,7 +2194,11 @@ impl<'a> Walker<'a> {
         let kids: Vec<u32> = self
             .children(id)
             .into_iter()
-            .filter(|&child| !self.is_layout(child))
+            .filter(|&child| {
+                !self.is_layout(child)
+                    || (self.colon_follows(child)
+                        && self.text_string(child).bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
+            })
             .collect();
         let (&receiver, selector_parts) = kids.split_first()?;
         // `[[Greeter alloc] initWithName:@"world"]`: a receiver that is itself
@@ -2152,7 +2224,7 @@ impl<'a> Walker<'a> {
             // A name with a `:` after it is a keyword part of the selector
             // (`insertObject:`); every other node is an argument of the part
             // before it.
-            if self.kind(kid) == "identifier" && self.colon_follows(kid) {
+            if self.children(kid).is_empty() && self.colon_follows(kid) {
                 selector.push_str(&self.text_string(kid));
                 selector.push(':');
             } else if selector.is_empty() {
@@ -2289,6 +2361,145 @@ fn leading_word(text: &str) -> Option<&str> {
     }
 }
 
+fn is_c_ident(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    let Some(first) = bytes.next() else { return false };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_c_field_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if"
+            | "for"
+            | "while"
+            | "switch"
+            | "return"
+            | "sizeof"
+            | "typeof"
+            | "__typeof__"
+            | "__typeof"
+            | "_Alignas"
+            | "alignas"
+            | "_Atomic"
+            | "__attribute__"
+            | "__attribute"
+            | "__declspec"
+            | "__aligned"
+            | "_Static_assert"
+            | "static_assert"
+            | "int"
+            | "char"
+            | "void"
+            | "long"
+            | "short"
+            | "unsigned"
+            | "signed"
+            | "float"
+            | "double"
+            | "struct"
+            | "union"
+            | "enum"
+            | "const"
+            | "volatile"
+            | "static"
+            | "extern"
+    )
+}
+
+/// Parses `MACRO([arg], arg2, ...) [*]* field([size])?;` on a single struct
+/// member line when the macro argument list carries at least one comma.
+fn parse_c_macro_typed_field(raw: &str) -> Option<(String, Vec<String>, String)> {
+    if raw.len() > 512 || !raw.contains('(') || !raw.contains(',') || !raw.contains(';') {
+        return None;
+    }
+    let mut clean = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            clean.push_str(&raw[seg_start..i]);
+            seg_start = bytes.len();
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            clean.push_str(&raw[seg_start..i]);
+            let rest = &raw[i + 2..];
+            let Some(end) = rest.find("*/") else {
+                seg_start = bytes.len();
+                break;
+            };
+            clean.push(' ');
+            i += 2 + end + 2;
+            seg_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        clean.push_str(&raw[seg_start..]);
+    }
+    let trimmed = clean.trim();
+    let body = trimmed.strip_suffix(';')?.trim();
+    let lp = body.find('(')?;
+    let macro_name = body[..lp].trim();
+    if !is_c_ident(macro_name) || is_c_field_keyword(macro_name) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut rp = None;
+    for (off, ch) in body[lp..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    rp = Some(lp + off);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let rp = rp?;
+    let args_str = &body[lp + 1..rp];
+    if !args_str.contains(',') {
+        return None;
+    }
+    let mut rest = body[rp + 1..].trim_start();
+    while let Some(after_star) = rest.strip_prefix('*') {
+        rest = after_star.trim_start();
+    }
+    let field_name = if let Some(lb) = rest.find('[') {
+        if !rest.ends_with(']') {
+            return None;
+        }
+        rest[..lb].trim()
+    } else {
+        rest
+    };
+    if !is_c_ident(field_name) || is_c_field_keyword(field_name) {
+        return None;
+    }
+    let mut args = Vec::new();
+    for part in args_str.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !is_c_ident(part) || is_c_field_keyword(part) {
+            return None;
+        }
+        args.push(part.to_string());
+    }
+    if args.is_empty() {
+        return None;
+    }
+    Some((macro_name.to_string(), args, field_name.to_string()))
+}
+
 #[cfg(test)]
 mod designated_initializer_tests {
     use super::*;
@@ -2418,6 +2629,39 @@ mod designated_initializer_tests {
         let events = module_events("extern hidden FILE *volatile __stdin_used;\n");
         assert!(
             events.contains("[\"m\",[[\"n\",\"hidden\"],[\"n\",\"FILE\"],[\"n\",\"__stdin_used\"]]]"),
+            "{events}"
+        );
+    }
+
+    #[test]
+    fn a_compound_literal_keeps_its_head_and_elements() {
+        let source = "int f(long s, long ns) {\n\treturn g(((long long[]){s, ns}), ((syscall_arg_t[]){0, _NSIG / 8}));\n}\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::C).expect("a C tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::C);
+        let events = facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "f")
+            .map(|symbol| symbol.events.clone())
+            .unwrap_or_default();
+        assert!(events.contains("[\"m\",[0,[\"m\",[[\"n\",\"s\"],[\"n\",\"ns\"]]]]]"), "{events}");
+        assert!(events.contains("[\"m\",[[\"n\",\"syscall_arg_t\"],[\"m\",[0,[\"n\",\"_NSIG\"]]]]]"), "{events}");
+    }
+
+    #[test]
+    fn a_bsd_queue_macro_member_keeps_its_call_and_field_name() {
+        let source = "struct tcpcb {\n\tLIST_HEAD(, syn_cache) t_sc;\n\tSLIST_HEAD(packet_tags, m_tag) tags;\n\tLIST_HEAD(, scsipi_periph) chan_periphtab[16];\n};\n";
+        let events = module_events(source);
+        assert!(
+            events.contains("[\"m\",[[\"c\",0,0,[[\"n\",\"syn_cache\"]]],[\"n\",\"t_sc\"]]]"),
+            "{events}"
+        );
+        assert!(
+            events.contains("[\"m\",[[\"c\",1,0,[[\"n\",\"packet_tags\"],[\"n\",\"m_tag\"]]],[\"n\",\"tags\"]]]"),
+            "{events}"
+        );
+        assert!(
+            events.contains("[\"m\",[[\"c\",2,0,[[\"n\",\"scsipi_periph\"]]],[\"n\",\"chan_periphtab\"]]]"),
             "{events}"
         );
     }
