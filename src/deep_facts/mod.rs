@@ -40958,3 +40958,323 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn bases(&self, id: u32) -> Vec<String> {
         let mut out = Vec::new();
+        // Java writes the superclass and the interfaces in two clauses, so every
+        // heritage child is read, not only the first.
+        let heritage: Vec<u32> = self
+            .children(id)
+            .into_iter()
+            .filter(|&child| {
+                matches!(
+                    self.kind(child),
+                    "argument_list" | "class_heritage" | "implements_clause" | "superclass" | "super_interfaces"
+                        | "extends_interfaces"
+                )
+            })
+            .collect();
+        if heritage.is_empty() {
+            return out;
+        }
+        // Source order: the stack pops the last pushed first.
+        let mut walk: Vec<u32> = heritage.into_iter().rev().collect();
+        while let Some(node) = walk.pop() {
+            for child in self.children(node) {
+                match self.kind(child) {
+                    "identifier" | "type_identifier" => out.push(self.text_string(child)),
+                    "attribute" | "member_expression" | "nested_type_identifier" => {
+                        if let Some(last) = self.last_name(child) {
+                            out.push(last);
+                        }
+                    }
+                    "(" | ")" | "," | ":" | "extends" | "implements" | "with" | "argument_list" | "class_heritage"
+                    | "implements_clause" | "type_arguments" => walk.push(child),
+                    _ => walk.push(child),
+                }
+            }
+        }
+        out
+    }
+
+    /// The leftmost identifier under a node: for a generic type that is the
+    /// constructor, which is the name the type goes by — `JsonString<LogEntry>`
+    /// is `JsonString`, not the argument inside the angle brackets.
+    pub(crate) fn first_name(&self, id: u32) -> Option<String> {
+        let mut walk = vec![id];
+        while let Some(node) = walk.pop() {
+            let kind = self.kind(node);
+            if matches!(kind, "identifier" | "property_identifier" | "type_identifier") {
+                return Some(self.text_string(node));
+            }
+            let mut kids = Vec::new();
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                kids.push(child);
+                child = self.node(child).next_sibling;
+            }
+            for &child in kids.iter().rev() {
+                walk.push(child);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn last_name(&self, id: u32) -> Option<String> {
+        let mut last = None;
+        let mut walk = vec![id];
+        while let Some(node) = walk.pop() {
+            let kind = self.kind(node);
+            if matches!(kind, "identifier" | "property_identifier" | "type_identifier") {
+                last = Some(self.text_string(node));
+            }
+            // Depth-first in source order, so the last name assigned is the
+            // rightmost one: `func.placeholder` is `placeholder`. Pushing the
+            // children left to right popped them right to left and left the
+            // caller with `func`.
+            let mut kids = Vec::new();
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                kids.push(child);
+                child = self.node(child).next_sibling;
+            }
+            for &child in kids.iter().rev() {
+                walk.push(child);
+            }
+        }
+        last
+    }
+
+    /// `def f(a, b=1, *c)`, `function f(a, {b}, ...c)`, `(a, b) => {}`,
+    /// `func f(id int)`, `Item find(int id)`.
+    pub(crate) fn params(&self, def: u32, list: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        let list_kind = self.kind(list);
+        // JS class heritage shares the slot but is not a parameter list.
+        if list_kind == "class_heritage" {
+            return out;
+        }
+        // Java and C-family declarations are `type name`, so the name is the
+        // last identifier of the parameter, not the first (which is the type).
+        let type_first = self.kinds.family == Family::Java;
+        for child in self.children(list) {
+            let kind = self.kind(child);
+            match kind {
+                "(" | ")" | "," | "[" | "]" | "{" | "}" | ":" => {}
+                "parameter" | "identifier" | "required_parameter" | "optional_parameter" | "rest_parameter"
+                | "typed_parameter" | "default_parameter" | "typed_default_parameter" | "list_splat_pattern"
+                | "dictionary_splat_pattern" => {
+                    if let Some(name) = self.parameter_name(child, type_first) {
+                        out.push(name);
+                    }
+                }
+                "object_pattern" | "array_pattern" => {
+                    out.extend(self.pattern_names(child));
+                }
+                _ => {
+                    if let Some(name) = self.parameter_name(child, type_first) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        let _ = def;
+        out
+    }
+
+    /// The value of one enum member as a flow form: a literal is `0`, and a
+    /// reference is its name - the same shapes the lexer writes.
+    pub(crate) fn enum_member_value(&mut self, id: u32) -> String {
+        if self.language.name == "csharp" {
+            let children = self.children(id);
+            if let Some(at) = children.iter().position(|&c| self.kind(c) == "=") {
+                if let Some(&val) = children[at + 1..].iter().find(|&&c| !self.is_layout(c)) {
+                    let f = self.form(val);
+                    return if f.is_empty() { "0".to_string() } else { f };
+                }
+            }
+            // Do not fall through to the member's own identifier when `=` has
+            // a constant RHS (`Binary = 0x00`) or no `=` at all.
+            return "0".to_string();
+        }
+        for child in self.children(id) {
+            let kind = self.kind(child);
+            if matches!(kind, "identifier") {
+                let text = self.text_string(child);
+                let mut form = String::from("[\"n\",");
+                push_string(&mut form, &text);
+                form.push(']');
+                return form;
+            }
+            if kind.contains("literal") || kind == "number" || kind == "integer" {
+                return "0".to_string();
+            }
+        }
+        "0".to_string()
+    }
+
+    pub(crate) fn first_identifier(&self, id: u32) -> Option<String> {
+        if matches!(self.kind(id), "identifier" | "property_identifier")
+            || self.kinds.soft.contains(&self.kind(id))
+        {
+            return Some(self.text_string(id));
+        }
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if let Some(name) = self.first_identifier(child) {
+                return Some(name);
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
+    }
+
+    /// The parameter's own name: the first identifier of a `name type` list
+    /// (Go) and the last of a `type name` one (Java, `List<Item> items`).
+    pub(crate) fn parameter_name(&self, id: u32, type_first: bool) -> Option<String> {
+        if !type_first {
+            return self.first_identifier(id);
+        }
+        let mut leaves = Vec::new();
+        self.collect_leaves(id, &mut leaves);
+        leaves
+            .into_iter()
+            .filter(|&leaf| matches!(self.kind(leaf), "identifier"))
+            .next_back()
+            .map(|leaf| self.text_string(leaf))
+    }
+
+}
+
+/// Append the items of a value to `out`, flattening nested merges: the
+/// one-pass lexer writes `i < n && j` as one flat merge, the tree nests one
+/// per operator.
+fn flat_merge(form: &str, out: &mut Vec<String>) {
+    let Some(inner) = form.strip_prefix("[\"m\",[").and_then(|s| s.strip_suffix("]]")) else {
+        out.push(form.to_string());
+        return;
+    };
+    let bytes = inner.as_bytes();
+    let (mut depth, mut start, mut quoted, mut escaped) = (0usize, 0usize, false, false);
+    for (at, &b) in bytes.iter().enumerate() {
+        if quoted {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => quoted = true,
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                flat_merge(&inner[start..at], out);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        flat_merge(&inner[start..], out);
+    }
+}
+
+/// Byte offset of the start of each line, so a node's line is a binary search.
+fn line_starts(src: &[u8]) -> Vec<u32> {
+    let mut out = vec![0u32];
+    for (index, byte) in src.iter().enumerate() {
+        if *byte == b'\n' {
+            out.push(index as u32 + 1);
+        }
+    }
+    out
+}
+
+impl<'a> Walker<'a> {
+    fn augment_crystal_r51(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let patch_or_emit_ev = |syms: &mut [Symbol], owner_idx: usize, lno: u32, target: &str, val_json: &str| {
+            let Some(sym) = syms.get_mut(owner_idx) else { return; };
+            let prefix = format!("[\"a\",{},[\"{}\"],", lno, target);
+            let new_ev = format!("{}{},0]", prefix, val_json);
+            if let Some(pos) = sym.events.find(&prefix) {
+                let eb = sym.events.as_bytes();
+                let (mut depth, mut in_s, mut end) = (0i32, false, pos);
+                while end < eb.len() {
+                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
+                    else if !in_s {
+                        if eb[end] == b'[' { depth += 1; }
+                        else if eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
+                    }
+                    end += 1;
+                }
+                if end > pos && depth == 0 {
+                    sym.events.replace_range(pos..end, &new_ev);
+                    return;
+                }
+            }
+            if !sym.events.is_empty() { sym.events.push(','); }
+            sym.events.push_str(&new_ev);
+        };
+        // A1: Crystal `def self.name : RetType` emitting return-type symbol kind 1
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.starts_with("def self.") {
+                if let Some(col) = tr.find(" : ") {
+                    let rty: String = tr[col + 3..].trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !rty.is_empty() && !self.facts.symbols.iter().any(|s| s.name == rty && s.line == lno && s.kind == 1) {
+                        self.facts.symbols.push(Symbol {
+                            key: rty.clone(), name: rty, owner: String::new(), kind: 1, line: lno, end_line: lno, ..Symbol::default()
+                        });
+                    }
+                }
+            }
+        }
+        // A2: Crystal `CONST = {` hash table with Char or String unicode values
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if let Some(eq) = tr.find(" = {") {
+                let lhs = tr[..eq].trim();
+                if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && idx + 1 < lines_v.len() {
+                    let next_l = lines_v[idx + 1];
+                    if next_l.contains("=> '") {
+                        patch_or_emit_ev(&mut self.facts.symbols, 0, lno, lhs, "[\"n\",\"Char\"]");
+                    } else if next_l.contains("=> \"") {
+                        patch_or_emit_ev(&mut self.facts.symbols, 0, lno, lhs, "[\"n\",\"String\"]");
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_lua_r34(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let is_lua_kw = |w: &str| -> bool {
+            matches!(
+                w,
+                "and" | "break" | "do" | "else" | "elseif" | "end" | "for"
+                    | "function" | "goto" | "if" | "in" | "local" | "not" | "or"
+                    | "repeat" | "return" | "then" | "until" | "while" | "global"
+            )
+        };
+        let strip_lua_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+                    return s[..i].to_string();
+                }
