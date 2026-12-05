@@ -619,8 +619,8 @@ impl<'a> Walker<'a> {
                 _ => {}
             }
             let bytes = text.as_bytes();
-            if bytes.first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
-                && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            if bytes.first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte == b'$')
+                && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$')
             {
                 if let Some(last) = parts.last_mut() {
                     last.push(text);
@@ -793,6 +793,19 @@ impl<'a> Walker<'a> {
                                 let val = rhs.map(|n| self.form(n)).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".to_string());
                                 self.lexer_event(b'a', fline, &[name], &val, false);
                             }
+                        }
+                    }
+                }
+                // `for (i = beg; i < end; i++)`: an init that assigns a variable
+                // declared before the loop is an assignment, and the lexer files
+                // it as one. Only a declarator was read, so every such loop lost
+                // its init (jdk PriorityQueue/PriorityBlockingQueue bulkRemove).
+                if !found_decl {
+                    for fc in self.children(child) {
+                        match self.kind(fc) {
+                            ";" => break,
+                            "assignment_expression" => self.for_init(fc),
+                            _ => {}
                         }
                     }
                 }

@@ -94,6 +94,26 @@ fn operators_nest_by_precedence() {
 }
 
 #[test]
+fn a_unary_operator_at_a_statement_start_takes_a_function() {
+    // Only a statement's first token may not be `function`, `class` or `{`:
+    // the UMD/minified `!function () { ... }();` was three error nodes.
+    let cases = [
+        ("!function () {}()", "(unary_expression (call_expression (function_expression function (formal_parameters) (statement_block)) (arguments)))"),
+        ("void function () {}()", "(unary_expression void (call_expression (function_expression function (formal_parameters) (statement_block)) (arguments)))"),
+        ("+function () {}", "(unary_expression (function_expression function (formal_parameters) (statement_block)))"),
+        ("!a + b", "(binary_expression (unary_expression identifier) identifier)"),
+        ("!a.b()", "(unary_expression (call_expression (member_expression identifier identifier) (arguments)))"),
+        ("typeof a === b", "(binary_expression (unary_expression typeof identifier) identifier)"),
+    ];
+    for language in [&JAVASCRIPT, &TYPESCRIPT, &TSX] {
+        for (src, want) in cases {
+            assert_eq!(expression(src, language), want, "{src:?}");
+        }
+        assert!(clean("!class {};", language));
+    }
+}
+
+#[test]
 fn typescript_tells_generics_from_comparisons() {
     let cases = [
         ("f<T>(x)", "(call_expression identifier (type_arguments identifier) (arguments identifier))"),
