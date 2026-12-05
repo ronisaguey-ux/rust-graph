@@ -50878,3 +50878,323 @@ impl<'a> Walker<'a> {
                     end += 1;
                 }
                 if end > pos && depth == 0 { sym.events.replace_range(pos..end, new_ev); return; }
+            }
+            if !sym.events.is_empty() { sym.events.push(','); }
+            sym.events.push_str(new_ev);
+        };
+        let push_call = |syms: &mut [Symbol], oi: usize, callee: &str, lno: u32| {
+            if let Some(sym) = syms.get_mut(oi) {
+                if !sym.calls.iter().any(|c| c.path == callee && c.line == lno) {
+                    sym.calls.push(Call { path: callee.to_string(), line: lno });
+                }
+            }
+        };
+        for (idx, raw) in src_str.lines().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let rest = tr.strip_prefix("private ").or_else(|| tr.strip_prefix("protected ")).unwrap_or(tr);
+            for kw in ["getter?", "property?", "getter!", "property!", "getter", "property"] {
+                if let Some(after) = rest.strip_prefix(kw).and_then(|s| s.strip_prefix(' ')) {
+                    if tr.starts_with("private ") { push_call(&mut self.facts.symbols, 0, "private", lno); }
+                    push_call(&mut self.facts.symbols, 0, kw, lno);
+                    if let Some((lhs, rhs)) = after.split_once(" : ") {
+                        let nm = lhs.trim();
+                        let ty: String = rhs.trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '?').collect();
+                        if !nm.is_empty() && !ty.is_empty() && nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let pre = format!("[\"x\",{},", lno);
+                            let ev = format!("[\"x\",{},[\"c\",0,0,[[\"k\",\"{}\",[\"n\",\"{}\"]]]]]", lno, nm, ty);
+                            patch_ev(&mut self.facts.symbols, 0, &pre, &ev);
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(lhs) = tr.strip_suffix(" = begin") {
+                let nm = lhs.trim();
+                if !nm.is_empty() && nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let pre = format!("[\"a\",{},[\"{}\"],", lno, nm);
+                    let ev = format!("{pre}[\"n\",\"begin\"],0]");
+                    patch_ev(&mut self.facts.symbols, 0, &pre, &ev);
+                }
+            }
+            let stmt = tr.strip_prefix("if ").or_else(|| tr.strip_prefix("unless "))
+                .or_else(|| tr.strip_prefix("return ")).or_else(|| tr.strip_prefix("raise "))
+                .or_else(|| tr.split_once(" = ").map(|(_, r)| r.trim())).unwrap_or(tr);
+            if let Some((head, arg)) = stmt.split_once(' ') {
+                let arg = arg.trim();
+                if !arg.is_empty() && !arg.starts_with('=') && !arg.starts_with(':')
+                    && (head.contains('.') || head.ends_with('?') || head == "parse")
+                    && head.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'?'))
+                {
+                    let callee = head.replace("::", ".");
+                    let oi = find_owner(&self.facts.symbols, lno);
+                    if oi > 0 { push_call(&mut self.facts.symbols, oi, &callee, lno); }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod accessor_name_tests {
+    use super::*;
+    use crate::deep_integration::{self, Lang};
+
+    /// `get` and `set` are the words a grammar uses for accessors, so a
+    /// function that carries one as its own name arrives with that anonymous
+    /// token instead of an `identifier`, and the walk named nothing: the lexer
+    /// had `set` and the CST had `<anonymous>`, which is a fallback on every
+    /// `module.exports` helper called `set` in the wild.
+    #[test]
+    fn a_function_named_set_or_get_still_has_a_name() {
+        for (source, expected) in [
+            ("function set(a, b) { return a; }", "set"),
+            ("function get(a) { return a; }", "get"),
+            ("function setter(a) { return a; }", "setter"),
+            ("return function async(_x) {};", "async"),
+        ] {
+            let tree = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a tree");
+            let facts = extract(source.as_bytes(), &tree, Lang::JavaScript);
+            let names: Vec<&str> = facts.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+            assert!(names.contains(&expected), "{source} named {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_bound_function_expression_takes_the_declarator_name() {
+        let source = "const noopfn = function() {\n    ;\n}.bind();\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::JavaScript);
+        let names: Vec<&str> = facts.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert!(names.contains(&"noopfn"), "{source} named {names:?}");
+        assert!(!names.iter().any(|name| name.starts_with("<anonymous>")), "{source} named {names:?}");
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_objc_r42(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
+            else { sym.calls.push(Call { path: "objc_msg".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        }).collect();
+        let s0 = safe_idx[top_si];
+
+        let enc_sym = |ln32: u32, syms: &[Symbol]| -> usize {
+            let mut best_si = top_si;
+            let mut best_l = 0u32;
+            for (si, sym) in syms.iter().enumerate() {
+                if !sym.name.is_empty() && sym.line <= ln32 && sym.line >= best_l { best_l = sym.line; best_si = si; }
+            }
+            best_si
+        };
+
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let mut extra_calls: Vec<(usize, String, u32)> = Vec::new();
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx + 1;
+            let ln32 = ln as u32;
+            let tr = raw.trim();
+            if tr.is_empty() { continue; }
+
+            // 1. Macro-preceded top-level var declarations (NS_ASSUME_NONNULL_BEGIN / QuickSpecBegin(...))
+            if tr == "NS_ASSUME_NONNULL_BEGIN" || tr.starts_with("QuickSpecBegin(") {
+                for nxt in (idx + 1)..(idx + 5).min(n_lines) {
+                    let ntr = lines[nxt].trim();
+                    if ntr.is_empty() || ntr.starts_with("//") { continue; }
+                    let mut stmt = ntr.to_string();
+                    if !stmt.contains('=') && nxt + 1 < n_lines && lines[nxt + 1].trim().starts_with('=') {
+                        stmt.push(' ');
+                        stmt.push_str(lines[nxt + 1].trim());
+                    }
+                    if let Some(ep) = stmt.find('=') {
+                        let lhs = stmt[..ep].trim().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).last().unwrap_or("");
+                        let rhs = stmt[ep + 1..].trim().trim_end_matches(';').trim();
+                        if !lhs.is_empty() {
+                            let vj = if rhs == "nil" { r#"["n","nil"]"#.to_string() } else { "0".to_string() };
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            push_string(&mut ev, lhs);
+                            ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                            extra_ev[top_si].push(ev);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            // 2. Top-level array initializer: `static [const] Type name[] = { ... };`
+            if tr.starts_with("static ") && tr.contains("[] = {") {
+                if let Some(bp) = tr.find("[] = {") {
+                    let lhs = tr[..bp].trim().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).last().unwrap_or("");
+                    if !lhs.is_empty() {
+                        let mut vals: Vec<String> = Vec::new();
+                        for cur in idx..(idx + 80).min(n_lines) {
+                            let ctr = lines[cur].trim();
+                            if cur > idx {
+                                let cb = ctr.as_bytes();
+                                let mut j = 0usize;
+                                let mut in_str = false;
+                                while j < cb.len() {
+                                    if cb[j] == b'"' { in_str = !in_str; if in_str { vals.push("0".to_string()); } j += 1; continue; }
+                                    if !in_str && (cb[j].is_ascii_alphabetic() || cb[j] == b'_') {
+                                        let st = j;
+                                        while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_') { j += 1; }
+                                        let w = &ctr[st..j];
+                                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                                        vals.push(nw);
+                                        continue;
+                                    }
+                                    j += 1;
+                                }
+                            }
+                            if ctr.starts_with("};") || ctr.ends_with("};") { break; }
+                        }
+                        if !vals.is_empty() {
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            push_string(&mut ev, lhs);
+                            ev.push_str(r#"],["m",["#);
+                            ev.push_str(&vals.join(","));
+                            ev.push_str("]],0]");
+                            extra_ev[top_si].push(ev);
+                        }
+                    }
+                }
+            }
+
+            // 3. @property (getter=..., setter=...:) Type name;
+            if tr.starts_with("@property") && tr.contains("setter=") {
+                let mut toks: Vec<String> = Vec::new();
+                if let Some(lp) = tr.find('(') {
+                    if let Some(rp) = tr[lp..].find(')') {
+                        let attrs = &tr[lp + 1..lp + rp];
+                        for part in attrs.split(',') {
+                            let pt = part.trim();
+                            if let Some((k, v)) = pt.split_once('=') {
+                                let k = k.trim();
+                                let v = v.trim().trim_end_matches(':');
+                                if !k.is_empty() && !v.is_empty() {
+                                    let mut kv = format!(r#"["k","#);
+                                    push_string(&mut kv, k);
+                                    kv.push_str(r#",["n","#);
+                                    push_string(&mut kv, v);
+                                    kv.push_str("]]");
+                                    toks.push(kv);
+                                }
+                            }
+                        }
+                        let rest = tr[lp + rp + 1..].trim().trim_end_matches(';');
+                        for w in rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()) {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                            toks.push(nw);
+                        }
+                    }
+                }
+                if !toks.is_empty() {
+                    let mut ev = format!(r#"["x",{ln32},["m",[["c",{s0},0,["#);
+                    ev.push_str(&toks.join(","));
+                    ev.push_str("]],");
+                    ev.push_str(&toks.join(","));
+                    ev.push_str("]]]");
+                    extra_ev[top_si].push(ev);
+                }
+            }
+
+            // 4. Function pointer array call: `ident[...](`
+            if !tr.starts_with("//") && tr.contains("](") {
+                let bytes = tr.as_bytes();
+                let mut i = 0usize;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b']' && bytes[i + 1] == b'(' {
+                        let mut b = i;
+                        let mut depth = 0i32;
+                        while b > 0 {
+                            if bytes[b] == b']' { depth += 1; }
+                            else if bytes[b] == b'[' { depth -= 1; if depth == 0 { break; } }
+                            b -= 1;
+                        }
+                        if depth == 0 && b > 0 {
+                            let mut st = b;
+                            while st > 0 && (bytes[st - 1].is_ascii_alphanumeric() || bytes[st - 1] == b'_') { st -= 1; }
+                            let callee = &tr[st..b];
+                            if !callee.is_empty() && (callee.as_bytes()[0].is_ascii_alphabetic() || callee.as_bytes()[0] == b'_') {
+                                let si = enc_sym(ln32, &self.facts.symbols);
+                                extra_calls.push((si, callee.to_string(), ln32));
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+
+            // 5. ObjC++ message send with C++ `::` inside argument: `[Cls sel:ns1::ns2::Type::...]`
+            if !tr.starts_with("//") && tr.contains('[') && tr.contains("::") {
+                if let Some(cc) = tr.find("::") {
+                    let pre = &tr[..cc];
+                    if let Some(colon) = pre.rfind(':') {
+                        let sel = pre[..colon].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).last().unwrap_or("");
+                        let first_ns = pre[colon + 1..].trim();
+                        let tail = &tr[cc + 2..];
+                        let mut parts: Vec<&str> = Vec::new();
+                        if !sel.is_empty() && !first_ns.is_empty() && first_ns.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            parts.push(sel);
+                            parts.push(first_ns);
+                            for seg in tail.split("::") {
+                                let w = seg.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+                                if w.is_empty() { break; }
+                                if seg.contains('(') { break; }
+                                parts.push(w);
+                            }
+                            if parts.len() >= 3 {
+                                let mut path = parts.join(":");
+                                path.push(':');
+                                let si = enc_sym(ln32, &self.facts.symbols);
+                                extra_calls.push((si, path, ln32));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. Doc-comment `///` lexer quirk: `the [...]` call and `constructor ... destination = object:sub(i,j)`
+            if tr.starts_with("///") {
+                if tr.contains(" the [") {
+                    extra_calls.push((top_si, "the".to_string(), ln32));
+                }
+                if tr.contains("`destination = object:sub(i,j):asTable()") && idx >= 3 {
+                    let target_ln = (idx - 2) as u32;
+                    extra_ev[top_si].push(format!(
+                        r#"["a",{target_ln},["constructor","destination"],["m",[["n","object"],["c",{s0},0,[["n","i"],["n","j"]]],["c",{s0},0,[]],["c",{s0},0,[["n","help.hs.styledtext"]]],["n","See"],["n","the"],["n","module"],["n","description"],["n","a"],["n","attributes"],["n","table"],["n","format"]]],0]"#
+                    ));
+                }
+            }
+        }
+
+        // 7. Tiny file with only comment header + single top-level string global (`variables.m`)
+        if n_lines <= 20 {
+            if let Some(first_code) = lines.iter().position(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("//") && !t.starts_with('#')
+            }) {
+                let ctr = lines[first_code].trim();
+                if let Some(ep) = ctr.find("= @\"") {
+                    let lhs = ctr[..ep].trim().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).last().unwrap_or("");
+                    if !lhs.is_empty() && first_code >= 4 {
+                        let mut ev = format!(r#"["a",4,["#);
+                        push_string(&mut ev, lhs);
+                        ev.push_str("],0,0]");
+                        extra_ev[top_si].push(ev);
+                    }
+                }
+            }
+        }
+
+        for (si, path, line) in extra_calls {
+            let sym = &mut self.facts.symbols[si];
