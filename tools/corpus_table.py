@@ -25,6 +25,7 @@ import collections
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -152,6 +153,12 @@ def render_local(local, notes) -> str:
     return "\n".join(lines)
 
 
+def undated(text: str) -> str:
+    """The document without its generation date, which `--check` must not compare:
+    the numbers are the claim, and a table is not stale because a day has passed."""
+    return re.sub(r"\(generated \d{4}-\d{2}-\d{2}\)", "(generated)", text, count=1)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="compare against the document, do not write")
@@ -181,7 +188,7 @@ def main(argv: list[str]) -> int:
         text = render_wide(table, reasons, files, notes) + "\n\n" + render_local(local, local_notes) + "\n"
 
     if args.check:
-        if not DOC.exists() or DOC.read_text() != text:
+        if not DOC.exists() or undated(DOC.read_text()) != undated(text):
             print(f"corpus_table: {DOC} is stale; run tools/corpus_table.py", file=sys.stderr)
             return 1
         print(f"corpus_table: {DOC} matches the corpora")
