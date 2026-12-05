@@ -12158,3 +12158,323 @@ fn dotted_piece(text: &str) -> bool {
             0 => None,
             1 => Some(parts.remove(0)),
             _ => Some(format!("[\"m\",[{}]]", parts.join(","))),
+        }
+    }
+
+    pub(crate) fn path_of(&self, id: u32) -> String {
+        if let Some(name) = self.soft_name(id) {
+            return name;
+        }
+        if self.is_rust() {
+            if let Some(path) = self.rust_path(id) {
+                return path;
+            }
+        }
+        match self.kind(id) {
+            "identifier" | "property_identifier" | "private_property_identifier" | "type_identifier"
+            | "shorthand_property_identifier" | "this" | "super"
+            | "constant" | "name" | "variable_name" | "self" | "parent" | "instance_variable" | "class_variable" | "global_variable" => {
+                let text = self.text_string(id);
+                if text == "this" || text == "$this" {
+                    "self".to_string()
+                } else if self.facts.tag == "PHP" && text.starts_with('$') && text.len() > 1 {
+                    text[1..].to_string()
+                } else if matches!(self.facts.tag.as_str(), "RB" | "CR") && (text.starts_with('@') || text.starts_with('$') || text.starts_with("::")) {
+                    text.trim_start_matches("::").trim_start_matches('@').trim_start_matches('$').to_string()
+                } else if self.language.name == "csharp" && text.starts_with('@') && text.len() > 1 {
+                    text[1..].to_string()
+                } else if self.facts.tag == "PAS" {
+                    text.to_ascii_lowercase()
+                } else {
+                    text.trim_start_matches('#').to_string()
+                }
+            }
+            "labeled_this" if self.is_kotlin() => "self".to_string(),
+            "quoted_atom" if self.facts.tag == "ERL" => {
+                self.text_string(id).trim_matches('\'').to_string()
+            }
+            "macro_reference" if self.facts.tag == "ERL" => {
+                self.text_string(id).trim_start_matches('?').to_string()
+            }
+            // `JObject.Parse`: the C# grammar spells a member access with two
+            // name leaves, and read as a leaf the whole receiver vanished -
+            // every call through a type in the corpus lost its dotted name.
+            // `_reader?.Close()` - the null-conditional member access names the
+            // same path as a plain one.
+            // Swift's `a?.f()` is an `optional_chaining_expression`; read through
+            // the default arm the call lost its name and was written as `""`.
+            "attribute" | "member_expression" | "member_access" | "null_aware_member" | "conditional_member_access"
+            | "member" | "safe_member" | "scope" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression"
+            // Scala spells `x.y` as `select`; without it a dotted call callee
+            // path was empty, so every `a.b(c)` call lost its name.
+            | "select"
+            // Kotlin spells `x.y` as `navigation_expression`. Read through the
+            // default arm it named only its first leaf, so `DeprecationLevel.ERROR`
+            // in a value formed as `DeprecationLevel`.
+            | "navigation_expression"
+            | "optional_chaining_expression"
+            | "qualified_type"
+            | "field_expression" if self.kind(id) != "field_expression" || self.facts.tag == "NIM" => {
+                let children = self.children(id);
+                let mut name = self.member_name(id);
+                if self.facts.tag == "PAS" {
+                    name.make_ascii_lowercase();
+                }
+                let base = children.first().map(|&child| self.path_of(child)).unwrap_or_default();
+                if base.is_empty() {
+                    format!(".{name}")
+                } else {
+                    format!("{base}.{name}")
+                }
+            }
+            "index" if matches!(self.facts.tag.as_str(), "PAS" | "LUA") => {
+                self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default()
+            }
+            // `.macOS("10.10")` — an implicit member: the name is the member,
+            // with no receiver. Read as a leaf the call lost its name entirely.
+            "implicit_member_expression" => self.leaf_name(id).unwrap_or_default(),
+            // `std::chrono::steady_clock::now()`: a C++ qualified name is its
+            // scopes joined by dots, as the lexer records it. Read through the
+            // default arm the call had no name at all.
+            "qualified_identifier" | "qualified_expression" if self.language.name == "cpp" => {
+                self.text_string(id).split_whitespace().collect::<String>().replace("::", ".").trim_start_matches('.').to_string()
+            }
+            "meta_property" => self.text_string(id).chars().filter(|ch| !ch.is_whitespace()).collect(),
+            // `MainKtsScript::class.java`: a class literal as a navigation
+            // receiver names `<base>.class`, not empty.
+            "class_literal" if self.is_kotlin() => {
+                let base = self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default();
+                if base.is_empty() {
+                    String::new()
+                } else {
+                    format!("{base}.class")
+                }
+            }
+            // A subscript is transparent in a path: `elements[i].innerHTML`
+            // names `elements.innerHTML`, and `x[0].y` names `x.y`. Rust spells
+            // it `index_expression` and C# spells it `element_access`, and
+            // reading it as a leaf dropped the receiver of every indexed
+            // assignment target and subscripted value.
+            "subscript" | "subscript_expression" | "index_expression" | "element_access" => {
+                let base = self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default();
+                base
+            }
+            // `AbstractList<String>()` in a supertype constructor: the path of
+            // a generic type is its base type's path without type arguments.
+            // Swift's `Endpoint<Item>(...)` is a `generic_specialization` callee;
+            // unnamed, the CST dropped the call's arguments from the value.
+            "generic_type" | "generic_specialization" => self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default(),
+            "parenthesized_expression" | "try_expression" | "await_expression" => {
+                // `(a, b)[i]`: parens around a comma list hold a value, not a
+                // name. Reading the first item as a path dropped the rest of the
+                // tuple, so traceback's `(self.filename, self.lineno, ...)[0]`
+                // and imaplib's `(time.timezone, time.altzone)[dst]` formed as
+                // the first name alone.
+                if self.kind(id) == "parenthesized_expression"
+                    && self.children(id).into_iter().filter(|&child| !self.is_layout(child)).count() > 1
+                {
+                    return String::new();
+                }
+                self.expression_child(id).map(|child| self.path_of(child)).unwrap_or_default()
+            }
+            // `(this as Foo).bar()` / `(this as? Foo)?.bar`: Kotlin's cast
+            // includes the target type in its value, so collapsing `as_expression`
+            // to its operand path drops the target type from the receiver.
+            "as_expression" if self.is_kotlin() => String::new(),
+            "as_expression" | "satisfies_expression" | "type_assertion" | "non_null_expression" | "not_null_expression" => {
+                self.expression_child(id).map(|child| self.path_of(child)).unwrap_or_default()
+            }
+            // Swift's `x!` is a postfix force-unwrap: `x!.count` names `x.count`.
+            // Read as a leaf, the receiver vanished and the call or member lost
+            // its name, so the member access formed as `0`.
+            "force_unwrap" => self.expression_child(id).map(|child| self.path_of(child)).unwrap_or_default(),
+            // A call has no name of its own: `f().x` names `.x`.
+            "call" | "call_expression" | "new_expression" | "invocation_expression"
+            | "object_creation" | "object_creation_expression" | "generic_invocation"
+            | "implicit_creation" | "conditional_invocation" => String::new(),
+            // `match.group`, `type.name`: a keyword reused as an identifier.
+            _ => self.leaf_name(id).map(|text| if text == "this" { "self".to_string() } else { text }).unwrap_or_default(),
+        }
+    }
+
+    /// The path of a value used as an assignment target, or empty when the
+    /// target is not a name (a literal index, a call).
+    pub(crate) fn value_path(&self, id: u32) -> Option<String> {
+        if let Some(name) = self.soft_name(id) {
+            return Some(name);
+        }
+        match self.kind(id) {
+            "identifier" | "attribute" | "member_expression" | "member" | "dereference" | "subscript" | "subscript_expression" | "this"
+            | "field_expression" if self.kind(id) != "field_expression" || self.facts.tag == "NIM" => {
+                let path = self.path_of(id);
+                (!path.is_empty()).then_some(path)
+            }
+            "tuple_pattern" | "pattern_list" | "array_pattern" | "list_pattern" | "object_pattern" => None,
+            _ => self.leaf_name(id).filter(|path| !path.is_empty()),
+        }
+    }
+
+    /// Extracts `(hole_bytes, line_offset)` pairs from a C#
+    /// `interpolated_string_literal` token (`$"..."`, `$@"..."`, `@$"..."`).
+    fn cs_interpolated_holes(text: &[u8]) -> Vec<(Vec<u8>, u32)> {
+        let Some(quote_pos) = text.iter().position(|&b| b == b'"') else {
+            return Vec::new();
+        };
+        let verbatim = text[..quote_pos].contains(&b'@');
+        let mut holes = Vec::new();
+        let mut i = quote_pos + 1;
+        let mut line_offset = 0u32;
+        while i < text.len() {
+            let b = text[i];
+            if verbatim && b == b'"' && text.get(i + 1) == Some(&b'"') {
+                i += 2;
+            } else if b == b'"' {
+                break;
+            } else if !verbatim && b == b'\\' {
+                if text.get(i + 1) == Some(&b'\n') {
+                    line_offset += 1;
+                }
+                i += 2;
+            } else if b == b'{' && text.get(i + 1) == Some(&b'{') {
+                i += 2;
+            } else if b == b'}' && text.get(i + 1) == Some(&b'}') {
+                i += 2;
+            } else if b == b'{' {
+                i += 1;
+                let hole_start = i;
+                let hole_line = line_offset;
+                let mut brace_depth = 1u32;
+                let mut paren_depth = 0u32;
+                let mut bracket_depth = 0u32;
+                let mut ternary_depth = 0u32;
+                let mut expr_end: Option<usize> = None;
+                while i < text.len() && brace_depth > 0 {
+                    let c = text[i];
+                    if c == b'\n' {
+                        line_offset += 1;
+                        i += 1;
+                    } else if c == b'"' {
+                        i += 1;
+                        while i < text.len() {
+                            if text[i] == b'\\' {
+                                if text.get(i + 1) == Some(&b'\n') {
+                                    line_offset += 1;
+                                }
+                                i += 2;
+                            } else if text[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                if text[i] == b'\n' {
+                                    line_offset += 1;
+                                }
+                                i += 1;
+                            }
+                        }
+                    } else if c == b'\'' {
+                        i += 1;
+                        while i < text.len() {
+                            if text[i] == b'\\' {
+                                i += 2;
+                            } else if text[i] == b'\'' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else if c == b'{' {
+                        brace_depth += 1;
+                        i += 1;
+                    } else if c == b'}' {
+                        brace_depth -= 1;
+                        if brace_depth == 0 {
+                            let end = expr_end.unwrap_or(i);
+                            if end > hole_start {
+                                holes.push((text[hole_start..end].to_vec(), hole_line));
+                            }
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    } else if c == b'(' {
+                        paren_depth += 1;
+                        i += 1;
+                    } else if c == b')' {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        i += 1;
+                    } else if c == b'[' {
+                        bracket_depth += 1;
+                        i += 1;
+                    } else if c == b']' {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        i += 1;
+                    } else if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                        if c == b'?' {
+                            if !matches!(text.get(i + 1), Some(b'.' | b'?' | b'[')) {
+                                ternary_depth += 1;
+                            }
+                            i += 1;
+                        } else if c == b':' {
+                            if ternary_depth > 0 {
+                                ternary_depth -= 1;
+                            } else if expr_end.is_none() && text.get(i + 1) != Some(&b':') {
+                                expr_end = Some(i);
+                            }
+                            i += 1;
+                        } else if c == b',' && ternary_depth == 0 && expr_end.is_none() {
+                            expr_end = Some(i);
+                            i += 1;
+                        } else {
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                if b == b'\n' {
+                    line_offset += 1;
+                }
+                i += 1;
+            }
+        }
+        holes
+    }
+
+    fn shift_call_indices(form: &str, base: usize) -> String {
+        if base == 0 || !form.contains("[\"c\",") {
+            return form.to_string();
+        }
+        let bytes = form.as_bytes();
+        let mut out = String::with_capacity(form.len() + 8);
+        let mut i = 0usize;
+        let mut in_str = false;
+        while i < bytes.len() {
+            if in_str {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    out.push(bytes[i] as char);
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
+                } else {
+                    if bytes[i] == b'"' {
+                        in_str = false;
+                    }
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+            } else if bytes[i] == b'"' {
+                in_str = true;
+                out.push('"');
+                i += 1;
+            } else if bytes[i..].starts_with(b"[\"c\",") {
+                out.push_str("[\"c\",");
+                i += 5;
+                let num_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > num_start {
+                    if let Ok(idx) = form[num_start..i].parse::<usize>() {
+                        out.push_str(&(idx + base).to_string());
+                    } else {
