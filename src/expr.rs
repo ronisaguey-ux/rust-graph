@@ -195,6 +195,8 @@ fn capitalised(path: &str) -> Option<String> {
     (last.starts_with(|ch: char| ch.is_uppercase()) && !last.contains('(')).then(|| path.to_string())
 }
 
+const MAX_EMIT_DEPTH: u32 = 512;
+
 pub struct Emit<'a> {
     pub src: &'a [u8],
     pub lang: &'static Language,
@@ -206,6 +208,8 @@ pub struct Emit<'a> {
     /// The statement is a declaration with no block after it (see
     /// `Parser::bodyless`), so a generic method's name is a call.
     pub bodyless: bool,
+    /// Recursion depth guard for deeply nested expressions / bareword chains.
+    pub depth: u32,
 }
 
 impl Emit<'_> {
@@ -537,6 +541,23 @@ impl Emit<'_> {
 
     /// Everything up to a comma or closer, combined.
     pub fn mix(&mut self, out: &mut String, close: u8) {
+        if self.depth >= MAX_EMIT_DEPTH {
+            while self.pos < self.toks.len() {
+                let b = self.op_byte(0);
+                if b == b',' || (close != 0 && b == close) {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push('0');
+            return;
+        }
+        self.depth += 1;
+        self.mix_inner(out, close);
+        self.depth -= 1;
+    }
+
+    fn mix_inner(&mut self, out: &mut String, close: u8) {
         let _probe = prof::on().then(|| prof::Probe::enter(4));
         let start = out.len();
         // Calls written by the pattern: in Rust `Pat => value` drops everything
@@ -1861,7 +1882,7 @@ impl Emit<'_> {
         if from >= to {
             return String::new();
         }
-        let mut nested = Emit { src, lang, toks: &all[from..to], pos: 0, calls: self.calls, receiver, bodyless: false };
+        let mut nested = Emit { src, lang, toks: &all[from..to], pos: 0, calls: self.calls, receiver, bodyless: false, depth: self.depth + 1 };
         let mut value = String::new();
         nested.mix(&mut value, 0);
         value
@@ -1891,7 +1912,7 @@ impl Emit<'_> {
                     }
                 }
                 let mut nested =
-                    Emit { src: slice, lang: self.lang, toks: &tokens, pos: 0, calls: self.calls, receiver: self.receiver, bodyless: false };
+                    Emit { src: slice, lang: self.lang, toks: &tokens, pos: 0, calls: self.calls, receiver: self.receiver, bodyless: false, depth: self.depth + 1 };
                 let mut value = String::new();
                 nested.mix(&mut value, 0);
                 if value != "0" {
@@ -2386,6 +2407,11 @@ impl Emit<'_> {
                 // type keyword, and a parenthesised element type after it is
                 // not a call to `chan`.
                 || (self.lang.tag == "GO" && word == "chan")
+                // `static(default(T))` and `type(fut).T`: in Nim both words are
+                // keywords (a compile-time expression and typeof), so the group
+                // after them is not a call to `static` / `type`. The CST files no
+                // such call; read as one it cost six corpus45-large files.
+                || (self.lang.tag == "NIM" && matches!(word.as_str(), "static" | "type") && self.op_byte(1) == b'(')
         };
         if noise && !go_word {
             self.pos += 1;
@@ -2440,6 +2466,28 @@ impl Emit<'_> {
             return;
         }
         self.pos += 1;
+        // `break (Operation::Read(Err(e)), buf);` (tokio fs/file.rs): in Rust
+        // `break` carries the loop's value, and a parenthesised value is a
+        // tuple, not arguments. Left to `chain()` it filed a call to `break`
+        // the CST never writes; the word stays a name, as in `break a(x)`, and
+        // the group is read next as the value.
+        if self.lang.tag == "RS" && word == "break" && self.op_byte(0) == b'(' {
+            out.push_str("[\"n\",\"break\"]");
+            return;
+        }
+        // `break 'outer (a, b);`: the same tuple after a loop label. The label
+        // is read as the word after its quote, and a label or lifetime is never
+        // a callee, so the group is the value, as above, not its arguments.
+        if self.lang.tag == "RS"
+            && self.op_byte(0) == b'('
+            && self.toks[self.pos - 1].start > 0
+            && self.src[self.toks[self.pos - 1].start as usize - 1] == b'\''
+        {
+            out.push_str("[\"n\",");
+            push_string(out, &word);
+            out.push(']');
+            return;
+        }
         // `strings.FieldsFunc(line, func(r rune) bool { … })`: in Go `func`
         // introduces a function literal or type, never a call. Left to
         // `chain()` it read the parameter list as arguments to a callee named
@@ -2599,7 +2647,13 @@ impl Emit<'_> {
                 return;
             }
         }
-        let head = if word == "this" || word == "self" || (!self.receiver.is_empty() && word == self.receiver) {
+        // Rust has no `this` keyword. The CST keeps the word in a path
+        // (`this::this_type(cont)`) and in a parameter (`(*this).base`), but
+        // writes a field access on it as the receiver (`let this =
+        // self.project(); this.done` -> `self.done`), so only a `this`
+        // directly before `.` is read as the receiver.
+        let this_is_receiver = word == "this" && (self.lang.tag != "RS" || self.is_op(0, b"."));
+        let head = if this_is_receiver || word == "self" || (!self.receiver.is_empty() && word == self.receiver) {
             "self".to_string()
         } else if self.lang.tag == "SWIFT"
             && self.op_byte(0) != b'('
@@ -2887,6 +2941,9 @@ impl Emit<'_> {
 
     /// `system "ls"` and `f x y`: the name just emitted was a call after all.
     fn juxtaposed(&mut self, out: &mut String, close: u8, line: u32, ident_start: usize) {
+        if self.depth >= MAX_EMIT_DEPTH {
+            return;
+        }
         let Some(next) = self.tok(0) else { return };
         let is_value = matches!(next.kind, Kind::Ident | Kind::Str | Kind::Num)
             || (self.lang.apply_calls && self.op_byte(0) == b'(');
@@ -3453,7 +3510,7 @@ mod tests {
             }
         }
         let mut calls = Vec::new();
-        let mut emit = Emit { src: body.as_bytes(), lang, toks: &tokens, pos: 0, calls: &mut calls, receiver: "", bodyless: false };
+        let mut emit = Emit { src: body.as_bytes(), lang, toks: &tokens, pos: 0, calls: &mut calls, receiver: "", bodyless: false, depth: 0 };
         let mut out = String::new();
         emit.mix(&mut out, 0);
         (out, calls.into_iter().map(|call| call.path).collect())
