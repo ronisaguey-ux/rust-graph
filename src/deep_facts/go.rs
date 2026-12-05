@@ -11838,3 +11838,323 @@ fn dotted_piece(text: &str) -> bool {
                 // inner call's own callee. It has to be looked for *inside*
                 // `callee`: a call node reaches this arm as its own callee when
                 // the grammar recovers a call with no operand, and recursing on
+                // the same index is an infinite descent that takes the process
+                // stack out (a four kilobyte fuzz file is enough).
+                let inner = self.children(callee).into_iter().find(|&child| {
+                    !matches!(self.kind(child), "(" | ")" | "argument_list" | "arguments" | "type_arguments" | "new")
+                });
+                match inner {
+                    Some(inner) => {
+                        let (path, _) = self.call_target(inner, None);
+                        (path, "0".to_string())
+                    }
+                    None => (String::new(), "0".to_string()),
+                }
+            }
+            _ => {
+                let mut path = self.path_of(callee);
+                // Recovery may wrap tokens before `(` (e.g. `_focus is object ? GetOrCreate`)
+                // into an `ERROR` or expression callee of an `invocation_expression`;
+                // the rightmost name before the argument list is the callee.
+                if path.is_empty() && self.language.name == "csharp" {
+                    let mut cur = callee;
+                    loop {
+                        let Some(last) = self
+                            .children(cur)
+                            .into_iter()
+                            .rev()
+                            .find(|&child| !self.is_layout(child))
+                        else {
+                            break;
+                        };
+                        let p = self.path_of(last);
+                        if !p.is_empty() {
+                            path = p;
+                            break;
+                        }
+                        if matches!(
+                            self.kind(last),
+                            "ERROR" | "conditional_expression" | "binary_expression" | "is_expression"
+                        ) {
+                            cur = last;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let receiver = if path.is_empty() {
+                    receiver_call.unwrap_or_else(|| "0".to_string())
+                } else {
+                    "0".to_string()
+                };
+                (path, receiver)
+            }
+        }
+    }
+
+    /// The property name of an `a.b` node: the last leaf after the dot. It is
+    /// read by position, not by kind, because a member called `get` carries the
+    /// grammar's `get` kind and a private one carries `#`.
+    pub(super) fn member_name(&self, id: u32) -> String {
+        for &child in self.children(id).iter().rev() {
+            if self.node(child).first_child != NONE {
+                // Swift's `.some(...)` parses `some` as an `ERROR` node inside
+                // `implicit_member_expression` because `some` is also a keyword.
+                if matches!(self.kind(child), "ERROR" | "member_expression" | "method_call_tail") {
+                    let name = self.member_name(child);
+                    if !name.is_empty() {
+                        return name;
+                    }
+                }
+                continue;
+            }
+            let text = self.text(child);
+            if text.is_empty() {
+                continue;
+            }
+            if text[0].is_ascii_alphanumeric() || text[0] == b'_' || text[0] == b'#' || text[0] == b'$' || text[0] == b'`' {
+                return String::from_utf8_lossy(text).trim_start_matches('#').to_string();
+            }
+        }
+        String::new()
+    }
+
+    /// A dotted path, recording the calls on the way: `urlparse(x).netloc` has
+    /// a call under the attribute, and that call is a fact.
+    pub(crate) fn form_path(&mut self, id: u32) -> String {
+        let kind = self.kind(id);
+        // `A::B` as a value: the scope path is the name, `path_of` read only `A`.
+        let path = match kind {
+            "qualified_expression" if self.is_c() => self.c_path(id).unwrap_or_default(),
+            _ => self.path_of(id),
+        };
+        let children = self.children(id);
+        if !path.is_empty() && !path.starts_with('.') {
+            if matches!(kind, "attribute" | "member_expression" | "member_access" | "null_aware_member" | "conditional_member_access" | "subscript" | "subscript_expression" | "element_access" | "field_expression") {
+                if let Some(&object) = children.first() {
+                    // A receiver can be any expression; nothing is recorded for a
+                    // plain name, so this costs a walk and never a wrong fact.
+                    self.form(object);
+                }
+            }
+        }
+        // `name[len(prefix):]`: the index is an expression of its own.
+        if matches!(kind, "subscript" | "subscript_expression" | "element_access") {
+            for &child in children.iter().skip(1) {
+                if !self.is_layout(child) {
+                    self.form(child);
+                }
+            }
+        }
+        path
+    }
+
+    /// The line a call is written on. For `path\n  .replace(...)` that is the
+    /// line of `replace`, which is what a reader points at; Tree-sitter's node
+    /// start would say the line of `path`.
+    pub(crate) fn call_line(&self, callee: u32, call: u32) -> u32 {
+        match self.kind(callee) {
+            // `ParametersBuilder().apply { … }.build()`: a chain broken over
+            // lines is one navigation expression that starts on the first
+            // line, and the lexer files the call on the line its member name
+            // is written. Kotlin spells the member access `navigation_expression`
+            // and C# spells it `member_access`: a chain written over several
+            // lines - `RemoteExecutor.Invoke(x,\n  new Options { .. })
+            // .DisposeAsync();` - was dated to the receiver's first line, and the
+            // one-pass reader dates a call to its name (84 files).
+            "attribute" | "member_expression" | "navigation_expression" | "member_access"
+            | "conditional_member_access" | "selector_expression" | "field_access" | "optional_chaining_expression" => {
+                let children = self.children(callee);
+                if let Some(&name) = children.iter().rev().find(|&&child| {
+                    self.node(child).first_child == NONE && !self.is_layout(child)
+                }) {
+                    return self.line(name);
+                }
+                self.line(call)
+            }
+            _ => self.line(callee),
+        }
+    }
+
+    /// Whether a child of a binary, ternary or slice node is an operand: not
+    /// layout, or a word the layout filter took for a keyword (`type`, `class`,
+    /// `default`) that cannot be one of the operators this arm merges.
+    fn binary_operand(&self, child: u32) -> bool {
+        if !self.is_layout(child) {
+            return true;
+        }
+        let text = self.text_string(child);
+        let starts_a_word = text.as_bytes().first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_');
+        starts_a_word
+            && !matches!(
+                text.as_str(),
+                "in" | "instanceof" | "of" | "as" | "satisfies" | "typeof" | "void" | "delete" | "new" | "await" | "yield"
+            )
+    }
+
+    pub(crate) fn arguments(&mut self, list: u32) -> String {
+        if self.facts.tag == "LUA" && self.kind(list) == "call_arguments" {
+            self.delim_depth += 1;
+            let mut items: Vec<String> = Vec::new();
+            let ch = self.children(list);
+            if let Some(&first_c) = ch.first() {
+                let fk = self.kind(first_c);
+                if fk == "paren_arguments" {
+                    if let Some(el) = self.children(first_c).into_iter().find(|&c| self.kind(c) == "expression_list") {
+                        for ec in self.children(el) {
+                            let eck = self.kind(ec);
+                            if matches!(eck, "nil" | "true" | "false") {
+                                items.push(format!("[\"n\",\"{eck}\"]"));
+                            } else if matches!(eck, "string" | "number" | "...") {
+                                items.push("0".to_string());
+                            } else if !self.is_layout(ec) && eck != "," {
+                                let f = self.form(ec);
+                                items.push(if f.is_empty() { "0".to_string() } else { f });
+                            }
+                        }
+                    }
+                } else if fk == "string" {
+                    items.push("0".to_string());
+                } else {
+                    let f = self.form(first_c);
+                    items.push(if f.is_empty() { "0".to_string() } else { f });
+                }
+            }
+            self.delim_depth -= 1;
+            return format!("[{}]", items.join(","));
+        }
+        self.delim_depth += 1;
+        let mut out = "[".to_string();
+        let mut first = true;
+        for child in self.children(list) {
+            let kind = self.kind(child);
+            // Python's `...` is an anonymous token, so it reads as layout, but
+            // the one-pass lexer reads it as one argument of value 0: `type(...)`
+            // is `c(0;0;[0])` there and `c(0;0;[])` here. Every EllipsisType and
+            // every stub default of `...` fell back on the difference.
+            let ellipsis = matches!(kind, "ellipsis" | "Ellipsis" | "...");
+            // Swift's `nil` is a keyword leaf, so it reads as layout, but the
+            // one-pass lexer reads it as one argument of value 0:
+            // `setvbuf(stdout, nil, _IOLBF, 0)` is `c(0;0;[n:stdout,0,n:_IOLBF,0])`
+            // there and lost the `nil` argument here, so every call passing
+            // `nil` positionally disagreed.
+            let nothing = self.language.name == "swift" && kind == "nil";
+            if self.is_layout(child) && !ellipsis && !nothing {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            // Go and Java do not use `form`: an argument that is itself a call
+            // (`path.Join(os.Getenv(..))`) would come back as `0`.
+            let value = if ellipsis || nothing {
+                "0".to_string()
+            } else if kind == "labeled_argument" || (kind == "named_argument" && (self.is_kotlin() || self.language.name == "scala" || self.facts.tag == "DART")) {
+                // `Package(name: "x", platforms: [.macOS("10")])`: a Swift
+                // labeled argument is a keyword argument to the lexer -
+                // `[\"k\",name,value]` - and read as a plain form it came back
+                // as `0`, which every manifest line failed on. Scala's
+                // `copy(c = g(y))` is the same keyword form to the lexer, and
+                // read as a plain form the call on the right of `=` was lost.
+                let parts = self.children(child);
+                let name = parts.first().map(|&node| self.path_of(node)).unwrap_or_default();
+                let inner = parts.last().map(|&node| self.form(node)).unwrap_or_else(|| "0".to_string());
+                let mut keyed = "[\"k\",".to_string();
+                push_string(&mut keyed, &name);
+                keyed.push(',');
+                keyed.push_str(&inner);
+                keyed.push(']');
+                keyed
+            } else if self.kinds.family == Family::Plain
+                && (kind == "assignment"
+                    // Kotlin's annotation writes its named argument as an
+                    // `assignment_expression` (`@Deprecated("x", level = …)`),
+                    // and the lexer files it as the keyword form there too, so
+                    // read as a merge it lost the name off every annotation.
+                    || (kind == "assignment_expression"
+                        && (self.is_kotlin() || self.kind(list) == "annotation_arguments")))
+                // Java writes an assignment in an argument the same way
+                // (`CACHE.put(key, route = new Route(delegates))`) and the
+                // one-pass reader files it as the keyword form
+                // (`k(route):c(0;[n:delegates])`); read as a plain merge it
+                // disagreed at every such call.
+                || (self.kinds.family == Family::Java && kind == "assignment_expression")
+            {
+                // `@deprecated("old", since = "2")`: a named argument is the
+                // lexer's keyword form, not the assignment's merge.
+                // Kotlin's annotations write the same argument with an
+                // `assignment_expression` (`@Deprecated(level = X)`) where its
+                // call arguments use `named_argument`, and that shape formed as
+                // the value alone - the key `level` left the record.
+                let parts = self.children(child);
+                let name = parts.first().map(|&node| self.path_of(node)).unwrap_or_default();
+                // Java records its calls in `decl_value`, not in `form` (its
+                // `calls` list is empty), so the right-hand side is read the
+                // Java way: `route = new Route(delegates)` is the keyword form
+                // whose value is the creation's call, not the constant `0`.
+                let inner = parts
+                    .last()
+                    .map(|&node| if self.kinds.family == Family::Java { self.decl_value(node) } else { self.form(node) })
+                    .unwrap_or_else(|| "0".to_string());
+                let mut out = "[\"k\",".to_string();
+                push_string(&mut out, &name);
+                out.push(',');
+                out.push_str(&inner);
+                out.push(']');
+                out
+            } else if self.is_kotlin() && self.kotlin_trailing_lambda_call(child) {
+                // `jvmArgumentProviders.add(CommandLineArgumentProvider { … })`:
+                // inside an argument list the one-pass reader merges the callee
+                // with the lambda's body, and the DSL-name reading dropped both
+                // (`c(0;[c(n:configurations.errorproneJavac;[]),0,…])` left the
+                // value — mockito's error-prone build script and spring's
+                // TestItemStoredProcedure, 2 rows).
+                self.kotlin_expr_call_form(child).unwrap_or_else(|| self.form(child))
+            } else {
+                match self.kinds.family {
+                    Family::Go => self.decl_value(child),
+                    Family::Java => self.java_argument_value(child),
+                    _ => self.form(child),
+                }
+            };
+            out.push_str(&value);
+        }
+        out.push(']');
+        self.delim_depth -= 1;
+        out
+    }
+
+    /// A dotted name off the source: `a . b` and `a.b` are the same path, and
+    /// `this` becomes `self` as the flow form spells it.
+    /// Formats a C# pattern child (`{ BoolValue: true }`, `{ } x`) when
+    /// `form` has no dedicated arm for its node kind.
+    fn cs_pattern_form(&mut self, id: u32) -> Option<String> {
+        let node = self.node(id);
+        if node.first_child == NONE {
+            if let Some(name) = self.leaf_name(id) {
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, &name);
+                out.push(']');
+                return Some(out);
+            }
+            return None;
+        }
+        let mut parts = Vec::new();
+        for child in self.children(id) {
+            if matches!(self.kind(child), "{" | "}" | "(" | ")" | "," | ":")
+                || (self.is_layout(child) && self.leaf_name(child).is_none())
+            {
+                continue;
+            }
+            let form = self.form(child);
+            if form != "0" {
+                parts.push(form);
+            } else if let Some(pat) = self.cs_pattern_form(child) {
+                parts.push(pat);
+            }
+        }
+        match parts.len() {
+            0 => None,
+            1 => Some(parts.remove(0)),
+            _ => Some(format!("[\"m\",[{}]]", parts.join(","))),
