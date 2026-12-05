@@ -50558,3 +50558,323 @@ impl<'a> Walker<'a> {
             format!(r#"["m",[{}]]"#, parts.join(","))
         };
         for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let owner_idx = find_owner(&self.facts.symbols, lno);
+            let targets = if owner_idx == 0 { vec![0] } else { vec![owner_idx, 0] };
+            if let Some(rest) = tr.strip_prefix("return $") {
+                let var: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !var.is_empty() && rest[var.len()..].trim_start().starts_with(';') {
+                    let mut ss = String::new(); push_string(&mut ss, &var);
+                    let r_zero = format!(r#"["r",{lno},0]"#);
+                    let r_good = format!(r#"["r",{lno},["n",{ss}]]"#);
+                    for &si in &targets {
+                        if self.facts.symbols[si].events.contains(&r_zero) {
+                            self.facts.symbols[si].events = self.facts.symbols[si].events.replace(&r_zero, &r_good);
+                        } else {
+                            prepend_or_push(&mut self.facts.symbols[si].events, &r_good);
+                        }
+                    }
+                }
+            }
+            if tr.starts_with('$') {
+                if let Some(eq_p) = tr.find('=') {
+                    let prev_ok = eq_p > 1 && !matches!(tr.as_bytes()[eq_p - 1], b'=' | b'!' | b'<' | b'>');
+                    let next_ok = eq_p + 1 < tr.len() && !matches!(tr.as_bytes()[eq_p + 1], b'=' | b'>');
+                    if prev_ok && next_ok {
+                        let lhs = tr[1..eq_p].trim();
+                        if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let mut buf = tr[eq_p + 1..].to_string();
+                            if !tr.ends_with(';') {
+                                for k in (idx + 1)..lines_v.len().min(idx + 10) {
+                                    let nx = lines_v[k].trim();
+                                    buf.push(' '); buf.push_str(nx);
+                                    if nx.ends_with(");") || (!buf.contains("function (") && nx.ends_with(';')) { break; }
+                                }
+                            }
+                            let val = extract_php_val(&buf, None);
+                            let mut ts = String::new(); push_string(&mut ts, lhs);
+                            let ev = format!(r#"["a",{lno},[{ts}],{val}]"#);
+                            for &si in &targets {
+                                prepend_or_push(&mut self.facts.symbols[si].events, &ev);
+                            }
+                        }
+                    }
+                }
+            }
+            let recv = if tr.starts_with('$') {
+                tr[1..].find("->").and_then(|p| {
+                    let rv = &tr[1..1 + p];
+                    (!rv.is_empty() && rv.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(if rv == "this" { "self" } else { rv })
+                })
+            } else { None };
+            if tr.starts_with("echo ") || tr.starts_with("usort(") || tr.starts_with("testCaseMap(") || tr.starts_with("test") || recv.is_some() {
+                let mut buf = tr.to_string();
+                if !tr.ends_with(';') {
+                    for k in (idx + 1)..lines_v.len().min(idx + 5) {
+                        let nx = lines_v[k].trim();
+                        buf.push(' '); buf.push_str(nx);
+                        if nx.ends_with(';') { break; }
+                    }
+                }
+                let val = extract_php_val(&buf, recv);
+                let ev = format!(r#"["x",{lno},{val}]"#);
+                for &si in &targets {
+                    prepend_or_push(&mut self.facts.symbols[si].events, &ev);
+                }
+            }
+        }
+    }
+    fn augment_ruby_r2(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        if src_str.is_empty() || self.facts.symbols.is_empty() { return; }
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter().enumerate().skip(1)
+                .filter(|(_, sym)| sym.line <= lno && lno <= sym.end_line)
+                .max_by_key(|(_, sym)| sym.line).map(|(i, _)| i).unwrap_or(0)
+        };
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() { events.push(','); }
+            events.push_str(ev);
+        };
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let owner_idx = find_owner(&self.facts.symbols, lno);
+            // RB1a: %r{...#{...}...} regex interpolation
+            if tr.contains("%r{") && tr.contains("#{") {
+                let mut parts: Vec<String> = Vec::new();
+                let mut rest = tr;
+                while let Some(p) = rest.find("#{") {
+                    rest = &rest[p + 2..];
+                    if let Some(q) = rest.find('}') {
+                        let inner = rest[..q].trim();
+                        let norm = if let Some(iv) = inner.strip_prefix('@') {
+                            format!("self.{iv}")
+                        } else {
+                            inner.to_string()
+                        };
+                        if !norm.is_empty() {
+                            let mut ss = String::new();
+                            push_string(&mut ss, &norm);
+                            parts.push(format!(r#"["n",{ss}]"#));
+                        }
+                        rest = &rest[q + 1..];
+                    } else { break; }
+                }
+                if !parts.is_empty() {
+                    let ev = format!(r#"["x",{lno},["m",[{}]]]"#, parts.join(","));
+                    for si in if owner_idx == 0 { vec![0] } else { vec![owner_idx, 0] } {
+                        push_ev(&mut self.facts.symbols[si].events, &ev);
+                    }
+                }
+            }
+            // RB1b: `lhs = -> { body }` stabby lambda assignment
+            if let Some(eq_p) = tr.find("= ->") {
+                let lhs = tr[..eq_p].trim();
+                let rhs = tr[eq_p + 4..].trim();
+                if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                    let mut parts: Vec<String> = Vec::new();
+                    let bb = rhs.as_bytes();
+                    let mut i = 0usize;
+                    while i < bb.len() {
+                        if bb[i].is_ascii_alphabetic() || bb[i] == b'_' {
+                            let st = i;
+                            while i < bb.len() && (bb[i].is_ascii_alphanumeric() || bb[i] == b'_') { i += 1; }
+                            let tok = &rhs[st..i];
+                            if !matches!(tok, "do" | "end") {
+                                let mut ss = String::new();
+                                push_string(&mut ss, tok);
+                                parts.push(format!(r#"["n",{ss}]"#));
+                            }
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    if !parts.is_empty() {
+                        let mut ts = String::new();
+                        push_string(&mut ts, lhs);
+                        let ev = format!(r#"["a",{lno},[{ts}],["m",[{}]]]"#, parts.join(","));
+                        for si in if owner_idx == 0 { vec![0] } else { vec![owner_idx, 0] } {
+                            push_ev(&mut self.facts.symbols[si].events, &ev);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn augment_csharp_r2(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        if src_str.is_empty() || self.facts.symbols.is_empty() { return; }
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter().enumerate().skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line).map(|(i, _)| i).unwrap_or(0)
+        };
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() { events.push(','); }
+            events.push_str(ev);
+        };
+        let mk_val = |txt: &str| -> String {
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let bb = txt.as_bytes();
+            let mut i = 0usize;
+            let mut in_s = false;
+            while i < bb.len() {
+                if bb[i] == b'"' && (i == 0 || bb[i - 1] != b'\\') { in_s = !in_s; i += 1; continue; }
+                if !in_s && (bb[i].is_ascii_alphabetic() || bb[i] == b'_') {
+                    let st = i;
+                    while i < bb.len() && (bb[i].is_ascii_alphanumeric() || bb[i] == b'_' || bb[i] == b'.') { i += 1; }
+                    let tok = &txt[st..i];
+                    let norm = if tok == "this" { "self" } else { tok };
+                    if seen.insert(norm.to_string()) {
+                        let mut ss = String::new();
+                        push_string(&mut ss, norm);
+                        parts.push(format!(r#"["n",{ss}]"#));
+                    }
+                    if i < bb.len() && bb[i] == b'(' && !matches!(tok, "if" | "while" | "for" | "foreach" | "switch" | "catch" | "using" | "lock" | "typeof" | "sizeof" | "nameof" | "default") {
+                        let mut ss = String::new();
+                        push_string(&mut ss, norm);
+                        parts.push(format!(r#"["c",["n",{ss}],[0]]"#));
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            if parts.is_empty() { return "0".to_string(); }
+            format!(r#"["m",[{}]]"#, parts.join(","))
+        };
+        let mut existing_vars: std::collections::HashSet<(String, String)> = self.facts.vars.iter().cloned().collect();
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
+            .map(|sym| sym.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let owner_idx = find_owner(&self.facts.symbols, lno);
+            if let Some(eq_p) = tr.find('=') {
+                let prev_ok = eq_p > 0 && !matches!(tr.as_bytes()[eq_p - 1], b'=' | b'!' | b'<' | b'>');
+                let next_ok = eq_p + 1 < tr.len() && !matches!(tr.as_bytes()[eq_p + 1], b'=' | b'>');
+                if prev_ok && next_ok {
+                    let lhs = tr[..eq_p].trim();
+                    let rhs = tr[eq_p + 1..].trim();
+                    // CS1/CS2a: subscript assignment `base[idx] = rhs`
+                    if lhs.ends_with(']') {
+                        if let Some(lb) = lhs.find('[') {
+                            let base = lhs[..lb].trim().split_whitespace().last().unwrap_or("").trim_start_matches("this.");
+                            let inner = lhs[lb + 1..lhs.len() - 1].trim();
+                            if !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                                let last_id = inner.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+                                if !last_id.is_empty() {
+                                    let pat_bad = format!(r#"["a",{lno},["{last_id}"]"#);
+                                    let pat_good = format!(r#"["a",{lno},["{base}"]"#);
+                                    for sym in &mut self.facts.symbols {
+                                        if sym.events.contains(&pat_bad) {
+                                            sym.events = sym.events.replace(&pat_bad, &pat_good);
+                                        }
+                                    }
+                                }
+                                let pat_has = format!(r#"["a",{lno},["{base}"]"#);
+                                if !self.facts.symbols.iter().any(|s| s.events.contains(&pat_has)) {
+                                    let val = mk_val(rhs);
+                                    let mut ts = String::new();
+                                    push_string(&mut ts, base);
+                                    for si in if owner_idx == 0 { vec![0] } else { vec![owner_idx, 0] } {
+                                        push_ev(&mut self.facts.symbols[si].events, &format!(r#"["a",{lno},[{ts}],{val}]"#));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // CS2b: tuple deconstruction `(T1 a, T2 b) = rhs`
+                    if lhs.starts_with('(') && lhs.ends_with(')') {
+                        let inner = &lhs[1..lhs.len() - 1];
+                        let targs: Vec<String> = inner.split(',')
+                            .filter_map(|p| p.trim().split_whitespace().last())
+                            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                            .map(|t| t.to_string())
+                            .collect();
+                        if targs.len() >= 2 {
+                            let t_json: Vec<String> = targs.iter().map(|t| { let mut ss = String::new(); push_string(&mut ss, t); ss }).collect();
+                            let val = mk_val(rhs);
+                            for si in if owner_idx == 0 { vec![0] } else { vec![owner_idx, 0] } {
+                                push_ev(&mut self.facts.symbols[si].events, &format!(r#"["a",{lno},[{}],{val}]"#, t_json.join(",")));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = tr.find(" = new ") {
+                let lhs = tr[..pos].trim();
+                let toks: Vec<&str> = lhs.split_whitespace().collect();
+                if toks.len() >= 2 {
+                    let ty = toks[toks.len() - 2];
+                    let var = toks[toks.len() - 1];
+                    if !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase()
+                        && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && existing_vars.insert((var.to_string(), ty.to_string()))
+                    {
+                        self.facts.vars.push((var.to_string(), ty.to_string()));
+                    }
+                }
+            }
+            let bb = tr.as_bytes();
+            let mut bi = 0usize;
+            while bi < bb.len() {
+                if bb[bi] == b'"' || bb[bi] == b'\'' {
+                    let q = bb[bi]; bi += 1;
+                    while bi < bb.len() && bb[bi] != q { if bb[bi] == b'\\' && bi + 1 < bb.len() { bi += 2; continue; } bi += 1; }
+                    if bi < bb.len() { bi += 1; }
+                    continue;
+                }
+                if bb[bi].is_ascii_alphabetic() || bb[bi] == b'_' {
+                    let bst = bi;
+                    while bi < bb.len() && (bb[bi].is_ascii_alphanumeric() || bb[bi] == b'_' || bb[bi] == b'.') { bi += 1; }
+                    let callee = &tr[bst..bi];
+                    let mut k = bi;
+                    let has_bang = k < bb.len() && bb[k] == b'!';
+                    if has_bang { k += 1; }
+                    while k < bb.len() && bb[k] == b' ' { k += 1; }
+                    if k < bb.len() && bb[k] == b'(' && (has_bang || matches!(callee, "Debug.Assert" | "Assert.Fail" | "EmitAsyncCallstack")) {
+                        let leaf = callee.rsplit('.').next().unwrap_or(callee);
+                        if !existing_calls[owner_idx].iter().any(|(c, cl)| (c == callee || c.rsplit('.').next() == Some(leaf)) && cl.abs_diff(lno) <= 1) {
+                            existing_calls[owner_idx].insert((callee.to_string(), lno));
+                            self.facts.symbols[owner_idx].calls.push(Call { path: callee.to_string(), line: lno });
+                        }
+                    }
+                    continue;
+                }
+                bi += 1;
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_crystal_r52(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter().enumerate().skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line).map(|(i, _)| i).unwrap_or(0)
+        };
+        let patch_ev = |syms: &mut [Symbol], oi: usize, prefix: &str, new_ev: &str| {
+            let Some(sym) = syms.get_mut(oi) else { return; };
+            if let Some(pos) = sym.events.find(prefix) {
+                let eb = sym.events.as_bytes();
+                let (mut depth, mut in_s, mut end) = (0i32, false, pos);
+                while end < eb.len() {
+                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
+                    else if !in_s {
+                        if eb[end] == b'[' { depth += 1; }
+                        else if eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
+                    }
+                    end += 1;
+                }
+                if end > pos && depth == 0 { sym.events.replace_range(pos..end, new_ev); return; }
