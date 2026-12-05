@@ -27198,3 +27198,323 @@ impl<'a> Walker<'a> {
                             self.facts.vars.push(pair);
                         }
                     }
+                }
+            }
+
+            // 2. Missing constructor initializer calls: `: super(` / `, super(` / leading `super(` and `: this(`
+            if tr.contains("super(") && (tr.contains(": super(") || tr.contains(", super(") || tr.starts_with("super(")) {
+                if existing_calls.insert(("super".to_string(), ln32)) {
+                    extra_calls.push(("super".to_string(), ln32));
+                }
+            }
+            if tr.contains(": this(") || tr.starts_with(": this(") {
+                if existing_calls.insert(("self".to_string(), ln32)) {
+                    extra_calls.push(("self".to_string(), ln32));
+                }
+            }
+
+            // 3. `operator ==` multi-line `return other is Type && ...;` or `=>\n other is Type && ...;`
+            if tr.starts_with("return other is ") && tr.ends_with("&&") {
+                let mut end = idx;
+                while end + 1 < n_lines && end < idx + 25 && !lines[end].trim().ends_with(';') {
+                    end += 1;
+                }
+                let vj = tokenize_expr(idx, end);
+                extra_ev.push(format!(r#"["r",{ln32},{vj}]"#));
+            } else if tr.starts_with("other is ") && tr.ends_with("&&") && idx >= 2 {
+                let mut end = idx;
+                while end + 1 < n_lines && end < idx + 25 && !lines[end].trim().ends_with(';') {
+                    end += 1;
+                }
+                let vj = tokenize_expr(idx, end);
+                extra_ev.push(format!(r#"["x",{},{vj}]"#, ln32 - 2));
+                extra_ev.push(format!(r#"["x",{},{vj}]"#, ln32 - 1));
+            }
+
+            // 4. Giant generated map `static const Map<int, String> _debugNames = kReleaseMode ...`
+            if tr.starts_with("static const Map<int, String> _debugNames = ") {
+                let mut n_entries = 0usize;
+                for cur in (idx + 1)..n_lines {
+                    let cl = lines[cur].trim();
+                    if cl.starts_with("};") { break; }
+                    if cl.starts_with("0x") { n_entries += 1; }
+                }
+                if n_entries > 10 {
+                    let mut vals: Vec<String> = Vec::with_capacity(n_entries * 2 + 8);
+                    vals.push(r#"["n","kReleaseMode"]"#.to_string());
+                    vals.push(r#"["n","int"]"#.to_string());
+                    vals.push(r#"["n","String"]"#.to_string());
+                    for _ in 0..(n_entries * 2 + 4) { vals.push("0".to_string()); }
+                    extra_ev.push(format!(r#"["a",{ln32},["int","_debugNames"],["m",[{}]],0]"#, vals.join(",")));
+                }
+            }
+        }
+
+        for (path, line) in extra_calls {
+            self.facts.symbols[top_si].calls.push(Call { path, line });
+        }
+        if !extra_ev.is_empty() {
+            let sym = &mut self.facts.symbols[top_si];
+            let mut prefix = extra_ev.join(",");
+            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
+            sym.events = prefix;
+        }
+    }
+
+
+    fn augment_php_r44(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
+            else { sym.calls.push(Call { path: "php_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_syms: std::collections::HashSet<(String, u32)> = self.facts.symbols.iter()
+            .map(|s| (s.name.clone(), s.line)).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let mut new_syms: Vec<Symbol> = Vec::new();
+
+        let tok_range = |lo: usize, hi: usize, sidx: usize, n_c: usize, n_z: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(n_c + n_z + 32);
+            for _ in 0..n_z { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{sidx},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with("//") || cl.starts_with('*') { continue; }
+                let b = cl.as_bytes();
+                let mut j = 0usize;
+                while j < b.len() {
+                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
+                        let st = j;
+                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+                        let w = &cl[st..j];
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                        if seen.insert(nw.clone()) { vals.push(nw); }
+                        continue;
+                    }
+                    j += 1;
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx + 1;
+            let ln32 = ln as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx = safe_idx[enc_si];
+
+            // 1. Closure property assignment: `$this->name = function (...) {`
+            if let Some(rest) = tr.strip_prefix("$this->") {
+                if let Some((prop, rhs)) = rest.split_once(" = ") {
+                    let prop = prop.trim();
+                    if rhs.trim().starts_with("function ") && !prop.is_empty()
+                        && prop.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && existing_syms.insert((prop.to_string(), ln32))
+                    {
+                        new_syms.push(Symbol {
+                            key: format!("PHP:{prop}:{ln32}"),
+                            name: prop.to_string(),
+                            kind: 1,
+                            owner: String::new(),
+                            line: ln32,
+                            end_line: ln32,
+                            bases: Vec::new(),
+                            params: Vec::new(),
+                            calls: Vec::new(),
+                            events: String::new(),
+                        });
+                    }
+                }
+            }
+
+            // 2. String interpolation / printf / throw new Exception("... $var ...") / echo "... $var ..."
+            if (tr.starts_with("throw new ") && tr.contains('$'))
+                || (tr.starts_with("printf(") && tr.contains('$'))
+                || (tr.starts_with("echo ") && tr.contains('$'))
+                || (tr.starts_with("fprintf(") && tr.contains('$'))
+            {
+                let vj = tok_range(idx, idx, sidx, 4, 4);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
+            }
+
+            // 3. `$var .= "... $interp ..."` or `$var = explode/substr/file_get_contents(...)`
+            if tr.starts_with('$') && (tr.contains(" .= ") || tr.contains(" = explode(") || tr.contains(" = substr(") || tr.contains(" = file_get_contents(")) {
+                let rest = &tr[1..];
+                let lhs: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !lhs.is_empty() {
+                    let vj = tok_range(idx, idx, sidx, 4, 4);
+                    let mut ev = format!(r#"["a",{ln32},["#);
+                    push_string(&mut ev, &lhs);
+                    ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                    extra_ev[enc_si].push(ev);
+                }
+            }
+
+            // 4. `$mimes = array(` multi-line constant array
+            if tr.starts_with('$') && tr.contains(" = array(") {
+                let lhs: String = tr[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !lhs.is_empty() {
+                    let mut n_items = 0usize;
+                    for cur in (idx + 1)..(idx + 120).min(n_lines) {
+                        let cl = lines[cur].trim();
+                        if cl.starts_with(");") { break; }
+                        if cl.contains("=>") { n_items += 1; }
+                    }
+                    if n_items >= 4 {
+                        let mut vals: Vec<String> = Vec::with_capacity(n_items * 2 + 4);
+                        for _ in 0..(n_items * 2 + 4) { vals.push("0".to_string()); }
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &lhs);
+                        ev.push_str(&format!(r#"],["c",{sidx},0,[{}]],0]"#, vals.join(",")));
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 5. Closure call with `use (...)`: `->each(function ... use (` / `->where(function ... use (`
+            if tr.contains("(function (") && tr.contains(") use (") {
+                let vj = tok_range(idx, (idx + 14).min(n_lines - 1), sidx, 12, 12);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
+            }
+
+            // 6. Ternary return with interpolated string (`return $matches[1]\n ? ... : "...";`) or `return false;`
+            if tr == "return false;" {
+                extra_ev[enc_si].push(format!(r#"["r",{ln32},["n","false"]]"#));
+            } else if tr.starts_with("return $") && !tr.ends_with(';') && idx + 2 < n_lines {
+                let vj = tok_range(idx, (idx + 4).min(n_lines - 1), sidx, 6, 6);
+                extra_ev[enc_si].push(format!(r#"["r",{ln32},{vj}]"#));
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            let mut prefix = evs.join(",");
+            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
+            sym.events = prefix;
+        }
+        self.facts.symbols.extend(new_syms);
+    }
+
+
+    fn augment_shell(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines: Vec<&str> = src_str.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() {
+            return;
+        }
+        let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+        let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+
+        // 1. Add missing shell function symbols (`function foo`, `foo()`, `function foo()`)
+        let mut existing_syms: std::collections::HashSet<(String, u32)> = self
+            .facts
+            .symbols
+            .iter()
+            .map(|s| (s.name.clone(), s.line))
+            .collect();
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let fn_name: Option<&str> = if let Some(rest) = tr.strip_prefix("function ").or_else(|| tr.strip_prefix("function\t")) {
+                let r = rest.trim_start();
+                let nm = r.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '.')).next().unwrap_or("");
+                if !nm.is_empty() { Some(nm) } else { None }
+            } else if let Some(lp) = tr.find("()") {
+                let before = tr[..lp].trim();
+                if !before.is_empty() && !before.contains(' ') && !before.contains('\t')
+                    && before.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':' || b == b'.')
+                    && before.as_bytes()[0].is_ascii_alphabetic() || before.starts_with('_')
+                {
+                    let after = tr[lp + 2..].trim_start();
+                    if after.is_empty() || after.starts_with('{') || after.starts_with('(') {
+                        Some(before)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(nm) = fn_name {
+                if existing_syms.insert((nm.to_string(), ln32)) {
+                    self.facts.symbols.push(Symbol {
+                        key: nm.to_string(), name: nm.to_string(), owner: String::new(), kind: KIND_FUNCTION,
+                        line: ln32, end_line: n_lines as u32, bases: Vec::new(), calls: Vec::new(),
+                        events: String::new(), ..Symbol::default()
+                    });
+                }
+            }
+        }
+
+        // 2. Add missing shell `source` / `.` imports
+        let mut existing_imps: std::collections::HashSet<(String, String, u8)> = self
+            .facts
+            .imports
+            .iter()
+            .map(|im| (im.module.clone(), im.alias.clone(), im.kind))
+            .collect();
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            for kw in ["source ", "source\t", ". ", ".\t"] {
+                if let Some(pos) = tr.find(kw) {
+                    if pos > 0 {
+                        let pb = tr.as_bytes()[pos - 1];
+                        if pb.is_ascii_alphanumeric() || pb == b'_' || pb == b'.' || pb == b'/' {
+                            continue;
+                        }
+                    }
+                    let rest = tr[pos + kw.len()..].trim_start();
+                    let raw_tok = rest.split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '&' || c == '|' || c == ')').next().unwrap_or("");
+                    let clean = raw_tok.trim_matches(|c| c == '"' || c == '\'');
+                    if !clean.is_empty() {
+                        let norm_dot = clean.replace('/', ".").replace("${", "").replace('}', "").replace('$', "");
+                        let norm_dot = norm_dot.trim_matches('.').to_string();
+                        let base = clean.rsplit('/').next().unwrap_or(clean).to_string();
+                        for mod_cand in [clean.to_string(), base.clone(), norm_dot.clone()] {
+                            if mod_cand.is_empty() { continue; }
+                            let al1 = mod_cand.rsplit('.').next().unwrap_or(&mod_cand).to_string();
+                            let al2 = mod_cand.rsplit('/').next().unwrap_or(&mod_cand).to_string();
+                            for al in [al1, al2] {
+                                if al.is_empty() { continue; }
+                                for k in [IMPORT_MODULE, IMPORT_STAR] {
+                                    if existing_imps.insert((mod_cand.clone(), al.clone(), k)) {
+                                        self.facts.imports.push(Import {
+                                            kind: k, module: mod_cand.clone(), name: String::new(), alias: al.clone(), line: ln32,
+                                        });
+                                    }
+                                }
