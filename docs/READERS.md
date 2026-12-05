@@ -11,7 +11,7 @@ test claims is listed here, and every listed construct is claimed by a test.
 
 ## JavaScript — `tests/js_coverage.rs`
 
-Covered (41):
+Covered (42):
 
 - private field holding a function keeps its marker
 - require in a comparison is not an import
@@ -54,12 +54,11 @@ Covered (41):
 - for-of statement with an inline body
 - c-style for with an inline body
 - computed method key in a class body
+- labelled statement
 
-Known gaps (3):
+Known gaps (1):
 
 - arrow returning a class expression
-- declare field without an initialiser
-- labelled statement
 
 ## TypeScript — `tests/ts_coverage.rs`
 
