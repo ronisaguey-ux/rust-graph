@@ -12478,3 +12478,67 @@ fn dotted_piece(text: &str) -> bool {
                     if let Ok(idx) = form[num_start..i].parse::<usize>() {
                         out.push_str(&(idx + base).to_string());
                     } else {
+                        out.push_str(&form[num_start..i]);
+                    }
+                }
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn parse_cs_hole(&mut self, hole: &[u8], base_line: u32) -> Option<String> {
+        let mut buf = Vec::with_capacity(hole.len() + 30);
+        buf.extend_from_slice(b"class _ { void _() {\n");
+        buf.extend_from_slice(hole);
+        buf.extend_from_slice(b";\n} }");
+        let sub_tree = crate::deep_integration::parse_file(&buf, crate::deep_integration::Lang::CSharp)?;
+        let mut sub = Walker::new(&buf, &sub_tree, crate::deep_integration::Lang::CSharp);
+        sub.run();
+        let sym = sub.facts.symbols.into_iter().find(|s| s.kind == KIND_FUNCTION)?;
+        let symbol_idx = self.frame().symbol;
+        let base_idx = self.facts.symbols[symbol_idx].calls.len();
+        for call in sym.calls {
+            let line = base_line + call.line.saturating_sub(2);
+            self.push_call(call.path, line);
+        }
+        let events = sym.events.trim();
+        if events.starts_with("[\"x\",") && events.ends_with(']') {
+            if let Some(c1) = events.find(',') {
+                if let Some(rel_c2) = events[c1 + 1..].find(',') {
+                    let val = &events[c1 + 1 + rel_c2 + 1..events.len() - 1];
+                    return Some(Self::shift_call_indices(val, base_idx));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn cs_interpolated_calls(&mut self, id: u32) {
+        let base_line = self.line(id);
+        let text = self.text(id).to_vec();
+        for (hole, offset) in Self::cs_interpolated_holes(&text) {
+            let _ = self.parse_cs_hole(&hole, base_line + offset);
+        }
+    }
+
+    pub(crate) fn cs_interpolated_form(&mut self, id: u32) -> String {
+        let base_line = self.line(id);
+        let text = self.text(id).to_vec();
+        let mut parts = Vec::new();
+        for (hole, offset) in Self::cs_interpolated_holes(&text) {
+            if let Some(form) = self.parse_cs_hole(&hole, base_line + offset) {
+                if form != "0" {
+                    parts.push(form);
+                }
+            }
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.remove(0),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        }
+    }
+}
