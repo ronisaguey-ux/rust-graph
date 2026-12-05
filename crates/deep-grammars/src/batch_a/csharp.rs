@@ -520,6 +520,13 @@ rust_graph_deep::grammar! { CSHARP {
     list_pattern_items: list_pattern_item ("," list_pattern_item)* [","],
     list_pattern_item: spread_element | _pattern,
     spread_element: SPREAD [_expression],
+    // `_items = [];`, `return [a, ..rest];`: C# 12's collection expression. The
+    // expression table had no `[` at all, so every one was an error node, and
+    // the recovery after it filed the next `_items[index] = value` under the
+    // target `index`.
+    collection_expression: "[" [collection_items] "]",
+    collection_items: _collection_item ("," _collection_item)* [","],
+    _collection_item: spread_element | _expression,
     pattern_object: "{" [pattern_members] "}",
     pattern_members: _pattern_member ("," _pattern_member)*,
     _pattern_member: _name ":" _pattern,
@@ -606,6 +613,7 @@ rust_graph_deep::grammar! { CSHARP {
         | &("@" _name) _name
         | &(cast_type _cast_operand) cast_expression
         | parenthesized_expression
+        | collection_expression
         | _literal
         | _name
         | "this"
@@ -651,7 +659,12 @@ rust_graph_deep::grammar! { CSHARP {
     lambda_parameter: [attributes] [_local_modifiers] _type _name | _name,
     cast_type: "(" _type ")",
     cast_expression: cast_type _expression@unary,
-    _cast_operand: _literal | _name | "this" | "base" | "new" | "typeof" | "sizeof" | "!" | "~",
+    // `(OverrideMode)(_mode & ModeMask)`, `(ExpressionType)(-1)`: the spec reads
+    // `(x)(y)` as a cast whatever `x` is (12.9.7). With no parenthesised operand
+    // here the pair was an invocation of a parenthesised name: the cast type was
+    // lost and the lexer's return value never paired. `(T)(object)v` is a cast
+    // of a cast, and `(object)` is a type, not a parenthesised expression.
+    _cast_operand: _literal | _name | "this" | "base" | "new" | "typeof" | "sizeof" | "!" | "~" | &(cast_type) cast_type | parenthesized_expression,
     // `ref x` is an expression that may only stand where a value is stored or
     // returned: `ref int a = ref b;`, `return ref x;`, `=> ref x`. Written as a
     // prefix operator of the expression table it collided with an argument's
