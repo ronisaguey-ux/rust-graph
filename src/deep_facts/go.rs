@@ -1278,3 +1278,323 @@ impl<'a> Walker<'a> {
         // arguments as a call of its dotted name. The tree flattened the whole
         // section into name words, so every attributed declaration in the
         // corpus lost the call: `[Obsolete(…)]`, `[DllImport(…)]`,
+        // `[LibraryImport(…)]` and `[DefaultDllImportSearchPaths(…)]` were
+        // 1,081 of the corpus files on their own.
+        if self.language.name == "csharp" && matches!(kind, "attribute_section" | "attribute_list") {
+            return self.csharp_attribute_section(id, false);
+        }
+        // `Car.class`: the node is its dotted path and nothing else. Pushed by
+        // the member list below and then read child by child as well, the
+        // value came out `m:[Car.class,Car,class]` - three names for one.
+        if kind == "class_literal" {
+            let path = self.decl_path(id);
+            if !path.is_empty() {
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, &path);
+                out.push(']');
+                return out;
+            }
+        }
+        // `catch (IOException e) { … }` read as a value: the one-pass reader
+        // reads the declaration as a call of the keyword with the exception as
+        // its argument (see `java_catch_clause`).
+        if self.language.name == "java" && kind == "catch_clause" {
+            return self.java_catch_clause(id);
+        }
+        let mut parts = Vec::new();
+        // `fs.WalkDir(fsys, ".", func(name string, …) error { … })`: the lexer
+        // opens a call at a function literal's parameter list, because a `func(`
+        // is a callee to a reader with no keyword table in value position. The
+        // tree writes the parameters as a type, so the call atom was missing
+        // from every callback passed to a call — 643 loss rows in one cluster,
+        // the largest left in the corpus.
+        if self.language.name == "go" && kind == "func_literal" {
+            if let Some(params) = self.child_of_kind(id, "parameter_list") {
+                let args = self.arguments(params);
+                let index = self.push_call("func".to_string(), self.line(id));
+                parts.push(format!("[\"c\",{index},0,{args}]"));
+            }
+        }
+        if matches!(
+            kind,
+            // `JObject.Parse(x)`: the C# grammar keeps a member access as
+            // `member_access` with two name leaves, and without it every call
+            // through a type or an object lost its receiver and the whole
+            // dotted name with it - 592 rows of one C# slice.
+            "member_access"
+                | "selector_expression" | "qualified_type" | "field_access" | "dotted_name" | "scoped_identifier"
+                | "navigation_expression"
+                | "scoped_type_identifier" | "nested_type_identifier" | "class_literal" | "method_reference"
+        ) {
+            let path = self.decl_path(id);
+            if !path.is_empty() {
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, &path);
+                out.push(']');
+                parts.push(out);
+                if self.language.name == "go" {
+                    if let Some(stripped) = path.strip_prefix("in.").or_else(|| path.strip_prefix("as.")) {
+                        if !stripped.is_empty() {
+                            let mut s_out = "[\"n\",".to_string();
+                            push_string(&mut s_out, stripped);
+                            s_out.push(']');
+                            parts.push(s_out);
+                        }
+                    }
+                }
+                // A Java dotted name whose base names something and whose
+                // leaves spell the path is one name to the one-pass reader
+                // (`n:Label.FLAG_DEBUG_ONLY`, `n:BigInteger.class`). Descending
+                // into its children as well wrote the path and each segment
+                // beside it
+                // (`m:[n:Label.FLAG_DEBUG_ONLY,n:Label,n:FLAG_DEBUG_ONLY]`), a
+                // value the lexer never writes (java: ClassReader,
+                // JdbcClientQueryTests). A cast receiver keeps the descent: the
+                // lexer writes the cast's own names beside the member, and Go's
+                // selectors are its own shape.
+                if self.language.name == "java" && !self.decl_has_call(id) {
+                    let leaves: Vec<String> =
+                        self.children(id).iter().filter_map(|&child| self.leaf_name(child)).collect();
+                    let base_named = self
+                        .children(id)
+                        .first()
+                        .is_some_and(|&first| !self.decl_path_seg(first, true).is_empty());
+                    if base_named && !leaves.is_empty() && leaves.join(".") == path {
+                        return parts.pop().unwrap_or_else(|| "0".to_string());
+                    }
+                }
+            }
+        }
+        for child in self.children(id) {
+            let value = self.decl_value(child);
+            if !value.is_empty() {
+                parts.push(value);
+            }
+        }
+        let comma = self.children(id).iter().any(|&child| self.kind(child) == ",");
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ if comma => format!("[\"t\",[{}]]", parts.join(",")),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        }
+    }
+
+    /// One C# attribute section as the lexer writes it: `["t",[ … ]]` with a
+    /// call per attribute that has arguments and a name per attribute that has
+    /// none. `record_only` writes the calls and no value, which is what a
+    /// second section on one declaration does: the lexer keeps its calls and
+    /// never puts it in the header event.
+    /// Append a C# declaration's attribute list to its header event. Only the
+    /// first section is written; every later one is record-only, because that
+    /// is where the one-pass reader puts it.
+    pub(crate) fn csharp_attributes(&mut self, id: u32, attributed: &mut bool, parts: &mut Vec<String>) {
+        if matches!(self.kind(id), "attribute_section" | "attribute_list") {
+            let value = self.csharp_attribute_section(id, *attributed);
+            *attributed = true;
+            if !value.is_empty() {
+                parts.push(value);
+            }
+            return;
+        }
+        for section in self.children(id) {
+            if matches!(self.kind(section), "attributes" | "attribute_section" | "attribute_list") {
+                self.csharp_attributes(section, attributed, parts);
+            }
+        }
+    }
+
+    pub(crate) fn csharp_attribute_section(&mut self, id: u32, record_only: bool) -> String {
+        if let Some(text) = self.call_texts.get(&id) {
+            return if record_only { String::new() } else { text.clone() };
+        }
+        let mut pieces: Vec<String> = Vec::new();
+        for child in self.children(id) {
+            if self.kind(child) != "attribute" {
+                continue;
+            }
+            // `[return: NotNull]`, `[assembly: X]`: the target is part of the
+            // section, not part of the attribute's name.
+            let mut members = self.children(child);
+            if let Some(at) = members.iter().position(|&node| self.kind(node) == ":") {
+                members = members[(at + 1)..].to_vec();
+            }
+            let list = members.iter().copied().find(|&node| {
+                matches!(self.kind(node), "attribute_arguments" | "arguments" | "argument_list")
+            });
+            let mut words: Vec<String> = Vec::new();
+            for node in members.iter().copied() {
+                if Some(node) == list || matches!(self.kind(node), "." | "(") {
+                    continue;
+                }
+                if let Some(word) = self.leaf_name(node) {
+                    words.push(word);
+                }
+            }
+            let path = words.join(".");
+            let mut items: Vec<u32> = Vec::new();
+            if let Some(list) = list {
+                for node in self.children(list) {
+                    if self.is_layout(node) || matches!(self.kind(node), "(" | ")" | ",") {
+                        continue;
+                    }
+                    items.push(node);
+                }
+            }
+            if items.is_empty() {
+                // `[Obsolete]` is a name to the lexer and never a call.
+                if !record_only && !path.is_empty() {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &path);
+                    out.push(']');
+                    pieces.push(out);
+                }
+                continue;
+            }
+            let line = self.line(child);
+            let index = self.push_call(path.clone(), line);
+            let mut args = String::from("[");
+            for (nth, node) in items.iter().copied().enumerate() {
+                if nth > 0 {
+                    args.push(',');
+                }
+                // `Value = "a"`: a named attribute argument is the lexer's
+                // keyword form `["k",name,value]`.
+                let inner = self.children(node);
+                // `EntryPoint = "getppid"`: the C# grammar keeps a named
+                // attribute argument as an assignment, and the lexer reads it
+                // as a keyword argument, so the name is part of the value.
+                let named = matches!(self.kind(node), "assignment" | "assignment_expression" | "named_attribute_argument")
+                    || inner.iter().any(|&row| self.kind(row) == ":");
+                let value = if named {
+                    let name = inner
+                        .iter()
+                        .copied()
+                        .filter(|&row| self.kind(row) != ":" && self.leaf_name(row).is_some())
+                        .next()
+                        .and_then(|row| self.leaf_name(row))
+                        .unwrap_or_default();
+                    let value = inner
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|&row| self.kind(row) != ":" && !self.is_layout(row) && Some(row) != inner.first().copied())
+                        .map(|row| self.form(row))
+                        .unwrap_or_else(|| "0".to_string());
+                    let mut keyed = "[\"k\",".to_string();
+                    push_string(&mut keyed, &name);
+                    keyed.push(',');
+                    keyed.push_str(&value);
+                    keyed.push(']');
+                    keyed
+                } else {
+                    self.form(node)
+                };
+                args.push_str(&value);
+            }
+            args.push(']');
+            let receiver = match path.rsplit_once('.') {
+                Some((head, _)) if !head.is_empty() => {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, head);
+                    out.push(']');
+                    out
+                }
+                _ => "0".to_string(),
+            };
+            pieces.push(format!("[\"c\",{index},{receiver},{args}]"));
+        }
+        let text = if pieces.is_empty() { String::new() } else { format!("[\"t\",[{}]]", pieces.join(",")) };
+        self.call_texts.insert(id, text.clone());
+        if record_only { String::new() } else { text }
+    }
+
+    /// The value a C# lambda writes into the statement that holds it: its
+    /// body's value, with every call in that body recorded. An empty block, or
+    /// a body that writes nothing, is `0` - which is what the one-pass reader
+    /// writes for `() => { }`.
+    pub(crate) fn cs_lambda_value(&mut self, id: u32) -> String {
+        let Some(body) = self.children(id).into_iter().rev().find(|&child| !self.is_layout(child)) else {
+            return "0".to_string();
+        };
+        if self.kind(body) != "block" {
+            return self.form(body);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for statement in self.children(body) {
+            if self.is_layout(statement) {
+                continue;
+            }
+            let value = self.form(statement);
+            if !value.is_empty() {
+                parts.push(value);
+            }
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        }
+    }
+
+    /// The value a C# generic invocation writes: the callee's name, then each
+    /// type argument's name, then the arguments' value, merged. Every call
+    /// inside the arguments is recorded on the way, because it is part of the
+    /// same statement to the one-pass reader.
+    pub(crate) fn cs_generic_invocation(&mut self, id: u32) -> String {
+        let children = self.children(id);
+        let mut callee_form: Option<String> = None;
+        let mut type_args: Vec<String> = Vec::new();
+        let mut args_form: Option<String> = None;
+        let mut trailing: Vec<String> = Vec::new();
+        for (index, &child) in children.iter().enumerate() {
+            let kind = self.kind(child);
+            if index == 0 {
+                // `new Action(() => Map(x)).Go<Ex>(y)`: the callee is a member
+                // access whose receiver is itself a call. The name alone dropped
+                // that receiver, so `Action` lost its row. Form the receiver first,
+                // so its call is recorded before the outer call's arguments, as
+                // the source reads.
+                if self.language.name == "csharp" && self.kind(child) == "member_access" {
+                    let object = self.children(child).into_iter().find(|&part| !self.is_layout(part) && self.kind(part) != ".");
+                    if let Some(object) = object.filter(|&object| self.value_root_call(object).is_some()) {
+                        let value = self.form(object);
+                        if !value.is_empty() && value != "0" {
+                            trailing.push(value);
+                        }
+                    }
+                }
+                let path = self.path_of(child);
+                if !path.is_empty() && !path.starts_with('.') {
+                    if matches!(self.kind(child), "member_access" | "conditional_member_access" | "element_access") {
+                        if let Some(&object) = self.children(child).first() {
+                            self.form(object);
+                        }
+                    }
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &path);
+                    out.push(']');
+                    callee_form = Some(out);
+                } else {
+                    let mut out = self.form(child);
+                    if path.starts_with('.') {
+                        let name = path.trim_start_matches('.');
+                        if !name.is_empty() {
+                            let mut n = "[\"n\",".to_string();
+                            push_string(&mut n, name);
+                            n.push(']');
+                            out = if out == "0" || out.is_empty() {
+                                n
+                            } else {
+                                format!("[\"m\",[{out},{n}]]")
+                            };
+                        }
+                    }
+                    if !out.is_empty() && out != "0" {
+                        callee_form = Some(out);
+                    }
+                }
+                continue;
+            }
+            if kind == "type_arguments" {
+                for arg in self.children(child) {
