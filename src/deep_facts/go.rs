@@ -11518,3 +11518,323 @@ fn dotted_piece(text: &str) -> bool {
         }
         let line = self.call_line(callee, id);
         let args = children
+            .iter()
+            .copied()
+            .find(|&child| (matches!(self.kind(child), "argument_list" | "arguments" | "template_string") || (self.kind(child) == "call_arguments" && !matches!(self.facts.tag.as_str(), "ZIG" | "R"))));
+        let mut targ = None;
+        if let Some(list) = args.filter(|&list| self.kind(list) == "template_string") {
+            let inner = self.form(list);
+            if path.is_empty() && inner != "0" {
+                receiver = format!("[\"m\",[{receiver},{inner}]]");
+            } else if inner != "0" {
+                targ = Some(format!("[{inner}]"));
+            }
+        }
+        // `new Product { ExpiryDate = new DateTime(2000, 9, 28) }`: an object
+        // initialiser is not an argument list, so nothing walked its items and
+        // every call written inside one was lost - `DateTime` alone cost 58
+        // files. Each item's value is a value of its own, and a lambda among
+        // them keeps its own reading, which `c_calls_in_pub` already honours.
+        let mut nested = Vec::new();
+        for child in children.iter().copied() {
+            if matches!(self.kind(child), "object_initializer" | "array_initializer" | "collection_initializer") {
+                self.c_calls_in_pub(child, &mut nested);
+            }
+        }
+        for call in nested {
+            self.form(call);
+        }
+        let index = self.push_call(path, line);
+        let mut arg_list = match args {
+            Some(list) if self.kind(list) == "template_string" => targ.unwrap_or_else(|| "[]".to_string()),
+            Some(list) => self.arguments(list),
+            None if matches!(self.facts.tag.as_str(), "RB" | "CR") => {
+                let mut items = Vec::new();
+                let mut past_callee = false;
+                for &child in &children {
+                    if !past_callee {
+                        if child == callee {
+                            past_callee = true;
+                        }
+                        continue;
+                    }
+                    let ck = self.kind(child);
+                    if (self.is_layout(child) && !matches!(ck, "simple_symbol" | "symbol")) || matches!(ck, "do_block" | "brace_block" | "block" | ",") {
+                        continue;
+                    }
+                    if ck == "label_argument" {
+                        let lch = self.children(child);
+                        let key = lch.first().map(|&n| self.text_string(n).trim_end_matches(':').to_string()).unwrap_or_default();
+                        let val = lch.iter().rev().copied().find(|&n| (!self.is_layout(n) || matches!(self.kind(n), "simple_symbol" | "symbol")) && Some(n) != lch.first().copied()).map(|n| self.form(n)).unwrap_or_else(|| "0".to_string());
+                        if !key.is_empty() {
+                            let mut k = String::from("[\"k\",");
+                            push_string(&mut k, &key);
+                            k.push(',');
+                            k.push_str(&val);
+                            k.push(']');
+                            items.push(k);
+                        }
+                    } else if matches!(ck, "simple_symbol" | "symbol") {
+                        let sym = self.text_string(child).trim_start_matches(':').to_string();
+                        if !sym.is_empty() {
+                            let mut n = String::from("[\"n\",");
+                            push_string(&mut n, &sym);
+                            n.push(']');
+                            items.push(n);
+                        } else {
+                            items.push("0".to_string());
+                        }
+                    } else {
+                        let f = self.form(child);
+                        items.push(if f.is_empty() { "0".to_string() } else { f });
+                    }
+                }
+                format!("[{}]", items.join(","))
+            }
+            None if self.facts.tag == "NIM" && self.kind(id) == "command_call" => {
+                let mut items = Vec::new();
+                for &child in &children {
+                    if child == callee || self.is_layout(child) || matches!(self.kind(child), "," | ";") {
+                        continue;
+                    }
+                    if self.kind(child) == "parenthesized" {
+                        for inner in self.children(child) {
+                            if self.is_layout(inner) || matches!(self.kind(inner), "(" | ")" | ",") {
+                                continue;
+                            }
+                            let f = self.form(inner);
+                            items.push(if f.is_empty() { "0".to_string() } else { f });
+                        }
+                    } else {
+                        let f = self.form(child);
+                        items.push(if f.is_empty() { "0".to_string() } else { f });
+                    }
+                }
+                format!("[{}]", items.join(","))
+            }
+            None => "[]".to_string(),
+        };
+        if self.is_kotlin() && !self.in_kotlin_expr_body {
+            let mut trailing = Vec::new();
+            for &child in &children {
+                if matches!(self.kind(child), "lambda_literal" | "annotated_lambda" | "labeled_lambda") {
+                    trailing.push(self.form(child));
+                }
+            }
+            if !trailing.is_empty() {
+                if arg_list == "[]" {
+                    arg_list = format!("[{}]", trailing.join(","));
+                } else if arg_list.ends_with(']') {
+                    arg_list.pop();
+                    arg_list.push(',');
+                    arg_list.push_str(&trailing.join(","));
+                    arg_list.push(']');
+                }
+            }
+        }
+        // `ResettableValue<(Int, Int) -> Bool>({ $0 == $1 })`: a generic
+        // specialization called with arguments is not a call to the lexer. It
+        // writes the type's names and the arguments' values as one value, so
+        // the form is that value and no `c`.
+        if self.language.name == "swift" && self.kind(callee) == "generic_specialization" && arg_list.len() > 2 {
+            let base = self.form(callee);
+            let inner = arg_list[1..arg_list.len() - 1].to_string();
+            let out = format!("[\"m\",[{base},{inner}]]");
+            return (out, Some((index as u32, receiver)));
+        }
+        // `Buf<Element>.create(n: 1)`: the lexer reads a member call on a
+        // specialized type as the type's names followed by an anonymous call.
+        if self.language.name == "swift"
+            && self.kind(callee) == "navigation_expression"
+            && self.children(callee).first().is_some_and(|&base| self.kind(base) == "generic_specialization")
+        {
+            let base = self.children(callee)[0];
+            let mut parts = Vec::new();
+            for child in self.children(base) {
+                if self.is_layout(child) || matches!(self.kind(child), "<" | ">" | ",") {
+                    continue;
+                }
+                let value = self.form(child);
+                if !value.is_empty() && value != "0" {
+                    parts.push(value);
+                } else if self.language.name == "csharp" {
+                    if let Some(word) = self.leaf_name(child) {
+                        let mut out = "[\"n\",".to_string();
+                        push_string(&mut out, &word);
+                        out.push(']');
+                        parts.push(out);
+                    }
+                }
+            }
+            parts.push(format!("[\"c\",{index},0,{arg_list}]"));
+            return (format!("[\"m\",[{}]]", parts.join(",")), Some((index as u32, "0".to_string())));
+        }
+        let mut out = if self.language.name == "csharp"
+            && self.kind(id) == "object_creation"
+            && matches!(self.kind(callee), "array_type" | "generic_type")
+            && args.is_none()
+        {
+            let mut parts = Vec::new();
+            let base = self.form(callee);
+            if base != "0" {
+                parts.push(base);
+            }
+            for child in children.iter().copied() {
+                if matches!(self.kind(child), "object_initializer" | "array_initializer" | "collection_initializer") {
+                    let init_form = self.form(child);
+                    if init_form != "0" {
+                        parts.push(init_form);
+                    }
+                }
+            }
+            match parts.len() {
+                0 => "0".to_string(),
+                1 => parts.remove(0),
+                _ => format!("[\"m\",[{}]]", parts.join(",")),
+            }
+        } else {
+            let mut c_out = format!("[\"c\",{index},{receiver},{arg_list}]");
+            if self.language.name == "csharp" && self.kind(id) == "object_creation" {
+                let mut init_parts = Vec::new();
+                for child in children.iter().copied() {
+                    if matches!(self.kind(child), "object_initializer" | "array_initializer" | "collection_initializer") {
+                        let init_form = self.form(child);
+                        if init_form != "0" {
+                            init_parts.push(init_form);
+                        }
+                    }
+                }
+                if !init_parts.is_empty() {
+                    if args.is_none() && self.kind(callee) != "generic_type" {
+                        let mut parts = Vec::new();
+                        let callee_path = self.path_of(callee);
+                        if !callee_path.is_empty() {
+                            let mut name = String::from("[\"n\",");
+                            push_string(&mut name, &callee_path);
+                            name.push(']');
+                            parts.push(name);
+                        }
+                        parts.extend(init_parts);
+                        c_out = format!("[\"m\",[{}]]", parts.join(","));
+                    } else {
+                        let mut parts = vec![c_out];
+                        parts.extend(init_parts);
+                        c_out = format!("[\"m\",[{}]]", parts.join(","));
+                    }
+                }
+            }
+            c_out
+        };
+        // `new ClassHandlerObserver<TTarget>(action)`: a generic constructor
+        // names both its class and its type arguments in the one-pass reader's
+        // value, while the constructor call itself keeps only the runtime args.
+        if self.language.name == "csharp" && self.kind(id) == "object_creation" && self.kind(callee) == "generic_type" && args.is_some() {
+            if let Some(type_args) = self.child_of_kind(callee, "type_arguments") {
+                let targs = self.form(type_args);
+                if targs != "0" {
+                    let mut parts = Vec::new();
+                    let callee_path = self.path_of(callee);
+                    if !callee_path.is_empty() {
+                        let mut name = String::from("[\"n\",");
+                        push_string(&mut name, &callee_path);
+                        name.push(']');
+                        parts.push(name);
+                    }
+                    parts.push(targs);
+                    parts.push(out);
+                    out = format!("[\"m\",[{}]]", parts.join(","));
+                }
+            }
+        }
+        let _ = is_new;
+        let link = (index as u32, receiver);
+        (out, Some(link))
+    }
+
+    /// The called path and the receiver form: `f(x)` -> (`f`, `0`),
+    /// `a.b.c(x)` -> (`a.b.c`, `["n","a.b"]`), `A().b()` -> (`.b`,
+    /// `["c",0,0,[]]`) with the index of the `A` call the walk recorded.
+    pub(crate) fn call_target(&self, callee: u32, receiver_call: Option<String>) -> (String, String) {
+        match self.kind(callee) {
+            "subscript" | "subscript_expression" | "index_expression" if !self.path_of(callee).is_empty() => {
+                match self.children(callee).first().copied() {
+                    Some(inner) => self.call_target(inner, receiver_call),
+                    None => (String::new(), "0".to_string()),
+                }
+            }
+            // `.macOS("10.10")`: an implicit member has no receiver, and the
+            // call is named by the member alone. Read through the default arm
+            // it had no name at all, so the call the lexer records was missing.
+            "implicit_member_expression" => (self.member_name(callee), "0".to_string()),
+            // `s.go()` / `s->go()` in the C family: the grammar writes a field
+            // access as `field_expression`, and read through the default arm
+            // the call had no name at all.
+            // `new ExampleTest.ClassA(0)`: C# parses a qualified constructor
+            // type as `qualified_type`. Without splitting it here, `call_target`
+            // kept the dotted path and dropped the owner from the receiver slot.
+            "attribute" | "member_expression" | "member_access_expression" | "nullsafe_member_access_expression" | "member_access" | "null_aware_member"
+            | "conditional_member_access" | "navigation_expression" | "optional_chaining_expression"
+            | "field_expression" | "select" | "qualified_type"
+            | "member" | "safe_member" | "scope" | "scoped_property_access_expression" => {
+                let children = self.children(callee);
+                let name = self.member_name(callee);
+                let object = children.first().copied();
+                let receiver_path = object.map(|node| self.path_of(node)).unwrap_or_default();
+                let path = if receiver_path.is_empty() {
+                    format!(".{name}")
+                } else {
+                    format!("{receiver_path}.{name}")
+                };
+                let receiver = if !receiver_path.is_empty() && !receiver_path.starts_with('.') {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &receiver_path);
+                    out.push(']');
+                    out
+                } else {
+                    receiver_call.unwrap_or_else(|| "0".to_string())
+                };
+                (path, receiver)
+            }
+            // Scala spells a qualified type in a `new` as flat children
+            // (`new` / `java` / `.` / `util` / `.` / `ArrayList` /
+            // `type_arguments`). Reading only the first identifier named the
+            // call `java`, so every `new java.util.X[T](..)` lost its call.
+            "new_expression" if self.language.name == "scala" => {
+                let parts: Vec<String> = self
+                    .children(callee)
+                    .into_iter()
+                    .filter(|&child| matches!(self.kind(child), "identifier" | "type_identifier"))
+                    .map(|child| self.text_string(child))
+                    .collect();
+                let path = parts.join(".");
+                // The lexer writes a qualified constructor with the owner in
+                // the receiver slot (`c(n:java.util;[..])`), so split the dotted
+                // type the same way a `select` callee is split.
+                let receiver = if parts.len() > 1 {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &parts[..parts.len() - 1].join("."));
+                    out.push(']');
+                    out
+                } else {
+                    "0".to_string()
+                };
+                (path, receiver)
+            }
+            // The lexer records the scope of `a::b::f()` as the receiver.
+            "qualified_identifier" | "qualified_expression" if self.language.name == "cpp" => {
+                let path = self.path_of(callee);
+                match path.rsplit_once('.') {
+                    Some((owner, _)) => {
+                        let mut out = "[\"n\",".to_string();
+                        push_string(&mut out, owner);
+                        out.push(']');
+                        (path, out)
+                    }
+                    None => (path, "0".to_string()),
+                }
+            }
+            "call" | "call_expression" | "new_expression" => {
+                // `f()(...)`: the callee is an inner call, and the name is the
+                // inner call's own callee. It has to be looked for *inside*
+                // `callee`: a call node reaches this arm as its own callee when
+                // the grammar recovers a call with no operand, and recursing on
