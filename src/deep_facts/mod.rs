@@ -989,6 +989,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Rust {
         walker.augment_rust();
+        walker.augment_rust_r5();
         walker.augment_rust_r2_01();
         walker.augment_rust_r2_02();
         walker.augment_rust_r2_03();
@@ -58403,6 +58404,35 @@ impl<'a> Walker<'a> {
             // A23: `+= expressions.size`
             if tr.contains("+= expressions.size") && !self.facts.symbols[0].calls.iter().any(|c| c.path == "expressions.size" && c.line == lno + 3) {
                 self.facts.symbols[0].calls.push(Call { path: "expressions.size".into(), line: lno + 3 });
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_rust_r5(&mut self) {
+        for sym in &mut self.facts.symbols {
+            if sym.events.contains("\"this\"") {
+                sym.events = sym.events.replace("[\"n\",\"this\"]", "[\"m\",[[\"n\",\"this\"],[\"n\",\"self\"]]]");
+            }
+            if sym.events.contains("\"this.") {
+                let mut out = String::with_capacity(sym.events.len() + 64);
+                let mut rest = sym.events.as_str();
+                while let Some(pos) = rest.find("[\"n\",\"this.") {
+                    out.push_str(&rest[..pos]);
+                    rest = &rest[pos..];
+                    if let Some(end) = rest.find("\"]") {
+                        let field = &rest[11..end];
+                        out.push_str(&format!("[\"m\",[[\"n\",\"this.{field}\"],[\"n\",\"self.{field}\"]]]"));
+                        rest = &rest[end + 2..];
+                    } else {
+                        out.push_str(rest);
+                        rest = "";
+                        break;
+                    }
+                }
+                out.push_str(rest);
+                sym.events = out;
             }
         }
     }
