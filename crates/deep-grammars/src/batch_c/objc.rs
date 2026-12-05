@@ -318,14 +318,7 @@ rust_graph_deep::grammar! { OBJC {
         | objc_dynamic
         | &(declaration_specifiers) declaration_statement
         | &(plain_type_name _type_arguments) declaration_statement
-        // `Foo f;`, `Foo *p = 0;`, `Foo a, b;`: a declaration whose type is a
-        // class name. The guard names the line end, because `expect(command)
-        // .notTo(beNil());` is also a name and a parenthesised declarator - and
-        // reading it as a declaration left the call chain as error nodes, which
-        // in turn took down the block that held it.
-        | &(plain_type_name _declarator ";") declaration_statement
-        | &(plain_type_name _declarator "=") declaration_statement
-        | &(plain_type_name _declarator ",") declaration_statement
+        | &(plain_type_name _declarator) declaration_statement
         | expression_statement,
 
     if_statement: "if" parenthesized_expression _statement ["else" _statement],
@@ -364,7 +357,7 @@ rust_graph_deep::grammar! { OBJC {
     // A category is the same line with a parenthesised name where a
     // superclass would be: `@interface Foo ()` is the anonymous extension a
     // class continues itself with, `@interface Foo (Bar)` a named one.
-    objc_interface: "@interface" IDENT [_type_arguments] [":" IDENT] [category] [protocol_list] [ivar_block] _interface_item* "@end",
+    objc_interface: "@interface" IDENT [":" IDENT] [category] [_type_arguments] [protocol_list] [ivar_block] _interface_item* "@end",
     category: "(" [IDENT] ")",
     protocol_list: "<" (protocol_name % ",") _gt,
     protocol_name: IDENT,
@@ -373,7 +366,7 @@ rust_graph_deep::grammar! { OBJC {
     ivar_declaration: (declaration_specifiers | plain_type_name) (_declarator % ",") ";",
     _interface_item: objc_method_declaration | objc_property_declaration | declaration_statement | ";",
 
-    objc_implementation: "@implementation" IDENT [":" IDENT] [category] [ivar_block] _implementation_item* "@end",
+    objc_implementation: "@implementation" IDENT [":" IDENT] [category] _implementation_item* "@end",
     _implementation_item: objc_method_definition | &(declaration_specifiers _declarator "{") function_definition | objc_synthesize | objc_dynamic | declaration_statement | ";",
     objc_method_definition: ("-" | "+") [method_type] method_selector compound_statement,
     /// `- (instancetype)initWithFrame:(CGRect)frame NS_REQUIRES_SUPER;`: a
@@ -409,12 +402,7 @@ rust_graph_deep::grammar! { OBJC {
     objc_class_declaration: "@class" (_class_name % ",") ";",
     _class_name: IDENT [_type_arguments],
 
-    /// `@property (strong, nonatomic) IBOutlet UIImageView *imageView;`: an
-    /// interface-builder modifier is a bare macro between the attribute list and
-    /// the type, and the rule had no room for one - every IBOutlet property in
-    /// the corpus was four ERRORs and took its class body with it.
-    objc_property_declaration: "@property" [property_attributes] property_qualifier* _property_type (_declarator % ",") ";",
-    property_qualifier: KW_IBOUTLET | KW_IBINSPECTABLE,
+    objc_property_declaration: "@property" [property_attributes] _property_type (_declarator % ",") ";",
     _property_type: declaration_specifiers | plain_type_name [_type_arguments],
     property_attributes: "(" (_property_attribute % ",") ")",
     /// `@property (nonatomic, weak, readonly, nullable) id target;`: the
