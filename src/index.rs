@@ -45,6 +45,10 @@ pub struct Index {
     by_name: Vec<u32>,
     /// First row of each file; rows are appended file by file.
     file_start: Vec<u32>,
+    /// Row numbers within each file's range, sorted by name and then row, so a
+    /// lookup in one file is a binary search rather than a scan of the file.
+    /// Ties keep file order, so the first match is the row a scan finds first.
+    by_file_name: Vec<u32>,
 }
 
 fn stem_of(path: &str) -> &str {
@@ -91,6 +95,11 @@ impl Index {
         self.by_name = (0..self.rows.len() as u32).collect();
         let rows = &self.rows;
         self.by_name.sort_unstable_by_key(|row| (rows[*row as usize].name, *row));
+        self.by_file_name = (0..self.rows.len() as u32).collect();
+        for pair in self.file_start.windows(2) {
+            let range = pair[0] as usize..pair[1] as usize;
+            self.by_file_name[range].sort_unstable_by_key(|row| (rows[*row as usize].name, *row));
+        }
         self.keys.shrink_to_fit();
     }
 
@@ -105,20 +114,31 @@ impl Index {
         &self.rows[start..end]
     }
 
+    /// The rows of a file named `name`, in file order. The resolver asks this
+    /// once per call site, so a scan of the file here made a file of N
+    /// functions that each call something cost N squared.
+    fn named_in(&self, file: u32, name: u64) -> impl Iterator<Item = &Row> {
+        let start = self.file_start[file as usize] as usize;
+        let end = self.file_start[file as usize + 1] as usize;
+        let sorted = &self.by_file_name[start..end];
+        let first = sorted.partition_point(|row| self.rows[*row as usize].name < name);
+        sorted[first..].iter().map(|row| &self.rows[*row as usize]).take_while(move |row| row.name == name)
+    }
+
     /// Top-level definitions of `name` in a file, functions before classes.
     pub fn top_level(&self, file: u32, name: u64) -> Option<Row> {
-        let rows = self.rows_in(file);
-        rows.iter().find(|row| row.name == name && row.owner == 0 && row.kind != KIND_CLASS).or_else(|| {
-            rows.iter().find(|row| row.name == name && row.owner == 0)
-        }).copied()
+        self.named_in(file, name)
+            .find(|row| row.owner == 0 && row.kind != KIND_CLASS)
+            .or_else(|| self.named_in(file, name).find(|row| row.owner == 0))
+            .copied()
     }
 
     pub fn member(&self, file: u32, owner: u64, name: u64) -> Option<Row> {
-        self.rows_in(file).iter().find(|row| row.name == name && row.owner == owner).copied()
+        self.named_in(file, name).find(|row| row.owner == owner).copied()
     }
 
     pub fn class_in(&self, file: u32, name: u64) -> bool {
-        self.rows_in(file).iter().any(|row| row.name == name && row.kind == KIND_CLASS)
+        self.named_in(file, name).any(|row| row.kind == KIND_CLASS)
     }
 
     /// Every top-level definition of `name` across the tree, in file order.
@@ -134,5 +154,50 @@ impl Index {
 
     pub fn candidates(&self, stem: &str) -> &[u32] {
         self.stems.get(&hash(stem)).map_or(&[], Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::{Symbol, KIND_FUNCTION};
+
+    fn file(symbols: &[(&str, &str, &str, u8)]) -> Facts {
+        let mut facts = Facts::default();
+        for (key, name, owner, kind) in symbols {
+            facts.symbols.push(Symbol {
+                key: key.to_string(),
+                name: name.to_string(),
+                owner: owner.to_string(),
+                kind: *kind,
+                ..Symbol::default()
+            });
+        }
+        facts
+    }
+
+    #[test]
+    fn a_lookup_in_a_file_finds_the_row_a_scan_finds_first() {
+        let mut index = Index::default();
+        index.add_file("a.py", &file(&[
+            ("z", "z", "", KIND_FUNCTION),
+            ("A", "A", "", KIND_CLASS),
+            ("A.run", "run", "A", KIND_FUNCTION),
+            ("run", "run", "", KIND_FUNCTION),
+            ("A#2", "A", "", KIND_FUNCTION),
+            ("run#2", "run", "", KIND_FUNCTION),
+        ]));
+        index.add_file("b.py", &file(&[("run", "run", "", KIND_CLASS)]));
+        index.seal();
+        let key = |row: Option<Row>| row.map(|row| index.id(&row));
+        assert_eq!(key(index.top_level(0, hash("run"))), Some("a.py:run".into()));
+        assert_eq!(key(index.top_level(0, hash("A"))), Some("a.py:A#2".into()));
+        assert_eq!(key(index.top_level(1, hash("run"))), Some("b.py:run".into()));
+        assert_eq!(key(index.top_level(0, hash("missing"))), None);
+        assert_eq!(key(index.member(0, hash("A"), hash("run"))), Some("a.py:A.run".into()));
+        assert_eq!(key(index.member(1, hash("A"), hash("run"))), None);
+        assert!(index.class_in(0, hash("A")));
+        assert!(!index.class_in(0, hash("run")));
+        assert!(index.class_in(1, hash("run")));
     }
 }
