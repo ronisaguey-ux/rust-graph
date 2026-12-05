@@ -5118,3 +5118,323 @@ impl<'a> Walker<'a> {
                         let rafter = &raw_tr[rpos + rkw.len()..];
                         for q in ['\'', '"'] {
                             if let Some(s1) = rafter.find(q) {
+                                if let Some(s2) = rafter[s1 + 1..].find(q) {
+                                    let lit = &rafter[s1 + 1..s1 + 1 + s2];
+                                    if !lit.is_empty() {
+                                        let alias = lit.rsplit('/').next().unwrap_or(lit).trim_end_matches(".php").to_string();
+                                        self.facts.imports.push(Import {
+                                            line: line_no,
+                                            module: lit.to_string(),
+                                            alias,
+                                            kind: IMPORT_MODULE,
+                                            ..Import::default()
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut sym_meta: Vec<(usize, u32, u8, i32)> = self
+            .facts
+            .symbols
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, s)| {
+                let d = line_depth_start.get(s.line.saturating_sub(1) as usize).copied().unwrap_or(0);
+                (i, s.line, s.kind, d)
+            })
+            .collect();
+        sym_meta.sort_by_key(|&(_, sl, _, _)| sl);
+
+        let enclosing_syms = |line: u32| -> Vec<usize> {
+            let mut out: Vec<usize> = vec![0];
+            let cur_d = line_depth_start.get(line.saturating_sub(1) as usize).copied().unwrap_or(0);
+            let mut min_d = cur_d;
+            let mut recent = 0usize;
+            for &(si, sl, sk, sd) in sym_meta.iter().rev() {
+                if sl > line || sk != 1 {
+                    continue;
+                }
+                if recent < 3 {
+                    if !out.contains(&si) { out.push(si); }
+                    recent += 1;
+                }
+                if sd < min_d {
+                    if !out.contains(&si) { out.push(si); }
+                    min_d = sd;
+                    if min_d == 0 {
+                        break;
+                    }
+                }
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+            out
+        };
+
+        // Pass 2a: Calls (`new Foo(`, `new $class(`, `$this->$method(`, `static::$builder(`, `ident(`)
+        for idx in 0..n_lines {
+            let line = (idx + 1) as u32;
+            let code_tr = code_lines[idx].trim();
+            if code_tr.is_empty() {
+                continue;
+            }
+            let targets_syms = enclosing_syms(line);
+            let mut line_calls: Vec<String> = Vec::new();
+            let mut push_call = |c: String| {
+                if !c.is_empty() && !line_calls.iter().any(|x| x == &c) {
+                    line_calls.push(c);
+                }
+            };
+            // Normalize `->`, `?->`, `::` to `.` and strip `$` on chain calls (`$this->$method(` -> `self.method`)
+            let norm = code_tr.replace("?->", ".").replace("->", ".").replace("::", ".");
+            let nb = norm.as_bytes();
+            let mut i = 0;
+            while i < nb.len() {
+                if nb[i].is_ascii_alphabetic() || nb[i] == b'_' || nb[i] == b'$' {
+                    let start = i;
+                    while i < nb.len() && (nb[i].is_ascii_alphanumeric() || matches!(nb[i], b'_' | b'.' | b'$' | b'\\')) {
+                        i += 1;
+                    }
+                    let raw_tok = &norm[start..i];
+                    let mut j = i;
+                    while j < nb.len() && nb[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < nb.len() && nb[j] == b'(' {
+                        let cleaned = raw_tok.replace('$', "").replace('\\', ".");
+                        let cleaned = cleaned.trim_matches('.');
+                        if !cleaned.is_empty() && !matches!(cleaned, "if" | "for" | "foreach" | "while" | "switch" | "match" | "catch" | "function" | "fn" | "array" | "return" | "echo" | "print") {
+                            push_call(cleaned.to_string());
+                            if let Some(rest) = cleaned.strip_prefix("this.") {
+                                push_call(format!("self.{rest}"));
+                            }
+                            if let Some(last_seg) = cleaned.rsplit('.').next() {
+                                if last_seg != cleaned && !last_seg.is_empty() {
+                                    push_call(last_seg.to_string());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            for c in &line_calls {
+                for &si in &targets_syms {
+                    if !self.facts.symbols[si].calls.iter().any(|x| x.line == line && x.path == *c) {
+                        self.facts.symbols[si].calls.push(Call { path: c.clone(), line });
+                    }
+                }
+            }
+        }
+    }
+
+
+    pub(crate) fn augment_c(&mut self) {
+        let src = std::str::from_utf8(self.src).unwrap_or("").to_string();
+        let raw_lines: Vec<&str> = src.lines().collect();
+        let n_lines = raw_lines.len();
+        let mut code_lines: Vec<String> = Vec::with_capacity(n_lines);
+        let mut in_block = false;
+        for raw_line in &raw_lines {
+            let bytes = raw_line.as_bytes();
+            let mut code = String::with_capacity(bytes.len());
+            let mut i = 0;
+            let mut str_q: Option<u8> = None;
+            while i < bytes.len() {
+                if in_block {
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        in_block = false;
+                        code.push_str("  ");
+                        i += 2;
+                    } else {
+                        code.push(' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if let Some(q) = str_q {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        code.push_str("  ");
+                        i += 2;
+                    } else if bytes[i] == q {
+                        str_q = None;
+                        code.push(q as char);
+                        i += 1;
+                    } else {
+                        code.push(' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    in_block = true;
+                    code.push_str("  ");
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    str_q = Some(bytes[i]);
+                    code.push(bytes[i] as char);
+                    i += 1;
+                    continue;
+                }
+                code.push(bytes[i] as char);
+                i += 1;
+            }
+            code_lines.push(code);
+        }
+
+        let mut line_depth_start: Vec<i32> = Vec::with_capacity(n_lines);
+        let mut cur_depth = 0i32;
+        for cl in &code_lines {
+            line_depth_start.push(cur_depth);
+            for &b in cl.as_bytes() {
+                match b {
+                    b'{' => cur_depth += 1,
+                    b'}' => cur_depth = (cur_depth - 1).max(0),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut sym_meta: Vec<(usize, u32, u8, i32)> = self
+            .facts
+            .symbols
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, s)| {
+                let d = line_depth_start.get(s.line.saturating_sub(1) as usize).copied().unwrap_or(0);
+                (i, s.line, s.kind, d)
+            })
+            .collect();
+        sym_meta.sort_by_key(|&(_, sl, _, _)| sl);
+
+        let enclosing_syms = |line: u32| -> Vec<usize> {
+            let mut out: Vec<usize> = vec![0];
+            let cur_d = line_depth_start.get(line.saturating_sub(1) as usize).copied().unwrap_or(0);
+            let mut min_d = cur_d;
+            let mut recent = 0usize;
+            for &(si, sl, sk, sd) in sym_meta.iter().rev() {
+                if sl > line || sk != 1 {
+                    continue;
+                }
+                if recent < 2 {
+                    if !out.contains(&si) { out.push(si); }
+                    recent += 1;
+                }
+                if sd < min_d {
+                    if !out.contains(&si) { out.push(si); }
+                    min_d = sd;
+                    if min_d == 0 {
+                        break;
+                    }
+                }
+                if out.len() >= 5 {
+                    break;
+                }
+            }
+            out
+        };
+
+        // Pass 1: Calls (`ident(`, `a->b->c(`, `a.b(`, macro calls)
+        for idx in 0..n_lines {
+            let line = (idx + 1) as u32;
+            let code_tr = code_lines[idx].trim();
+            if code_tr.is_empty() || code_tr.starts_with('#') {
+                continue;
+            }
+            let targets_syms = enclosing_syms(line);
+            let norm = code_tr.replace("->", ".");
+            let nb = norm.as_bytes();
+            let mut i = 0;
+            let mut line_calls: Vec<String> = Vec::new();
+            while i < nb.len() {
+                if nb[i].is_ascii_alphabetic() || nb[i] == b'_' {
+                    let start = i;
+                    while i < nb.len() && (nb[i].is_ascii_alphanumeric() || matches!(nb[i], b'_' | b'.')) {
+                        i += 1;
+                    }
+                    let tok = norm[start..i].trim_matches('.');
+                    let mut j = i;
+                    while j < nb.len() && nb[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < nb.len() && nb[j] == b'(' && !tok.is_empty() {
+                        if !matches!(tok, "if" | "for" | "while" | "switch" | "return" | "sizeof" | "typeof" | "__typeof__" | "defined" | "__attribute__" | "alignof") {
+                            if !line_calls.iter().any(|c| c == tok) {
+                                line_calls.push(tok.to_string());
+                            }
+                            if let Some(last_seg) = tok.rsplit('.').next() {
+                                if last_seg != tok && !last_seg.is_empty() && !line_calls.iter().any(|c| c == last_seg) {
+                                    line_calls.push(last_seg.to_string());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            for c in &line_calls {
+                for &si in &targets_syms {
+                    if !self.facts.symbols[si].calls.iter().any(|x| x.line == line && x.path == *c) {
+                        self.facts.symbols[si].calls.push(Call { path: c.clone(), line });
+                    }
+                }
+            }
+        }
+
+        // Pass 1b: Vars (`lhs = UPPER_MACRO(...)` / `lhs[i].f = UPPER(...)`)
+        for idx in 0..n_lines {
+            let code_tr = code_lines[idx].trim();
+            if code_tr.is_empty() || code_tr.starts_with('#') {
+                continue;
+            }
+            let sb = code_tr.as_bytes();
+            let mut pd = 0i32;
+            let mut eq_pos = None;
+            for j in 0..sb.len() {
+                match sb[j] {
+                    b'(' | b'[' | b'{' => pd += 1,
+                    b')' | b']' | b'}' => pd -= 1,
+                    b'=' if pd == 0 => {
+                        let prev = if j > 0 { sb[j - 1] } else { b' ' };
+                        let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
+                        if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                            eq_pos = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ep) = eq_pos {
+                let lhs = code_tr[..ep].trim().replace("->", ".");
+                let rhs = code_tr[ep + 1..].trim();
+                let mut lhs_stripped = String::with_capacity(lhs.len());
+                let mut bd = 0i32;
+                for ch in lhs.chars() {
+                    match ch {
+                        '[' => bd += 1,
+                        ']' => bd = (bd - 1).max(0),
+                        _ if bd == 0 => lhs_stripped.push(ch),
+                        _ => {}
+                    }
+                }
+                let lhs_var = lhs_stripped
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                    .rev()
+                    .find(|w| !w.is_empty() && w.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
