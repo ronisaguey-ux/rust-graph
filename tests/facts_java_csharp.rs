@@ -378,3 +378,29 @@ fn an_annotation_never_becomes_an_event() {
     }
     assert!(failed.is_empty(), "an annotation became an event:\n{}", failed.join("\n"));
 }
+
+/// `(T)(object)v` and `(Mode)(_mode & Mask)`: a parenthesised type followed by
+/// a parenthesised operand is a cast. Before, the first was an error node (the
+/// file fell back) and the second an invocation of a parenthesised name.
+#[test]
+fn a_csharp_cast_of_a_parenthesised_operand_parses() {
+    let source = "class C {\n    object F(object v, int m) {\n        var s = (string)(object)v;\n        var o = (Mode)(m & 3);\n        return (ulong)(long)(object)v;\n    }\n}\n";
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::CSharp).expect("a deep parse");
+    assert_eq!(cst.errors, 0);
+}
+
+/// `_items = [];` and `return [1, ..rest];`: C# 12's collection expression.
+/// It was an error node, and the recovery after it filed the next
+/// `_items[index] = value` under the target `index`.
+#[test]
+fn a_csharp_collection_expression_parses() {
+    let source = "class L {\n    int[] _items;\n    void Reset(int index, int value) {\n        _items = [];\n        _items[index] = value;\n    }\n    int[] Join(int[] rest) {\n        return [1, ..rest];\n    }\n}\n";
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::CSharp).expect("a deep parse");
+    assert_eq!(cst.errors, 0);
+    let facts = deep_facts::extract(source.as_bytes(), &cst, Lang::CSharp);
+    let reset = facts.symbols.iter().find(|symbol| symbol.key == "L.Reset").expect("L.Reset");
+    assert!(reset.events.contains("[\"a\",5,[\"_items\"],[\"n\",\"value\"]"), "{}", reset.events);
+    // The value is a list of its elements, as the lexer writes `[...]`.
+    let join = facts.symbols.iter().find(|symbol| symbol.key == "L.Join").expect("L.Join");
+    assert!(join.events.contains("[\"r\",8,[\"t\",[0,[\"n\",\"rest\"]]]]"), "{}", join.events);
+}
