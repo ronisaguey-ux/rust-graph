@@ -524,25 +524,18 @@ impl<'a> Walker<'a> {
         // only the literal, so the name was the one fact every Go file with a
         // callback lost — 1,162 symbol losses, one per file.
         if let [target] = targets.as_slice() {
-            // The binder must be a plain name. `indexers[nodeIndex] = func(obj any) …`
-            // binds through an index expression, and the target read as the map's
-            // name filed the literal under `indexers`: a function symbol the
-            // lexer never opens, so every statement of that body was orphaned
-            // (kubernetes.go newIndexedPodsInformer: 10 rows).
-            let binder = children[..at].iter().copied().find(|&child| !self.is_layout(child));
-            let plain_name = binder.is_some_and(|child| {
-                let kind = self.kind(child);
-                kind == "identifier"
-                    || self.kinds.soft.contains(&kind)
-                    // `db.head.memTruncationCallBack = func() {`: a selector is
-                    // a name the lexer opens a symbol for too, so only targets
-                    // that are not names (`m["a"]`) are left out.
-                    || matches!(kind, "selector_expression" | "field_access" | "this")
-            });
-            if plain_name {
-                if let Some(literal) = self.go_find_func_literal(&children[at + 1..]) {
+            let literal = children[at + 1..]
+                .iter()
+                .copied()
+                .find(|&child| self.kind(child) == "func_literal");
+            if let Some(literal) = literal {
+                let params = self
+                    .child_of_kind(literal, "parameter_list")
+                    .map(|list| self.params(literal, list))
+                    .unwrap_or_default();
+                if !target.is_empty() && target != "self" {
                     let line = self.line(id);
-                    self.go_bind_func_literal(target, literal, line);
+                    self.add_symbol(target.clone(), String::new(), KIND_FUNCTION, line, params);
                 }
             }
         }
@@ -566,8 +559,12 @@ impl<'a> Walker<'a> {
     /// assignment to `x`; a `var (...)` group is one expression statement.
     pub(crate) fn go_var(&mut self, id: u32) {
         let children = self.children(id);
-        if children.iter().any(|&child| self.kind(child) == "var_spec_list") {
-            return self.decl_statement(id);
+        if let Some(list) = children
+            .iter()
+            .copied()
+            .find(|&child| matches!(self.kind(child), "var_spec_list" | "const_spec_list"))
+        {
+            return self.go_decl_block(id, list);
         }
         let Some(spec) = children.iter().copied().find(|&child| matches!(self.kind(child), "var_spec" | "const_spec"))
         else {
@@ -629,41 +626,67 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn go_find_func_literal(&self, nodes: &[u32]) -> Option<u32> {
-        for &node in nodes {
-            match self.kind(node) {
-                "func_literal" => return Some(node),
-                "call_expression" => {
-                    if let Some(callee) = self.children(node).into_iter().find(|&c| !self.is_layout(c)) {
-                        if self.kind(callee) == "func_literal" {
-                            return Some(callee);
+    /// `var ( a = 1; b string = "x" )`: the one-pass lexer opens no block at the
+    /// group's `(`, so the whole group is one expression statement whose value
+    /// is every name, type and initialiser in it, flat and in source order. The
+    /// `var` keyword is not a name to it and a spec is not a value of its own,
+    /// so reading the group as a merge of nested specs matched no file that
+    /// declares one: 425 corpus files made this their only loss.
+    pub(crate) fn go_decl_block(&mut self, id: u32, list: u32) {
+        let mut parts: Vec<String> = Vec::new();
+        for spec in self.children(list) {
+            if !matches!(self.kind(spec), "var_spec" | "const_spec") {
+                continue;
+            }
+            for child in self.children(spec) {
+                let kind = self.kind(child);
+                if self.is_layout(child) || matches!(kind, "," | "=" | "(" | ")") {
+                    continue;
+                }
+                if kind == "function_type" {
+                    let inner = self.children(child);
+                    let lists: Vec<u32> = inner
+                        .iter()
+                        .copied()
+                        .filter(|&row| self.kind(row) == "parameter_list")
+                        .collect();
+                    if let Some(&params) = lists.first() {
+                        let args = self.arguments(params);
+                        // The call atom has to name an entry in the symbol's call
+                        // table or the guard folds it back to the receiver.
+                        let index = self.push_call("func".to_string(), self.line(child));
+                        parts.push(format!("[\"c\",{index},0,{args}]"));
+                    }
+                    // `func(int) error`: an unparenthesised single result is a
+                    // name of its own beside the type's call. A parenthesised
+                    // result list (a second parameter list) is no name at all.
+                    if lists.len() == 1 {
+                        let result = inner.iter().copied().find(|&row| {
+                            !self.is_layout(row)
+                                && !matches!(self.kind(row), "func" | "parameter_list" | "pointer_type" | "map_type" | "slice_type" | "array_type")
+                        });
+                        if let Some(result) = result {
+                            let value = self.decl_value(result);
+                            if !value.is_empty() {
+                                parts.push(value);
+                            }
                         }
                     }
+                    continue;
                 }
-                "expression_list" => {
-                    let non_layout: Vec<u32> = self.children(node).into_iter().filter(|&c| !self.is_layout(c)).collect();
-                    if non_layout.len() == 1 {
-                        if let Some(found) = self.go_find_func_literal(&non_layout) {
-                            return Some(found);
-                        }
-                    }
+                let value = self.decl_value(child);
+                if !value.is_empty() {
+                    parts.push(value);
                 }
-                _ => {}
             }
         }
-        None
-    }
-
-    fn go_bind_func_literal(&mut self, target: &str, literal: u32, line: u32) {
-        if target.is_empty() || target == "self" {
-            return;
-        }
-        let params = self
-            .child_of_kind(literal, "parameter_list")
-            .map(|list| self.params(literal, list))
-            .unwrap_or_default();
-        let index = self.add_symbol(target.to_string(), String::new(), KIND_FUNCTION, line, params);
-        self.go_literal_frames.insert(literal, index);
+        let line = self.line(id);
+        let value = match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        };
+        self.lexer_event(b'x', line, &[], &value, false);
     }
 
     /// `ch <- v`: the lexer reads the arrow as an assignment and names the
@@ -731,6 +754,20 @@ impl<'a> Walker<'a> {
         // holds the names of all of it covers that event.
         if let Some(value) = self.header_value(id) {
             let line = self.line(id);
+            // `if s.end > s.start || s.err != nil { advance, token, err := … }`:
+            // the one-pass reader does not open the block at every header. Where
+            // the body opens with a multi-target binding it keeps the statement
+            // open and merges the body into the header's row, and the narrower
+            // row then lacks names the lexer read. A row holding the header *and*
+            // the body covers both readings, and an extra atom is never a loss,
+            // so the wider row is written beside it.
+            let body = self
+                .child_of_kind(id, "block")
+                .map(|block| self.decl_value(block))
+                .unwrap_or_default();
+            if !body.is_empty() && body != "0" {
+                self.lexer_event(b'x', line, &[], &format!("[\"m\",[{value},{body}]]"), false);
+            }
             self.lexer_event(b'x', line, &[], &value, false);
         }
         self.event("[\"b\"]");
@@ -1083,6 +1120,19 @@ impl<'a> Walker<'a> {
             return self.java_catch_clause(id);
         }
         let mut parts = Vec::new();
+        // `fs.WalkDir(fsys, ".", func(name string, …) error { … })`: the lexer
+        // opens a call at a function literal's parameter list, because a `func(`
+        // is a callee to a reader with no keyword table in value position. The
+        // tree writes the parameters as a type, so the call atom was missing
+        // from every callback passed to a call — 643 loss rows in one cluster,
+        // the largest left in the corpus.
+        if self.language.name == "go" && kind == "func_literal" {
+            if let Some(params) = self.child_of_kind(id, "parameter_list") {
+                let args = self.arguments(params);
+                let index = self.push_call("func".to_string(), self.line(id));
+                parts.push(format!("[\"c\",{index},0,{args}]"));
+            }
+        }
         if matches!(
             kind,
             // `JObject.Parse(x)`: the C# grammar keeps a member access as
