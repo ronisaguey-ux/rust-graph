@@ -18,7 +18,7 @@
 //!   is `macro_field`; the predicate above it claims every name that does have
 //!   a declarator, so the two cannot be confused.
 //!
-//! Not modelled: `_Generic`, compound literals, K&R parameter declarations, a
+//! Not modelled: `_Generic`, K&R parameter declarations, a
 //! pointer declarator of a typedef name inside a function body (it reads as a
 //! multiplication, which is the older and still legal reading), and operator
 //! spelling other than the punctuation forms. Everything listed here as
@@ -229,14 +229,10 @@ rust_graph_deep::grammar! { C {
     asm_label: "asm" asm_label_arguments,
     asm_label_arguments: "(" string ")",
     _initializer: designated_field | designated_index | _expression@assign | initializer_list,
-    /// The separator is optional because a macro element can carry its own
-    /// comma: `A(1)` and `A(2)` on consecutive lines are two elements when `A`
-    /// expands to `{ ... },`, which is how the Arm libm tables are written. A
-    /// trailing comma is still accepted.
-    initializer_list: "{" [_initializer_list_items] "}",
-    _initializer_list_items: (_initializer ","?)+,
-    /// C99 `.name = value` inside an initializer list.
-    designated_field: "." IDENT "=" _initializer,
+    initializer_list: "{" (_initializer %? ",") "}",
+    /// C99 `.name = value` inside an initializer list, with the `.name[0] = value`
+    /// form for a member that is an array.
+    designated_field: "." IDENT array_suffix* "=" _initializer,
     /// C99 `[index] = value` inside an initializer list.
     designated_index: array_suffix "=" _initializer,
 
@@ -339,14 +335,16 @@ rust_graph_deep::grammar! { C {
     array_qualifier: "static" | "const" | "volatile" | "restrict",
     parameter_list: "(" (_parameter % ",") ")",
     _parameter:
-        // `int (*)(void *, int)`: an unnamed function pointer is a
-        // parenthesised abstract declarator and matched nothing below, so every
-        // prototype with a callback parameter kept an error node.
-        &(declaration_specifiers parenthesized_abstract)
-            declaration_specifiers parenthesized_abstract abstract_suffix*
+        // `void (*)(void)` and `void *(*)(void *)`: a parameter that is a
+        // function pointer and names nothing, so its declarator is
+        // parenthesised and abstract. The guard fails on `void (*p)(void)`,
+        // where a name follows the star.
+        &(declaration_specifiers pointer* parenthesized_abstract) abstract_parameter
         | declaration_specifiers [user_type_name] [_declarator_or_abstract]
         | user_parameter
         | "...",
+    /// The type of a function-pointer parameter that names nothing.
+    abstract_parameter: declaration_specifiers pointer* parenthesized_abstract abstract_suffix*,
     /// `Foo *self`, `Foo*`, `Foo`: a typedef name and either a named or an
     /// abstract declarator.
     user_parameter: user_type_name _declarator_or_abstract,
@@ -366,7 +364,10 @@ rust_graph_deep::grammar! { C {
     _type_abstract_declarator:
         pointer+ [parenthesized_abstract] abstract_suffix*
         | parenthesized_abstract abstract_suffix*
-        | abstract_suffix+,
+        // `(int[]){1, 2}` and `sizeof(int[4])`: an array suffix with no
+        // pointer in front of it. A bare parameter list is left out: `f (x)`
+        // inside parentheses is a call, not the type of a function.
+        | array_suffix+,
 
     compound_statement: "{" _statement* "}",
 
@@ -383,6 +384,11 @@ rust_graph_deep::grammar! { C {
         | continue_statement
         | goto_statement
         | labeled_statement
+        // A case label may sit inside any block of the switch body, not only
+        // directly in it: iconv.c folds three encodings together with
+        // `if (0) { case UTF_32BE: … }` so one run of code serves all three.
+        | &("case" _expression@assign ":") case_statement
+        | &("default" ":") default_statement
         | static_assert_statement
         | asm_statement
         // `client *replica = listNodeValue(ln);`: a typedef name with a
@@ -392,7 +398,9 @@ rust_graph_deep::grammar! { C {
         // and `x * y;` still reads as one.
         | &(user_type_name pointer+ IDENT "=") user_pointer_declaration
         | declaration_statement
-        | expression_statement,
+        | expression_statement
+        // A null statement: `while (x--);`, `for (;;);`, or a bare `;`.
+        | ";",
 
     /// A body that is nothing: `while ((r=read())==-1);`, `for (; *p; p++);`.
     /// The null statement is also what follows a label with no work of its own:
@@ -402,7 +410,9 @@ rust_graph_deep::grammar! { C {
     if_statement: "if" parenthesized_expression _statement ["else" _statement],
     switch_statement: "switch" parenthesized_expression switch_body,
     switch_body: "{" _switch_item* "}",
-    _switch_item: case_statement | default_statement | _statement,
+    // A case label is one of `_statement`'s own forms now, so the body needs no
+    // separate list: `case 1: …` and `default: …` are statements in any block.
+    _switch_item: _statement,
     case_statement: "case" _expression@assign ":" _statement*,
     default_statement: "default" ":" _statement*,
     while_statement: "while" parenthesized_expression _statement,
@@ -449,7 +459,10 @@ rust_graph_deep::grammar! { C {
     },
 
     _primary:
-        &(compound_head "{") compound_literal
+        // A C99 compound literal is a type followed by a brace; the cast below
+        // keeps `(int) x` apart, and only a compound literal may name a typedef
+        // with no declarator around it: `(Foo){ .x = 0 }`.
+        &(_compound_type initializer_list) compound_literal
         | &(cast_type) cast_expression
         | &(user_cast_head (IDENT | NUMBER | STR | CHAR_LITERAL)) user_cast_expression
         | sizeof_expression
@@ -490,6 +503,12 @@ rust_graph_deep::grammar! { C {
     user_cast_head: "(" user_type_name ")",
 
     cast_type: "(" _cast_type_body ")",
+    /// C99 `(struct s){ .a = 1 }`, `(int[]){1, 2}`, `(Foo){ .x = 0 }`: a type in
+    /// parentheses and the braces that make it a value rather than a cast.
+    compound_literal: _compound_type initializer_list,
+    /// The type of a compound literal: a keyword type, or a bare typedef name,
+    /// which only a following brace makes a type rather than an expression.
+    _compound_type: cast_type | user_cast_head,
     /// `(int *)`, `(struct s *)` and `(Foo *)`: a keyword type or a typedef name.
     _cast_type_body: type_name | _user_cast_type,
     /// A cast to a typedef name only counts when a `*` or a `(...)` follows it:
@@ -497,16 +516,17 @@ rust_graph_deep::grammar! { C {
     _user_cast_type: user_type_name _nonempty_abstract_declarator,
     _nonempty_abstract_declarator:
         pointer+ [parenthesized_abstract] abstract_suffix*
-        | parenthesized_abstract abstract_suffix*,
+        | parenthesized_abstract abstract_suffix*
+        // `(size_t [3]){0, 0}[whence]`: an array type with no pointer in front.
+        | array_suffix+,
     sizeof_expression: "sizeof" sizeof_operand,
     sizeof_operand: &(cast_type) cast_type | _expression@unary,
     alignof_expression: "_Alignof" cast_type,
     arguments: "(" (_argument %? ",") ")",
-    /// `va_arg(ap, const char *)`, `offsetof(struct s, tail)`: the second
-    /// argument of these macros is a type, not a value. A type name always
-    /// starts with a declaration specifier keyword, so the choice is decided on
-    /// the first token and no expression is ever read as one.
-    _argument: &(type_name) type_name | _expression@assign,
+    // A macro argument is an assignment expression, or a type the macro will
+    // splice into a cast: `_IOR('T', 0x14, char[96])`. No expression starts
+    // with a type keyword, so the two cannot be confused.
+    _argument: _expression@assign | type_name,
     subscript: "[" _expression "]",
 } }
 

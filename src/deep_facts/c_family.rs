@@ -525,13 +525,33 @@ impl<'a> Walker<'a> {
             // `return (void *)a_cas((volatile int *)p, (int)t, (int)s);`: the
             // call sits behind a cast and nothing descended into that node, so
             // every cast-receiver call in musl lost its call (3 shapes, 8 rows).
-            // C++ `static_cast<T>(f(x))` is a `named_cast` in this grammar, and
-            // `return static_cast<T>(f(x));` lost `f` the same way (swap header).
-            "cast_expression" | "user_cast_expression" | "named_cast" => {
+            // A C99 compound literal `(long[]){CLAMP(s), ns}` is the same
+            // shape: its initializer holds calls the node itself never read.
+            "cast_expression" | "user_cast_expression" | "compound_literal" => {
                 let mut calls = Vec::new();
                 self.c_calls_in_pub(id, &mut calls);
                 for call in calls {
                     self.form(call);
+                }
+            }
+            // `extern hidden FILE *volatile __stdin_used;`: a storage class and
+            // a macro in front of a pointer declarator is a
+            // `specified_macro_item`, and the declarator inside it writes
+            // nothing unless it names a function, so the names the lexer keeps
+            // whole on that line went missing (musl's stdio_impl.h).
+            "specified_macro_item" | "double_qualified_item" => {
+                let tail = self
+                    .children(id)
+                    .into_iter()
+                    .find(|&child| self.kind(child) == "user_pointer_declaration");
+                if let Some(tail) = tail {
+                    if !self.c_has_kind(tail, "parameter_list") {
+                        let form = self.c_words_form_skipping(id, &["initializer_list"]);
+                        if form != "0" {
+                            let line = self.line(id);
+                            self.event(&format!("[\"x\",{line},{form}]"));
+                        }
+                    }
                 }
             }
             // `hidden void __vm_wait(void);`: the macro before the type is its
