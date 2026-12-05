@@ -1598,3 +1598,323 @@ impl<'a> Walker<'a> {
             }
             if kind == "type_arguments" {
                 for arg in self.children(child) {
+                    if matches!(self.kind(arg), "<" | ">" | ">>" | ",")
+                        || (self.is_layout(arg) && self.leaf_name(arg).is_none())
+                    {
+                        continue;
+                    }
+                    let form = self.form(arg);
+                    if !form.is_empty() && form != "0" {
+                        type_args.push(form);
+                    } else if let Some(word) = self.leaf_name(arg) {
+                        let mut out = "[\"n\",".to_string();
+                        push_string(&mut out, &word);
+                        out.push(']');
+                        type_args.push(out);
+                    }
+                }
+                continue;
+            }
+            if matches!(kind, "arguments" | "argument_list") {
+                self.delim_depth += 1;
+                let mut items: Vec<String> = Vec::new();
+                for arg in self.children(child) {
+                    if self.is_layout(arg) {
+                        continue;
+                    }
+                    items.push(self.form(arg));
+                }
+                self.delim_depth -= 1;
+                match items.len() {
+                    0 => {}
+                    1 => args_form = Some(items.pop().unwrap_or_else(|| "0".to_string())),
+                    _ => args_form = Some(format!("[\"t\",[{}]]", items.join(","))),
+                }
+                continue;
+            }
+            if self.is_layout(child) {
+                continue;
+            }
+            let value = self.form(child);
+            if !value.is_empty() && value != "0" {
+                trailing.push(value);
+            }
+        }
+        // Merge helper that flattens a nested `["m",[...]]` (e.g. from a generic
+        // type argument like `IEnumerable<Color>`) so it matches the one-pass
+        // reader's flat merge.
+        let push_flat = |out: &mut Vec<String>, form: String| {
+            if let Some(inner) = form.strip_prefix("[\"m\",[").and_then(|s| s.strip_suffix("]]")) {
+                out.push(inner.to_string());
+            } else {
+                out.push(form);
+            }
+        };
+        let merge_vec = |items: Vec<String>| -> String {
+            match items.len() {
+                0 => "0".to_string(),
+                1 => items.into_iter().next().unwrap_or_else(|| "0".to_string()),
+                _ => format!("[\"m\",[{}]]", items.join(",")),
+            }
+        };
+        // With two or more type arguments (`Foo<A, B>(x)`), the one-pass reader
+        // splits on `,` outside parentheses into a tuple: `m:[Foo, A]` then
+        // `m:[B, x]`.
+        if type_args.len() >= 2 {
+            let mut tuple = Vec::with_capacity(type_args.len());
+            let last_idx = type_args.len() - 1;
+            for (i, targ) in type_args.into_iter().enumerate() {
+                let mut elem = Vec::new();
+                if i == 0 {
+                    if let Some(c) = callee_form.take() {
+                        push_flat(&mut elem, c);
+                    }
+                }
+                push_flat(&mut elem, targ);
+                if i == last_idx {
+                    let a = args_form.take().unwrap_or_else(|| "0".to_string());
+                    elem.push(a);
+                    elem.extend(std::mem::take(&mut trailing));
+                }
+                tuple.push(merge_vec(elem));
+            }
+            return format!("[\"t\",[{}]]", tuple.join(","));
+        }
+        let mut parts = Vec::new();
+        if let Some(c) = callee_form {
+            push_flat(&mut parts, c);
+        }
+        for targ in type_args {
+            push_flat(&mut parts, targ);
+        }
+        let a = args_form.unwrap_or_else(|| "0".to_string());
+        parts.push(a);
+        parts.extend(trailing);
+        merge_vec(parts)
+    }
+
+    /// One call, at the line its callee is written on, named the way the source
+    /// spells it. Returns its index in the symbol's call table, which is what
+    /// the flow form's `["c",id,...]` names.
+    pub(crate) fn decl_call(&mut self, id: u32) -> usize {
+        let callee = self.decl_callee(id);
+        let path = self.decl_path(callee);
+        // `"content".getBytes()`, `"/echo".length()`: a Java member call whose
+        // base names nothing has no qualified path, and the one-pass reader
+        // spells that `.getBytes` - the marker the value check reads as "the
+        // receiver is not a name". Written bare, the name claimed a free
+        // function and the receiver value rendered as a call the lexer never
+        // wrote (java: FileCopyUtilsTests, UtcDateTypeAdapter, SockJsServiceTests,
+        // HeaderMethodArgumentResolver).
+        let path = if self.language.name == "java"
+            && !path.is_empty()
+            && !path.starts_with('.')
+            && self.decl_base_unnamed(callee)
+        {
+            format!(".{path}")
+        } else {
+            path
+        };
+        let line = self.call_line(callee, id);
+        self.push_call(path, line)
+    }
+
+
+    /// Whether a dotted callee names only its last segment: the base is no
+    /// name at all (`"content".getBytes()`), so nothing qualifies the member.
+    fn decl_base_unnamed(&self, id: u32) -> bool {
+        if !matches!(
+            self.kind(id),
+            "field_access"
+                | "member_access"
+                | "conditional_member_access"
+                | "selector_expression"
+                | "navigation_expression"
+        ) {
+            return false;
+        }
+        let Some(&first) = self.children(id).first() else { return false };
+        if self.kind(first) == "." {
+            return false;
+        }
+        self.decl_path_seg(first, true).is_empty()
+    }
+
+    /// The receiver expression of a chained call when it contains a call of its
+    /// own (`a(x).b(y)`, `f(x)(y)`, `getItems(k)[idx()].Render()`).
+    pub(crate) fn decl_receiver_expr(&self, call: u32, callee: u32) -> Option<u32> {
+        if callee == call {
+            return None;
+        }
+        match self.kind(callee) {
+            "call_expression" | "method_invocation" | "object_creation_expression" => Some(callee),
+            "selector_expression" | "member_expression" | "field_access" => {
+                let object = self.children(callee).into_iter().find(|&child| !self.is_layout(child))?;
+                // `((Map) actual).get("foo1")`, `((Mono<?>) responsePublisher).block(t)`:
+                // a parenthesised cast for a receiver holds no call, and the
+                // one-pass reader reads it as the merge of the cast's type and
+                // its operand. Left out, the receiver was the constant 0 and the
+                // cast's names were nowhere in the record (spring's
+                // JacksonJsonViewTests and HttpServiceMethod, commons-lang's
+                // EqualsBuilderTest: 6 rows).
+                let mut cur = object;
+                let mut has_go_assert = false;
+                if self.language.name == "go" {
+                    while self.kind(cur) == "selector_expression" {
+                        if let Some(inner) = self.children(cur).into_iter().find(|&c| !self.is_layout(c)) {
+                            cur = inner;
+                        } else {
+                            break;
+                        }
+                    }
+                    has_go_assert = matches!(self.kind(cur), "type_assertion_expression" | "parenthesized_expression");
+                }
+                let cast = has_go_assert || matches!(self.kind(object), "parenthesized_expression" | "cast_expression" | "type_assertion_expression");
+                (object != call && (cast || self.decl_has_call(object))).then_some(object)
+            }
+            // `Ordering.from(k).<K>onKeys()`: Java's `method_invocation` with
+            // `type_arguments` keeps the receiver as a direct child of `call`
+            // rather than wrapping it in `field_access`.
+            _ if self.kind(call) == "method_invocation" => {
+                let object = self.children(call).into_iter().find(|&child| !self.is_layout(child))?;
+                // A cast receiver, for the invocations this grammar keeps the
+                // object as a direct child of: same reading as the arm above.
+                let cast = matches!(self.kind(object), "parenthesized_expression" | "cast_expression");
+                (object != callee && (cast || self.decl_has_call(object))).then_some(object)
+            }
+            _ => None,
+        }
+    }
+
+    /// The receiver value of a call: the object expression's own value when it
+    /// is a call, and otherwise the dotted path the one-pass reader writes.
+    pub(crate) fn decl_call_receiver(&mut self, call: u32, callee: u32) -> String {
+        if let Some(expr) = self.decl_receiver_expr(call, callee) {
+            return self.decl_value(expr);
+        }
+        // `Collections.<Class<?>>emptySet()`: Java keeps the type-argument list
+        // between the receiver and the method name, inside the invocation's own
+        // children. The one-pass reader merges the receiver's name and the type
+        // argument into the call's receiver (`c(0;m:[n:Collections,n:Class];[])`),
+        // and read from the callee's path alone the receiver was the constant 0
+        // with the type argument nowhere in the record (mockito's
+        // TypeCachingMockBytecodeGeneratorTest: 2 rows).
+        if self.language.name == "java"
+            && self.kind(call) == "method_invocation"
+            && self.child_of_kind(call, "type_arguments").is_some()
+        {
+            let mut parts: Vec<String> = Vec::new();
+            for child in self.children(call) {
+                if child == callee || matches!(self.kind(child), "arguments" | ".") {
+                    continue;
+                }
+                let value = self.decl_value(child);
+                if !value.is_empty() && value != "0" {
+                    parts.push(value);
+                }
+            }
+            return match parts.len() {
+                0 => "0".to_string(),
+                1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+                _ => format!("[\"m\",[{}]]", parts.join(",")),
+            };
+        }
+        let path = self.decl_path(callee);
+        match path.rsplit_once('.') {
+            Some((head, _)) if !head.is_empty() => {
+                let head = if self.language.name == "go" {
+                    let h = head.strip_prefix("in.").or_else(|| head.strip_prefix("as.")).unwrap_or(head);
+                    if matches!(self.frame().receiver.as_str(), "in" | "as") {
+                        h.strip_prefix("self.").unwrap_or(h)
+                    } else {
+                        h
+                    }
+                } else {
+                    head
+                };
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, head);
+                out.push(']');
+                out
+            }
+            _ => "0".to_string(),
+        }
+    }
+
+    /// Whether `id` contains a call node outside nested closures/blocks.
+    fn decl_has_call(&self, id: u32) -> bool {
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            match self.kind(node) {
+                "call_expression" | "method_invocation" | "object_creation_expression" => return true,
+                "func_literal" | "block" | "lambda_expression" | "arrow_function" => {}
+                _ => {
+                    for child in self.children(node) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The callee of a call node: the expression before the argument list.
+    pub(crate) fn decl_callee(&self, id: u32) -> u32 {
+        let children = self.children(id);
+        let kind = self.kind(id);
+        if kind == "object_creation_expression" || kind == "object_creation" {
+            return children
+                .iter()
+                .copied()
+                .find(|&child| !matches!(self.kind(child), "new" | "arguments" | "type_arguments"))
+                .unwrap_or(id);
+        }
+        // Stop at the call's argument list, not `type_arguments`: Java's
+        // `Foo.<T>bar(x)` places `type_arguments` before the method name, and
+        // the reverse scan below already skips `type_arguments` when it follows
+        // the callee (e.g. `foo<T>(x)`).
+        let args = children
+            .iter()
+            .position(|&child| matches!(self.kind(child), "arguments" | "argument_list"));
+        let end = args.unwrap_or(children.len());
+        // The callee is read by its text, so a member this grammar gives a
+        // keyword kind (`Mockito.when(x)`, `obj.record`) still has a name.
+        children[..end]
+            .iter()
+            .copied()
+            .rev()
+            .find(|&child| {
+                self.leaf_name(child).is_some()
+                    || (!self.is_layout(child) && !matches!(self.kind(child), "type_arguments" | "type_parameter_list" | "index"))
+            })
+            .unwrap_or(id)
+    }
+
+    /// A dotted name built the way the lexer builds one, with the enclosing
+    /// method's receiver spelled `self` as both paths spell it.
+    pub(crate) fn decl_path(&self, id: u32) -> String {
+        self.decl_path_seg(id, true)
+    }
+
+    /// The path a dotted name writes, remembering whether `id` is the leftmost
+    /// segment of it. Only that segment can be the receiver: renaming every
+    /// leaf whose text matches the receiver spelled `cc.cc.mu` as
+    /// `self.self.mu`, a value the lexer never writes (transport.go:2959).
+    fn decl_path_seg(&self, id: u32, root: bool) -> String {
+        match self.kind(id) {
+            "identifier" | "type_identifier" | "field_identifier" | "this" | "super" => {
+                let text = self.text_string(id);
+                let receiver = self.frame().receiver.as_str();
+                if text == "this" || (root && !receiver.is_empty() && text == receiver) {
+                    "self".to_string()
+                } else {
+                    text
+                }
+            }
+            // `Sup.super.isLongLived()`: the qualified `super` of an overriding
+            // class, spelled like `qualified_this` and dropped the same way, so
+            // the call's receiver was the constant 0 (java: Task.java's
+            // `SchedulingAwareRunnable.super.isLongLived()`).
+            "qualified_super" => {
+                let mut parts: Vec<String> = Vec::new();
+                for child in self.children(id) {
