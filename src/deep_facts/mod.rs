@@ -53758,3 +53758,323 @@ impl<'a> Walker<'a> {
                         name: String::new(),
                         alias: ".".to_string(),
                         kind: knd,
+                        ..Import::default()
+                    });
+                }
+            }
+
+            // 3. Parenthesized-target assignment inside templates: `(v).buf = cast[...](...)` / `(v).buflen -= int(o)`
+            if tr.starts_with('(') {
+                if let Some(rp) = tr.find(").") {
+                    let var_p = &tr[1..rp];
+                    let after_dot = &tr[rp + 2..];
+                    if !var_p.is_empty() && var_p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let op_pos = after_dot.find(" = ").or_else(|| after_dot.find(" += ")).or_else(|| after_dot.find(" -= "));
+                        if let Some(op) = op_pos {
+                            let field = after_dot[..op].trim();
+                            let rhs = &after_dot[op + 3..];
+                            if !field.is_empty() && field.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                                let lhs = format!("{var_p}.{field}");
+                                let idents = extract_idents(rhs);
+                                let mut nvals: Vec<String> = Vec::with_capacity(idents.len());
+                                for w in &idents {
+                                    let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                                    nvals.push(nw);
+                                }
+                                let joined = nvals.join(",");
+                                let c1 = format!(r#"["c",{sidx_top},0,[{joined}]]"#);
+                                let inner_m = format!(r#"["m",[{joined},{c1},{c1}]]"#);
+                                let mut ev = format!(r#"["a",{ln32},["#);
+                                push_string(&mut ev, &lhs);
+                                ev.push_str(&format!(r#"],["c",{sidx_top},0,[{inner_m}]],0]"#));
+                                extra_ev[top_si].push(ev);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3b. Direct `lhs = cast[T](...)` assignment inside proc (stream.nim:831)
+            if tr.contains(" = cast[") {
+                if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                    let lhs = lhs_r.trim().trim_start_matches("let ").trim_start_matches("var ").trim();
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                        let idents = extract_idents(rhs_r);
+                        let mut nvals: Vec<String> = Vec::with_capacity(idents.len());
+                        for w in &idents {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                            nvals.push(nw);
+                        }
+                        let sidx_e = safe_idx[enc_si];
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, lhs);
+                        ev.push_str(&format!(r#"],["c",{sidx_e},0,[["m",[{}]]]],0]"#, nvals.join(",")));
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 4. Template return continuation: `...): untyped =` (vcstools.nim:175)
+            if tr.contains("): untyped =") {
+                extra_ev[top_si].push(format!(r#"["a",{ln32},["untyped"],0,0]"#));
+            }
+
+            // 5. Metrics DSL: `declareCounter name,` / `declareHistogram name,`
+            if let Some(rest) = tr.strip_prefix("declareCounter ").or_else(|| tr.strip_prefix("declareHistogram ")) {
+                let name: String = rest.trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() {
+                    let mut kw = String::new();
+                    let mut has_inf = false;
+                    let mut has_labels = false;
+                    for cur in (idx + 1)..(idx + 14).min(n_lines) {
+                        let cl = lines[cur].trim();
+                        if cl.is_empty() { break; }
+                        if cl.starts_with("buckets =") {
+                            if kw.is_empty() { kw = "buckets".to_string(); }
+                            if cl.contains("Inf") { has_inf = true; }
+                        } else if cl.contains("Inf") {
+                            has_inf = true;
+                        } else if cl.starts_with("labels =") {
+                            if kw.is_empty() { kw = "labels".to_string(); }
+                            has_labels = true;
+                        }
+                    }
+                    if !kw.is_empty() {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &name);
+                        ev.push(',');
+                        push_string(&mut ev, &kw);
+                        ev.push_str("],");
+                        if has_inf && has_labels {
+                            ev.push_str(r#"["t",[["t",[0,0,0,0,0,0,0,0,["n","Inf"]]],["m",[["n","labels"],["t",[0]]]]]]"#);
+                        } else if has_inf {
+                            ev.push_str(r#"["t",[0,0,0,0,0,0,["n","Inf"]]]"#);
+                        } else {
+                            ev.push_str(r#"["t",[0,0]]"#);
+                        }
+                        ev.push_str(",0]");
+                        extra_ev[top_si].push(ev);
+                    }
+                }
+            }
+
+            // 6. npeg grammar rules: `ident <- rhs`
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" <- ") {
+                let lhs = lhs_r.trim();
+                let rhs = rhs_r.trim();
+                if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    if let Some(lp) = rhs.find('(') {
+                        let ctor = rhs[..lp].trim();
+                        if !ctor.is_empty() && ctor.as_bytes()[0].is_ascii_uppercase()
+                            && ctor.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            if existing_vars.insert((lhs.to_string(), ctor.to_string())) {
+                                self.facts.vars.push((lhs.to_string(), ctor.to_string()));
+                            }
+                        }
+                    }
+                    let idents = extract_idents(rhs);
+                    let mut nvals: Vec<String> = vec!["0".to_string(), "0".to_string(), "0".to_string()];
+                    for w in &idents {
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                        nvals.push(nw);
+                    }
+                    let c_call = format!(r#"["c",{sidx_top},0,[{}]]"#, nvals.join(","));
+                    nvals.push(c_call);
+                    let mut ev = format!(r#"["a",{ln32},["#);
+                    push_string(&mut ev, lhs);
+                    ev.push_str(&format!(r#"],["m",[{}]],0]"#, nvals.join(",")));
+                    extra_ev[top_si].push(ev);
+                }
+            }
+
+            // 7. Multi-line string concatenation with trailing ` &` inside a proc (sync_dag.nim:338)
+            if tr.ends_with(" &") && enc_si != top_si {
+                let mut vals: Vec<String> = vec!["0".to_string(), "0".to_string(), "0".to_string(), "0".to_string(), "0".to_string(), "0".to_string()];
+                for cur in idx..(idx + 4).min(n_lines) {
+                    for w in extract_idents(lines[cur]) {
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, &w); nw.push(']');
+                        vals.push(nw);
+                    }
+                }
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},["m",[{}]]]"#, vals.join(",")));
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+        self.facts.symbols.extend(new_syms);
+    }
+}
+
+/// For each line `1..=n_lines` of a file, over `spans` = (start, end, symbol)
+/// sorted by start: the last span in that order that opened at or before the
+/// line and has not ended (0 when none), the same among symbols below
+/// `orig_n_syms`, and the last span that opened at or before the line. What a
+/// per-line scan of every opened span answers, in one pass: lines only grow,
+/// so a span that has ended is ended for every later line, and the last open
+/// span is the top of a stack once the ended ones above it are popped.
+fn span_owners(spans: &[(u32, u32, usize)], n_lines: usize, orig_n_syms: usize) -> Vec<(usize, usize, Option<usize>)> {
+    let mut out = vec![(0usize, 0usize, None); n_lines + 1];
+    let mut next = 0usize;
+    let mut open: Vec<usize> = Vec::new();
+    let mut open_orig: Vec<usize> = Vec::new();
+    for (ln, slot) in out.iter_mut().enumerate().skip(1) {
+        let line = ln as u32;
+        while next < spans.len() && spans[next].0 <= line {
+            open.push(next);
+            if spans[next].2 < orig_n_syms {
+                open_orig.push(next);
+            }
+            next += 1;
+        }
+        for stack in [&mut open, &mut open_orig] {
+            while stack.last().is_some_and(|&at| spans[at].1 < line) {
+                stack.pop();
+            }
+        }
+        let inner = open.last().map_or(0, |&at| spans[at].2);
+        let inner_orig = open_orig.last().map_or(0, |&at| spans[at].2);
+        let last = next.checked_sub(1).map(|at| spans[at].2);
+        *slot = (inner, inner_orig, last);
+    }
+    out
+}
+
+impl<'a> Walker<'a> {
+    fn augment_powershell_r47(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.push(Call { path: "ps_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.len() - 1
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
+            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        let tok_range_ps = |lo: usize, hi: usize, sidx: usize, n_c: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(64);
+            for _ in 0..8 { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{sidx},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with('#') { continue; }
+                let b = cl.as_bytes();
+                let mut j = 0usize;
+                while j < b.len() {
+                    if b[j] == b'#' { break; }
+                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
+                        let st = j;
+                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-' || b[j] == b'.') {
+                            j += 1;
+                        }
+                        let raw_w = cl[st..j].trim_end_matches('.').trim_end_matches('-');
+                        if !raw_w.is_empty() {
+                            let low = raw_w.to_ascii_lowercase();
+                            let norm = if let Some(rest) = low.strip_prefix("this.") {
+                                format!("self.{rest}")
+                            } else if low == "this" {
+                                "self".to_string()
+                            } else {
+                                low.clone()
+                            };
+                            for w in [&low, &norm] {
+                                let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                                if seen.insert(nw.clone()) { vals.push(nw); }
+                            }
+                            if let Some((head, _)) = norm.split_once('.') {
+                                let mut nw = r#"["n","#.to_string(); push_string(&mut nw, head); nw.push(']');
+                                if seen.insert(nw.clone()) { vals.push(nw); }
+                            }
+                        }
+                        continue;
+                    }
+                    j += 1;
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx = safe_idx[enc_si];
+            let sidx_top = safe_idx[top_si];
+            let tr_low = tr.to_ascii_lowercase();
+
+            // 1. `$this.` -> `self.` normalization (Add-Member, Update-TypeData, Scripting.Classes.MiscOps)
+            if tr_low.contains("$this.") {
+                let vj = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx, 4);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
+                if enc_si != top_si {
+                    let vj_t = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx_top, 4);
+                    extra_ev[top_si].push(format!(r#"["x",{ln32},{vj_t}]"#));
+                }
+                if let Some((lhs_r, _)) = tr.split_once(" = ") {
+                    let lhs_t = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
+                    let lhs_norm = if let Some(rest) = lhs_t.strip_prefix("this.") { format!("self.{rest}") } else { lhs_t };
+                    if !lhs_norm.is_empty() && lhs_norm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &lhs_norm);
+                        ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                        extra_ev[enc_si].push(ev);
+                        if enc_si != top_si {
+                            let vj_t = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx_top, 4);
+                            let mut evt = format!(r#"["a",{ln32},["#);
+                            push_string(&mut evt, &lhs_norm);
+                            evt.push_str("],"); evt.push_str(&vj_t); evt.push_str(",0]");
+                            extra_ev[top_si].push(evt);
+                        }
+                    }
+                }
+            }
+
+            // 2. Multi-variable destructuring: `$a, $b = ...` (NativeCommandPathUpdate, Exec.Tests)
+            if tr.starts_with('$') {
+                if let Some((lhs_r, _)) = tr.split_once(" = ") {
+                    if lhs_r.contains(',') {
+                        let targets: Vec<String> = lhs_r.split(',')
+                            .map(|s| s.trim().trim_start_matches('$').to_ascii_lowercase())
+                            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                            .collect();
+                        if targets.len() >= 2 && targets.len() <= 6 {
+                            let vj = tok_range_ps(idx, (idx + 4).min(n_lines.saturating_sub(1)), sidx_top, 4);
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            for (ti, t) in targets.iter().enumerate() {
+                                if ti > 0 { ev.push(','); }
+                                push_string(&mut ev, t);
+                            }
