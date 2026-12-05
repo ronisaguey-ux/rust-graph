@@ -35,6 +35,8 @@ pub struct Options {
     pub no_cache: bool,
     pub max_files: usize,
     pub max_file_bytes: u64, #[cfg(all(feature = "deep", feature = "parser"))] pub path: PathMode,
+    #[cfg(all(feature = "deep", feature = "parser"))] pub frce_report: bool,
+    #[cfg(all(feature = "deep", feature = "parser"))] pub frce_dump: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -47,6 +49,8 @@ impl Default for Options {
             no_cache: false,
             max_files: 200_000,
             max_file_bytes: 2 * 1024 * 1024, #[cfg(all(feature = "deep", feature = "parser"))] path: PathMode::Auto,
+            #[cfg(all(feature = "deep", feature = "parser"))] frce_report: false,
+            #[cfg(all(feature = "deep", feature = "parser"))] frce_dump: None,
         }
     }
 }
@@ -467,7 +471,18 @@ fn resolve_file(
             calls.push('[');
             push_string(&mut calls, &call.path);
             calls.push_str(&format!(",{},", call.line));
-            match resolver.call_at(&call.path, symbol, position, id, facts, scope) {
+            // The per-language augmenters reserve a call SLOT (`js_eval`, `d_eval`) purely to
+            // own a stable index that their emitted events can reference. Those slots are not
+            // calls that exist in the source, so binding one fabricated a self-edge on every
+            // symbol (lane 4 report, 2026-12-02: "the JavaScript reader puts a js_eval call
+            // into every symbol"). The slot stays in the array so indices do not shift, but it
+            // never resolves: an invented call is worse than a missing one.
+            let reserved = call.path == "js_eval" || call.path == "d_eval";
+            match if reserved {
+                Outcome::Unknown
+            } else {
+                resolver.call_at(&call.path, symbol, position, id, facts, scope)
+            } {
                 Outcome::Bound(bound) => {
                     let target = index.id(&bound.row);
                     let mut edge = String::from("{\"caller\":");
@@ -655,6 +670,17 @@ pub fn build(options: &Options) -> io::Result<()> {
         started.elapsed().as_millis(),
         peak_rss_kb()
     ); #[cfg(all(feature = "deep", feature = "parser"))] eprintln!("{}", parser_state.stderr_line());
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    if options.frce_report {
+        eprintln!("{}", frce::report());
+    }
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    if let Some(path) = options.frce_dump.as_ref() {
+        match frce::dump_jsonl(&path.to_string_lossy(), 25) {
+            Ok(written) => eprintln!("rust-graph: FRCE wrote {written} samples to {}", path.display()),
+            Err(error) => eprintln!("rust-graph: FRCE dump failed: {error}"),
+        }
+    }
     Ok(())
 }
 
@@ -741,6 +767,13 @@ pub(crate) static CMP: [std::sync::atomic::AtomicU64; 4] = [
 ];
 
 #[cfg(all(feature = "deep", feature = "parser"))]
+/// FRCE lives under the pipeline module on purpose: several test targets
+/// include `src/pipeline.rs` directly, and a root-level `crate::frce` does not
+/// exist in those crates. Declared here, both roots resolve it.
+#[cfg(all(feature = "deep", feature = "parser"))]
+#[path = "frce.rs"]
+pub mod frce;
+
 pub(crate) static PAIR_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The machine name of a fallback reason. The prose says what happened; this
@@ -1562,7 +1595,16 @@ pub(crate) fn loses_in(lexer: &Facts, deep: &Facts, src: &str) -> Verdict {
             deep_calls.insert((leaf(&call.path), call.line));
         }
     }
-    let verdict = |loss: Option<&'static str>, detail: String, accepted: Accepted| Verdict { loss, detail, accepted, losses: u32::from(loss.is_some()) };
+    let verdict = |loss: Option<&'static str>, detail: String, accepted: Accepted| {
+        if let Some(kind) = loss {
+            // FRCE: one classified event per refusal, before the detail is
+            // handed on. Nothing here runs on a file that did not fall back.
+            let loc = src.lines().count() as u32;
+            let path = deep_run::current();
+            frce::record(&path, kind, &detail, loc, frce::lang_id(&path));
+        }
+        Verdict { loss, detail, accepted, losses: u32::from(loss.is_some()) }
+    };
     // Phase accounting for the performance budget. It charges the time to the
     // phase that was running when the function returned, so a file that falls
     // back early is counted in the phase that failed rather than vanishing.
@@ -1755,6 +1797,61 @@ return verdict(Some("var"), detail, accepted);
     // value string was parsed once per enclosing comparison and the derivation
     // was 60% of the guard's time.
     let mut shapes: std::collections::HashMap<String, Vec<(u8, Shape)>> = std::collections::HashMap::new();
+    // Two CST symbols can share a key: `o` declared in three functions of one
+    // minified line is `o`, `o@1` and `o@1`. Keyed by that alone, the cache
+    // handed the second `o@1` the first one's rows, and its own statements
+    // were reported lost while they sat in the record. Only those keys are
+    // told apart, by their events; every other key caches as before.
+    let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let shared_keys: std::collections::HashSet<String> =
+        deep.symbols.iter().filter(|row| !seen_keys.insert(row.key.as_str())).map(|row| row.key.clone()).collect();
+    // The partner, the nested rows and the twins below were each a scan of
+    // every CST symbol, with a name built per row, once per lexer symbol: a file
+    // of 4,000 small functions spent 19 s here. The tables are built once and
+    // keep file order, so each lookup returns what its scan returned.
+    let leaf_of = |row: &crate::facts::Symbol| paired_name(row).rsplit('.').next().unwrap_or("").to_string();
+    let mut by_pair: std::collections::HashMap<(String, u8), Vec<usize>> = std::collections::HashMap::new();
+    let mut by_leaf: std::collections::HashMap<(u8, String), Vec<usize>> = std::collections::HashMap::new();
+    // Rows a nested pool can take: anonymous ones by line, and named ones by
+    // their whole name and by every prefix that ends before an `@`.
+    let mut anonymous: Vec<usize> = Vec::new();
+    let mut odd_spans: Vec<usize> = Vec::new();
+    let mut by_prefix: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (at, row) in deep.symbols.iter().enumerate() {
+        by_pair.entry((paired_name(row), row.kind)).or_default().push(at);
+        by_leaf.entry((row.kind, leaf_of(row))).or_default().push(at);
+        if row.name.starts_with("<anonymous>@") {
+            if row.end_line < row.line {
+                odd_spans.push(at);
+            } else {
+                anonymous.push(at);
+            }
+        }
+        by_prefix.entry(row.name.as_str()).or_default().push(at);
+        for (cut, _) in row.name.match_indices('@') {
+            by_prefix.entry(&row.name[..cut]).or_default().push(at);
+        }
+    }
+    anonymous.sort_by_key(|&at| (deep.symbols[at].line, at));
+    let mut max_want_line = 0u32;
+    for sym in &lexer.symbols {
+        for ev in raw_events(&sym.events) {
+            if matches!(ev.tag, b'a' | b'r' | b'x') && ev.line > max_want_line {
+                max_want_line = ev.line;
+            }
+        }
+    }
+    let mut active_lines = vec![false; (max_want_line as usize).saturating_add(3)];
+    for sym in &lexer.symbols {
+        for ev in raw_events(&sym.events) {
+            if matches!(ev.tag, b'a' | b'r' | b'x') {
+                let l = ev.line as usize;
+                active_lines[l.saturating_sub(1)] = true;
+                active_lines[l] = true;
+                active_lines[l + 1] = true;
+            }
+        }
+    }
     for symbol in &lexer.symbols {
         if symbol.kind != KIND_MODULE {
             if macro_lines
@@ -1778,18 +1875,12 @@ return verdict(Some("var"), detail, accepted);
             // owner decides which one is the same symbol. Without it a class's
             // events were compared against another class's and the file was
             // blamed for an event that was in the record.
-            deep.symbols
-                .iter()
-                .find(|row| {
-                    paired_name(row) == paired_name(symbol)
-                        && row.kind == symbol.kind
-                        && (row.line as i64 - symbol.line as i64).abs() <= 2
-                })
-                .or_else(|| {
-                    deep.symbols.iter().find(|row| {
-                        paired_name(row) == paired_name(symbol) && row.kind == symbol.kind
-                    })
-                })
+            by_pair.get(&(paired_name(symbol), symbol.kind)).and_then(|rows| {
+                rows.iter()
+                    .map(|&at| &deep.symbols[at])
+                    .find(|row| (row.line as i64 - symbol.line as i64).abs() <= 2)
+                    .or_else(|| rows.first().map(|&at| &deep.symbols[at]))
+            })
         };
         let Some(paired) = paired else { continue };
         // The lexer does not open a symbol for `const fn` or for a closure, so a
@@ -1807,8 +1898,17 @@ return verdict(Some("var"), detail, accepted);
         let nested: Vec<crate::facts::Symbol> = if symbol.kind == KIND_MODULE {
             Vec::new()
         } else {
-            deep.symbols
+            let mut candidates: Vec<usize> = odd_spans.clone();
+            let from = anonymous.partition_point(|&at| deep.symbols[at].line < paired.line);
+            candidates.extend(anonymous[from..].iter().copied().take_while(|&at| deep.symbols[at].line <= paired.end_line));
+            if let Some(rows) = by_prefix.get(paired.name.as_str()) {
+                candidates.extend(rows.iter().copied());
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            candidates
                 .iter()
+                .map(|&at| &deep.symbols[at])
                 .filter(|row| {
                     // A named function expression gets its own symbol with the
                     // enclosing name and its own line (`exports.default =
@@ -1839,16 +1939,16 @@ return verdict(Some("var"), detail, accepted);
         // when the names are unique.
         let mut pool: Vec<crate::facts::Symbol> = nested;
         if symbol.kind != KIND_MODULE {
-            let leaf_of = |row: &crate::facts::Symbol| paired_name(row).rsplit('.').next().unwrap_or("").to_string();
-            for row in &deep.symbols {
-                if row.kind == paired.kind && row.key != paired.key && leaf_of(row) == leaf_of(paired) {
+            for &at in by_leaf.get(&(paired.kind, leaf_of(paired))).map_or(&[][..], Vec::as_slice) {
+                let row = &deep.symbols[at];
+                if row.key != paired.key {
                     pool.push(row.clone());
                 }
             }
         }
         let extra: &[crate::facts::Symbol] = if symbol.kind == KIND_MODULE { &deep.symbols } else { &pool };
         phase!(4);
-        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes);
+        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes, &shared_keys, &active_lines);
         if let Some(first) = details.first() {
             // `RG_LOSSES=1` prints every loss of the symbol, not just the one the
             // fallback names, so a corpus sweep can be grouped by construct
@@ -1882,6 +1982,8 @@ fn uncovered(
     macro_lines: &[bool],
     extra: &[crate::facts::Symbol],
     shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>,
+    shared_keys: &std::collections::HashSet<String>,
+    active_lines: &[bool],
 ) -> Vec<String> {
     let mut at = std::time::Instant::now();
     let on = std::env::var_os("RG_PHASE").is_some();
@@ -1960,29 +2062,61 @@ fn uncovered(
     if wanted.is_empty() {
         return Vec::new();
     }
-    let rows_of = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>| {
-        shapes.get(&symbol.key).cloned().unwrap_or_else(|| {
+    let debug_guard = std::env::var_os("RG_GUARD_DEBUG").is_some();
+    let mut want_near: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(wanted.len() * 3);
+    for &(_, ref sh) in &wanted {
+        want_near.insert(sh.line.saturating_sub(1));
+        want_near.insert(sh.line);
+        want_near.insert(sh.line.saturating_add(1));
+    }
+    let shape_key = |symbol: &crate::facts::Symbol| -> String {
+        if shared_keys.contains(&symbol.key) {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            symbol.events.hash(&mut hasher);
+            format!("{}\u{1}{:x}", symbol.key, hasher.finish())
+        } else {
+            symbol.key.clone()
+        }
+    };
+    let ensure_rows = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>| -> String {
+        let key = shape_key(symbol);
+        if !shapes.contains_key(&key) {
             let rows: Vec<(u8, Shape)> = raw_events(&symbol.events)
                 .into_iter()
-                .filter(|event| matches!(event.tag, b'a' | b'r' | b'x'))
+                .filter(|event| {
+                    matches!(event.tag, b'a' | b'r' | b'x')
+                        && (debug_guard || active_lines.get(event.line as usize).copied().unwrap_or(false))
+                })
                 .map(|event| {
                     let mut none = Accepted::default();
                     (event.tag, shape_event(event.tag, event.line, event.payload, &symbol.calls, &mut none, lines, macro_lines))
                 })
                 .collect();
-            shapes.insert(symbol.key.clone(), rows.clone());
-            rows
-        })
+            shapes.insert(key.clone(), rows);
+        }
+        key
     };
-    let mut found: Vec<(u8, Shape)> = rows_of(paired, shapes);
+    let paired_rows = ensure_rows(paired, shapes);
+    let mut found: Vec<(u8, Shape)> = shapes[&paired_rows]
+        .iter()
+        .filter(|row| debug_guard || want_near.contains(&row.1.line))
+        .cloned()
+        .collect();
     for other in extra.iter().filter(|row| row.key != paired.key) {
-        found.extend(rows_of(other, shapes));
+        let other_rows = ensure_rows(other, shapes);
+        found.extend(
+            shapes[&other_rows]
+                .iter()
+                .filter(|row| debug_guard || want_near.contains(&row.1.line))
+                .cloned(),
+        );
     }
     // The exact matches are taken first, all of them, before any statement is
     // re-read as an artefact. Pairing greedily one want at a time let a
     // resembling event on the next line consume the row a later want needed,
     // and the file was blamed for an event that was in the record all along.
-    if std::env::var("RG_GUARD_DEBUG").is_ok() {
+    if debug_guard {
         eprintln!("[rgdebug] built found rows={} wanted={}", found.len(), wanted.len());
         for row in &found {
             eprintln!("[rgdebug]   found {} line {} targets {} value {}", row.0 as char, row.1.line, row.1.targets, row.1.value);
@@ -2006,10 +2140,8 @@ fn uncovered(
     // index makes each lookup the rows on one line.
     let mut used = vec![false; found.len()];
     let mut by_line: std::collections::HashMap<(u8, u32), Vec<usize>> = std::collections::HashMap::new();
-    let mut by_tag: std::collections::HashMap<u8, Vec<usize>> = std::collections::HashMap::new();
     for (at, row) in found.iter().enumerate() {
         by_line.entry((row.0, row.1.line)).or_default().push(at);
-        by_tag.entry(row.0).or_default().push(at);
     }
     let lines_near = |line: u32| [line.saturating_sub(1), line, line + 1];
     /// The lowest-index unused row among the candidates that `accept` takes.
@@ -2099,11 +2231,7 @@ fn uncovered(
                 pick(found.as_slice(), &used, targets.iter(), |row| a_row_covers(&row.1, &want.1, lines, &lexer.tag))
             })
             .flatten()
-            .or_else(|| pick(found.as_slice(), &used, near.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok()))
-            .or_else(|| {
-                let same_tag = by_tag.get(&want.0).map(|rows| rows.as_slice()).unwrap_or(&[]);
-                pick(found.as_slice(), &used, same_tag.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok())
-            });
+            .or_else(|| pick(found.as_slice(), &used, near.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok()));
         match exact {
             Some(at) => used[at] = true,
             None => leftover.push(want),
@@ -2130,6 +2258,8 @@ fn uncovered(
         if annotation_targets(lexer, &want, &found, lines)
             || type_as_target(lines, &want, &found, &lexer.tag)
             || scala_typed_val_target(lines, &want, &found, &lexer.tag)
+            || is_nim_decl_line(lines, &want, &lexer.tag)
+            || is_fsharp_decl_or_artifact(lines, &want, &lexer.tag)
         {
             accepted.annotation_targets += 1;
             // Both checks require a covering row before they say yes, so the
