@@ -3946,8 +3946,7 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
         // can only be the raise-from or an import, and an import writes the
         // name in both readings, so the wider window cannot excuse a real loss.
         let window: String = src
-            .lines()
-            .skip(lexer.line.saturating_sub(1) as usize)
+            .rows_from(lexer.line.saturating_sub(1) as usize)
             .take(4)
             .collect::<Vec<_>>()
             .join(" ");
@@ -4007,7 +4006,7 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
 /// iterable in its value, while the lexer writes both as one merge; the row
 /// still carries every name the lexer read, only in two fields.
 #[cfg(all(feature = "deep", feature = "parser"))]
-fn a_row_covers(row: &Shape, want: &Shape, src: &str, tag: &str) -> bool {
+fn a_row_covers(row: &Shape, want: &Shape, src: &Lines<'_>, tag: &str) -> bool {
     if covers_value(row, want, src, tag).is_ok() {
         return true;
     }
@@ -4255,6 +4254,27 @@ fn shape_event(
 /// lexer reads the literal prefix as a name and the CST reads a single literal
 /// token. A name that is exactly a prefix and sits in front of its quote on
 /// that line names nothing, so neither path is asked to agree on it.
+/// Whether `value` holds `n:<p>` closed by `,`, `]` or the end, with `p` one of
+/// the letters `strip_literal_prefixes` may remove. A superset of the atoms that
+/// function removes (it also asks what stands before the atom).
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn has_prefix_atom(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut from = 0;
+    while let Some(at) = value[from..].find("n:") {
+        let name = at + from + 2;
+        let mut end = name;
+        while end < bytes.len() && bytes[end] != b',' && bytes[end] != b']' {
+            end += 1;
+        }
+        if matches!(&value[name..end], "br" | "b" | "r" | "c" | "f" | "s" | "a" | "g") {
+            return true;
+        }
+        from = name;
+    }
+    false
+}
+
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn strip_literal_prefixes(mut value: String, src: &Lines<'_>, line: u32) -> String {
     // The prefixes are single letters, so the cheap test is one of those
@@ -4262,6 +4282,13 @@ fn strip_literal_prefixes(mut value: String, src: &Lines<'_>, line: u32) -> Stri
     // match an atom, and building the statement's neighbourhood for it was the
     // most frequent allocation in the guard.
     if !value.contains("n:") {
+        return value;
+    }
+    // Only an atom that is exactly one of the prefix letters can be removed
+    // below, so a value without one is returned before the neighbourhood and
+    // the sixteen probe strings are built. Every shaped row with a name paid
+    // that cost, and it was most of the guard's time on the corpus.
+    if !has_prefix_atom(&value) {
         return value;
     }
     // A statement can span several lines: `self.after_value = match kind {`
@@ -4752,6 +4779,10 @@ fn is_keyword_callee(tag: &str, name: &str) -> bool {
             "case", "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or",
             "orelse", "receive", "rem", "try", "when", "xor",
         ],
+        // `iterator! {struct IterMut -> *mut T, …}`: inside a macro's token
+        // tree the one-pass reader keeps `struct` as a word and the CST, which
+        // names the tree's identifiers, does not. No value is called `struct`.
+        "RS" => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def", "struct"],
         _ => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def"],
     };
     keywords.contains(&name)
