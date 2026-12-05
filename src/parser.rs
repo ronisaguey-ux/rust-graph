@@ -76,10 +76,13 @@ enum FrameKind {
 }
 
 enum SavedStmt {
-    Expr(Vec<Token>, Vec<u8>),
+    /// A statement interrupted by a block, with whether it was inside a
+    /// `var`/`let`/`const` declarator list (`Parser::declaring`).
+    Expr(Vec<Token>, Vec<u8>, bool),
     /// `window.onerror = function(...) { ... }.bind()`: an assigned function
-    /// expression whose enclosing statement may continue past `}`.
-    Assigned(Vec<Token>, Vec<u8>),
+    /// expression whose enclosing statement may continue past `}`. The flag
+    /// is whether it was a `var`/`let`/`const` declarator (see `close_block`).
+    Assigned(Vec<Token>, Vec<u8>, bool),
 }
 
 struct Frame {
@@ -216,7 +219,11 @@ impl<'a> Parser<'a> {
     /// keep several bindings behind top-level commas; anywhere else a comma is
     /// the comma operator and belongs to the expression.
     fn declarator_list(&self) -> bool {
-        for token in &self.stmt {
+        self.declarator_list_in(&self.stmt)
+    }
+
+    fn declarator_list_in(&self, stmt: &[Token]) -> bool {
+        for token in stmt {
             if token.kind == Kind::Ident {
                 return matches!(self.raw(token), b"var" | b"let" | b"const");
             }
@@ -972,8 +979,31 @@ impl<'a> Parser<'a> {
     /// assignment the source contains.
     fn macro_rules_head(&self) -> bool {
         self.lang.tag == "RS"
-            && self.stmt.first().is_some_and(|token| self.text(token) == "macro_rules")
-            && self.stmt.get(1).is_some_and(|token| self.is_op(token, b"!"))
+            && ((self.stmt.first().is_some_and(|token| self.text(token) == "macro_rules")
+                && self.stmt.get(1).is_some_and(|token| self.is_op(token, b"!")))
+                || self.decl_macro_head(&self.stmt))
+    }
+
+    /// `macro marker_impls { (…) => {…}, }` (unstable `decl_macro`, with an
+    /// optional `pub` / `pub(crate)` in front): a macro definition whose body is
+    /// rules, exactly as in `macro_rules!`. Read as statements, `macro name`
+    /// became an expression and every transcriber line a call the source does
+    /// not make. Only the brace form: `macro m($x:expr) { … }` already reads
+    /// as a definition.
+    fn decl_macro_head(&self, stmt: &[Token]) -> bool {
+        let mut at = 0;
+        if stmt.first().is_some_and(|token| self.text(token) == "pub") {
+            at = 1;
+            if stmt.get(1).is_some_and(|token| self.is_op(token, b"(")) {
+                let Some(close) = stmt.iter().position(|token| self.is_op(token, b")")) else {
+                    return false;
+                };
+                at = close + 1;
+            }
+        }
+        stmt.len() == at + 2
+            && self.text(&stmt[at]) == "macro"
+            && stmt[at + 1].kind == Kind::Ident
     }
 
     /// `enum urlreject {` in C and C++: the body holds enumerators, which are
@@ -1106,6 +1136,13 @@ impl<'a> Parser<'a> {
             let initialiser = self.lang.tag == "CS" && self.cs_new_initialiser();
             let before = self.frames.len();
             self.open_block();
+            // `const a = 1, d = function (e, t) { this.type = e, this.x = t; };`:
+            // a body starts outside the declarator list its function is a value
+            // in. Left set, the body's comma operator was split as declarators,
+            // so `this.x = t` moved to its own statement the CST never writes.
+            if self.frames.len() > before {
+                self.declaring = false;
+            }
             if (type_body || macro_body) && self.frames.len() > before {
                 self.frames[before].type_only = true;
             }
@@ -1295,6 +1332,17 @@ impl<'a> Parser<'a> {
         if self.brackets.last() == Some(&b'{') {
             self.brackets.pop();
             self.stmt.push(token);
+            // `add_impl! { usize u8 }` then `pub trait Sub<Rhs = Self> {`: a
+            // brace-delimited macro call is a whole statement in Rust and
+            // needs no `;`. Kept open, the next item was folded into it and
+            // `Rhs = Self` read as an assignment the CST never wrote.
+            if self.rust_brace_macro_closed() && {
+                let next = self.peek_word(0);
+                !(next.kind == Kind::Op && matches!(self.raw(&next), b"." | b"?"))
+            } {
+                self.declaring = false;
+                self.end_statement();
+            }
             return;
         }
         if !self.uses_braces() {
@@ -1320,6 +1368,36 @@ impl<'a> Parser<'a> {
         if conditional {
             self.suppress_event = true;
         }
+    }
+
+    /// Whether the `}` just pushed closes the brace group of a statement that
+    /// is exactly `name! { … }` (Rust): an identifier, `!`, then `{` whose
+    /// group ends at the last token, with no bracket left open around it.
+    fn rust_brace_macro_closed(&self) -> bool {
+        if self.lang.tag != "RS" || !self.brackets.is_empty() {
+            return false;
+        }
+        let [head, bang, open, .., _] = self.stmt.as_slice() else { return false };
+        if head.kind != Kind::Ident || !self.is_op(bang, b"!") || !self.is_op(open, b"{") || self.text(head) == "macro_rules" {
+            return false;
+        }
+        let mut depth = 0i32;
+        for (at, token) in self.stmt.iter().enumerate().skip(2) {
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.raw(token) {
+                b"{" | b"(" | b"[" => depth += 1,
+                b"}" | b")" | b"]" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at + 1 == self.stmt.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Whether the brace just read closes a block that a postfix chain
@@ -1440,6 +1518,16 @@ impl<'a> Parser<'a> {
         // read that as an assignment rather than a block opener, so the whole
         // body became one merged value.
         if self.lang.tag == "RS" {
+            // `use {anyhow::Context as AnyhowContext, bstr::ByteVec};`: a use
+            // tree may open on a bare brace. Read as a block, the statement
+            // ended at `use`, both imports were lost and the group was filed as
+            // a tuple value the CST never writes (23 of corpus45/rust's 24
+            // fallback files, all in ripgrep).
+            if self.stmt.last().is_some_and(|token| token.kind == Kind::Ident && self.raw(token) == b"use")
+                && self.stmt.iter().find(|token| token.kind == Kind::Ident).is_some_and(|token| matches!(self.raw(token), b"use" | b"pub"))
+            {
+                return false;
+            }
             // `let digits = |c: &mut Cursor| {` and
             // `let render = |out: &mut dyn Write| -> io::Result<()> {`: a
             // closure's block is statements of its own, whether the header
@@ -1757,6 +1845,25 @@ impl<'a> Parser<'a> {
                 return false;
             }
         }
+        // `s.prototype.m = function (): void {`: a function expression with a
+        // return type ends its header on the type (`void`, `T`, `Promise<T>`),
+        // not on `)`, so the assignment rule below read the body as an object
+        // literal: the symbol vanished and its body merged into the value of
+        // an assignment event the CST never writes (babylon's
+        // `sceneClass.prototype.sortActiveAnimatables = function (): void {`).
+        // The operators that keep a type open (`:`, `|`, `(`) were turned
+        // away above.
+        if matches!(self.lang.tag, "TS" | "TSX") {
+            if let Some(equal) = self.top_level_assign(&self.stmt) {
+                let mut at = equal + 1;
+                if self.word_at(&self.stmt, at).as_deref() == Some("async") {
+                    at += 1;
+                }
+                if self.word_at(&self.stmt, at).as_deref() == Some("function") {
+                    return true;
+                }
+            }
+        }
         let last_word = self.word_at(&self.stmt, self.stmt.len() - 1);
         // `int sides() const {`: in C++ a trailing `const` before `{` qualifies
         // a member function, never a JS-style `const { a } = x` destructuring.
@@ -1871,7 +1978,25 @@ impl<'a> Parser<'a> {
                 return false;
             }
         }
-        let after = self.peek_word(1);
+        // `let B {\n ref a,\n ref mut c,\n } = *b;`: in a Rust pattern `ref`
+        // and `mut` are binding modes in front of a shorthand field, so the
+        // key is the word after them. Read as the key, `ref` made the brace a
+        // block and the destructuring statement lost its targets.
+        let mut key = 0;
+        if self.lang.tag == "RS" {
+            while key < 2 {
+                let token = self.peek_word(key);
+                if token.kind == Kind::Ident && matches!(self.raw(&token), b"ref" | b"mut") {
+                    key += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.peek_word(key).kind != Kind::Ident {
+                return false;
+            }
+        }
+        let after = self.peek_word(key + 1);
         let field = self.is_op(&after, b":") || self.is_op(&after, b",") || self.is_op(&after, b"}");
         field && !self.statements_ahead()
     }
@@ -2384,7 +2509,9 @@ impl<'a> Parser<'a> {
                     self.control_condition(&stmt);
                 }
                 self.event("[\"j\"]");
-                self.pop_frame();
+                if self.frames.len() > 1 {
+                    self.pop_frame();
+                }
             }
             let head = self.lambda_head(&stmt);
             let brackets = std::mem::take(&mut self.brackets);
@@ -2467,8 +2594,9 @@ impl<'a> Parser<'a> {
             let assigned = head.assigned_name && matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX");
             self.push_function(head, start_col, None);
             if assigned {
+                let declarator = self.declaring || self.declarator_list_in(&stmt);
                 if let Some(frame) = self.frames.last_mut() {
-                    frame.saved = Some(SavedStmt::Assigned(std::mem::take(&mut stmt), std::mem::take(&mut self.brackets)));
+                    frame.saved = Some(SavedStmt::Assigned(std::mem::take(&mut stmt), std::mem::take(&mut self.brackets), declarator));
                 }
             }
         } else if self.head_word(&stmt).is_some_and(|word| self.is_control(word.as_str())) {
@@ -2480,7 +2608,10 @@ impl<'a> Parser<'a> {
                 && after_lambda
                 && stmt.len() == 1
                 && stmt[0].kind == Kind::Ident;
-            if !infix_tail {
+            // `macro name {`: a definition header names no value; the
+            // rules are read as a type body (see `decl_macro_head`).
+            let decl_macro = self.lang.tag == "RS" && self.decl_macro_head(&stmt);
+            if !infix_tail && !decl_macro {
                 self.statement(&stmt);
             }
             let symbol = self.top().symbol;
@@ -2775,7 +2906,20 @@ impl<'a> Parser<'a> {
     fn add_symbol(&mut self, name: String, owner: String, kind: u8, line: u32, params: Vec<String>) -> usize {
         let base = if owner.is_empty() { name.clone() } else { format!("{owner}.{name}") };
         let taken = !self.taken.insert(base.clone());
-        let key = if taken { format!("{base}@{line}") } else { base };
+        let mut key = if taken { format!("{base}@{line}") } else { base };
+        // A third symbol of one name on one line (three anonymous functions
+        // in a minified line) would repeat `base@line`, and a key is unique
+        // within the file: the graph merged the two symbols under one id.
+        // The CST's add_symbol numbers them the same way.
+        if taken && !self.taken.insert(key.clone()) {
+            let stem = key;
+            let mut n = 2u32;
+            key = format!("{stem}#{n}");
+            while !self.taken.insert(key.clone()) {
+                n += 1;
+                key = format!("{stem}#{n}");
+            }
+        }
         self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, ..Symbol::default() });
         self.facts.symbols.len() - 1
     }
@@ -2791,7 +2935,7 @@ impl<'a> Parser<'a> {
             class: name,
             receiver: String::new(),
             col,
-            saved: saved.map(|(stmt, brackets)| SavedStmt::Expr(stmt, brackets)),
+            saved: saved.map(|(stmt, brackets)| SavedStmt::Expr(stmt, brackets, self.declaring)),
             defines: Some(index),
             type_only: false,
             initialiser: false,
@@ -2807,7 +2951,7 @@ impl<'a> Parser<'a> {
             class,
             receiver: head.receiver,
             col,
-            saved: saved.map(|(stmt, brackets)| SavedStmt::Expr(stmt, brackets)),
+            saved: saved.map(|(stmt, brackets)| SavedStmt::Expr(stmt, brackets, self.declaring)),
             defines: Some(index),
         type_only: false,
         initialiser: false,
@@ -2826,12 +2970,19 @@ impl<'a> Parser<'a> {
         self.add_symbol(name, owner, KIND_FUNCTION, line, params)
     }
 
-    fn pop_frame(&mut self) -> Frame {
-        let frame = self.frames.pop().expect("a frame to pop");
+    /// The module frame is never popped. A braceless `else` arm closed by its
+    /// own statement and then by a `}` the reader had already matched
+    /// (`} else\n    f();\n}`, two C files in corpus45-large) asked for one pop
+    /// too many, and the next `top()` panicked and aborted the whole build.
+    fn pop_frame(&mut self) -> Option<Frame> {
+        if self.frames.len() <= 1 {
+            return None;
+        }
+        let frame = self.frames.pop()?;
         if let Some(index) = frame.defines {
             self.facts.symbols[index].end_line = self.last_line;
         }
-        frame
+        Some(frame)
     }
 
     fn continues_after_brace(&mut self) -> bool {
@@ -2848,14 +2999,20 @@ impl<'a> Parser<'a> {
             self.closed_branch = true;
             return;
         }
-        let frame = self.pop_frame();
+        let Some(frame) = self.pop_frame() else { return };
         match frame.saved {
-            Some(SavedStmt::Expr(stmt, brackets)) => {
+            Some(SavedStmt::Expr(stmt, brackets, declaring)) => {
                 self.stmt = stmt;
                 self.brackets = brackets;
+                // `v = e => n.some((t => { … })), O = (e, t) => {`: the `}` of the
+                // callback ended nothing, the statement goes on, and so does its
+                // declarator list - else the comma after it was the comma
+                // operator and O and every later arrow lost its name (corpus45-
+                // large local_script_rules.js, three copies).
+                self.declaring = declaring;
                 self.stmt.push(Token { kind: Kind::Lambda, start: 0, end: 0, line: self.last_line, col: 0, interp: None });
             }
-            Some(SavedStmt::Assigned(stmt, brackets)) if self.continues_after_brace() => {
+            Some(SavedStmt::Assigned(stmt, brackets, _)) if self.continues_after_brace() => {
                 // The function expression is the receiver/callee of `.bind()` / `()`,
                 // not the value assigned to the LHS, so it stays anonymous.
                 if let Some(index) = frame.defines {
@@ -2869,13 +3026,28 @@ impl<'a> Parser<'a> {
                 self.brackets = brackets;
                 self.stmt.push(Token { kind: Kind::Lambda, start: 0, end: 0, line: self.last_line, col: 0, interp: None });
             }
+            // `const E = () => {` … `}, x = 1, N = e => {`: the `}` ended the
+            // statement and with it the declarator list, so the next comma was
+            // the comma operator, `x = 1, N = e =>` one statement, and every
+            // later arrow in the list lost its name - its parameter defaults
+            // were then filed as calls of the enclosing symbol (corpus45-large
+            // local_script_rules.js, `n = new WeakMap`). A comma after the body
+            // of a declarator's function goes on with the list.
+            Some(SavedStmt::Assigned(_, _, true)) => {
+                let next = self.peek_word(0);
+                if next.kind == Kind::Op && self.raw(&next) == b"," {
+                    self.declaring = true;
+                }
+            }
             Some(SavedStmt::Assigned(..)) | None => {}
         }
     }
 
     /// After a closed branch: an arm word reopens it, anything else ends it.
     fn settle_branch(&mut self, next: Option<&Token>) {
-        let is_arm = next.is_some_and(|token| token.kind == Kind::Ident && ARMS.contains(&self.text(token).as_str()));
+        let arm_word = next.filter(|token| token.kind == Kind::Ident).map(|token| self.text(token));
+        let is_arm = arm_word.as_deref().is_some_and(|w| ARMS.contains(&w));
+        let is_switch_arm = matches!(arm_word.as_deref(), Some("case" | "when"));
         // An arm continues the branch it names, and that branch is the one that
         // opened at or outside the arm's column. A closed `if` sitting deeper
         // than the `case` that follows it is not that branch: `case a:` whose
@@ -2886,12 +3058,15 @@ impl<'a> Parser<'a> {
         // (http2.go, trace.go, transport.go: 20 rows of "no event on a line
         // both readers can mean"). Popping it here writes the branch-close the
         // if's own `}` owed and leaves the arm to the switch above it. Only a
-        // branch whose `}` was just read is closed: an open frame deeper than
-        // the arm is the arm's own body, and popping it unbalanced the stack.
+        // switch arm (`case`/`when`) with an outer `Control` frame beneath can
+        // step out of a closed `if`; `else`/`catch`/`finally` always belong to
+        // the block whose `}` immediately precedes them, even when tabs mix
+        // with spaces or minified lines wrap before `else`.
         while self.closed_branch
-            && is_arm
-            && self.frames.len() > 1
+            && is_switch_arm
+            && self.frames.len() >= 3
             && self.top().kind == FrameKind::Control
+            && self.frames[self.frames.len() - 2].kind == FrameKind::Control
             && next.is_some_and(|token| token.col < self.top().col)
         {
             self.event("[\"j\"]");
@@ -2902,6 +3077,9 @@ impl<'a> Parser<'a> {
             return;
         }
         self.closed_branch = false;
+        if self.frames.len() <= 1 || self.top().kind != FrameKind::Control {
+            return;
+        }
         if is_arm {
             self.event("[\"e\"]");
             self.rearmed = true;
@@ -2938,6 +3116,7 @@ impl<'a> Parser<'a> {
             calls: &mut calls,
             receiver: &receiver,
             bodyless: self.bodyless,
+            depth: 0,
         };
         write(&mut emit, &mut out);
         self.facts.symbols[symbol].calls = calls;
@@ -3152,15 +3331,19 @@ impl<'a> Parser<'a> {
             return false;
         }
         if !stmt.iter().any(|token| self.is_op(token, b"(")) {
-            return false;
+            return stmt.len() == 1
+                && stmt[0].kind == Kind::Ident
+                && matches!(self.raw(&stmt[0]), b"__packed" | b"__aligned");
         }
         let mut at = 0;
         // `__attribute__((__visibility__("hidden"))) int f(void);` and
         // `__declspec(dllexport) int exported(void);`: an attribute is part of
-        // the declaration it precedes, not a value or call of it.
+        // the declaration it precedes, not a value or call of it. A trailing
+        // `} __attribute__((packed));` after an aggregate body leaves only the
+        // attribute clause before `;`, and it names no runtime call or value.
         while at < stmt.len()
             && stmt[at].kind == Kind::Ident
-            && matches!(self.raw(&stmt[at]), b"__attribute__" | b"__attribute" | b"__declspec")
+            && matches!(self.raw(&stmt[at]), b"__attribute__" | b"__attribute" | b"__declspec" | b"__aligned")
         {
             let mut depth = 0i32;
             at += 1;
@@ -3176,6 +3359,9 @@ impl<'a> Parser<'a> {
                 }
                 at += 1;
             }
+        }
+        if at == stmt.len() {
+            return true;
         }
         // `return callee(y);` also opens with two words in a row, and the
         // "two words declare a type" rule below read it as a prototype: the
@@ -3259,7 +3445,9 @@ impl<'a> Parser<'a> {
             self.final_arm(&stmt[..1]);
             self.brace_statement(&stmt[1..]);
             self.event("[\"j\"]");
-            self.pop_frame();
+            if self.frames.len() > 1 {
+                self.pop_frame();
+            }
             return;
         }
         if word.as_deref() == Some("else") && stmt.len() > 1 {
@@ -3322,6 +3510,13 @@ impl<'a> Parser<'a> {
             Some(bound) => self.assignment(&rest[..bound], &rest[bound + 1..], line, false),
             None => {
                 let init = &rest[..semi];
+                // `for(var o=…,\n a=…;…)`: the CST files each declarator on
+                // its own line, as a plain `var` list is read here; stamping
+                // every part with the `for` line put a declarator two lines
+                // down out of the guard's one-line window (a template
+                // literal in an earlier initializer holds the newlines).
+                let js = matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX");
+                let line_of = |part: &[Token]| if js { part.first().map_or(line, |token| token.line) } else { line };
                 let mut depth = 0i32;
                 let mut start = 0usize;
                 for (i, token) in init.iter().enumerate() {
@@ -3332,7 +3527,7 @@ impl<'a> Parser<'a> {
                             b"," if depth == 0 => {
                                 let part = &init[start..i];
                                 if let Some(eq) = part.iter().position(|t| self.is_op(t, b"=")) {
-                                    self.assignment(&part[..eq], &part[eq + 1..], line, false);
+                                    self.assignment(&part[..eq], &part[eq + 1..], line_of(part), false);
                                 } else if has_decl && part.len() == 1 && part[0].kind == Kind::Ident {
                                     self.expression_event("x", part);
                                 }
@@ -3344,11 +3539,11 @@ impl<'a> Parser<'a> {
                 }
                 let part = &init[start..];
                 if let Some(eq) = part.iter().position(|t| self.is_op(t, b"=")) {
-                    self.assignment(&part[..eq], &part[eq + 1..], line, false);
+                    self.assignment(&part[..eq], &part[eq + 1..], line_of(part), false);
                 } else if has_decl && part.len() == 1 && part[0].kind == Kind::Ident {
                     self.expression_event("x", part);
                 } else if start == 0 && !part.is_empty() {
-                    self.assignment(part, &[], line, false);
+                    self.assignment(part, &[], line_of(part), false);
                 }
                 if semi < rest.len() {
                     let _ = self.values(&rest[semi..]);
@@ -3641,7 +3836,43 @@ impl<'a> Parser<'a> {
             }
             return;
         }
+        // `def look; attributes end`: the one-line body is split at `;`, so the
+        // `end` that closes the method arrives as the last word of a plain
+        // statement. Read as a word it was an argument (`attributes(end)`) and
+        // the method stayed open to the end of the file, taking every later
+        // statement with it.
+        if self.lang.tag == "RB" && self.trailing_closer(stmt) {
+            self.simple_statement(&stmt[..stmt.len() - 1]);
+            self.close_end_block();
+            return;
+        }
         self.simple_statement(stmt);
+    }
+
+    /// Whether the last word of `stmt` is an `end` that closes a block opened
+    /// before the statement: more closers than openers in the statement, so
+    /// `y = if c then 1 else 2 end` (which closes its own `if`) is not one.
+    /// `.end`, `&.end`, `::end` and `:end` are names, not closers.
+    fn trailing_closer(&self, stmt: &[Token]) -> bool {
+        let word = |index: usize| -> Option<&[u8]> {
+            let token = stmt.get(index).filter(|token| token.kind == Kind::Ident)?;
+            let named = index > 0 && [&b"."[..], b"&.", b"::", b":"].iter().any(|op| self.is_op(&stmt[index - 1], op));
+            (!named).then(|| self.raw(token))
+        };
+        let is = |list: &[&str], text: &[u8]| list.iter().any(|w| w.as_bytes() == text);
+        if stmt.len() < 2 || !word(stmt.len() - 1).is_some_and(|text| is(self.lang.closers, text)) {
+            return false;
+        }
+        let (mut opens, mut closes) = (0usize, 0usize);
+        for index in 0..stmt.len() {
+            let Some(text) = word(index) else { continue };
+            if is(self.lang.closers, text) {
+                closes += 1;
+            } else if is(self.lang.openers, text) || is(self.lang.inline_openers, text) || is(self.lang.defs, text) || is(self.lang.classes, text) {
+                opens += 1;
+            }
+        }
+        closes > opens
     }
 
     fn close_end_block(&mut self) {
@@ -4167,7 +4398,9 @@ impl<'a> Parser<'a> {
                 let named = index > 0 && rest[index - 1].kind == Kind::Ident;
                 let last = module.rsplit('/').next().unwrap_or("").to_string();
                 let alias = if named { self.text(&rest[index - 1]) } else { last };
-                let kind = if self.lang.tag == "GO" || named { IMPORT_MODULE } else { IMPORT_STAR };
+                // Nim's `include "system/inclrtl"` names a module exactly as the
+                // unquoted `import std/os` does, and the CST files both as one.
+                let kind = if matches!(self.lang.tag, "GO" | "NIM") || named { IMPORT_MODULE } else { IMPORT_STAR };
                 self.facts.imports.push(Import { line, module, alias, kind, ..Import::default() });
                 if self.lang.tag == "LUA" {
                     break;
@@ -4590,6 +4823,14 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            // `impl MemRead for &mut (dyn Read + Unpin) {`: a parenthesised
+            // trait object names no type at its `(`, so no class opened and
+            // the function rule read `mut (…) {` as a function called `mut`.
+            // The CST names the block by the last bound, `Unpin`.
+            if self.lang.tag == "RS" && toks.get(at).is_some_and(|token| self.is_op(token, b"(")) {
+                let close = self.matching_close(toks, at)?;
+                at = (at + 1..close).rev().find(|&i| toks[i].kind == Kind::Ident && self.text(&toks[i]) != "dyn")?;
+            }
         }
         // `struct __attribute__ ((__packed__)) hdr { … }`: the attribute is not
         // the struct's name. Read as one it opened a class symbol called
@@ -5005,7 +5246,19 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "CS" && self.frames.last().is_some_and(|frame| frame.initialiser) {
             return None;
         }
-        let equal = self.top_level_assign(toks)?;
+        let mut equal = self.top_level_assign(toks)?;
+        // `out = err = x => {`: a chain of plain names assigned one function.
+        // The CST names the function after the innermost target (`err`); read
+        // from the first `=`, the right side began with `err =` and named no
+        // function, so the body's statements were filed under the enclosing
+        // symbol (emscripten's checkUnflushedContent, 3 large-corpus rows).
+        if matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX") {
+            while toks.get(equal + 1).is_some_and(|token| token.kind == Kind::Ident)
+                && toks.get(equal + 2).is_some_and(|token| self.is_op(token, b"="))
+            {
+                equal += 2;
+            }
+        }
         // Go: `t, ok := func() ...` destructures an IIFE into multiple targets,
         // not a function named `ok`.
         if self.lang.tag == "GO" && self.go_has_top_level_comma(&toks[..equal]) {
