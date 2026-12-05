@@ -6198,16 +6198,27 @@ impl<'a> Parser<'a> {
             if self.lang.tag == "GO" && equal == 0 && self.is_op(&stmt[0], b"<-") {
                 return;
             }
-            if self.lang.tag == "SH"
-                && equal >= 2
-                && stmt[equal - 1].kind == Kind::Ident
-                && stmt[equal - 2].kind == Kind::Ident
-                && !matches!(
-                    self.word_at(stmt, 0).as_deref(),
-                    Some("local" | "export" | "readonly" | "declare" | "typeset" | "let")
-                )
-            {
-                return;
+            if self.lang.tag == "SH" && equal >= 1 && stmt[equal - 1].kind == Kind::Ident {
+                let cmd_start = stmt[..equal]
+                    .iter()
+                    .rposition(|tok| {
+                        (tok.kind == Kind::Op
+                            && matches!(self.raw(tok), b"&&" | b"||" | b"|" | b";" | b"&" | b"!"))
+                            || (tok.kind == Kind::Ident
+                                && matches!(self.raw(tok), b"then" | b"else" | b"do"))
+                    })
+                    .map_or(0, |idx| idx + 1);
+                if equal - cmd_start >= 2
+                    && !matches!(
+                        self.word_at(stmt, cmd_start).as_deref(),
+                        Some(
+                            "local" | "export" | "readonly" | "declare" | "typeset" | "let"
+                                | "if" | "elif" | "while" | "until"
+                        )
+                    )
+                {
+                    return;
+                }
             }
             // In Kotlin, `->` separates a `when` arm or lambda parameter header
             // from its body: `pat -> lhs = rhs` assigns `lhs`, not `pat.lhs`.
@@ -6303,8 +6314,10 @@ impl<'a> Parser<'a> {
         if names.len() < 2 {
             return None;
         }
-        let joined = names.iter().map(|name| format!("n:{name}")).collect::<Vec<_>>().join(",");
-        Some(format!("m:[{joined}]"))
+        // Written in the record's JSON form, like every other value: the guard's
+        // shorthand (`m:[n:get,n:throws]`) here made the whole graph invalid JSON.
+        let joined = names.iter().map(|name| format!("[\"n\",{name:?}]")).collect::<Vec<_>>().join(",");
+        Some(format!("[\"m\",[{joined}]]"))
     }
 
     fn swift_declares_only(&self, stmt: &[Token]) -> bool {
@@ -6665,6 +6678,19 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
+        // `var {user: t} = Uo()`: an object pattern binds each property to its
+        // own name, and none of them holds a `Uo`. target_path cut the pattern
+        // at its first `:` as if it were an annotation and bound `user`, a key
+        // the CST never declares (corpus45-large iife.js, 4 rows).
+        if matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX") {
+            let mut at = 0;
+            while self.word_at(targets, at).is_some_and(|word| matches!(word.as_str(), "var" | "let" | "const")) {
+                at += 1;
+            }
+            if targets.get(at).is_some_and(|token| self.is_op(token, b"{")) {
+                return;
+            }
+        }
         let target_parts = self.top_commas(targets);
         if target_parts.len() > 1 {
             let value_parts = self.top_commas(value);
@@ -6829,6 +6855,30 @@ impl<'a> Parser<'a> {
     }
 
     fn target_path(&self, toks: &[Token]) -> Option<String> {
+        // `swatch.textBlock!.verticalAlignment = v`: TypeScript's non-null
+        // assertion is erased at runtime, so the binding is
+        // `swatch.textBlock.verticalAlignment`, as the CST writes it. The walk
+        // below stopped at the `!` and named the target `.verticalAlignment`
+        // (5 corpus45-large/typescript files). A `!` after a name or a group
+        // and before a member or a subscript is that assertion, never a `not`.
+        let unasserted: Vec<Token>;
+        let toks = if matches!(self.lang.tag, "TS" | "TSX")
+            && toks.windows(3).any(|w| self.is_non_null_assertion(&w[0], &w[1], &w[2]))
+        {
+            unasserted = toks
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| {
+                    !(*at > 0
+                        && *at + 1 < toks.len()
+                        && self.is_non_null_assertion(&toks[at - 1], &toks[*at], &toks[at + 1]))
+                })
+                .map(|(_, token)| token.clone())
+                .collect();
+            unasserted.as_slice()
+        } else {
+            toks
+        };
         let mut end = toks.len();
         let mut depth = 0;
         for (index, token) in toks.iter().enumerate() {
@@ -7076,6 +7126,16 @@ impl<'a> Parser<'a> {
             }
         }
         (!path.is_empty()).then_some(path)
+    }
+
+    /// `x!.y` / `f()![0]`: a `!` straight after a name or a closing bracket
+    /// and straight before `.` or `[`.
+    fn is_non_null_assertion(&self, before: &Token, bang: &Token, after: &Token) -> bool {
+        self.is_op(bang, b"!")
+            && (before.kind == Kind::Ident || self.is_op(before, b")") || self.is_op(before, b"]"))
+            && (self.is_op(after, b".") || self.is_op(after, b"["))
+            && before.end == bang.start
+            && bang.end == after.start
     }
 
     fn is_join(&self, token: &Token) -> bool {
@@ -7450,5 +7510,42 @@ mod brace_context_tests {
         let go_facts = parse(go_src, lang);
         let f_sym = go_facts.symbols.iter().find(|sym| sym.key == "f").expect("f symbol");
         assert!(f_sym.events.starts_with("[\"r\",3,") && !f_sym.events.contains("[\"x\","), "expected 1 return event in f, got {:?}", f_sym.events);
+    }
+
+    #[test]
+    fn tab_or_wrapped_else_never_pops_enclosing_function_or_module() {
+        let c_src = b"static void f(int a, int b) {\n    if (a) {\n        if (b) {\n\t    g();\n\t}\n\telse\n\t    a = h();\n    }\n}\nstatic int next_fn(void) {\n    return 1;\n}\n";
+        let c_lang = crate::langs::by_content("c", c_src).unwrap();
+        let c_facts = parse(c_src, c_lang);
+        assert!(c_facts.symbols.iter().any(|s| s.name == "f" && s.end_line == 9));
+        assert!(c_facts.symbols.iter().any(|s| s.name == "next_fn"));
+
+        let js_src = b"                    if (a) { b(); }\nelse c();\nfunction after() { return 1; }\n";
+        let js_lang = crate::langs::by_content("js", js_src).unwrap();
+        let js_facts = parse(js_src, js_lang);
+        assert!(js_facts.symbols.iter().any(|s| s.name == "after"));
+    }
+
+    #[test]
+    fn trailing_c_struct_attributes_emit_no_value_or_call() {
+        let c_src = b"struct HFSExtentKey {\n    unsigned char keyLength;\n    unsigned int startBlock;\n} __attribute__((aligned(2), packed));\n";
+        let c_lang = crate::langs::by_content("c", c_src).unwrap();
+        let c_facts = parse(c_src, c_lang);
+        let module = &c_facts.symbols[0];
+        assert!(module.calls.is_empty(), "unexpected calls: {:?}", module.calls);
+        assert!(!module.events.contains("packed"), "unexpected attribute event: {}", module.events);
+    }
+
+    #[test]
+    fn shell_command_flag_and_argument_equals_emit_no_assignment() {
+        let sh_src = b"xcodebuild -archivePath \"${ARCHIVE_PATH}\" CODE_SIGN_IDENTITY=\"-\"\n${KUBECTL} --kubeconfig=\"${CERT_DIR}/admin.kubeconfig\" logs\n() { echo ok; } &|\nalias k=kubectl\n[[ -z \"$FOO\" ]] && FOO=bar\nlocal BAR=baz\n";
+        let sh_lang = crate::langs::by_content("sh", sh_src).unwrap();
+        let sh_facts = parse(sh_src, sh_lang);
+        let module = &sh_facts.symbols[0];
+        assert!(!module.events.contains("CODE_SIGN_IDENTITY"), "unexpected arg target: {}", module.events);
+        assert!(!module.events.contains("kubeconfig"), "unexpected flag target: {}", module.events);
+        assert!(!module.events.contains("\"k\""), "unexpected alias target after &|: {}", module.events);
+        assert!(module.events.contains("\"FOO\""), "expected && assignment target FOO: {}", module.events);
+        assert!(module.events.contains("\"BAR\""), "expected local assignment target BAR: {}", module.events);
     }
 }
