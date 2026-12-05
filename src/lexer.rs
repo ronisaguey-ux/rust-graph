@@ -248,6 +248,48 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             let rest = &self.src[self.pos..];
+            // Perl POD (`=head1`..`=cut`, `=pod`, `=encoding`, etc.) and `__END__`/`__DATA__`
+            // are documentation/data sections, not executable Perl statements.
+            if self.lang.tag == "PL" && self.pos == self.line_start {
+                if rest.starts_with(b"=") && rest.get(1).is_some_and(|b| b.is_ascii_alphabetic()) {
+                    loop {
+                        while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                            self.pos += 1;
+                        }
+                        if self.pos >= self.src.len() {
+                            break;
+                        }
+                        self.newline();
+                        let next_line = &self.src[self.pos..];
+                        if next_line.starts_with(b"=cut")
+                            && !next_line.get(4).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        {
+                            while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                                self.pos += 1;
+                            }
+                            if self.pos < self.src.len() {
+                                self.newline();
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (rest.starts_with(b"__END__")
+                    && !rest.get(7).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+                    || (rest.starts_with(b"__DATA__")
+                        && !rest.get(8).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+                {
+                    while self.pos < self.src.len() {
+                        if self.src[self.pos] == b'\n' {
+                            self.newline();
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    return;
+                }
+            }
             if self.lang.tag == "PHP" && rest.starts_with(b"?>") {
                 self.pos += 2;
                 self.in_html = true;
@@ -267,6 +309,14 @@ impl<'a> Lexer<'a> {
                 }
             }
             if self.lang.line_comments.iter().any(|comment| rest.starts_with(comment.as_bytes())) {
+                self.skip_to_newline();
+                continue;
+            }
+            // Fixed-form Fortran: `*` in column 1 makes the whole line a comment
+            // (the deep grammar's `line_prefix` reads it the same way). Free form
+            // cannot start a statement with `*`, so the rule needs no extension
+            // check. Read as code, `*>  I = 1 or I = 2.` became an assignment.
+            if self.lang.tag == "F90" && byte == b'*' && self.pos == self.line_start {
                 self.skip_to_newline();
                 continue;
             }
@@ -306,6 +356,9 @@ impl<'a> Lexer<'a> {
 
     /// `<<EOF`, `<<-EOF`, `<<~EOF`, `<<'EOF'`, `<<<EOF`. Leaves pos alone if not one.
     fn try_heredoc(&mut self) -> bool {
+        if self.lang.tag == "SH" {
+            return self.try_shell_heredoc();
+        }
         let mut at = self.pos + 2;
         let bytes = self.src;
         if bytes.get(at) == Some(&b'<') {
@@ -329,6 +382,81 @@ impl<'a> Lexer<'a> {
         self.heredocs.push(word.to_vec());
         self.pos = if quote { at + 1 } else { at };
         true
+    }
+
+    fn try_shell_heredoc(&mut self) -> bool {
+        let bytes = self.src;
+        let mut at = self.pos + 2;
+        if bytes.get(at) == Some(&b'<') {
+            return false;
+        }
+        let prefix = &bytes[self.line_start..self.pos];
+        if let Some(open) = prefix.windows(2).rposition(|w| w == b"((") {
+            if !prefix[open + 2..].windows(2).any(|w| w == b"))") {
+                return false;
+            }
+        }
+        let strip_tabs = bytes.get(at) == Some(&b'-');
+        if strip_tabs {
+            at += 1;
+        }
+        while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+            at += 1;
+        }
+        match bytes.get(at).copied() {
+            Some(quote @ (b'\'' | b'"')) => {
+                at += 1;
+                let start = at;
+                while bytes.get(at).is_some_and(|&b| b != quote && b != b'\n' && b != b'\r') {
+                    at += 1;
+                }
+                if bytes.get(at) != Some(&quote) || at == start {
+                    return false;
+                }
+                self.heredocs.push(bytes[start..at].to_vec());
+                self.pos = at + 1;
+                true
+            }
+            Some(b'\\') => {
+                at += 1;
+                let start = at;
+                while bytes
+                    .get(at)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'!' | b'.'))
+                {
+                    at += 1;
+                }
+                if at == start {
+                    return false;
+                }
+                self.heredocs.push(bytes[start..at].to_vec());
+                self.pos = at;
+                true
+            }
+            _ => {
+                let start = at;
+                while bytes
+                    .get(at)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'!'))
+                {
+                    at += 1;
+                }
+                let word = &bytes[start..at];
+                if word.is_empty() || word[0].is_ascii_digit() || bytes.get(at..at + 2) == Some(b">>") {
+                    return false;
+                }
+                let shaped = strip_tabs
+                    || word[0].is_ascii_uppercase()
+                    || word.starts_with(b"__")
+                    || (word.len() > 2 && word.starts_with(b"!") && word.ends_with(b"!"));
+                if !shaped {
+                    return false;
+                }
+                self.heredocs.push(word.to_vec());
+                self.pos = at;
+                true
+            }
+        }
     }
 
     fn scan_verbatim(&mut self, interp: Interp) -> Vec<(u32, u32)> {
@@ -408,7 +536,28 @@ impl<'a> Lexer<'a> {
                 b'$' if interp == Interp::Dollar => {
                     if self.peek(1) == b'{' {
                         self.pos += 2;
-                        parts.push(self.balanced_expr(b'{', b'}'));
+                        if self.lang.tag == "SH" {
+                            let body_start = self.pos;
+                            if let Some(body_end) = Self::shell_param_end(self.src, body_start, true) {
+                                while self.pos <= body_end {
+                                    if self.src[self.pos] == b'\n' {
+                                        self.newline();
+                                    } else {
+                                        self.pos += 1;
+                                    }
+                                }
+                                let body = &self.src[body_start..body_end];
+                                if body.iter().any(|&b| matches!(b, b'#' | b'\'' | b'"' | b'\\')) {
+                                    Self::collect_shell_param_vars(self.src, body_start, body_end, &mut parts);
+                                } else {
+                                    parts.push((body_start as u32, body_end as u32));
+                                }
+                            } else {
+                                parts.push(self.balanced_expr(b'{', b'}'));
+                            }
+                        } else {
+                            parts.push(self.balanced_expr(b'{', b'}'));
+                        }
                     } else if is_ident_start(self.peek(1)) || self.peek(1).is_ascii_digit() {
                         self.pos += 1;
                         let start = self.pos;
@@ -424,6 +573,105 @@ impl<'a> Lexer<'a> {
             }
         }
         parts
+    }
+
+    /// Closing `}` of a Shell `${...}` parameter expansion starting right after
+    /// `${`. Inside `${...}`, `#` is a length or pattern-strip operator rather
+    /// than a comment, and `\x` escapes a single character without opening a
+    /// quote.
+    fn shell_param_end(src: &[u8], start: usize, allow_newline: bool) -> Option<usize> {
+        let mut at = start;
+        let mut depth = 1usize;
+        while at < src.len() {
+            match src[at] {
+                b'\\' => {
+                    if at + 1 >= src.len() {
+                        return None;
+                    }
+                    if src[at + 1] == b'\n' && !allow_newline {
+                        return None;
+                    }
+                    at += 2;
+                }
+                b'\n' => {
+                    if !allow_newline {
+                        return None;
+                    }
+                    at += 1;
+                }
+                b'{' => {
+                    depth += 1;
+                    at += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(at);
+                    }
+                    at += 1;
+                }
+                _ => at += 1,
+            }
+        }
+        None
+    }
+
+    /// Variable identifier spans referenced inside a Shell `${...}` slice
+    /// `src[start..end]`, skipping `#` length/strip operators, glob patterns,
+    /// and Zsh prompt flags (`${(%):-%N}`).
+    fn collect_shell_param_vars(src: &[u8], start: usize, end: usize, out: &mut Vec<(u32, u32)>) {
+        if start >= end {
+            return;
+        }
+        let mut i = start;
+        if src[i] == b'#' {
+            i += 1;
+            while i < end && (src[i].is_ascii_alphanumeric() || src[i] == b'_') {
+                i += 1;
+            }
+        } else if src[i].is_ascii_alphabetic() || src[i] == b'_' {
+            let id_start = i;
+            i += 1;
+            while i < end && (src[i].is_ascii_alphanumeric() || src[i] == b'_') {
+                i += 1;
+            }
+            out.push((id_start as u32, i as u32));
+            if i + 1 < end && src[i] == b'[' && (src[i + 1].is_ascii_alphabetic() || src[i + 1] == b'_') {
+                let sub_start = i + 1;
+                let mut sub_end = sub_start + 1;
+                while sub_end < end && (src[sub_end].is_ascii_alphanumeric() || src[sub_end] == b'_') {
+                    sub_end += 1;
+                }
+                if sub_end < end && src[sub_end] == b']' {
+                    out.push((sub_start as u32, sub_end as u32));
+                    i = sub_end + 1;
+                }
+            }
+        }
+        while i < end {
+            match src[i] {
+                b'\\' => i = (i + 2).min(end),
+                b'$' if i + 1 < end && src[i + 1] == b'{' => {
+                    if let Some(inner_end) = Self::shell_param_end(src, i + 2, true) {
+                        let clamped = inner_end.min(end);
+                        Self::collect_shell_param_vars(src, i + 2, clamped, out);
+                        i = (clamped + 1).min(end);
+                    } else {
+                        i += 2;
+                    }
+                }
+                b'$' if i + 1 < end && (src[i + 1].is_ascii_alphabetic() || src[i + 1] == b'_') => {
+                    let ns = i + 1;
+                    let mut ne = ns + 1;
+                    while ne < end && (src[ne].is_ascii_alphanumeric() || src[ne] == b'_') {
+                        ne += 1;
+                    }
+                    out.push((ns as u32, ne as u32));
+                    i = ne;
+                }
+                _ => i += 1,
+            }
+        }
     }
 
     /// Past an opener in an interpolated expression: advance with `next()` so
@@ -708,6 +956,39 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+        if self.lang.tag == "SH" && byte == b'$' {
+            if matches!(self.peek(1), b'#' | b'?' | b'!' | b'$' | b'*' | b'@' | b'-') {
+                self.pos += 2;
+                return self.token(Kind::Op, start, line, col);
+            }
+            if self.peek(1) == b'{' {
+                let body_start = start + 2;
+                if let Some(body_end) = Self::shell_param_end(self.src, body_start, false) {
+                    let body = &self.src[body_start..body_end];
+                    if body.iter().any(|&b| matches!(b, b'#' | b'\'' | b'"' | b'\\')) {
+                        self.pos = body_end + 1;
+                        let mut parts = Vec::new();
+                        Self::collect_shell_param_vars(self.src, body_start, body_end, &mut parts);
+                        if parts.len() == 1 && parts[0].0 as usize == body_start {
+                            self.after_value = true;
+                            return Token {
+                                kind: Kind::Ident,
+                                start: parts[0].0,
+                                end: parts[0].1,
+                                line,
+                                col,
+                                interp: None,
+                            };
+                        }
+                        let mut token = self.token(Kind::Str, start, line, col);
+                        if !parts.is_empty() {
+                            token.interp = Some(Box::new(parts));
+                        }
+                        return token;
+                    }
+                }
+            }
+        }
         if self.lang.sigils && matches!(byte, b'$' | b'@') {
             let next = self.peek(1);
             if is_ident_start(next) || (byte == b'$' && next.is_ascii_digit()) {
@@ -743,7 +1024,7 @@ impl<'a> Lexer<'a> {
                 return self.token(Kind::Ident, start, line, col);
             }
         }
-        if is_ident_start(byte) || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT")) {
+        if is_ident_start(byte) || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA")) {
             while self.is_ident(self.peek(0)) {
                 self.pos += 1;
             }
@@ -971,5 +1252,31 @@ mod tests {
         let regex_tok = Lexer::new(regex_body, lang).next();
         let regex_parts = regex_tok.interp.unwrap();
         assert_eq!(&regex_body[regex_parts[0].0 as usize..regex_parts[0].1 as usize], b"s.replace(/\"/g, '')");
+    }
+
+    #[test]
+    fn shell_heredocs_and_hash_parameters_stay_balanced() {
+        assert_eq!(
+            words(
+                "sh",
+                "while [[ $# -gt 0 ]]; do\n  x=${path#*/}\n  n=${#arr[@]}\n  cat << EOF\n  inside_space\nEOF\n  cat <<\\EOF\n  inside_backslash\nEOF\n  cat <<'__USAGE__'\n  inside_quoted\n__USAGE__\ndone\nafter\n"
+            ),
+            ["while", "gt", "do", "x", "path", "n", "cat", "cat", "cat", "done", "after"]
+        );
+    }
+
+    #[test]
+    fn shell_quoted_and_nested_parameter_expansions_stay_balanced() {
+        let src_text = "v=\"${VERSION#v}\"\nq=\"$deq${rest%%[\\\\\\'\\\"]*}\"\nz=\"${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}\"\na=\"∞\"\nt=${target_path/#\\~/$HOME}\nafter\n";
+        let body = src_text.as_bytes();
+        assert_eq!(words("sh", src_text), ["v", "q", "z", "a", "t", "after"]);
+        let lang = by_content("sh", body).unwrap();
+        let mut lexer = Lexer::new(body, lang);
+        assert_eq!(lexer.next().kind, Kind::Ident); // v
+        assert_eq!(lexer.next().kind, Kind::Op);    // =
+        let v_str = lexer.next();
+        let v_parts = v_str.interp.unwrap();
+        assert_eq!(v_parts.len(), 1);
+        assert_eq!(&body[v_parts[0].0 as usize..v_parts[0].1 as usize], b"VERSION");
     }
 }
