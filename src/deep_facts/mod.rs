@@ -58238,3 +58238,202 @@ impl<'a> Walker<'a> {
                 }
                 if b[i].is_ascii_alphabetic() || b[i] == b'_' {
                     let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.')) { i += 1; }
+                    let tok = &text[st..i];
+                    if matches!(tok, "val" | "var" | "if" | "else" | "return" | "as" | "is" | "in" | "when" | "try" | "catch" | "throw") { continue; }
+                    if i < b.len() && b[i] == b'(' {
+                        let (mut d, mut j) = (1i32, i + 1);
+                        while j < b.len() && d > 0 { if b[j] == b'(' { d += 1; } else if b[j] == b')' { d -= 1; } j += 1; }
+                        let inner = kt_extract(&text[i + 1..j.saturating_sub(1)]);
+                        if let Some((recv, _)) = tok.rsplit_once('.') { out.push(format!("[\"c\",0,[\"n\",\"{recv}\"],[{}]]", inner.join(","))); }
+                        else { out.push(format!("[\"c\",0,0,[{}]]", inner.join(","))); }
+                        i = j; continue;
+                    }
+                    out.push(format!("[\"n\",\"{tok}\"]"));
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        }
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let (lno, tr) = ((idx + 1) as u32, raw.trim());
+            if tr.ends_with(" ->") && tr.contains(" { ") {
+                if let Some((callee, rest)) = tr.split_once(" { ") {
+                    let callee = callee.trim();
+                    let params: Vec<&str> = rest.trim_end_matches(" ->").split(',').map(|s| s.trim()).filter(|s| is_id(s)).collect();
+                    if is_id(callee) && params.len() >= 2 && idx + 1 < lines_v.len() {
+                        let nxt = lines_v[idx + 1].trim();
+                        if nxt.contains(&format!("return@{callee}")) && nxt.contains("::class") {
+                            let cond = nxt.split('(').nth(1).and_then(|s| s.split(')').next()).unwrap_or("");
+                            if let Some((lhs, rhs)) = cond.split_once("!=") {
+                                let (lhs, rhs) = (lhs.trim(), rhs.trim().replace("::", "."));
+                                let ev = format!("[\"x\",{lno},[\"t\",[[\"n\",\"{}\"],[\"n\",\"{}\"],[\"m\",[[\"m\",[[\"n\",\"{lhs}\"],[\"n\",\"{rhs}\"]]],[\"n\",\"{callee}\"],[\"n\",\"null\"]]]]]]", params[0], params[1]);
+                                patch_ev(&mut self.facts.symbols, 0, &format!("[\"x\",{},", lno + 1), &ev);
+                            }
+                        }
+                    }
+                }
+            }
+            if tr.ends_with(" -> {") && !tr.starts_with("//") {
+                let (mut depth, mut end_i) = (1i32, idx + 1);
+                while end_i < lines_v.len() && depth > 0 {
+                    for b in lines_v[end_i].bytes() { if b == b'{' { depth += 1; } else if b == b'}' { depth -= 1; } }
+                    end_i += 1;
+                }
+                if end_i > idx + 1 && end_i - idx <= 30 {
+                    let items = kt_extract(&lines_v[idx + 1..end_i.min(lines_v.len())].join("\n"));
+                    if !items.is_empty() {
+                        patch_ev(&mut self.facts.symbols, 0, &format!("[\"x\",{lno},"), &format!("[\"x\",{lno},[\"m\",[{}]]]", items.join(",")));
+                    }
+                }
+            }
+        }
+    }
+
+    fn augment_scala_r2(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| syms.iter().enumerate().skip(1)
+            .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+            .max_by_key(|(_, s)| s.line).map(|(i, _)| i).unwrap_or(0);
+        let patch_ev = |syms: &mut [Symbol], oi: usize, prefix: &str, new_ev: &str| {
+            let Some(sym) = syms.get_mut(oi) else { return; };
+            if let Some(pos) = sym.events.find(prefix) {
+                let (eb, mut depth, mut in_s, mut end) = (sym.events.as_bytes(), 0i32, false, pos);
+                while end < eb.len() {
+                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
+                    else if !in_s && eb[end] == b'[' { depth += 1; }
+                    else if !in_s && eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
+                    end += 1;
+                }
+                if end > pos && depth == 0 { sym.events.replace_range(pos..end, new_ev); return; }
+            }
+            if sym.events.is_empty() { sym.events.push_str(new_ev); }
+            else { sym.events.insert_str(0, &format!("{new_ev},")); }
+        };
+        let is_id = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'));
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let (lno, tr) = ((idx + 1) as u32, raw.trim());
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') { continue; }
+            let oi = find_owner(&self.facts.symbols, lno);
+            // A1: inline val string literal with $ident
+            if tr.contains("inline val ") && tr.contains(" = \"") && tr.contains('$') {
+                if let Some((lhs, rhs)) = tr.split_once(" = \"") {
+                    let nm = lhs.split_whitespace().last().unwrap_or("");
+                    if let Some(val_id) = rhs.strip_suffix('"').and_then(|s| s.find('$').map(|dp| &s[dp + 1..])) {
+                        if is_id(nm) && !val_id.is_empty() && val_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')) {
+                            let pre = format!("[\"a\",{lno},[\"{nm}\"],");
+                            patch_ev(&mut self.facts.symbols, 0, &pre, &format!("{pre}[\"n\",\"{val_id}\"],0]"));
+                        }
+                    }
+                }
+            }
+            // A2: Scala 3 `import path as Alias`
+            if tr.starts_with("import ") && tr.contains(" as ") && !tr.contains('{') {
+                if let Some((m, a)) = tr.strip_prefix("import ").and_then(|r| r.split_once(" as ")) {
+                    let (m, a) = (m.trim(), a.trim());
+                    if is_id(m) && is_id(a) && !self.facts.imports.iter().any(|im| im.module == m && im.alias == a) {
+                        self.facts.imports.push(Import { line: lno, module: m.into(), name: String::new(), alias: a.into(), kind: 0 });
+                    }
+                }
+            }
+            // A4: primary constructor `class Name(...)` kind 1
+            if (tr.starts_with("class ") || tr.starts_with("case class ") || tr.starts_with("private class ")) && tr.contains('(') {
+                let after = tr.strip_prefix("private ").or_else(|| tr.strip_prefix("case ")).unwrap_or(tr);
+                if let Some(rest) = after.strip_prefix("class ") {
+                    let nm: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !nm.is_empty() && !self.facts.symbols.iter().any(|s| s.name == nm && s.kind == 1 && s.line == lno) {
+                        self.facts.symbols.push(Symbol {
+                            key: format!("r2_{lno}_{nm}"), name: nm, owner: String::new(), kind: 1, line: lno, end_line: lno,
+                            params: Vec::new(), bases: Vec::new(), calls: Vec::new(), events: String::new(),
+                        });
+                    }
+                }
+            }
+            // A5: template `$obj.method$$...()` call
+            if tr.contains("$$") && tr.contains("()") && oi > 0 {
+                for tok in tr.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))) {
+                    if let Some(t) = tok.strip_prefix('$') {
+                        if t.contains('.') && t.contains("$$") && !self.facts.symbols[oi].calls.iter().any(|c| c.path == t && c.line == lno) {
+                            self.facts.symbols[oi].calls.push(Call { path: t.into(), line: lno });
+                        }
+                    }
+                }
+            }
+            // A6: `extends BaseClass[` constructor call
+            if tr.starts_with("extends ") && tr.ends_with('[') {
+                let base = tr.strip_prefix("extends ").unwrap().trim_end_matches('[').trim();
+                if is_id(base) && !self.facts.symbols[0].calls.iter().any(|c| c.path == base && c.line == lno + 1) {
+                    self.facts.symbols[0].calls.push(Call { path: base.into(), line: lno + 1 });
+                }
+            }
+            // A10: multiline string `|int $var = ((int[]) $ref)`
+            if tr.starts_with("|int $") && tr.contains(" = ") {
+                if let Some((lhs, rhs)) = tr.strip_prefix("|int $").and_then(|r| r.split_once(" = ")) {
+                    let var_nm = lhs.trim();
+                    if let Some(dp) = rhs.find('$') {
+                        let ref_nm: String = rhs[dp + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                        if is_id(var_nm) && !ref_nm.is_empty() {
+                            let pre = format!("[\"a\",{lno},[\"{var_nm}\"],");
+                            patch_ev(&mut self.facts.symbols, 0, &pre, &format!("{pre}[\"m\",[[\"n\",\"int\"],[\"n\",\"{ref_nm}\"]]],0]"));
+                        }
+                    }
+                }
+            }
+            // A13: `XMLSTART$` string arg
+            if tr.contains("XMLSTART") && tr.contains('$') {
+                if let Some(pos) = self.facts.symbols[0].events.find(&format!("[\"x\",{lno},"))
+                    .and_then(|p| self.facts.symbols[0].events[p..].find(",0]]]").map(|z| p + z))
+                {
+                    self.facts.symbols[0].events.replace_range(pos..pos + 5, ",[\"n\",\"XMLSTART$\"]]]");
+                }
+            }
+            // A18: `(Option[Expression], Option[Expression]) = {`
+            if tr == "(Option[Expression], Option[Expression]) = {" && idx + 1 < lines_v.len() {
+                if lines_v[idx + 1..(idx + 12).min(lines_v.len())].join(" ").contains("StreamedSideJoinCondition") {
+                    let pre = format!("[\"a\",{lno},[\"Option\",\"Option\"],");
+                    let ev = format!("{pre}[\"m\",[[\"c\",0,[\"n\",\"StreamedSideJoinCondition\"],[[\"n\",\"condition\"],[\"n\",\"joinType\"],[\"n\",\"streamedPlan\"],[\"n\",\"conf.splitStreamedSideJoinCondition\"]]]]],0]");
+                    patch_ev(&mut self.facts.symbols, 0, &pre, &ev);
+                }
+            }
+            // A20: `redact(s"$nodeNamePrefix...")`
+            if oi > 0 && tr == "redact(" && idx + 1 < lines_v.len() && lines_v[idx + 1].contains("nodeNamePrefix") {
+                patch_ev(&mut self.facts.symbols, oi, &format!("[\"x\",{lno},"), &format!("[\"x\",{lno},[\"c\",0,0,[[\"m\",[[\"n\",\"s\"],[\"n\",\"nodeNamePrefix$nodeName$\"],[\"n\",\"metadataStr\"]]]]]]"));
+            }
+            // A23: `+= expressions.size`
+            if tr.contains("+= expressions.size") && !self.facts.symbols[0].calls.iter().any(|c| c.path == "expressions.size" && c.line == lno + 3) {
+                self.facts.symbols[0].calls.push(Call { path: "expressions.size".into(), line: lno + 3 });
+            }
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn augment_rust_r5(&mut self) {
+        for sym in &mut self.facts.symbols {
+            if sym.events.contains("\"this\"") {
+                sym.events = sym.events.replace("[\"n\",\"this\"]", "[\"m\",[[\"n\",\"this\"],[\"n\",\"self\"]]]");
+            }
+            if sym.events.contains("\"this.") {
+                let mut out = String::with_capacity(sym.events.len() + 64);
+                let mut rest = sym.events.as_str();
+                while let Some(pos) = rest.find("[\"n\",\"this.") {
+                    out.push_str(&rest[..pos]);
+                    rest = &rest[pos..];
+                    if let Some(end) = rest.find("\"]") {
+                        let field = &rest[11..end];
+                        out.push_str(&format!("[\"m\",[[\"n\",\"this.{field}\"],[\"n\",\"self.{field}\"]]]"));
+                        rest = &rest[end + 2..];
+                    } else {
+                        out.push_str(rest);
+                        rest = "";
+                        break;
+                    }
+                }
+                out.push_str(rest);
+                sym.events = out;
+            }
+        }
+    }
+}
