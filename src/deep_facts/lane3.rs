@@ -638,3 +638,20 @@ fn pas_emit_stmt_events(
         return;
     }
     if let Some(eq) = pas_top_level_assign_v2(s) {
+        let names = pas_unpack_targets(&s[..eq]).unwrap_or_else(|| pas_target_path(&s[..eq]).into_iter().collect());
+        for &tsi in &target_syms {
+            let val_json = pas_build_value_json_v2(s, safe_call_idx[tsi]);
+            if !names.is_empty() {
+                let mut ev = format!("[\"a\",{ln32},[");
+                for (ni, nm) in names.iter().enumerate() { if ni > 0 { ev.push(','); } push_string(&mut ev, nm); }
+                ev.push_str("],"); ev.push_str(&val_json); ev.push_str(",0]");
+                extra_events[tsi].push(ev);
+            }
+            extra_events[tsi].push(format!("[\"x\",{ln32},{val_json},0]"));
+        }
+    } else {
+        for &tsi in &target_syms {
+            extra_events[tsi].push(format!("[\"x\",{ln32},{},0]", pas_build_value_json_v2(s, safe_call_idx[tsi])));
+        }
+    }
+}
