@@ -9598,3 +9598,323 @@ fn dotted_piece(text: &str) -> bool {
             "binary_expression" if self.language.name == "java" => {
                 let mut items = Vec::new();
                 self.java_binary(id, &mut items);
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => items.pop().unwrap_or_else(|| "0".to_string()),
+                    _ => format!("[\"m\",[{}]]", items.join(",")),
+                }
+            }
+            "binary_operator" | "comparison_operator" | "comparison_expression" | "boolean_operator" | "binary_expression" | "ternary_expression"
+            // `f() ?: g()`: the elvis holds two values the way a binary
+            // expression does, and read as a wrapper the right operand left the
+            // record - every `?: error("...")` lost the call in its fallback.
+            | "elvis_expression"
+            // `a .. b`, `a ..< b`: Kotlin's range expression holds two
+            // operands, and read through the unmapped fallback it kept only the
+            // left leaf and dropped any calls on the right.
+            | "range_expression"
+            // Swift's `0...index` holds two operands the same way.
+            | "range"
+            // `a if c else b` holds three values and every one is read; the
+            // condition is where `x if p(v) else y` calls `p`. `(n := f())` is
+            // the same: the value is on the right, the name on the left.
+            | "conditional_expression" | "named_expression"
+            // `xs[lo():hi():st()]`: a slice and a subscript list are lists of
+            // values, not wrappers, so nothing may be dropped.
+            | "slice" | "subscript_list"
+            // Swift's `a..<b` and `a...b` are a `range` node with two operands;
+            // read through the default arm it wrote `0`, so `return start..<end`
+            // lost its value (the lexer reads `m:[n:start,n:end]`).
+            // Ruby names its range `range` too, so only Swift's reads here.
+            // Ruby and Scala name their binary expression `binary` too, and
+            // keep the default arm; only Swift's reads through this one.
+            | "range" | "binary" if (kind != "binary" && kind != "range") || self.language.name == "swift" => {
+                // `type + 'x'`: `type` is a keyword in this grammar, so the
+                // layout filter drops it and the binary expression keeps only
+                // its right operand — the lexer reads `m:[n:type,0]` and the
+                // CST wrote `0`. A word that is not one of this arm's operators
+                // is an operand.
+                let mut items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| self.binary_operand(child))
+                    .collect();
+                if kind == "binary" && self.delim_depth == 0 {
+                    // An operand is its own event only when the operator that
+                    // joins it sits on its own line (`+ x` leading a line) at
+                    // statement level; inside delimiters (`(...)`, `[...]`) the
+                    // lexer keeps the whole binary expression in one event, and
+                    // an operator that trails the first line (`a &&` then `b`)
+                    // keeps the operand in the expression that starts there.
+                    let all = self.children(id);
+                    let first = items.first().map(|&child| self.line(child));
+                    let (here, below): (Vec<u32>, Vec<u32>) = items.into_iter().partition(|&child| {
+                        let joined_by = all.iter().position(|&c| c == child).and_then(|at| at.checked_sub(1)).map(|at| all[at]);
+                        Some(self.line(child)) == first || joined_by.is_some_and(|op| Some(self.line(op)) == first)
+                    });
+                    for child in below {
+                        let value = self.form(child);
+                        if value != "0" {
+                            let line = self.line(child);
+                            self.event(&format!("[\"x\",{line},{value}]"));
+                        }
+                    }
+                    items = here;
+                }
+                if items.len() == 1 {
+                    return self.form(items[0]);
+                }
+                self.merge_form(&items)
+            }
+            // `val a = if (c) f(0) else g`: Scala's `if` is an expression
+            // whose value is either branch. Read through the default arm the
+            // value was the condition alone, so both branches' names and calls
+            // left the record (`acc.history(0)` and `acc.current`, 8 rows in
+            // the scala corpus's jdk accumulators). The `if` and `else`
+            // keywords are not operands.
+            "if_statement" if self.language.name == "scala" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| self.binary_operand(child) && !matches!(self.text_string(child).as_str(), "if" | "else"))
+                    .collect();
+                if items.len() == 1 {
+                    return self.form(items[0]);
+                }
+                self.merge_form(&items)
+            }
+            // `x ?? throw new ArgumentNullException(nameof(x))`: a throw
+            // expression is its operand, and the call the lexer reads on that
+            // line is inside it.
+            "throw_expression" | "throw_statement" => match self.expression_child(id) {
+                Some(child) => self.form(child),
+                None => "0".to_string(),
+            },
+            // `f() && let Some(x) = g()`: a let-chain operand of a binary
+            // expression. The pattern is a binding, not a value, so the node
+            // renders as the expression to the right of `=` — reading the node
+            // as an unmapped child rendered the whole operand as the constant 0
+            // and lost the call inside it.
+            "let_condition" | "let_chain" => match self.rust_let_value(id) {
+                Some(value) => self.form(value),
+                None => "0".to_string(),
+            },
+            // `"Foo" as NSString`: Swift's cast names the value and its target
+            // type, as the one-pass reader does; the default arm kept only the
+            // literal and dropped the type.
+            "cast" if self.language.name == "swift" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "as" | "is" | "?" | "!"))
+                    .collect();
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                }
+            }
+            // `x as Foo`, `x as? Foo.Bar`: Kotlin's cast names both the value
+            // and the target type to the one-pass reader; the shared unary arm
+            // kept only the operand and dropped the type.
+            "as_expression" | "is_expression" if self.is_kotlin() => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "as" | "is" | "!is" | "?"))
+                    .collect();
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                }
+            }
+            "lambda_literal" | "annotated_lambda" | "labeled_lambda" | "lambda_body" | "lambda_items" | "destructuring_parameter"
+                if self.is_kotlin() =>
+            {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| {
+                        !self.is_layout(child)
+                            && !matches!(
+                                self.kind(child),
+                                "{" | "}" | "(" | ")" | "->" | "," | ":" | ";" | "LINE_END" | "@"
+                            )
+                    })
+                    .collect();
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                }
+            }
+            "when_statement" | "when_subject" | "when_body" | "when_entry" if self.is_kotlin() => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| {
+                        !self.is_layout(child)
+                            && !matches!(
+                                self.kind(child),
+                                "when" | "(" | ")" | "val" | "var" | "=" | "{" | "}" | ";" | "LINE_END"
+                                    | "else" | "in" | "!in" | "is" | "!is" | "->" | ","
+                            )
+                    })
+                    .collect();
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                }
+            }
+            // `if #available(macOS 10.13, *) { values[#line] = f(.pi / 2) }`
+            // inside a closure: the condition is a value and so is every
+            // statement in the branch. The default arm read the condition
+            // through `expression_child` and dropped the branch, so the
+            // assignment written in an `if` lost its call - a `lazy var x: [Int
+            // : T] = { … }()` that gates a value on `#available` was the
+            // largest remaining swift file.
+            "if_statement" if self.language.name == "swift" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "if" | "else"))
+                    .collect();
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                }
+            }
+            // `val M = if (h <= 0) 0L else acc.cumulative(h-1)`: Scala's `if`
+            // is a value too, and the default arm read only its condition, so
+            // both branches (and the calls in them) left the CST's value.
+            "if_statement" if self.is_kotlin() || self.language.name == "scala" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "if" | "else"))
+                    .collect();
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                }
+            }
+            // `if (p) null else f()`: a branch is an `expression_statement`
+            // whose child may be a bare literal. The generic default only
+            // reads a child that has children, so a `null` branch became the
+            // constant 0 and the getter's merged value lost the name the lexer
+            // reads for it (`get() = if (…) null else f()`).
+            "expression_statement" if self.is_kotlin() => {
+                match self.children(id).into_iter().find(|&child| !self.is_layout(child)) {
+                    Some(child) => self.form(child),
+                    None => "0".to_string(),
+                }
+            }
+            "block" if self.is_kotlin() => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "{" | "}" | ";" | "LINE_END"))
+                    .collect();
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                }
+            }
+            "labeled_this" if self.is_kotlin() => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "@")
+                    .collect();
+                match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                }
+            }
+            // `var v = [1 : Foo(a: 1)]` inside a Swift closure: the statement
+            // binds a name and evaluates its initializer, and the lexer writes
+            // both as one merge. The default arm read no initializer at all, so
+            // the closure arm fell back to the statement's identifier leaves and
+            // every value in a `{ … }()` body was lost - the largest remaining
+            // swift file is six of them in a row (`lazy var x: [Int : T] = { var
+            // values = [ … ]; return values }()`).
+            "property_declaration" if self.language.name == "swift" => {
+                let children = self.children(id);
+                let value = children
+                    .iter()
+                    .position(|&child| self.kind(child) == "=")
+                    .and_then(|at| children.get(at + 1).copied());
+                let Some(value) = value else { return "0".to_string() };
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(name) = children.iter().copied().find(|&child| self.kind(child) == "identifier") {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &self.text_string(name));
+                    out.push(']');
+                    parts.push(out);
+                }
+                // `var values: [Int : URL] = [...]`: the lexer reads the
+                // declared type into the statement's value, so the names it
+                // spells are part of the read and leaving them out lost
+                // `Int`/`URL` off the one statement that declares both.
+                if let Some(colon) = children.iter().position(|&child| self.kind(child) == ":") {
+                    let end = children.iter().position(|&child| self.kind(child) == "=").unwrap_or(children.len());
+                    for &child in children.iter().take(end).skip(colon + 1) {
+                        if !self.is_layout(child) {
+                            self.swift_collect_idents(child, &mut parts);
+                        }
+                    }
+                }
+                let inner = self.form(value);
+                if inner != "0" {
+                    parts.push(inner);
+                }
+                match parts.len() {
+                    0 => "0".to_string(),
+                    1 => parts.remove(0),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                }
+            }
+            // `val x = f()`: a property declaration inside an expression-valued
+            // lambda or block still evaluates its initializer, so `form` must
+            // walk the expression after `=` or `by` rather than stopping at
+            // `property_head` through the default child fallback.
+            "property_declaration" if self.is_kotlin() => {
+                let children = self.children(id);
+                match children
+                    .iter()
+                    .position(|&child| matches!(self.kind(child), "=" | "by"))
+                    .and_then(|at| children.get(at + 1).copied())
+                {
+                    Some(value) => self.form(value),
+                    None => "0".to_string(),
+                }
+            }
+            // `var y = $0.sorted()` / `var output = ""`: a Swift property
+            // declaration inside a closure still evaluates its initializer, and
+            // the lexer reads both the bound name and the initializer.
+            "property_declaration" if self.language.name == "swift" => {
+                let children = self.children(id);
+                let mut parts = Vec::new();
+                if let Some(pattern) = children.iter().copied().find(|&c| self.kind(c) == "pattern") {
+                    self.swift_collect_idents(pattern, &mut parts);
+                }
+                if let Some(at) = children.iter().position(|&c| self.kind(c) == "=") {
+                    if let Some(value) = children[at + 1..].iter().copied().find(|&c| !self.is_layout(c)) {
+                        parts.push(self.form(value));
+                    }
+                }
+                match parts.len() {
+                    0 => "0".to_string(),
+                    1 => parts.remove(0),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                }
+            }
+            "not_null_expression" if self.is_kotlin() => match self.expression_child(id) {
+                Some(child) => self.form(child),
+                None => "0".to_string(),
