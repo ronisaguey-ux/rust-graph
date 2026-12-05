@@ -958,3 +958,323 @@ impl<'a> Walker<'a> {
     /// builds from it.
     pub(crate) fn decl_value(&mut self, id: u32) -> String {
         let node = self.node(id);
+        if node.first_child == NONE {
+            if node.start == node.end {
+                return String::new();
+            }
+            let text = self.text(id);
+            let text = if self.language.name == "csharp" && text.starts_with(b"@") && text.len() > 1 && text[1] != b'"' {
+                &text[1..]
+            } else {
+                text
+            };
+            let first = text[0];
+            // Java's float has no digit before the dot (`.005`), so read by its
+            // first character alone it was punctuation and returned nothing —
+            // `assertEquals(1.0, x, .005, "msg")` lost the argument. A dot that
+            // is followed by a digit is the numeric literal the lexer writes as
+            // the constant 0.
+            let leading_dot_number = first == b'.' && text.len() > 1 && text[1].is_ascii_digit();
+            if first.is_ascii_digit() || first == b'"' || first == b'\'' || first == b'`' || leading_dot_number {
+                if self.language.name == "go"
+                    && first == b'\''
+                    && text.len() > 4
+                    && text[1] == b'\\'
+                    && matches!(text[2], b'u' | b'U')
+                    && text.ends_with(b"'")
+                {
+                    let esc = String::from_utf8_lossy(&text[2..text.len() - 1]);
+                    let mut out = "[\"m\",[0,[\"n\",".to_string();
+                    push_string(&mut out, &esc);
+                    out.push_str("]]]");
+                    return out;
+                }
+                return "0".to_string();
+            }
+            // Go identifiers may be Unicode too: `stream{ƒ: ƒ}` names `ƒ`.
+            if first.is_ascii_alphabetic() || first == b'_' || (matches!(self.language.name, "csharp" | "go") && first >= 0x80) {
+                // `this` is the flow form's `self`, exactly as `form`'s leaf arm
+                // and `path_of` spell it: the lexer names the receiver `self` in
+                // every language, and read verbatim the java record wrote
+                // `n:this` for the one value the lexer called `n:self` — one
+                // loss per `this`, `return this;` and `new X(this)` alike
+                // (1,046 losses, the largest java cluster left after the
+                // declarations).
+                // A Go method receiver is written with its own name, so a bare
+                // `p` in a condition is the receiver; `decl_path` already spells
+                // it `self` and the lexer does too, so the leaf has to agree.
+                let receiver = self.frame().receiver.as_str();
+                let name: &[u8] = if text == b"this" || (!receiver.is_empty() && text == receiver.as_bytes()) {
+                    b"self"
+                } else {
+                    text
+                };
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, &String::from_utf8_lossy(name));
+                out.push(']');
+                return out;
+            }
+            return String::new();
+        }
+        let kind = self.kind(id);
+        // A call is a call in the flow form the lexer writes: the index into
+        // the symbol's call table, with the names and arguments beside it.
+        // A call is the whole value: the lexer writes `["c",index,recv,args]`
+        // and nothing beside it. Descending into the call's children as well
+        // produced a merge of the callee's name and the raw arguments, which
+        // never equals the lexer's event and made every Go file look like it had
+        // lost a fact.
+        // `nameof(x)` is a call to the lexer, but the *statement* it sits in is
+        // still a name to it, so the call is recorded here and the value keeps
+        // falling through to the plain-name path.
+        if kind == "nameof_expression" {
+            let line = self.line(id);
+            self.push_call("nameof".to_string(), line);
+        }
+        if self.language.name == "go" && kind == "method_elem" {
+            if let Some(first) = self.children(id).into_iter().find(|&c| !self.is_layout(c)) {
+                let name = self.text_string(first);
+                if !name.is_empty() {
+                    let line = self.line(first);
+                    self.push_call(name, line);
+                }
+            }
+        }
+        if self.language.name == "go" && kind == "field_declaration" {
+            let ch = self.children(id);
+            if ch.iter().any(|&c| self.kind(c) == "parenthesized_type") {
+                if let Some(&first) = ch.iter().find(|&&c| !self.is_layout(c)) {
+                    let name = self.text_string(first);
+                    if !name.is_empty() {
+                        let line = self.line(first);
+                        self.push_call(name, line);
+                    }
+                }
+            }
+        }
+        // The same flat, numeric-free merge `form` writes for java, for the
+        // values that arrive through the declaration path (`int x = a + 1`,
+        // an `if` condition, a `return a + b`).
+        if kind == "binary_expression" && self.language.name == "java" {
+            let mut items = Vec::new();
+            self.java_binary(id, &mut items);
+            return match items.len() {
+                0 => "0".to_string(),
+                1 => items.pop().unwrap_or_else(|| "0".to_string()),
+                _ => format!("[\"m\",[{}]]", items.join(",")),
+            };
+        }
+        // `new int[n]`, `new byte[len]`: an array creation states a type and
+        // the sizes it is made with, and it calls nothing. Written as an
+        // anonymous call (the callee is a primitive, the size is a
+        // `dimensions_expr` and not an `arguments`) the value named nothing at
+        // all, so the type the one-pass reader keeps had no counterpart in the
+        // record (java: 152 files, `n:int` against `c(0;[])`).
+        if kind == "object_creation_expression"
+            && self
+                .children(id)
+                .iter()
+                .any(|&child| self.kind(child) == "dimensions_expr")
+        {
+            let mut parts = Vec::new();
+            for child in self.children(id) {
+                let child_kind = self.kind(child);
+                if child_kind == "new" {
+                    continue;
+                }
+                // `new int[] { foo() }`: an array initializer can contain calls
+                // and expressions that must be walked, just like `dimensions_expr`.
+                if matches!(child_kind, "dimensions_expr" | "array_initializer") {
+                    let value = self.decl_value(child);
+                    if !value.is_empty() && value != "0" {
+                        parts.push(value);
+                    }
+                    continue;
+                }
+                if let Some(name) = self.leaf_name(child) {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &name);
+                    out.push(']');
+                    parts.push(out);
+                } else {
+                    let value = self.decl_value(child);
+                    if !value.is_empty() && value != "0" {
+                        parts.push(value);
+                    }
+                }
+            }
+            return match parts.len() {
+                0 => "0".to_string(),
+                1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+                _ => format!("[\"m\",[{}]]", parts.join(",")),
+            };
+        }
+        // `{ 'a' }`, `{ 1, 2 }`, `{ { 1 }, { 2 } }`: an array initialiser is the
+        // list of its elements, and the one-pass reader writes it as one merge
+        // whatever the count (`m:[0]`, `m:[0,0]`, `m:[[m,[0]],[m,[0]]]`). Read by
+        // the generic arm below, a one-element initialiser collapsed to the
+        // element and came back as the literal `0` — the same value a plain
+        // `= 1` writes — and a nested one lost its own list (java: `= { 1 }`,
+        // 11 corpus rows across the guava array fields, protobuf's byte tables
+        // and commons-lang's DiffBuilderTest).
+        if self.language.name == "java" && kind == "array_initializer" {
+            let mut parts = Vec::new();
+            for child in self.children(id) {
+                let value = self.decl_value(child);
+                if !value.is_empty() {
+                    parts.push(value);
+                }
+            }
+            return match parts.len() {
+                0 => "0".to_string(),
+                _ => format!("[\"m\",[{}]]", parts.join(",")),
+            };
+        }
+        if matches!(kind, "call_expression" | "method_invocation" | "object_creation_expression" | "object_creation" | "invocation_expression") {
+            let callee = self.decl_callee(id);
+            if self.language.name == "go" && kind == "call_expression" && self.kind(callee) == "func_literal" {
+                let mut parts = Vec::new();
+                let body = self.decl_value(callee);
+                if !body.is_empty() && body != "0" {
+                    parts.push(body);
+                }
+                if let Some(list) = self.children(id).into_iter().find(|&c| matches!(self.kind(c), "arguments" | "argument_list")) {
+                    let av = self.decl_value(list);
+                    if !av.is_empty() && av != "0" {
+                        let arg_line = self.line(list);
+                        if arg_line > self.line(callee) {
+                            self.lexer_event(b'x', arg_line, &[], &av, false);
+                        }
+                        parts.push(av);
+                    }
+                }
+                return match parts.len() {
+                    0 => "0".to_string(),
+                    1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                };
+            }
+            if self.language.name == "csharp" && kind == "object_creation" && matches!(self.kind(callee), "array_type" | "generic_type") {
+                let mut parts = Vec::new();
+                for child in self.children(id) {
+                    if self.kind(child) == "new" {
+                        continue;
+                    }
+                    let v = self.decl_value(child);
+                    if !v.is_empty() && v != "0" {
+                        parts.push(v);
+                    }
+                }
+                return match parts.len() {
+                    0 => "0".to_string(),
+                    1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                };
+            }
+            if self.language.name == "csharp"
+                && kind == "object_creation"
+                && !self.children(id).iter().any(|&c| matches!(self.kind(c), "arguments" | "argument_list"))
+                && self.children(id).iter().any(|&c| matches!(self.kind(c), "object_initializer" | "array_initializer" | "collection_initializer"))
+            {
+                let mut parts = Vec::new();
+                for child in self.children(id) {
+                    if self.kind(child) == "new" {
+                        continue;
+                    }
+                    let v = self.decl_value(child);
+                    if !v.is_empty() && v != "0" {
+                        parts.push(v);
+                    }
+                }
+                return match parts.len() {
+                    0 => "0".to_string(),
+                    1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                };
+            }
+            // `NewBuilder(foo).WithCount(count(baz)).Build()`, `makeFn(prep(a))(b)`,
+            // `getItems(makeKey(x))[pickIdx(x)].Render()`: when the receiver chain
+            // carries calls of its own, form that receiver expression directly so
+            // every intermediate call, its arguments, and its names reach the record.
+            let receiver = self.decl_call_receiver(id, callee);
+            let index = self.decl_call(id);
+            let args = self
+                .children(id)
+                .into_iter()
+                .find(|&child| matches!(self.kind(child), "arguments" | "argument_list"))
+                .map(|list| self.arguments(list))
+                .unwrap_or_else(|| "[]".to_string());
+            let call = format!("[\"c\",{index},{receiver},{args}]");
+            // `gitRepo{}.gitWithinDir(x)`: a method called on a composite literal.
+            // The receiver is not a call, so `decl_receiver_expr` leaves it out
+            // and the record had no `gitRepo` at all. The lexer reads the literal
+            // as its own name beside the call (`m:[n:gitRepo, c(...)]`), so the
+            // literal is written the same way here.
+            if self.language.name == "go" && kind == "call_expression" && self.kind(callee) == "selector_expression" {
+                if let Some(object) = self.children(callee).into_iter().find(|&child| !self.is_layout(child)) {
+                    if self.kind(object) == "composite_literal" {
+                        let literal = self.decl_value(object);
+                        return format!("[\"m\",[{literal},{call}]]");
+                    }
+                }
+            }
+            if self.language.name == "go"
+                && kind == "call_expression"
+                && matches!(
+                    self.kind(callee),
+                    "parenthesized_expression"
+                        | "parenthesized_type"
+                        | "pointer_type"
+                        | "index_expression"
+                        | "index_list_expression"
+                        | "type_instantiation_expression"
+                        | "interface_type"
+                        | "struct_type"
+                        | "function_type"
+                        | "slice_type"
+                        | "array_type"
+                        | "map_type"
+                        | "channel_type"
+                )
+            {
+                let mut parts = Vec::new();
+                let cv = self.decl_value(callee);
+                if !cv.is_empty() && cv != "0" {
+                    parts.push(cv);
+                }
+                parts.push(call);
+                for child in self.children(id) {
+                    if child != callee && !self.is_layout(child) {
+                        let av = self.decl_value(child);
+                        if !av.is_empty() && av != "0" {
+                            parts.push(av);
+                        }
+                    }
+                }
+                return format!("[\"m\",[{}]]", parts.join(","));
+            }
+            // `() -> new BeanE() { @Override public void afterPropertiesSet() { … } }`:
+            // a body that builds an anonymous class keeps the class's members —
+            // the one-pass reader merges the creation with the body it opens
+            // (`m:[c(0;[]), m:[m:[n:Override,n:public,c(0;[]),m:[c(0;[0])]]]]`) —
+            // while the call alone dropped them wherever the creation was read
+            // as a value (`context.registerBean(name, BeanE.class, () -> new
+            // BeanE() { … })`: 2 rows of the java corpus, spring-context and
+            // junit-platform). `java_argument_value` already wrote the merge for
+            // an argument; this is the same merge for every other value path.
+            if self.kinds.family == Family::Java && kind == "object_creation_expression" {
+                if let Some(body) = self.child_of_kind(id, "class_body") {
+                    let members = self.java_anon_body(body);
+                    if !members.is_empty() && members != "0" {
+                        return format!("[\"m\",[{call},{members}]]");
+                    }
+                }
+            }
+            return call;
+        }
+        // C# `[Attr(…)]`: the lexer reads an attribute section as a value with
+        // one element per attribute - a call when the attribute has arguments,
+        // a bare name when it has none - and records every attribute that has
+        // arguments as a call of its dotted name. The tree flattened the whole
+        // section into name words, so every attributed declaration in the
+        // corpus lost the call: `[Obsolete(…)]`, `[DllImport(…)]`,
