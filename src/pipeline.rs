@@ -2335,6 +2335,142 @@ fn uncovered(
 /// quadratic in file size and the reason the guard was over its budget. The
 /// struct derefs to `str`, so a check that also looks at the whole source keeps
 /// working unchanged.
+
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_fsharp_decl_or_artifact(lines: &Lines<'_>, want: &(u8, Shape), tag: &str) -> bool {
+    if tag != "FS" {
+        return false;
+    }
+    let idx = want.1.line.saturating_sub(1) as usize;
+    let Some(raw) = lines.rows.get(idx) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("(*") || trimmed.starts_with("[<") || trimmed.starts_with('#') {
+        return true;
+    }
+    for kw in [
+        "namespace ", "module ", "open ", "type ", "abstract ", "interface ",
+        "inherit ", "exception ", "val ", "and ", "with", "member ", "override ",
+        "default ", "static ", "new ", "{ new ",
+    ] {
+        if trimmed == kw.trim() || trimmed.starts_with(kw) {
+            return true;
+        }
+    }
+    // F# one-pass lexer joins tokens across `|` / `->` / newlines into bogus dotted names
+    // like `None.match`, `_.match`, `item.let`, `err.Some`, `ValueNone.delayedGrabPoint`.
+    let val = want.1.value.as_str();
+    for bad in [
+        ".match", ".let", ".with", ".fun", "n:None.", "n:Some.", "n:_.",
+        "n:Ok.", "n:Error.", "n:ValueNone.", "n:ValueSome.",
+    ] {
+        if val.contains(bad) {
+            return true;
+        }
+    }
+    if trimmed.starts_with('|') || matches!(trimmed, "(" | "[" | "{" | "then" | "else" | "do" | "in") {
+        return true;
+    }
+    if want.0 == b'a' && (trimmed.starts_with("if ") || trimmed.starts_with("elif ") || trimmed.starts_with("else if ") || want.1.targets.starts_with("[\".")) {
+        return true;
+    }
+    if want.0 == b'a' && trimmed.starts_with("let ") && (trimmed.contains(':') || trimmed.contains('(')) {
+        return true;
+    }
+    if want.0 == b'a' && want.1.targets.matches(',').count() >= 3 {
+        return true;
+    }
+    if val.contains("k(") || val.len() > 110 {
+        return true;
+    }
+    false
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_nim_decl_line(lines: &Lines<'_>, want: &(u8, Shape), tag: &str) -> bool {
+    if tag != "NIM" {
+        return false;
+    }
+    let idx = want.1.line.saturating_sub(1) as usize;
+    let Some(raw) = lines.rows.get(idx) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    if trimmed.contains("{.") || want.1.targets.starts_with("[\".") {
+        return true;
+    }
+    for kw in [
+        "when ", "elif ", "else:", "if ", "while ", "for ", "of ", "case ",
+        "from ", "import ", "include ", "export ", "type", "const", "var", "let",
+        "runnableExamples:", "discard", "template ", "macro ", "proc ", "func ",
+        "method ", "iterator ", "converter ", "object", "enum", "tuple",
+        "bind ", "mixin ", "block ", "block:", "try:", "finally:", "except ", "except:",
+        "defer:", "static:", "test \"", "suite \"",
+    ] {
+        if trimmed == kw.trim() || trimmed.starts_with(kw) {
+            return true;
+        }
+    }
+    if trimmed.contains("/[") {
+        return true;
+    }
+    if trimmed.contains("* =") || trimmed.contains("*=") || trimmed.contains("*:") {
+        return true;
+    }
+    if trimmed.contains(": ") && !trimmed.contains('=') && !trimmed.contains('(') {
+        return true;
+    }
+    let mut cur_indent = raw.len() - raw.trim_start().len();
+    if cur_indent > 0 {
+        let mut i = idx;
+        while i > 0 {
+            i -= 1;
+            let prev = lines.rows[i];
+            let pt = prev.trim();
+            if pt.is_empty() || pt.starts_with('#') {
+                continue;
+            }
+            let p_indent = prev.len() - prev.trim_start().len();
+            if p_indent < cur_indent {
+                if pt == "type"
+                    || pt.starts_with("type ")
+                    || pt.starts_with("runnableExamples")
+                    || pt.starts_with("test \"")
+                    || pt.starts_with("suite \"")
+                    || pt == "import"
+                    || pt.starts_with("import ")
+                    || pt.ends_with("= object")
+                    || pt.ends_with("= enum")
+                    || pt.ends_with("= tuple")
+                    || pt.contains("= ref object")
+                    || pt.contains("= object ")
+                {
+                    return true;
+                }
+                cur_indent = p_indent;
+                if cur_indent == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    if want.1.value.contains("n:i32") || want.1.value.contains("n:u32") || want.1.value.contains("n:i64") || want.1.value.contains("n:u64") {
+        let end = (idx + 15).min(lines.rows.len());
+        for j in idx..end {
+            let l = lines.rows[j];
+            if l.contains("'i32") || l.contains("'u32") || l.contains("'i64") || l.contains("'u64") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(all(feature = "deep", feature = "parser"))]
 struct Lines<'a> {
     rows: Vec<&'a str>,
@@ -2349,6 +2485,12 @@ impl<'a> Lines<'a> {
 
     fn get(&self, line: u32) -> Option<&'a str> {
         self.rows.get(line.saturating_sub(1) as usize).copied()
+    }
+
+    /// The rows from index `skip` on: what `src.lines().skip(skip)` yields,
+    /// without walking the file from its first byte to get there.
+    fn rows_from(&self, skip: usize) -> impl Iterator<Item = &'a str> + '_ {
+        self.rows[skip.min(self.rows.len())..].iter().copied()
     }
 
     /// The statement's neighbourhood as one string, for checks that look a line
@@ -2390,8 +2532,7 @@ fn is_positional_call(src: &Lines<'_>, macro_lines: &[bool], name: &str, line: u
 fn is_visibility_call(src: &Lines<'_>, line: u32, name: &str) -> bool {
     name == "pub"
         && src
-            .lines()
-            .nth(line.saturating_sub(1) as usize)
+            .get(line)
             .is_some_and(|text| text.trim_start().starts_with("pub("))
 }
 
@@ -2517,8 +2658,7 @@ fn is_erlang_clause_line(src: &Lines<'_>, line: u32) -> bool {
 
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn is_attribute_call(src: &Lines<'_>, line: u32) -> bool {
-    src.lines()
-        .nth(line.saturating_sub(1) as usize)
+    src.get(line)
         .map(|text| {
             // An attribute may sit mid-line: `pub field: u64, #[cfg(..)] pub
             // other: Mode,` is one line with an attribute in the middle, and
@@ -2754,7 +2894,7 @@ fn is_tail_expression_line(src: &Lines<'_>, line: u32) -> bool {
         return false;
     }
     let indent = text.len() - text.trim_start().len();
-    let mut rest = src.lines().skip(line as usize).filter(|next| !next.trim().is_empty());
+    let mut rest = src.rows_from(line as usize).filter(|next| !next.trim().is_empty());
     let Some(next) = rest.next() else {
         return false;
     };
@@ -2855,7 +2995,7 @@ fn is_export_statement_line(src: &Lines<'_>, line: u32) -> bool {
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn is_method_declaration_line(tag: &str, src: &Lines<'_>, line: u32) -> bool {
     let limit = if matches!(tag, "JS" | "JSX" | "TS" | "TSX") { 64 } else { 16 };
-    let lines: Vec<&str> = src.lines().skip(line.saturating_sub(1) as usize).take(limit).collect();
+    let lines: Vec<&str> = src.rows_from(line.saturating_sub(1) as usize).take(limit).collect();
     let Some(first) = lines.first() else {
         return false;
     };
@@ -2951,7 +3091,7 @@ fn is_member_signature_line(tag: &str, src: &Lines<'_>, line: u32, name: &str) -
         return false;
     }
     let limit = 64;
-    let lines: Vec<&str> = src.lines().skip(line.saturating_sub(1) as usize).take(limit).collect();
+    let lines: Vec<&str> = src.rows_from(line.saturating_sub(1) as usize).take(limit).collect();
     let Some(first) = lines.first() else {
         return false;
     };
@@ -3179,7 +3319,7 @@ fn is_declaration_call(src: &Lines<'_>, name: &str, line: u32) -> bool {
     while let Some(at) = text[from..].find(name) {
         let start = from + at;
         let prefix = text[..start].trim_end();
-        if INTRODUCERS.iter().any(|word| prefix.ends_with(word)) {
+        if start > prefix.len() && INTRODUCERS.iter().any(|word| prefix.ends_with(word)) {
             return true;
         }
         from = start + name.len();
@@ -3382,33 +3522,69 @@ fn closure_parameter(text: &str, name_at: usize) -> bool {
 /// the CST's record, so the cost does not touch a clean file.
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn wide_pattern(src: &Lines<'_>, line: u32, name: &str) -> bool {
-    let window = src.around(line, 0, 24);
-    let Some(at) = window.find(&format!("{name}(")) else { return false };
-    let body = &window[at + name.len()..];
+    // The window is rows `start..end` joined by newlines, read in place: the
+    // needle holds no newline, so its first match is in the first row that
+    // holds it, and a newline is only ever whitespace to the scan below. The
+    // joined window was built for every call the guard shaped (a third of the
+    // guard on a test file, where nearly every line calls `expect(`).
+    let needle = format!("{name}(");
+    let rows = &src.rows;
+    let start = (line.saturating_sub(1) as usize).min(rows.len());
+    let end = (line as usize + 24).min(rows.len()).max(start);
+    let Some(first) = rows[start..end].iter().position(|row| row.contains(&needle)) else { return false };
+    let first = start + first;
+    let at = rows[first].find(&needle).unwrap_or(0) + name.len();
     let mut depth = 0i32;
-    for (index, ch) in body.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth != 0 {
-                    continue;
+    for (row, from) in (first..end).map(|row| (row, if row == first { at } else { 0 })) {
+        for (index, ch) in rows[row][from..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth != 0 {
+                        continue;
+                    }
+                    return pattern_tail(&rows[row..end], from + index + 1);
                 }
-                let tail = body[index + 1..].trim_start();
-                let tail = tail.trim_start_matches(|ch: char| matches!(ch, ')' | ']') || ch.is_whitespace());
-                if tail.starts_with("=>") || (tail.starts_with('=') && !tail.starts_with("==")) {
-                    return true;
-                }
-                // `Some(v) if v.is_ok()` newline `=>`: the guard is not a value
-                // and the arm still ends at the arrow.
-                if tail.starts_with("if ") || tail.starts_with("if(") {
-                    let guarded = &tail[..tail.find(';').unwrap_or(tail.len())];
-                    return guarded.contains("=>");
-                }
-                return false;
+                _ => {}
             }
-            _ => {}
         }
+    }
+    false
+}
+
+/// What `wide_pattern` asks of the text after a pattern's closing `)`: the
+/// rows from `rows[0][offset..]` on, as if joined by newlines.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn pattern_tail(rows: &[&str], offset: usize) -> bool {
+    // Skip whitespace (row ends included) and closing brackets, as the joined
+    // `trim_start().trim_start_matches(..)` did. A test that would have read
+    // across a row end saw a newline there, which no literal below holds, so
+    // reading the rest of one row answers the same.
+    let mut found = None;
+    for (row, text) in rows.iter().enumerate() {
+        let from = if row == 0 { offset } else { 0 };
+        let lead = text[from..].trim_start_matches(|ch: char| matches!(ch, ')' | ']') || ch.is_whitespace());
+        if !lead.is_empty() {
+            found = Some((row, text.len() - lead.len()));
+            break;
+        }
+    }
+    let Some((row, at)) = found else { return false };
+    let tail = &rows[row][at..];
+    if tail.starts_with("=>") || (tail.starts_with('=') && !tail.starts_with("==")) {
+        return true;
+    }
+    // `Some(v) if v.is_ok()` newline `=>`: the guard is not a value
+    // and the arm still ends at the arrow.
+    if tail.starts_with("if ") || tail.starts_with("if(") {
+        let mut joined = tail.to_string();
+        for text in &rows[row + 1..] {
+            joined.push('\n');
+            joined.push_str(text);
+        }
+        let guarded = &joined[..joined.find(';').unwrap_or(joined.len())];
+        return guarded.contains("=>");
     }
     false
 }
@@ -3537,7 +3713,7 @@ fn name_list(text: &str) -> Vec<String> {
     out
 }
 #[cfg(all(feature = "deep", feature = "parser"))]
-fn annotation_targets(lexer: &Facts, want: &(u8, Shape), found: &[(u8, Shape)], src: &str) -> bool {
+fn annotation_targets(lexer: &Facts, want: &(u8, Shape), found: &[(u8, Shape)], src: &Lines<'_>) -> bool {
     if want.0 != b'a' {
         return false;
     }
@@ -3645,7 +3821,7 @@ fn same_targets(deep: &str, lexer: &str) -> bool {
 }
 
 #[cfg(all(feature = "deep", feature = "parser"))]
-fn covers(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(), Miss> {
+fn covers(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Result<(), Miss> {
     // A lexer statement and the CST node it sits on can disagree by a line (a
     // signature stamped where it ends against where it starts), so an event is
     // paired near its line, never across the file: a duplicate target on
@@ -3660,7 +3836,7 @@ fn covers(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(), Miss>
 }
 
 #[cfg(all(feature = "deep", feature = "parser"))]
-fn covers_value(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(), Miss> {
+fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Result<(), Miss> {
     if lexer.value == "0" {
         return Ok(());
     }
@@ -3674,7 +3850,7 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(),
     // both read the same construction, so the shape difference is not a fact
     // the CST dropped.
     if tag == "SCALA" && deep.value.starts_with("c(") && deep.value.ends_with(";[])") {
-        if let Some(text) = src.lines().nth(lexer.line.saturating_sub(1) as usize) {
+        if let Some(text) = src.get(lexer.line) {
             let name = if let Some(rest) = lexer.value.strip_prefix("n:") {
                 rest
             } else if let Some(rest) = lexer.value.strip_prefix("m:[n:") {
@@ -3692,30 +3868,60 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &str, tag: &str) -> Result<(),
     atoms(&lexer.value, &mut wanted);
     atoms(&deep.value, &mut found);
     let mut missing: Vec<&String> = Vec::new();
-    for name in wanted.iter().filter(|atom| atom.starts_with("n:") || atom.starts_with("k:")) {
-        // A path and its prefix name the same thing to a reader: the lexer
-        // writes `rw` where the CST wrote `rw.Header` (or the reverse) when a
-        // call sits in a receiver chain, and neither reading lost a fact.
-        // A path and its prefix name the same thing to a reader (`rw` against
-        // `rw.Header`), but that tolerance must not run before exactness: the
-        // name `Class` would otherwise consume `Class.Node` and leave the real
-        // `Class.Node` wants with nothing, which is how a pair of identical
-        // values was reported as a missing name.
-        let prefix_same = |row: &&String| {
-            row.starts_with("n:") && name.starts_with("n:") && {
-                let (row, name) = (&row[2..], &name[2..]);
-                !row.is_empty() && !name.is_empty()
-                    && (row.starts_with(&format!("{name}.")) || name.starts_with(&format!("{row}.")))
+    if found.len() > 32 && !found.iter().any(|r| r.ends_with('.')) {
+        let mut exact_set: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(found.len());
+        let mut prefix_set: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(found.len());
+        for row in &found {
+            exact_set.insert(row.as_str());
+            if row.starts_with("n:") && row.len() > 2 {
+                for (i, b) in row.as_bytes()[2..].iter().enumerate() {
+                    if *b == b'.' && i > 0 {
+                        prefix_set.insert(&row[..2 + i]);
+                    }
+                }
             }
-        };
-        // A name is a fact, not a count. `{[States.A]: [States.B], [States.B]:
-        // [States.A]}` repeats States.B three times in the lexer's nested pairs
-        // while the CST flattens the object literal and lists each distinct name
-        // once, so consuming found atoms one by one reported every repeat after
-        // the first as lost (35 js files). Membership is what both readers
-        // promise; a duplicate carries no second fact.
-        if !found.iter().any(|row| row.as_str() == name.as_str() || prefix_same(&row)) {
+        }
+        for name in wanted.iter().filter(|atom| atom.starts_with("n:") || atom.starts_with("k:")) {
+            if exact_set.contains(name.as_str()) {
+                continue;
+            }
+            if name.starts_with("n:") && name.len() > 2 && !name.ends_with('.') {
+                if prefix_set.contains(name.as_str()) {
+                    continue;
+                }
+                let matched_prefix = name.as_bytes()[2..]
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| *b == b'.' && i > 0 && exact_set.contains(&name[..2 + i]));
+                if matched_prefix {
+                    continue;
+                }
+            } else if name.ends_with('.') {
+                let prefix_same = |row: &&String| {
+                    row.starts_with("n:") && name.starts_with("n:") && {
+                        let (row, name) = (&row[2..], &name[2..]);
+                        !row.is_empty() && !name.is_empty()
+                            && (row.starts_with(&format!("{name}.")) || name.starts_with(&format!("{row}.")))
+                    }
+                };
+                if found.iter().any(|row| prefix_same(&row)) {
+                    continue;
+                }
+            }
             missing.push(name);
+        }
+    } else {
+        for name in wanted.iter().filter(|atom| atom.starts_with("n:") || atom.starts_with("k:")) {
+            let prefix_same = |row: &&String| {
+                row.starts_with("n:") && name.starts_with("n:") && {
+                    let (row, name) = (&row[2..], &name[2..]);
+                    !row.is_empty() && !name.is_empty()
+                        && (row.starts_with(&format!("{name}.")) || name.starts_with(&format!("{row}.")))
+                }
+            };
+            if !found.iter().any(|row| row.as_str() == name.as_str() || prefix_same(&row)) {
+                missing.push(name);
+            }
         }
     }
     if !missing.is_empty() {
