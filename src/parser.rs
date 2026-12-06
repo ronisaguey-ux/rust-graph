@@ -6747,7 +6747,9 @@ impl<'a> Parser<'a> {
         // C# methods are PascalCase too, so `var file = GetSubString(s)` is a
         // call whose result is a string, not a `GetSubString`. Only `new` makes
         // a C# value of a named class; the CST binds nothing else.
-        let capital = capital && self.lang.tag != "CS";
+        // Erlang variables are always capitalised, so `Res = Fun(Arg)` invokes
+        // a fun stored in a variable rather than constructing a class.
+        let capital = capital && !matches!(self.lang.tag, "CS" | "ERL");
         if called && (explicit || capital) && name.starts_with(|ch: char| ch.is_uppercase()) {
             let target = self.target_path(targets);
             if let Some(target) = target {
@@ -7547,5 +7549,13 @@ mod brace_context_tests {
         assert!(!module.events.contains("\"k\""), "unexpected alias target after &|: {}", module.events);
         assert!(module.events.contains("\"FOO\""), "expected && assignment target FOO: {}", module.events);
         assert!(module.events.contains("\"BAR\""), "expected local assignment target BAR: {}", module.events);
+    }
+
+    #[test]
+    fn erlang_capitalised_fun_calls_emit_no_class_var() {
+        let erl_src = b"-module(m).\nf(Test, Config) ->\n    Res1 = Test(Config),\n    [\"a\"] = Wcf(\"*\"),\n    Res1.\n";
+        let erl_lang = crate::langs::by_content("erl", erl_src).unwrap();
+        let erl_facts = parse(erl_src, erl_lang);
+        assert!(erl_facts.vars.is_empty(), "unexpected erlang vars: {:?}", erl_facts.vars);
     }
 }
