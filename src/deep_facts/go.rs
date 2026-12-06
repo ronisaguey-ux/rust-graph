@@ -4014,7 +4014,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "fs_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
 
@@ -4593,7 +4593,7 @@ impl<'a> Walker<'a> {
         for sym in &mut self.facts.symbols {
             sym.events.clear();
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "zig_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
 
@@ -5502,7 +5502,10 @@ impl<'a> Walker<'a> {
         // Pass 2b: File-scope (symbol 0) events (replaces truncated/constant-0 CST file-scope events without touching function bodies)
         if !self.facts.symbols.is_empty() {
             let safe_ci = self.facts.symbols[0].calls.len();
-            self.facts.symbols[0].calls.push(Call { path: "c_eval".to_string(), line: 0 });
+            // An index reservation, not a call the source makes. A bare identifier here
+            // leaked into `calls` as an invented name (the c-family fixture check);
+            // the angle brackets keep it out of identifier space.
+            self.facts.symbols[0].calls.push(Call { path: "<eval>".to_string(), line: 0 });
             let mut prepend_ev = String::new();
             let push_ev = |events: &mut String, ev: &str| {
                 if !events.is_empty() {
@@ -5876,7 +5879,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "sol_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
 
@@ -6343,7 +6346,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "nim_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
 

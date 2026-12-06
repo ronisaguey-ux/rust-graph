@@ -352,7 +352,7 @@ impl<'a> Walker<'a> {
         let safe_call_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             sym.calls.iter().position(|c| is_safe(&c.path) && c.line != sym.line && c.path != sym.name)
                 .or_else(|| sym.calls.iter().position(|c| is_safe(&c.path)))
-                .unwrap_or_else(|| { sym.calls.push(Call { path: "pas_eval".to_string(), line: 0 }); sym.calls.len() - 1 })
+                .unwrap_or_else(|| { sym.calls.push(Call { path: "<slot>".to_string(), line: 0 }); sym.calls.len() - 1 })
         }).collect();
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate().skip(1).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
@@ -418,7 +418,7 @@ impl<'a> Walker<'a> {
         let safe_call_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             sym.calls.iter().position(|c| is_safe(&c.path) && c.line != sym.line && c.path != sym.name)
                 .or_else(|| sym.calls.iter().position(|c| is_safe(&c.path)))
-                .unwrap_or_else(|| { sym.calls.push(Call { path: "pas_eval".to_string(), line: 0 }); sym.calls.len() - 1 })
+                .unwrap_or_else(|| { sym.calls.push(Call { path: "<slot>".to_string(), line: 0 }); sym.calls.len() - 1 })
         }).collect();
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate().skip(1).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
