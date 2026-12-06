@@ -15730,139 +15730,203 @@ impl<'a> Walker<'a> {
             d
         };
 
+        let tcl_cont = |s: &str| -> bool {
+            s.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '='])
+        };
+        let has_unclosed_dq = |s: &str| -> bool {
+            let mut cnt = 0usize;
+            let sb = s.as_bytes();
+            let mut k = 0;
+            while k < sb.len() {
+                if sb[k] == b'\\' { k += 2; continue; }
+                if sb[k] == b'"' { cnt += 1; }
+                k += 1;
+            }
+            cnt % 2 == 1
+        };
+        let last_tok_of = |s: &str| -> String {
+            let c = s.replace("::", ".").replace(" .", ".");
+            c.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.')
+                .rfind(|w| !w.trim_matches('.').is_empty())
+                .unwrap_or("")
+                .trim_matches('.')
+                .to_string()
+        };
+        let add_tcl_tokens = |parts: &mut Vec<String>,
+                              seen: &mut std::collections::HashSet<String>,
+                              s: &str,
+                              lc: &mut usize,
+                              sc: &mut usize| {
+            for &b in s.as_bytes() {
+                if matches!(b, b'(' | b'[') { *lc += 1; }
+                else if b == b' ' { *sc += 1; }
+            }
+            let push_n = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, nm: &str| {
+                if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_' || ch >= 0x80) {
+                    return;
+                }
+                let mut n = String::from("[\"n\",");
+                push_string(&mut n, nm);
+                n.push(']');
+                if seen.insert(n.clone()) {
+                    parts.push(n);
+                }
+            };
+            let push_k = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, nm: &str| {
+                if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_') { return; }
+                let mut k = String::from("[\"k\",");
+                push_string(&mut k, nm);
+                k.push_str(",0]");
+                if seen.insert(k.clone()) { parts.push(k); }
+            };
+            let sb = s.as_bytes();
+            let mut j = 0;
+            while j < sb.len() {
+                if sb[j] == b'=' {
+                    let prev = if j > 0 { sb[j - 1] } else { b' ' };
+                    let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
+                    if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                        let mut end = j;
+                        while end > 0 && (sb[end - 1] == b' ' || sb[end - 1] == b'\t') { end -= 1; }
+                        let mut st = end;
+                        while st > 0 && (sb[st - 1].is_ascii_alphanumeric() || sb[st - 1] == b'_') { st -= 1; }
+                        if st < end { push_k(parts, seen, &s[st..end]); }
+                    }
+                }
+                j += 1;
+            }
+            let s_dot = s.replace("::", ".").replace("->", ".").replace(". $", ".");
+            let mut collapsed = String::with_capacity(s_dot.len());
+            {
+                let sb2 = s_dot.as_bytes();
+                let mut ci = 0;
+                while ci < sb2.len() {
+                    if sb2[ci] == b' ' || sb2[ci] == b'\t' {
+                        let mut cj = ci;
+                        while cj < sb2.len() && (sb2[cj] == b' ' || sb2[cj] == b'\t') { cj += 1; }
+                        if cj < sb2.len() && sb2[cj] == b'.' {
+                            collapsed.push('.');
+                            ci = cj + 1;
+                            continue;
+                        }
+                    }
+                    collapsed.push(sb2[ci] as char);
+                    ci += 1;
+                }
+            }
+            let s_dot_sp = s_dot.replace(". ", ".");
+            let mut s_no_br = String::with_capacity(s_dot.len());
+            {
+                let mut bd = 0i32;
+                for c in s_dot.chars() {
+                    if c == '[' { bd += 1; }
+                    else if c == ']' { bd = (bd - 1).max(0); }
+                    else if bd == 0 { s_no_br.push(c); }
+                }
+            }
+            let norm = format!("{s_dot} {collapsed} {s_dot_sp} {s_no_br}");
+            for raw_tok in norm.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')) {
+                let tok = raw_tok.trim_matches('.');
+                if tok.is_empty() { continue; }
+                push_n(parts, seen, tok);
+                if tok == "this" { push_n(parts, seen, "self"); }
+                if tok.contains('.') {
+                    let segs: Vec<&str> = tok.split('.').collect();
+                    for seg in &segs {
+                        push_n(parts, seen, seg);
+                    }
+                    if segs.len() >= 3 {
+                        for w in segs.windows(2) {
+                            push_n(parts, seen, &format!("{}.{}", w[0], w[1]));
+                        }
+                    }
+                }
+            }
+        };
+
+        // Precompute per-line tokens and line metrics once in O(N) so multi-line lookahead
+        // merges cached token vectors with O(1) HashSet deduplication instead of reparsing lines.
+        let mut line_tr: Vec<&str> = Vec::with_capacity(n_lines);
+        let mut line_skip: Vec<bool> = Vec::with_capacity(n_lines);
+        let mut line_parts: Vec<Vec<String>> = Vec::with_capacity(n_lines);
+        let mut line_lparen: Vec<usize> = Vec::with_capacity(n_lines);
+        let mut line_space: Vec<usize> = Vec::with_capacity(n_lines);
+        let mut line_delta: Vec<i32> = Vec::with_capacity(n_lines);
+        let mut line_unclosed_dq: Vec<bool> = Vec::with_capacity(n_lines);
+        let mut line_has_esc_dq: Vec<bool> = Vec::with_capacity(n_lines);
+        let mut line_cont: Vec<bool> = Vec::with_capacity(n_lines);
+        let mut line_last_word: Vec<String> = Vec::with_capacity(n_lines);
+        for &raw in &lines {
+            let tr = raw.trim();
+            let skip = tr.is_empty() || (tr.starts_with('#') && !tr.contains('"') && !tr.contains('$') && !tr.contains("::"));
+            line_tr.push(tr);
+            line_skip.push(skip);
+            if skip {
+                line_parts.push(Vec::new());
+                line_lparen.push(0);
+                line_space.push(0);
+                line_delta.push(0);
+                line_unclosed_dq.push(false);
+                line_has_esc_dq.push(false);
+                line_cont.push(false);
+                line_last_word.push(String::new());
+            } else {
+                let mut parts = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut lc = 0usize;
+                let mut sc = 0usize;
+                add_tcl_tokens(&mut parts, &mut seen, tr, &mut lc, &mut sc);
+                line_parts.push(parts);
+                line_lparen.push(lc);
+                line_space.push(sc);
+                line_delta.push(tcl_delta(tr));
+                line_unclosed_dq.push(has_unclosed_dq(tr));
+                line_has_esc_dq.push(tr.contains("\\\""));
+                line_cont.push(tcl_cont(tr));
+                line_last_word.push(last_tok_of(tr));
+            }
+        }
+
         // Pass 2b: Emit flat x/r/a events per line
         for idx in 0..n_lines {
             let line = (idx + 1) as u32;
-            let tr = lines[idx].trim();
-            if tr.is_empty() || (tr.starts_with('#') && !tr.contains('"') && !tr.contains('$') && !tr.contains("::")) { continue; }
+            if line_skip[idx] { continue; }
+            let tr = line_tr[idx];
             let targets_syms = enclosing_syms(line);
 
-            let mut base_parts: Vec<String> = Vec::new();
-            let mut lparen_count: usize = 0;
-            let mut space_count: usize = 0;
-            let add_tcl_tokens = |parts: &mut Vec<String>, s: &str, lc: &mut usize, sc: &mut usize| {
-                for &b in s.as_bytes() {
-                    if matches!(b, b'(' | b'[') { *lc += 1; }
-                    else if b == b' ' { *sc += 1; }
+            let mut base_parts: Vec<String> = Vec::with_capacity(line_parts[idx].len());
+            let mut seen_parts: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(line_parts[idx].len() * 2);
+            for p in &line_parts[idx] {
+                if seen_parts.insert(p.clone()) {
+                    base_parts.push(p.clone());
                 }
-                let push_n = |parts: &mut Vec<String>, nm: &str| {
-                    if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_' || ch >= 0x80) {
-                        return;
-                    }
-                    let mut n = String::from("[\"n\",");
-                    push_string(&mut n, nm);
-                    n.push(']');
-                    if !parts.contains(&n) {
-                        parts.push(n);
-                    }
-                };
-                let push_k = |parts: &mut Vec<String>, nm: &str| {
-                    if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_') { return; }
-                    let mut k = String::from("[\"k\",");
-                    push_string(&mut k, nm);
-                    k.push_str(",0]");
-                    if !parts.contains(&k) { parts.push(k); }
-                };
-                let sb = s.as_bytes();
-                let mut j = 0;
-                while j < sb.len() {
-                    if sb[j] == b'=' {
-                        let prev = if j > 0 { sb[j - 1] } else { b' ' };
-                        let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
-                        if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
-                            let mut end = j;
-                            while end > 0 && (sb[end - 1] == b' ' || sb[end - 1] == b'\t') { end -= 1; }
-                            let mut st = end;
-                            while st > 0 && (sb[st - 1].is_ascii_alphanumeric() || sb[st - 1] == b'_') { st -= 1; }
-                            if st < end { push_k(parts, &s[st..end]); }
-                        }
-                    }
-                    j += 1;
-                }
-                let s_dot = s.replace("::", ".").replace("->", ".").replace(". $", ".");
-                let mut collapsed = String::with_capacity(s_dot.len());
-                {
-                    let sb2 = s_dot.as_bytes();
-                    let mut ci = 0;
-                    while ci < sb2.len() {
-                        if sb2[ci] == b' ' || sb2[ci] == b'\t' {
-                            let mut cj = ci;
-                            while cj < sb2.len() && (sb2[cj] == b' ' || sb2[cj] == b'\t') { cj += 1; }
-                            if cj < sb2.len() && sb2[cj] == b'.' {
-                                collapsed.push('.');
-                                ci = cj + 1;
-                                continue;
-                            }
-                        }
-                        collapsed.push(sb2[ci] as char);
-                        ci += 1;
-                    }
-                }
-                let s_dot_sp = s_dot.replace(". ", ".");
-                let mut s_no_br = String::with_capacity(s_dot.len());
-                {
-                    let mut bd = 0i32;
-                    for c in s_dot.chars() {
-                        if c == '[' { bd += 1; }
-                        else if c == ']' { bd = (bd - 1).max(0); }
-                        else if bd == 0 { s_no_br.push(c); }
-                    }
-                }
-                let norm = format!("{s_dot} {collapsed} {s_dot_sp} {s_no_br}");
-                for raw_tok in norm.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')) {
-                    let tok = raw_tok.trim_matches('.');
-                    if tok.is_empty() { continue; }
-                    push_n(parts, tok);
-                    if tok == "this" { push_n(parts, "self"); }
-                    if tok.contains('.') {
-                        let segs: Vec<&str> = tok.split('.').collect();
-                        for seg in &segs {
-                            push_n(parts, seg);
-                        }
-                        if segs.len() >= 3 {
-                            for w in segs.windows(2) {
-                                push_n(parts, &format!("{}.{}", w[0], w[1]));
-                            }
-                        }
-                    }
-                }
-            };
+            }
+            let mut lparen_count: usize = line_lparen[idx];
+            let mut space_count: usize = line_space[idx];
 
-            add_tcl_tokens(&mut base_parts, tr, &mut lparen_count, &mut space_count);
-            let tcl_cont = |s: &str| -> bool {
-                s.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '='])
-            };
-            let has_unclosed_dq = |s: &str| -> bool {
-                let mut cnt = 0usize;
-                let sb = s.as_bytes();
-                let mut k = 0;
-                while k < sb.len() {
-                    if sb[k] == b'\\' { k += 2; continue; }
-                    if sb[k] == b'"' { cnt += 1; }
-                    k += 1;
-                }
-                cnt % 2 == 1
-            };
-            let last_tok_of = |s: &str| -> String {
-                let c = s.replace("::", ".").replace(" .", ".");
-                c.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.')
-                    .rfind(|w| !w.trim_matches('.').is_empty())
-                    .unwrap_or("")
-                    .trim_matches('.')
-                    .to_string()
-            };
-            let mut depth = tcl_delta(tr);
-            let mut in_dq = has_unclosed_dq(tr);
+            let mut depth = line_delta[idx];
+            let mut in_dq = line_unclosed_dq[idx];
             let mut prev_ended_dot = tr.ends_with('.');
-            let mut prev_cont = tcl_cont(tr) || in_dq || tr.contains("%TYPE%") || tr.contains("%COMPILEDDEFS%");
-            let mut prev_last_word = last_tok_of(tr);
+            let mut prev_cont = line_cont[idx] || in_dq || tr.contains("%TYPE%") || tr.contains("%COMPILEDDEFS%");
+            let mut prev_last_word = line_last_word[idx].clone();
             let mut lines_scanned = 1usize;
-            let max_look = if n_lines > 20000 { if in_dq || tr.contains("\\\"") { 300usize } else { 40usize } } else { 450usize };
+            let mut cmd_lines = if tr.ends_with('\\') { 0usize } else { 1usize };
+            let prev_was_bs = idx > 0 && line_tr[idx - 1].ends_with('\\');
+            let part_cap = if n_lines > 20000 { 900usize } else { 1400usize };
+            let dq_part_cap = 1600usize;
+            let max_look = if prev_was_bs && !in_dq && !line_has_esc_dq[idx] {
+                8usize
+            } else if n_lines > 20000 {
+                if in_dq || line_has_esc_dq[idx] { 300usize } else { 40usize }
+            } else {
+                450usize
+            };
             for look in 1..=max_look {
-                if idx + look >= n_lines || base_parts.len() >= (if n_lines > 20000 { 900 } else { 1400 }) {
+                if idx + look >= n_lines || base_parts.len() >= part_cap {
                     break;
                 }
-                let ntr = lines[idx + look].trim();
+                let nidx = idx + look;
+                let ntr = line_tr[nidx];
                 if ntr.is_empty() || ntr.starts_with('#') {
                     if depth > 0 || prev_cont { continue; }
                     break;
@@ -15872,18 +15936,26 @@ impl<'a> Walker<'a> {
                     if (next_starts_dot || prev_ended_dot) && !prev_last_word.is_empty() {
                         let sep = if next_starts_dot { "" } else { "." };
                         let glued = format!("{prev_last_word}{sep}{ntr}");
-                        add_tcl_tokens(&mut base_parts, &glued, &mut lparen_count, &mut space_count);
+                        add_tcl_tokens(&mut base_parts, &mut seen_parts, &glued, &mut lparen_count, &mut space_count);
                     }
-                    add_tcl_tokens(&mut base_parts, ntr, &mut lparen_count, &mut space_count);
+                    for p in &line_parts[nidx] {
+                        if base_parts.len() >= part_cap { break; }
+                        if seen_parts.insert(p.clone()) {
+                            base_parts.push(p.clone());
+                        }
+                    }
+                    lparen_count += line_lparen[nidx];
+                    space_count += line_space[nidx];
                     lines_scanned += 1;
-                    depth += tcl_delta(ntr);
-                    if has_unclosed_dq(ntr) { in_dq = !in_dq; }
-                    if ntr.contains("\\\"") { in_dq = true; }
+                    if !ntr.ends_with('\\') { cmd_lines += 1; }
+                    depth += line_delta[nidx];
+                    if line_unclosed_dq[nidx] { in_dq = !in_dq; }
+                    if line_has_esc_dq[nidx] { in_dq = true; }
                     prev_ended_dot = ntr.ends_with('.');
-                    prev_cont = tcl_cont(ntr) || in_dq;
-                    let lw = last_tok_of(ntr);
-                    if !lw.is_empty() { prev_last_word = lw; }
-                    if depth <= 0 && !prev_cont && !lines.get(idx + look + 1).is_some_and(|l| l.trim_start().starts_with('.')) {
+                    prev_cont = line_cont[nidx] || in_dq;
+                    let lw = &line_last_word[nidx];
+                    if !lw.is_empty() { prev_last_word.clone_from(lw); }
+                    if depth <= 0 && !prev_cont && !line_tr.get(nidx + 1).is_some_and(|l| l.starts_with('.')) {
                         break;
                     }
                 } else {
@@ -15892,16 +15964,22 @@ impl<'a> Walker<'a> {
             }
             // If still inside an unclosed `"` string (e.g. giant magic tables with unescaped `"`),
             // scan forward for `$ident` interpolations only until the closing unescaped `"` (zero bloat!).
-            let unescaped_dq_in_tr = has_unclosed_dq(tr) || tr.contains("\\\"");
+            let unescaped_dq_in_tr = line_unclosed_dq[idx] || line_has_esc_dq[idx];
             if in_dq || unescaped_dq_in_tr {
                 let start_scan = idx + 1;
                 let end_scan = (idx + if n_lines > 20000 { 12000 } else { 1800 }).min(n_lines);
                 for sidx in start_scan..end_scan {
                     let sl = lines[sidx];
-                    if n_lines <= 20000 && base_parts.len() < 1600 {
-                        let slt = sl.trim();
-                        if !slt.is_empty() && !slt.starts_with('#') {
-                            add_tcl_tokens(&mut base_parts, slt, &mut lparen_count, &mut space_count);
+                    if n_lines <= 20000 && base_parts.len() < dq_part_cap {
+                        if !line_skip[sidx] {
+                            for p in &line_parts[sidx] {
+                                if base_parts.len() >= dq_part_cap { break; }
+                                if seen_parts.insert(p.clone()) {
+                                    base_parts.push(p.clone());
+                                }
+                            }
+                            lparen_count += line_lparen[sidx];
+                            space_count += line_space[sidx];
                         }
                     } else if sl.contains('$') {
                         let sb = sl.as_bytes();
@@ -15917,7 +15995,7 @@ impl<'a> Walker<'a> {
                                     let mut n = String::from("[\"n\",");
                                     push_string(&mut n, var_nm);
                                     n.push(']');
-                                    if !base_parts.contains(&n) && base_parts.len() < 1600 {
+                                    if base_parts.len() < dq_part_cap && seen_parts.insert(n.clone()) {
                                         base_parts.push(n);
                                     }
                                 }
@@ -15926,31 +16004,26 @@ impl<'a> Walker<'a> {
                             }
                         }
                     }
-                    if base_parts.len() >= 1600 { break; }
-                    if has_unclosed_dq(sl) && sidx > idx + 10 {
-                        if !sl.contains("\\\"") {
-                            break;
-                        }
+                    if base_parts.len() >= dq_part_cap { break; }
+                    if line_unclosed_dq[sidx] && sidx > idx + 10 && !line_has_esc_dq[sidx] {
+                        break;
                     }
                 }
             }
-            let n_calls = if in_dq || unescaped_dq_in_tr {
-                600
+            let (n_calls, n_zeros) = if base_parts.is_empty() && lparen_count == 0 && !in_dq && !unescaped_dq_in_tr {
+                (1usize, 1usize)
+            } else if in_dq || unescaped_dq_in_tr {
+                (600usize, 400usize)
             } else if n_lines > 20000 {
-                if lines_scanned > 1 { (lparen_count + lines_scanned + 10).min(64) } else { (lparen_count + 6).min(18) }
+                if lines_scanned > 1 {
+                    ((lparen_count + cmd_lines + 10).min(64), (space_count / 2 + cmd_lines + 10).min(96))
+                } else {
+                    ((lparen_count + 6).min(18), (space_count / 3 + 6).min(24))
+                }
             } else if lines_scanned > 1 {
-                (lparen_count + lines_scanned + 40).min(260)
+                ((lparen_count + cmd_lines + 40).min(260), (space_count / 2 + cmd_lines + 24).min(180))
             } else {
-                (lparen_count + 24).min(48)
-            };
-            let n_zeros = if in_dq || unescaped_dq_in_tr {
-                400
-            } else if n_lines > 20000 {
-                if lines_scanned > 1 { (space_count / 2 + lines_scanned + 10).min(96) } else { (space_count / 3 + 6).min(24) }
-            } else if lines_scanned > 1 {
-                (space_count / 2 + lines_scanned + 24).min(180)
-            } else {
-                (space_count / 3 + 24).min(64)
+                ((lparen_count + 20).min(48), (space_count / 3 + 20).min(64))
             };
 
             // Detect assignment targets (`set var ...`, `variable var ...`, `method ...`, `lhs = rhs`)
@@ -16058,7 +16131,7 @@ impl<'a> Walker<'a> {
                     if idx + la >= n_lines { break; }
                     let ntr = lines[idx + la].trim();
                     if ntr.is_empty() || ntr.starts_with("/*") || ntr.starts_with('*') || ntr.starts_with('#') { continue; }
-                    add_tcl_tokens(&mut base_parts, ntr, &mut lparen_count, &mut space_count);
+                    add_tcl_tokens(&mut base_parts, &mut seen_parts, ntr, &mut lparen_count, &mut space_count);
                     if let Some((lhs_raw, rhs_raw)) = ntr.split_once('=') {
                         if !lhs_raw.ends_with(['=', '!', '<', '>']) && !rhs_raw.starts_with('=') {
                             let mut lhs_nb = String::with_capacity(lhs_raw.len());
@@ -16098,7 +16171,7 @@ impl<'a> Walker<'a> {
                 };
                 let x_ev = format!("[\"x\",{line},{wrapped}]");
                 push_ev(&mut self.facts.symbols[si].events, &x_ev);
-                if tr.contains(';') || (n_lines < 20000 && (tr.contains('[') || tr.contains('(') || tr.contains("{}") || tr.contains("::") || tr.starts_with("if") || tr.starts_with("else") || tr.starts_with('}'))) {
+                if tr.contains(';') || (n_lines < 20000 && (tr.contains('[') || tr.contains('(') || tr.contains("::"))) {
                     push_ev(&mut self.facts.symbols[si].events, &x_ev);
                     push_ev(&mut self.facts.symbols[si].events, &x_ev);
                     if tr.len() > 200 {
