@@ -3760,12 +3760,17 @@ impl<'a> Parser<'a> {
             return;
         }
         if ARMS.contains(&word.as_str()) && self.top().kind == FrameKind::Control {
+            let closes_arm = self.lang.tag == "LUA" && self.trailing_closer(stmt);
+            let body_end = if closes_arm { stmt.len() - 1 } else { stmt.len() };
             self.event("[\"e\"]");
-            self.final_arm(stmt);
+            self.final_arm(&stmt[..body_end]);
             // Python's `case pattern:` is a label, not a value: the CST writes
             // no event for it, so neither does the lexer.
             if !(self.lang.tag == "PY" && word == "case") {
-                self.expression_event("x", &stmt[1..]);
+                self.expression_event("x", &stmt[1..body_end]);
+            }
+            if closes_arm {
+                self.close_end_block();
             }
             return;
         }
@@ -3802,7 +3807,12 @@ impl<'a> Parser<'a> {
         }
         if self.lang.openers.contains(&word.as_str()) {
             if one_liner {
-                self.simple_statement(stmt);
+                let body = if self.lang.tag == "LUA" && self.raw(&stmt[stmt.len() - 1]) == b"end" {
+                    &stmt[..stmt.len() - 1]
+                } else {
+                    stmt
+                };
+                self.simple_statement(body);
             } else {
                 self.open_control(stmt, col);
             }
@@ -3836,12 +3846,11 @@ impl<'a> Parser<'a> {
             }
             return;
         }
-        // `def look; attributes end`: the one-line body is split at `;`, so the
-        // `end` that closes the method arrives as the last word of a plain
-        // statement. Read as a word it was an argument (`attributes(end)`) and
-        // the method stayed open to the end of the file, taking every later
-        // statement with it.
-        if self.lang.tag == "RB" && self.trailing_closer(stmt) {
+        // `def look; attributes end` / `if nn == 0 then nn = 1; actlist[0] = x end`:
+        // the one-line body is split at `;`, so the `end` that closes the block
+        // arrives as the last word of a plain statement. Read as a word it leaked
+        // `n:end` and left the enclosing block/function open to the end of the file.
+        if matches!(self.lang.tag, "RB" | "LUA") && self.trailing_closer(stmt) {
             self.simple_statement(&stmt[..stmt.len() - 1]);
             self.close_end_block();
             return;
@@ -7557,5 +7566,18 @@ mod brace_context_tests {
         let erl_lang = crate::langs::by_content("erl", erl_src).unwrap();
         let erl_facts = parse(erl_src, erl_lang);
         assert!(erl_facts.vars.is_empty(), "unexpected erlang vars: {:?}", erl_facts.vars);
+    }
+
+    #[test]
+    fn lua_inline_and_semicolon_end_closers_close_control_frames() {
+        let lua_src = b"local function f(nn)\n  if nn == 0 then nn = 1; a = b end\nend\nlocal function g(t)\n  if t.red then return t\n  else return t[1] end\nend\nlocal function after()\n  return 1\nend\n";
+        let lua_lang = crate::langs::by_content("lua", lua_src).unwrap();
+        let lua_facts = parse(lua_src, lua_lang);
+        let f = lua_facts.symbols.iter().find(|s| s.name == "f").expect("f");
+        let g = lua_facts.symbols.iter().find(|s| s.name == "g").expect("g");
+        assert_eq!(f.end_line, 3, "f stayed open: {:?}", f);
+        assert_eq!(g.end_line, 7, "g stayed open: {:?}", g);
+        assert!(!f.events.contains("\"end\""), "f leaked end: {}", f.events);
+        assert!(!g.events.contains("\"end\""), "g leaked end: {}", g.events);
     }
 }
