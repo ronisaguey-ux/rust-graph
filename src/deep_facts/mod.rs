@@ -5511,22 +5511,27 @@ impl<'a> Walker<'a> {
         let mut existing_vars: std::collections::HashSet<(String, String)> =
             self.facts.vars.iter().cloned().collect();
         let mut in_ml_dq = false;
+        let mut in_ml_sq = false;
         let mut ml_dq_lines: Vec<bool> = vec![false; n_lines + 1];
         for ln in 1..=n_lines {
-            let mut dq_cnt = 0usize;
+            let started_ml_dq = in_ml_dq;
+            let mut in_bt = false;
             let raw_b = lines[ln - 1].as_bytes();
             let mut bi = 0usize;
             while bi < raw_b.len() {
-                if raw_b[bi] == b'\\' && bi + 1 < raw_b.len() { bi += 2; continue; }
-                if !in_ml_dq && raw_b[bi] == b'#' { break; }
-                if raw_b[bi] == b'"' { dq_cnt += 1; }
+                if (in_ml_dq || in_ml_sq) && raw_b[bi] == b'\\' && bi + 1 < raw_b.len() { bi += 2; continue; }
+                if !in_ml_dq && !in_ml_sq && !in_bt && raw_b[bi] == b'#' { break; }
+                if !in_ml_dq && !in_ml_sq && raw_b[bi] == b'`' {
+                    in_bt = !in_bt;
+                } else if !in_ml_sq && !in_bt && raw_b[bi] == b'"' {
+                    in_ml_dq = !in_ml_dq;
+                } else if !in_ml_dq && !in_bt && raw_b[bi] == b'\'' {
+                    in_ml_sq = !in_ml_sq;
+                }
                 bi += 1;
             }
-            if in_ml_dq || (dq_cnt % 2 == 1) {
+            if started_ml_dq || in_ml_dq {
                 ml_dq_lines[ln] = true;
-            }
-            if dq_cnt % 2 == 1 {
-                in_ml_dq = !in_ml_dq;
             }
             let ln32 = ln as u32;
             let raw_t = lines[ln - 1].trim();
@@ -5690,11 +5695,11 @@ impl<'a> Walker<'a> {
                 || ((code.contains("<-") || code.contains('='))
                     && ((ln < n_lines && per_line_pdelta[ln + 1] > 0) || code.ends_with("<-") || code.starts_with('.')));
             let (z_cap, c_cap, max_span) = if is_bt_op {
-                (2048usize, 1024usize, n_lines)
+                (512usize, 256usize, 400usize)
             } else if is_big_assign {
-                (2048usize, 1024usize, 700usize)
+                (512usize, 256usize, 300usize)
             } else {
-                (256usize, 128usize, 40usize)
+                (128usize, 64usize, 40usize)
             };
             let mut vals: Vec<String> = vec!["0".to_string()];
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -5709,7 +5714,7 @@ impl<'a> Walker<'a> {
             let mut cur = ln + 1;
             let max_cur = (ln + max_span).min(n_lines);
             while cur <= max_cur {
-                if pdepth <= 0 && cur > (if is_bt_op { n_lines } else if code.starts_with('.') { ln + 200 } else if is_big_assign { ln + 150 } else { ln + 20 }) { break; }
+                if pdepth <= 0 && !ml_dq_lines[cur] && cur > (if is_bt_op { ln + 40 } else if code.starts_with('.') { ln + 60 } else if is_big_assign { ln + 30 } else { ln + 8 }) { break; }
                 for t in &per_line_tokens[cur] {
                     if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
                     else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
