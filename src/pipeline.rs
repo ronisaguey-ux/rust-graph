@@ -477,7 +477,9 @@ fn resolve_file(
             // symbol (lane 4 report, 2026-12-02: "the JavaScript reader puts a js_eval call
             // into every symbol"). The slot stays in the array so indices do not shift, but it
             // never resolves: an invented call is worse than a missing one.
-            let reserved = call.path == "js_eval" || call.path == "d_eval";
+            // Every augmenter's slot reservation now carries the same non-identifier
+            // sentinel, so no reader has to be listed here by name.
+            let reserved = call.path.starts_with('<') && call.path.ends_with('>');
             match if reserved {
                 Outcome::Unknown
             } else {
