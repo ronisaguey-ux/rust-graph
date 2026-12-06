@@ -50926,7 +50926,11 @@ impl<'a> Walker<'a> {
             if parts.is_empty() { return "0".to_string(); }
             format!(r#"["m",[{}]]"#, parts.join(","))
         };
-        let mut existing_vars: std::collections::HashSet<(String, String)> = self.facts.vars.iter().cloned().collect();
+        let mut existing_var_counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+        for (v, t) in &self.facts.vars {
+            *existing_var_counts.entry((v.clone(), t.clone())).or_default() += 1;
+        }
+        let mut seen_new_vars: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
         let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
             .map(|sym| sym.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
         for (idx, raw) in lines_v.iter().enumerate() {
@@ -50988,16 +50992,43 @@ impl<'a> Walker<'a> {
             }
             if let Some(pos) = tr.find(" = new ") {
                 let lhs = tr[..pos].trim();
-                let toks: Vec<&str> = lhs.split_whitespace().collect();
-                if toks.len() >= 2 {
-                    let ty = toks[toks.len() - 2];
-                    let var = toks[toks.len() - 1];
-                    if !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase()
-                        && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        && !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        && existing_vars.insert((var.to_string(), ty.to_string()))
-                    {
-                        self.facts.vars.push((var.to_string(), ty.to_string()));
+                let rhs = tr[pos + 7..].trim_start();
+                let mut rhs_end = 0usize;
+                let rb = rhs.as_bytes();
+                while rhs_end < rb.len() && (rb[rhs_end].is_ascii_alphanumeric() || matches!(rb[rhs_end], b'_' | b'.')) {
+                    rhs_end += 1;
+                }
+                let rhs_after = rhs[rhs_end..].trim_start();
+                let is_ctor = rhs_after.starts_with('(') || (rhs_after.starts_with('<') && rhs_after.contains('('));
+                let rhs_ty = rhs[..rhs_end].rsplit('.').next().unwrap_or("");
+                let lhs_nobr = if let Some(lb) = lhs.find('[') {
+                    if lhs.ends_with(']') { lhs[..lb].trim() } else { lhs }
+                } else {
+                    lhs
+                };
+                let toks: Vec<&str> = lhs_nobr.split_whitespace().collect();
+                let var = toks.last().copied().unwrap_or("").trim_start_matches('(');
+                let ty = if is_ctor && !rhs_ty.is_empty() && rhs_ty.as_bytes()[0].is_ascii_uppercase() {
+                    rhs_ty
+                } else if toks.len() >= 2 {
+                    toks[toks.len() - 2].trim_start_matches('(')
+                } else {
+                    ""
+                };
+                if !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase()
+                    && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let key = (var.to_string(), ty.to_string());
+                    let wanted = {
+                        let c = seen_new_vars.entry(key.clone()).or_default();
+                        *c += 1;
+                        *c
+                    };
+                    let have = existing_var_counts.entry(key.clone()).or_default();
+                    if *have < wanted {
+                        *have += 1;
+                        self.facts.vars.push(key);
                     }
                 }
             }
