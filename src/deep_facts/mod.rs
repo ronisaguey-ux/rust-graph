@@ -28351,53 +28351,6 @@ impl<'a> Walker<'a> {
             let inner_sym = *active_syms.last().unwrap_or(&0);
             let target_syms: Vec<usize> = if inner_sym == 0 { vec![0] } else { vec![0, inner_sym] };
 
-            let is_big_assign = code.contains('=')
-                && (per_line_pdelta[ln] > 0 || (ln < n_lines && per_line_pdelta[ln + 1] > 0));
-            let gather = |start_ln: usize| -> Vec<String> {
-                let mut vals: Vec<String> = vec!["0".to_string()];
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let mut zc = 1usize;
-                let mut cc = 0usize;
-                let (z_cap, c_cap, max_span) = if is_big_assign {
-                    (24576usize, 8192usize, 8000usize)
-                } else {
-                    (256usize, 128usize, 100usize)
-                };
-                let mut pdepth = per_line_pdelta[start_ln];
-                for t in &per_line_tokens[start_ln] {
-                    if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
-                    else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
-                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
-                }
-                let mut cur = start_ln + 1;
-                let max_cur = (start_ln + max_span).min(n_lines);
-                while cur <= max_cur {
-                    let prev_c = per_line_code[cur - 1].as_str();
-                    if pdepth <= 0 && (prev_c.ends_with(';') || prev_c.ends_with('}')) {
-                        break;
-                    }
-                    if pdepth <= 0 && cur > start_ln + 4 {
-                        break;
-                    }
-                    for t in &per_line_tokens[cur] {
-                        if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
-                        else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
-                        else if seen.insert(t.clone()) { vals.push(t.clone()); }
-                    }
-                    pdepth += per_line_pdelta[cur];
-                    cur += 1;
-                }
-                vals
-            };
-
-            let vals = gather(ln);
-            let mut val_json = String::from(r#"["m",["#);
-            for (ti, tok) in vals.iter().enumerate() {
-                if ti > 0 { val_json.push(','); }
-                val_json.push_str(tok);
-            }
-            val_json.push_str("]]");
-
             // Check assignment `lhs = rhs` (excluding ==, =>, !=, <=, >=)
             let cb_a = code.as_bytes();
             let mut eq_pos: Option<usize> = None;
@@ -28419,6 +28372,152 @@ impl<'a> Walker<'a> {
                     if next != b'=' && next != b'>' && !matches!(prev, b'=' | b'!' | b'<' | b'>') {
                         eq_pos = Some(ci);
                         break;
+                    }
+                }
+            }
+
+            // Dart multi-line constructor initializer list (`ClassName(...) : field = expr;`):
+            // when a header opens `(` on `ln` with no `=` on `ln`, locate the first top-level
+            // initializer assignment after its closing `)` and `:`.
+            let ctor_init: Option<(String, usize)> = if eq_pos.is_none() && per_line_pdelta[ln] > 0 {
+                let mut found: Option<(String, usize)> = None;
+                let mut d = 0i32;
+                let mut saw_open = false;
+                let mut q: u8 = 0;
+                let scan_lim = (ln + 150).min(n_lines);
+                'ctor_scan: for cur in ln..=scan_lim {
+                    let sc = per_line_code[cur].as_bytes();
+                    let mut i = 0usize;
+                    while i < sc.len() {
+                        let b = sc[i];
+                        if q != 0 {
+                            if b == b'\\' { i += 2; continue; }
+                            if b == q { q = 0; }
+                            i += 1;
+                            continue;
+                        }
+                        if b == b'\'' || b == b'"' { q = b; i += 1; continue; }
+                        if matches!(b, b'(' | b'[' | b'{') { d += 1; saw_open = true; i += 1; continue; }
+                        if matches!(b, b')' | b']' | b'}') {
+                            if d > 0 { d -= 1; }
+                            i += 1;
+                            if saw_open && d == 0 {
+                                let mut tail = per_line_code[cur][i..].to_string();
+                                let mut end_ln = cur;
+                                let tail_lim = (cur + 40).min(n_lines);
+                                for k in (cur + 1)..=tail_lim {
+                                    if tail.contains(';') || tail.contains('{') { break; }
+                                    tail.push(' ');
+                                    tail.push_str(&per_line_code[k]);
+                                    end_ln = k;
+                                }
+                                if let Some(col_i) = tail.find(':') {
+                                    let sub = &tail[col_i + 1..];
+                                    let sb = sub.as_bytes();
+                                    let mut d2 = 0i32;
+                                    let mut q2: u8 = 0;
+                                    let mut j = 0usize;
+                                    while j < sb.len() {
+                                        let ch = sb[j];
+                                        if q2 != 0 {
+                                            if ch == b'\\' { j += 2; continue; }
+                                            if ch == q2 { q2 = 0; }
+                                            j += 1;
+                                            continue;
+                                        }
+                                        if ch == b'\'' || ch == b'"' { q2 = ch; j += 1; continue; }
+                                        if matches!(ch, b'(' | b'[' | b'{') { d2 += 1; j += 1; continue; }
+                                        if matches!(ch, b')' | b']' | b'}') { if d2 > 0 { d2 -= 1; } j += 1; continue; }
+                                        if d2 == 0 && (ch == b';' || ch == b'{') { break; }
+                                        if d2 == 0 && ch == b'=' {
+                                            let prev = if j > 0 { sb[j - 1] } else { 0 };
+                                            let next = if j + 1 < sb.len() { sb[j + 1] } else { 0 };
+                                            if next != b'=' && next != b'>' && !matches!(prev, b'=' | b'!' | b'<' | b'>') {
+                                                let lhs_p = sub[..j].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~')).trim_end();
+                                                let lpb = lhs_p.as_bytes();
+                                                let mut li = lpb.len();
+                                                while li > 0 && (is_id_cont(lpb[li - 1]) || lpb[li - 1] == b'.') { li -= 1; }
+                                                let nm = lhs_p[li..].trim_matches('.');
+                                                if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
+                                                    found = Some((nm.to_string(), end_ln));
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        j += 1;
+                                    }
+                                }
+                                break 'ctor_scan;
+                            }
+                            continue;
+                        }
+                        i += 1;
+                    }
+                }
+                found
+            } else {
+                None
+            };
+
+            let is_big_assign = code.contains('=')
+                && (per_line_pdelta[ln] > 0 || (ln < n_lines && per_line_pdelta[ln + 1] > 0));
+            let gather = |start_ln: usize, extra_end: Option<usize>| -> Vec<String> {
+                let mut vals: Vec<String> = vec!["0".to_string()];
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut zc = 1usize;
+                let mut cc = 0usize;
+                let (z_cap, c_cap, max_span) = if is_big_assign {
+                    (24576usize, 8192usize, 8000usize)
+                } else {
+                    (256usize, 128usize, 100usize)
+                };
+                let mut pdepth = per_line_pdelta[start_ln];
+                for t in &per_line_tokens[start_ln] {
+                    if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
+                    else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
+                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                }
+                let mut cur = start_ln + 1;
+                let max_cur = extra_end.unwrap_or(start_ln + max_span).max(start_ln + max_span).min(n_lines);
+                while cur <= max_cur {
+                    let prev_c = per_line_code[cur - 1].as_str();
+                    if pdepth <= 0 && (prev_c.ends_with(';') || prev_c.ends_with('}') || (extra_end.is_some() && prev_c.ends_with('{'))) {
+                        break;
+                    }
+                    if pdepth <= 0 && extra_end.map_or(cur > start_ln + 4, |end_ln| cur > end_ln) {
+                        break;
+                    }
+                    for t in &per_line_tokens[cur] {
+                        if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
+                        else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
+                        else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                    }
+                    pdepth += per_line_pdelta[cur];
+                    cur += 1;
+                }
+                vals
+            };
+
+            let vals = gather(ln, ctor_init.as_ref().map(|&(_, end)| end));
+            let mut val_json = String::from(r#"["m",["#);
+            for (ti, tok) in vals.iter().enumerate() {
+                if ti > 0 { val_json.push(','); }
+                val_json.push_str(tok);
+            }
+            val_json.push_str("]]");
+
+            if let Some((ref ctor_target, _)) = ctor_init {
+                let mut ev = format!(r#"["a",{ln32},["#);
+                push_string(&mut ev, ctor_target);
+                ev.push_str("],");
+                ev.push_str(&val_json);
+                ev.push_str(",0]");
+                for &tsi in &target_syms {
+                    let sidx = safe_call_idx[tsi];
+                    if sidx == 0 {
+                        extra_events[tsi].push(ev.clone());
+                    } else {
+                        extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
                     }
                 }
             }
