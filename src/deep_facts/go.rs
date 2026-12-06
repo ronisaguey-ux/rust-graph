@@ -580,7 +580,7 @@ impl<'a> Walker<'a> {
             if plain_name {
                 if let Some(literal) = self.go_find_func_literal(&children[at + 1..]) {
                     let line = self.line(id);
-                    self.add_symbol(target.clone(), String::new(), KIND_FUNCTION, line, params);
+                    self.go_bind_func_literal(target, literal, line);
                 }
             }
         }
@@ -590,6 +590,46 @@ impl<'a> Walker<'a> {
         self.lexer_event(b'a', line, &targets, &value, weak);
     }
 
+
+    /// The first `func_literal` among these nodes: `x := func() {}`, or the
+    /// literal at the head of a call, `x := wrap(func() {})`.
+    fn go_find_func_literal(&self, nodes: &[u32]) -> Option<u32> {
+        for &node in nodes {
+            match self.kind(node) {
+                "func_literal" => return Some(node),
+                "call_expression" => {
+                    if let Some(callee) = self.children(node).into_iter().find(|&c| !self.is_layout(c)) {
+                        if self.kind(callee) == "func_literal" {
+                            return Some(callee);
+                        }
+                    }
+                }
+                "expression_list" => {
+                    let non_layout: Vec<u32> = self.children(node).into_iter().filter(|&c| !self.is_layout(c)).collect();
+                    if non_layout.len() == 1 {
+                        if let Some(found) = self.go_find_func_literal(&non_layout) {
+                            return Some(found);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Open the symbol a literal is bound to, with the literal's own parameters.
+    fn go_bind_func_literal(&mut self, target: &str, literal: u32, line: u32) {
+        if target.is_empty() || target == "self" {
+            return;
+        }
+        let params = self
+            .child_of_kind(literal, "parameter_list")
+            .map(|list| self.params(literal, list))
+            .unwrap_or_default();
+        let index = self.add_symbol(target.to_string(), String::new(), KIND_FUNCTION, line, params);
+        self.go_literal_frames.insert(literal, index);
+    }
 
     pub(crate) fn go_return(&mut self, id: u32) {
         let children = self.children(id);
