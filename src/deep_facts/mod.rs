@@ -6203,7 +6203,7 @@ impl<'a> Walker<'a> {
         };
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             if let Some(pos) = sym.calls.iter().position(|c| is_safe_rb(&c.path)) { pos }
-            else { sym.calls.push(Call { path: "rb_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
         }).collect();
         let mut stuck_fns: Vec<(u32, usize)> = Vec::new();
         for &(st, en, si) in &rb_spans {
@@ -7133,7 +7133,7 @@ impl<'a> Walker<'a> {
                 if let Some(pos) = sym.calls.iter().position(|c| is_safe_callee(&c.path)) {
                     pos
                 } else {
-                    sym.calls.push(Call { path: "lua_eval".to_string(), line: sym.line.max(1) });
+                    sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
                     sym.calls.len() - 1
                 }
             })
@@ -7657,7 +7657,7 @@ impl<'a> Walker<'a> {
         };
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             if let Some(pos) = sym.calls.iter().position(|c| is_safe_nim(&c.path)) { pos }
-            else { sym.calls.push(Call { path: "nim_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
         }).collect();
 
         // 3. Emit Nim a/x events
@@ -7984,7 +7984,7 @@ impl<'a> Walker<'a> {
         };
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             if let Some(pos) = sym.calls.iter().position(|c| is_safe_php(&c.path)) { pos }
-            else { sym.calls.push(Call { path: "php_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
         }).collect();
 
         let push_ev = |sym: &mut Symbol, sidx: usize, ev: &str| {
@@ -11979,7 +11979,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "sc_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<eval>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); self.facts.symbols.len()];
@@ -12850,7 +12850,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "sw_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); self.facts.symbols.len()];
@@ -14909,7 +14909,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "rb_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
 
@@ -15714,7 +15714,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "tcl_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
 
@@ -16317,7 +16317,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "awk_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
 
@@ -27350,7 +27350,7 @@ impl<'a> Walker<'a> {
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
-            else { sym.calls.push(Call { path: "php_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
         }).collect();
 
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
@@ -31646,7 +31646,7 @@ impl<'a> Walker<'a> {
         let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
         for sym in &mut self.facts.symbols {
             let pos = sym.calls.len();
-            sym.calls.push(Call { path: "ps_eval".to_string(), line: 0 });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
             safe_call_idx.push(pos);
         }
 
@@ -51191,7 +51191,7 @@ impl<'a> Walker<'a> {
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
-            else { sym.calls.push(Call { path: "objc_msg".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
         }).collect();
         let s0 = safe_idx[top_si];
 
@@ -51604,7 +51604,7 @@ impl<'a> Walker<'a> {
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
-            else { sym.calls.push(Call { path: "kt_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
         }).collect();
 
         let is_kw = |w: &str| -> bool {
@@ -52677,7 +52677,7 @@ impl<'a> Walker<'a> {
             let sym = &mut self.facts.symbols[si];
             let mut ph = None;
             for ev in evs {
-                let ev = if ev.contains("999999") { let i = *ph.get_or_insert_with(|| { sym.calls.push(Call { path: "ts_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }); ev.replace("999999", &i.to_string()) } else { ev };
+                let ev = if ev.contains("999999") { let i = *ph.get_or_insert_with(|| { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }); ev.replace("999999", &i.to_string()) } else { ev };
                 if !sym.events.is_empty() { sym.events.push(','); }
                 sym.events.push_str(&ev);
             }
@@ -52698,7 +52698,7 @@ impl<'a> Walker<'a> {
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
-            else { sym.calls.push(Call { path: "hs_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
         }).collect();
 
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
@@ -53318,7 +53318,7 @@ impl<'a> Walker<'a> {
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
             if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
-            else { sym.calls.push(Call { path: "rb_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
         }).collect();
 
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
@@ -53568,7 +53568,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "lua_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
@@ -53871,7 +53871,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "nim_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
@@ -54165,7 +54165,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "ps_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
@@ -54379,7 +54379,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "fs_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
@@ -54556,7 +54556,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "zig_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
@@ -54767,7 +54767,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "jl_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
@@ -55170,7 +55170,7 @@ impl<'a> Walker<'a> {
             let sym = &mut self.facts.symbols[si];
             let mut ph = None;
             for ev in evs {
-                let ev = if ev.contains("999999") { let i = *ph.get_or_insert_with(|| { sym.calls.push(Call { path: "js_eval".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }); ev.replace("999999", &i.to_string()) } else { ev };
+                let ev = if ev.contains("999999") { let i = *ph.get_or_insert_with(|| { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }); ev.replace("999999", &i.to_string()) } else { ev };
                 if !sym.events.is_empty() { sym.events.push(','); }
                 sym.events.push_str(&ev);
             }
@@ -55256,7 +55256,7 @@ impl<'a> Walker<'a> {
             if evs.is_empty() { continue; }
             let sym = &mut self.facts.symbols[si];
             let mut prefix = evs.join(",");
-            if prefix.contains("999999") { sym.calls.push(Call { path: "js_eval".to_string(), line: sym.line.max(1) }); prefix = prefix.replace("999999", &(sym.calls.len() - 1).to_string()); }
+            if prefix.contains("999999") { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); prefix = prefix.replace("999999", &(sym.calls.len() - 1).to_string()); }
             if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
             sym.events = prefix;
         }
@@ -55416,7 +55416,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "ex_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
@@ -55590,7 +55590,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "sh_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
@@ -55850,7 +55850,7 @@ impl<'a> Walker<'a> {
         let n_lines = lines.len();
         if n_lines == 0 || self.facts.symbols.is_empty() { return; }
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
-        self.facts.symbols[top_si].calls.push(Call { path: "awk_eval".to_string(), line: 1 });
+        self.facts.symbols[top_si].calls.push(Call { path: "<slot>".to_string(), line: 1 });
         let sidx_top = self.facts.symbols[top_si].calls.len() - 1;
         let mut evs: Vec<String> = Vec::new();
 
@@ -55941,7 +55941,7 @@ impl<'a> Walker<'a> {
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
         let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "php_eval".to_string(), line: sym.line.max(1) });
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
             sym.calls.len() - 1
         }).collect();
 
