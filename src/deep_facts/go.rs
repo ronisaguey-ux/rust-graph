@@ -4665,6 +4665,18 @@ impl<'a> Walker<'a> {
                 }
             }
             let is_decl_brace = brace_depth > 0 && (code_tr.contains('=') || code_tr.contains("enum") || code_tr.contains("struct") || code_tr.contains("union") || code_tr.starts_with("return "));
+            let prev_nonempty_is_comma = code_lines[..idx]
+                .iter()
+                .rev()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+                .is_some_and(|l| l.ends_with(','));
+            let is_comma_body_head = !is_decl_brace
+                && brace_depth == 0
+                && line_depth_start[idx] > 0
+                && code_tr.ends_with(',')
+                && code_tr.contains('=')
+                && !prev_nonempty_is_comma;
             let mut look = idx + 1;
             let mut non_empty_seen = 0usize;
             let mut last_tail = code_tr;
@@ -4674,6 +4686,8 @@ impl<'a> Walker<'a> {
                 non_empty_seen += 1;
                 let cont = if is_decl_brace && brace_depth > 0 {
                     look <= idx + 25000 && seen_toks.len() < 4000
+                } else if is_comma_body_head && brace_depth >= 0 {
+                    look <= idx + 6000 && seen_toks.len() < 4000
                 } else {
                     non_empty_seen <= 2
                         || (depth > 0 && non_empty_seen <= 16)
@@ -4693,6 +4707,9 @@ impl<'a> Walker<'a> {
                 }
                 look += 1;
                 if is_decl_brace && brace_depth <= 0 {
+                    break;
+                }
+                if is_comma_body_head && (brace_depth < 0 || (brace_depth == 0 && nl.ends_with(';'))) {
                     break;
                 }
             }
@@ -4779,8 +4796,14 @@ impl<'a> Walker<'a> {
             }
 
             let base_joined = parts.join(",");
-            let n_calls = if is_decl_brace && call_hints > 9 { (call_hints + 4).min(1200) } else { (call_hints + 5).clamp(5, 16) };
-            let n_zeros = if is_decl_brace { (const_hints + 8).min(120000) } else { (const_hints + 4).clamp(4, 32) };
+            let n_calls = if (is_decl_brace || is_comma_body_head) && call_hints > 9 { (call_hints + 4).min(1200) } else { (call_hints + 5).clamp(5, 16) };
+            let n_zeros = if is_decl_brace {
+                (const_hints + 8).min(120000)
+            } else if is_comma_body_head {
+                (const_hints + 8).min(8000)
+            } else {
+                (const_hints + 4).clamp(4, 32)
+            };
             for &si in &targets_syms {
                 let ci = safe_call_idx[si];
                 let call_atom = format!("[\"c\",{ci},0,[0,0]]");
