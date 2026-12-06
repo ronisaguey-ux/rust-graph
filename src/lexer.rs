@@ -1292,6 +1292,33 @@ impl<'a> Lexer<'a> {
                 return token;
             }
         }
+        // PowerShell here-strings (`@"\n...\n"@` and `@'\n...\n'@`) run until
+        // a closing `"@` or `'@` at the start of a line, matching `here_string`
+        // in `crates/deep-grammars/src/batch_f/powershell.rs`.
+        if self.lang.tag == "PS1" && byte == b'@' && matches!(self.peek(1), b'"' | b'\'') {
+            let quote = self.peek(1);
+            let mut after = self.pos + 2;
+            while matches!(self.src.get(after), Some(b' ' | b'\t')) {
+                after += 1;
+            }
+            if matches!(self.src.get(after), Some(b'\n' | b'\r')) {
+                self.pos = after;
+                while self.pos < self.src.len() {
+                    if self.src[self.pos] == b'\n' {
+                        self.newline();
+                        if self.src.get(self.pos) == Some(&quote)
+                            && self.src.get(self.pos + 1) == Some(&b'@')
+                        {
+                            self.pos += 2;
+                            return self.token(Kind::Str, start, line, col);
+                        }
+                        continue;
+                    }
+                    self.pos += 1;
+                }
+                return self.token(Kind::Str, start, line, col);
+            }
+        }
         if matches!(byte, b'$' | b'@') && self.lang.quotes.contains(&self.peek(1)) {
             self.pos += 1;
             return self.string(start, line, col, byte == b'$');
@@ -1463,5 +1490,11 @@ mod tests {
             words("rb", src_text),
             ["assert_match", "schema", "path", "sub!", "assert_equal", "msg", "RE", "raw", "ops", "dir", "chomp", "if", "s", "match?", "ok", "elsif", "s", "alt", "end"]
         );
+    }
+
+    #[test]
+    fn powershell_here_strings_stay_balanced() {
+        let src_text = "$Invalid = @\"\n\\/\"[]:|<>+=;,?*\n\"@\n$def = @'\n@{\n  'Key1' = 'Value1'\n}\n'@\n$after = 1\n";
+        assert_eq!(words("ps1", src_text), ["Invalid", "def", "after"]);
     }
 }
