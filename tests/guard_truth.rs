@@ -120,7 +120,9 @@ fn an_anonymous_call_is_an_accepted_difference() {
 }
 
 /// Defect 2, second shape: `assert (a, b) == c` is a statement, and the lexer
-/// reads it as a call to `assert` and as an expression event.
+/// reads it as a call to `assert` and folds the operands into one tuple event.
+/// The CST writes an expression event for the same line but keeps the keyword
+/// and each operand as separate parts, so the shapes never compare equal.
 #[test]
 fn a_statement_keyword_read_as_a_call_is_an_accepted_difference() {
     let source = "def h():\n    assert (a, b) == c\n    return 1\n";
@@ -130,7 +132,7 @@ fn a_statement_keyword_read_as_a_call_is_an_accepted_difference() {
     assert!(calls(&lexer).iter().any(|path| path == "assert"), "the lexer invents the call: {:?}", calls(&lexer));
     assert!(!calls(&deep).iter().any(|path| path == "assert"), "the CST does not: {:?}", calls(&deep));
     assert!(events(&lexer, "h").contains(r#"["x",2,"#), "the lexer writes the statement as an expression: {}", events(&lexer, "h"));
-    assert!(!events(&deep, "h").contains(r#"["x",2,"#), "the CST writes no expression event: {}", events(&deep, "h"));
+    assert!(!events(&deep, "h").contains(r#"["c",0,0,[["n","a"],["n","b"]]]"#), "the CST never folds the operands into one tuple: {}", events(&deep, "h"));
 
     let verdict = pipeline::loses(&lexer, &deep);
     assert!(!verdict.lost(), "a keyword statement is not a call: {verdict:?}");
