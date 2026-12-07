@@ -609,6 +609,23 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
+            // Swift multi-line `if`/`while`/`guard` conditions: a line break
+            // before `{`, `else`, `&&`, or `||` continues the header. Ended
+            // here, a mixed condition like `if a == b,\n let c = d\n{` became
+            // an assignment targeting `["b","c"]` instead of a control block.
+            if self.lang.tag == "SWIFT"
+                && matches!(
+                    self.word_at(&self.stmt, 0).as_deref(),
+                    Some("if" | "while" | "guard")
+                )
+                && (self.next_starts_with_brace(last.end as usize)
+                    || self.next_starts_with_word(last.end as usize, b"else")
+                    || self.next_line_start(last.end as usize).is_some_and(|at| {
+                        matches!(self.src.get(at..at + 2), Some(b"&&" | b"||"))
+                    }))
+            {
+                return;
+            }
             // `getRandomValues<` newline `T extends` newline `| Int8Array,`
             // newline `>(buffer: T): T;` is one member signature: the
             // type-parameter list spans the breaks and ends at its own `>`.
@@ -7594,6 +7611,20 @@ mod brace_context_tests {
         assert!(
             f.events.contains("[\"x\",7,"),
             "expected else-if header event on line 7: {}",
+            f.events
+        );
+    }
+
+    #[test]
+    fn swift_multiline_if_and_guard_conditions_stay_open() {
+        let swift_src = b"func f(a: Int, b: Int?) {\n    guard a == b,\n          let x = b\n    else {\n        return\n    }\n    if a == x,\n       let y = b\n    {\n        g(y)\n    }\n    if a == x,\n       let z = b,\n       a == z\n         && z > 0 {\n        g(z)\n    }\n}\n";
+        let swift_lang = crate::langs::by_content("swift", swift_src).unwrap();
+        let swift_facts = parse(swift_src, swift_lang);
+        let f = swift_facts.symbols.iter().find(|s| s.name == "f").expect("f");
+        assert_eq!(f.end_line, 18, "f frame broken: {:?}", f);
+        assert!(
+            !f.events.contains("[\"a\","),
+            "multi-line Swift condition misread as assignment: {}",
             f.events
         );
     }
