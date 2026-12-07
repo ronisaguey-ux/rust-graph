@@ -18615,18 +18615,55 @@ impl<'a> Walker<'a> {
                     let pre = code[..st].trim_end();
                     if k < cb.len() && cb[k] == b'(' && !pre.ends_with("function") && !pre.ends_with("function*") && !(pre.contains('<') && (code.contains("</") || code.contains("/>"))) {
                         let norm = raw_id.replace("?.", ".").trim_start_matches('@').to_string();
-                        if !matches!(norm.as_str(), "if"|"for"|"while"|"switch"|"catch"|"return"|"function"|"typeof"|"delete"|"void"|"new"|"await"|"yield") {
-                            let mut cands: Vec<String> = vec![norm.clone()];
-                            let segs: Vec<&str> = norm.split('.').collect();
-                            if segs.len() >= 2 {
-                                cands.push(format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]));
-                                cands.push(segs[segs.len() - 1].to_string());
-                            }
-                            if let Some(&si) = target_syms.last() {
-                                for cand in cands {
-                                    if !cand.is_empty() && si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
-                                        self.facts.symbols[si].calls.push(Call { path: cand, line: ln32 });
+                        // `async (req, res) => {}` and `keys as (keyof T)[]` are a parameter
+                        // list and a cast: neither names a call, and reading them as one put
+                        // `async` and `as` into the call table of every handler and cast.
+                        let arrow_params = norm == "async" && {
+                            let mut depth = 0i32;
+                            let mut j = k;
+                            let mut arrow = false;
+                            while j < cb.len() {
+                                match cb[j] {
+                                    b'(' => depth += 1,
+                                    b')' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            // `async (a) => {}` and `async (): Promise<T> => {}`
+                                            // are the two arrow heads: a return-type
+                                            // annotation may sit between the parameter list
+                                            // and the arrow.
+                                            let mut m = j + 1;
+                                            while m < cb.len() && matches!(cb[m], b' ' | b'\t' | b'\r' | b'\n') { m += 1; }
+                                            if m < cb.len() && cb[m] == b':' {
+                                                m += 1;
+                                                while m + 1 < cb.len() {
+                                                    if cb[m] == b'=' && cb[m + 1] == b'>' { break; }
+                                                    if matches!(cb[m], b'{' | b';' | b'\n' | b',' | b')') { break; }
+                                                    m += 1;
+                                                }
+                                            }
+                                            arrow = m + 1 < cb.len() && cb[m] == b'=' && cb[m + 1] == b'>';
+                                            break;
+                                        }
                                     }
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                            arrow
+                        };
+                        if !arrow_params && !matches!(norm.as_str(), "if"|"for"|"while"|"switch"|"catch"|"return"|"function"|"typeof"|"delete"|"void"|"new"|"await"|"yield"|"as") {
+                            // The source names one call: `req.nextUrl.searchParams.get`.
+                            // The shorter suffixes (`searchParams.get`, `get`) used to be
+                            // pushed here as extra candidates to help binding, and each one
+                            // was then a call in its own right: `store.get(k)` bound to an
+                            // unrelated imported `get` (a fabricated EXTRACTED edge) and
+                            // `redis.eval(...)` reached the sink table as a bare `eval`, which
+                            // is a CODE sink in every language. A call the source never writes
+                            // is worse than an unbound one.
+                            if let Some(&si) = target_syms.last() {
+                                if !norm.is_empty() && si < n_syms && existing_calls[si].insert((norm.clone(), ln32)) {
+                                    self.facts.symbols[si].calls.push(Call { path: norm, line: ln32 });
                                 }
                             }
                         }
