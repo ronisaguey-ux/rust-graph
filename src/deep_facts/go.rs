@@ -5460,11 +5460,10 @@ impl<'a> Walker<'a> {
                             if !line_calls.iter().any(|c| c == tok) {
                                 line_calls.push(tok.to_string());
                             }
-                            if let Some(last_seg) = tok.rsplit('.').next() {
-                                if last_seg != tok && !last_seg.is_empty() && !line_calls.iter().any(|c| c == last_seg) {
-                                    line_calls.push(last_seg.to_string());
-                                }
-                            }
+                            // `s->get(k)` is one call, `s.get`. Pushing its last segment
+                            // as well made `get` a call of its own, which bound to an
+                            // unrelated `get` in the tree and reached a sink table as a
+                            // bare name the source never writes.
                         }
                     }
                 } else {
