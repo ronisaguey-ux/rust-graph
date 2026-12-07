@@ -340,30 +340,29 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn java_declaration(&mut self, id: u32) {
         let children = self.children(id);
-        let Some(declarator) = children.iter().copied().find(|&child| self.kind(child) == "variable_declarator")
-        else {
+        let Some((decl_pos, declarator, equal)) = children.iter().copied().enumerate().find_map(|(pos, child)| {
+            if self.kind(child) != "variable_declarator" {
+                return None;
+            }
+            let eq = self.children(child).iter().position(|&part| self.kind(part) == "=")?;
+            Some((pos, child, eq))
+        }) else {
             return self.decl_statement(id);
         };
         let parts = self.children(declarator);
-        let Some(equal) = parts.iter().position(|&child| self.kind(child) == "=") else {
-            return self.decl_statement(id);
-        };
         if let Some(class) = parts.get(equal + 1).and_then(|&value| self.constructed_class(value)) {
             if let Some(target) = parts.first().and_then(|&name| self.decl_target(name)) {
                 self.facts.vars.push((target, class));
             }
         }
-        // `int low = from + 1, high = to;` is one statement to the one-pass
-        // reader, and its value is the tuple of the comma-separated pieces: the
-        // first initialiser, then every later declarator. Read from the first
-        // declarator alone, every later declarator vanished from the record —
-        // `high` and its `to` were simply gone, and `int a = 1, b = 2, c;` came
-        // back as the constant `0` (java: guava's QuantilesAlgorithm, 3 rows of
-        // this shape).
+        // `int low = from + 1, high = to;` and `int c, count = 0;` are each one
+        // statement to the one-pass reader: everything before the first `=` is
+        // the target list (`java_targets`), and the value is the tuple of the
+        // first initialiser followed by every later declarator.
         let mut values: Vec<u32> = parts[equal + 1..].to_vec();
         let mut later = false;
-        for child in children.iter().copied() {
-            if child != declarator && self.kind(child) == "variable_declarator" {
+        for child in children[decl_pos + 1..].iter().copied() {
+            if self.kind(child) == "variable_declarator" {
                 values.push(child);
                 later = true;
             }
