@@ -201,7 +201,9 @@ impl<'a> Walker<'a> {
             }
             "constant_declaration" => self.java_declaration(id),
             "expression_statement" => match self.expression_child(id) {
-                Some(child) if self.kind(child) == "assignment_expression" => self.java_assign(child),
+                Some(child) if self.kind(child) == "assignment_expression" => {
+                    let _ = self.java_assign(child);
+                }
                 // `this.validator = () -> adapter;`: `=` binds tighter than
                 // `->` in this grammar, so a statement-level lambda assignment
                 // is a lambda whose head is the assignment. Read as a lambda
@@ -630,7 +632,7 @@ impl<'a> Walker<'a> {
         parts.into_iter().filter_map(|part| part.into_iter().next_back()).collect()
     }
 
-    pub(crate) fn java_assign(&mut self, id: u32) {
+    pub(crate) fn java_assign(&mut self, id: u32) -> Vec<String> {
         let children = self.children(id);
         let split = children.iter().position(|&child| {
             self.node(child).first_child == NONE
@@ -640,7 +642,7 @@ impl<'a> Walker<'a> {
             let value = self.decl_value(id);
             let line = self.line(id);
             self.lexer_event(b'x', line, &[], &value, false);
-            return;
+            return if !value.is_empty() && value != "0" { vec![value] } else { Vec::new() };
         };
         let operator = self.text_string(children[at]);
         let targets: Vec<String> = children[..at]
@@ -671,6 +673,17 @@ impl<'a> Walker<'a> {
         if let Some((_, rest)) = split {
             self.lexer_event(b'x', line, &[], &rest, false);
         }
+        let mut out = Vec::new();
+        for target in &targets {
+            let mut n = "[\"n\",".to_string();
+            push_string(&mut n, target);
+            n.push(']');
+            out.push(n);
+        }
+        if !value.is_empty() && value != "0" {
+            out.push(value);
+        }
+        out
     }
 
     /// `target = params -> body`: one assignment whose value is the lambda.
@@ -782,35 +795,63 @@ impl<'a> Walker<'a> {
             // twice.
             if kind == "for_header" {
                 let fline = self.line(child);
-                let mut found_decl = false;
-                for fc in self.children(child) {
-                    if self.kind(fc) == "variable_declarator" {
-                        found_decl = true;
-                        let dch = self.children(fc);
-                        if let Some(eq) = dch.iter().position(|&n| self.kind(n) == "=") {
-                            if let Some(name) = dch[..eq].iter().rev().find_map(|&n| self.leaf_name(n)) {
-                                let rhs = dch[eq + 1..].iter().copied().find(|&n| !self.is_layout(n));
-                                let val = rhs.map(|n| self.form(n)).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".to_string());
-                                self.lexer_event(b'a', fline, &[name], &val, false);
-                            }
-                        }
-                    }
-                }
-                // `for (i = beg; i < end; i++)`: an init that assigns a variable
-                // declared before the loop is an assignment, and the lexer files
-                // it as one. Only a declarator was read, so every such loop lost
-                // its init (jdk PriorityQueue/PriorityBlockingQueue bulkRemove).
-                if !found_decl {
-                    for fc in self.children(child) {
+                let fchildren = self.children(child);
+                if let Some(semi) = fchildren.iter().position(|&n| self.kind(n) == ";") {
+                    // `for (Entry e = tab[i]; ...)` / `for (i = s.start; ...)`:
+                    // Java values live in `decl_value`/`java_assign`, not `form`,
+                    // which returned `0` for `field_access`, `method_invocation`,
+                    // and `array_access`. Walking the condition and update here
+                    // and continuing avoids evaluating init calls a second time.
+                    for &fc in &fchildren[..semi] {
                         match self.kind(fc) {
-                            ";" => break,
-                            "assignment_expression" => self.for_init(fc),
+                            "variable_declarator" => {
+                                let dch = self.children(fc);
+                                if let Some(eq) = dch.iter().position(|&n| self.kind(n) == "=") {
+                                    if let Some(name) = dch[..eq].iter().rev().find_map(|&n| self.leaf_name(n)) {
+                                        let val = self.decl_values(&dch[eq + 1..]);
+                                        self.lexer_event(b'a', fline, &[name.clone()], &val, false);
+                                        let mut n = "[\"n\",".to_string();
+                                        push_string(&mut n, &name);
+                                        n.push(']');
+                                        parts.push(n);
+                                        if !val.is_empty() && val != "0" {
+                                            parts.push(val);
+                                        }
+                                    } else {
+                                        let value = self.decl_value(fc);
+                                        if !value.is_empty() && value != "0" {
+                                            parts.push(value);
+                                        }
+                                    }
+                                } else {
+                                    let value = self.decl_value(fc);
+                                    if !value.is_empty() && value != "0" {
+                                        parts.push(value);
+                                    }
+                                }
+                            }
+                            "assignment_expression" => parts.extend(self.java_assign(fc)),
+                            _ if !self.is_layout(fc) => {
+                                let value = self.decl_value(fc);
+                                if !value.is_empty() && value != "0" {
+                                    parts.push(value);
+                                }
+                            }
                             _ => {}
                         }
                     }
+                    for &fc in &fchildren[semi + 1..] {
+                        if !self.is_layout(fc) {
+                            let value = self.decl_value(fc);
+                            if !value.is_empty() && value != "0" {
+                                parts.push(value);
+                            }
+                        }
+                    }
+                    continue;
                 }
-                if !found_decl && self.text(child).contains(&b':') {
-                    let non_layout: Vec<u32> = self.children(child).into_iter().filter(|&n| !self.is_layout(n)).collect();
+                if self.text(child).contains(&b':') {
+                    let non_layout: Vec<u32> = fchildren.into_iter().filter(|&n| !self.is_layout(n)).collect();
                     if non_layout.len() >= 2 {
                         let rhs = non_layout[non_layout.len() - 1];
                         let target_node = non_layout[non_layout.len() - 2];
