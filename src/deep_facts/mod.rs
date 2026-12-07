@@ -40055,7 +40055,9 @@ impl<'a> Walker<'a> {
             }
             "return_statement" => self.return_statement(id),
             "variable_declarator" if self.is_js() => self.declarator(id),
-            "assignment_expression" if self.is_js() => self.assignment_definition(id),
+            "assignment_expression" | "augmented_assignment_expression" if self.is_js() => {
+                self.assignment_definition(id)
+            }
             "public_field_definition" | "field_definition" | "property_signature" if self.is_js() => {
                 self.field(id)
             }

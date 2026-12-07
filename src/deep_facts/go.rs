@@ -2702,12 +2702,21 @@ impl<'a> Walker<'a> {
             return;
         };
         let Some(&value) = children.get(equal + 1) else { return };
-        // `const f = () => {}`: the binding is a definition, not a value, and
-        // the walk opens the symbol when it reaches the function node.
-        if self.kinds.definitions.iter().any(|def| def.kind == self.kind(value)) {
+        // `const f = () => {}`, `const f = function () {} as T`: the binding is
+        // a definition, not a value, and the walk opens the symbol when it
+        // reaches the function node.
+        let mut def_node = value;
+        while matches!(
+            self.kind(def_node),
+            "as_expression" | "satisfies_expression" | "parenthesized_expression"
+        ) {
+            let Some(inner) = self.expression_child(def_node) else { break };
+            def_node = inner;
+        }
+        if self.kinds.definitions.iter().any(|def| def.kind == self.kind(def_node)) {
             let names = self.pattern_names(name_node);
             if let Some(name) = names.into_iter().next() {
-                self.bound.push((value, name));
+                self.bound.push((def_node, name));
             }
             return;
         }
@@ -2757,10 +2766,20 @@ impl<'a> Walker<'a> {
     /// the `const f = () => {}` declarator above reads its own binding.
     pub(crate) fn assignment_definition(&mut self, id: u32) {
         let children = self.children(id);
-        let equal = children.iter().position(|&child| self.kind(child) == "=");
+        let equal = children
+            .iter()
+            .position(|&child| matches!(self.kind(child), "=" | "??=" | "||=" | "&&="));
         let Some(equal) = equal else { return };
         let Some(&value) = children.get(equal + 1) else { return };
-        if !self.kinds.definitions.iter().any(|def| def.kind == self.kind(value)) {
+        let mut def_node = value;
+        while matches!(
+            self.kind(def_node),
+            "as_expression" | "satisfies_expression" | "parenthesized_expression"
+        ) {
+            let Some(inner) = self.expression_child(def_node) else { break };
+            def_node = inner;
+        }
+        if !self.kinds.definitions.iter().any(|def| def.kind == self.kind(def_node)) {
             return;
         }
         let Some(&target) = children.first() else { return };
@@ -2777,7 +2796,7 @@ impl<'a> Walker<'a> {
                     && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
             });
         let Some(name) = property.or_else(|| self.last_name(target)) else { return };
-        self.bound.push((value, name));
+        self.bound.push((def_node, name));
     }
 
     /// A class field: `#store = new Map()` writes on the enclosing symbol, the
