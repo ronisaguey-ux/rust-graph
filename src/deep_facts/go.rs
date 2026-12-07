@@ -1264,6 +1264,7 @@ impl<'a> Walker<'a> {
                     self.kind(callee),
                     "parenthesized_expression"
                         | "parenthesized_type"
+                        | "type_assertion_expression"
                         | "pointer_type"
                         | "index_expression"
                         | "index_list_expression"
