@@ -1930,6 +1930,72 @@ impl<'a> Walker<'a> {
                 stack.push(child);
             }
         }
+        // Multi-line C struct member declarations (`uint8_t a:1,\n b:1;`,
+        // `zend_llist keys,\n allocations;`, `unsigned long long\n user, ...;`):
+        // the one-pass lexer reads the whole `;`-terminated member as one `x`
+        // event on its opening line, while the line-by-line walk above splits
+        // continuation declarators onto later lines. Fold all leaf names of
+        // each multi-line non-aggregate declaration onto its first line too.
+        if self.kind(body) == "struct_body" {
+            let children = self.children(body);
+            let mut idx = 0;
+            while idx < children.len() {
+                let child = children[idx];
+                let ck = self.kind(child);
+                if ck == "user_struct_declaration" {
+                    let start_line = self.line(child);
+                    if !macro_members.contains(&child)
+                        && !pointer_lines.contains(&start_line)
+                        && self.end_line(child) > start_line
+                        && !self.c_has_kind(child, "struct_body")
+                        && !self.c_has_kind(child, "enum_body")
+                    {
+                        let entry = by_line.entry(start_line).or_default();
+                        for name in self.c_words_of(child) {
+                            if !entry.iter().any(|existing| existing == &name) {
+                                entry.push(name);
+                            }
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if ck == "declaration_specifiers" {
+                    let start = idx;
+                    let start_line = self.line(child);
+                    let mut end = idx + 1;
+                    while end < children.len() && self.kind(children[end]) != ";" {
+                        end += 1;
+                    }
+                    let has_semi = end < children.len() && self.kind(children[end]) == ";";
+                    let last = if has_semi { children[end] } else { children[end - 1] };
+                    let has_nested = (start..end).any(|i| {
+                        self.c_has_kind(children[i], "struct_body")
+                            || self.c_has_kind(children[i], "enum_body")
+                    });
+                    if has_semi
+                        && !has_nested
+                        && !pointer_lines.contains(&start_line)
+                        && self.end_line(last) > start_line
+                    {
+                        let entry = by_line.entry(start_line).or_default();
+                        for i in start..end {
+                            if macro_members.contains(&children[i]) {
+                                continue;
+                            }
+                            for name in self.c_words_of(children[i]) {
+                                if !entry.iter().any(|existing| existing == &name) {
+                                    entry.push(name);
+                                }
+                            }
+                        }
+                    }
+                    idx = if has_semi { end + 1 } else { end };
+                    continue;
+                }
+                idx += 1;
+            }
+        }
         for (line, names) in by_line {
             if pointer_lines.contains(&line) {
                 continue;
@@ -2669,6 +2735,22 @@ mod designated_initializer_tests {
         // the call-to-field binding is recorded as a deficit in docs/unsolved.md.
         for name in ["LIST_HEAD", "syn_cache", "t_sc", "SLIST_HEAD", "packet_tags", "m_tag", "tags", "scsipi_periph", "chan_periphtab"] {
             assert!(events.contains(&format!("[\"n\",\"{name}\"]")), "missing {name}: {events}");
+        }
+    }
+
+    #[test]
+    fn a_multiline_struct_field_list_keeps_every_declarator_on_its_first_line() {
+        let source = "struct flags {\n\t__u64 disabled : 1,\n\t      inherit : 1,\n\t      pinned : 1;\n\tunsigned int openmin:1,\n\t             openmax:1;\n};\n";
+        let events = module_events(source);
+        let line2 = events.split("[\"x\",2,").nth(1).unwrap_or("");
+        let line2 = line2.split("[\"x\",3,").next().unwrap_or(line2);
+        for name in ["__u64", "disabled", "inherit", "pinned"] {
+            assert!(line2.contains(&format!("[\"n\",\"{name}\"]")), "line 2 missing {name}: {events}");
+        }
+        let line5 = events.split("[\"x\",5,").nth(1).unwrap_or("");
+        let line5 = line5.split("[\"x\",6,").next().unwrap_or(line5);
+        for name in ["openmin", "openmax"] {
+            assert!(line5.contains(&format!("[\"n\",\"{name}\"]")), "line 5 missing {name}: {events}");
         }
     }
 }
