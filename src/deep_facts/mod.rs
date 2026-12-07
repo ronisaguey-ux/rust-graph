@@ -50831,7 +50831,13 @@ impl<'a> Walker<'a> {
             if events.is_empty() { *events = ev.to_string(); }
             else { *events = format!("{ev},{events}"); }
         };
-        let extract_php_val = |txt: &str, recv: Option<&str>| -> String {
+        let slot_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.iter().position(|c| c.path == "<slot>").unwrap_or_else(|| {
+                sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
+                sym.calls.len() - 1
+            })
+        }).collect();
+        let extract_php_val = |txt: &str, recv: Option<&str>, sidx: usize| -> String {
             let mut parts: Vec<String> = Vec::new();
             let mut arg_nodes: Vec<String> = Vec::new();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -50876,10 +50882,10 @@ impl<'a> Walker<'a> {
                     let mut rs = String::new(); push_string(&mut rs, rv);
                     format!(r#"["n",{rs}]"#)
                 } else { "0".to_string() };
-                parts.push(format!(r#"["c",{r_json},[{args_j},0]]"#));
-                parts.push(format!(r#"["c",{r_json},[0,{args_j}]]"#));
-                parts.push(format!(r#"["c",{r_json},[{args_j}]]"#));
-                parts.push(format!(r#"["c",{r_json},[["t",[{args_j}]]]]"#));
+                parts.push(format!(r#"["c",{sidx},{r_json},[{args_j},0]]"#));
+                parts.push(format!(r#"["c",{sidx},{r_json},[0,{args_j}]]"#));
+                parts.push(format!(r#"["c",{sidx},{r_json},[{args_j}]]"#));
+                parts.push(format!(r#"["c",{sidx},{r_json},[["t",[{args_j}]]]]"#));
             }
             for _ in 0..4 { parts.push("0".to_string()); }
             format!(r#"["m",[{}]]"#, parts.join(","))
@@ -50920,10 +50926,10 @@ impl<'a> Walker<'a> {
                                     if nx.ends_with(");") || (!buf.contains("function (") && nx.ends_with(';')) { break; }
                                 }
                             }
-                            let val = extract_php_val(&buf, None);
                             let mut ts = String::new(); push_string(&mut ts, lhs);
-                            let ev = format!(r#"["a",{lno},[{ts}],{val}]"#);
                             for &si in &targets {
+                                let val = extract_php_val(&buf, None, slot_idx[si]);
+                                let ev = format!(r#"["a",{lno},[{ts}],{val}]"#);
                                 prepend_or_push(&mut self.facts.symbols[si].events, &ev);
                             }
                         }
@@ -50945,9 +50951,9 @@ impl<'a> Walker<'a> {
                         if nx.ends_with(';') { break; }
                     }
                 }
-                let val = extract_php_val(&buf, recv);
-                let ev = format!(r#"["x",{lno},{val}]"#);
                 for &si in &targets {
+                    let val = extract_php_val(&buf, recv, slot_idx[si]);
+                    let ev = format!(r#"["x",{lno},{val}]"#);
                     prepend_or_push(&mut self.facts.symbols[si].events, &ev);
                 }
             }
