@@ -943,6 +943,27 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The Java CST nests one `import_declaration` per dotted segment, so
+    /// `import java.util.List;` reaches `java_import` once per prefix and files
+    /// carry both `java.util` and `java.util.List`. One statement is one
+    /// import: keep the longest module on each line and drop its prefixes.
+    pub(crate) fn prune_java_import_prefixes(&mut self) {
+        let imports = std::mem::take(&mut self.facts.imports);
+        let mut kept: Vec<Import> = Vec::with_capacity(imports.len());
+        for row in imports.iter() {
+            let shadowed = imports.iter().any(|other| {
+                other.line == row.line
+                    && other.module.len() > row.module.len()
+                    && other.module.starts_with(&row.module)
+                    && other.module[row.module.len()..].starts_with('.')
+            });
+            if !shadowed {
+                kept.push(row.clone());
+            }
+        }
+        self.facts.imports = kept;
+    }
+
     pub(crate) fn java_import(&mut self, id: u32) {
         let line = self.line(id);
         let mut parts = Vec::new();

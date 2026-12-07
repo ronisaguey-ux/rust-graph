@@ -967,6 +967,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Java {
         walker.augment_java_r40();
         if lang == Lang::Java { walker.augment_java_r46(); }
+        walker.prune_java_import_prefixes();
     }
     if lang == Lang::CSharp {
         walker.augment_csharp_r41();
