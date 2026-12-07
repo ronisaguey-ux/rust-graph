@@ -1038,6 +1038,44 @@ impl<'a> Walker<'a> {
                 .find(|&child| !matches!(self.kind(child), "arguments" | "type_arguments" | "(" | ")"))
                 .unwrap_or(id)
         };
+        if !self.rust_block_method(id) && self.kind(callee) == "field_expression" {
+            if let Some(&object) = self.children(callee).first() {
+                if self.kind(object) == "macro_invocation" {
+                    let mut macro_name = None;
+                    let mut tt_form = None;
+                    for child in self.children(object) {
+                        match self.kind(child) {
+                            "identifier" | "scoped_identifier" => {
+                                let p = self.path_of(child);
+                                let mut text = "[\"n\",".to_string();
+                                push_string(&mut text, &p);
+                                text.push(']');
+                                macro_name = Some(text);
+                            }
+                            "token_tree" | "token_tree_bracket" | "token_tree_brace" => {
+                                tt_form = Some(self.form(child));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(macro_name) = macro_name {
+                        let name = self.member_name(callee);
+                        let line = self.rust_call_line(callee, id);
+                        let index = self.push_call(format!(".{name}"), line);
+                        let receiver = tt_form.unwrap_or_else(|| "0".to_string());
+                        let mut call = format!("[\"c\",{index},{receiver},");
+                        match children.iter().copied().find(|&child| self.kind(child) == "arguments") {
+                            Some(list) => call.push_str(&self.arguments(list)),
+                            None => call.push_str("[]"),
+                        }
+                        call.push(']');
+                        let out = format!("[\"m\",[{macro_name},{call}]]");
+                        self.call_texts.insert(id, out.clone());
+                        return out;
+                    }
+                }
+            }
+        }
         let (path, receiver) = if !self.rust_block_method(id) && callee == id {
             (String::new(), "0".to_string())
         } else {
