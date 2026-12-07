@@ -20483,6 +20483,7 @@ impl<'a> Walker<'a> {
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
         let mut per_line_tokens: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
+        let mut scanned_var_counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
         let mut in_block_comment = false;
 
         for (idx, raw_line) in lines.iter().enumerate() {
@@ -20667,24 +20668,42 @@ impl<'a> Walker<'a> {
             }
             per_line_tokens[ln] = toks;
 
-            // Simple `a.b = callee(...)` var binding
+            // `a.b = [new] callee(...)` and bare `var = [new] CapitalizedCallee(...)` var bindings
             if let Some(ep) = code.find('=') {
                 let prev = if ep > 0 { cb[ep - 1] } else { 0 };
                 let next = if ep + 1 < cb.len() { cb[ep + 1] } else { 0 };
-                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^') && next != b'=' {
                     let lhs = code[..ep].trim();
                     let rhs = code[ep + 1..].trim();
-                    if lhs.contains('.') && !lhs.contains(' ') && !lhs.contains('(') {
-                        if let Some(lp) = rhs.find('(') {
-                            let callee = rhs[..lp].trim().replace("::", ".").replace("->", ".");
-                            if !callee.is_empty() && is_id_start(callee.as_bytes()[0]) {
-                                let already = self.facts.vars.iter().any(|v| v.0 == lhs && v.1 == callee);
-                                if !already {
-                                    self.facts.vars.push((lhs.to_string(), callee));
-                                }
+                    let dotted_lhs = lhs.contains('.') && !lhs.contains(' ') && !lhs.contains('(');
+                    let bare_lhs = !lhs.is_empty()
+                        && is_id_start(lhs.as_bytes()[0])
+                        && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                    if dotted_lhs || bare_lhs {
+                        let rhs_body = rhs.strip_prefix("new ").map(str::trim_start).unwrap_or(rhs);
+                        if let Some(lp) = rhs_body.find('(') {
+                            let raw_callee = rhs_body[..lp].trim();
+                            let callee = raw_callee.replace("::", ".").replace("->", ".");
+                            let valid_callee = !callee.is_empty()
+                                && is_id_start(callee.as_bytes()[0])
+                                && callee.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
+                            if valid_callee && (dotted_lhs || callee.as_bytes()[0].is_ascii_uppercase()) {
+                                *scanned_var_counts.entry((lhs.to_string(), callee)).or_insert(0) += 1;
                             }
                         }
                     }
+                }
+            }
+        }
+        if !scanned_var_counts.is_empty() {
+            let mut existing_var_counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+            for pair in &self.facts.vars {
+                *existing_var_counts.entry(pair.clone()).or_insert(0) += 1;
+            }
+            for (pair, need) in scanned_var_counts {
+                let have = existing_var_counts.get(&pair).copied().unwrap_or(0);
+                for _ in have..need {
+                    self.facts.vars.push(pair.clone());
                 }
             }
         }
