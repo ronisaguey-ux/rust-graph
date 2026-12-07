@@ -947,15 +947,36 @@ impl<'a> Walker<'a> {
     /// `import java.util.List;` reaches `java_import` once per prefix and files
     /// carry both `java.util` and `java.util.List`. One statement is one
     /// import: keep the longest module on each line and drop its prefixes.
+    /// Java spells the receiver `this.` where every other reader spells `self.`,
+    /// and two readers can file the same call. Normalise first, then keep the
+    /// first row for each (path, line) — one call is one row.
+    pub(crate) fn normalize_java_calls(&mut self) {
+        for symbol in self.facts.symbols.iter_mut() {
+            for call in symbol.calls.iter_mut() {
+                if let Some(rest) = call.path.strip_prefix("this.") {
+                    call.path = format!("self.{rest}");
+                }
+            }
+            let mut seen: std::collections::HashSet<(String, u32)> =
+                std::collections::HashSet::with_capacity(symbol.calls.len());
+            symbol.calls.retain(|call| seen.insert((call.path.clone(), call.line)));
+        }
+    }
+
     pub(crate) fn prune_java_import_prefixes(&mut self) {
         let imports = std::mem::take(&mut self.facts.imports);
         let mut kept: Vec<Import> = Vec::with_capacity(imports.len());
         for row in imports.iter() {
             let shadowed = imports.iter().any(|other| {
-                other.line == row.line
-                    && other.module.len() > row.module.len()
-                    && other.module.starts_with(&row.module)
-                    && other.module[row.module.len()..].starts_with('.')
+                if other.line != row.line || other.module.len() <= row.module.len() {
+                    return false;
+                }
+                let deeper = other.module.starts_with(&row.module)
+                    && other.module[row.module.len()..].starts_with('.');
+                let named = !row.name.is_empty()
+                    && other.module.len() == row.module.len() + row.name.len() + 1
+                    && other.module[row.module.len()..] == format!(".{}", row.name);
+                deeper || named
             });
             if !shadowed {
                 kept.push(row.clone());
