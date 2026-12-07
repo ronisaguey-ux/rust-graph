@@ -949,7 +949,8 @@ impl<'a> Walker<'a> {
     /// import: keep the longest module on each line and drop its prefixes.
     /// Java spells the receiver `this.` where every other reader spells `self.`,
     /// and two readers can file the same call. Normalise first, then keep the
-    /// first row for each (path, line) — one call is one row.
+    /// first row for each (path, line) — one call is one row — and remap every
+    /// `["c", idx, ...]` reference in `symbol.events` so indices stay valid.
     pub(crate) fn normalize_java_calls(&mut self) {
         for symbol in self.facts.symbols.iter_mut() {
             for call in symbol.calls.iter_mut() {
@@ -957,9 +958,27 @@ impl<'a> Walker<'a> {
                     call.path = format!("self.{rest}");
                 }
             }
-            let mut seen: std::collections::HashSet<(String, u32)> =
-                std::collections::HashSet::with_capacity(symbol.calls.len());
-            symbol.calls.retain(|call| seen.insert((call.path.clone(), call.line)));
+            let old_len = symbol.calls.len();
+            let mut seen: std::collections::HashMap<(String, u32), usize> =
+                std::collections::HashMap::with_capacity(old_len);
+            let mut remap: Vec<usize> = Vec::with_capacity(old_len);
+            let mut kept: Vec<Call> = Vec::with_capacity(old_len);
+            for call in symbol.calls.drain(..) {
+                let key = (call.path.clone(), call.line);
+                if let Some(&first) = seen.get(&key) {
+                    remap.push(first);
+                } else {
+                    let next = kept.len();
+                    seen.insert(key, next);
+                    remap.push(next);
+                    kept.push(call);
+                }
+            }
+            let dropped = kept.len() != old_len;
+            symbol.calls = kept;
+            if dropped && !symbol.events.is_empty() {
+                symbol.events = remap_event_call_indices(&symbol.events, &remap);
+            }
         }
     }
 
@@ -1015,4 +1034,51 @@ impl<'a> Walker<'a> {
             self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
         }
     }
+}
+
+fn remap_event_call_indices(events: &str, remap: &[usize]) -> String {
+    use std::fmt::Write;
+    let bytes = events.as_bytes();
+    let mut out = String::with_capacity(events.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'[' && bytes[i..].starts_with(b"[\"c\",") {
+            let num_start = i + 5;
+            let mut num_end = num_start;
+            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                num_end += 1;
+            }
+            if num_end > num_start && bytes.get(num_end) == Some(&b',') {
+                if let Ok(old_idx) = events[num_start..num_end].parse::<usize>() {
+                    if let Some(&new_idx) = remap.get(old_idx) {
+                        if new_idx != old_idx {
+                            out.push_str(&events[last..num_start]);
+                            let _ = write!(out, "{new_idx}");
+                            last = num_end;
+                        }
+                    }
+                }
+                i = num_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&events[last..]);
+    out
 }
