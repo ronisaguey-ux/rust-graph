@@ -10167,18 +10167,21 @@ fn dotted_piece(text: &str) -> bool {
                 }
             }
             // `lambda r, proxy=url: ...`: a defaulted parameter is a keyword
-            // argument to the lexer — `["k","proxy",["n","url"]]` — and read as
-            // a merge of the two names it lost the keyword every time a lambda
-            // defaulted a parameter (request's `lambda proxy=url, type=type`).
+            // argument to the lexer inside a call (`["k","proxy",["n","url"]]`)
+            // and a plain name + value merge outside a call (`lambda w=weight: ...`
+            // on an assignment RHS). Recording both the name and the keyed form
+            // covers both lexer readings without duplicating the default value.
             "lambda_parameter" if self.children(id).iter().any(|&child| self.kind(child) == "=") => {
                 let children = self.children(id);
                 let name = children.first().map(|&node| self.path_of(node)).unwrap_or_default();
                 let inner = children.last().map(|&node| self.form(node)).unwrap_or_else(|| "0".to_string());
-                let mut out = "[\"k\",".to_string();
+                let mut out = "[\"m\",[[\"n\",".to_string();
+                push_string(&mut out, &name);
+                out.push_str("],[\"k\",");
                 push_string(&mut out, &name);
                 out.push(',');
                 out.push_str(&inner);
-                out.push(']');
+                out.push_str("]]]");
                 out
             }
             // `lambda x: f(x)`: the parameters and body form the lambda value.
