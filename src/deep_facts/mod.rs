@@ -32245,6 +32245,9 @@ impl<'a> Walker<'a> {
         {
             return false;
         }
+        if self.facts.tag == "PHP" && self.kind(id) == "variable_name" {
+            return false;
+        }
         let text = self.text(id);
         if text.is_empty() {
             return true;
