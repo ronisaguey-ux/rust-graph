@@ -4442,7 +4442,15 @@ impl<'a> Parser<'a> {
         } else {
             rest
         };
-        let strings: Vec<&Token> = rest.iter().filter(|token| token.kind == Kind::Str).collect();
+        // In Perl, `use vars qw(...)` and `use Foo 'sym'` name a bareword
+        // module followed by string/qw import arguments — only `require 'file'`
+        // (starting with a string) imports a quoted path.
+        let perl_bareword = self.lang.tag == "PL" && rest.first().is_some_and(|t| t.kind == Kind::Ident);
+        let strings: Vec<&Token> = if perl_bareword {
+            Vec::new()
+        } else {
+            rest.iter().filter(|token| token.kind == Kind::Str).collect()
+        };
         if !strings.is_empty() {
             for (index, token) in rest.iter().enumerate() {
                 if token.kind != Kind::Str {
@@ -4509,6 +4517,12 @@ impl<'a> Parser<'a> {
                 Kind::Ident
                     if self.lang.tag == "HS" && self.text(token) == "hiding" =>
                 {
+                    break;
+                }
+                // Perl `require DBI unless $is_dbi;`: a bareword module name is
+                // `Ident (:: Ident)*`; a following identifier without `::` starts
+                // a statement modifier or argument list, not part of the name.
+                Kind::Ident if self.lang.tag == "PL" && !module.is_empty() && !module.ends_with('.') => {
                     break;
                 }
                 Kind::Ident => module.push_str(&self.text(token)),
@@ -7703,6 +7717,33 @@ mod brace_context_tests {
             !top.events.contains("[\"a\",1,[\"x\"]"),
             "macro line swallowed assignment: {}",
             top.events
+        );
+    }
+
+    #[test]
+    fn perl_bareword_use_and_require_stop_before_qw_and_modifiers() {
+        let pl_src = b"use vars qw(\n  $a\n  $b\n);\nrequire DBI unless $is_dbi;\nrequire 'meta_notation.pm';\n";
+        let pl_lang = crate::langs::by_content("pl", pl_src).unwrap();
+        let pl_facts = parse(pl_src, pl_lang);
+        assert!(
+            pl_facts.imports.iter().any(|im| im.module == "vars" && im.alias == "vars"),
+            "missing vars import: {:?}",
+            pl_facts.imports
+        );
+        assert!(
+            !pl_facts.imports.iter().any(|im| im.module.contains("qw(")),
+            "qw() misread as module: {:?}",
+            pl_facts.imports
+        );
+        assert!(
+            pl_facts.imports.iter().any(|im| im.module == "DBI" && im.alias == "DBI"),
+            "DBI unless misread: {:?}",
+            pl_facts.imports
+        );
+        assert!(
+            pl_facts.imports.iter().any(|im| im.module == "meta_notation.pm"),
+            "quoted require lost: {:?}",
+            pl_facts.imports
         );
     }
 }
