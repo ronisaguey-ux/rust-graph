@@ -2,7 +2,7 @@
 //! to what the tree implies, and stops at a tie: an ambiguous name is reported
 //! as unresolved rather than guessed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION};
@@ -405,29 +405,107 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if depth >= MAX_FOLLOW {
             return None;
         }
-        let imports = self.source.imports_of(file);
-        if imports.is_empty() {
-            return None;
-        }
-        let path = names.iter().fold(0, |path: u64, name| path.rotate_left(7) ^ hash(name));
-        let key = (file, path, names.len() as u64);
-        if self.dead_paths.covers(key, depth) {
-            return None;
-        }
-        for import in imports.iter().filter(|import| import.alias == first && import.kind != IMPORT_STAR) {
-            if let Some(found) = self.through(import, rest, file, depth + 1) {
-                return Some(found);
+        let mut queue = VecDeque::new();
+        queue.push_back((file, names.iter().map(|s| (*s).to_string()).collect(), depth));
+        self.search_imports(queue)
+    }
+
+    /// Breadth-first search across import and star-reexport edges up to `MAX_FOLLOW`.
+    /// Because states are popped in non-decreasing depth order, the first visit to
+    /// any `(file, path)` is guaranteed to be at its shortest depth, breaking dense
+    /// `IMPORT_STAR` cycles in O(V + E) instead of `branches^MAX_FOLLOW`.
+    fn search_imports(&mut self, mut queue: VecDeque<(u32, Vec<String>, usize)>) -> Option<(Row, bool)> {
+        let mut visited: HashSet<(u32, u64, u64)> = HashSet::new();
+        let mut dead: Vec<((u32, u64, u64), usize)> = Vec::new();
+        while let Some((file, names, depth)) = queue.pop_front() {
+            let Some((first, rest)) = names.split_first() else { continue };
+            let path = names.iter().fold(0, |acc: u64, name| acc.rotate_left(7) ^ hash(name));
+            let key = (file, path, names.len() as u64);
+            if !visited.insert(key) {
+                continue;
             }
-        }
-        for import in imports.iter().filter(|import| import.kind == IMPORT_STAR) {
-            if let Some(target) = self.module_file(&import.module, file) {
-                if let Some(found) = self.in_file(target, names, depth + 1) {
-                    return Some(found);
+            if let Some(row) = self.index.top_level(file, hash(first)) {
+                if row.kind == KIND_CLASS {
+                    if let Some(method) = rest.first() {
+                        if let Some(found) = self.method(file, first, method, depth) {
+                            return Some((found, false));
+                        }
+                        continue;
+                    }
+                    return Some(self.construct(row, file, first));
+                }
+                if rest.is_empty() {
+                    return Some((row, false));
+                }
+                continue;
+            }
+            if depth >= MAX_FOLLOW || self.dead_paths.covers(key, depth) {
+                continue;
+            }
+            dead.push((key, depth));
+            let imports = self.source.imports_of(file);
+            if imports.is_empty() {
+                continue;
+            }
+            for import in imports.iter().filter(|import| import.alias == *first && import.kind != IMPORT_STAR) {
+                self.enqueue_through(import, rest, file, depth + 1, &mut queue);
+            }
+            for import in imports.iter().filter(|import| import.kind == IMPORT_STAR) {
+                if let Some(target) = self.module_file(&import.module, file) {
+                    queue.push_back((target, names.clone(), depth + 1));
                 }
             }
         }
-        self.dead_paths.record(key, depth);
+        for (key, depth) in dead {
+            self.dead_paths.record(key, depth);
+        }
         None
+    }
+
+    fn enqueue_through(
+        &self,
+        import: &Import,
+        rest: &[String],
+        from: u32,
+        depth: usize,
+        queue: &mut VecDeque<(u32, Vec<String>, usize)>,
+    ) {
+        let mut names: Vec<String> = Vec::with_capacity(rest.len() + 1);
+        if !import.name.is_empty() {
+            names.push(import.name.clone());
+        }
+        names.extend(rest.iter().cloned());
+        if let Some(target) = self.module_file(&import.module, from) {
+            queue.push_back((target, names.clone(), depth));
+        }
+        // `from app import dangerous` and `use a::b::helper` may name a module.
+        let joiner = if import.module.contains('/') { "/" } else { "." };
+        let mut module = import.module.clone();
+        let mut at = 0;
+        while at < names.len() {
+            if !module.is_empty() && !module.ends_with('.') {
+                module.push_str(joiner);
+            }
+            module.push_str(&names[at]);
+            at += 1;
+            if let Some(target) = self.module_file(&module, from) {
+                queue.push_back((target, names[at..].to_vec(), depth));
+            }
+        }
+        // `use a::b::helper`: the last part of the path is the member.
+        if import.name.is_empty() {
+            if let Some((prefix, last)) = import.module.rsplit_once(['.', ':']) {
+                let prefix = prefix.trim_end_matches(':');
+                if !prefix.is_empty() {
+                    if let Some(target) = self.module_file(prefix, from) {
+                        let mut path = Vec::with_capacity(rest.len() + 1);
+                        path.push(last.to_string());
+                        path.extend(rest.iter().cloned());
+                        queue.push_back((target, path, depth));
+                    }
+                }
+            }
+        }
     }
 
     fn construct(&self, class: Row, file: u32, name: &str) -> (Row, bool) {
@@ -480,46 +558,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
 
     /// Follow one import, with `rest` the path still to apply after it.
     fn through(&mut self, import: &Import, rest: &[&str], from: u32, depth: usize) -> Option<(Row, bool)> {
-        let mut names: Vec<&str> = Vec::with_capacity(rest.len() + 1);
-        if !import.name.is_empty() {
-            names.push(&import.name);
-        }
-        names.extend_from_slice(rest);
-        if let Some(target) = self.module_file(&import.module, from) {
-            if let Some(found) = self.in_file(target, &names, depth) {
-                return Some(found);
-            }
-        }
-        // `from app import dangerous` and `use a::b::helper` may name a module.
-        let joiner = if import.module.contains('/') { "/" } else { "." };
-        let mut module = import.module.clone();
-        let mut at = 0;
-        while at < names.len() {
-            if !module.is_empty() && !module.ends_with('.') {
-                module.push_str(joiner);
-            }
-            module.push_str(names[at]);
-            at += 1;
-            if let Some(target) = self.module_file(&module, from) {
-                if let Some(found) = self.in_file(target, &names[at..], depth) {
-                    return Some(found);
-                }
-            }
-        }
-        // `use a::b::helper`: the last part of the path is the member.
-        if import.name.is_empty() {
-            if let Some((prefix, last)) = import.module.rsplit_once(['.', ':']) {
-                let prefix = prefix.trim_end_matches(':');
-                if !prefix.is_empty() {
-                    if let Some(target) = self.module_file(prefix, from) {
-                        let mut path = vec![last];
-                        path.extend_from_slice(rest);
-                        return self.in_file(target, &path, depth);
-                    }
-                }
-            }
-        }
-        None
+        let rest_owned: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
+        let mut queue = VecDeque::new();
+        self.enqueue_through(import, &rest_owned, from, depth, &mut queue);
+        self.search_imports(queue)
     }
 
     fn typed_method(&mut self, file: u32, facts: &Facts, var: &str, name: &str) -> Option<(Row, &'static str)> {
