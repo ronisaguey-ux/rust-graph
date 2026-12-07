@@ -452,10 +452,33 @@ impl<'a> Parser<'a> {
         self.src.get(at) == Some(&b'{')
     }
 
-    /// Whether the next line begins with an identifier or keyword: a declaration
-    /// or a label, never the continuation of an expression.
+    /// Whether the next non-directive line begins with an identifier or keyword:
+    /// a declaration or a label, never the continuation of an expression.
+    /// Preprocessor directives (`#endif`, `#define`, `#ifdef`) between a
+    /// semicolon-less macro call (`__MINGW_TYPEDEF_AW(T)`) and the next
+    /// declaration are transparent to the statement boundary.
     fn next_starts_with_name(&self, end: usize) -> bool {
-        let Some(at) = self.next_line_start(end) else { return false };
+        let Some(mut at) = self.next_line_start(end) else { return false };
+        while self.src.get(at) == Some(&b'#') {
+            loop {
+                while at < self.src.len() && self.src[at] != b'\n' {
+                    at += 1;
+                }
+                let mut back = at;
+                while back > 0 && self.src[back - 1] == b'\r' {
+                    back -= 1;
+                }
+                if back > 0 && self.src[back - 1] == b'\\' && at < self.src.len() {
+                    at += 1;
+                    continue;
+                }
+                break;
+            }
+            match self.next_line_start(at) {
+                Some(next) => at = next,
+                None => return false,
+            }
+        }
         self.src.get(at).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
     }
 
@@ -7662,6 +7685,24 @@ mod brace_context_tests {
             ts_facts.vars.iter().any(|(t, c)| t == ".emissiveColor" && c == "Color3"),
             "unexpected vars: {:?}",
             ts_facts.vars
+        );
+    }
+
+    #[test]
+    fn c_macro_call_flushes_across_preprocessor_directives() {
+        let c_src = b"__MINGW_TYPEDEF_AW(DESKTOPENUMPROC)\n#endif\n#define X \\\n  1\nstatic int x = 1;\n";
+        let c_lang = crate::langs::by_content("c", c_src).unwrap();
+        let c_facts = parse(c_src, c_lang);
+        let top = &c_facts.symbols[0];
+        assert!(
+            top.events.contains("[\"a\",5,[\"x\"],0,0]"),
+            "assignment stamped on macro line instead of line 5: {}",
+            top.events
+        );
+        assert!(
+            !top.events.contains("[\"a\",1,[\"x\"]"),
+            "macro line swallowed assignment: {}",
+            top.events
         );
     }
 }
