@@ -3061,7 +3061,14 @@ impl<'a> Parser<'a> {
     /// After a closed branch: an arm word reopens it, anything else ends it.
     fn settle_branch(&mut self, next: Option<&Token>) {
         let arm_word = next.filter(|token| token.kind == Kind::Ident).map(|token| self.text(token));
-        let is_arm = arm_word.as_deref().is_some_and(|w| ARMS.contains(&w));
+        // In Scala, `match` is postfix (`x match {`) and partial functions are
+        // plain `{ case ... => }` blocks, so `case` never continues a closed
+        // `Control` frame (`if`/`else`/`while`/`for`/`try`). Treating `case` as
+        // an arm of a closed `else { ... }` block re-armed that `Control` frame
+        // and swallowed the enclosing `match`/`def` closing `}`.
+        let is_arm = arm_word.as_deref().is_some_and(|w| {
+            ARMS.contains(&w) && !(self.lang.tag == "SCALA" && w == "case")
+        });
         let is_switch_arm = matches!(arm_word.as_deref(), Some("case" | "when"));
         // An arm continues the branch it names, and that branch is the one that
         // opened at or outside the arm's column. A closed `if` sitting deeper
@@ -7627,5 +7634,15 @@ mod brace_context_tests {
             "multi-line Swift condition misread as assignment: {}",
             f.events
         );
+    }
+
+    #[test]
+    fn scala_case_after_else_block_closes_control_frame() {
+        let scala_src = b"object O {\n  def f(x: Any): Int = x match {\n    case 1 =>\n      if (true) 1\n      else {\n        2\n      }\n    case _ => 3\n  }\n  def after(): Int = 4\n}\n";
+        let scala_lang = crate::langs::by_content("scala", scala_src).unwrap();
+        let scala_facts = parse(scala_src, scala_lang);
+        let f = scala_facts.symbols.iter().find(|s| s.name == "f").expect("f");
+        assert_eq!(f.end_line, 9, "f swallowed outer brace: {:?}", f);
+        assert!(scala_facts.symbols.iter().any(|s| s.name == "after" && s.line == 10));
     }
 }
