@@ -7192,12 +7192,15 @@ impl<'a> Parser<'a> {
             let token = &inner[i];
             if token.kind == Kind::Ident || self.is_join(token) {
                 i += 1;
-            } else if self.is_op(token, b"<") && matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX") {
+            } else if i > 0 && self.is_op(token, b"<") && matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX") {
                 // `(x as Record<string, unknown>).window`: a TypeScript type
                 // argument list is one nested unit, and its commas separate
                 // type arguments rather than paths. Read as a comparison the
                 // group was rejected and the receiver's own name was lost, so
-                // the target was the member alone (`.window`).
+                // the target was the member alone (`.window`). A leading `<`
+                // (`(<any>child.bone)._parent`) is an angle-bracket type
+                // assertion, not a type argument list; stepping into it pasted
+                // the cast type into the path (`.any.child.bone._parent`).
                 let mut depth = 0usize;
                 while i < inner.len() {
                     if self.is_op(&inner[i], b"<") {
@@ -7644,5 +7647,21 @@ mod brace_context_tests {
         let f = scala_facts.symbols.iter().find(|s| s.name == "f").expect("f");
         assert_eq!(f.end_line, 9, "f swallowed outer brace: {:?}", f);
         assert!(scala_facts.symbols.iter().any(|s| s.name == "after" && s.line == 10));
+    }
+
+    #[test]
+    fn typescript_angle_bracket_assertion_target_does_not_paste_type() {
+        let ts_src = b"function f(child: any, mat: any) {\n  (<any>child.bone)._parent = 1;\n  (<StandardMaterial>mat).emissiveColor = new Color3(1, 1, 1);\n  (child as Record<string, unknown>).window = 2;\n}\n";
+        let ts_lang = crate::langs::by_content("ts", ts_src).unwrap();
+        let ts_facts = parse(ts_src, ts_lang);
+        let f = ts_facts.symbols.iter().find(|s| s.name == "f").expect("f");
+        assert!(f.events.contains("[\"._parent\"]"), "bad target for <any> cast: {}", f.events);
+        assert!(!f.events.contains(".any."), "leaked cast type into target: {}", f.events);
+        assert!(f.events.contains("[\"child.window\"]"), "broke as Record<K, V> receiver: {}", f.events);
+        assert!(
+            ts_facts.vars.iter().any(|(t, c)| t == ".emissiveColor" && c == "Color3"),
+            "unexpected vars: {:?}",
+            ts_facts.vars
+        );
     }
 }
