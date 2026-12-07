@@ -9518,33 +9518,160 @@ impl<'a> Walker<'a> {
                     }
                 }
 
-                // K2. Kotlin property getter/setter `get() = expr` / `set(v) = expr` (emitted to symbol 0 + owner).
+                // K2. Kotlin property getter/setter `get() = expr` / `set(v) = expr` (multi-line, emitted to symbol 0 + owner).
                 if trimmed.starts_with(b"get()") || trimmed.starts_with(b"set(") {
+                    let abs_start = line_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize);
+                    let scan_lim = (abs_start + 3000).min(n);
+                    let slot0 = self.facts.symbols.get_mut(0).map(|sym| {
+                        sym.calls.iter().position(|c| c.path == "<slot>").unwrap_or_else(|| {
+                            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
+                            sym.calls.len() - 1
+                        })
+                    }).unwrap_or(0);
                     let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    let mut push_part = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, s: String, dedup: bool| {
+                        if !dedup || seen.insert(s.clone()) {
+                            parts.push(s);
+                        }
+                    };
+                    let mut push_name = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, nm: &str| {
+                        let nm = nm.trim_matches('.');
+                        if nm.is_empty() { return; }
+                        let mut atom = String::from("[\"n\",");
+                        push_string(&mut atom, nm);
+                        atom.push(']');
+                        if seen.insert(atom.clone()) { parts.push(atom); }
+                    };
+                    let mut rk = abs_start;
+                    let mut pd = 0i32;
+                    let mut bd = 0i32;
+                    let mut sd = 0i32;
                     let mut instr = false;
-                    while rk < trimmed.len() {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "when" | "while" | "for" | "in" | "is" | "as" | "true" | "false" | "null" | "return" | "throw" | "try" | "catch") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(0) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
+                    let mut in_bc = false;
+                    let mut n_calls = 0usize;
+                    let mut n_zeros = 0usize;
+                    let mut prev_chain = String::new();
+                    let mut after_dot = false;
+                    while rk < scan_lim {
+                        let ch = src[rk];
+                        if in_bc {
+                            if ch == b'*' && rk + 1 < scan_lim && src[rk + 1] == b'/' { in_bc = false; rk += 2; }
+                            else { rk += 1; }
                             continue;
                         }
+                        if instr {
+                            if ch == b'\\' && rk + 1 < scan_lim { rk += 2; continue; }
+                            if ch == b'"' { instr = false; if n_zeros < 8 { push_part(&mut parts, &mut seen, "0".to_string(), false); n_zeros += 1; } }
+                            rk += 1;
+                            continue;
+                        }
+                        if ch == b'/' && rk + 1 < scan_lim && src[rk + 1] == b'/' {
+                            while rk < scan_lim && src[rk] != b'\n' { rk += 1; }
+                            continue;
+                        }
+                        if ch == b'/' && rk + 1 < scan_lim && src[rk + 1] == b'*' {
+                            in_bc = true; rk += 2; continue;
+                        }
+                        if ch == b'"' { instr = true; rk += 1; continue; }
+                        if ch == b'\n' {
+                            if pd <= 0 && bd <= 0 && sd <= 0 {
+                                let mut la = rk + 1;
+                                while la < scan_lim && matches!(src[la], b' ' | b'\t' | b'\r') { la += 1; }
+                                let cont_dot = la < scan_lim
+                                    && (src[la] == b'.' || (src[la] == b'?' && la + 1 < scan_lim && src[la + 1] == b'.'));
+                                if !cont_dot { break; }
+                            }
+                            rk += 1;
+                            continue;
+                        }
+                        match ch {
+                            b'(' => { pd += 1; after_dot = false; rk += 1; continue; }
+                            b')' => { pd = (pd - 1).max(0); after_dot = false; rk += 1; continue; }
+                            b'{' => { bd += 1; after_dot = false; rk += 1; continue; }
+                            b'}' => { bd = (bd - 1).max(0); after_dot = false; rk += 1; continue; }
+                            b'[' => { sd += 1; after_dot = false; rk += 1; continue; }
+                            b']' => { sd = (sd - 1).max(0); after_dot = false; rk += 1; continue; }
+                            b'.' => { after_dot = true; rk += 1; continue; }
+                            b'?' if rk + 1 < scan_lim && src[rk + 1] == b'.' => { after_dot = true; rk += 2; continue; }
+                            b' ' | b'\t' | b'\r' => { rk += 1; continue; }
+                            _ => {}
+                        }
+                        if ch.is_ascii_digit() {
+                            while rk < scan_lim && (src[rk].is_ascii_alphanumeric() || src[rk] == b'_') { rk += 1; }
+                            if n_zeros < 8 { push_part(&mut parts, &mut seen, "0".to_string(), false); n_zeros += 1; }
+                            after_dot = false;
+                            prev_chain.clear();
+                            continue;
+                        }
+                        if ch.is_ascii_alphabetic() || ch == b'_' {
+                            let mut chain = String::new();
+                            loop {
+                                let r0 = rk;
+                                while rk < scan_lim && (src[rk].is_ascii_alphanumeric() || src[rk] == b'_') { rk += 1; }
+                                if !chain.is_empty() { chain.push('.'); }
+                                chain.push_str(&String::from_utf8_lossy(&src[r0..rk]));
+                                if rk + 1 < scan_lim && src[rk] == b':' && src[rk + 1] == b':' {
+                                    rk += 2;
+                                    if rk < scan_lim && (src[rk].is_ascii_alphabetic() || src[rk] == b'_') { continue; }
+                                } else if rk + 1 < scan_lim && src[rk] == b'?' && src[rk + 1] == b'.' {
+                                    rk += 2;
+                                    if rk < scan_lim && (src[rk].is_ascii_alphabetic() || src[rk] == b'_') { continue; }
+                                } else if rk < scan_lim && src[rk] == b'.' {
+                                    rk += 1;
+                                    if rk < scan_lim && (src[rk].is_ascii_alphabetic() || src[rk] == b'_') { continue; }
+                                }
+                                break;
+                            }
+                            let full = if after_dot && !prev_chain.is_empty() {
+                                format!("{prev_chain}.{chain}")
+                            } else {
+                                chain.clone()
+                            };
+                            let mut norm = full.clone();
+                            if norm == "this" {
+                                norm = "self".to_string();
+                            } else if let Some(rest) = norm.strip_prefix("this.") {
+                                norm = format!("self.{rest}");
+                            }
+                            // Check if this is a named argument `key =` inside `(...)`
+                            let mut la = rk;
+                            while la < scan_lim && matches!(src[la], b' ' | b'\t') { la += 1; }
+                            let is_named_arg = pd > 0
+                                && !chain.contains('.')
+                                && la < scan_lim && src[la] == b'='
+                                && (la + 1 >= scan_lim || !matches!(src[la + 1], b'=' | b'>'));
+                            if is_named_arg {
+                                let mut ka = String::from("[\"k\",");
+                                push_string(&mut ka, &chain);
+                                ka.push_str(",0]");
+                                push_part(&mut parts, &mut seen, ka, true);
+                            }
+                            let is_call = la < scan_lim && src[la] == b'(';
+                            if is_call && n_calls < 24 {
+                                let recv = norm.rsplit_once('.').map(|(r, _)| {
+                                    let mut ra = String::from("[\"n\",");
+                                    push_string(&mut ra, r);
+                                    ra.push(']');
+                                    ra
+                                }).unwrap_or_else(|| "0".to_string());
+                                push_part(&mut parts, &mut seen, format!("[\"c\",{slot0},{recv},[0]]"), false);
+                                n_calls += 1;
+                            }
+                            push_name(&mut parts, &mut seen, &chain);
+                            push_name(&mut parts, &mut seen, &full);
+                            push_name(&mut parts, &mut seen, &norm);
+                            if norm.contains('.') {
+                                for seg in norm.split('.') {
+                                    push_name(&mut parts, &mut seen, seg);
+                                }
+                            }
+                            prev_chain = norm;
+                            after_dot = false;
+                            continue;
+                        }
+                        after_dot = false;
+                        prev_chain.clear();
                         rk += 1;
                     }
                     if !parts.is_empty() {
