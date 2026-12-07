@@ -880,13 +880,16 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the statement being read is a Go control header, whose clauses
-    /// a `;` separates: `for i := 0; i < n; i++ {`, `if err := f(); err != nil {`.
+    /// a `;` separates: `for i := 0; i < n; i++ {`, `if err := f(); err != nil {`,
+    /// `else if err := f(); err != nil {`.
     fn go_header_open(&self) -> bool {
         self.lang.tag == "GO"
-            && self
+            && (self
                 .word_at(&self.stmt, 0)
                 .as_deref()
                 .is_some_and(|word| matches!(word, "for" | "if" | "switch" | "select"))
+                || (self.word_at(&self.stmt, 0).as_deref() == Some("else")
+                    && self.word_at(&self.stmt, 1).as_deref() == Some("if")))
     }
 
     fn on_op(&mut self, token: Token) {
@@ -1789,12 +1792,7 @@ impl<'a> Parser<'a> {
         {
             return false;
         }
-        if self.lang.tag == "GO"
-            && self
-                .word_at(&self.stmt, 0)
-                .as_deref()
-                .is_some_and(|word| matches!(word, "for" | "if" | "switch" | "select"))
-        {
+        if self.go_header_open() {
             return true;
         }
         // Go's `else {` always opens a block: `x, e := h(1)` behind it reads as
@@ -7579,5 +7577,24 @@ mod brace_context_tests {
         assert_eq!(g.end_line, 7, "g stayed open: {:?}", g);
         assert!(!f.events.contains("\"end\""), "f leaked end: {}", f.events);
         assert!(!g.events.contains("\"end\""), "g leaked end: {}", g.events);
+    }
+
+    #[test]
+    fn go_else_if_header_opens_block_and_keeps_semicolon() {
+        let go_src = b"package p\nfunc f(a, b bool) {\n\tif a {\n\t\tg()\n\t} else if !b {\n\t\th()\n\t} else if err := k(); err != nil {\n\t\tlog(err)\n\t}\n}\n";
+        let go_lang = crate::langs::by_content("go", go_src).unwrap();
+        let go_facts = parse(go_src, go_lang);
+        let f = go_facts.symbols.iter().find(|s| s.name == "f").expect("f");
+        assert_eq!(f.end_line, 10, "f frame broken: {:?}", f);
+        assert!(
+            !f.events.contains("[\"a\",5,[\"err\"]"),
+            "else-if init leaked onto prior arm line 5: {}",
+            f.events
+        );
+        assert!(
+            f.events.contains("[\"x\",7,"),
+            "expected else-if header event on line 7: {}",
+            f.events
+        );
     }
 }
