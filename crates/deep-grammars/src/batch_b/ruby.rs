@@ -101,6 +101,9 @@ rust_graph_deep::grammar! { RUBY {
         /// body. Ruby decides this question by the line break, and so does the
         /// lexer, which keeps the two apart as two tokens.
         PARAMETERS_OPEN = "parameters_paren",
+        /// The `=` of a Ruby 3.0 parameterless endless method (`def self.name = "X"`),
+        /// preceded by horizontal space so setter names (`def name=(v)`) keep `=`.
+        ENDLESS_ASSIGN = "endless_eq",
         RPAREN = ")" close parens,
         LBRACKET = "[" open brackets,
         RBRACKET = "]" close brackets,
@@ -290,7 +293,8 @@ rust_graph_deep::grammar! { RUBY {
     singleton_class_definition: "class" "<<" _expression body "end" _modifier*,
     module_definition: "module" _constant_path body "end" _modifier*,
     class_definition: "class" _constant_path ["<" _expression] body "end" _modifier*,
-    method_definition: "def" method_name [parameters] body rescue_clause* [else_clause] [ensure_clause] "end" _modifier*,
+    method_definition: "def" method_name [parameters] (ENDLESS_ASSIGN _expression _modifier* | method_body),
+    method_body: body rescue_clause* [else_clause] [ensure_clause] "end" _modifier*,
     /// `def foo`, `def self.foo` and `def IRB.start`: the receiver is taken only
     /// when a dot really follows it, so a plain `def foo` never reads the body
     /// as a receiver.
@@ -509,31 +513,67 @@ thread_local! {
     /// same line modifies it. The lexer tracks the line break, so the grammar
     /// sees two different tokens and no rule has to guess.
     static LINE_START: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    /// Whether the tokens so far belong to a `def` header on one line, which
-    /// is what makes a `(` the parameter list rather than a body's.
-    static IN_DEF_HEADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `def` header stage on one line:
+    /// 0 = outside, 1 = reading method name, 2 = inside `(...)` params,
+    /// 3 = immediately after `)` of params (where `=` starts an endless body).
+    static DEF_HEADER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static DEF_PAREN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// One token at the cursor, with the line-start flag the keyword choice needs.
 pub fn lex(c: &mut Cursor) -> Kind {
     if c.pos() == 0 {
         LINE_START.with(|flag| flag.set(true));
+        DEF_HEADER.with(|s| s.set(0));
+        DEF_PAREN_DEPTH.with(|d| d.set(0));
     }
+    let had_space = c.pos() > 0 && matches!(c.behind(1), b' ' | b'\t');
     let mut kind = step(c);
     let line_start = LINE_START.with(|flag| flag.get());
+    if kind == WHITESPACE || kind == COMMENT {
+        return kind;
+    }
+    let stage = DEF_HEADER.with(|s| s.get());
     match kind {
-        WHITESPACE | COMMENT => return kind,
-        KW_DEF => IN_DEF_HEADER.with(|flag| flag.set(true)),
-        LPAREN if IN_DEF_HEADER.with(|flag| flag.get()) && !line_start => {
-            IN_DEF_HEADER.with(|flag| flag.set(false));
+        KW_DEF => {
+            DEF_HEADER.with(|s| s.set(1));
+            DEF_PAREN_DEPTH.with(|d| d.set(0));
+        }
+        LPAREN if stage == 1 && !line_start => {
+            DEF_HEADER.with(|s| s.set(2));
+            DEF_PAREN_DEPTH.with(|d| d.set(1));
             kind = PARAMETERS_OPEN;
         }
-        SEMI => IN_DEF_HEADER.with(|flag| flag.set(false)),
+        LPAREN if stage == 2 => {
+            DEF_PAREN_DEPTH.with(|d| d.set(d.get() + 1));
+        }
+        RPAREN if stage == 2 => {
+            let next = DEF_PAREN_DEPTH.with(|d| {
+                let v = d.get().saturating_sub(1);
+                d.set(v);
+                v
+            });
+            if next == 0 {
+                DEF_HEADER.with(|s| s.set(3));
+            }
+        }
+        ASSIGN if stage == 1 && !line_start && had_space => {
+            DEF_HEADER.with(|s| s.set(0));
+            kind = ENDLESS_ASSIGN;
+        }
+        ASSIGN if stage == 3 && !line_start => {
+            DEF_HEADER.with(|s| s.set(0));
+            kind = ENDLESS_ASSIGN;
+        }
+        SEMI => DEF_HEADER.with(|s| s.set(0)),
         _ => {
-            // The header lives only on the `def` line: a token that starts a
-            // later line belongs to the body.
-            if line_start {
-                IN_DEF_HEADER.with(|flag| flag.set(false));
+            if stage == 3
+                || (stage == 1
+                    && (line_start
+                        || (!matches!(c.previous(), KW_DEF | DOT | COLONCOLON)
+                            && !matches!(kind, DOT | COLONCOLON | ASSIGN))))
+            {
+                DEF_HEADER.with(|s| s.set(0));
             }
         }
     }
@@ -556,8 +596,10 @@ fn step(c: &mut Cursor) -> Kind {
             let blank = c.since(start);
             if blank.iter().any(|&byte| byte == b'\n') {
                 LINE_START.with(|flag| flag.set(true));
-                // A def header never outlives its line.
-                IN_DEF_HEADER.with(|flag| flag.set(false));
+                // A def header never outlives its line (except multi-line parameter lists).
+                if DEF_HEADER.with(|s| s.get()) != 2 {
+                    DEF_HEADER.with(|s| s.set(0));
+                }
             }
             WHITESPACE
         }
@@ -709,7 +751,7 @@ fn mundane(kind: Kind, modifier: Kind) -> Kind {
 
 fn keyword(text: &[u8]) -> Kind {
     // `def load`, `def require`: after `def` every word is a method name.
-    if IN_DEF_HEADER.with(|flag| flag.get()) {
+    if DEF_HEADER.with(|s| s.get()) == 1 {
         return IDENT;
     }
     match text {

@@ -3707,6 +3707,48 @@ impl<'a> Parser<'a> {
         self.pop_frame();
     }
 
+    /// Ruby 3.0 endless method definition (`def f(x) = expr`, `def self.name = expr`):
+    /// returns the token index of the body expression after `=`, never matching
+    /// setter definitions (`def foo=(v)`, where `=` is attached to the name) or
+    /// default parameter values (`def f(x = 1)` or `def f x = 1`).
+    fn ruby_endless_def_body(&self, stmt: &[Token]) -> Option<usize> {
+        let def_i = stmt.iter().position(|t| t.kind == Kind::Ident && self.raw(t) == b"def")?;
+        let mut i = def_i + 1;
+        while i + 2 < stmt.len()
+            && stmt[i].kind == Kind::Ident
+            && (self.is_op(&stmt[i + 1], b".") || self.is_op(&stmt[i + 1], b"::"))
+        {
+            i += 2;
+        }
+        if i >= stmt.len() || stmt[i].kind != Kind::Ident {
+            return None;
+        }
+        i += 1;
+        if i < stmt.len() && self.is_op(&stmt[i], b"(") {
+            let mut depth = 0i32;
+            while i < stmt.len() {
+                if self.is_op(&stmt[i], b"(") {
+                    depth += 1;
+                } else if self.is_op(&stmt[i], b")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if depth == 0 && i + 1 < stmt.len() && self.is_op(&stmt[i], b"=") {
+                return Some(i + 1);
+            }
+            return None;
+        }
+        if i + 1 < stmt.len() && self.is_op(&stmt[i], b"=") && stmt[i - 1].end < stmt[i].start {
+            return Some(i + 1);
+        }
+        None
+    }
+
     fn indent_statement(&mut self, stmt: &[Token]) {
         let col = stmt[0].col;
         let word = self.head_word(stmt);
@@ -3849,12 +3891,14 @@ impl<'a> Parser<'a> {
             if self.lang.tag == "M" && self.top().kind == FrameKind::Function {
                 self.pop_frame();
             }
-            let inline_body = stmt.windows(2).position(|pair| {
-                self.raw(&pair[0]) == b"do" && self.is_op(&pair[1], b":")
-            });
-            if let Some(at) = inline_body {
+            let inline_body = stmt
+                .windows(2)
+                .position(|pair| self.raw(&pair[0]) == b"do" && self.is_op(&pair[1], b":"))
+                .map(|at| at + 2)
+                .or_else(|| (self.lang.tag == "RB").then(|| self.ruby_endless_def_body(stmt)).flatten());
+            if let Some(body) = inline_body {
                 let mut head = head;
-                head.body = Some(at + 2);
+                head.body = Some(body);
                 self.inline_function(head, stmt);
             } else if one_liner {
                 self.push_function(head, col, None);
@@ -7804,5 +7848,21 @@ mod brace_context_tests {
             f.events
         );
         assert!(rb_facts.symbols.iter().any(|s| s.name == "after_f" && s.line == 12));
+    }
+
+    #[test]
+    fn ruby_endless_method_closes_its_own_frame() {
+        let rb_src = b"def outer\n  obj = Object.new\n  def obj.flag?(col) = col.name == \"a\"\n  def self.name = \"X\"\n  def setter=(v)\n    @v = v\n  end\n  obj.flag?(1)\nend\ndef next_fn\n  42\nend\n";
+        let rb_lang = crate::langs::by_content("rb", rb_src).unwrap();
+        let rb_facts = parse(rb_src, rb_lang);
+        let outer = rb_facts.symbols.iter().find(|s| s.name == "outer").expect("outer");
+        assert_eq!(outer.end_line, 9, "outer frame leaked: {:?}", outer);
+        let flag = rb_facts.symbols.iter().find(|s| s.name == "flag?").expect("flag?");
+        assert_eq!(flag.line, 3);
+        assert_eq!(flag.end_line, 3);
+        let setter = rb_facts.symbols.iter().find(|s| s.name == "setter").expect("setter");
+        assert_eq!(setter.line, 5);
+        assert_eq!(setter.end_line, 7);
+        assert!(rb_facts.symbols.iter().any(|s| s.name == "next_fn" && s.line == 10));
     }
 }
