@@ -103,6 +103,7 @@ rust_graph_deep::grammar! { LUA {
         | break_statement
         | goto_statement
         | label_statement
+        | empty_statement
         | expression_statement,
 
     block: _statement*,
@@ -133,6 +134,7 @@ rust_graph_deep::grammar! { LUA {
     break_statement: "break",
     goto_statement: "goto" NAME,
     label_statement: "::" NAME "::",
+    empty_statement: ";",
 
     expression_statement: _expression ("," _expression)* [assignment_tail],
     assignment_tail: "=" expression_list,
