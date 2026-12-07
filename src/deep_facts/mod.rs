@@ -39881,6 +39881,36 @@ impl<'a> Walker<'a> {
             // arm wrote an event for the tree's `companion_object`, so every
             // class that declares one lost that line.
             "companion_object" if self.is_kotlin() => self.java_header_event(id),
+            // `class C(...) :\n Base<T>(a, b), Iface<U>`: when a Kotlin
+            // class/interface/object/companion supertype list starts on its own
+            // line, the lexer closes the header at `:`/`>` and writes the
+            // supertype list as an `x` event on the `supertypes` line, whereas
+            // `java_header_event` stamped everything on the declaration line.
+            "supertypes" if self.is_kotlin() => {
+                let mut items = Vec::new();
+                for child in self.children(id) {
+                    if self.is_layout(child) {
+                        continue;
+                    }
+                    let part = if self.kind(child) == "superclass_constructor" {
+                        self.form(child)
+                    } else {
+                        self.decl_value(child)
+                    };
+                    if !part.is_empty() && part != "0" {
+                        items.push(part);
+                    }
+                }
+                if !items.is_empty() {
+                    let value = if items.len() == 1 {
+                        items.remove(0)
+                    } else {
+                        format!("[\"t\",[{}]]", items.join(","))
+                    };
+                    let line = self.line(id);
+                    self.lexer_event(b'x', line, &[], &value, false);
+                }
+            }
             // `val x = object : B() { }`: a supertype constructor is not a
             // `call_expression`, so no arm recorded the call the lexer reads
             // from `B()` when the object is written as an expression. A class
