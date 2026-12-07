@@ -5976,9 +5976,18 @@ impl<'a> Walker<'a> {
                     let tok = raw_tok.trim_matches('.');
                     if tok.is_empty() { continue; }
                     push_tok(&mut parts, tok);
+                    if tok == "this" {
+                        push_tok(&mut parts, "self");
+                    } else if let Some(rest) = tok.strip_prefix("this.") {
+                        push_tok(&mut parts, "self");
+                        push_tok(&mut parts, &format!("self.{rest}"));
+                    }
                     if tok.contains('.') {
                         for seg in tok.split('.') {
                             push_tok(&mut parts, seg);
+                            if seg == "this" {
+                                push_tok(&mut parts, "self");
+                            }
                         }
                     }
                 }
@@ -6039,7 +6048,7 @@ impl<'a> Walker<'a> {
                 }
             }
             let base_joined = parts.join(",");
-            let n_calls = lparen_count.clamp(1, 6);
+            let n_calls = lparen_count.clamp(1, 16);
             for &si in &targets_syms {
                 let ci = safe_call_idx[si];
                 let call_atom = format!("[\"c\",{ci},0,[0]]");
