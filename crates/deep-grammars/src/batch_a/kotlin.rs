@@ -255,7 +255,7 @@ rust_graph_deep::grammar! { KOTLIN {
     /// plain assignment — and never a bare block, so a broken declaration is
     /// recovered inside itself instead of being re-read as a top-level
     /// statement.
-    _top: package_header | import_header | &("@" _annotation_target) file_annotation | &("@" _name annotation_arguments LINE_END _name) annotated_script_statement | _declaration | &(accessor) accessor | &(_script_head (type_arguments (arguments | lambda_literal) | (arguments | lambda_literal) ("." | "?.") | subscript)) expression_statement | script_statement | LINE_END | ";",
+    _top: package_header | import_header | &("@" _annotation_target) file_annotation | &("@" _name annotation_arguments LINE_END _name) annotated_script_statement | _declaration | &(accessor) accessor | if_statement | for_statement | while_statement | when_statement | try_statement | &(_script_head (type_arguments (arguments | lambda_literal) | (arguments | lambda_literal) ("." | "?.") | subscript)) expression_statement | script_statement | LINE_END | ";",
     /// `@Suppress("…")` above a Gradle DSL block: the annotation is a modifier
     /// of the script statement, not of a declaration. The lookahead names the
     /// shape — an annotation with a parenthesised argument, a line break, then
@@ -1274,6 +1274,13 @@ mod tests {
     #[test]
     fn unsigned_long_literals_parse_cleanly() {
         let src = "class C {\n    private val Uuid.isIetfVariant: Boolean\n        get() = toULongs { _, leastSignificantBits -> (leastSignificantBits shr 62) == 2uL }\n    private val mask = 0xFuL + 10UL\n}\n";
+        assert!(fixtures::clean(&KOTLIN, src));
+    }
+
+    /// Top-level control statements in `.kts` build scripts parse cleanly.
+    #[test]
+    fn script_top_level_control_statements_parse_cleanly() {
+        let src = "if (enabled) {\n    project(\":a\").projectDir = File(\"$rootDir/a\")\n}\nfor (x in list) {\n    include(x)\n}\n";
         assert!(fixtures::clean(&KOTLIN, src));
     }
 
