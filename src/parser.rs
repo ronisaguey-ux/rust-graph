@@ -901,9 +901,24 @@ impl<'a> Parser<'a> {
                 && matches!(self.raw(last), b">" | b">>")
                 && self.stmt.len() >= 2
                 && self.stmt[self.stmt.len() - 2].end == last.start;
+            // Ruby `xs.each do |k, v|` / `xs.each do ||`: the closing `|` (or
+            // `||`) of a block parameter list ends the block header, never
+            // continues the statement onto the next line like bitwise `a |`.
+            let ruby_block_params_close = self.lang.tag == "RB"
+                && ((self.is_op(last, b"|")
+                    && self.stmt[..self.stmt.len() - 1].windows(2).any(|w| {
+                        ((w[0].kind == Kind::Ident && self.raw(&w[0]) == b"do") || self.is_op(&w[0], b"{"))
+                            && self.is_op(&w[1], b"|")
+                    }))
+                    || (self.is_op(last, b"||")
+                        && self.stmt.len() >= 2
+                        && ((self.stmt[self.stmt.len() - 2].kind == Kind::Ident
+                            && self.raw(&self.stmt[self.stmt.len() - 2]) == b"do")
+                            || self.is_op(&self.stmt[self.stmt.len() - 2], b"{"))));
             let continues = self.lang.operator_continues
                 && last.kind == Kind::Op
                 && !kotlin_closing_angle
+                && !ruby_block_params_close
                 && !matches!(self.raw(last), b")" | b"]" | b"}" | b":" | b"++" | b"--" | b"=" | b"!" | b"?");
             let trailing_equal = last.kind == Kind::Op && self.raw(last) == b"=" && self.lang.blocks != Blocks::Indent;
             let trailing_nullish = self.stmt.len() >= 2
@@ -3867,18 +3882,42 @@ impl<'a> Parser<'a> {
             token.kind == Kind::Ident && self.lang.inline_openers.iter().any(|word| word.as_bytes() == self.raw(token))
         });
         if let Some(at) = opener {
-            let balanced_in_stmt = self.lang.tag == "LUA" && {
+            let balanced_in_stmt = matches!(self.lang.tag, "LUA" | "RB") && {
+                let is_named = |i: usize| {
+                    i > 0 && [&b"."[..], b"&.", b"::", b":"].iter().any(|op| self.is_op(&stmt[i - 1], op))
+                };
                 let opens = stmt[at..]
                     .iter()
-                    .filter(|t| {
-                        t.kind == Kind::Ident
-                            && (self.lang.openers.iter().any(|w| w.as_bytes() == self.raw(t))
-                                || self.lang.inline_openers.iter().any(|w| w.as_bytes() == self.raw(t)))
+                    .enumerate()
+                    .filter(|&(off, t)| {
+                        let idx = at + off;
+                        if is_named(idx) || t.kind != Kind::Ident {
+                            return false;
+                        }
+                        let raw = self.raw(t);
+                        if self.lang.tag == "RB" && matches!(raw, b"if" | b"unless" | b"while" | b"until") {
+                            // Postfix modifier `expr if cond` opens no `end`-closed block.
+                            if idx > 0 && stmt[idx - 1].line == t.line {
+                                let prev = &stmt[idx - 1];
+                                let starts_expr = prev.kind == Kind::Op
+                                    && matches!(self.raw(prev), b"=" | b"(" | b"[" | b"," | b";" | b"&&" | b"||" | b"?" | b":");
+                                if !starts_expr {
+                                    return false;
+                                }
+                            }
+                        }
+                        self.lang.openers.iter().any(|w| w.as_bytes() == raw)
+                            || self.lang.inline_openers.iter().any(|w| w.as_bytes() == raw)
                     })
                     .count();
                 let closes = stmt[at..]
                     .iter()
-                    .filter(|t| t.kind == Kind::Ident && self.lang.closers.iter().any(|w| w.as_bytes() == self.raw(t)))
+                    .enumerate()
+                    .filter(|&(off, t)| {
+                        !is_named(at + off)
+                            && t.kind == Kind::Ident
+                            && self.lang.closers.iter().any(|w| w.as_bytes() == self.raw(t))
+                    })
                     .count();
                 closes >= opens
             };
@@ -7745,5 +7784,25 @@ mod brace_context_tests {
             "quoted require lost: {:?}",
             pl_facts.imports
         );
+    }
+
+    #[test]
+    fn ruby_do_block_params_end_the_header_line() {
+        let rb_src = b"def f(xs)\n  xs.each do |k, v|\n    out = k.dup\n    use(out, v)\n  end\n  wrap(proc do |e|\n    a(e) if ok\n  end, proc do |e|\n    b(e) if ok\n  end)\nend\ndef after_f\n  1\nend\n";
+        let rb_lang = crate::langs::by_content("rb", rb_src).unwrap();
+        let rb_facts = parse(rb_src, rb_lang);
+        let f = rb_facts.symbols.iter().find(|s| s.name == "f").expect("f");
+        assert_eq!(f.end_line, 11, "f frame broken: {:?}", f);
+        assert!(
+            f.events.contains("[\"a\",3,[\"out\"]"),
+            "assignment merged onto do-header line 2: {}",
+            f.events
+        );
+        assert!(
+            !f.events.contains("[\"a\",2,"),
+            "do-header misread as assignment: {}",
+            f.events
+        );
+        assert!(rb_facts.symbols.iter().any(|s| s.name == "after_f" && s.line == 12));
     }
 }
