@@ -36897,6 +36897,15 @@ impl<'a> Walker<'a> {
             "simple_command" if self.facts.tag == "SH" => {
                 let children = self.children(id);
                 let line = self.line(id);
+                // `arr[i]=value`: the grammar splits the subscript into a word
+                // ending at `[`, the pieces of the index, and the word `]=` that
+                // opens the value. Read as a command it lost the assignment the
+                // one-pass lexer records for `levelpos[$pos]=$((++level))`.
+                if let Some(event) = self.sh_subscript_assignment(&children) {
+                    let (aline, lhs, value) = event;
+                    self.lexer_event(b'a', aline, &[lhs], &value, false);
+                    return;
+                }
                 // Helper closure to extract Bash identifier segments (preserving internal '-')
                 let sh_segs = |text: &str| -> String {
                     let segs: Vec<&str> = text
@@ -40625,6 +40634,70 @@ impl<'a> Walker<'a> {
     /// is empty or one binder with a number, a condition with no constants,
     /// one update expression and a braced body. `formed` holds the forms the
     /// arm already computed (forming twice would record the calls twice).
+    /// `arr[i]=value` in a Shell `simple_command`: the grammar splits the
+    /// subscript into a word ending at `[`, the pieces of the index, and the
+    /// word `]=` that opens the value. The one-pass lexer records that as an
+    /// assignment of `arr`, so the CST has to reach the same fact — read as a
+    /// command it lost the assignment entirely (`levelpos[$pos]=$((++level))`).
+    fn sh_subscript_assignment(&self, children: &[u32]) -> Option<(u32, String, String)> {
+        fn name_parts(text: &str) -> Vec<String> {
+            text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .map(|s| s.trim_start_matches('-'))
+                .filter(|s| !s.is_empty() && s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
+                .map(|s| {
+                    let mut n = String::from("[\"n\",");
+                    push_string(&mut n, s);
+                    n.push(']');
+                    n
+                })
+                .collect()
+        }
+        let live: Vec<u32> = children
+            .iter()
+            .copied()
+            .filter(|&c| !matches!(self.kind(c), "whitespace" | "comment" | "newline"))
+            .collect();
+        let first = *live.first()?;
+        if self.kind(first) != "word" {
+            return None;
+        }
+        let head = self.text_string(first);
+        let base = head.strip_suffix('[')?;
+        if base.is_empty()
+            || !base.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+        let line = self.line(first);
+        let close = live.iter().position(|&c| {
+            self.kind(c) == "word" && {
+                let t = self.text_string(c);
+                t.starts_with(']') && t.contains('=')
+            }
+        })?;
+        if close == 0 {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let tail = self.text_string(live[close]);
+        if let Some((_, rest)) = tail.split_once('=') {
+            parts.extend(name_parts(rest));
+        }
+        for &c in live.iter().skip(close + 1) {
+            if self.line(c) != line {
+                break;
+            }
+            parts.extend(name_parts(&self.text_string(c)));
+        }
+        let value = match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.remove(0),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        };
+        Some((line, base.to_string(), value))
+    }
+
     fn js_for_header_row(&self, id: u32, init: &[u32], formed: &[(u32, String)]) -> Option<String> {
         let body = self.children(id).into_iter().rev().find(|&c| !self.is_layout(c))?;
         if self.kind(body) != "statement_block" {
