@@ -164,6 +164,23 @@ fn a_flag_forces_one_parser_and_asking_for_both_is_an_error() {
 }
 
 #[test]
+fn a_clojure_name_with_an_operator_character_stays_one_name() {
+    // A Clojure symbol may carry `=`, `<` and `>` inside its name, and the deep
+    // grammar's `symbol_byte` reads them all as one token. Split by the lexer,
+    // `test=else?` became `test` and `else?`, and the CST's single symbol had no
+    // `else?` — `cljs/analyzer/passes/and_or.cljc` fell back on that call.
+    let tree = Tree::new("clj-symbol-chars", &[(
+        "src/and_or.cljc",
+        "(defn test=else? [if-ast]\n  (= (dissoc (:test if-ast) :env) (dissoc (:else if-ast) :env)))\n\n(defn simple-and? [ast]\n  (and (test=else? (-> ast :body :ret)) (not= ast nil)))\n",
+    )]);
+    let (json, _) = tree.json(&["--stdout", "--no-cache"]);
+
+    let row = source_row(&json, "src/and_or.cljc");
+    assert!(row.contains("\"parsed_by\":\"deep\""), "{row}");
+    assert!(json.contains(r#""fallbacks":0"#), "{json}");
+}
+
+#[test]
 fn a_language_without_a_deep_parser_is_a_recorded_and_counted_fallback() {
     // `.rb` is a language this build has no facts table for, so a forced CST
     // parse must say so rather than pretend: the file is still parsed by the
