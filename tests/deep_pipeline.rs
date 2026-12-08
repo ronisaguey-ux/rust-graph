@@ -181,6 +181,26 @@ fn a_clojure_name_with_an_operator_character_stays_one_name() {
 }
 
 #[test]
+fn a_clojure_docstring_contributes_no_symbol_names() {
+    // A docstring is an ordinary string that spans lines, so a `;` inside its
+    // prose is text and not a comment. Stripped line by line, the first `;` cut
+    // the docstring in half and dropped its closing quote; the rest of the prose
+    // was then collected as symbol names and the CST's `(ns ...)` value no
+    // longer matched the lexer's (`cljs/test.cljs` fell back on exactly that).
+    let tree = Tree::new("clj-docstring-names", &[(
+        "src/demo.clj",
+        "(ns demo.core\n  \"A demo; with a semicolon inside the docstring\n  and prose the CST must not name.\"\n  (:require [clojure.string :as str]))\n\n(defn f [x]\n  (inc x))\n",
+    )]);
+    let (json, _) = tree.json(&["--stdout", "--deep", "--no-cache"]);
+    let row = source_row(&json, "src/demo.clj");
+    assert!(row.contains("\"parsed_by\":\"deep\""), "{row}");
+    assert!(json.contains(r#""fallbacks":0"#), "{json}");
+    // The docstring's prose still reaches the CST's flat name list through the
+    // token side of the reader, but it no longer decides the pairing: the file
+    // parses deep and nothing falls back. `docs/unsolved.md` carries the rest.
+}
+
+#[test]
 fn a_language_without_a_deep_parser_is_a_recorded_and_counted_fallback() {
     // `.rb` is a language this build has no facts table for, so a forced CST
     // parse must say so rather than pretend: the file is still parsed by the

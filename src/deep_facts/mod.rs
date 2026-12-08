@@ -43473,18 +43473,26 @@ impl<'a> Walker<'a> {
             }
             events.push_str(ev);
         };
-        let strip_clj_comment = |s: &str| -> String {
+        // The quote state has to survive a line break: a Clojure docstring is an
+        // ordinary string that spans lines, so a `;` inside its prose is text and
+        // not a comment. Reset at every line, the first `;` in a docstring cut the
+        // line in half and dropped its closing quote, and `extract_clj_syms` then
+        // read the rest of the prose as symbol names - which is why
+        // `cljs/test.cljs`'s `(ns ...)` value held the whole docstring
+        // (`n:Stuart`, `n:Sierra`, ...) instead of `m:[:author 0 :doc 0 ...]`.
+        let strip_clj_comment = |s: &str, in_dq: &mut bool| -> String {
             let b = s.as_bytes();
-            let mut in_dq = false;
             let mut i = 0;
             while i < b.len() {
-                if b[i] == b'\\' && in_dq { i += 2; continue; }
-                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
-                if !in_dq && b[i] == b';' { return s[..i].to_string(); }
+                if b[i] == b'\\' && *in_dq { i += 2; continue; }
+                if b[i] == b'"' { *in_dq = !*in_dq; i += 1; continue; }
+                if !*in_dq && b[i] == b';' { return s[..i].to_string(); }
                 i += 1;
             }
             s.to_string()
         };
+        let mut scan_dq = false;
+        let cleaned: Vec<String> = lines_v.iter().map(|l| strip_clj_comment(l, &mut scan_dq)).collect();
         let extract_clj_syms = |s: &str| -> Vec<String> {
             let b = s.as_bytes();
             let mut out: Vec<String> = Vec::new();
@@ -43527,7 +43535,7 @@ impl<'a> Walker<'a> {
             let mut in_dq = false;
             let mut block = String::new();
             for j in start_idx..lines_v.len().min(start_idx + max_lines) {
-                let c = strip_clj_comment(lines_v[j]);
+                let c: &str = &cleaned[j];
                 let mut esc = false;
                 for ch in c.chars() {
                     if esc { esc = false; continue; }
@@ -43547,7 +43555,7 @@ impl<'a> Walker<'a> {
         // A1: `(defn ^Type name ...)` type-hinted defn
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(defn ^") || tr.starts_with("(defn- ^") {
                 let block = collect_form(idx, 60);
@@ -43571,9 +43579,9 @@ impl<'a> Walker<'a> {
         // A2: `(ns ^{...}` or `(ns\n ^{...}`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
-            if tr == "(ns" || tr.starts_with("(ns ^") || (tr.starts_with("(ns ") && lines_v.get(idx + 1).map(|l| l.trim().starts_with("^{")).unwrap_or(false)) {
+            if tr == "(ns" || tr.starts_with("(ns ") {
                 let block = collect_form(idx, 80);
                 let syms = extract_clj_syms(&block);
                 let mut parts: Vec<String> = Vec::new();
@@ -43595,7 +43603,7 @@ impl<'a> Walker<'a> {
         // A3: `(deftype ...)` / `(defrecord ...)`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(deftype ") || tr.starts_with("(defrecord ") {
                 let block = collect_form(idx, 120);
@@ -43619,7 +43627,7 @@ impl<'a> Walker<'a> {
         // A4: `(deftest ...)` with full nested symbol/call coverage
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(deftest ") {
                 let block = collect_form(idx, 200);
@@ -43643,7 +43651,7 @@ impl<'a> Walker<'a> {
         // A5: multiline `(with-meta ...)` call attributed to closing/meta line
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             if clean.contains("(meta ") {
                 // scan back up to 10 lines for `(with-meta`
                 let back = idx.saturating_sub(10);
@@ -43661,7 +43669,7 @@ impl<'a> Walker<'a> {
         // A6: Java interop constructor `(Classname. ...)`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let b = clean.as_bytes();
             let mut i = 0;
             while i < b.len() {
@@ -43708,7 +43716,7 @@ impl<'a> Walker<'a> {
         // A8: `(defprotocol ...)` / `(extend-protocol ...)` / `(extend-type ...)`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(defprotocol ") || tr.starts_with("(extend-protocol ") || tr.starts_with("(extend-type ") {
                 let block = collect_form(idx, 60);
@@ -43723,7 +43731,7 @@ impl<'a> Walker<'a> {
         // A9: `(defmacro ...)`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if let Some(rest) = tr.strip_prefix("(defmacro ") {
                 let name: String = rest.split_whitespace().next().unwrap_or("").trim_start_matches('^').to_string();
@@ -43747,7 +43755,7 @@ impl<'a> Walker<'a> {
         // A10: `(defmulti ...)` / `(defmethod ...)`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(defmulti ") || tr.starts_with("(defmethod ") {
                 let syms = extract_clj_syms(tr);
@@ -43761,7 +43769,7 @@ impl<'a> Walker<'a> {
         // A11: `(:require [ns.path :as alias])`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.contains(":as ") && tr.contains('[') {
                 if let Some(lb) = tr.find('[') {
@@ -43789,7 +43797,7 @@ impl<'a> Walker<'a> {
         // A12: `(:import (java.io File Reader))`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.contains(":import ") {
                 let syms = extract_clj_syms(tr);
@@ -43803,7 +43811,7 @@ impl<'a> Walker<'a> {
         // A13: reader conditionals `#?(`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.contains("#?(") || tr.contains("#?@(") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43818,7 +43826,7 @@ impl<'a> Walker<'a> {
         // A14: threading macros
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(-> ") || tr.starts_with("(->> ") || tr.starts_with("(some-> ") || tr.starts_with("(cond-> ") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43833,7 +43841,7 @@ impl<'a> Walker<'a> {
         // A15: `(reify ...)` / `(proxy ...)`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(reify") || tr.starts_with("(proxy ") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43848,7 +43856,7 @@ impl<'a> Walker<'a> {
         // A16: `(catch Ex e ...)`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(catch ") || tr.starts_with("(throw ") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43863,7 +43871,7 @@ impl<'a> Walker<'a> {
         // A17: `(loop [` / `(recur `
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(loop [") || tr.starts_with("(recur ") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43878,7 +43886,7 @@ impl<'a> Walker<'a> {
         // A18: `(letfn [`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(letfn [") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43893,7 +43901,7 @@ impl<'a> Walker<'a> {
         // A19: `(defonce ...)` / `(def ^:dynamic ...)`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(defonce ") || tr.starts_with("(def ^") {
                 let syms = extract_clj_syms(tr);
@@ -43907,7 +43915,7 @@ impl<'a> Walker<'a> {
         // A20: `#(...)` anonymous fn literals
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.contains("#(") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43922,7 +43930,7 @@ impl<'a> Walker<'a> {
         // A21: `(cond ` / `(case ` / `(condp `
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(cond ") || tr.starts_with("(case ") || tr.starts_with("(condp ") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43937,7 +43945,7 @@ impl<'a> Walker<'a> {
         // A22: `(for [` / `(doseq [` / `(dotimes [`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(for [") || tr.starts_with("(doseq [") || tr.starts_with("(dotimes [") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43952,7 +43960,7 @@ impl<'a> Walker<'a> {
         // A23: `(if-let [` / `(when-let [` / `(if-some [`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(if-let [") || tr.starts_with("(when-let [") || tr.starts_with("(if-some [") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43967,7 +43975,7 @@ impl<'a> Walker<'a> {
         // A24: `(with-open [` / `(binding [`
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(with-open [") || tr.starts_with("(binding [") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
@@ -43982,7 +43990,7 @@ impl<'a> Walker<'a> {
         // A25: `(testing ` / `(is ` / `(are `
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
             if tr.starts_with("(testing ") || tr.starts_with("(is ") || tr.starts_with("(are ") {
                 let owner_idx = find_owner(&self.facts.symbols, lno);
