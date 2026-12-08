@@ -452,49 +452,134 @@ impl<'a> Parser<'a> {
         self.src.get(at) == Some(&b'{')
     }
 
-    /// Whether the next non-directive line begins with an identifier or keyword:
-    /// a declaration or a label, never the continuation of an expression.
-    /// Preprocessor directives (`#endif`, `#define`, `#ifdef`) between a
-    /// semicolon-less macro call (`__MINGW_TYPEDEF_AW(T)`) and the next
-    /// declaration are transparent to the statement boundary.
-    fn next_starts_with_name(&self, end: usize) -> bool {
-        let Some(mut at) = self.next_line_start(end) else { return false };
-        while self.src.get(at) == Some(&b'#') {
-            loop {
-                while at < self.src.len() && self.src[at] != b'\n' {
-                    at += 1;
+    /// Whether the next non-directive line begins with an identifier or keyword
+    /// (first return) and whether a blank line or `#...` preprocessor directive
+    /// separates it from `end` (second return).
+    fn next_starts_with_name_and_break(&self, end: usize) -> (bool, bool) {
+        let mut at = end;
+        let mut newlines = 0usize;
+        let mut separated = false;
+        loop {
+            while at < self.src.len() {
+                match self.src[at] {
+                    b'\n' => {
+                        newlines += 1;
+                        if newlines >= 2 {
+                            separated = true;
+                        }
+                        at += 1;
+                    }
+                    b' ' | b'\t' | b'\r' => at += 1,
+                    b'/' if self.src.get(at + 1) == Some(&b'/') => {
+                        newlines = 0;
+                        at += 2;
+                        while at < self.src.len() && self.src[at] != b'\n' {
+                            at += 1;
+                        }
+                    }
+                    b'/' if self.src.get(at + 1) == Some(&b'*') => {
+                        newlines = 0;
+                        at += 2;
+                        while at + 1 < self.src.len()
+                            && !(self.src[at] == b'*' && self.src[at + 1] == b'/')
+                        {
+                            at += 1;
+                        }
+                        if at + 1 < self.src.len() {
+                            at += 2;
+                        }
+                    }
+                    _ => break,
                 }
-                let mut back = at;
-                while back > 0 && self.src[back - 1] == b'\r' {
-                    back -= 1;
-                }
-                if back > 0 && self.src[back - 1] == b'\\' && at < self.src.len() {
-                    at += 1;
-                    continue;
-                }
-                break;
             }
-            match self.next_line_start(at) {
-                Some(next) => at = next,
-                None => return false,
+            if self.src.get(at) == Some(&b'#') {
+                separated = true;
+                newlines = 0;
+                loop {
+                    while at < self.src.len() && self.src[at] != b'\n' {
+                        at += 1;
+                    }
+                    let mut back = at;
+                    while back > 0 && self.src[back - 1] == b'\r' {
+                        back -= 1;
+                    }
+                    if back > 0 && self.src[back - 1] == b'\\' && at < self.src.len() {
+                        at += 1;
+                        continue;
+                    }
+                    break;
+                }
+                continue;
             }
+            break;
         }
-        self.src.get(at).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        let is_name = self.src.get(at).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
+        (is_name, separated)
     }
 
-    /// Whether the open statement is one call to a capitalised macro name,
-    /// `NAME(...)`, and nothing follows the call's closing `)`.
-    fn macro_call_statement(&self) -> bool {
-        let [head, open, ..] = self.stmt.as_slice() else { return false };
-        let name = self.raw(head);
-        if head.kind != Kind::Ident
-            || !self.is_op(open, b"(")
-            || !name.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
-        {
+    /// Whether the open statement is a semicolon-less C/C++ macro statement:
+    /// `NAME(...)`, `[PREFIX ...] NAME(...)`, or — when separated from the next
+    /// top-level declaration by a blank line or `#...` directive — a standalone
+    /// `MACRO_NAME` (`COMPILER_WARNING_PUSH`, `_LIBCPP_BEGIN_NAMESPACE_STD`) or
+    /// lowercase macro call (`libm_alias_finite(...)`, `hidden_proto(...)`).
+    fn macro_call_statement(&self, separated: bool) -> bool {
+        let is_all_caps = |raw: &[u8]| {
+            !raw.is_empty() && raw.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        };
+        let at_top_level = !matches!(
+            self.frames.last().map(|f| &f.kind),
+            Some(FrameKind::Function | FrameKind::Control | FrameKind::Class)
+        );
+        if self.stmt.len() == 1 {
+            let head = &self.stmt[0];
+            let name = self.raw(head);
+            return separated
+                && at_top_level
+                && head.kind == Kind::Ident
+                && name.contains(&b'_')
+                && name.iter().any(|b| b.is_ascii_uppercase())
+                && is_all_caps(name);
+        }
+        let Some(open_at) = self.stmt.iter().position(|tok| self.is_op(tok, b"(")) else {
+            return false;
+        };
+        if open_at == 0 || !self.stmt[..open_at].iter().all(|tok| tok.kind == Kind::Ident) {
+            return false;
+        }
+        let head_ok = if open_at == 1 {
+            let name = self.raw(&self.stmt[0]);
+            is_all_caps(name)
+                || (separated
+                    && at_top_level
+                    && !matches!(
+                        name,
+                        b"if"
+                            | b"for"
+                            | b"while"
+                            | b"switch"
+                            | b"catch"
+                            | b"return"
+                            | b"sizeof"
+                            | b"typeof"
+                            | b"__typeof__"
+                            | b"alignas"
+                            | b"_Alignas"
+                            | b"__attribute__"
+                            | b"__attribute"
+                            | b"__declspec"
+                            | b"decltype"
+                    ))
+        } else {
+            self.stmt[..open_at].iter().all(|tok| {
+                let raw = self.raw(tok);
+                raw.iter().any(|b| b.is_ascii_uppercase()) && is_all_caps(raw)
+            })
+        };
+        if !head_ok {
             return false;
         }
         let mut depth = 0;
-        for (at, token) in self.stmt.iter().enumerate().skip(1) {
+        for (at, token) in self.stmt.iter().enumerate().skip(open_at) {
             match self.raw(token) {
                 b"(" => depth += 1,
                 b")" => {
@@ -554,13 +639,21 @@ impl<'a> Parser<'a> {
         // C macro call whose expansion ends in `;` needs no `;` of its own.
         // Kept open, the next line's declaration was folded into the call's
         // value and written on the call's line, one line early.
-        if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
-            && self.macro_call_statement()
-            && self.stmt.last().is_some_and(|last| self.next_starts_with_name(last.end as usize))
-        {
-            self.declaring = false;
-            self.end_statement();
-            return;
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC") {
+            let (next_is_name, separated) = self
+                .stmt
+                .last()
+                .map_or((false, false), |last| self.next_starts_with_name_and_break(last.end as usize));
+            if next_is_name && self.macro_call_statement(separated) {
+                self.declaring = false;
+                if !self.frames.iter().any(|frame| frame.kind == FrameKind::Function) {
+                    self.brackets.clear();
+                    self.stmt.clear();
+                } else {
+                    self.end_statement();
+                }
+                return;
+            }
         }
         if self.lang.semicolons || self.lang.period_only {
             return;
@@ -3338,7 +3431,7 @@ impl<'a> Parser<'a> {
         // event for it; the lexer wrote a call on its line.
         if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
             && !self.frames.iter().any(|frame| frame.kind == FrameKind::Function)
-            && self.macro_call_statement()
+            && self.macro_call_statement(false)
         {
             self.brackets.clear();
             self.stmt.clear();
@@ -7864,5 +7957,18 @@ mod brace_context_tests {
         assert_eq!(setter.line, 5);
         assert_eq!(setter.end_line, 7);
         assert!(rb_facts.symbols.iter().any(|s| s.name == "next_fn" && s.line == 10));
+    }
+
+    #[test]
+    fn c_top_level_macro_statements_flush_across_blanks_and_directives() {
+        let c_src = b"COMPILER_WARNING_PUSH\n#if 1\nCOMPILER_WARNING_IGNORED(x)\n#endif\nstatic const double a = 1;\n\n_LIBCPP_BEGIN_NAMESPACE_STD\n\nstatic const int b = 2;\n\nPHPAPI ZEND_DECLARE_MODULE_GLOBALS(pcre)\n#ifdef X\nstatic int c = 3;\n#endif\n\nhidden_proto (foo)\n\n#else\nstatic int d = 4;\n#endif\n\nlibm_alias_finite (f1, f2)\n\nstatic const double e = 5;\n";
+        let c_lang = crate::langs::by_content("c", c_src).unwrap();
+        let c_facts = parse(c_src, c_lang);
+        let top = c_facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
+        assert!(top.events.contains("[\"a\",5,[\"a\"]"), "a shifted: {}", top.events);
+        assert!(top.events.contains("[\"a\",9,[\"b\"]"), "b shifted: {}", top.events);
+        assert!(top.events.contains("[\"a\",13,[\"c\"]"), "c shifted: {}", top.events);
+        assert!(top.events.contains("[\"a\",19,[\"d\"]"), "d shifted: {}", top.events);
+        assert!(top.events.contains("[\"a\",24,[\"e\"]"), "e shifted: {}", top.events);
     }
 }
