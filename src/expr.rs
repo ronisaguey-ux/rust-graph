@@ -2393,7 +2393,12 @@ impl Emit<'_> {
             // C#'s `checked` / `unchecked` are operator keywords that wrap an
             // expression in parentheses without being a call; `default(T)` is
             // a default-value expression rather than a call to `default`.
-            (NOISE.contains(&word.as_str()) && !(self.lang.tag == "JAVA" && KT_NAMES.contains(&word.as_str())))
+            // `Var var = (Var) value; gen.push(var.ns.name.toString())`: `var` is
+            // a reserved type name in Java, not a keyword, so a variable called
+            // `var` is read through its members like any other receiver.
+            (NOISE.contains(&word.as_str())
+                && !(self.lang.tag == "JAVA" && KT_NAMES.contains(&word.as_str()))
+                && !(self.lang.tag == "JAVA" && word == "var" && self.op_byte(1) == b'.'))
                 || (self.lang.tag == "SWIFT" && word == "try")
                 || (self.lang.tag == "CS" && matches!(word.as_str(), "checked" | "unchecked"))
                 // `public static X operator !(X b) { … }`: `operator` is the keyword
@@ -3704,5 +3709,14 @@ mod tests {
         assert_eq!(form("py", "Repo(db).find(key)").1, ["Repo", "Repo().find"]);
         assert_eq!(form("py", "Repo(db).call(key)").1, ["Repo", "Repo().call"]);
         assert_eq!(form("py", "Repo(db)(key).find(x)").1, ["Repo", ".call", ".find"]);
+    }
+
+    #[test]
+    fn a_java_variable_named_var_keeps_its_members() {
+        // `Var var = (Var) value; gen.push(var.ns.name.toString())`: `var` is a
+        // reserved type name, not a keyword, so the receiver stays in the path.
+        let (out, calls) = form("java", "gen.push(var.ns.name.toString())");
+        assert_eq!(calls, ["gen.push", "var.ns.name.toString"]);
+        assert!(out.contains(r#"["n","var.ns.name"]"#) || out.contains("var.ns.name"), "{out}");
     }
 }
