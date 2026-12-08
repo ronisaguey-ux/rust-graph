@@ -188,15 +188,52 @@ Adding a language means adding rows to one table (`src/langs.rs`) — extension,
 tag, keyword sets, comment style, definition patterns. There is no grammar to
 generate and no build step.
 
-## Corpus progress
+## Where the work stands
 
-The engine is measured on a 45-language corpus of **91,953 files**. A file counts
-as a *fallback* when the deep reader cannot pair its events and the lexer's
-record is kept instead; the goal is every language under **120 files with a
-fallback**.
+Two readers exist and are held to each other by a guard: a one-pass lexer that
+reads every language, and a CST parser behind `--deep` that currently extracts a
+fact table for **five languages** — Python, JavaScript/TypeScript (one shared
+reader), Rust, Go and Java. Only Python, JavaScript, TypeScript and Rust
+are chosen by `auto`; Go and Java have tables but their records still lose to the
+lexer often enough that the guard keeps the lexer, so paying for a second parse
+would be wasted (`src/deep_facts/mod.rs:786`).
 
-**28 of 45 languages are under 120.** The seventeen still over, measured
-2026-11-24 with `RG_LOSSES=1 RG_AUDIT=1`:
+The other 40 languages parse in `crates/deep-grammars` and pass the guard, but
+have no fact-extraction table, so their files stay on the lexer path. That is the
+largest remaining gap, and it is a coverage decision, not a parser defect.
+
+### The gates
+
+A language is not done because its file percentage looks small: the corpus median
+file is 94 lines, so a fallback on a 40-line file and a fallback on an 1,800-line
+file count the same in a file percentage and nothing like the same to a reader.
+These are the official acceptance gates (`docs/TARGETS.md`):
+
+| gate | value | why |
+|:--|--:|:--|
+| **LOC-weighted fallback per language** | **≤ 2%** | the real measure of how much code a CST reader cannot record |
+| file-weighted fallback per language | ≤ 5% | a floor, not the goal — it flatters an empty file |
+| corpus-wide LOC lost | ≤ 0.5% | stops a few huge languages hiding behind the small ones |
+| largest single FRCE class | ≤ 20% of remaining losses | keeps the work targeted instead of sprawling |
+| FRCE unclassified | < 3% | a fallback whose reason nobody can name is not a lead |
+
+Every attempt reports both weightings, on both corpora (normal and 700+ LOC),
+before and after. A change that improves one weighting and worsens the other is a
+revert.
+
+### Last measured
+
+Four corpora, 2026-11-17, release binary, `tools/phase4_gate.py`:
+
+| corpus | files | files with a fallback |
+|:--|--:|--:|
+| JavaScript | 1,854 | 0 |
+| TypeScript | 2,000 | 2 |
+| Python | 568 | 0 |
+| Rust | 1,816 | 3 |
+
+Last full 45-language sweep, 2026-11-24, 91,953 files (`RG_LOSSES=1 RG_AUDIT=1`).
+Seventeen languages were still over the old 120-file line:
 
 | Language | Files with fallback | Loss rows |
 |:--|--:|--:|
@@ -218,44 +255,75 @@ fallback**.
 | Zig | 198 | 9,159 |
 | Solidity | 139 | 184 |
 
-The other twenty-eight are already under the line: Crystal 118, F# 114, Nim 112,
+The other twenty-eight were already under it: Crystal 118, F# 114, Nim 112,
 Clojure 106, Java 93, Kotlin 84, Scala 82, Groovy 80, COBOL 70, Swift 68,
 Elixir 63, Fortran 45, SQL 40, D 28, TypeScript 28, Rust 26, JavaScript 23,
 Python 23, OCaml 20, C 16, VB.NET 12, Perl 9, C++ 7, Julia 7, Visual Basic 1,
 Assembly 0, Elm 0, MATLAB 0.
 
-Across the campaign so far, files with a fallback fell from **12,946 to 9,917**
-— a reduction of 3,029 — with the last round alone cutting 912 files and 6,411
-loss rows across three languages. Two numbers matter when judging a change:
-files only fall when a file loses its *last* loss, so the row count is the honest
-progress bar, and a change that raises rows is a regression even if files fall.
+Two numbers matter when judging a change: files only fall when a file loses its
+*last* loss, so the row count is the honest progress bar, and a change that
+raises rows is a regression even if files fall. The 120-file line is the old
+counter — the gates above replace it, and a language is only done when the
+LOC-weighted and file-weighted numbers both clear.
 
-## Status and roadmap
+## Plan
 
-**Right now.** A three-language campaign: ruby, erlang and pascal each get up to
-25 built-and-measured attempts per run, strictly one language at a time, and a
-language leaves the queue only when it is under 120 files with a fallback.
-Round 4 cut 912 files and 6,411 loss rows across exactly those three; pascal is
-mid-run at 525 files / 2,860 rows with 17 of its 25 attempts still to go.
+The checklist this repository is being executed against, in order. Later phases
+do not start early; each one is gated by the numbers of the phase before it.
 
-**Next.**
+- [x] **Phase 0 — two readers, one guard.** A one-pass lexer and a CST parser
+      produce the same facts, and `pipeline::loses` names the fact whenever the
+      CST misses one. A file is only read by the CST when it covers every lexer
+      fact; otherwise the lexer's record is kept and the loss is counted.
+- [x] **Phase 1 — the first five fact tables.** Python, JavaScript/TypeScript,
+      Rust, Go and Java have CST readers that emit symbols, calls, imports and
+      flow events. Four of them are wired into `auto`.
+- [ ] **Phase 2 — per-language targets for all 45.** Every language measured on
+      its 1,000+ file corpus against the gates above, with a baseline recorded per
+      language, so "progress" is a comparison against a number and not an
+      impression. The 2026-11-24 sweep is the current baseline for the 45.
+- [ ] **Phase 3 — a fact table for the remaining 40 languages**, in tiers so each
+      landing is measurable:
+      - tier 1 (web, cloud, enterprise SAST): PHP, C#, Ruby, Kotlin, Swift, Dart,
+        C, C++;
+      - tier 2 (scripting, ops, smart contracts): Shell, PowerShell, Solidity,
+        Lua, Perl, Elixir, Scala, Groovy;
+      - tier 3 (systems, legacy, scientific): Erlang, Haskell, OCaml, F#, Clojure,
+        Zig, Nim, D, Pascal, COBOL, Fortran, R, Julia, SQL, AWK, Tcl, Objective-C,
+        Visual Basic, Elm, Crystal, Assembly, MATLAB.
+      A new table exposes `CST_MISSING_KIND` and `PAIR_AMBIGUOUS` mismatches an
+      empty table never hit, so each tier is measured before the next begins.
+- [ ] **Phase 4 — every language under the gates.** LOC-weighted ≤ 2% and
+      file-weighted ≤ 5% per language, ≤ 0.5% corpus-wide LOC lost, FRCE classes
+      ranked and attacked largest-first, unclassified under 3%.
+- [ ] **Phase 5 — the parser gate across languages.** `tests/parser_gate.rs`
+      currently enforces a 2x speed-up over Tree-sitter and zero clean-file
+      regressions on pinned Python corpora. Extend the pinned 200-file slices to
+      TypeScript, Rust, Go, Java, C#, PHP, Ruby and C++, so every release is
+      checked on every wired language.
+- [ ] **Phase 6 — the blind sample.** Once all 45 languages pass on the tuning
+      corpora, stop trusting them: draw a sealed blind sample by repository (a
+      slice that was never tuned against, drawn from repositories the corpus has
+      not seen), run it once, and record the number. If it fails any gate, fix
+      against the failures it exposes — and a sample that has now been looked at
+      is training data, not a blind one, so discard it and draw a **new** blind
+      sample. Repeat, fix-then-fresh-sample, until a blind sample drawn and
+      measured cold passes the gates on every language. A language whose corpus
+      cannot be split is measured cold from freshly fetched repositories and makes
+      no split-holdout claim.
 
-1. Finish pascal, then php (675) and dart (668), 25 attempts each.
-2. Then the queue in order: tcl 684, r 622, lua 551, C# 529, Haskell 507,
-   Shell 436, Go 432, AWK 284, PowerShell 262, Objective-C 246, Zig 198,
-   Solidity 139.
-3. Grow the measurement corpus to a **1,000-file floor per language** — 25 of
-   the 45 corpora are below it today, the smallest being Rust at 91 — using
-   SHA-256 dedupe, a 100-file cap per source repository, and dialect coverage
-   where it matters (Postgres/MySQL/SQLite/T-SQL for SQL, POSIX sh and bash
-   for Shell, modern and legacy headers for C++).
-4. Re-baseline every language after the corpus grows: a bigger corpus moves the
-   counts, and a stale baseline is how a phantom regression gets chased.
+**What is running now.** Phase 2 and 3: the four `auto` languages are held at
+their numbers above, and the next tables are the tier-1 languages (PHP, C#, Ruby,
+Kotlin, Swift, Dart, C, C++) measured on the 45-language corpora. The rule the
+campaign runs on: measure before and after every change, track loss rows as well
+as files, revert any change that raises rows, and state the resume point when a
+run ends mid-language.
 
-**The rules the campaign runs on.** Measure before and after every change, track
-loss rows as well as files, revert any change that raises rows, and state the
-resume point when a run ends mid-language. A run is judged on attempts actually
-measured, not on how many languages it touched.
+**End goal.** A full tree-sitter equivalent — or better — rewritten in Rust:
+every grammar hand-written, no C, no crates, all 45 languages on one CST reader
+with fact tables on top. Everything above is the path there, not a detour from
+it.
 
 ## How it works
 
