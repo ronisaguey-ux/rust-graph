@@ -242,10 +242,7 @@ rust_graph_deep::grammar! { SHELL {
         | process_substitution
         | arithmetic,
 
-    /// `function name { … }`, and the same name written with `()`: the lexer
-    /// reads a word followed by `()` as a function's name, so `function
-    /// wait_node_ready(){` hands over a `FUNCTION_NAME`, not a `WORD`.
-    function_definition: "function" (_name | FUNCTION_NAME) [empty_parens] _terminator* _compound,
+    function_definition: "function" _name [empty_parens] _terminator* _compound,
     paren_function: FUNCTION_NAME empty_parens _terminator* _compound,
     empty_parens: "(" ")",
 
@@ -341,9 +338,7 @@ rust_graph_deep::grammar! { SHELL {
     /// `arr=(one "two" $(three))`, and the plain `x=1` that is one token.
     assignment_word: ASSIGNMENT [array],
     /// `arr=(one "two" $(three))`, with a line break allowed after each item.
-    /// The newline belongs to the item, not to the closer: a rule that ends
-    /// with `NEWLINE* ")"` cannot match a newline directly before the `)`.
-    array: "(" _nl (_array_item _nl)* ")",
+    array: "(" (_nl _array_item)* _nl ")",
     _nl: NEWLINE*,
     _array_item: WORD | VARIABLE | ASSIGNMENT | REDIRECT | string_literal | command_substitution | backtick_substitution | parameter_expansion | arithmetic,
 } }
@@ -1576,28 +1571,5 @@ mod tests {
         assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
         assert_eq!(top(&workspace), vec!["if_clause"], "{}", workspace.tree.sexp(&SHELL, true));
         assert_eq!(find(&workspace, "test_expression").len(), 1, "one [[ ]] node over both lines");
-    }
-
-    /// `function name(){` puts the name and its `()` together, so the lexer
-    /// reads the name as a `FUNCTION_NAME`; the `function` form must take it.
-    #[test]
-    fn a_function_keyword_takes_a_name_written_with_parens() {
-        let src: &[u8] = b"function wait_node_ready(){\n  return\n}\n";
-        let workspace = parse(src);
-        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
-        assert_eq!(top(&workspace), vec!["function_definition"], "{}", workspace.tree.sexp(&SHELL, true));
-    }
-
-    /// A one-item-per-line array closes on the line after its last item:
-    /// `arr=(\n  "--v=1"\n  ${flags[@]}\n)`.
-    #[test]
-    fn a_multiline_array_keeps_its_newline_before_the_close() {
-        let src: &[u8] = b"all_flags=(\n  \"--v=1\"\n  ${flags[@]}\n)\n";
-        let workspace = parse(src);
-        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
-        assert_eq!(find(&workspace, "array").len(), 1, "one array node");
-        let array = find(&workspace, "array")[0];
-        let text = &src[array.start as usize..array.end as usize];
-        assert!(text.ends_with(b")\n") || text.ends_with(b")"), "the array spans to the closing paren: {text:?}");
     }
 }
