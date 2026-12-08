@@ -2835,6 +2835,12 @@ impl<'a> Walker<'a> {
                 };
                 self.bound.push((value, name));
             }
+            // A field whose value is a function *declares* it, and the
+            // one-pass reader writes a definition with no assignment beside it
+            // (`static create = <O …>( ): Z<O> => …` is `U.create` and no `a`
+            // event). Falling through wrote an assignment the source does not
+            // contain, and it was the only fact the two records disagreed on.
+            return;
         }
         // `@serializeAsTexture()` / `@expandToProperty(..)` / `public accessor
         // t: T = null;`: the node starts at its first decorator, and the

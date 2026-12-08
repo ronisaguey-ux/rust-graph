@@ -18945,21 +18945,31 @@ impl<'a> Walker<'a> {
                 if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
                     cand_targets.push(vec![nm]);
                 }
-                for tlist in cand_targets {
-                    let mut ev = format!(r#"["a",{ln32},["#);
-                    for (ti, t) in tlist.iter().enumerate() {
-                        if ti > 0 { ev.push(','); }
-                        push_string(&mut ev, t);
-                    }
-                    ev.push_str("],");
-                    ev.push_str(&val_json);
-                    ev.push_str(",0]");
-                    for &tsi in &target_syms {
-                        let sidx = safe_call_idx[tsi];
-                        if sidx == 0 {
-                            extra_events[tsi].push(ev.clone());
-                        } else {
-                            extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                // `static create = <O extends Readonly<[X, Y]>>(\n  ): Z<O> => {`: the
+                // initialiser is a generic-headed arrow, which the CST reads as a
+                // definition and writes no assignment for. A target list here is a
+                // fact in neither the source nor the tree, so skip only the `a`
+                // event; the `r` and `x` events below still describe the body.
+                let rhs_head = code.get(ep + 1..).unwrap_or("").trim_start();
+                let generic_arrow = rhs_head.starts_with('<')
+                    && (ln..=cur.min(n_lines)).any(|line| lines[line - 1].contains("=>"));
+                if !generic_arrow {
+                    for tlist in cand_targets {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        for (ti, t) in tlist.iter().enumerate() {
+                            if ti > 0 { ev.push(','); }
+                            push_string(&mut ev, t);
+                        }
+                        ev.push_str("],");
+                        ev.push_str(&val_json);
+                        ev.push_str(",0]");
+                        for &tsi in &target_syms {
+                            let sidx = safe_call_idx[tsi];
+                            if sidx == 0 {
+                                extra_events[tsi].push(ev.clone());
+                            } else {
+                                extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                            }
                         }
                     }
                 }
