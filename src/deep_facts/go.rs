@@ -12056,6 +12056,15 @@ fn dotted_piece(text: &str) -> bool {
     /// line of `replace`, which is what a reader points at; Tree-sitter's node
     /// start would say the line of `path`.
     pub(crate) fn call_line(&self, callee: u32, call: u32) -> u32 {
+        // `throw new IllegalArgumentException\n// note\n(message)`: the lexer
+        // files a creation on the line of its `(`, the token that makes it a
+        // call, while the type name that is its callee can sit lines above.
+        if self.kinds.family == Family::Java && self.kind(call) == "object_creation_expression" {
+            let args = self.child_of_kind(call, "argument_list").or_else(|| self.child_of_kind(call, "arguments"));
+            if let Some(args) = args {
+                return self.line(args);
+            }
+        }
         match self.kind(callee) {
             // `ParametersBuilder().apply { … }.build()`: a chain broken over
             // lines is one navigation expression that starts on the first

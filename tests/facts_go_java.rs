@@ -208,3 +208,15 @@ fn a_java_for_init_that_assigns_is_an_assignment() {
     assert!(bulk.events.contains("[\"a\",4,[\"i\"],0,"), "{}", bulk.events);
     assert!(bulk.events.contains("[\"a\",6,[\"i\"],[\"m\",[[\"n\",\"size\"],[\"n\",\"w\"]]]"), "{}", bulk.events);
 }
+
+/// `throw new IllegalArgumentException` / `// note` / `(message)`: the lexer
+/// files a creation on the line of its `(`, so a comment between the type and
+/// its argument list must not leave the call dated lines above it (clojure
+/// Compiler.emit, 9,743 lines in one fallback).
+#[test]
+fn a_java_creation_is_dated_to_its_argument_list() {
+    let src = b"class T {\n    void f() {\n        throw new IllegalArgumentException\n//          note\n            (\"a\");\n    }\n}\n";
+    let cst = parse_file(src, Lang::Java).expect("parses");
+    let facts = extract(src, &cst, Lang::Java);
+    assert_eq!(calls(&facts, "T.f"), vec![("IllegalArgumentException".to_string(), 5)]);
+}
