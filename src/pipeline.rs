@@ -3869,6 +3869,21 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
     let mut found = Vec::new();
     atoms(&lexer.value, &mut wanted);
     atoms(&deep.value, &mut found);
+    // A call is a fact about a call, not a name loose on a line. The lexer's
+    // `a = 1 ? g(x) : 2` is one call carrying `x`; a CST that could not read
+    // the statement writes the statement-level `a` with `0` and, beside it, a
+    // merge of the whole line (`m:[…,k(a):0,n:a,0,c(0;[0]),n:g,n:x,…]`). The
+    // merge carries `x` from the `def` header and a call from the body, so
+    // comparing against every atom of it said the call's argument survived
+    // when the CST's own call had dropped it. Scope the pool to the calls a
+    // merge contains: the names an argument needs must be in a call.
+    if value_form(&lexer.value) == "c" && matches!(value_form(&deep.value), "m" | "t") {
+        let mut scoped = Vec::new();
+        call_atoms(&deep.value, &mut scoped);
+        if !scoped.is_empty() {
+            found = scoped;
+        }
+    }
     let mut missing: Vec<&String> = Vec::new();
     if found.len() > 32 && !found.iter().any(|r| r.ends_with('.')) {
         let mut exact_set: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(found.len());
@@ -4111,6 +4126,43 @@ fn atoms(shape: &str, out: &mut Vec<String>) {
         }
     }
     out.push(shape.to_string());
+}
+
+/// The atoms of every call a value contains, and nothing loose around them.
+///
+/// A merge is the CST's reading of tokens it could not file: the names of a
+/// declaration header and of every expression on the line sit in one flat
+/// list. Containment over that list let a name from the header stand in for an
+/// argument a call had dropped, so a value the lexer read as one call is
+/// compared against the calls of the merge, not against the whole line.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn call_atoms(shape: &str, out: &mut Vec<String>) {
+    let bytes = shape.as_bytes();
+    let mut at = 0;
+    while at + 1 < bytes.len() {
+        if bytes[at] != b'c' || bytes[at + 1] != b'(' {
+            at += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut end = None;
+        for (offset, ch) in shape[at + 1..].char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(at + 1 + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { return };
+        atoms(&shape[at..end], out);
+        at = end;
+    }
 }
 
 /// Split a shape list at commas that are not inside a nested shape.
