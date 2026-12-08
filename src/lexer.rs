@@ -536,6 +536,15 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     parts.push(self.balanced_expr(b'{', b'}'));
                 }
+                b'$' if interp == Interp::Dollar && self.lang.tag == "SH" && self.peek(1) == b'(' => {
+                    // `"$(cmd "arg")"`: the substitution is code of its own, so a
+                    // quote inside it closes there and not the string around it.
+                    // Read as plain text, `"an alias's --only"` opened a single
+                    // quote that ran on to the next apostrophe in the file and
+                    // the word that followed became a call (`_∞`).
+                    self.pos += 2;
+                    self.balanced_expr(b'(', b')');
+                }
                 b'$' if interp == Interp::Dollar => {
                     if self.peek(1) == b'{' {
                         self.pos += 2;
@@ -1484,6 +1493,24 @@ mod tests {
         let v_parts = v_str.interp.unwrap();
         assert_eq!(v_parts.len(), 1);
         assert_eq!(&body[v_parts[0].0 as usize..v_parts[0].1 as usize], b"VERSION");
+    }
+
+    #[test]
+    fn shell_command_substitution_inside_quotes_closes_its_own_quotes() {
+        // `"$(cmd "an alias's --only")"`: the apostrophe belongs to the
+        // substitution's own string. Read as plain text it opened a single
+        // quote that ran on to the next apostrophe in the file, and the word
+        // after that became a call (`_∞` in nvm.sh).
+        let src_text = "v=\"$(norm \"${A#x}\" \"an alias's \\`--only\\`\")\"\ny='_∞'\nafter\n";
+        assert_eq!(words("sh", src_text), ["v", "y", "after"]);
+        let body = src_text.as_bytes();
+        let lang = by_content("sh", body).unwrap();
+        let mut lexer = Lexer::new(body, lang);
+        lexer.next(); // v
+        lexer.next(); // =
+        let v_str = lexer.next();
+        assert_eq!(v_str.kind, Kind::Str);
+        assert_eq!(&body[v_str.start as usize..v_str.end as usize], b"\"$(norm \"${A#x}\" \"an alias's \\`--only\\`\")\"");
     }
 
     #[test]
