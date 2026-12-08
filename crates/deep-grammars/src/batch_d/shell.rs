@@ -231,7 +231,16 @@ rust_graph_deep::grammar! { SHELL {
     _case_pattern: case_word ("|" case_word)*,
     /// One pattern: a word may be pieces run together, `*"$x"*` and `a"$b"c`.
     case_word: (_word_piece)+,
-    _word_piece: WORD | VARIABLE | ASSIGNMENT | string_literal | parameter_expansion | command_substitution | backtick_substitution,
+    _word_piece:
+        WORD
+        | VARIABLE
+        | ASSIGNMENT
+        | string_literal
+        | parameter_expansion
+        | command_substitution
+        | backtick_substitution
+        | process_substitution
+        | arithmetic,
 
     function_definition: "function" _name [empty_parens] _terminator* _compound,
     paren_function: FUNCTION_NAME empty_parens _terminator* _compound,
@@ -265,7 +274,16 @@ rust_graph_deep::grammar! { SHELL {
         | arithmetic,
 
     _name: WORD,
-    _word: WORD | VARIABLE | ASSIGNMENT | string_literal | parameter_expansion | command_substitution | backtick_substitution,
+    _word:
+        WORD
+        | VARIABLE
+        | ASSIGNMENT
+        | string_literal
+        | parameter_expansion
+        | command_substitution
+        | backtick_substitution
+        | process_substitution
+        | arithmetic,
 
     /// `<<EOF`: the body is the next `heredoc_body`, which the command owns.
     heredoc_redirect: HEREDOC_START,
@@ -1401,6 +1419,20 @@ mod tests {
         assert_eq!(find(&workspace, "test_expression").len(), 1);
         assert_eq!(find(&workspace, "arithmetic").len(), 2);
         assert_eq!(find(&workspace, "process_substitution").len(), 2);
+    }
+
+    /// git-completion.bash writes `$((__git_cmd_idx+1))` as a `case` pattern.
+    /// Arithmetic was not a word piece there, so the `((` opened an arithmetic
+    /// command and the pattern's own `)` closed the wrong thing; the whole case
+    /// clause became an error. Inside a pattern `$(( ))` is just a word.
+    #[test]
+    fn an_arithmetic_expansion_is_a_case_pattern() {
+        let src: &[u8] = b"case \"$cword\" in\n$((__git_cmd_idx+1))) echo one ;;\n*) echo two ;;\nesac\n";
+        let workspace = parse(src);
+        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(top(&workspace), vec!["case_clause"], "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(find(&workspace, "arithmetic").len(), 1, "the pattern's $(( )) is one arithmetic node");
+        assert_eq!(find(&workspace, "case_word").len(), 2, "each clause has one pattern word");
     }
 
     /// Prints the top-level kinds of every fixture, so the table above is
