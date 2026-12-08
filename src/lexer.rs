@@ -1236,11 +1236,14 @@ impl<'a> Lexer<'a> {
         }
         if byte == b'\'' {
             // A char literal may hold a longer escape than `\n`: `\x0c` is four
-            // characters and `\u{1F600}` more, so a fixed width of three ended
-            // the literal nowhere and the escape was read as a name.
+            // characters, `\u{1F600}` is braced Unicode, and Go rune literals
+            // also allow octal (`\000`), `\uXXXX`, and `\UXXXXXXXX`.
             let width = if self.peek(1) == b'\\' {
                 match self.peek(2) {
                     b'x' => 5,
+                    b'u' if self.lang.tag == "GO" && (3..7).all(|i| self.peek(i).is_ascii_hexdigit()) => 7,
+                    b'U' if self.lang.tag == "GO" && (3..11).all(|i| self.peek(i).is_ascii_hexdigit()) => 11,
+                    b'0'..=b'7' if self.lang.tag == "GO" && (2..5).all(|i| matches!(self.peek(i), b'0'..=b'7')) => 5,
                     b'u' => {
                         let mut at = 3;
                         while at < 12 && self.peek(at) != b'}' {
@@ -1496,5 +1499,21 @@ mod tests {
     fn powershell_here_strings_stay_balanced() {
         let src_text = "$Invalid = @\"\n\\/\"[]:|<>+=;,?*\n\"@\n$def = @'\n@{\n  'Key1' = 'Value1'\n}\n'@\n$after = 1\n";
         assert_eq!(words("ps1", src_text), ["Invalid", "def", "after"]);
+    }
+
+    #[test]
+    fn go_rune_escape_literals_lex_as_strings() {
+        let src_text = "quote := '\\000'\nstart := 0\nconst BOM = '\\uFEFF'\nnextLo := '\\u0000'\nmaxRune := '\\U0010FFFF'\n";
+        assert_eq!(words("go", src_text), ["quote", "start", "const", "BOM", "nextLo", "maxRune"]);
+        let lang = by_content("go", src_text.as_bytes()).unwrap();
+        let mut lexer = Lexer::new(src_text.as_bytes(), lang);
+        let strs: Vec<&str> = std::iter::from_fn(|| {
+            let tok = lexer.next();
+            (tok.kind != Kind::Eof).then_some(tok)
+        })
+        .filter(|tok| tok.kind == Kind::Str)
+        .map(|tok| &src_text[tok.start as usize..tok.end as usize])
+        .collect();
+        assert_eq!(strs, ["'\\000'", "'\\uFEFF'", "'\\u0000'", "'\\U0010FFFF'"]);
     }
 }
