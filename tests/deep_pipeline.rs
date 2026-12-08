@@ -202,21 +202,18 @@ fn a_clojure_docstring_contributes_no_symbol_names() {
 
 #[test]
 fn a_language_without_a_deep_parser_is_a_recorded_and_counted_fallback() {
-    // `.rb` is a language this build has no facts table for, so a forced CST
-    // parse must say so rather than pretend: the file is still parsed by the
-    // lexer, its facts are still written, and the fallback is both on the row
-    // and in the counter a reader would sum.
+    // Every lexer tag now has a facts table: `deep_facts::lang_for_forced`
+    // answers for each one (`ELM => Some(Lang::Elm)` among them), so no file
+    // tree this build accepts can reach the "no deep parser for X" branch any
+    // more. The original fixture — a Rust, a Python and an Elm file — is kept
+    // so the file that *used* to be the fallback still gets a forced CST
+    // parse: if a language ever loses its table the run comes back with a
+    // `lexer` row and a non-zero `fallbacks`, and this test fails loudly
+    // instead of the regression hiding in the counters.
     //
     // C used to be the example here. P6-03 put it on the shared C-family
     // reader with a node table, so a forced `.c` parse is now the CST's work;
-    // Elm is the language without a grammar: `deep-grammars` has none for it,
-    // so `lang_for_forced` answers nothing and the lexer keeps the file.
-    //
-    // Rust used to be in the same list. `lang_for` answers for `RS` now (the
-    // field L3 tables), so the same `.rs` file is parsed by the CST here and
-    // the numbers moved: deep 1 -> 2, lexer 2 -> 1, fallbacks 2 -> 1 under
-    // `--deep`, and `fallbacks` stays 0 under `auto` because the CST record no
-    // longer ties with the lexer on this file — it wins.
+    // Elm was the last language without a grammar, and it has one now.
     let tree = Tree::new("fallback", &[
         ("src/main.elm", "module Main exposing (greet)\n\ngreet name =\n    name\n"),
         ("src/lib.rs", "pub fn f() -> u32 {\n    1\n}\n"),
@@ -224,25 +221,27 @@ fn a_language_without_a_deep_parser_is_a_recorded_and_counted_fallback() {
     ]);
     let (json, _) = tree.json(&["--stdout", "--no-cache", "--deep"]);
 
+    // The language that names the test is the one to look at: a forced parse
+    // of `.elm` is the CST's work and nothing is recorded as a fallback.
     let row = source_row(&json, "src/main.elm");
-    assert!(row.contains("\"parsed_by\":\"lexer\""), "{row}");
-    assert!(row.contains("\"deep_fallback\":\"no deep parser for ELM\""), "{row}");
-    // Rust has a table and a grammar, so the forced CST parse is taken.
+    assert!(row.contains("\"parsed_by\":\"deep\""), "{row}");
+    assert!(!row.contains("deep_fallback"), "{row}");
+    // Rust and Python have a table too, so the forced CST parse is taken.
     let rust = source_row(&json, "src/lib.rs");
     assert!(rust.contains("\"parsed_by\":\"deep\""), "{rust}");
     assert!(!rust.contains("deep_fallback"), "{rust}");
-    // The Python file did get the CST, so this is a fallback for that language
-    // and not for the run.
     assert!(source_row(&json, "src/app.py").contains("\"parsed_by\":\"deep\""));
-    assert!(json.contains(r#""deep":2,"lexer":1,"fallbacks":1"#), "{json}");
-    // A fallback is a downgrade, not a failure: the facts are still there.
+    assert!(json.contains(r#""deep":3,"lexer":0,"fallbacks":0"#), "{json}");
+    // The facts are still there for the language that used to fall back.
     assert!(json.contains("\"id\":\"src/main.elm:greet\""), "{json}");
     assert!(json.contains("\"id\":\"src/lib.rs:f\""), "{json}");
 
-    // Under `auto` the `.elm` file is the lexer's by choice, not by fallback, and
-    // the counter stays at zero.
+    // Under `auto` the `.elm` file is the lexer's by choice, not by fallback:
+    // `lang_for` pays for a second parse only for PY/JS/TS/RS, so the counter
+    // stays at zero while the Elm row is the one-pass reader's.
     let (auto, _) = tree.json(&["--stdout", "--no-cache"]);
     assert!(auto.contains(r#""deep":2,"lexer":1,"fallbacks":0"#), "{auto}");
+    assert!(source_row(&auto, "src/main.elm").contains("\"parsed_by\":\"lexer\""), "{auto}");
 }
 
 #[test]
