@@ -139,50 +139,63 @@ beyond direct assignment, no points-to analysis, no interprocedural fixpoint.
 45 languages, 89 extensions. `.m` is resolved by content — Objective-C and
 MATLAB look alike at a glance and do not at the first line.
 
-| Language | Extensions |
-|:--|:--|
-| C | `.c` `.h` |
-| C++ | `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` `.ipp` |
-| C# | `.cs` |
-| Clojure | `.clj` `.cljc` `.cljs` |
-| COBOL | `.cbl` `.cob` `.cpy` |
-| Crystal | `.cr` |
-| D | `.d` |
-| Dart | `.dart` |
-| Elixir | `.ex` `.exs` |
-| Elm | `.elm` |
-| Erlang | `.erl` `.hrl` |
-| F# | `.fs` `.fsx` |
-| Fortran | `.f` `.f03` `.f08` `.f90` `.f95` `.for` |
-| Go | `.go` |
-| Groovy | `.gradle` `.groovy` |
-| Haskell | `.hs` `.lhs` |
-| Java | `.java` |
-| JavaScript | `.js` `.jsx` `.mjs` `.cjs` |
-| Julia | `.jl` |
-| Kotlin | `.kt` `.kts` |
-| Lua | `.lua` |
-| Nim | `.nim` |
-| Objective-C | `.mm` `.m` (by content) |
-| OCaml | `.ml` `.mli` |
-| Pascal | `.pas` `.pp` `.dpr` |
-| Perl | `.pl` `.pm` |
-| PHP | `.php` `.phtml` |
-| PowerShell | `.ps1` `.psm1` |
-| Python | `.py` `.pyi` |
-| R | `.r` `.rmd` |
-| Ruby | `.rb` `.rake` `.gemspec` |
-| Rust | `.rs` |
-| Scala | `.sc` `.scala` |
-| Shell | `.sh` `.bash` `.zsh` `.ksh` |
-| Solidity | `.sol` |
-| SQL | `.sql` `.ddl` |
-| Swift | `.swift` |
-| Tcl | `.tcl` |
-| TypeScript | `.ts` `.tsx` `.mts` `.cts` |
-| Visual Basic | `.vb` `.bas` `.cls` `.vbs` |
-| Zig | `.zig` |
-| AWK | `.awk` |
+The table is the whole language set in one place: the extensions a file is
+recognised by, how many files of that language fell back to the lexer in the
+last full sweep, what they cost in loss rows, and whether the CST reader already
+carries a fact table for it (`--deep`). Six rows are tagged — Python,
+JavaScript and TypeScript (one shared reader), Rust, Go and Java. Those are the
+languages where `--deep` produces facts and not just a parse; the rest parse in
+`crates/deep-grammars` and stay on the lexer path until their table exists.
+`—` in the loss-row column means that language was under the file gate when the
+sweep ran and its rows were not counted separately.
+
+| Language | Extensions | Files with fallback | Loss rows | Deep facts |
+|:--|:--|--:|--:|:--|
+| C | `.c` `.h` | 16 | — |  |
+| C++ | `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` `.ipp` | 7 | — |  |
+| C# | `.cs` | 529 | 869 |  |
+| Clojure | `.clj` `.cljc` `.cljs` | 106 | — |  |
+| COBOL | `.cbl` `.cob` `.cpy` | 70 | — |  |
+| Crystal | `.cr` | 118 | — |  |
+| D | `.d` | 28 | — |  |
+| Dart | `.dart` | 668 | 1,081 |  |
+| Elixir | `.ex` `.exs` | 63 | — |  |
+| Elm | `.elm` | 0 | — |  |
+| Erlang | `.erl` `.hrl` | 741 | 893 |  |
+| F# | `.fs` `.fsx` | 114 | — |  |
+| Fortran | `.f` `.f03` `.f08` `.f90` `.f95` `.for` | 45 | — |  |
+| Go | `.go` | 432 | 514 | `--deep` |
+| Groovy | `.gradle` `.groovy` | 80 | — |  |
+| Haskell | `.hs` `.lhs` | 507 | 508 |  |
+| Java | `.java` | 93 | — | `--deep` |
+| JavaScript | `.js` `.jsx` `.mjs` `.cjs` | 23 | — | `--deep` |
+| Julia | `.jl` | 7 | — |  |
+| Kotlin | `.kt` `.kts` | 84 | — |  |
+| Lua | `.lua` | 551 | 795 |  |
+| MATLAB | `.m` (by content) | 0 | — |  |
+| Nim | `.nim` | 112 | — |  |
+| Objective-C | `.mm` `.m` (by content) | 246 | 358 |  |
+| OCaml | `.ml` `.mli` | 20 | — |  |
+| Pascal | `.pas` `.pp` `.dpr` | 525 | 2,860 |  |
+| Perl | `.pl` `.pm` | 9 | — |  |
+| PHP | `.php` `.phtml` | 675 | 1,330 |  |
+| PowerShell | `.ps1` `.psm1` | 262 | 263 |  |
+| Python | `.py` `.pyi` | 23 | — | `--deep` |
+| R | `.r` `.rmd` | 622 | 7,194 |  |
+| Ruby | `.rb` `.rake` `.gemspec` | 1,143 | 1,485 |  |
+| Rust | `.rs` | 26 | — | `--deep` |
+| Scala | `.sc` `.scala` | 82 | — |  |
+| Shell | `.sh` `.bash` `.zsh` `.ksh` | 436 | 468 |  |
+| Solidity | `.sol` | 139 | 184 |  |
+| SQL | `.sql` `.ddl` | 40 | — |  |
+| Swift | `.swift` | 68 | — |  |
+| Tcl | `.tcl` | 684 | 684 |  |
+| TypeScript | `.ts` `.tsx` `.mts` `.cts` | 28 | — | `--deep` |
+| Visual Basic | `.vb` `.bas` `.cls` `.vbs` | 1 | — |  |
+| Zig | `.zig` | 198 | 9,159 |  |
+| AWK | `.awk` | 284 | 883 |  |
+| Assembly | `.asm` `.s` | 0 | — |  |
+| JSON | `.json` | 0 | — |  |
 
 Adding a language means adding rows to one table (`src/langs.rs`) — extension,
 tag, keyword sets, comment style, definition patterns. There is no grammar to
@@ -198,9 +211,10 @@ are chosen by `auto`; Go and Java have tables but their records still lose to th
 lexer often enough that the guard keeps the lexer, so paying for a second parse
 would be wasted (`src/deep_facts/mod.rs:786`).
 
-The other 40 languages parse in `crates/deep-grammars` and pass the guard, but
+The other 39 languages parse in `crates/deep-grammars` and pass the guard, but
 have no fact-extraction table, so their files stay on the lexer path. That is the
-largest remaining gap, and it is a coverage decision, not a parser defect.
+largest remaining gap, and it is a coverage decision, not a parser defect. The
+`--deep` column in the language table is the exact list: six rows, five readers.
 
 ### The gates
 
@@ -232,40 +246,11 @@ Four corpora, 2026-11-17, release binary, `tools/phase4_gate.py`:
 | Python | 568 | 0 |
 | Rust | 1,816 | 3 |
 
-Last full 45-language sweep, 2026-11-24, 91,953 files (`RG_LOSSES=1 RG_AUDIT=1`).
-Seventeen languages were still over the old 120-file line:
-
-| Language | Files with fallback | Loss rows |
-|:--|--:|--:|
-| Ruby | 1,143 | 1,485 |
-| Erlang | 741 | 893 |
-| Tcl | 684 | 684 |
-| PHP | 675 | 1,330 |
-| Dart | 668 | 1,081 |
-| R | 622 | 7,194 |
-| Lua | 551 | 795 |
-| C# | 529 | 869 |
-| Pascal | 525 | 2,860 |
-| Haskell | 507 | 508 |
-| Shell | 436 | 468 |
-| Go | 432 | 514 |
-| AWK | 284 | 883 |
-| PowerShell | 262 | 263 |
-| Objective-C | 246 | 358 |
-| Zig | 198 | 9,159 |
-| Solidity | 139 | 184 |
-
-The other twenty-eight were already under it: Crystal 118, F# 114, Nim 112,
-Clojure 106, Java 93, Kotlin 84, Scala 82, Groovy 80, COBOL 70, Swift 68,
-Elixir 63, Fortran 45, SQL 40, D 28, TypeScript 28, Rust 26, JavaScript 23,
-Python 23, OCaml 20, C 16, VB.NET 12, Perl 9, C++ 7, Julia 7, Visual Basic 1,
-Assembly 0, Elm 0, MATLAB 0.
-
-Two numbers matter when judging a change: files only fall when a file loses its
-*last* loss, so the row count is the honest progress bar, and a change that
-raises rows is a regression even if files fall. The 120-file line is the old
-counter — the gates above replace it, and a language is only done when the
-LOC-weighted and file-weighted numbers both clear.
+The per-language numbers in the table above come from the last full 45-language
+sweep, 2026-11-24, 91,953 files, release binary with `RG_LOSSES=1 RG_AUDIT=1`.
+The gates decide whether a language is done, not the raw count: files only fall
+when a file loses its *last* loss, so the row count is the honest progress bar,
+and a change that raises rows is a regression even when files fall.
 
 ## Plan
 
