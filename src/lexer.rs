@@ -820,6 +820,14 @@ impl<'a> Lexer<'a> {
             || quote == b'`'
             || self.lang.sigils
             || self.lang.interp == Interp::Hash
+            // A Clojure docstring is an ordinary string that carries raw
+            // newlines, and the `(f x)` forms its prose quotes are text. Read
+            // as a line-bounded string, those brackets counted as code and the
+            // enclosing `defn` never closed: `clojure/string.clj`'s `replace`
+            // swallowed every following definition, so the one-pass reader put
+            // hundreds of other forms' names on its line and the deep reader,
+            // which does track the string across lines, could not match them.
+            || self.lang.tag == "CLJ"
             || self.lang.tag == "RS";
         // A Go raw string has no escapes: a backslash is an ordinary byte, so
         // `\\?\` closes at its final backtick rather than swallowing it.
@@ -1403,6 +1411,15 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn clojure_docstrings_hold_no_identifiers_or_brackets() {
+        // A docstring quotes `(f x)` and `[a b]` as prose. If the string ends at
+        // the newline those brackets are read as code, the `defn` never closes,
+        // and every following form's names land on the definition's line.
+        let src = "(defn f\n  \"Prose about (:use clojure.string)\n  and [a b] here\n\"\n  [x]\n  (inc x))\nafter\n";
+        assert_eq!(words("clj", src), ["defn", "f", "x", "inc", "x", "after"]);
     }
 
     #[test]
