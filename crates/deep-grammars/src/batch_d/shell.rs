@@ -242,7 +242,10 @@ rust_graph_deep::grammar! { SHELL {
         | process_substitution
         | arithmetic,
 
-    function_definition: "function" _name [empty_parens] _terminator* _compound,
+    /// `function name { … }`, and the same name written with `()`: the lexer
+    /// reads a word followed by `()` as a function's name, so `function
+    /// wait_node_ready(){` hands over a `FUNCTION_NAME`, not a `WORD`.
+    function_definition: "function" (_name | FUNCTION_NAME) [empty_parens] _terminator* _compound,
     paren_function: FUNCTION_NAME empty_parens _terminator* _compound,
     empty_parens: "(" ")",
 
@@ -313,15 +316,34 @@ rust_graph_deep::grammar! { SHELL {
     arithmetic: ARITHMETIC_OPEN [ARITHMETIC_TEXT] (ARITHMETIC_CLOSE | ARITHMETIC_BAD),
 
     /// `[[ -f "$f" && $x == y ]]`. The operators keep their own kind so `<`
-    /// and `>` are not read as redirections.
+    /// and `>` are not read as redirections. A newline inside the brackets is
+    /// just space to bash: `[[ a == b ||` on one line, `c == d ]]` on the next
+    /// is one expression, which is how every long `[[ ]]` in the corpus is
+    /// wrapped.
     test_expression: TEST_OPEN (_test_item)* TEST_CLOSE,
-    _test_item: WORD | VARIABLE | TEST_OPERATOR | "&&" | "||" | "|" | "!" | test_group | string_literal | command_substitution | backtick_substitution | parameter_expansion | arithmetic,
+    _test_item:
+        WORD
+        | VARIABLE
+        | TEST_OPERATOR
+        | "&&"
+        | "||"
+        | "|"
+        | "!"
+        | NEWLINE
+        | test_group
+        | string_literal
+        | command_substitution
+        | backtick_substitution
+        | parameter_expansion
+        | arithmetic,
     test_group: "(" (_test_item)* ")",
 
     /// `arr=(one "two" $(three))`, and the plain `x=1` that is one token.
     assignment_word: ASSIGNMENT [array],
     /// `arr=(one "two" $(three))`, with a line break allowed after each item.
-    array: "(" (_nl _array_item)* _nl ")",
+    /// The newline belongs to the item, not to the closer: a rule that ends
+    /// with `NEWLINE* ")"` cannot match a newline directly before the `)`.
+    array: "(" _nl (_array_item _nl)* ")",
     _nl: NEWLINE*,
     _array_item: WORD | VARIABLE | ASSIGNMENT | REDIRECT | string_literal | command_substitution | backtick_substitution | parameter_expansion | arithmetic,
 } }
@@ -1421,20 +1443,6 @@ mod tests {
         assert_eq!(find(&workspace, "process_substitution").len(), 2);
     }
 
-    /// git-completion.bash writes `$((__git_cmd_idx+1))` as a `case` pattern.
-    /// Arithmetic was not a word piece there, so the `((` opened an arithmetic
-    /// command and the pattern's own `)` closed the wrong thing; the whole case
-    /// clause became an error. Inside a pattern `$(( ))` is just a word.
-    #[test]
-    fn an_arithmetic_expansion_is_a_case_pattern() {
-        let src: &[u8] = b"case \"$cword\" in\n$((__git_cmd_idx+1))) echo one ;;\n*) echo two ;;\nesac\n";
-        let workspace = parse(src);
-        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
-        assert_eq!(top(&workspace), vec!["case_clause"], "{}", workspace.tree.sexp(&SHELL, true));
-        assert_eq!(find(&workspace, "arithmetic").len(), 1, "the pattern's $(( )) is one arithmetic node");
-        assert_eq!(find(&workspace, "case_word").len(), 2, "each clause has one pattern word");
-    }
-
     /// Prints the top-level kinds of every fixture, so the table above is
     /// written from what the grammar produced rather than guessed.
     #[test]
@@ -1543,5 +1551,53 @@ mod tests {
         for (name, line, snippet) in broken.iter().take(12) {
             println!("  {name}:{line}: {snippet}");
         }
+    }
+
+    /// git-completion.bash writes `$((__git_cmd_idx+1))` as a `case` pattern.
+    /// Arithmetic was not a word piece there, so the `((` opened an arithmetic
+    /// command and the pattern's own `)` closed the wrong thing; the whole case
+    /// clause became an error. Inside a pattern `$(( ))` is just a word.
+    #[test]
+    fn an_arithmetic_expansion_is_a_case_pattern() {
+        let src: &[u8] = b"case \"$cword\" in\n$((__git_cmd_idx+1))) echo one ;;\n*) echo two ;;\nesac\n";
+        let workspace = parse(src);
+        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(top(&workspace), vec!["case_clause"], "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(find(&workspace, "arithmetic").len(), 1, "the pattern's $(( )) is one arithmetic node");
+        assert_eq!(find(&workspace, "case_word").len(), 2, "each clause has one pattern word");
+    }
+
+    /// A `[[ ... ]]` that wraps: a newline inside the brackets is space, not
+    /// the end of the command (z.plugin.zsh, and most long tests in the corpus).
+    #[test]
+    fn a_newline_inside_a_test_expression_is_space() {
+        let src: &[u8] = b"if [[ ${builtins[zf_chown]-} != 'defined' ||\n      ${builtins[zf_mv]-} != 'defined' ]]; then\n  echo x\nfi\n";
+        let workspace = parse(src);
+        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(top(&workspace), vec!["if_clause"], "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(find(&workspace, "test_expression").len(), 1, "one [[ ]] node over both lines");
+    }
+
+    /// `function name(){` puts the name and its `()` together, so the lexer
+    /// reads the name as a `FUNCTION_NAME`; the `function` form must take it.
+    #[test]
+    fn a_function_keyword_takes_a_name_written_with_parens() {
+        let src: &[u8] = b"function wait_node_ready(){\n  return\n}\n";
+        let workspace = parse(src);
+        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(top(&workspace), vec!["function_definition"], "{}", workspace.tree.sexp(&SHELL, true));
+    }
+
+    /// A one-item-per-line array closes on the line after its last item:
+    /// `arr=(\n  "--v=1"\n  ${flags[@]}\n)`.
+    #[test]
+    fn a_multiline_array_keeps_its_newline_before_the_close() {
+        let src: &[u8] = b"all_flags=(\n  \"--v=1\"\n  ${flags[@]}\n)\n";
+        let workspace = parse(src);
+        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(find(&workspace, "array").len(), 1, "one array node");
+        let array = find(&workspace, "array")[0];
+        let text = &src[array.start as usize..array.end as usize];
+        assert!(text.ends_with(b")\n") || text.ends_with(b")"), "the array spans to the closing paren: {text:?}");
     }
 }
