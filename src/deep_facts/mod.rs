@@ -26181,7 +26181,7 @@ impl<'a> Walker<'a> {
         let orig_n_syms = self.facts.symbols.len();
         let is_clj_sym = |b: u8| {
             b.is_ascii_alphanumeric()
-                || matches!(b, b'_' | b'-' | b'?' | b'!' | b'*' | b'+' | b'.' | b'/' | b'$')
+                || matches!(b, b'_' | b'-' | b'?' | b'!' | b'*' | b'+' | b'.' | b'/' | b'$' | b'=' | b'<' | b'>')
         };
 
         // 1. Missing Clojure `defn`/`defn-`/`defmacro`/`defmethod` symbols

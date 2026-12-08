@@ -748,7 +748,12 @@ pub const LANGUAGES: &[Language] = &[
         line_comments: &[";"],
         block_comments: &[],
         quotes: b"\"",
-        ident_extra: b"-?!*'",
+        // A Clojure symbol may carry `=`, `<` and `>` inside its name
+        // (`test=else?`, `not=`, `<=`-style predicates) and the deep grammar's
+        // `symbol_byte` reads them all as one token. Stripped of them here, the
+        // lexer split `test=else?` into `test` and `else?` and the CST's single
+        // symbol had no `else?`, so the file fell back.
+        ident_extra: b"-?!*'=<>",
         semicolons: false,
         defs: &["defn", "defn-", "defmacro"],
         classes: &[],
