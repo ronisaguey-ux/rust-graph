@@ -10,3 +10,7 @@ proc-macro = true
 
 [dependencies]
 deep-tables = { path = "../deep-tables" }
+
+# The grammar proofs under tests/ compile the real runtime, not a copy of it.
+[dev-dependencies]
+deep-rt = { path = "../deep-rt" }

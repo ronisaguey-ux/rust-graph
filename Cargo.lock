@@ -73,5 +73,6 @@ dependencies = [
 name = "rust-graph-deep"
 version = "0.1.0"
 dependencies = [
+ "deep-rt",
  "deep-tables",
 ]
