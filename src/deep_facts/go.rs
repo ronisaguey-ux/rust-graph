@@ -2687,6 +2687,15 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn declarator(&mut self, id: u32) {
+        self.declarator_in(id, false);
+    }
+
+    /// `header` is a `for` header's declarator: its value node is never visited
+    /// by the walk (the header is not a statement), so a definition there can
+    /// neither open its symbol nor write the assignment the one-pass lexer read
+    /// for the binding. The event is written here as `name = 0`, which is the
+    /// form the lexer reads a function value as.
+    pub(crate) fn declarator_in(&mut self, id: u32, header: bool) {
         let children = self.children(id);
         let Some(&name_node) = children.first() else { return };
         let equal = children.iter().position(|&child| self.kind(child) == "=");
@@ -2715,6 +2724,18 @@ impl<'a> Walker<'a> {
         }
         if self.kinds.definitions.iter().any(|def| def.kind == self.kind(def_node)) {
             let names = self.pattern_names(name_node);
+            if header && !names.is_empty() {
+                let line = self.line(id);
+                let mut text = format!("[\"a\",{line},[");
+                for (index, name) in names.iter().enumerate() {
+                    if index > 0 {
+                        text.push(',');
+                    }
+                    push_string(&mut text, name);
+                }
+                text.push_str("],0,0]");
+                self.event(&text);
+            }
             if let Some(name) = names.into_iter().next() {
                 self.bound.push((def_node, name));
             }
@@ -2873,6 +2894,21 @@ impl<'a> Walker<'a> {
                     self.for_init(item);
                 }
             }
+            // `for (var a, b = 1; …)`: the header holds a declaration node the
+            // walk never visits as a statement, so every declarator's binding
+            // and value is read here, in source order, instead of as one
+            // expression form the lexer's assignment cannot pair with.
+            "variable_declaration" | "lexical_declaration" | "const_declaration" if self.is_js() => {
+                for item in self.children(id) {
+                    match self.kind(item) {
+                        "variable_declarator" => self.declarator_in(item, true),
+                        _ => {
+                            let _ = self.form(item);
+                        }
+                    }
+                }
+            }
+            "variable_declarator" if self.is_js() => self.declarator_in(id, true),
             _ => {
                 let _ = self.form(id);
             }
