@@ -16,22 +16,12 @@
 //! The runtime is compiled in by path, as `deep-grammars/src/deep.rs` does, so
 //! this proof adds no dependency to the macro crate.
 
-#[path = "../../../src/deep/budget.rs"]
-pub mod budget;
-#[path = "../../../src/deep/lexer.rs"]
-pub mod lexer;
-#[path = "../../../src/deep/pairs.rs"]
-pub mod pairs;
-#[path = "../../../src/deep/parser.rs"]
-pub mod parser;
-#[path = "../../../src/deep/syntax.rs"]
-pub mod syntax;
-#[path = "../../../src/deep/tree.rs"]
-pub mod tree;
-
-/// The emitted code names `crate::deep`, the macro's default runtime.
+/// The emitted code names `crate::deep`, the macro's default runtime. These are
+/// re-exports of `deep-rt`, not copies: `src/deep` no longer carries its own
+/// runtime (the copied files were deleted in 632a0b86), so a proof that compiled
+/// them by path would be proving a parser nobody ships.
 pub mod deep {
-    pub use crate::{budget, lexer, pairs, parser, syntax, tree};
+    pub use deep_rt::{budget, lexer, pairs, parser, syntax, tree};
 }
 
 mod heredoc {
