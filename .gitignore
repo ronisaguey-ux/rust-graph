@@ -7,3 +7,6 @@ target-repro/
 
 # shared build target for parallel lanes
 .cargo-target/
+
+# prebuilt CLI artifact, built from source; never commit a binary
+/bin/
