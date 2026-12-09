@@ -1631,6 +1631,16 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        // `return <div>{a}</div>`: the brace sits in a JSX element's children,
+        // where it holds one expression and never opens a block. Read as a
+        // block, the element split into statements (`return <div`, `{a}`,
+        // `</div>`) the CST never writes, and a function whose return was such
+        // an element fell back on the extra rows. Every child brace is one of
+        // these, so the test is the element that encloses them, not the token
+        // in front of the brace.
+        if matches!(self.lang.tag, "JS" | "JSX" | "TS" | "TSX") && self.jsx_children_open() {
+            return BraceContext::StructLiteral;
+        }
         BraceContext::Block
     }
 
