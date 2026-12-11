@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-DEFAULT_BIN = "/home/roni/Roni_workspace/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph"
+DEFAULT_BIN = "/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph"
 
 
 def loses(lines, binary, marker, workdir):
