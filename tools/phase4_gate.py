@@ -31,7 +31,7 @@ CORPORA = Path(os.environ.get("RG_SWEEP_ROOT", "/tmp/opencode/sweep-local"))
 DEFAULT_BINARY = Path(
     os.environ.get(
         "RG_BIN",
-        "/home/roni/Roni_workspace/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph",
+        "/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph",
     )
 )
 LIMITS = {"js": 150, "ts": 120}
