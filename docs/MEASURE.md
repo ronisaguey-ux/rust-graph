@@ -14,9 +14,9 @@ A round is judged on those, not on the file number alone.
 
 ```bash
 export PATH=$HOME/.cargo/bin:$PATH \
-       CARGO_TARGET_DIR=/home/roni/Roni_workspace/rg-kbuilds/verify \
+       CARGO_TARGET_DIR=/home/roni/Roni_workspace/likely-junk/likely-junk/rg-kbuilds/verify \
        CARGO_BUILD_JOBS=6
-cd /home/roni/Roni_workspace/rg-ultimate
+cd /home/roni/Roni_workspace/projects/rust-graph/worktrees/rg-ultimate
 cargo build --features "deep parser"
 ```
 
@@ -91,7 +91,7 @@ compares to nothing.
 ## 4. The suites
 
 ```bash
-cd /home/roni/Roni_workspace/rg-ultimate
+cd /home/roni/Roni_workspace/projects/rust-graph/worktrees/rg-ultimate
 cargo test --workspace --features "deep parser"     # 1463 tests
 cd /home/roni/Roni_workspace/felicity
 python3 -m pytest -q                                 # 1169 tests
@@ -104,7 +104,7 @@ afterwards.
 ## 5. Inspect one file by hand
 
 ```bash
-B=/home/roni/Roni_workspace/rg-kbuilds/verify/x86_64-unknown-linux-musl/debug/rust-graph
+B=/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph
 mkdir -p /tmp/one && cp <file> /tmp/one/
 $B build /tmp/one --lexer --no-cache --stdout > /tmp/lexer.json
 $B build /tmp/one --deep  --no-cache --stdout > /tmp/deep.json
@@ -120,7 +120,7 @@ produced it.
 The deep reader has its own harness, and it reports what the sweep cannot see:
 
 ```bash
-D=/home/roni/Roni_workspace/rg-kbuilds/verify/x86_64-unknown-linux-musl/debug/rust-graph-deep-scan
+D=/home/roni/Roni_workspace/likely-junk/likely-junk/rg-kbuilds/verify/x86_64-unknown-linux-musl/debug/rust-graph-deep-scan
 $D conformance /tmp/opencode/sweep-local/ts          # one line per file, then per language
 ```
 
@@ -201,7 +201,7 @@ python3 /tmp/shard_sweep.py /tmp/opencode/sweep-local/python /tmp/after_python.j
 python3 /tmp/shard_sweep.py /tmp/opencode/sweep-local/rust /tmp/after_rust.json 6
 tools/diff.py <before>.json <after>.json     # refuses an unexplained regression
 cargo test --workspace --features "deep parser"
-(cd /home/roni/Roni_workspace/bugbounty_agent && python3 -m pytest -q)
+(cd /home/roni/Roni_workspace/agents/live/bugbounty_agent && python3 -m pytest -q)
 ```
 
 `git revert` never rewrites history, so a bad phase stays visible in the log as
