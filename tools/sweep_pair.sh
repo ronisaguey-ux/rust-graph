@@ -15,7 +15,7 @@ set -u
 
 which=${1:-after}
 root=${RG_CORPORA:-/tmp/opencode/sweep-local}
-bin=${RG_BIN:-/home/roni/Roni_workspace/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph}
+bin=${RG_BIN:-/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph}
 
 if [ ! -x "$bin" ]; then
     echo "no binary at $bin (build it, or set RG_BIN)" >&2
