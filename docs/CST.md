@@ -61,7 +61,7 @@ development laptop. Measured with the release build of the harness, three parses
 per file, best time counting:
 
 ```bash
-B=/home/roni/Roni_workspace/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph-deep-scan
+B=/home/roni/Roni_workspace/likely-junk/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph-deep-scan
 $B conformance /tmp/opencode/sweep-local/<corpus> --reps 3
 ```
 

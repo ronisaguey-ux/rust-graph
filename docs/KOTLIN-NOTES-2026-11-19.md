@@ -47,7 +47,7 @@ writes nothing. The `call` rows are mostly one-per-file (`emptyList`, `assertTru
 ## Lane discipline that worked
 
 - One worktree + branch per lane, all based on `687b3b8`; a shared
-  `CARGO_TARGET_DIR=/home/roni/Roni_workspace/rust-graph-kt/.cargo-target` so three lanes
+  `CARGO_TARGET_DIR=/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph-kt/.cargo-target` so three lanes
   serialise on one build instead of thrashing eight cores.
 - A lane's report is only accepted with: its own binary, the full-corpus before/after, and
   the reproduction command. A lane that reported a delta against the night3 binary was
