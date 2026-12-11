@@ -42,7 +42,7 @@ CORPUS = Path(os.environ.get("RG_SWEEP_ROOT", "/tmp/opencode/sweep-local")) / "r
 SCAN = Path(
     os.environ.get(
         "RG_SCAN",
-        "/home/roni/Roni_workspace/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph-deep-scan",
+        "/home/roni/Roni_workspace/likely-junk/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph-deep-scan",
     )
 )
 P95_LIMIT_MS = 3.0
