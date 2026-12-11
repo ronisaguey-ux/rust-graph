@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(os.environ.get("RG_SWEEP_ROOT", "/tmp/opencode/sweep-local"))
-BINARY = Path(os.environ.get("RG_BIN", "/home/roni/Roni_workspace/rg-kbuilds/verify/x86_64-unknown-linux-musl/debug/rust-graph"))
+BINARY = Path(os.environ.get("RG_BIN", "/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph"))
 BASELINE = Path(__file__).parent / "baselines" / "perf_js_ts.json"
 CORPORA = ("js", "ts")
 P95_LIMIT = 1.25
