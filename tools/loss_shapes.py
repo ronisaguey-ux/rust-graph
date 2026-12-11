@@ -31,7 +31,7 @@ import sys
 
 CORPORA = ("js", "ts", "python", "rust")
 DEFAULT_ROOT = "/tmp/opencode/sweep-local"
-DEFAULT_BIN = "/home/roni/Roni_workspace/rg-kbuilds/verify/x86_64-unknown-linux-musl/debug/rust-graph"
+DEFAULT_BIN = "/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph"
 
 LOSS = re.compile(r"^loss\t(?P<path>[^\t]+)\t(?P<kind>\w+)\t(?P<detail>.*)$")
 LINE = re.compile(r"line (?P<line>\d+)")
