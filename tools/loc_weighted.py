@@ -23,7 +23,7 @@ import sys
 ROOT = os.environ.get("CORPUS_ROOT", "/tmp/opencode/lean/corpus45")
 BIN = os.environ.get(
     "RG_BIN",
-    "/home/roni/Roni_workspace/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph",
+    "/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph",
 )
 
 
