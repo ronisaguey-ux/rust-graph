@@ -18,7 +18,7 @@ from pathlib import Path
 
 BIN = os.environ.get(
     "RUST_GRAPH_BIN",
-    "/home/roni/Roni_workspace/rg-kbuilds/verify/x86_64-unknown-linux-musl/debug/rust-graph",
+    "/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph",
 )
 root, out = Path(sys.argv[1]), Path(sys.argv[2])
 jobs = int(sys.argv[3]) if len(sys.argv) > 3 else 8
