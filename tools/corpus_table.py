@@ -33,7 +33,7 @@ from pathlib import Path
 BINARY = Path(
     os.environ.get(
         "RG_BIN",
-        "/home/roni/Roni_workspace/rg-kbuilds/verify/x86_64-unknown-linux-musl/debug/rust-graph",
+        "/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph",
     )
 )
 WIDE = Path(os.environ.get("CORPUS45", "/home/roni/Roni_workspace/corpus45"))
