@@ -25,7 +25,7 @@ import sys
 
 CORPORA = ("js", "ts", "python", "rust")
 DEFAULT_ROOT = "/tmp/opencode/sweep-local"
-DEFAULT_BIN = "/home/roni/Roni_workspace/rg-kbuilds/release/x86_64-unknown-linux-musl/release/rust-graph"
+DEFAULT_BIN = "/home/roni/Roni_workspace/projects/rust-graph/repos/rust-graph"
 LINE = re.compile(r"(\d+) files \((\d+) parsed, \d+ cached\), (\d+) symbols, (\d+) ms, peak (\d+) KB")
 
 
