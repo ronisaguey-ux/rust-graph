@@ -242,6 +242,21 @@ impl Emit<'_> {
         token.kind == Kind::Op && &self.src[token.start as usize..token.end as usize] == b"=>"
     }
 
+    /// Whether the `async` under the cursor is an ordinary name. It is a
+    /// modifier only in front of what it modifies: a word (`async function`,
+    /// `async x => …`, `async get() {}`), a generator star, a computed key, or
+    /// an arrow's parameter list. Anywhere else it is a variable the source
+    /// reads: `validate(defs.async, node, "async", async)` passes it, and
+    /// `async.name.replace(…)` calls through it. Read as noise, the argument
+    /// became the constant 0 and the chain lost its receiver.
+    fn async_is_a_name(&self) -> bool {
+        if self.op_byte(1) == b'(' {
+            return !self.async_arrow_head(1);
+        }
+        let modified = self.word(1).is_some_and(|next| !matches!(next.as_str(), "in" | "instanceof" | "as" | "satisfies"));
+        !(modified || matches!(self.op_byte(1), b'*' | b'['))
+    }
+
     fn op_byte(&self, offset: usize) -> u8 {
         match self.tok(offset) {
             Some(token) if token.kind == Kind::Op && token.end - token.start == 1 => self.src[token.start as usize],
@@ -2376,8 +2391,7 @@ impl Emit<'_> {
             // called, and reading it as noise left the call with no callee
             // (the first argument was recorded instead). Only an arrow head
             // (`async (x) => …`) is a keyword that names nothing.
-            JS_NOISE.contains(&word.as_str())
-                && !(word == "async" && self.op_byte(1) == b'(' && !self.async_arrow_head(1))
+            JS_NOISE.contains(&word.as_str()) && !(word == "async" && self.async_is_a_name())
         } else if self.lang.tag == "PY" {
             PY_NOISE.contains(&word.as_str())
         } else if self.lang.tag == "KT" {

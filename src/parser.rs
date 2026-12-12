@@ -2791,10 +2791,14 @@ impl<'a> Parser<'a> {
                 .is_some_and(|w| matches!(w, "if" | "for" | "while"))
         {
             let Some(end) = self.matching_close(stmt, 1) else { break };
+            // `for (const e of expr) switch (e.kind) {`: a braceless body may
+            // be a `switch` as well, and its subject is its own event to the
+            // CST. Left on the loop's statement, it merged into the binding's
+            // value (`m:[n:expr,n:e.kind]` against `n:expr`).
             if !self
                 .word_at(stmt, end + 1)
                 .as_deref()
-                .is_some_and(|w| matches!(w, "if" | "for" | "while"))
+                .is_some_and(|w| matches!(w, "if" | "for" | "while" | "switch"))
             {
                 break;
             }
@@ -3689,7 +3693,7 @@ impl<'a> Parser<'a> {
                             b")" | b"]" | b"}" => depth -= 1,
                             b"," if depth == 0 => {
                                 let part = &init[start..i];
-                                if let Some(eq) = part.iter().position(|t| self.is_op(t, b"=")) {
+                                if let Some(eq) = self.bare_equal(part) {
                                     self.assignment(&part[..eq], &part[eq + 1..], line_of(part), false);
                                 } else if has_decl && part.len() == 1 && part[0].kind == Kind::Ident {
                                     self.expression_event("x", part);
@@ -3701,11 +3705,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let part = &init[start..];
-                if let Some(eq) = part.iter().position(|t| self.is_op(t, b"=")) {
+                if let Some(eq) = self.bare_equal(part) {
                     self.assignment(&part[..eq], &part[eq + 1..], line_of(part), false);
                 } else if has_decl && part.len() == 1 && part[0].kind == Kind::Ident {
                     self.expression_event("x", part);
-                } else if start == 0 && !part.is_empty() {
+                } else if start == 0 && !part.is_empty() && !part.iter().any(|t| self.is_op(t, b"=")) {
                     self.assignment(part, &[], line_of(part), false);
                 }
                 if semi < rest.len() {
@@ -3713,6 +3717,27 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    /// The `=` of a loop initialiser part, outside every bracket.
+    /// `for (i === c.entries && (warned = !0), i = 0; …)`: the first part is an
+    /// expression whose operand assigns, and the CST writes no event for it.
+    /// Split at the nested `=`, the lexer bound `warned` on the `for` line and
+    /// nothing paired it.
+    fn bare_equal(&self, part: &[Token]) -> Option<usize> {
+        let mut depth = 0i32;
+        for (index, token) in part.iter().enumerate() {
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.raw(token) {
+                b"(" | b"[" | b"{" => depth += 1,
+                b")" | b"]" | b"}" => depth -= 1,
+                b"=" if depth == 0 => return Some(index),
+                _ => {}
+            }
+        }
+        None
     }
 
     fn matching_close(&self, stmt: &[Token], open: usize) -> Option<usize> {
