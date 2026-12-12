@@ -2942,6 +2942,29 @@ impl<'a> Walker<'a> {
         // as an expression to record those calls in source order.
         let _ = self.form(first);
         let targets = self.assignment_targets(first);
+        // `$cb = function ($x) use ($xs) { … }`, `$this->rc = function …`: the
+        // closure is a definition, and the one-pass lexer names it after the
+        // target's last segment and files its body there. A subscripted target
+        // (`$arr['k'] = function …`) names no symbol on either side, and a
+        // `static function` is a different node the lexer reads as a value.
+        if !augmented
+            && self.facts.tag == "PHP"
+            && self.kind(last) == "anonymous_function"
+            && matches!(
+                self.kind(first),
+                "variable_name" | "member_access_expression" | "scoped_property_access_expression"
+            )
+        {
+            if let [target] = targets.as_slice() {
+                // `self::$q` keeps the sigil on its last segment; the lexer's
+                // name never carries it.
+                let name = target.rsplit('.').next().unwrap_or(target).trim_start_matches('$').to_string();
+                if !name.is_empty() {
+                    self.bound.push((last, name));
+                    return;
+                }
+            }
+        }
         // C# spells a subscripted target `element_access`.
         let weak = augmented || matches!(self.kind(first), "subscript" | "subscript_expression" | "index_expression" | "element_access");
         // `a = b = value` arrives flat: two `=` and the middle binder is an
@@ -8811,6 +8834,12 @@ fn dotted_piece(text: &str) -> bool {
             return "0".to_string();
         }
         if matches!(self.facts.tag.as_str(), "RB" | "CR" | "LUA") && matches!(kind, "true" | "false" | "nil") {
+            return format!("[\"n\",\"{kind}\"]");
+        }
+        // `$this->mockConsoleOutput = false;`: PHP's `true`, `false` and
+        // `null` are keyword leaves here and names to the lexer, so the
+        // assignment's value was the constant 0 on one side only.
+        if self.facts.tag == "PHP" && matches!(kind, "true" | "false" | "null") {
             return format!("[\"n\",\"{kind}\"]");
         }
         if self.facts.tag == "LUA"
