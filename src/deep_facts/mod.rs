@@ -464,6 +464,9 @@ const PHP_DEFS: &[Def] = &[
     Def { kind: "enum_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "method_declaration", name: &["name"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "function_declaration", name: &["name"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
+    // A closure body is its own symbol to the one-pass lexer: named after the
+    // variable it is assigned to, anonymous where it is an argument.
+    Def { kind: "anonymous_function", name: &[], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
 ];
 const PHP_CALLS: &[&str] = &["function_call_expression", "new_expression"];
 const PHP_IMPORTS: &[&str] = &["use_declaration", "trait_use_declaration", "include_expression"];
