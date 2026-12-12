@@ -330,3 +330,50 @@ fn a_python_star_import_ends_at_its_line() {
     assert!(json.contains(r#""caller":"a.py:f","callee":"m.py:helper","line":3,"kind":"call","tag":"EXTRACTED","strategy":"star-import""#), "{json}");
     assert_eq!(json.matches(r#""file":"a.py","line":1,"module":"m""#).count(), 1, "one import, not a bogus `:` one: {json}");
 }
+
+fn run(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().unwrap()
+}
+
+#[test]
+fn every_version_spelling_answers_with_the_same_line() {
+    // A host that wraps this engine probes --version, then -V, then version.
+    // Two of the three used to fall through to the usage error, which reads as
+    // "this binary does not name itself".
+    let mut lines = Vec::new();
+    for spelling in ["--version", "-V", "version"] {
+        let out = run(&[spelling]);
+        assert!(out.status.success(), "{spelling}: {}", stderr(&out));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with("rust-graph "), "{spelling}: {text:?}");
+        assert!(
+            text.trim().split(' ').nth(1).is_some_and(|v| v.contains('.')),
+            "{spelling} named no semver: {text:?}"
+        );
+        lines.push(text);
+    }
+    assert_eq!(lines[0], lines[1]);
+    assert_eq!(lines[0], lines[2]);
+}
+
+#[test]
+fn help_exits_successfully_and_names_the_subcommands() {
+    for spelling in ["--help", "-h", "help"] {
+        let out = run(&[spelling]);
+        assert!(out.status.success(), "{spelling} exited {}", out.status);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("rust-graph build"), "{spelling}: {text}");
+        assert!(text.contains("rust-graph languages"), "{spelling}: {text}");
+        assert!(text.contains("--version"), "{spelling}: {text}");
+    }
+}
+
+#[test]
+fn an_unknown_top_level_argument_still_fails() {
+    // The aliases must not make the entry point permissive: anything the
+    // program does not implement keeps exiting 2 with the usage text.
+    let out = run(&["--versionn"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("usage: rust-graph"), "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+}

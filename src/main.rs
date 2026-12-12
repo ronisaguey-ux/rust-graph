@@ -63,8 +63,18 @@ fn main() -> ExitCode {
             }
             Ok(())
         }
-        Some("--version") => {
+        // Three spellings, because callers guess: the pin check in a host that
+        // wraps this engine tries `--version`, then `-V`, then `version`, and a
+        // build that answers only the first reads as "no version" to two of the
+        // three probes. Same reason `--help` exits successfully rather than
+        // falling through to the usage error: a capability probe should not
+        // have to treat a documented flag as a failure.
+        Some("--version" | "-V" | "version") => {
             println!("rust-graph {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--help" | "-h" | "help") => {
+            println!("{USAGE}");
             Ok(())
         }
         _ => Err(USAGE.to_string()),
