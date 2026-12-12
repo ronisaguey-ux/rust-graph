@@ -32358,6 +32358,15 @@ impl<'a> Walker<'a> {
         {
             return false;
         }
+        // `validate(defs.async, node, "async", async)`: `async` keeps its
+        // keyword kind wherever it stands, so a variable of that name read as
+        // layout and the argument left the call. It modifies something only
+        // when that thing follows it inside the same node (`async function`,
+        // `async x => …`, `async get() {}`, `async *gen()`); with nothing after
+        // it, or punctuation and operators, it is the value.
+        if matches!(self.language.name, "javascript" | "typescript" | "tsx") && self.kind(id) == "async" {
+            return !self.async_is_a_name(id);
+        }
         if self.kind(id).as_bytes() == text {
             // Python spells its three constants as keywords, and the lexer
             // reads each of them as a name: `default=True` is
@@ -32379,6 +32388,22 @@ impl<'a> Walker<'a> {
             || (self.facts.tag == "LUA" && self.kind(id) == "string")
             || (self.language.name == "csharp" && (text.starts_with(b"@\"") || (text[0] == b'@' && text.len() > 1 && (text[1].is_ascii_alphabetic() || text[1] == b'_'))));
         !(text[0].is_ascii_alphanumeric() || text[0] == b'_' || text[0] == b'"' || text[0] == b'\'' || raw_string || (self.language.name == "csharp" && text[0] >= 0x80))
+    }
+
+    /// Whether an `async` leaf is a name rather than the modifier of what
+    /// follows it. The modified thing is its next sibling: a word (`function`,
+    /// a parameter, a method's key), `*`, a parameter list or a computed key.
+    /// A call's argument list after it makes it the callee (`async(cb)`).
+    fn async_is_a_name(&self, id: u32) -> bool {
+        let next = self.node(id).next_sibling;
+        if next == NONE {
+            return true;
+        }
+        if matches!(self.kind(next), "arguments" | "in" | "instanceof" | "as" | "satisfies") {
+            return true;
+        }
+        let first = self.text(next).first().copied().unwrap_or(b',');
+        !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$' | b'#' | b'*' | b'(' | b'[' | b'<') || first >= 0x80)
     }
 
     // -- frames and symbols -------------------------------------------------
@@ -41409,6 +41434,22 @@ impl<'a> Walker<'a> {
         // that leaf: `const readBlob = async function* (blob) {}` puts a `*`
         // and the `function` keyword there, and naming the definition after
         // either one hides the assignment name that used to fill it.
+        //
+        // `class is extends Ye{…}` and `class as{…}` (minified bundles): a
+        // class named with a word TypeScript reserves has that keyword as its
+        // kind, so no identifier child exists and the class left the record.
+        // The name is the word leaf right after `class`, unless the class is
+        // anonymous and that word is its heritage clause.
+        if self.is_js() && matches!(def.kind, "class_declaration" | "class") {
+            let children = self.children(id);
+            let at = children.iter().position(|&child| self.kind(child) == "class")?;
+            let name = *children.get(at + 1)?;
+            let text = self.text_string(name);
+            let word = text.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
+            return (self.node(name).first_child == NONE && word && !matches!(text.as_str(), "extends" | "implements"))
+                .then_some(text);
+        }
         if !matches!(
             def.kind,
             "method_definition"

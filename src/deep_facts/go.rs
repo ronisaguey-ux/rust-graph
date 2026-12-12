@@ -7878,8 +7878,10 @@ fn dotted_piece(text: &str) -> bool {
                 }
                 // The TypeScript grammar gives these words their own node kind,
                 // so `import get from 'lodash/get'` bound nothing on this side
-                // while the lexer recorded the alias.
-                "is" | "as" | "satisfies" | "get" | "set" | "static" | "readonly" | "declare" | "async" => {
+                // while the lexer recorded the alias. `import module from
+                // 'node:module'` is the same, for a word only TypeScript reserves.
+                "is" | "as" | "satisfies" | "get" | "set" | "static" | "readonly" | "declare" | "async" | "module"
+                | "namespace" | "interface" | "of" => {
                     let alias = self.text_string(child);
                     self.facts.imports.push(Import { line, module: module.into(), alias, kind: IMPORT_MODULE, ..Import::default() });
                 }
@@ -7892,9 +7894,15 @@ fn dotted_piece(text: &str) -> bool {
                 }
                 "import_specifier" | "export_specifier" => self.js_specifier(child, module, line),
                 "namespace_import" | "namespace_export" => {
-                    let alias = self.children(child).into_iter().rev().find_map(|node| {
-                        (self.kind(node) == "identifier").then(|| self.text_string(node))
-                    });
+                    // `import * as namespace from './namespace.mjs'`: the alias is
+                    // the word after `as`, whatever kind the grammar gives it;
+                    // keyed on `identifier`, a keyword-spelled alias bound nothing.
+                    let inner = self.children(child);
+                    let alias = inner
+                        .iter()
+                        .position(|&node| self.kind(node) == "as")
+                        .and_then(|at| inner.get(at + 1))
+                        .map(|&node| self.text_string(node));
                     self.facts.imports.push(Import {
                         line,
                         module: module.into(),
@@ -10565,7 +10573,18 @@ fn dotted_piece(text: &str) -> bool {
                         }
                     }
                     _ => {
-                        let key = self.form(items[0]);
+                        // `{ target: 0, this: 0 }`: a key is a property's name,
+                        // so `this` and `super` there are the words, not the
+                        // receiver. Formed as values they became `self`, and the
+                        // name the lexer read was missing from the pair.
+                        let key = if self.is_js() && matches!(self.kind(items[0]), "this" | "super") {
+                            let mut out = "[\"n\",".to_string();
+                            push_string(&mut out, &self.text_string(items[0]));
+                            out.push(']');
+                            out
+                        } else {
+                            self.form(items[0])
+                        };
                         let value = self.form(items[items.len() - 1]);
                         format!("[\"m\",[{key},{value}]]")
                     }
