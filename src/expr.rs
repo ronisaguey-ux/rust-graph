@@ -253,6 +253,11 @@ impl Emit<'_> {
         if self.op_byte(1) == b'(' {
             return !self.async_arrow_head(1);
         }
+        if self.op_byte(1) == b'<' {
+            if let Some(after) = self.skip_balanced(self.pos + 1, b"<", b">") {
+                return !self.async_arrow_head(after - self.pos);
+            }
+        }
         let modified = self.word(1).is_some_and(|next| !matches!(next.as_str(), "in" | "instanceof" | "as" | "satisfies"));
         !(modified || matches!(self.op_byte(1), b'*' | b'['))
     }

@@ -60,3 +60,14 @@ fn an_async_variable_is_a_name_to_both_readers() {
         assert!(!verdict.lost(), "{source}: {}", verdict.detail());
     }
 }
+
+#[test]
+fn a_generic_async_arrow_is_not_a_call_in_ts() {
+    let source = "export class C {\n  f(cb: () => unknown) {\n    return async <TResult, TResponse>(result: TResult, res: TResponse) => {\n      return await this.r.render(result, res);\n    };\n  }\n}\n";
+    let language = langs::by_content("ts", source.as_bytes()).expect("a TypeScript row");
+    let lexer = parser::parse(source.as_bytes(), language);
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::TypeScript).expect("a TypeScript tree");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::TypeScript);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+}
