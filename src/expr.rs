@@ -257,6 +257,25 @@ impl Emit<'_> {
         !(modified || matches!(self.op_byte(1), b'*' | b'['))
     }
 
+    /// Whether the `as` at the cursor is a name rather than TypeScript's cast.
+    /// The cast only ever follows a value (`x as T`, `f() as T`); in operand
+    /// position — after `(`, `,`, `===`, `return` — or with a member access,
+    /// separator or closer behind it, `as` is a variable: react-dom's
+    /// `preload(href, as, options)` and oauth's `const as = …` both pass it.
+    fn as_is_a_name(&self) -> bool {
+        if matches!(self.op_byte(1), b'.' | b',' | b')' | b']' | b'}' | b';') || self.is_op(1, b"?.") || self.tok(1).is_none() {
+            return true;
+        }
+        let Some(before) = self.pos.checked_sub(1).and_then(|at| self.toks.get(at)) else { return true };
+        match before.kind {
+            Kind::Num | Kind::Str | Kind::Lambda => false,
+            Kind::Ident => JS_NOISE.contains(&lexeme(self.src, before, self.lang).as_str()),
+            // `x! as T` casts a non-null value; `* as ns` names a namespace.
+            Kind::Op => !matches!(&self.src[before.start as usize..before.end as usize], b")" | b"]" | b"}" | b"!" | b"*"),
+            _ => true,
+        }
+    }
+
     fn op_byte(&self, offset: usize) -> u8 {
         match self.tok(offset) {
             Some(token) if token.kind == Kind::Op && token.end - token.start == 1 => self.src[token.start as usize],
@@ -2391,7 +2410,14 @@ impl Emit<'_> {
             // called, and reading it as noise left the call with no callee
             // (the first argument was recorded instead). Only an arrow head
             // (`async (x) => …`) is a keyword that names nothing.
-            JS_NOISE.contains(&word.as_str()) && !(word == "async" && self.async_is_a_name())
+            // `new.target` is a meta-property: `new` is its receiver, not an
+            // operator. Dropped as noise, the record named a bare `target` the
+            // source never reads, where the CST names `new.target` (node's
+            // util.js `ReflectConstruct(fn, args, new.target)`).
+            JS_NOISE.contains(&word.as_str())
+                && !(word == "async" && self.async_is_a_name())
+                && !(word == "new" && self.op_byte(1) == b'.')
+                && !(word == "as" && self.as_is_a_name())
         } else if self.lang.tag == "PY" {
             PY_NOISE.contains(&word.as_str())
         } else if self.lang.tag == "KT" {
