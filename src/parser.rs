@@ -3321,9 +3321,14 @@ impl<'a> Parser<'a> {
         // an arm of a closed `else { ... }` block re-armed that `Control` frame
         // and swallowed the enclosing `match`/`def` closing `}`.
         let is_arm = arm_word.as_deref().is_some_and(|w| {
-            ARMS.contains(&w) && !(self.lang.tag == "SCALA" && w == "case")
+            if self.lang.tag == "GO" {
+                matches!(w, "else" | "case")
+            } else {
+                ARMS.contains(&w) && !(self.lang.tag == "SCALA" && w == "case")
+            }
         });
-        let is_switch_arm = matches!(arm_word.as_deref(), Some("case" | "when"));
+        let is_switch_arm = matches!(arm_word.as_deref(), Some("case"))
+            || (self.lang.tag != "GO" && arm_word.as_deref() == Some("when"));
         // An arm continues the branch it names, and that branch is the one that
         // opened at or outside the arm's column. A closed `if` sitting deeper
         // than the `case` that follows it is not that branch: `case a:` whose
@@ -7383,7 +7388,7 @@ impl<'a> Parser<'a> {
                             && (toks[index - 1].kind == Kind::Ident
                                 || self.is_op(&toks[index - 1], b")")
                                 || self.is_op(&toks[index - 1], b"]"));
-                        if is_call || !self.is_receiver_group(&toks[index + 1..start - 1]) {
+                        if is_call || !self.is_receiver_group(&toks[index + 1..start - 1], !(index > 0 && self.is_op(&toks[index - 1], b"."))) {
                             break;
                         }
                         start = index;
@@ -7547,6 +7552,8 @@ impl<'a> Parser<'a> {
                 root = false;
             } else if token.kind == Kind::Op && matches!(self.raw(token), b"(" | b")") {
                 // A parenthesised receiver contributes its contents, not a dot.
+            } else if self.lang.tag == "GO" && self.is_op(token, b"*") {
+                // A dereferenced receiver `(*p).x` contributes `p`, not a dot.
             } else {
                 path.push('.');
             }
@@ -7576,7 +7583,7 @@ impl<'a> Parser<'a> {
 
     /// True when a parenthesised group's top-level tokens form a path/call chain
     /// rather than an assignment or compound expression like `(a = b).c = d`.
-    fn is_receiver_group(&self, inner: &[Token]) -> bool {
+    fn is_receiver_group(&self, inner: &[Token], allow_star: bool) -> bool {
         if inner.is_empty() {
             return false;
         }
@@ -7584,6 +7591,8 @@ impl<'a> Parser<'a> {
         while i < inner.len() {
             let token = &inner[i];
             if token.kind == Kind::Ident || self.is_join(token) {
+                i += 1;
+            } else if self.lang.tag == "GO" && allow_star && i == 0 && self.is_op(token, b"*") {
                 i += 1;
             } else if i > 0 && self.is_op(token, b"<") && matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX") {
                 // `(x as Record<string, unknown>).window`: a TypeScript type
