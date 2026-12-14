@@ -131,9 +131,42 @@ impl<'a> Walker<'a> {
             "call_expression" | "defer_statement" | "go_statement" | "inc_statement" | "dec_statement" => {
                 self.decl_statement(id)
             }
+            "break_statement" | "continue_statement" | "fallthrough_statement" | "goto_statement" => {
+                self.jump_statement(id)
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Emit an `x` event for a jump statement (`pass`, `break`, `continue`,
+    /// `fallthrough`, `goto`), including any optional target label.
+    pub(crate) fn jump_statement(&mut self, id: u32) {
+        let line = self.line(id);
+        let raw = self.text_string(id);
+        let word = raw
+            .split(|ch: char| ch == ';' || ch == '\n' || ch.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let label = self
+            .children(id)
+            .into_iter()
+            .skip(1)
+            .find_map(|child| self.leaf_name(child));
+        if let Some(label) = label {
+            let mut text = format!("[\"x\",{line},[\"m\",[[\"n\",");
+            push_string(&mut text, &word);
+            text.push_str("],[\"n\",");
+            push_string(&mut text, &label);
+            text.push_str("]]]]");
+            self.event(&text);
+        } else {
+            let mut text = format!("[\"x\",{line},[\"n\",");
+            push_string(&mut text, &word);
+            text.push_str("]]");
+            self.event(&text);
+        }
     }
 
 
