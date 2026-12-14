@@ -6005,6 +6005,18 @@ impl<'a> Parser<'a> {
         {
             return None;
         }
+        // `return x ? new ReadableStream(o) : function (...e) {`: the ternary's
+        // `:` after the call looked like a TS return type, so the anonymous
+        // function's body opened a symbol named `ReadableStream` the CST never
+        // has (next's pages-api runtime). A method name never follows a `?`
+        // or `new`; there the group is a call in an expression.
+        if !computed
+            && matches!(self.lang.tag, "JS" | "JSX" | "TS" | "TSX")
+            && name_at > 0
+            && (self.is_op(&toks[name_at - 1], b"?") || self.word_at(toks, name_at - 1).as_deref() == Some("new"))
+        {
+            return None;
+        }
         let owner = if computed {
             String::new()
         } else {
