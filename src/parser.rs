@@ -5526,14 +5526,20 @@ impl<'a> Parser<'a> {
             && toks.get(at).is_some_and(|token| self.is_op(token, b"("))
         {
             let (inner, close) = self.group_at(toks, at)?;
-            if toks.get(close + 1).is_some_and(|token| token.kind == Kind::Ident)
+            if toks
+                .get(close + 1)
+                .is_some_and(|token| token.kind == Kind::Ident && self.text(token) != "func")
                 && toks
                     .get(close + 2)
                     .is_some_and(|token| self.is_op(token, b"(") || self.is_op(token, b"["))
             {
                 let names: Vec<String> = toks[inner..close].iter().filter(|t| t.kind == Kind::Ident).map(|t| self.text(t)).collect();
-                if let (Some(first), Some(last)) = (names.first(), names.last()) {
-                    head.receiver = first.clone();
+                if names.len() >= 2 {
+                    if let Some(first) = names.first() {
+                        head.receiver = first.clone();
+                    }
+                }
+                if let Some(last) = names.last() {
                     head.owner = last.clone();
                 }
                 at = close + 1;

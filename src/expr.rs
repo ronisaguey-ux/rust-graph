@@ -40,6 +40,9 @@ const RS_NOISE: [&str; 20] = [
     "await", "yield", "async", "in", "as", "if", "else", "for", "while", "loop", "return", "let", "const", "mut",
     "ref", "unsafe", "pub", "move", "try", "use",
 ];
+const GO_NOISE: [&str; 13] = [
+    "if", "else", "for", "return", "var", "const", "defer", "go", "chan", "select", "switch", "case", "default",
+];
 const NAMED_ARGS_WITH_COLON: [&str; 5] = ["RB", "CR", "SWIFT", "DART", "EX"];
 /// Words [`NOISE`] lists for another language that are ordinary Kotlin names.
 /// `my` is Perl's declarator and `let` is a stdlib function Kotlin calls:
@@ -2432,6 +2435,8 @@ impl Emit<'_> {
             // `async move { … }` / `move ||`: `move` names a closure, not a
             // binding; the CST writes no value for it.
             RS_NOISE.contains(&word.as_str())
+        } else if self.lang.tag == "GO" {
+            GO_NOISE.contains(&word.as_str())
         } else {
             // Swift's `try` marks a throwing call and names no value: the CST
             // writes `try build()` as the call alone, so the word is noise here.
