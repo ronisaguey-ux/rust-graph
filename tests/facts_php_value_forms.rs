@@ -1,0 +1,161 @@
+//! PHP values the one-pass lexer reads as calls or names, and the CST read as
+//! a constant or a merge of words.
+//!
+//! - `array('k' => $v)` is a call named `array` over the element values
+//!   (php-src zip/examples/addglob.php:7, `$options = array(...)`).
+//! - `(int) ($argv[1] ?? 2048)` calls the parenthesised name `int`, and
+//!   `(int) $x` sets it beside its operand (php-src hash/bench.php:6).
+//! - `"zip://$name#$file"` is the merge of the names written in it
+//!   (php-src zip/examples/encryption.php:47).
+//! - `isset`, `empty` and `unset` are calls named after the keyword
+//!   (php-src mbstring/ucgendat/ucgendat.php:517).
+//! - `\lzf_compress(...)` calls the last segment of the namespaced name; the
+//!   CST took the leading `\` for the callee and recorded a call with no name
+//!   (laravel Redis/Connections/PacksPhpRedisValues.php:55).
+
+#![cfg(all(feature = "deep", feature = "parser"))]
+
+#[path = "../src/facts.rs"]
+mod facts;
+#[path = "../src/json.rs"]
+mod json;
+#[path = "../src/langs.rs"]
+mod langs;
+#[path = "../src/lexer.rs"]
+mod lexer;
+#[path = "../src/expr.rs"]
+mod expr;
+#[path = "../src/parser.rs"]
+mod parser;
+#[path = "../src/index.rs"]
+mod index;
+#[path = "../src/resolve.rs"]
+mod resolve;
+#[path = "../src/sha256.rs"]
+mod sha256;
+#[path = "../src/deep/mod.rs"]
+mod deep;
+#[path = "../src/deep_facts/mod.rs"]
+mod deep_facts;
+#[path = "../src/pipeline.rs"]
+mod pipeline;
+
+#[allow(unused_imports)]
+use pipeline::gate::*;
+
+use deep_integration::Lang;
+
+fn records(source: &str) -> (facts::Facts, facts::Facts) {
+    let language = langs::by_content("php", source.as_bytes()).expect("a PHP row");
+    let lexer = parser::parse(source.as_bytes(), language);
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::Php).expect("a PHP tree");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::Php);
+    (lexer, deep)
+}
+
+/// `body` wrapped in `function f() { ... }`, starting on line 3: the verdict
+/// must hold and every `event` must be among the CST's events for `f`.
+fn agrees(body: &str, events: &[&str]) {
+    let source = format!("<?php\nfunction f()\n{{\n{body}}}\n");
+    let (lexer, deep) = records(&source);
+    let verdict = pipeline::loses_in(&lexer, &deep, &source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+    let f = deep.symbols.iter().find(|row| row.name == "f").expect("the function");
+    for event in events {
+        assert!(f.events.contains(event), "{event} not in {}", f.events);
+    }
+}
+
+#[test]
+fn an_array_expression_is_a_call_over_its_values() {
+    agrees(
+        "    $a = array('remove_path' => '/home', 'add_path' => 'images/');\n    $b = array('k' => $x, 'j' => g($y));\n    $c = array($x => $y);\n    $d = array();\n",
+        &[
+            "[\"a\",4,[\"a\"],[\"c\",0,0,[0,0]],0]",
+            "[\"a\",5,[\"b\"],[\"c\",3,0,[[\"n\",\"x\"],[\"c\",2,0,[[\"n\",\"y\"]]]]],0]",
+            "[\"a\",6,[\"c\"],[\"c\",6,0,[[\"n\",\"y\"]]],0]",
+            "[\"a\",7,[\"d\"],[\"c\",8,0,[]],0]",
+        ],
+    );
+}
+
+#[test]
+fn a_cast_calls_or_sits_beside_its_type() {
+    agrees(
+        "    $data = str_repeat(\"\\x00\", (int) ($argv[1] ?? 2048));\n    $s = (string) ($y);\n    $d = (int) $x;\n",
+        &[
+            "[\"c\",1,[\"n\",\"int\"],",
+            "[\"a\",5,[\"s\"],[\"c\",4,[\"n\",\"string\"],[[\"n\",\"y\"]]],0]",
+            "[\"a\",6,[\"d\"],[\"m\",[[\"n\",\"int\"],[\"n\",\"x\"]]],0]",
+        ],
+    );
+}
+
+#[test]
+fn a_double_quoted_string_is_the_names_written_in_it() {
+    agrees(
+        "    $text = file_get_contents(\"zip://$name#$file\", false, $ctx);\n    $a = \"x {$o->p} $this->q\";\n    $b = \"x ${v} \\$no $1\";\n    $c = 'single $x';\n",
+        &[
+            "[\"m\",[[\"n\",\"name\"],[\"n\",\"file\"]]]",
+            "[\"a\",5,[\"a\"],[\"m\",[[\"n\",\"o\"],[\"n\",\"self\"]]],0]",
+            "[\"a\",6,[\"b\"],[\"n\",\"v\"],0]",
+            "[\"a\",7,[\"c\"],0,0]",
+        ],
+    );
+}
+
+#[test]
+fn isset_empty_and_unset_are_calls() {
+    agrees(
+        "    unset($data->caseMaps['title'][$code]);\n    $r = isset($x['k']) && empty($y);\n",
+        &[
+            "[\"x\",4,[\"c\",0,0,[[\"n\",\"data.caseMaps\"]]]]",
+            "[\"a\",5,[\"r\"],[\"m\",[[\"c\",1,0,[[\"n\",\"x\"]]],[\"c\",2,0,[[\"n\",\"y\"]]]]],0]",
+        ],
+    );
+}
+
+#[test]
+fn a_namespaced_call_calls_its_last_segment() {
+    agrees(
+        "    return \\lzf_compress($this->client->_serialize($value));\n}\nfunction g()\n{\n    $b = \\Foo\\bar($s);\n    $h = new \\Foo\\Bar($s);\n    $i = \\Foo\\Bar::make($s);\n",
+        &["[\"r\",4,[\"c\",1,0,[[\"c\",0,[\"n\",\"self.client\"],[[\"n\",\"value\"]]]]]]"],
+    );
+    let source = "<?php\nfunction g()\n{\n    $b = \\Foo\\bar($s);\n    $h = new \\Foo\\Bar($s);\n    $i = \\Foo\\Bar::make($s);\n}\n";
+    let (_, deep) = records(source);
+    let g = deep.symbols.iter().find(|row| row.name == "g").expect("the function");
+    for event in [
+        "[\"a\",4,[\"b\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",0,0,[[\"n\",\"s\"]]]]],0]",
+        "[\"a\",5,[\"h\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",2,0,[[\"n\",\"s\"]]]]],0]",
+        "[\"a\",6,[\"i\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",4,[\"n\",\"Bar\"],[[\"n\",\"s\"]]]]],0]",
+    ] {
+        assert!(g.events.contains(event), "{event} not in {}", g.events);
+    }
+    assert!(g.calls.iter().all(|call| !call.path.is_empty()), "{:?}", g.calls.iter().map(|c| &c.path).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_typed_class_constant_and_a_set_visibility_parse() {
+    let source = "<?php\nclass K\n{\n    public const int KEY = UNKNOWN;\n    const string A = 'a', B = 'b';\n    public private(set) string $name;\n    protected(set) int $n = 0;\n    public function m() { return self::KEY; }\n}\n";
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::Php).expect("a PHP tree");
+    assert_eq!(cst.errors, 0, "{source}");
+    let (lexer, deep) = records(source);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+}
+
+#[test]
+fn an_assignment_in_an_argument_is_the_keyword_form() {
+    agrees(
+        "    list($gTable, $table) = generateMPH($map, $fast = false);\n    g($a[0] = 1, $b .= 'x');\n",
+        &["[\"x\",4,[\"c\",0,0,[[\"n\",\"map\"],[\"k\",\"fast\",[\"n\",\"false\"]]]]]"],
+    );
+}
+
+#[test]
+fn a_static_or_dynamic_property_is_named_without_its_sigil() {
+    agrees(
+        "    chdir(Extract_Phar::$temp);\n    $v = $o->$name;\n",
+        &["[\"x\",4,[\"c\",0,0,[[\"n\",\"Extract_Phar.temp\"]]]]"],
+    );
+}
