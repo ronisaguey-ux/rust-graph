@@ -67,5 +67,5 @@ fn haskell_agreement_is_neither_a_loss_nor_an_acceptance() {
     let source = "module A where\n\nf x = x + 1\n";
     let verdict = pipeline::loses(&hs_lexer_facts(source), &hs_deep_facts(source));
     assert!(!verdict.lost(), "{verdict:?}");
-    assert_eq!(verdict.accepted(), Accepted::default());
+    assert_eq!(verdict.accepted(), pipeline::Accepted::default());
 }
