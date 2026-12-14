@@ -242,6 +242,22 @@ fn nim_lexes_pragmas_triple_strings_and_backtick_names() {
 }
 
 #[test]
+fn haskell_parses_default_strict_forall_deriving_instance_and_gadt() {
+    for src in [
+        "class C a where\n    default m :: a -> Int\n    m = bar\n",
+        "data P a = !a :+ !a deriving (Eq)\n",
+        "f :: forall a. a -> a\nf x = x\n",
+        "deriving instance Show T\n",
+        "pattern P x = MkP x\n",
+        "data T a where\n    MkT :: Int -> T Int\n",
+    ] {
+        let result = parse(&HASKELL, src.as_bytes());
+        assert!(result.complete, "incomplete parse: {src:?}");
+        assert_eq!(result.errors, 0, "error nodes in {src:?}");
+    }
+}
+
+#[test]
 fn haskell_lexes_operator_runs_and_nested_comments() {
     assert_eq!(
         significant(&HASKELL, "f = a >>= b <*> c"),

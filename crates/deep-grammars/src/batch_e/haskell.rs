@@ -35,7 +35,7 @@
 //!   form and the inline form after a `=` are.
 //! - **Operator sections** (`(+ 1)`, `(1 +)`) are parenthesised expressions with
 //!   an operator, which the expression table does not start with.
-//! - **Pattern synonyms, type families, GADTs, `MultiWayIf`, arrows** and
+//! - **Type families, `MultiWayIf`, arrows** and
 //!   `{-# LANGUAGE #-}` pragmas beyond one trivia token are not modelled.
 //! - **Qualified names are one token** (`Data.List.sort`), so the module part
 //!   is not a node of its own.
@@ -79,6 +79,8 @@ rust_graph_deep::grammar! { HASKELL {
         KW_ELSE = "else",
         KW_FALSE = "False",
         KW_FOREIGN = "foreign",
+        KW_FORALL = "forall",
+        KW_PATTERN = "pattern",
         KW_HIDING = "hiding",
         KW_IF = "if",
         KW_IMPORT = "import",
@@ -160,6 +162,9 @@ rust_graph_deep::grammar! { HASKELL {
         | type_declaration
         | class_declaration
         | instance_declaration
+        | deriving_instance_declaration
+        | pattern_synonym_declaration
+        | default_declaration
         | fixity_declaration
         | foreign_declaration
         | type_signature
@@ -173,14 +178,20 @@ rust_graph_deep::grammar! { HASKELL {
     qualified_operator: "(" operator_name ")",
     operator_name: OP | CONID | ":" | "::" | ".." | "!" | "+" | "-" | "*" | "/" | "<" | ">" | "==" | "$",
 
-    data_declaration: "data" declaration_name type_variables [data_constructors] data_tail,
+    data_declaration: "data" declaration_name type_variables [data_constructors] [gadt_body] data_tail,
+    gadt_body: "where" NEWLINE gadt_block,
+    gadt_block: INDENT (gadt_constructor [NEWLINE])* DEDENT,
+    gadt_constructor: CONID "::" _type,
     data_constructors: "=" constructor ("|" constructor)*,
     data_tail: [deriving_clause] [NEWLINE [indented_deriving]],
     newtype_declaration: "newtype" declaration_name type_variables "=" constructor data_tail,
     deriving_clause: "deriving" (deriving_list | declaration_name),
     indented_deriving: INDENT deriving_clause [NEWLINE] DEDENT,
     deriving_list: "(" (declaration_name %? ",") ")",
-    constructor: CONID atom_type* [record_fields],
+    constructor: prefix_constructor | infix_constructor,
+    prefix_constructor: (CONID | OP) field_type* [record_fields],
+    infix_constructor: field_type (OP | ":") field_type,
+    field_type: "!" atom_type | atom_type,
     record_fields: "{" (_field_declaration %? ",") "}",
     _field_declaration: _name ("," _name)* "::" _type,
     type_variables: _name*,
@@ -196,6 +207,9 @@ rust_graph_deep::grammar! { HASKELL {
 
     fixity_declaration: ("infixl" | "infixr" | "infix") [NUMBER] (operator_name % ",") NEWLINE,
     foreign_declaration: "foreign" "import" import_kind _name "::" _type NEWLINE,
+    deriving_instance_declaration: "deriving" "instance" _type [NEWLINE],
+    default_declaration: "default" _name "::" _type [NEWLINE],
+    pattern_synonym_declaration: "pattern" CONID _pattern* ["::" _type] ["=" _expression] [NEWLINE],
     import_kind: IDENT,
 
     type_signature: _name ("," _name)* "::" _type [NEWLINE],
@@ -216,7 +230,8 @@ rust_graph_deep::grammar! { HASKELL {
     _pattern: pattern_head [":" _pattern],
     pattern_head: pattern_atom (_pattern_application)*,
     _pattern_application: pattern_atom | "@" pattern_atom,
-    pattern_atom: _name | CONID | NUMBER | STRING | CHAR | "True" | "False" | "_" | pattern_brackets | pattern_tuple,
+    pattern_atom: _name | CONID | NUMBER | STRING | CHAR | "True" | "False" | "_" | pattern_brackets | pattern_tuple | bang_pattern,
+    bang_pattern: "!" pattern_atom,
     pattern_brackets: "[" [(_pattern %? ",")] "]",
     pattern_tuple: "(" (_pattern %? ",") ")",
 
@@ -291,13 +306,15 @@ rust_graph_deep::grammar! { HASKELL {
         type_apply: postfix atom_type => type_application,
     },
     atom_type:
-        _name
+        forall_type
+        | _name
         | CONID
         | QUALIFIED
         | list_type
         | tuple_type,
     list_type: "[" _type "]",
     tuple_type: "(" (_type %? ",") ")",
+    forall_type: "forall" (_name %? ",") "." _type,
 } }
 
 /// One token at the cursor.
@@ -407,6 +424,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"do" => KW_DO,
         b"else" => KW_ELSE,
         b"foreign" => KW_FOREIGN,
+        b"forall" => KW_FORALL,
         b"hiding" => KW_HIDING,
         b"if" => KW_IF,
         b"import" => KW_IMPORT,
@@ -421,6 +439,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"newtype" => KW_NEWTYPE,
         b"not" => KW_NOT,
         b"of" => KW_OF,
+        b"pattern" => KW_PATTERN,
         b"qualified" => KW_QUALIFIED,
         b"quot" => KW_QUOT,
         b"rem" => KW_REM,
