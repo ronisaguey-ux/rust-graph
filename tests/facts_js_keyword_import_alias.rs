@@ -5,6 +5,7 @@
 //! grammar gives `module` and `namespace` their own kind, and the CST bound a
 //! default import only from the listed keyword kinds and a namespace import
 //! only from an `identifier`, so the alias the lexer recorded was missing.
+//! exifr's `import global from './global.mjs'` is the same for `global`.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
@@ -44,6 +45,8 @@ fn a_keyword_spelled_alias_is_bound() {
         ("import module from 'node:module'\nmodule.createRequire(x);\n", "module"),
         ("import * as namespace from './namespace.mjs';\nexport { namespace as Reorder };\n", "namespace"),
         ("import * as ns from './ns.js';\n", "ns"),
+        // exifr src/polyfill/ie.mjs:1, `global` being another TypeScript word.
+        ("import global from './global.mjs'\nexport var hasMap = global.Map !== undefined;\n", "global"),
     ] {
         let language = langs::by_content("js", source.as_bytes()).expect("a JavaScript row");
         let lexer = parser::parse(source.as_bytes(), language);
