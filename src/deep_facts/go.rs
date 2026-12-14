@@ -2562,6 +2562,17 @@ impl<'a> Walker<'a> {
                         if inner.len() == 1 && self.kind(inner[0]) == "string" {
                             return Some(self.string_value(inner[0]));
                         }
+                        // ``require(`./react-server.node`)``: a template with no
+                        // hole states its text as plainly as a quoted string, and
+                        // the one-pass reader takes it as the module (next's
+                        // app-render/action-handler.js). A hole makes the path
+                        // something the program builds, and that stays no import.
+                        if inner.len() == 1
+                            && self.kind(inner[0]) == "template_string"
+                            && !self.children(inner[0]).into_iter().any(|part| self.kind(part) == "template_substitution")
+                        {
+                            return Some(self.string_value(inner[0]));
+                        }
                     }
                 }
             }
@@ -2588,7 +2599,13 @@ impl<'a> Walker<'a> {
             // call to `memoize`, not a top-level import of `graceful-fs`.
             for child in self.children(node).into_iter().rev() {
                 let ck = self.kind(child);
-                if matches!(ck, "statement_block" | "block" | "class_body")
+                // `helpText: \`'${require('path').delimiter}'-separated\``: a
+                // require inside a template's hole is part of a string's text.
+                // The one-pass reader reads the template as one string token
+                // and never sees it, and taking it filed the whole statement
+                // (`const envVars = new SafeMap(…)`) as an import of `path`
+                // with no assignment event (node's main/print_help.js).
+                if matches!(ck, "statement_block" | "block" | "class_body" | "template_substitution")
                     || self.kinds.definitions.iter().any(|def| def.kind == ck)
                 {
                     continue;
@@ -2862,6 +2879,23 @@ impl<'a> Walker<'a> {
             // event). Falling through wrote an assignment the source does not
             // contain, and it was the only fact the two records disagreed on.
             return;
+        }
+        // `#chains = { load: [{ fn: require('m').defaultLoad }] }`: a field
+        // initialised from a module binds it the way `const x = require('m')`
+        // does, and the one-pass reader files the import under the field's
+        // name, `#` included. Read as a plain assignment the module was never
+        // recorded, so node's esm/hooks.js lost its import.
+        if let Some(module) = self.require_module(value) {
+            if let Some(name) = targets.first() {
+                let alias = if self.kind(name_node) == "private_property_identifier" {
+                    format!("#{}", name)
+                } else {
+                    name.clone()
+                };
+                let line = self.line(id);
+                self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
+                return;
+            }
         }
         // `@serializeAsTexture()` / `@expandToProperty(..)` / `public accessor
         // t: T = null;`: the node starts at its first decorator, and the
@@ -7880,8 +7914,11 @@ fn dotted_piece(text: &str) -> bool {
                 // so `import get from 'lodash/get'` bound nothing on this side
                 // while the lexer recorded the alias. `import module from
                 // 'node:module'` is the same, for a word only TypeScript reserves.
+                // `import global from './global.mjs'` too: `global` (like
+                // `unique` and `accessor`) is a TypeScript word the grammar
+                // keeps as its own kind (exifr's polyfill/ie.mjs).
                 "is" | "as" | "satisfies" | "get" | "set" | "static" | "readonly" | "declare" | "async" | "module"
-                | "namespace" | "interface" | "of" => {
+                | "namespace" | "interface" | "of" | "global" | "unique" | "accessor" => {
                     let alias = self.text_string(child);
                     self.facts.imports.push(Import { line, module: module.into(), alias, kind: IMPORT_MODULE, ..Import::default() });
                 }
