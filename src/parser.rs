@@ -3061,6 +3061,11 @@ impl<'a> Parser<'a> {
         } else {
             (&stmt[head + 1..at], &stmt[at + 1..])
         };
+        let items: Vec<Token>;
+        if is_with && self.lang.tag == "PY" {
+            items = self.with_targets(stmt, at);
+            targets = &items;
+        }
         // `for k, v := range xs` binds `k, v`: the `:=` (or `=`) before the
         // keyword is the operator, not a name in the target list.
         if self.lang.tag == "GO" && !is_with {
@@ -3072,6 +3077,59 @@ impl<'a> Parser<'a> {
             }
         }
         self.assignment(targets, value, stmt[0].line, false);
+    }
+
+    /// The binders of every item of a Python `with`, from the first `as` at
+    /// `at` on: `with A() as (a1, a2), B() as (b1, b2):` binds all four names,
+    /// and the CST writes them as one target list. Read as everything after
+    /// the first `as`, the second item's call ended the target list and its
+    /// names were lost (test_with's `testEnterReturnsTuple`). The items are
+    /// split on the commas at the depth of that `as`, so the parenthesised
+    /// form `with (A() as a, B() as b):` splits the same way and its closing
+    /// paren ends the list.
+    fn with_targets(&self, stmt: &[Token], at: usize) -> Vec<Token> {
+        let mut base = 0i32;
+        for token in &stmt[..at] {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" | b"{" => base += 1,
+                    b")" | b"]" | b"}" => base -= 1,
+                    _ => {}
+                }
+            }
+        }
+        let mut out: Vec<Token> = Vec::new();
+        let mut depth = base;
+        let mut binding = true;
+        let mut separator: Option<&Token> = None;
+        for token in &stmt[at + 1..] {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" => {
+                        depth -= 1;
+                        if depth < base {
+                            break;
+                        }
+                    }
+                    b"," if depth == base => {
+                        binding = false;
+                        separator = Some(token);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if !binding {
+                if depth == base && token.kind == Kind::Ident && self.raw(token) == b"as" {
+                    binding = true;
+                    out.extend(separator.cloned());
+                }
+                continue;
+            }
+            out.push(token.clone());
+        }
+        out
     }
 
     /// Where the context manager an `as` binds starts. `with open(a), open(b)

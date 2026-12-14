@@ -461,7 +461,7 @@ fn word(c: &mut Cursor) -> Kind {
     let text = &start[..length];
     if matches!(c.peek(), b'\'' | b'"') {
         match string_prefix(text) {
-            Some(true) => return fstring_start(c),
+            Some(true) => return fstring_start(c, text.iter().any(|letter| letter.eq_ignore_ascii_case(&b'r'))),
             Some(false) => return string(c),
             None => {}
         }
@@ -472,8 +472,9 @@ fn word(c: &mut Cursor) -> Kind {
 thread_local! {
     /// The quotes of every f-string the `FSTRING` mode is inside, innermost
     /// last: a nested f-string restores the outer one's quote on the way out,
-    /// as the heredoc's delimiter lives in its own step function.
-    static FSTRING_QUOTES: RefCell<Vec<(u8, bool)>> = const { RefCell::new(Vec::new()) };
+    /// as the heredoc's delimiter lives in its own step function. Each entry
+    /// is the quote, whether it is tripled and whether the string is raw.
+    static FSTRING_QUOTES: RefCell<Vec<(u8, bool, bool)>> = const { RefCell::new(Vec::new()) };
     /// One frame per open replacement field: the brackets opened inside it
     /// and whether its format spec has started. The frame is pushed when the
     /// lexer emits `FSTRING_FIELD_OPEN` and popped on the matching close, so
@@ -494,18 +495,18 @@ struct Field {
 }
 
 /// `f"`, `rf'''`, `t"`: the prefix was consumed by `word`; this takes the
-/// opening quotes and remembers how the body closes.
-fn fstring_start(c: &mut Cursor) -> Kind {
+/// opening quotes and remembers how the body closes and whether it is raw.
+fn fstring_start(c: &mut Cursor, raw: bool) -> Kind {
     let quote = c.peek();
     let triple = c.peek_at(1) == quote && c.peek_at(2) == quote;
     c.bump_n(if triple { 3 } else { 1 });
-    FSTRING_QUOTES.with(|quotes| quotes.borrow_mut().push((quote, triple)));
+    FSTRING_QUOTES.with(|quotes| quotes.borrow_mut().push((quote, triple, raw)));
     FSTRING_START
 }
 
 /// The quotes of the innermost f-string, if the mode stack and this state
 /// still agree.
-fn fstring_quotes() -> Option<(u8, bool)> {
+fn fstring_quotes() -> Option<(u8, bool, bool)> {
     FSTRING_QUOTES.with(|quotes| quotes.borrow().last().copied())
 }
 
@@ -523,7 +524,7 @@ pub fn lex_fstring_text(c: &mut Cursor) -> Kind {
         pop_fstring();
         return FSTRING_BAD;
     }
-    let Some((quote, triple)) = fstring_quotes() else {
+    let Some((quote, triple, raw)) = fstring_quotes() else {
         return FSTRING_BAD;
     };
     let closes = if triple { c.peek() == quote && c.peek_at(1) == quote && c.peek_at(2) == quote } else { c.peek() == quote };
@@ -563,6 +564,17 @@ pub fn lex_fstring_text(c: &mut Cursor) -> Kind {
             return FSTRING_TEXT;
         }
         match byte {
+            // `f"\N{GREEK CAPITAL LETTER DELTA}"`: the braces are the named
+            // escape's, not a field's. Read as a field, the name was an
+            // expression of four words and the string needed two error nodes.
+            // A raw string has no escapes, so `rf"\N{x}"` keeps its field.
+            b'\\' if !raw && c.peek_at(1) == b'N' && c.peek_at(2) == b'{' => {
+                let mut at = 3;
+                while c.peek_at(at).is_ascii_alphanumeric() || matches!(c.peek_at(at), b' ' | b'-') {
+                    at += 1;
+                }
+                c.bump_n(if c.peek_at(at) == b'}' { at + 1 } else { 2 });
+            }
             b'\\' => c.bump_n(2),
             b'{' | b'}' if c.peek_at(1) == byte => c.bump_n(2),
             _ => c.bump(),
@@ -632,7 +644,7 @@ pub fn lex_field(c: &mut Cursor) -> Kind {
             open_field();
             return FSTRING_FIELD_OPEN;
         }
-        let triple = fstring_quotes().is_some_and(|(_, triple)| triple);
+        let triple = fstring_quotes().is_some_and(|(_, triple, _)| triple);
         let start = c.pos();
         while !c.at_end() {
             match c.peek() {
@@ -670,7 +682,7 @@ pub fn lex_field(c: &mut Cursor) -> Kind {
                 with_field(|field| field.spec = true);
                 return COLON;
             }
-            b'\n' | b'\r' if !fstring_quotes().is_some_and(|(_, triple)| triple) => {
+            b'\n' | b'\r' if !fstring_quotes().is_some_and(|(_, triple, _)| triple) => {
                 // A one-line f-string cannot hold this field: the string ends
                 // badly at its line, as it does between fields.
                 c.bump();
