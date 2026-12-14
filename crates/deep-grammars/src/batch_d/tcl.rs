@@ -132,7 +132,7 @@ pub fn lex_tcl(c: &mut Cursor) -> Kind {
                 c.eat_while(|byte| byte != b'}' && byte != b'\n');
                 c.eat(b'}');
             } else {
-                c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':'));
+                c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.'));
                 if c.peek() == b'(' {
                     c.bump();
                     c.eat_while(|byte| byte != b')' && byte != b'\n');
@@ -143,7 +143,7 @@ pub fn lex_tcl(c: &mut Cursor) -> Kind {
         }
         _ => {
             let start = c.rest();
-            let length = c.eat_while(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'"' | b'[' | b'$' | b'\\'));
+            let length = c.eat_while(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'"' | b'[' | b'$' | b'\\' | b'.'));
             if length == 0 {
                 c.bump_char();
                 return UNKNOWN;
