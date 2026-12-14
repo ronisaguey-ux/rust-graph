@@ -490,7 +490,9 @@ impl<'a> Lexer<'a> {
         parts
     }
 
-    fn scan_interpolated(&mut self, close: &[u8], interp: Interp, multi_line: bool) -> Vec<(u32, u32)> {
+    /// `named_escapes` is set for a Python f-string that is not raw: there
+    /// `\N{NAME}` names a character and its braces open no field.
+    fn scan_interpolated(&mut self, close: &[u8], interp: Interp, multi_line: bool, named_escapes: bool) -> Vec<(u32, u32)> {
         let mut parts = Vec::new();
         while self.pos < self.src.len() {
             let rest = &self.src[self.pos..];
@@ -505,6 +507,19 @@ impl<'a> Lexer<'a> {
                         self.pos += 2;
                         parts.push(self.balanced_expr(b'(', b')'));
                         continue;
+                    }
+                    // `f"\N{GREEK CAPITAL LETTER DELTA}"`: the braces belong to
+                    // the escape, and read as a replacement field the
+                    // character's name became four names the CST never writes
+                    // (test_fstring's `\N{…}` checks, 7 rows).
+                    if named_escapes && self.peek(1) == b'N' && self.peek(2) == b'{' {
+                        let name = &self.src[self.pos + 3..];
+                        if let Some(at) = name.iter().position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-'))) {
+                            if name[at] == b'}' {
+                                self.pos += 3 + at + 1;
+                                continue;
+                            }
+                        }
                     }
                     self.pos += 1;
                     if self.peek(0) == b'\n' {
@@ -803,6 +818,11 @@ impl<'a> Lexer<'a> {
 
     fn string(&mut self, start: usize, line: u32, col: u32, formatted: bool) -> Token {
         let quote = self.peek(0);
+        // The prefix runs from `start` to the quote: `rf"…"` is raw, and a raw
+        // string has no escapes for its braces to belong to.
+        let named_escapes = formatted
+            && self.lang.tag == "PY"
+            && !self.src[start..self.pos].iter().any(|b| matches!(b, b'r' | b'R'));
         let triple = self.lang.triple_quotes && self.peek(1) == quote && self.peek(2) == quote;
         let closer = [quote; 3];
         let close: &[u8] = if triple { &closer } else { &closer[..1] };
@@ -842,7 +862,7 @@ impl<'a> Lexer<'a> {
             self.pos = (self.pos + 1).min(self.src.len());
             Vec::new()
         } else {
-            self.scan_interpolated(close, interp, multi_line)
+            self.scan_interpolated(close, interp, multi_line, named_escapes)
         };
         if self.lang.tag == "CS"
             && close == b"\""
@@ -1248,7 +1268,7 @@ impl<'a> Lexer<'a> {
         }
         if self.lang.tag == "M" && byte == b'\'' && !self.after_value {
             self.pos += 1;
-            self.scan_interpolated(b"'", Interp::None, false);
+            self.scan_interpolated(b"'", Interp::None, false, false);
             return self.token(Kind::Str, start, line, col);
         }
         if byte == b'\'' {

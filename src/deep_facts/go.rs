@@ -9949,7 +9949,15 @@ fn dotted_piece(text: &str) -> bool {
                 format!("[\"c\",{index},0,{args}]")
             }
             "argument_list" | "arguments" | "parenthesized_expression" => {
-                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                // `(..., int)`: the one-pass lexer writes the tuple as
+                // `t:[0,n:int]`, and dropping the `...` left the CST's one
+                // constant short (`get_args(Callable[..., int])` in
+                // test_typing, `(key, ...)` in test_ordered_dict).
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) || (kind == "parenthesized_expression" && self.python_ellipsis(child)))
+                    .collect();
                 self.delim_depth += 1;
                 let out = match items.len() {
                     0 => "0".to_string(),
@@ -10321,6 +10329,17 @@ fn dotted_piece(text: &str) -> bool {
             },
             "not_operator" | "unary_operator" | "unary_expression" | "await" | "await_expression" | "yield" | "yield_expression"
             | "typeof" | "void" | "non_null_expression" | "as_expression" | "satisfies_expression" | "type_assertion" | "delete_expression" => {
+                // `-1`, `+2.5`: a signed number is one constant to the
+                // one-pass lexer, so `(-1).to_bytes(5, 'big')` has the
+                // receiver `0` there. Read as a merge around the literal, the
+                // receiver was a value with no name and the guard folded the
+                // call into it, arguments and all (test_long).
+                if self.facts.tag == "PY"
+                    && kind == "unary_operator"
+                    && self.expression_child(id).is_some_and(|child| self.kind(child) == "number")
+                {
+                    return "0".to_string();
+                }
                 match self.expression_child(id) {
                     Some(child) => {
                         let inner = self.form(child);
@@ -10490,9 +10509,14 @@ fn dotted_piece(text: &str) -> bool {
                 let items: Vec<u32> = self
                     .children(id)
                     .into_iter()
+                    // The `lambda` keyword is a leaf of the same kind as the
+                    // node, so only the leaf is skipped: `lambda x: lambda y: x + y`
+                    // has a lambda for a body, and skipping every `lambda`
+                    // child left the outer one as its parameter alone.
                     .filter(|&child| {
                         !self.is_layout(child)
-                            && !matches!(self.kind(child), "lambda" | ":" | "," | "=" | "*" | "**" | "/")
+                            && !matches!(self.kind(child), ":" | "," | "=" | "*" | "**" | "/")
+                            && !(self.kind(child) == "lambda" && self.node(child).first_child == NONE)
                     })
                     .collect();
                 let mut parts = Vec::new();
@@ -10661,7 +10685,8 @@ fn dotted_piece(text: &str) -> bool {
                             vec![child]
                         }
                     })
-                    .filter(|&child| !self.is_layout(child))
+                    // `[..., x]`: an element, as in a tuple (see `python_ellipsis`).
+                    .filter(|&child| !self.is_layout(child) || self.python_ellipsis(child))
                     .collect();
                 self.delim_depth += 1;
                 let out = if items.is_empty() {
@@ -11519,6 +11544,12 @@ fn dotted_piece(text: &str) -> bool {
             at = end + 1;
         }
         calls
+    }
+
+    /// Python's `...`: an anonymous token, so it reads as layout, but it is a
+    /// value — the one-pass lexer writes each one as the constant `0`.
+    fn python_ellipsis(&self, id: u32) -> bool {
+        self.facts.tag == "PY" && self.kind(id) == "..."
     }
 
     pub(crate) fn tuple_form(&mut self, items: &[u32]) -> String {
