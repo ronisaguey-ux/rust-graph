@@ -2293,6 +2293,30 @@ impl<'a> Parser<'a> {
             }
         }
         let Some(mut cursor) = open else { return false };
+        // `f(function ($u) use ($c) {`: a PHP closure's `use (…)` list sits
+        // between its parameters and its body, so the group before the brace
+        // is the captures and the word before it is `use`. Read from there,
+        // no `function` was found, the body folded into the call's value and
+        // the CST's closure symbol had nothing to pair with (laravel
+        // BuildsQueries.php). The parameter list is the group before `use`.
+        if self.lang.tag == "PHP"
+            && cursor >= 2
+            && self.word_at(&self.stmt, cursor - 1).as_deref() == Some("use")
+            && self.is_op(&self.stmt[cursor - 2], b")")
+        {
+            let mut depth = 0usize;
+            for index in (0..cursor - 1).rev() {
+                if self.is_op(&self.stmt[index], b")") {
+                    depth += 1;
+                } else if self.is_op(&self.stmt[index], b"(") {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        cursor = index;
+                        break;
+                    }
+                }
+            }
+        }
         if cursor > 0 && self.is_op(&self.stmt[cursor - 1], b">") {
             let mut angle = 0usize;
             for index in (0..cursor).rev() {
@@ -4629,6 +4653,13 @@ impl<'a> Parser<'a> {
         }
         let Some(word) = self.word_at(stmt, start) else { return false };
         if !self.lang.import_words.contains(&word.as_str()) {
+            return false;
+        }
+        // `$use = ltrim(…, '\\');` assigns the variable `$use`: a sigil
+        // language's lexer drops the `$` from the name, so without this check
+        // the variable read as the keyword and every string in the statement
+        // was filed as a module (laravel CompilesUseStatements, import `\\`).
+        if self.lang.sigils && stmt[start].start > 0 && matches!(self.src[stmt[start].start as usize - 1], b'$' | b'@') {
             return false;
         }
         let line = stmt[0].line;
