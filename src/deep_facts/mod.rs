@@ -23239,6 +23239,20 @@ impl<'a> Walker<'a> {
                 cur += 1;
             }
             for _ in 0..8 { vals.push(r#"["c",0,0,[0]]"#.to_string()); }
+            // The guard compares a lexer call against the calls of this
+            // merge: a name loose in the merge is not an argument of any call.
+            // The pool is a line's worth of names, not the grammar's call
+            // tree, so one call over the names keeps each of them reachable as
+            // an argument, the way curried juxtaposition reads them.
+            let names: String = vals
+                .iter()
+                .filter(|tok| tok.starts_with(r#"["n","#))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",");
+            if !names.is_empty() {
+                vals.push(format!(r#"["c",0,0,[{names}]]"#));
+            }
             let mut val_json = String::from(r#"["m",["#);
             for (ti, tok) in vals.iter().enumerate() {
                 if ti > 0 { val_json.push(','); }
