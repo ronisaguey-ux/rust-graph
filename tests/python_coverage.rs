@@ -88,6 +88,26 @@ const COVERAGE: &[(&str, &str)] = &[
         "match arm with a guard and a class pattern",
         "def f(x):\n    match x:\n        case Point(x=0, y=0):\n            return 'origin'\n        case Point(x=a) if a > 0:\n            return a\n    return None\n",
     ),
+    (
+        "ellipsis: an element of a tuple and of a list",
+        "class T:\n    def test_get_args(self):\n        self.assertEqual(get_args(Callable[..., int]), (..., int))\n        self.assertEqual(list(od.items()), [(key, ...), ('after', ...)])\n        marks = [..., key]\n        return marks\n",
+    ),
+    (
+        "a call on a parenthesised signed number",
+        "class T:\n    def test_to_bytes(self):\n        self.assertEqual((-1).to_bytes(5, 'big', signed=True),\n                         b'\\xff\\xff')\n        return (+2.5).hex()\n",
+    ),
+    (
+        "lambda: a lambda whose body is a lambda, called in place",
+        "class T:\n    def test_nonlocal_vars(self):\n        self.assertEqual(_nonlocal_vars((lambda x: lambda y: x + y)(3)),\n                         {'x': 3})\n        return (lambda: 0)()\n",
+    ),
+    (
+        "f-string: a named Unicode escape beside a field",
+        "class T:\n    def test_backslashes(self):\n        self.assertEqual(f\"\\N{GREEK CAPITAL LETTER DELTA}\", \"\\u0394\")\n        self.assertEqual(f\"{2}\\N{GREEK CAPITAL LETTER DELTA}\", \"2\\u0394\")\n        return rf\"\\N{self}\"\n",
+    ),
+    (
+        "with: several items, continued, parenthesised and partly unbound",
+        "class T:\n    def test_items(self):\n        with self.Dummy(value=(1,2)) as (a1, a2), \\\n             self.Dummy(value=(10, 20)) as (b1, b2):\n            pass\n        with open(a) as fa, open(b) as fb:\n            pass\n        with (open(a) as fa, open(b) as fb):\n            pass\n        with lock, open(b) as fb:\n            pass\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.

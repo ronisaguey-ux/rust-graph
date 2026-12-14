@@ -104,7 +104,7 @@ Rows the guard excuses by reading its line (3):
 
 ## Python — `tests/python_coverage.rs`
 
-Covered (9):
+Covered (14):
 
 - indentation suites: if, for, with and try/except/else/finally
 - decorators: a plain one and a stacked one with arguments
@@ -115,6 +115,11 @@ Covered (9):
 - async forms: async def, async with, async for and await
 - match statement: subject and literal, sequence and mapping arms
 - match arm with a guard and a class pattern
+- ellipsis: an element of a tuple and of a list
+- a call on a parenthesised signed number
+- lambda: a lambda whose body is a lambda, called in place
+- f-string: a named Unicode escape beside a field
+- with: several items, continued, parenthesised and partly unbound
 
 Known gaps (1):
 
