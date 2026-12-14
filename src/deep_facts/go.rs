@@ -10393,6 +10393,14 @@ fn dotted_piece(text: &str) -> bool {
                     None => "0".to_string(),
                 }
             }
+            // `s = ++star_s;` / `s = star_s++;`: an update evaluates its
+            // operand, and the one-pass lexer writes the operand's name. Read
+            // through the default arm the operand was a leaf and the value was
+            // the constant 0.
+            "update_expression" if self.is_c() => match self.expression_child(id) {
+                Some(child) => self.form(child),
+                None => "0".to_string(),
+            },
             // `f() ? "a" : "b"`: the condition and both branches are the value,
             // as the one-pass reader merges them. The default arm read only the
             // condition, so the branches (and any call in them) were lost.
@@ -12366,7 +12374,17 @@ fn dotted_piece(text: &str) -> bool {
                 let children = self.children(callee);
                 let name = self.member_name(callee);
                 let object = children.first().copied();
-                let receiver_path = object.map(|node| self.path_of(node)).unwrap_or_default();
+                let receiver_path = object
+                    .map(|node| {
+                        if self.is_c() {
+                            self.c_path(node)
+                                .filter(|path| !path.is_empty() && !path.starts_with('.'))
+                                .unwrap_or_else(|| self.path_of(node))
+                        } else {
+                            self.path_of(node)
+                        }
+                    })
+                    .unwrap_or_default();
                 let path = if receiver_path.is_empty() {
                     format!(".{name}")
                 } else {
@@ -12513,6 +12531,13 @@ fn dotted_piece(text: &str) -> bool {
         // `A::B` as a value: the scope path is the name, `path_of` read only `A`.
         let path = match kind {
             "qualified_expression" if self.is_c() => self.c_path(id).unwrap_or_default(),
+            // `sasl->params->cancelauth`: a C field chain is a dotted path, but
+            // `path_of` reads a leaf only, so the chain was named by its first
+            // segment and every call on it lost its receiver.
+            "field_expression" if self.is_c() => self
+                .c_path(id)
+                .filter(|path| !path.is_empty() && !path.starts_with('.'))
+                .unwrap_or_else(|| self.path_of(id)),
             _ => self.path_of(id),
         };
         let children = self.children(id);

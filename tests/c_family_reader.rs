@@ -107,6 +107,25 @@ fn a_c_function_returning_a_struct_opens_the_function_not_a_class() {
     );
 }
 
+/// `s = ++star_s;` is an update expression and `sasl->params->cancelauth(..)`
+/// is a call through a member chain: both are values the one-pass lexer names
+/// by their operands' dotted paths, and the CST used to drop them to the first
+/// name (the update to the constant 0).
+#[test]
+fn a_c_update_and_a_member_chain_keep_the_lexer_names() {
+    let cases = [
+        "int bump(int star_s) {\n    int s;\n    s = ++star_s;\n    s = star_s++;\n    return s;\n}\n",
+        "struct params { int (*cancelauth)(void *data, void *mech); };\nstruct SASL { struct params *params; void *curmech; };\nint g(struct SASL *sasl, void *data) {\n    int result;\n    result = sasl->params->cancelauth(data, sasl->curmech);\n    return result;\n}\n",
+    ];
+    for source in cases {
+        let language = langs::by_content("c", source.as_bytes()).expect("a C row");
+        let lexer = parser::parse(source.as_bytes(), language);
+        let deep = read(source, Lang::C);
+        let verdict = pipeline::loses(&lexer, &deep);
+        assert!(!verdict.lost(), "{source}\n{verdict:?}");
+    }
+}
+
 #[test]
 fn every_family_language_reads_its_own_declaration_and_call() {
     let mut failed: Vec<String> = Vec::new();
