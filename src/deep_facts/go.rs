@@ -8597,6 +8597,14 @@ fn dotted_piece(text: &str) -> bool {
                     | "anonymous_clauses" | "anonymous_clause" | "paren_expression" | "guard" | "guard_sequence" | "parameter_group" | "parameters"
                     | "send_expression" | "logical_expression" | "comparison" | "list_operation"
                     | "arithmetic" | "bitwise" | "match_expression" | "record_access" | "unary" | "argument"
+                    | "hash_expression" | "hash_body" | "record_part" | "record_name" | "record_body"
+                    | "record_field" | "record_field_name" | "binary_expression" | "binary_items"
+                    | "bin_element" | "binary_comp_tail" | "maybe_expression" | "type_expression"
+                    | "type_annotation" | "spec_clauses" | "spec_clause" | "spec_cont"
+                    | "attribute_value" | "attribute_argument" | "fun_group" | "fun_group_content"
+                    | "fun_after" | "fun_clauses" | "fun_ref" | "fun_ref_module" | "fun_ref_name"
+                    | "string_concat" | "record_update" | "type_union" | "range_expression"
+                    | "fun_named" | "fun_name"
             )
         {
             let mut parts = Vec::new();
