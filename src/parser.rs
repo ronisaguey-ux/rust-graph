@@ -83,6 +83,10 @@ enum SavedStmt {
     /// expression whose enclosing statement may continue past `}`. The flag
     /// is whether it was a `var`/`let`/`const` declarator (see `close_block`).
     Assigned(Vec<Token>, Vec<u8>, bool),
+    /// `return function map() { ... }.call(this)`: a function expression that
+    /// names itself, inside a statement that may continue past `}`. Unlike
+    /// `Assigned`, the symbol keeps its own name, as the CST writes it.
+    Named(Vec<Token>, Vec<u8>, bool),
 }
 
 struct Frame {
@@ -2747,12 +2751,30 @@ impl<'a> Parser<'a> {
         } else if let Some((name, bases)) = self.assigned_class_statement(&stmt) {
             self.push_class(name, bases, start_col, None);
         } else if let Some(head) = self.function_head(&stmt, true) {
-            let assigned = head.assigned_name && matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX");
+            let js_family = matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX");
+            let assigned = head.assigned_name && js_family;
+            // `return function map() {` / `const v = function m() {`: the
+            // keyword does not open the statement, so the function is a value
+            // inside it, and `}.call(this)` goes on with that statement. Not
+            // kept, the tail became an `x` event on the closing line that the
+            // CST, which writes one `r` with the call, never has (node's
+            // streams/operators.js).
+            let named = js_family
+                && !head.assigned_name
+                && self
+                    .word_at(&stmt, self.skip_modifiers(&stmt))
+                    .is_some_and(|word| !self.lang.defs.contains(&word.as_str()));
             self.push_function(head, start_col, None);
-            if assigned {
+            if assigned || named {
                 let declarator = self.declaring || self.declarator_list_in(&stmt);
+                let stmt = std::mem::take(&mut stmt);
+                let brackets = std::mem::take(&mut self.brackets);
                 if let Some(frame) = self.frames.last_mut() {
-                    frame.saved = Some(SavedStmt::Assigned(std::mem::take(&mut stmt), std::mem::take(&mut self.brackets), declarator));
+                    frame.saved = Some(if assigned {
+                        SavedStmt::Assigned(stmt, brackets, declarator)
+                    } else {
+                        SavedStmt::Named(stmt, brackets, declarator)
+                    });
                 }
             }
         } else if self.head_word(&stmt).is_some_and(|word| self.is_control(word.as_str())) {
@@ -3193,13 +3215,18 @@ impl<'a> Parser<'a> {
             // were then filed as calls of the enclosing symbol (corpus45-large
             // local_script_rules.js, `n = new WeakMap`). A comma after the body
             // of a declarator's function goes on with the list.
-            Some(SavedStmt::Assigned(_, _, true)) => {
+            Some(SavedStmt::Named(stmt, brackets, _)) if self.continues_after_brace() => {
+                self.stmt = stmt;
+                self.brackets = brackets;
+                self.stmt.push(Token { kind: Kind::Lambda, start: 0, end: 0, line: self.last_line, col: 0, interp: None });
+            }
+            Some(SavedStmt::Assigned(_, _, true)) | Some(SavedStmt::Named(_, _, true)) => {
                 let next = self.peek_word(0);
                 if next.kind == Kind::Op && self.raw(&next) == b"," {
                     self.declaring = true;
                 }
             }
-            Some(SavedStmt::Assigned(..)) | None => {}
+            Some(SavedStmt::Assigned(..)) | Some(SavedStmt::Named(..)) | None => {}
         }
     }
 
@@ -4469,8 +4496,14 @@ impl<'a> Parser<'a> {
             // module name until the program runs, and the CST records no import
             // for it. Reading the cooked text as the module invented fact
             // `import ${PROJECT_DIR}/lib/jake` (measured: jake's rule.js).
+            // `require("caniuse-lite/data/regions/" + n + ".js")` builds its
+            // path too: the string is only the first operand, so the argument
+            // must be the string alone, closed by `)`.
             (Some(open), Some(argument))
-                if self.is_op(open, b"(") && argument.kind == Kind::Str && argument.interp.is_none() =>
+                if self.is_op(open, b"(")
+                    && argument.kind == Kind::Str
+                    && argument.interp.is_none()
+                    && stmt.get(at + 3).is_some_and(|close| self.is_op(close, b")")) =>
             {
                 Some(self.string_value(argument))
             }
@@ -4913,7 +4946,12 @@ impl<'a> Parser<'a> {
                 b")" | b"]" => depth = depth.saturating_sub(1),
                 b"{" => {
                     depth += 1;
-                    if index > 0 && self.is_op(&toks[index - 1], b")") {
+                    // The outermost open body is the one that decides: an
+                    // `if (opts.showHidden) {` inside a method closed before
+                    // the require and, written over the method's mark, left
+                    // the method itself looking closed (node's encoding.js
+                    // filed its `require` under `sharedProperties`).
+                    if body.is_none() && index > 0 && self.is_op(&toks[index - 1], b")") {
                         body = Some(depth);
                     }
                 }
