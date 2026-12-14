@@ -269,9 +269,11 @@ rust_graph_deep::grammar! { HASKELL {
     _literal: NUMBER | STRING | CHAR | BAD_LITERAL | "True" | "False",
     _name: IDENT,
     tuple: "(" (_expression %? ",") ")",
-    list: "[" [&(_expression "..") range_expression | element_list] "]",
+    list: "[" [&(_expression "..") range_expression | comprehension | element_list] "]",
     range_expression: _expression ".." [_expression],
     element_list: _expression ("," _expression)* [","],
+    comprehension: &(_expression "|") _expression "|" comprehension_qualifier ("," comprehension_qualifier)*,
+    comprehension_qualifier: &(_pattern "<-") _pattern "<-" _expression | "let" let_bindings | _expression,
     record_braces: "{" (_record_binding %? ",") "}",
     _record_binding: _name "=" _expression,
 

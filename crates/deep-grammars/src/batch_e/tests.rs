@@ -268,6 +268,16 @@ fn haskell_lexes_operator_runs_and_nested_comments() {
     assert_eq!(all_tokens(&HASKELL, "-- note"), ["comment"]);
 }
 
+#[test]
+fn haskell_reads_list_comprehensions() {
+    let result = parse(&HASKELL, b"module A where\n\nf xs = [g x | x <- xs, x > 0]\n\ng x = x\n");
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in a list comprehension");
+    let result = parse(&HASKELL, b"module A where\n\nf xss = [[y | y <- ys] | ys <- xss]\n");
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in a nested list comprehension");
+}
+
 /// Prints the top-level kinds of every fixture, so a new fixture's row can be
 /// written from what the grammar actually produced rather than guessed.
 #[test]
