@@ -990,6 +990,54 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The names a PHP member's `modifiers` give its header event.
+    /// `public private(set) string $name;`: the one-pass lexer reads the
+    /// keyword before the parenthesis as a call over the word inside it
+    /// (`c(0;[n:set])`) and keeps no name for that keyword. Read leaf by leaf
+    /// the tree wrote `n:private` and dropped `set` (php-src
+    /// dom/php_dom.stub.php, every property of the DOM classes).
+    pub(crate) fn php_modifier_values(&mut self, modifiers: u32) -> Vec<String> {
+        let children: Vec<u32> = self
+            .children(modifiers)
+            .into_iter()
+            .filter(|&child| self.kind(child) == "set_visibility" || !self.text_string(child).trim().is_empty())
+            .collect();
+        let mut parts = Vec::new();
+        let mut index = 0;
+        while index < children.len() {
+            let child = children[index];
+            index += 1;
+            if self.kind(child) == "set_visibility" {
+                continue;
+            }
+            let word = self.text_string(child);
+            if !word.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic()) {
+                continue;
+            }
+            if children.get(index).is_some_and(|&next| self.kind(next) == "set_visibility") {
+                let args: Vec<String> = self
+                    .children(children[index])
+                    .into_iter()
+                    .filter_map(|leaf| self.leaf_name(leaf))
+                    .map(|name| {
+                        let mut out = "[\"n\",".to_string();
+                        push_string(&mut out, &name);
+                        out.push(']');
+                        out
+                    })
+                    .collect();
+                let call = self.push_call(word, self.line(child));
+                parts.push(format!("[\"c\",{call},0,[{}]]", args.join(",")));
+                continue;
+            }
+            let mut out = "[\"n\",".to_string();
+            push_string(&mut out, &word);
+            out.push(']');
+            parts.push(out);
+        }
+        parts
+    }
+
     /// The names the lexer reads in these nodes, as a flow value. Every leaf
     /// whose text is a word is a name (the lexer has no keyword table for these
     /// two grammars: `type`, `package` and `private` are names to it), a
@@ -8138,6 +8186,11 @@ fn dotted_piece(text: &str) -> bool {
             return out;
         }
         if self.kinds.calls.contains(&kind) {
+            if self.facts.tag == "PHP" {
+                if let Some(out) = self.php_qualified_call(id) {
+                    return out;
+                }
+            }
             // `mod:f(Args)`: the grammar writes the module as the first child and
             // the function inside a `module_call`. Read through the generic arm
             // the callee was the MODULE (`supervisor`), so every remote call
@@ -8393,6 +8446,106 @@ fn dotted_piece(text: &str) -> bool {
                 out.push(']');
                 return out;
             }
+        }
+        // `array('remove_path' => $p, 'add_path' => 'x/')`: the one-pass lexer
+        // reads the keyword as a call named `array` whose arguments are the
+        // element values, keys dropped (`c(0;[n:p,0])`). Read through the
+        // default arm the whole expression was the constant 0, so every
+        // `$options = array(...)` disagreed with the lexer.
+        // `(int) ($argv[1] ?? 2048)`, `(string) $x`: a cast is one token to
+        // the grammar, and the one-pass lexer reads it as the parenthesised
+        // name `int`. Followed by a parenthesis that name is called
+        // (`.call`, callee `n:int`); followed by anything else the two sit
+        // side by side as a merge. Read through the default arm the type was
+        // dropped and the call never happened.
+        if self.facts.tag == "PHP" && kind == "cast_expression" {
+            let children = self.children(id);
+            if let (Some(&cast), Some(&operand)) = (children.first(), children.last()) {
+                if cast != operand {
+                    let ty = self.text_string(cast).trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace()).to_string();
+                    let mut callee = String::from("[\"n\",");
+                    push_string(&mut callee, &ty);
+                    callee.push(']');
+                    if self.kind(operand) == "parenthesized_expression" {
+                        let inner = self
+                            .children(operand)
+                            .into_iter()
+                            .find(|&c| !matches!(self.kind(c), "(" | ")") && !self.is_layout(c))
+                            .map(|c| self.form(c))
+                            .filter(|f| !f.is_empty())
+                            .unwrap_or_else(|| "0".to_string());
+                        let index = self.push_call(".call".to_string(), self.line(id));
+                        return format!("[\"c\",{index},{callee},[{inner}]]");
+                    }
+                    let value = self.form(operand);
+                    let value = if value.is_empty() { "0".to_string() } else { value };
+                    return format!("[\"m\",[{callee},{value}]]");
+                }
+            }
+        }
+        if self.facts.tag == "PHP" && matches!(kind, "string_literal" | "double_quoted_string") {
+            if let Some(out) = self.php_interpolated_form(id) {
+                return out;
+            }
+        }
+        // `isset($x['k'])`, `empty($y)`, `unset($a->b[$k])`: a language
+        // construct to the grammar, a call named after its keyword to the
+        // one-pass lexer. Read through the default arms they were a merge of
+        // the keyword and the argument's words, and the statement form had
+        // no value at all.
+        if self.facts.tag == "PHP" && matches!(kind, "isset_expression" | "empty_expression" | "unset_statement") {
+            let keyword = match kind {
+                "isset_expression" => "isset",
+                "empty_expression" => "empty",
+                _ => "unset",
+            };
+            let list = self.children(id).into_iter().find(|&c| self.kind(c).ends_with("_arguments"));
+            let mut items = Vec::new();
+            if let Some(list) = list {
+                self.delim_depth += 1;
+                for c in self.children(list) {
+                    if self.is_layout(c) || matches!(self.kind(c), "(" | ")" | ",") {
+                        continue;
+                    }
+                    let f = self.form(c);
+                    items.push(if f.is_empty() { "0".to_string() } else { f });
+                }
+                self.delim_depth -= 1;
+            }
+            let index = self.push_call(keyword.to_string(), self.line(id));
+            return format!("[\"c\",{index},0,[{}]]", items.join(","));
+        }
+        if self.facts.tag == "PHP" && kind == "array_expression" {
+            let mut items = Vec::new();
+            if let Some(list) = self.child_of_kind(id, "array_arguments") {
+                self.delim_depth += 1;
+                for c in self.children(list) {
+                    let ck = self.kind(c);
+                    if matches!(ck, "(" | ")" | ",") {
+                        continue;
+                    }
+                    // Literal leaves read as layout, but each is one value.
+                    let valued = |w: &Self, n: u32| {
+                        !w.is_layout(n) || matches!(w.kind(n), "string" | "encapsed_string" | "integer" | "float" | "true" | "false" | "null")
+                    };
+                    let value = if ck == "pair_element" {
+                        self.children(c).into_iter().rev().find(|&pc| self.kind(pc) != "=>" && valued(self, pc))
+                    } else {
+                        Some(c).filter(|&n| valued(self, n))
+                    };
+                    let Some(value) = value else { continue };
+                    let vk = self.kind(value);
+                    let f = if matches!(vk, "true" | "false" | "null") {
+                        format!("[\"n\",\"{vk}\"]")
+                    } else {
+                        self.form(value)
+                    };
+                    items.push(if f.is_empty() { "0".to_string() } else { f });
+                }
+                self.delim_depth -= 1;
+            }
+            let index = self.push_call("array".to_string(), self.line(id));
+            return format!("[\"c\",{index},0,[{}]]", items.join(","));
         }
         if self.facts.tag == "PHP" && kind == "array_literal" {
             let mut items = Vec::new();
@@ -11663,6 +11816,139 @@ fn dotted_piece(text: &str) -> bool {
         self.call_form_link(id).0
     }
 
+    /// A PHP call through a namespaced name, the way the one-pass lexer reads
+    /// it: a `\` separates words, so every segment before the last is a name
+    /// of its own and only the last is called. `\strlen($s)` is
+    /// `c(strlen;[n:s])`, `new \Foo\Bar($s)` is `m:[n:Foo,c(Bar;[n:s])]` and
+    /// `\Foo\Bar::make($s)` is `m:[n:Foo,c(Bar.make;n:Bar;[n:s])]`. The
+    /// grammar keeps the separators as children of the call, and the generic
+    /// arm took the leading `\` for the callee, so the call had no name.
+    /// `None` when no segment is separated by `\`.
+    fn php_qualified_call(&mut self, id: u32) -> Option<String> {
+        let children = self.children(id);
+        let args = children.iter().copied().find(|&c| self.kind(c) == "arguments")?;
+        let scoped = children.iter().copied().find(|&c| self.kind(c) == "scoped_property_access_expression");
+        let head = scoped.map(|s| self.children(s)).unwrap_or_else(|| children.clone());
+        if !head.iter().any(|&c| self.kind(c) == "\\") {
+            return None;
+        }
+        let mut words = Vec::new();
+        let mut member = None;
+        let mut after_scope = false;
+        for &c in &head {
+            match self.kind(c) {
+                "::" => after_scope = true,
+                "name" if after_scope => member = Some(self.text_string(c)),
+                "name" => words.push(self.text_string(c)),
+                "\\" | "new" | "arguments" => {}
+                _ if self.is_layout(c) => {}
+                // Anything else (`static::`, a variable class) is not a
+                // namespaced name; the generic arm reads it.
+                _ => return None,
+            }
+        }
+        let last = words.pop()?;
+        if scoped.is_some() && member.is_none() {
+            return None;
+        }
+        let line = self.line(id);
+        let arguments = self.arguments(args);
+        let call = match member {
+            Some(member) => {
+                let index = self.push_call(format!("{last}.{member}"), line);
+                let mut callee = String::from("[\"n\",");
+                push_string(&mut callee, &last);
+                callee.push(']');
+                format!("[\"c\",{index},{callee},{arguments}]")
+            }
+            None => {
+                let index = self.push_call(last, line);
+                format!("[\"c\",{index},0,{arguments}]")
+            }
+        };
+        if words.is_empty() {
+            return Some(call);
+        }
+        let mut parts = Vec::new();
+        for word in &words {
+            let mut out = String::from("[\"n\",");
+            push_string(&mut out, word);
+            out.push(']');
+            parts.push(out);
+        }
+        parts.push(call);
+        Some(format!("[\"m\",[{}]]", parts.join(",")))
+    }
+
+    /// A PHP double-quoted string the way the one-pass lexer's string reader
+    /// sees it: every `$name` in the text is a name, braces or not
+    /// (`"{$o->m($x)}"` is `o` and `x`), and a `${expr}` field is its
+    /// expression. One part is the value, several are a merge, none is `0`.
+    /// `None` when `id` holds no double-quoted string, so a single-quoted
+    /// literal keeps the default reading.
+    fn php_interpolated_form(&mut self, id: u32) -> Option<String> {
+        let strings: Vec<u32> = if self.kind(id) == "double_quoted_string" {
+            vec![id]
+        } else {
+            self.children(id).into_iter().filter(|&c| self.kind(c) == "double_quoted_string").collect()
+        };
+        if strings.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for string in strings {
+            for part in self.children(string) {
+                match self.kind(part) {
+                    "interpolation" if self.text_string(part).starts_with("${") => {
+                        let inner = self
+                            .children(part)
+                            .into_iter()
+                            .find(|&c| !self.is_layout(c) && !matches!(self.text_string(c).as_str(), "${" | "}"));
+                        if let Some(inner) = inner {
+                            let formed = self.form(inner);
+                            if !formed.is_empty() && formed != "0" {
+                                parts.push(formed);
+                            }
+                        }
+                    }
+                    "interpolation" | "interpolated_variable" => {
+                        let text = self.text_string(part);
+                        let bytes = text.as_bytes();
+                        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+                        let mut at = 0;
+                        while at < bytes.len() {
+                            if bytes[at] != b'$' || !bytes.get(at + 1).is_some_and(|&b| ident(b)) {
+                                at += 1;
+                                continue;
+                            }
+                            let start = at + 1;
+                            at = start;
+                            while at < bytes.len() && ident(bytes[at]) {
+                                at += 1;
+                            }
+                            // `"$1"` lexes as a number, the constant the
+                            // reader drops; `"$this->p"` names the receiver
+                            // the lexer spells `self`.
+                            if !bytes[start].is_ascii_digit() {
+                                let name = &text[start..at];
+                                let mut out = String::from("[\"n\",");
+                                push_string(&mut out, if name == "this" { "self" } else { name });
+                                out.push(']');
+                                parts.push(out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.remove(0),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        })
+    }
+
     /// A call's form, and — when the callee is a name — the index it was
     /// recorded under together with the receiver it is called on, so the call
     /// above it can name its receiver without guessing: `A().run` links `.run`
@@ -12238,6 +12524,14 @@ fn dotted_piece(text: &str) -> bool {
             )
     }
 
+    /// Whether a PHP `assignment_expression` is `$name = value`: a bare
+    /// variable, then a plain `=`. That is the only argument the one-pass
+    /// reader files as a keyword argument; `$a[0] = v` and `$a .= v` it merges.
+    fn php_plain_variable_assignment(&self, id: u32) -> bool {
+        let parts: Vec<u32> = self.children(id).into_iter().filter(|&part| self.kind(part) != "comment").collect();
+        parts.len() == 3 && self.kind(parts[0]) == "variable_name" && self.kind(parts[1]) == "="
+    }
+
     pub(crate) fn arguments(&mut self, list: u32) -> String {
         if self.facts.tag == "LUA" && self.kind(list) == "call_arguments" {
             self.delim_depth += 1;
@@ -12326,6 +12620,12 @@ fn dotted_piece(text: &str) -> bool {
                 // (`k(route):c(0;[n:delegates])`); read as a plain merge it
                 // disagreed at every such call.
                 || (self.kinds.family == Family::Java && kind == "assignment_expression")
+                // PHP's `generateMPH($map, $fast = false)`: the one-pass reader
+                // drops the `$` and files `fast =` as the keyword form, and the
+                // tree formed the assignment as its value alone, so the name
+                // `fast` left the record (php-src ucgendat.php). Only a plain
+                // `=` to a bare variable reads that way to the lexer.
+                || (self.facts.tag == "PHP" && kind == "assignment_expression" && self.php_plain_variable_assignment(child))
             {
                 // `@deprecated("old", since = "2")`: a named argument is the
                 // lexer's keyword form, not the assignment's merge.
@@ -12465,6 +12765,15 @@ fn dotted_piece(text: &str) -> bool {
                 let mut name = self.member_name(id);
                 if self.facts.tag == "PAS" {
                     name.make_ascii_lowercase();
+                }
+                // `Extract_Phar::$temp` and `$obj->$name`: the member is a
+                // variable, and the one-pass reader names it without its `$`
+                // (`n:Extract_Phar.temp`), as `path_of` names a bare variable.
+                // Kept, the path matched nothing (php-src phar shortarc.php).
+                if self.facts.tag == "PHP" && name.len() > 1 {
+                    if let Some(bare) = name.strip_prefix('$') {
+                        name = bare.to_string();
+                    }
                 }
                 let base = children.first().map(|&child| self.path_of(child)).unwrap_or_default();
                 if base.is_empty() {

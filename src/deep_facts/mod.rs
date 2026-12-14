@@ -35172,15 +35172,7 @@ impl<'a> Walker<'a> {
                             let mut parts = Vec::new();
                             for &c in &ch {
                                 if self.kind(c) == "modifiers" {
-                                    for mc in self.children(c) {
-                                        let t = self.text_string(mc);
-                                        if !t.is_empty() && t.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
-                                            let mut n = String::from("[\"n\",");
-                                            push_string(&mut n, &t);
-                                            n.push(']');
-                                            parts.push(n);
-                                        }
-                                    }
+                                    parts.extend(self.php_modifier_values(c));
                                 }
                             }
                             for &c in &pchildren {
@@ -39647,11 +39639,17 @@ impl<'a> Walker<'a> {
             "library_directive" | "part_directive" | "export_directive" if self.facts.tag == "DART" => {
                 self.decl_statement(id);
             }
-            "closure_use" | "isset_expression" | "unset_statement" | "empty_expression" | "array_expression" if self.facts.tag == "PHP" => {
+            // `unset($a['k']);` is a statement the lexer reads as the call
+            // `unset`, so it is the line's event; `form` records the call.
+            "unset_statement" if self.facts.tag == "PHP" => {
+                let value = self.form(id);
+                let line = self.line(id);
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
+            "closure_use" | "isset_expression" | "empty_expression" | "array_expression" if self.facts.tag == "PHP" => {
                 let cname = match kind {
                     "closure_use" => "use",
                     "isset_expression" => "isset",
-                    "unset_statement" => "unset",
                     "empty_expression" => "empty",
                     "array_expression" => "array",
                     _ => "",
