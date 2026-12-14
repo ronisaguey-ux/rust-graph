@@ -152,7 +152,7 @@ rust_graph_deep::grammar! { ERLANG {
         left "div" | "rem" => arithmetic,
         prefix "not" | "-" | "+" | "catch" => unary,
         postfix call_arguments => call,
-        postfix module_call => remote_call,
+        postfix &(":" module_name call_arguments) module_call => remote_call,
         postfix map_update => map_update_expression,
         postfix record_suffix => record_update,
         postfix "." NAME => record_access,
@@ -160,7 +160,8 @@ rust_graph_deep::grammar! { ERLANG {
 
     call_arguments: "(" [(argument %? ",")] ")",
     argument: _expression,
-    module_call: ":" (ATOM | VARIABLE | QUOTED_ATOM | "type" | "module" | "export" | "import" | "record" | "include" | "define" | "spec" | "behaviour") [call_arguments],
+    module_name: ATOM | VARIABLE | QUOTED_ATOM | "type" | "module" | "export" | "import" | "record" | "include" | "define" | "spec" | "behaviour",
+    module_call: ":" module_name [call_arguments],
 
     _primary:
         ATOM
