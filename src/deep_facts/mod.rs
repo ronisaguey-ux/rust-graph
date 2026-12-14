@@ -32367,6 +32367,12 @@ impl<'a> Walker<'a> {
         if matches!(self.language.name, "javascript" | "typescript" | "tsx") && self.kind(id) == "async" {
             return !self.async_is_a_name(id);
         }
+        // `preload(href, as, options)`: `as` keeps its keyword kind as a
+        // variable too, so react-dom's argument and oauth's `const as = …`
+        // left every value that read them, where the lexer reads the name.
+        if matches!(self.language.name, "javascript" | "typescript" | "tsx") && self.kind(id) == "as" {
+            return !self.as_is_a_name(id);
+        }
         if self.kind(id).as_bytes() == text {
             // Python spells its three constants as keywords, and the lexer
             // reads each of them as a name: `default=True` is
@@ -32404,6 +32410,22 @@ impl<'a> Walker<'a> {
         }
         let first = self.text(next).first().copied().unwrap_or(b',');
         !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$' | b'#' | b'*' | b'(' | b'[' | b'<') || first >= 0x80)
+    }
+
+    /// Whether an `as` leaf is a name rather than the keyword of an alias or a
+    /// cast. The keyword always has what it binds or casts to after it in the
+    /// same node (`* as ns`, `a as b`, `x as T`, `x as [A, B]`); the name has
+    /// nothing after it, a call's arguments, or punctuation (`as.x`, `as]`).
+    fn as_is_a_name(&self, id: u32) -> bool {
+        let next = self.node(id).next_sibling;
+        if next == NONE || self.kind(next) == "arguments" {
+            return true;
+        }
+        if self.node(next).first_child != NONE {
+            return false;
+        }
+        let first = self.text(next).first().copied().unwrap_or(b',');
+        !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$' | b'#') || first >= 0x80)
     }
 
     // -- frames and symbols -------------------------------------------------
