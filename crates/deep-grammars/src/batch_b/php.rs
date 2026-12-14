@@ -68,7 +68,8 @@
 //!   two rules rather than one labelled alternative.
 //!
 //! Not modelled, and named rather than silently dropped: an intersection type
-//! (`A&B`; union types `A|B` and nullable `?A` are), property hooks (PHP 8.4),
+//! (`A&B`; union types `A|B` and nullable `?A` are), property hooks (PHP 8.4;
+//! its asymmetric `private(set)` visibility is modelled),
 //! `__halt_compiler`, and short open tags (`<?`); `<?xml` at the top of a file
 //! is inline HTML, which is what makes ignoring `<?` the safe choice. An `&`
 //! after a parameter's type is a reference, which is the reading that matters:
@@ -350,7 +351,10 @@ rust_graph_deep::grammar! { PHP {
     _attribute: _qualified_name [arguments],
 
     modifiers: _modifier+,
-    _modifier: "public" | "protected" | "private" | "static" | "abstract" | "final" | "readonly" | "var",
+    _modifier: ("public" | "protected" | "private") [set_visibility] | "static" | "abstract" | "final" | "readonly" | "var",
+    /// `public private(set) string $name;`: the visibility of a property's
+    /// writes (PHP 8.4), written after the visibility it narrows.
+    set_visibility: "(" IDENT ")",
     /// What a top-level declaration may have: never `static`, which at the top
     /// level starts a `static::` expression instead.
     top_modifiers: ("abstract" | "final" | "readonly")+,
@@ -373,7 +377,9 @@ rust_graph_deep::grammar! { PHP {
     formal_parameter: attribute_group* [modifiers] [_type] ["&"] ["..."] VARIABLE ["=" _expression],
     property_declaration: [_type] _property_item ("," _property_item)* ";",
     _property_item: VARIABLE ["=" _expression],
-    const_declaration: "const" _const_item ("," _const_item)* ";",
+    /// `const int KEY = 1;`: a class constant may carry a type (PHP 8.3). The
+    /// name and its `=` are what tell the bare form from the typed one.
+    const_declaration: "const" (&(_name "=") _const_item | _type _const_item) ("," _const_item)* ";",
     _const_item: _name "=" _expression,
     trait_use_declaration: "use" _qualified_name ("," _qualified_name)* [trait_adaptations],
     trait_adaptations: "{" trait_adaptation* "}",
