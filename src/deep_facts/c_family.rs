@@ -2099,20 +2099,29 @@ impl<'a> Walker<'a> {
         if self.kind(id) != "designated_field" {
             return None;
         }
-        let kids: Vec<u32> = self
-            .children(id)
-            .into_iter()
-            .filter(|&child| !self.is_layout(child) && self.kind(child) != "=")
+        // `.it_value.tv_sec = seconds`: the designator chains, and the one-pass
+        // reader keeps the chain as one dotted name - `m:[n:it_value.tv_sec,n:seconds]`.
+        // Reading only the first identifier left the rest of the chain as the
+        // "value" and every chained designator in musl disagreed.
+        let children = self.children(id);
+        let equal = children.iter().position(|&child| self.kind(child) == "=")?;
+        let keys: Vec<String> = children[..equal]
+            .iter()
+            .copied()
+            .filter(|&child| self.kind(child) == "identifier")
+            .map(|node| self.text_string(node))
+            .filter(|key| !key.is_empty())
             .collect();
-        let key_node = *kids.iter().find(|&&child| self.kind(child) == "identifier")?;
-        let key = self.text_string(key_node);
-        if key.is_empty() {
+        if keys.is_empty() {
             return None;
         }
+        let key = keys.join(".");
         let mut name = "[\"n\",".to_string();
         push_string(&mut name, &key);
         name.push(']');
-        let Some(&value) = kids.iter().find(|&&child| child != key_node) else { return Some(name) };
+        let Some(&value) = children[equal + 1..].iter().find(|&&child| !self.is_layout(child)) else {
+            return Some(name);
+        };
         let form = self.form(value);
         if form == "0" && !self.c_writes_a_constant(value) {
             return Some(name);

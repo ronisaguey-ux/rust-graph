@@ -170,7 +170,10 @@ rust_graph_deep::grammar! { C {
     /// `PyDoc_STRVAR(name, "...");`: a macro that expands to a declaration, at
     /// file scope. Nothing else is a statement there, so this is the only
     /// expression-shaped form the root accepts.
-    macro_call_statement: IDENT arguments ";",
+    /// The semicolon is optional: `E(ENOTEMPTY, "Directory not empty")` is a
+    /// whole macro statement of its own in musl's `__strerror.h`, and requiring
+    /// the `;` made every one of its 95 lines an error.
+    macro_call_statement: IDENT arguments [";"],
     /// `extern "C" { ... }` and `extern "C" int f(void);`: a linkage block.
     linkage_specification: "extern" string ("{" _top_item* "}" | _top_item),
     /// A visibility macro in front of a declaration: `NPY_NO_EXPORT int f(void);`,
@@ -235,8 +238,9 @@ rust_graph_deep::grammar! { C {
     /// trailing comma is still accepted.
     initializer_list: "{" [_initializer_list_items] "}",
     _initializer_list_items: (_initializer ","?)+,
-    /// C99 `.name = value` inside an initializer list.
-    designated_field: "." IDENT "=" _initializer,
+    /// C99 `.name = value` inside an initializer list. A designator chains:
+    /// `.it_value.tv_sec = seconds` names the nested member, not just the first.
+    designated_field: "." IDENT ("." IDENT)* "=" _initializer,
     /// C99 `[index] = value` inside an initializer list.
     designated_index: array_suffix "=" _initializer,
 
@@ -383,6 +387,8 @@ rust_graph_deep::grammar! { C {
         | continue_statement
         | goto_statement
         | labeled_statement
+        | case_statement
+        | default_statement
         | static_assert_statement
         | asm_statement
         // `client *replica = listNodeValue(ln);`: a typedef name with a
@@ -401,8 +407,10 @@ rust_graph_deep::grammar! { C {
 
     if_statement: "if" parenthesized_expression _statement ["else" _statement],
     switch_statement: "switch" parenthesized_expression switch_body,
-    switch_body: "{" _switch_item* "}",
-    _switch_item: case_statement | default_statement | _statement,
+    /// A case label is a statement of its own: musl's iconv opens `if (0) {`
+    /// and puts `case UTF_32BE:` inside it, so the labels cannot be a rule of
+    /// the switch body alone.
+    switch_body: "{" _statement* "}",
     case_statement: "case" _expression@assign ":" _statement*,
     default_statement: "default" ":" _statement*,
     while_statement: "while" parenthesized_expression _statement,
