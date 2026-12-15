@@ -1860,5 +1860,131 @@ impl<'a> Walker<'a> {
             }
         }
         self.facts.symbols.extend(new_syms);
+
+        // The main Nim pass writes every call atom as a placeholder
+        // (`["c",N,0,[0]]`), so a call's argument names live only loose in the
+        // merge beside it. The guard scopes a lexer call to the CST's call
+        // atoms, so a placeholder drops every name the call carries and one
+        // miss shifts the rest of the symbol by a line. Put the arguments back,
+        // k-th call atom to k-th call on the line.
+        let mut line_calls: Vec<Vec<Vec<String>>> = vec![Vec::new(); n_lines + 1];
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let rl: &str = raw_line;
+            let b = rl.as_bytes();
+            let mut k = 0usize;
+            while k < b.len() {
+                if b[k].is_ascii_alphabetic() || b[k] == b'_' {
+                    while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') { k += 1; }
+                    let mut kf = k;
+                    while kf < b.len() && (b[kf] == b' ' || b[kf] == b'\t') { kf += 1; }
+                    if kf < b.len() && b[kf] == b'(' {
+                        let mut depth = 0i32;
+                        let mut quote: Option<u8> = None;
+                        let mut m = kf;
+                        while m < b.len() {
+                            let ch = b[m];
+                            if let Some(q) = quote {
+                                if ch == b'\\' { m += 2; continue; }
+                                if ch == q { quote = None; }
+                                m += 1;
+                                continue;
+                            }
+                            match ch {
+                                b'"' | b'\'' => quote = Some(ch),
+                                b'(' | b'[' | b'{' => depth += 1,
+                                b')' | b']' | b'}' => {
+                                    depth -= 1;
+                                    if depth == 0 { break; }
+                                }
+                                _ => {}
+                            }
+                            m += 1;
+                        }
+                        line_calls[idx + 1].push(extract_idents(&rl[kf + 1..m.min(rl.len())]));
+                        k = m;
+                        continue;
+                    }
+                    continue;
+                }
+                k += 1;
+            }
+        }
+        if line_calls.iter().any(|c| !c.is_empty()) {
+            for sym in self.facts.symbols.iter_mut() {
+                if sym.events.is_empty() { continue; }
+                let ev = std::mem::take(&mut sym.events);
+                let b = ev.as_bytes();
+                let mut out = String::with_capacity(ev.len());
+                let mut depth = 0i32;
+                let mut in_str = false;
+                let mut start = 0usize;
+                let mut i = 0usize;
+                while i < b.len() {
+                    let ch = b[i];
+                    if in_str {
+                        if ch == b'\\' { i += 2; continue; }
+                        if ch == b'"' { in_str = false; }
+                        i += 1;
+                        continue;
+                    }
+                    match ch {
+                        b'"' => in_str = true,
+                        b'[' | b'{' | b'(' => depth += 1,
+                        b']' | b'}' | b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let part = &ev[start..=i];
+                                if !out.is_empty() { out.push(','); }
+                                let mut marker = part.splitn(3, ',');
+                                let head = marker.next().unwrap_or("");
+                                let line: usize = marker.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                                let calls = line_calls.get(line).map(Vec::as_slice).unwrap_or(&[]);
+                                if !matches!(head, r#"["x""# | r#"["r""# | r#"["a""#) || calls.is_empty()
+                                    || !part.ends_with(",0]]]") || !part.contains(r#"["m",["#)
+                                {
+                                    out.push_str(part);
+                                } else {
+                                    let mut rest = part;
+                                    let mut ci_at = 0usize;
+                                    while let Some(pos) = rest.find(r#"["c","#) {
+                                        out.push_str(&rest[..pos]);
+                                        let after = &rest[pos + 5..];
+                                        let ci_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+                                        let ci = &after[..ci_len];
+                                        if ci.is_empty() || !after[ci_len..].starts_with(",0,[0]]") {
+                                            out.push_str(&rest[pos..pos + 5]);
+                                            rest = &rest[pos + 5..];
+                                            continue;
+                                        }
+                                        out.push_str(r#"["c","#);
+                                        out.push_str(ci);
+                                        out.push_str(",0,[");
+                                        match calls.get(ci_at) {
+                                            Some(names) => {
+                                                for (ni, nm) in names.iter().enumerate() {
+                                                    if ni > 0 { out.push(','); }
+                                                    out.push_str(r#"["n","#);
+                                                    push_string(&mut out, nm);
+                                                    out.push(']');
+                                                }
+                                            }
+                                            None => out.push('0'),
+                                        }
+                                        out.push_str("]]");
+                                        ci_at += 1;
+                                        rest = &rest[pos + 5 + ci_len + 7..];
+                                    }
+                                    out.push_str(rest);
+                                }
+                                start = i + 2;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                sym.events = out;
+            }
+        }
     }
 }
