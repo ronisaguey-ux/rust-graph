@@ -447,7 +447,12 @@ rust_graph_deep::grammar! { C {
     _for_init: _for_declaration | &(user_type_name IDENT) _for_user_declaration | _expression,
     _for_declaration: declaration_specifiers (_init_declarator % ","),
     _for_user_declaration: user_type_name (_named_init_declarator % ","),
-    parenthesized_expression: "(" _expression ")",
+    /// `(w LS 24)`: a macro can spell the operator (`#define LS <<`), so an
+    /// identifier sits between two operands. No C expression puts two operands
+    /// in a row, so after a whole expression an identifier opens another one -
+    /// the optional pair is the macro operator and its operand, and a group
+    /// that has none is unchanged.
+    parenthesized_expression: "(" _expression [IDENT _expression] ")",
     return_statement: "return" [_expression] ";",
     break_statement: "break" ";",
     continue_statement: "continue" ";",
@@ -867,6 +872,10 @@ mod kinds {
         (
             "c_macro_field.c",
             &[("macro_field", "HEADER_FIELDS"), ("user_struct_declaration", "holder_t **names;")],
+        ),
+        (
+            "c_macro_operator.c",
+            &[("parenthesized_expression", "(w LS 24)")],
         ),
         (
             "c_macro_qualifiers.c",
