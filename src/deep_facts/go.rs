@@ -1944,16 +1944,6 @@ impl<'a> Walker<'a> {
         let path = self.decl_path(callee);
         match path.rsplit_once('.') {
             Some((head, _)) if !head.is_empty() => {
-                let head = if self.language.name == "go" {
-                    let h = head.strip_prefix("in.").or_else(|| head.strip_prefix("as.")).unwrap_or(head);
-                    if matches!(self.frame().receiver.as_str(), "in" | "as") {
-                        h.strip_prefix("self.").unwrap_or(h)
-                    } else {
-                        h
-                    }
-                } else {
-                    head
-                };
                 let mut out = "[\"n\",".to_string();
                 push_string(&mut out, head);
                 out.push(']');
