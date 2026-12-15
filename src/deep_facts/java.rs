@@ -1,0 +1,320 @@
+//! Java: the statement model the shared Go/Java arms do not cover.
+
+use super::*;
+
+impl<'a> Walker<'a> {
+    pub(crate) fn java_enter(&mut self, id: u32) {
+        match self.kind(id) {
+            // `package com.example.web;`, `open module a.b {`: the lexer reads
+            // the dotted name as one name, so the value is one name too.
+            "package_declaration" | "module_declaration" | "requires_module_directive"
+            | "exports_module_directive" | "opens_module_directive" | "uses_module_directive"
+            | "provides_module_directive" => self.java_dotted_declaration(id),
+            "block" | "class_body" | "enum_body" | "enum_body_declarations" | "interface_body" | "constructor_body" | "module_body" => {
+                self.java_statements(id)
+            }
+            "if_statement" | "for_statement" | "enhanced_for_statement" | "while_statement" | "do_statement"
+            | "switch_expression" | "switch_statement" => self.java_header(id),
+            "switch_block_statement_group" | "switch_rule" => self.java_case(id),
+            // `@RestController public class Controller {`: with an annotation in
+            // front of it the lexer does not see a class at all and reads the
+            // header as an expression, so the header is an `x` event here too.
+            "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration"
+            | "annotation_type_declaration" => self.java_header_event(id),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn java_header_event(&mut self, id: u32) {
+        let mut parts = Vec::new();
+        for child in self.children(id) {
+            if matches!(
+                self.kind(child),
+                "class_body" | "enum_body" | "interface_body" | "annotation_type_body" | "record_body" | "constructor_body" | "type_body"
+                    // A C# property's body is statements of its own.
+                    | "property_body" | "property_tail"
+            ) {
+                continue;
+            }
+            let value = self.decl_value(child);
+            if !value.is_empty() && value != "0" {
+                parts.push(value);
+            }
+        }
+        let value = match parts.len() {
+            0 => String::new(),
+            1 => parts.pop().unwrap_or_default(),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        };
+        let mut line = self.line(id);
+        // Swift: `@frozen` on its own line is an attribute call of its own, so the
+        // header starts at the keyword after the modifiers, as the lexer's does.
+        if self.language.name == "swift" {
+            let first = self.children(id).into_iter().find(|&child| !matches!(self.kind(child), "modifiers" | "declaration_modifiers"));
+            if let Some(first) = first {
+                line = self.line(first);
+            }
+        }
+        if !value.is_empty() {
+            self.lexer_event(b'x', line, &[], &value, false);
+        }
+        // `@NullUnmarked enum QuantilesAlgorithm { SORTING { … } }`: with an
+        // annotation in front of it the one-pass reader does not see the type
+        // declaration at all — `class_head` skips Rust attributes and Scala
+        // annotations but not a Java one — so it opens a plain block and reads
+        // the constant list as statements. Each run of body-less constants
+        // became one `x` (a tuple when a comma splits it) and each constant with
+        // a body became an `x` of its own name. Nothing read them here, so every
+        // annotated enum in the corpus lost its constants (java: 11 rows in
+        // guava's QuantilesAlgorithm/CollectorTester, jackson's
+        // EnumNaming{Ser,Des}erializationTest).
+        if self.language.name == "java" && self.kind(id) == "enum_declaration" {
+            self.java_enum_constants(id);
+        }
+    }
+
+    /// The enum constants of an enum whose declaration the one-pass reader did
+    /// not recognise: one `x` per run of body-less constants (the line of the
+    /// first), and one `x` per constant that carries a class body. An
+    /// unannotated enum is left alone: the plain reader opens a class frame for
+    /// it, and a member of a class body binds nothing.
+    pub(crate) fn java_enum_constants(&mut self, id: u32) {
+        let annotated = self.child_of_kind(id, "modifiers").is_some_and(|modifiers| {
+            self.children(modifiers)
+                .into_iter()
+                .any(|mark| matches!(self.kind(mark), "annotation" | "marker_annotation"))
+        });
+        if !annotated {
+            return;
+        }
+        let Some(body) = self.child_of_kind(id, "enum_body") else {
+            return;
+        };
+        let mut run: Vec<u32> = Vec::new();
+        for child in self.children(body) {
+            match self.kind(child) {
+                "enum_constant" => {
+                    if self.child_of_kind(child, "class_body").is_some() {
+                        self.java_enum_constant_run(&mut run);
+                        // `SORTING { … }` names the constant and nothing else: the
+                        // one-pass reader closed the statement at the brace, and
+                        // the body's members are statements of its own.
+                        let head: Vec<u32> = self
+                            .children(child)
+                            .into_iter()
+                            .take_while(|&node| self.kind(node) != "class_body")
+                            .collect();
+                        let value = self.decl_values(&head);
+                        let line = self.line(child);
+                        if !value.is_empty() && value != "0" {
+                            self.lexer_event(b'x', line, &[], &value, false);
+                        }
+                    } else {
+                        run.push(child);
+                    }
+                }
+                // `;` starts the body proper, and its members are read as
+                // statements of their own.
+                "enum_body_declarations" => self.java_enum_constant_run(&mut run),
+                _ => {}
+            }
+        }
+        self.java_enum_constant_run(&mut run);
+    }
+
+    fn java_enum_constant_run(&mut self, run: &mut Vec<u32>) {
+        if run.is_empty() {
+            return;
+        }
+        let constants = std::mem::take(run);
+        let value = self.decl_values(&constants);
+        let line = self.line(constants[0]);
+        self.lexer_event(b'x', line, &[], &value, false);
+    }
+
+    pub(crate) fn java_dotted_declaration(&mut self, id: u32) {
+        let mut parts = Vec::new();
+        let mut path = String::new();
+        let flush = |path: &mut String, parts: &mut Vec<String>| {
+            if path.is_empty() {
+                return;
+            }
+            let mut name = "[\"n\",".to_string();
+            push_string(&mut name, path);
+            name.push(']');
+            parts.push(name);
+            path.clear();
+        };
+        let children = self.children(id);
+        for (index, &child) in children.iter().enumerate() {
+            // A name is part of a dotted path when a dot sits on either side of
+            // it; a lone word (`exports`, `requires`) is a name of its own.
+            let dotted = children.get(index.wrapping_sub(1)).is_some_and(|&before| self.kind(before) == ".")
+                || children.get(index + 1).is_some_and(|&after| self.kind(after) == ".");
+            if let Some(name) = self.leaf_name(child).filter(|_| dotted) {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(&name);
+                continue;
+            }
+            if self.kind(child) == "." {
+                continue;
+            }
+            // `exports a.b to c.d`: the keyword between the two paths ends the
+            // first one, so the path is not run together across it.
+            flush(&mut path, &mut parts);
+            let value = self.decl_value(child);
+            if !value.is_empty() && value != "0" {
+                parts.push(value);
+            }
+        }
+        flush(&mut path, &mut parts);
+        let value = match parts.len() {
+            0 => return,
+            1 => parts.pop().unwrap_or_default(),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        };
+        let mut line = self.line(id);
+        // Swift: `@frozen` on its own line is an attribute call of its own, so the
+        // header starts at the keyword after the modifiers, as the lexer's does.
+        if self.language.name == "swift" {
+            let first = self.children(id).into_iter().find(|&child| !matches!(self.kind(child), "modifiers" | "declaration_modifiers"));
+            if let Some(first) = first {
+                line = self.line(first);
+            }
+        }
+        self.lexer_event(b'x', line, &[], &value, false);
+    }
+
+    pub(crate) fn java_statements(&mut self, body: u32) {
+        for child in self.children(body) {
+            self.java_statement(child);
+        }
+    }
+
+    pub(crate) fn java_statement(&mut self, id: u32) {
+        match self.kind(id) {
+            "local_variable_declaration" | "field_declaration" => {
+                self.java_declaration(id);
+                self.java_field_annotations(id);
+            }
+            "constant_declaration" => self.java_declaration(id),
+            "expression_statement" => match self.expression_child(id) {
+                Some(child) if self.kind(child) == "assignment_expression" => {
+                    let _ = self.java_assign(child);
+                }
+                // `this.validator = () -> adapter;`: `=` binds tighter than
+                // `->` in this grammar, so a statement-level lambda assignment
+                // is a lambda whose head is the assignment. Read as a lambda
+                // expression it wrote an `x` whose value merged the binder and
+                // the body; the one-pass reader writes the assignment, with
+                // the lambda (its parameter list and body) as the value.
+                Some(child) if self.kind(child) == "lambda_expression" && self.child_of_kind(child, "assignment_expression").is_some() => {
+                    self.java_lambda_assignment(child)
+                }
+                Some(child) => {
+                    // `new Thread() { … }.start();`: the one-pass reader ends the
+                    // expression at the anonymous class's body and reads the
+                    // chain after it as a statement of its own, on the line that
+                    // chain's last call is written on. Merged into one event at
+                    // the line of `new`, the statement sat on a line the lexer
+                    // never wrote and every such line was a loss (guava's
+                    // LocalCacheTest, 2 rows).
+                    if let Some((_creation, rest)) = self.java_anonymous_split(child) {
+                        let symbol = self.frame().symbol;
+                        let line = self.facts.symbols[symbol]
+                            .calls
+                            .last()
+                            .map_or_else(|| self.line(id), |call| call.line);
+                        self.lexer_event(b'x', line, &[], &rest, false);
+                        return;
+                    }
+                    let value = self.decl_value(id);
+                    let line = self.line(id);
+                    self.lexer_event(b'x', line, &[], &value, false);
+                    let _ = child;
+                }
+                None => {}
+            },
+            "return_statement" => self.java_return(id),
+            // `throw new X()`, `assert a == b`, `break`, `continue`, `yield v`:
+            // the lexer reads the statement as one expression, so the event is
+            // an `x` whose value is the names and calls in it.
+            "requires_module_directive" | "exports_module_directive" | "opens_module_directive"
+            | "uses_module_directive" | "provides_module_directive" => self.java_dotted_declaration(id),
+            "throw_statement" | "assert_statement" | "break_statement" | "continue_statement" | "yield_statement"
+            | "labeled_statement" | "synchronized_statement" => {
+                let value = self.decl_value(id);
+                let line = self.line(id);
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
+            // `String name();` in an interface, `abstract void run();`: a
+            // method with no body is a declaration to the grammar and a call to
+            // the lexer, which sees the name and its parameter list, so every
+            // abstract method in the corpus left a call with no counterpart.
+            "method_declaration" => {
+                if self.child_of_kind(id, "block").is_none() && self.child_of_kind(id, "constructor_body").is_none() {
+                    let children = self.children(id);
+                    let name_node = children
+                        .iter()
+                        .copied()
+                        .take_while(|&child| self.kind(child) != "formal_parameters")
+                        .filter(|&child| matches!(self.kind(child), "identifier"))
+                        .last();
+                    let name = name_node.map(|node| self.text_string(node));
+                    if let Some(name) = name {
+                        let line = self.line(id);
+                        let index = self.push_call(name, line);
+                        // A method with no body is a statement to the one-pass
+                        // reader: it writes one `x` over the whole header, the
+                        // call included, and the CST wrote the call alone, so
+                        // every abstract and interface method's line was an
+                        // event the record did not have
+                        // (`<V> @Nullable V get(Object key, Class<V>
+                        // requiredType);`, 8 rows of Store.java).
+                        let params = children
+                            .iter()
+                            .copied()
+                            .find(|&child| self.kind(child) == "formal_parameters");
+                        let args = params.map(|list| self.arguments(list)).unwrap_or_else(|| "[]".to_string());
+                        let mut parts: Vec<String> = Vec::new();
+                        for &child in &children {
+                            if Some(child) == name_node || Some(child) == params {
+                                continue;
+                            }
+                            let value = self.decl_value(child);
+                            if !value.is_empty() && value != "0" {
+                                parts.push(value);
+                            }
+                        }
+                        parts.push(format!("[\"c\",{index},0,{args}]"));
+                        let value = match parts.len() {
+                            1 => parts.pop().unwrap_or_default(),
+                            _ => format!("[\"m\",[{}]]", parts.join(",")),
+                        };
+                        self.lexer_event(b'x', line, &[], &value, false);
+                    }
+                }
+            }
+            "try_statement" => {
+                self.java_statements(id);
+            }
+            // `try (JsonParser p = R.createParser(in)) { … }`: the resource is a
+            // declaration the one-pass reader files as one statement over the
+            // header — the type, the name, then the initialiser's value, in
+            // source order — and no arm read it. The initialiser's call and
+            // every call inside it left the record, so each try-with-resources
+            // whose resource builds something was a call the CST did not have
+            // (`new ByteArrayInputStream(…)`, `new BufferedOutputStream(…)`:
+            // 4 rows of the java corpus).
+            "resource_specification" => self.java_resource_specification(id),
+            _ => {}
+        }
+    }
+
+    /// `@SuppressWarnings("unchecked") private int x;`: on a field or a local
+    /// the lexer reads the annotation as a call of its name, and nothing wrote
+    /// it - only the annotations in front of a class were read.
+    pub(crate) fn java_field_annotations(&mut self, id: u32) {
+        for child in self.children(id) {
