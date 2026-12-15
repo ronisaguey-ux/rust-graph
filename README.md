@@ -1,6 +1,6 @@
 # rust-graph
 
-A code knowledge graph for **45 languages** in one static binary. No parser
+A code knowledge graph for **43 languages** in one static binary. No parser
 libraries, no crates: Rust standard library only.
 
 It walks a source tree, lexes each file once, and writes a single JSON document
@@ -136,16 +136,18 @@ beyond direct assignment, no points-to analysis, no interprocedural fixpoint.
 
 ## Languages
 
-45 languages, 89 extensions. `.m` is resolved by content — Objective-C and
+43 languages, 89 extensions. `.m` is resolved by content — Objective-C and
 MATLAB look alike at a glance and do not at the first line.
 
 The table is the whole language set in one place: the extensions a file is
 recognised by, how many files of that language fell back to the lexer in the
 last full sweep, what they cost in loss rows, and whether the CST reader already
-carries a fact table for it (`--deep`). Six rows are tagged — Python,
-JavaScript and TypeScript (one shared reader), Rust, Go and Java. Those are the
-languages where `--deep` produces facts and not just a parse; the rest parse in
-`crates/deep-grammars` and stay on the lexer path until their table exists.
+carries a fact table for it (`--deep`). Every language has its own reader module under
+`src/deep_facts/` (one file per language; C, C++ and Objective-C share
+`c_family.rs`, JavaScript and TypeScript share `javascript.rs`, Visual Basic and
+VB.NET share `vbnet.rs`), so `--deep` produces facts for all of them, not just a
+parse. The grammars live in `crates/deep-grammars` and some still degrade on real
+code; the loss-row column is where that shows.
 `—` in the loss-row column means that language was under the file gate when the
 sweep ran and its rows were not counted separately.
 
