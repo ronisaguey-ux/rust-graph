@@ -2435,3 +2435,19 @@ impl<'a> Walker<'a> {
             .unwrap_or_else(|| self.line(id))
     }
 }
+
+impl<'a> Walker<'a> {
+    /// Swift node forms the shared arms read as something else, or `None` when
+    /// they already read it right. A force-unwrap names its operand - `x!` is
+    /// `x` - and read as a leaf the receiver vanished from every member access
+    /// written on it.
+    pub(super) fn swift_form(&mut self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "force_unwrap" => Some(match self.expression_child(id) {
+                Some(child) => self.form(child),
+                None => "0".to_string(),
+            }),
+            _ => None,
+        }
+    }
+}
