@@ -318,3 +318,323 @@ impl<'a> Walker<'a> {
                     .position(|c| is_safe_callee(&c.path) && c.line != sym.line && c.path != sym.name)
                     .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path)))
                     .unwrap_or(0)
+            })
+            .collect();
+        let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        for ln in 1..=n_lines {
+            let code = per_line_code[ln].as_str();
+            if code.is_empty() { continue; }
+            let ln32 = ln as u32;
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
+            let mut target_syms: Vec<usize> = vec![0];
+            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
+            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
+            if let Some(last_si) = last_open {
+                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+            }
+
+            let mut vals: Vec<String> = vec!["0".to_string()];
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut zc = 1usize;
+            let mut cc = 0usize;
+            for t in &per_line_tokens[ln] {
+
+
+                if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
+                else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
+                else if seen.insert(t.clone()) { vals.push(t.clone()); }
+            }
+            // Gather continuation lines until ';' or '}' (up to 60 lines)
+            let mut cur = ln + 1;
+            let max_cur = (ln + 60).min(n_lines);
+            let mut prev_ended = code.ends_with(';') || code.ends_with('}');
+            while cur <= max_cur && !prev_ended {
+                let cc_line = per_line_code[cur].as_str();
+                for t in &per_line_tokens[cur] {
+                    if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
+                    else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
+                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                }
+                if cc_line.ends_with(';') || cc_line.ends_with('}') { prev_ended = true; }
+                cur += 1;
+            }
+            let mut val_json = String::from(r#"["m",["#);
+            for (ti, tok) in vals.iter().enumerate() {
+                if ti > 0 { val_json.push(','); }
+                val_json.push_str(tok);
+            }
+            val_json.push_str("]]");
+
+            // Assignment events (`=`, `using X = ...`, `operator=`)
+            if let Some(ep) = code.find('=') {
+                let cb = code.as_bytes();
+                let prev = if ep > 0 { cb[ep - 1] } else { 0 };
+                let next = if ep + 1 < cb.len() { cb[ep + 1] } else { 0 };
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                    let lhs = code[..ep].trim_end().trim_end_matches(|c: char| matches!(c, '+'|'-'|'*'|'/'|'%'|'&'|'|'|'^')).trim_end();
+                    let lb = lhs.as_bytes();
+                    let mut li = lb.len();
+                    while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') { li -= 1; }
+                    let nm = lhs[li..].trim_matches('.').to_string();
+                    if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &nm);
+                        ev.push_str("],");
+                        ev.push_str(&val_json);
+                        ev.push_str(",0]");
+                        for &tsi in &target_syms {
+                            let sidx = safe_call_idx[tsi];
+                            if sidx == 0 {
+                                extra_events[tsi].push(ev.clone());
+                            } else {
+                                extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                            }
+                        }
+                    }
+                }
+            }
+            if code.starts_with("return ") || code == "return;" || code.contains(" return ") {
+                let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
+                for &tsi in &target_syms {
+                    let sidx = safe_call_idx[tsi];
+                    if sidx == 0 {
+                        extra_events[tsi].push(ev_r.clone());
+                    } else {
+                        extra_events[tsi].push(ev_r.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                    }
+                }
+            }
+            let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
+            for &tsi in &target_syms {
+                let sidx = safe_call_idx[tsi];
+                if sidx == 0 {
+                    extra_events[tsi].push(ev_x.clone());
+                } else {
+                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                }
+            }
+        }
+
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+    pub(crate) fn augment_cpp_r37(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let strip_cpp_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_dq = false;
+            let mut in_sq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_dq || in_sq) { i += 2; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if !in_dq && !in_sq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_cpp_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // A1: `new ClassName(...)` / `new ns::ClassName(...)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_cpp_comment(raw_line);
+            if let Some(pos) = clean.find("new ") {
+                let rest = clean[pos + 4..].trim_start();
+                let cls: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':').collect();
+                if !cls.is_empty() && cls.as_bytes()[0].is_ascii_alphabetic() {
+                    let dotted = cls.replace("::", ".");
+                    let leaf = dotted.rsplit('.').next().unwrap_or(&dotted).to_string();
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    for nm in [dotted, leaf] {
+                        let has = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && c.path == nm);
+                        if !has {
+                            self.facts.symbols[owner_idx].calls.push(Call { path: nm, line: lno });
+                        }
+                    }
+                }
+            }
+        }
+
+        // A2: `->Method(` / `.Method(` / `::Fn(` calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_cpp_comment(raw_line);
+            let b = clean.as_bytes();
+            let owner_idx = find_owner(&self.facts.symbols, lno);
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'(' && i > 0 {
+                    let mut st = i;
+                    while st > 0 && (b[st - 1].is_ascii_alphanumeric() || b[st - 1] == b'_') { st -= 1; }
+                    if i > st && b[st].is_ascii_alphabetic() {
+                        let w = &clean[st..i];
+                        if st >= 2 && ((b[st - 2] == b'-' && b[st - 1] == b'>') || (b[st - 2] == b':' && b[st - 1] == b':')) || (st >= 1 && b[st - 1] == b'.') {
+                            let has = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && c.path == w);
+                            if !has {
+                                self.facts.symbols[owner_idx].calls.push(Call { path: w.to_string(), line: lno });
+                            }
+                            if owner_idx != 0 {
+                                let has0 = self.facts.symbols[0].calls.iter().any(|c| c.line == lno && c.path == w);
+                                if !has0 {
+                                    self.facts.symbols[0].calls.push(Call { path: w.to_string(), line: lno });
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        // A3: `namespace` / `NLOHMANN_JSON_NAMESPACE_BEGIN` / header-level expression events
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_cpp_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("namespace ") || tr.contains("NAMESPACE_BEGIN") || tr.starts_with("inline namespace ") {
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for j in idx..lines_v.len().min(idx + 20) {
+                    let c = strip_cpp_comment(lines_v[j]);
+                    for id in extract_cpp_idents(&c) {
+                        if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                    }
+                }
+                parts.push("0".to_string());
+                push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", parts.join(",")));
+            }
+        }
+
+        // A4: `static const Type var = expr;`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_cpp_comment(raw_line);
+            let tr = clean.trim();
+            if (tr.starts_with("static ") || tr.starts_with("constexpr ") || tr.starts_with("const ")) && tr.contains('=') && !tr.contains("==") {
+                if let Some((lhs, rhs)) = tr.split_once('=') {
+                    let target = lhs.split_whitespace().last().unwrap_or("").trim_start_matches('*').trim_start_matches('&').trim_end_matches("[]");
+                    if !target.is_empty() && target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let ids = extract_cpp_idents(rhs);
+                        let mut ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                        ps.push("0".to_string());
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", ps.join(",")));
+                        if owner_idx != 0 {
+                            push_ev(&mut self.facts.symbols[0].events, &format!("[\"a\",{lno},[\"{target}\"],[\"m\",[{}]],0]", ps.join(",")));
+                        }
+                    }
+                }
+            }
+        }
+
+        // A5: `using` declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_cpp_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("using ") {
+                let ids = extract_cpp_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A6: `template <...>`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_cpp_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("template<") || tr.starts_with("template <") {
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for j in idx..lines_v.len().min(idx + 5) {
+                    let c = strip_cpp_comment(lines_v[j]);
+                    for id in extract_cpp_idents(&c) {
+                        if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                    }
+                }
+                parts.push("0".to_string());
+                push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", parts.join(",")));
+            }
+        }
+
+        // A7: `static_assert(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_cpp_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("static_assert(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_cpp_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A8: `#include`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if let Some(rest) = tr.strip_prefix("#include ") {
+                let h = rest.trim().trim_matches(|c| c == '<' || c == '>' || c == '"');
+                if !h.is_empty() {
+                    let alias = h.rsplit('/').next().unwrap_or(h).to_string();
+                    let exists = self.facts.imports.iter().any(|im| im.module == h);
+                    if !exists {
+                        self.facts.imports.push(Import {
+                            line: lno,
+                            module: h.to_string(),
+                            name: String::new(),
+                            alias,
+                            kind: crate::facts::IMPORT_MODULE,
+                        });
