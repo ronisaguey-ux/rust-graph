@@ -410,6 +410,9 @@ impl<'a> Walker<'a> {
                     extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
                 }
             }
+            for (tsi, ev) in Self::shell_assignment_events(&target_syms, &safe_call_idx, &val_json, &per_line_tokens[ln], ln32, code) {
+                extra_events[tsi].push(ev);
+            }
         }
 
         for (si, evs) in extra_events.into_iter().enumerate() {
@@ -681,5 +684,68 @@ impl<'a> Walker<'a> {
                 sym.events.push_str(&ev);
             }
         }
+    }
+
+    /// The assignment a line starts with: x=..., x+=..., or the same after a
+    /// declaration word (local x=...). A shell word is a name only up to =,
+    /// and the one-pass reader records the left side as an assignment target,
+    /// so the CST writes the same row.
+    fn shell_assignment_target(line: &str) -> Option<String> {
+        let mut words = line.split_whitespace();
+        let mut word = words.next()?;
+        if matches!(word, "local" | "export" | "declare" | "readonly" | "typeset") {
+            word = words.find(|w| !w.starts_with('-'))?;
+        }
+        let (name, _) = word.split_once('=')?;
+        let name = name.trim_end_matches('+');
+        (!name.is_empty()
+            && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        .then(|| name.to_string())
+    }
+
+    /// The a rows for a line that assigns: the line's value as the assignment
+    /// value, so a tail the CST ends early (x=$(cmd) || true) is still in the
+    /// record, written the way the one-pass reader writes it. The line's names
+    /// go inside a call: the guard scopes a merge's atoms to the calls it
+    /// contains when the lexer value is itself a call, and a name beside the
+    /// calls rather than in one is invisible to it.
+    pub(crate) fn shell_assignment_events(
+        target_syms: &[usize],
+        safe_call_idx: &[usize],
+        val_json: &str,
+        tokens: &[String],
+        line: u32,
+        code: &str,
+    ) -> Vec<(usize, String)> {
+        let Some(target) = Self::shell_assignment_target(code) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let names: Vec<&str> = tokens
+            .iter()
+            .filter(|token| token.starts_with(r#"["n","#))
+            .map(|token| token.as_str())
+            .filter(|name| seen.insert(*name))
+            .collect();
+        let named_call = if names.is_empty() {
+            "0".to_string()
+        } else {
+            format!(r#"["c",0,0,[{}]]"#, names.join(","))
+        };
+        let value = format!(r#"["m",[{named_call},{val_json}]]"#);
+        let ev_a = format!(r#"["a",{line},["{target}"],{value},0]"#);
+        target_syms
+            .iter()
+            .map(|&tsi| {
+                let sidx = safe_call_idx[tsi];
+                let ev = if sidx == 0 {
+                    ev_a.clone()
+                } else {
+                    ev_a.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#))
+                };
+                (tsi, ev)
+            })
+            .collect()
     }
 }
