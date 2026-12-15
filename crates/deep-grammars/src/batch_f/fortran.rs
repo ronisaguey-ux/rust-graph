@@ -156,6 +156,7 @@ rust_graph_deep::grammar! { FORTRAN {
         | continue_statement
         | external_statement
         | intrinsic_statement
+        | parameter_statement
         | contains_statement
         | assignment_statement,
 
@@ -230,6 +231,11 @@ rust_graph_deep::grammar! { FORTRAN {
     /// specification statements with no type spec in front of them.
     external_statement: "external" _name ("," _name)*,
     intrinsic_statement: "intrinsic" _name ("," _name)*,
+    /// `PARAMETER ( NAME = value, ... )`: the type-less form. Each item is an
+    /// expression, so `NAME = value` reads as its assignment.
+    parameter_statement: "parameter" parameter_block,
+    parameter_block: "(" parameter_item ("," parameter_item)* ")",
+    parameter_item: _expression,
     contains_statement: "contains",
 
     assignment_statement: _expression,
@@ -268,7 +274,9 @@ rust_graph_deep::grammar! { FORTRAN {
     /// free to call a variable `result`.
     _name: IDENT | "result",
     paren_expression: "(" _expression ")",
-    parenthesized_expression: "(" _expression ")",
+    /// Also the complex constant `( real, imaginary )`, which is a pair in
+    /// parentheses and nothing else.
+    parenthesized_expression: "(" _expression ["," _expression] ")",
 } }
 
 /// True where a physical line starts: the first byte of the file or one after
@@ -512,6 +520,15 @@ mod tests {
                 "assignment_statement",
                 "assignment_statement",
                 "io_statement",
+                "end_statement",
+            ],
+        ),
+        (
+            "params.f",
+            &[
+                "program_statement",
+                "parameter_statement",
+                "parameter_statement",
                 "end_statement",
             ],
         ),
