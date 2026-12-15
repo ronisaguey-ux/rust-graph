@@ -153,6 +153,19 @@ fn an_assignment_in_an_argument_is_the_keyword_form() {
 }
 
 #[test]
+fn a_namespaced_static_chain_keeps_every_dotted_name() {
+    // `Pdo\Mysql::ATTR_DIRECT_QUERY` is one dotted name to the one-pass lexer,
+    // ending at its last two segments, and every segment is a name of its own:
+    // the CST wrote `Pdo` and `ATTR_DIRECT_QUERY` apart and the name
+    // `Mysql.ATTR_DIRECT_QUERY` was nowhere in its value
+    // (php-src/ext/pdo_mysql/tests/pdo_mysql_prepare_native_column.phpt).
+    agrees(
+        "    $db->setAttribute(Pdo\\Mysql::ATTR_DIRECT_QUERY, 0);\n    $ev = [Io\\Poll\\Event::Read];\n",
+        &["Mysql.ATTR_DIRECT_QUERY", "Event.Read"],
+    );
+}
+
+#[test]
 fn a_static_or_dynamic_property_is_named_without_its_sigil() {
     agrees(
         "    chdir(Extract_Phar::$temp);\n    $v = $o->$name;\n",
