@@ -72,6 +72,7 @@ rust_graph_deep::grammar! { ELIXIR {
         QUESTION = "?",
         AT = "@",
         AMP = "&",
+        CARET = "^",
         PERCENT = "%",
         BACKSLASH = "\\\\",
         ATOM = "atom",
@@ -162,6 +163,9 @@ rust_graph_deep::grammar! { ELIXIR {
         arrow: right "->" => function_type,
         // `(-> any)`: a typespec arrow with no left side.
         arrow_prefix: prefix "->" => function_type,
+        // `&foo/1`, `& &1.app`: a capture binds loosely. `^app`: a pin.
+        prefix "&" => capture,
+        prefix "^" => pin,
         match: right "=" => match,
         left "<-" => generator,
         left "||" | "or" => logical_expression,
@@ -218,7 +222,8 @@ rust_graph_deep::grammar! { ELIXIR {
     map_name: VARIABLE | NAME | ATOM,
     map_body: "{" [(argument %? ",")] "}",
     fn_literal: "fn" fn_clause+ "end",
-    fn_clause: _expression@match ("," _expression@match)* "->" _expression,
+    // `fn -> x end`: a clause may have no head at all.
+    fn_clause: [_expression@match ("," _expression@match)*] "->" _expression,
 
 } }
 
@@ -354,6 +359,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'|' => { c.bump(); PIPE_SEP }
         b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); AND }
         b'&' => { c.bump(); AMP }
+        b'^' => { c.bump(); CARET }
         b'%' => { c.bump(); PERCENT }
         b'?' => { c.bump(); QUESTION }
         b'@' => { c.bump(); AT }
