@@ -11198,3 +11198,286 @@ fn flat_merge(form: &str, out: &mut Vec<String>) {
     let (mut depth, mut start, mut quoted, mut escaped) = (0usize, 0usize, false, false);
     for (at, &b) in bytes.iter().enumerate() {
         if quoted {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => quoted = true,
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                flat_merge(&inner[start..at], out);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        flat_merge(&inner[start..], out);
+    }
+}
+
+/// Byte offset of the start of each line, so a node's line is a binary search.
+fn line_starts(src: &[u8]) -> Vec<u32> {
+    let mut out = vec![0u32];
+    for (index, byte) in src.iter().enumerate() {
+        if *byte == b'\n' {
+            out.push(index as u32 + 1);
+        }
+    }
+    out
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+
+
+
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+
+impl<'a> Walker<'a> {
+}
+
+
+impl<'a> Walker<'a> {
+}
+
+
+impl<'a> Walker<'a> {
+}
+
+
+impl<'a> Walker<'a> {
+}
+
+
+impl<'a> Walker<'a> {
+}
+
+
+impl<'a> Walker<'a> {
+}
+
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+#[cfg(test)]
+mod accessor_name_tests {
+    use super::*;
+    use crate::deep_integration::{self, Lang};
+
+    /// `get` and `set` are the words a grammar uses for accessors, so a
+    /// function that carries one as its own name arrives with that anonymous
+    /// token instead of an `identifier`, and the walk named nothing: the lexer
+    /// had `set` and the CST had `<anonymous>`, which is a fallback on every
+    /// `module.exports` helper called `set` in the wild.
+    #[test]
+    fn a_function_named_set_or_get_still_has_a_name() {
+        for (source, expected) in [
+            ("function set(a, b) { return a; }", "set"),
+            ("function get(a) { return a; }", "get"),
+            ("function setter(a) { return a; }", "setter"),
+            ("return function async(_x) {};", "async"),
+        ] {
+            let tree = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a tree");
+            let facts = extract(source.as_bytes(), &tree, Lang::JavaScript);
+            let names: Vec<&str> = facts.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+            assert!(names.contains(&expected), "{source} named {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_bound_function_expression_takes_the_declarator_name() {
+        let source = "const noopfn = function() {\n    ;\n}.bind();\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::JavaScript);
+        let names: Vec<&str> = facts.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert!(names.contains(&"noopfn"), "{source} named {names:?}");
+        assert!(!names.iter().any(|name| name.starts_with("<anonymous>")), "{source} named {names:?}");
+    }
+}
+
+impl<'a> Walker<'a> {
+
+
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+
+}
+
+impl<'a> Walker<'a> {
+
+}
+
+impl<'a> Walker<'a> {
+
+}
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+
+}
+
+impl<'a> Walker<'a> {
+
+}
+
+impl<'a> Walker<'a> {
+}
+
+/// For each line `1..=n_lines` of a file, over `spans` = (start, end, symbol)
+/// sorted by start: the last span in that order that opened at or before the
+/// line and has not ended (0 when none), the same among symbols below
+/// `orig_n_syms`, and the last span that opened at or before the line. What a
+/// per-line scan of every opened span answers, in one pass: lines only grow,
+/// so a span that has ended is ended for every later line, and the last open
+/// span is the top of a stack once the ended ones above it are popped.
+fn span_owners(spans: &[(u32, u32, usize)], n_lines: usize, orig_n_syms: usize) -> Vec<(usize, usize, Option<usize>)> {
+    let mut out = vec![(0usize, 0usize, None); n_lines + 1];
+    let mut next = 0usize;
+    let mut open: Vec<usize> = Vec::new();
+    let mut open_orig: Vec<usize> = Vec::new();
+    for (ln, slot) in out.iter_mut().enumerate().skip(1) {
+        let line = ln as u32;
+        while next < spans.len() && spans[next].0 <= line {
+            open.push(next);
+            if spans[next].2 < orig_n_syms {
+                open_orig.push(next);
+            }
+            next += 1;
+        }
+        for stack in [&mut open, &mut open_orig] {
+            while stack.last().is_some_and(|&at| spans[at].1 < line) {
+                stack.pop();
+            }
+        }
+        let inner = open.last().map_or(0, |&at| spans[at].2);
+        let inner_orig = open_orig.last().map_or(0, |&at| spans[at].2);
+        let last = next.checked_sub(1).map(|at| spans[at].2);
+        *slot = (inner, inner_orig, last);
+    }
+    out
+}
+
+impl<'a> Walker<'a> {
+
+}
+
+impl<'a> Walker<'a> {
+
+}
+
+impl<'a> Walker<'a> {
+
+}
+
+impl<'a> Walker<'a> {
+
+
+
+}
+
+impl<'a> Walker<'a> {
+
+
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+
+
+
+
+
+
+
+
+
+
+
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+}
+
+impl<'a> Walker<'a> {
+
+
+}
+
+impl<'a> Walker<'a> {
+
+}
+
+impl<'a> Walker<'a> {
+}
