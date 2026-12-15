@@ -956,7 +956,7 @@ impl<'a> Walker<'a> {
                         }
                         rk += 1;
                     }
-                    if !parts.is_empty() {
+                    if !parts.is_empty() && !trimmed.starts_with(b"?.") && !trimmed.starts_with(b"?:") {
                         let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
                         let ev = format!("[\"x\",{lno},{val}]");
                         if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
@@ -1006,12 +1006,11 @@ impl<'a> Walker<'a> {
                 }
 
                 // K20. Kotlin continuation method chain `.method(...)` lines.
-                // A chain line that follows a finished expression (`?.trim()`
-                // then `.lowercase()`) continues a value the line above already
-                // stated: the one-pass reader writes no event for it, so neither
-                // does this scan.
-                if !prev_finished && trimmed.starts_with(b".") && trimmed.contains(&b'(') {
-                    let mut parts: Vec<String> = Vec::new();
+                // The line continues the statement above it, and the one-pass
+                // reader states nothing of its own on it, so only the calls are
+                // recorded: an event here would be a statement neither reader
+                // wrote.
+                if trimmed.starts_with(b".") && trimmed.contains(&b'(') {
                     let mut rk = 0usize;
                     let mut instr = false;
                     while rk < trimmed.len() {
@@ -1023,28 +1022,16 @@ impl<'a> Walker<'a> {
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "when" | "while" | "for" | "in" | "is" | "as" | "true" | "false" | "null" | "return" | "throw" | "try" | "catch") {
                                 if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                        if !sym.calls.iter().any(|c| c.line == lno && c.path == full) {
+                                            sym.calls.push(Call { path: full, line: lno });
+                                        }
                                     }
                                 }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
                             }
                             continue;
                         }
                         rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
                     }
                 }
 
