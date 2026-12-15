@@ -638,3 +638,35 @@ impl<'a> Walker<'a> {
                             extra_ev[enc_si].push(ev);
                         }
                     }
+                }
+            }
+
+            // 6. `[powershell]::Create()` -> `t:[n:powershell]` (UntrustedDataMode)
+            if tr_low.contains("[powershell]::create") {
+                if let Some((lhs_r, _)) = tr.split_once(" = ") {
+                    let lhs = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &lhs);
+                        ev.push_str(r#"],["t",[["n","powershell"]]],0]"#);
+                        extra_ev[top_si].push(ev);
+                    }
+                }
+            }
+
+            // 7. `-Encoding utf8` call emitted by lexer (environment-report-logs.Tests.ps1)
+            if tr_low.contains("-encoding utf8") && existing_calls[top_si].insert(("utf8".to_string(), ln32)) {
+                self.facts.symbols[top_si].calls.push(Call { path: "utf8".to_string(), line: ln32 });
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
