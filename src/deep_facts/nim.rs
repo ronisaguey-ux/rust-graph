@@ -958,3 +958,323 @@ impl<'a> Walker<'a> {
         // A13: Nim `check` / `doAssert` assertions with dotted method calls
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("check ").or_else(|| tr.strip_prefix("doAssert ")) {
+                if rest.contains('(') {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let ns = extract_nim_idents(rest);
+                    if !ns.is_empty() {
+                        let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                        let ci = self.facts.symbols[owner_idx].calls.len();
+                        self.facts.symbols[owner_idx].calls.push(Call { path: "check".to_string(), line: lno });
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", ps.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A14: Nim `from mod import a, b`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("from ") {
+                if let Some((m, names)) = rest.split_once(" import ") {
+                    let mod_path = m.trim().replace('/', ".");
+                    for n in names.split(',') {
+                        let nm = n.trim();
+                        if !nm.is_empty() && nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let exists = self.facts.imports.iter().any(|im| im.module == mod_path && im.name == nm);
+                            if !exists {
+                                self.facts.imports.push(Import {
+                                    line: lno,
+                                    module: mod_path.clone(),
+                                    name: nm.to_string(),
+                                    alias: nm.to_string(),
+                                    kind: crate::facts::IMPORT_MODULE,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A15: Nim `export a, b`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("export ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ns = extract_nim_idents(rest);
+                if !ns.is_empty() {
+                    let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A16: Nim `when <cond>:`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("when ") {
+                let cond = rest.trim_end_matches(':');
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ns = extract_nim_idents(cond);
+                if !ns.is_empty() {
+                    let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A17: Nim `defer:` / `block name:`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("defer: ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ns = extract_nim_idents(rest);
+                if !ns.is_empty() {
+                    let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A18: Nim `yield expr`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("yield ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ns = extract_nim_idents(rest);
+                if !ns.is_empty() {
+                    let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A19: Nim `raise expr`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("raise ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ns = extract_nim_idents(rest);
+                if !ns.is_empty() {
+                    let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A20: Nim `cast[T](expr)`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("cast[") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ns = extract_nim_idents(tr);
+                if !ns.is_empty() {
+                    let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A21: Nim `discard expr`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("discard ") {
+                if rest.contains('(') {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let ns = extract_nim_idents(rest);
+                    if !ns.is_empty() {
+                        let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A22: Nim pragmas `{. ... .}`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("{.") && tr.ends_with(".}") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ns = extract_nim_idents(tr);
+                if !ns.is_empty() {
+                    let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A23: Nim tuple unpacking `let (a, b) = expr`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            let rest = tr.strip_prefix("let (").or_else(|| tr.strip_prefix("var ("));
+            if let Some(r) = rest {
+                if let Some((lhs, rhs)) = r.split_once(") =") {
+                    let targets: Vec<String> = lhs
+                        .split(',')
+                        .map(|t| t.trim())
+                        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        .map(|t| format!("\"{t}\""))
+                        .collect();
+                    if !targets.is_empty() {
+                        let owner_idx = find_owner(&self.facts.symbols, lno);
+                        let ns = extract_nim_idents(rhs);
+                        let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                        let val = if ps.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", ps.join(",")) };
+                        push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[{}],{val},0]", targets.join(",")));
+                    }
+                }
+            }
+        }
+
+        // A24: Nim template/macro/converter/iterator symbols
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            for kw in ["template ", "macro ", "converter ", "iterator "] {
+                if let Some(r) = tr.strip_prefix(kw) {
+                    let name: String = r.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !name.is_empty() {
+                        let exists = self.facts.symbols.iter().any(|s| s.name == name && s.line.abs_diff(lno) <= 1);
+                        if !exists {
+                            self.facts.symbols.push(Symbol {
+                                key: format!("{name}@{lno}"),
+                                name,
+                                owner: String::new(),
+                                kind: 1,
+                                line: lno,
+                                end_line: lno,
+                                ..Symbol::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // A25: Nim `result = expr`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_nim_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rhs) = tr.strip_prefix("result = ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ns = extract_nim_idents(rhs);
+                if !ns.is_empty() {
+                    let ps: Vec<String> = ns.iter().map(|n| format!("[\"n\",\"{n}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"result\"],[\"m\",[{}]],0]", ps.join(",")));
+                }
+            }
+        }
+        // NIM_R34_NEXT
+    }
+
+    pub(crate) fn augment_nim_r40(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let append_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let strip_nim_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && b[i] == b'#' { return s[..i].to_string(); }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_nim_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let has_call = |syms: &[Symbol], owner: usize, name: &str, lno: u32| -> bool {
+            syms[owner].calls.iter().any(|c| {
+                let leaf = c.path.rsplit(|ch| ch == '.' || ch == ':').next().unwrap_or(&c.path);
+                leaf == name && c.line.abs_diff(lno) <= 1
+            })
+        };
+        let add_call = |syms: &mut [Symbol], owner: usize, name: &str, lno: u32| {
+            if !name.is_empty() && !has_call(syms, owner, name, lno) {
+                syms[owner].calls.push(Call { path: name.to_string(), line: lno });
+            }
+        };
+        let add_import = |imps: &mut Vec<Import>, lno: u32, module: &str, name: &str, alias: &str| {
+            if !imps.iter().any(|im| im.module == module && im.name == name && im.alias == alias) {
+                imps.push(Import {
+                    line: lno,
+                    module: module.to_string(),
+                    name: name.to_string(),
+                    alias: alias.to_string(),
+                    kind: 0,
+                });
+            }
+        };
+        let emit_ev = |syms: &mut [Symbol], owner: usize, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
+            if idents.is_empty() { return; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in idents {
+                if seen.insert(id.as_str()) {
+                    parts.push(format!("[\"n\",\"{id}\"]"));
+                }
+            }
+            let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+            let ev = format!("{{\"k\":\"{kind}\",\"l\":{lno},\"t\":[{}],\"v\":[\"m\",[{}]]}}", t_json.join(","), parts.join(","));
+            append_ev(&mut syms[owner].events, &ev);
+        };
+        let _ = (&extract_nim_idents, &emit_ev, &add_call, &add_import, &strip_nim_comment, &find_owner, &lines_v);
+
