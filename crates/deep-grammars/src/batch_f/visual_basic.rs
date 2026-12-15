@@ -460,6 +460,16 @@ mod tests {
 
     const VALID: &[(&str, &[&str])] = &[
         ("ArrayInitializer.vb", &["unmodified_declaration"]),
+        (
+            "Structures.vb",
+            &[
+                "import_statement",
+                "enum_block",
+                "unmodified_declaration",
+                "unmodified_declaration",
+                "unmodified_declaration",
+            ],
+        ),
         ("TypeOfCheck.vb", &["unmodified_declaration"]),
         ("Module1.vb", &["import_statement", "import_statement", "unmodified_declaration"]),
         ("Report.vb", &["import_statement", "declaration"]),
