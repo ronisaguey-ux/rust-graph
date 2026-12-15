@@ -9008,12 +9008,6 @@ fn dotted_piece(text: &str) -> bool {
         if matches!(self.facts.tag.as_str(), "RB" | "CR" | "LUA") && matches!(kind, "true" | "false" | "nil") {
             return format!("[\"n\",\"{kind}\"]");
         }
-        // `$this->mockConsoleOutput = false;`: PHP's `true`, `false` and
-        // `null` are keyword leaves here and names to the lexer, so the
-        // assignment's value was the constant 0 on one side only.
-        if self.facts.tag == "PHP" && matches!(kind, "true" | "false" | "null") {
-            return format!("[\"n\",\"{kind}\"]");
-        }
         if self.facts.tag == "LUA"
             && matches!(
                 kind,
