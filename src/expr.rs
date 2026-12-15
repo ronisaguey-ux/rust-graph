@@ -3360,7 +3360,8 @@ impl Emit<'_> {
                 // Java's `->` opens a lambda body; read as a member separator
                 // it named `key.new` and `key.key` where the source has a
                 // parameter and a body.
-                || (self.is_op(0, b"->") && !matches!(self.lang.tag, "KT" | "JAVA" | "SH"))
+                // Erlang's `->` opens a clause body (`Head -> body`), never a member.
+                || (self.is_op(0, b"->") && !matches!(self.lang.tag, "KT" | "JAVA" | "SH" | "ERL"))
                 // Lua has no `::` scope operator: `::name::` is a goto label,
                 // and chaining through it glued the next statement's call onto
                 // the label's name (`err::post_rpc_event(...)`).
