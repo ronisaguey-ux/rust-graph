@@ -113,6 +113,10 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_OR = "or",
         KW_NOT = "not",
         KW_IN = "in",
+        KW_TRY = "try",
+        KW_RESCUE = "rescue",
+        KW_CATCH = "catch",
+        KW_AFTER = "after",
     }
 
     program: _statement*,
@@ -169,6 +173,8 @@ rust_graph_deep::grammar! { ELIXIR {
         match: right "=" => match,
         left "<-" => generator,
         left "||" | "or" => logical_expression,
+        // `x in [1, 2]`, `e in RuntimeError`: membership is an operator.
+        left "in" => in_expression,
         left "&&" | "and" => logical_expression,
         // `unix_start..unix_end`: a range is two dots, and the expression
         // rule had no row for them, so every range in the corpus recovered.
@@ -212,6 +218,7 @@ rust_graph_deep::grammar! { ELIXIR {
         | unless_expression
         | case_expression
         | cond_expression
+        | try_expression
         | fn_literal
         | attribute,
 
@@ -222,6 +229,8 @@ rust_graph_deep::grammar! { ELIXIR {
     map_name: VARIABLE | NAME | ATOM,
     map_body: "{" [(argument %? ",")] "}",
     fn_literal: "fn" fn_clause+ "end",
+    /// `try do ... rescue e -> ... after ... end`: the clause bodies read as statements.
+    try_expression: "try" "do" body ("rescue" body | "catch" body | "after" body | "else" body)* "end",
     // `fn -> x end`: a clause may have no head at all.
     fn_clause: [_expression@match ("," _expression@match)*] "->" _expression,
 
@@ -395,6 +404,10 @@ fn keyword(text: &[u8]) -> Kind {
         b"or" => KW_OR,
         b"not" => KW_NOT,
         b"in" => KW_IN,
+        b"try" => KW_TRY,
+        b"rescue" => KW_RESCUE,
+        b"catch" => KW_CATCH,
+        b"after" => KW_AFTER,
         _ => NAME,
     }
 }
