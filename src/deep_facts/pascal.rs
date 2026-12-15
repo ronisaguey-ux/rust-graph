@@ -1267,3 +1267,113 @@ fn pas_emit_stmt_events(
         }
     }
 }
+
+fn pas_lex_tokens_v2(src: &[u8]) -> Vec<PasTok> {
+    let (mut out, n, mut pos, mut line) = (Vec::new(), src.len(), 0usize, 1u32);
+    if src.starts_with(&[0xEF, 0xBB, 0xBF]) { pos = 3; }
+    if src[pos..].starts_with(b"#!") {
+        while pos < n && src[pos] != b'\n' { pos += 1; }
+    }
+    while pos < n {
+        let b = src[pos];
+        if b == b'\n' { line += 1; pos += 1; continue; }
+        if matches!(b, b' ' | b'\t' | b'\r' | 0x0c) { pos += 1; continue; }
+        if b == b'\\' && pos + 1 < n && matches!(src[pos + 1], b'\n' | b'\r') {
+            pos += 1;
+            if pos < n && src[pos] == b'\r' { pos += 1; }
+            if pos < n && src[pos] == b'\n' { line += 1; pos += 1; }
+            continue;
+        }
+        if b == b'{' {
+            pos += 1;
+            while pos < n && src[pos] != b'}' { if src[pos] == b'\n' { line += 1; } pos += 1; }
+            if pos < n { pos += 1; }
+            continue;
+        }
+        if b == b'(' && pos + 1 < n && src[pos + 1] == b'*' {
+            pos += 2;
+            while pos < n {
+                if pos + 1 < n && src[pos] == b'*' && src[pos + 1] == b')' { pos += 2; break; }
+                if src[pos] == b'\n' { line += 1; }
+                pos += 1;
+            }
+            continue;
+        }
+        if b == b'/' && pos + 1 < n && src[pos + 1] == b'/' {
+            while pos < n && src[pos] != b'\n' { pos += 1; }
+            continue;
+        }
+        if b == b'\'' {
+            let start_line = line;
+            pos += 1;
+            while pos < n {
+                if src[pos] == b'\\' {
+                    pos += 1;
+                    if pos < n { if src[pos] == b'\n' { line += 1; } pos += 1; }
+                    continue;
+                }
+                if src[pos] == b'\n' { break; }
+                if src[pos] == b'\'' { pos += 1; break; }
+                pos += 1;
+            }
+            out.push(PasTok { kind: PasKind::Str, text: String::new(), line: start_line });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
+            let start = pos;
+            pos += 1;
+            while pos < n && (src[pos].is_ascii_alphanumeric() || src[pos] == b'_' || src[pos] >= 0x80) { pos += 1; }
+            let text = String::from_utf8_lossy(&src[start..pos]).to_ascii_lowercase();
+            out.push(PasTok { kind: PasKind::Ident, text, line });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start_line = line;
+            pos += 1;
+            while pos < n && (src[pos].is_ascii_alphanumeric() || src[pos] == b'_' || (src[pos] == b'.' && pos + 1 < n && src[pos + 1].is_ascii_digit())) {
+                pos += 1;
+            }
+            out.push(PasTok { kind: PasKind::Num, text: String::new(), line: start_line });
+            continue;
+        }
+        let rest = &src[pos..];
+        let width = if PAS_OPS3.iter().any(|op| rest.starts_with(op)) { 3 }
+            else if PAS_OPS2.iter().any(|op| rest.starts_with(op)) { 2 }
+            else { 1 };
+        out.push(PasTok { kind: PasKind::Op, text: String::from_utf8_lossy(&src[pos..pos + width]).into_owned(), line });
+        pos += width;
+    }
+    out
+}
+
+fn pas_is_def_or_uses(stmt: &[PasTok]) -> bool {
+    let is_mod = |w: &str| matches!(
+        w, "export"|"default"|"public"|"private"|"protected"|"internal"|"static"|"final"|"abstract"|"async"|"pub"|"virtual"|"override"|"inline"|"extern"|"sealed"|"open"|"data"|"partial"|"local"|"declare"|"readonly"|"unsafe"|"pure"|"external"|"view"|"payable"|"friend"|"rec"|"impure"|"elemental"|"recursive"|"shared"|"module"|"class"
+    );
+    let mut idx = 0usize;
+    while idx < stmt.len() && stmt[idx].kind == PasKind::Ident && is_mod(&stmt[idx].text) {
+        idx += 1;
+        if idx < stmt.len() && pas_is_op(&stmt[idx], "(") {
+            let mut d = 0i32;
+            while idx < stmt.len() {
+                if pas_is_op(&stmt[idx], "(") { d += 1; }
+                else if pas_is_op(&stmt[idx], ")") { d -= 1; if d == 0 { idx += 1; break; } }
+                idx += 1;
+            }
+        }
+    }
+    idx < stmt.len() && stmt[idx].kind == PasKind::Ident && matches!(stmt[idx].text.as_str(), "procedure" | "function" | "constructor" | "destructor" | "uses")
+}
+
+fn pas_top_level_assign_v2(toks: &[PasTok]) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut found = None;
+    for (i, tok) in toks.iter().enumerate() {
+        if tok.kind != PasKind::Op { continue; }
+        match tok.text.as_str() {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth -= 1,
+            "?" if depth == 0 && found.is_none() && !toks.get(i + 1).is_some_and(|t| pas_is_op(t, ":")) => return None,
+            ".=" if depth == 0 && i > 0 && pas_is_op(&toks[i - 1], ".") => continue,
+            "=" if depth == 0 && i > 0 && toks[i - 1].kind == PasKind::Op && toks[i - 1].text.ends_with('.') => continue,
+            "=" | ":=" | "+=" | "-=" | ".=" | "|=" | "||=" | "&&=" | "??=" | "<-" | "*=" | "/=" | "%=" | "&=" | "^=" | "<<=" | ">>="
