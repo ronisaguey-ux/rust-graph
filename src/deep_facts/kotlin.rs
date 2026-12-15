@@ -2001,6 +2001,28 @@ impl<'a> Walker<'a> {
                     Some(out)
                 }
             }
+            // `object : Base()`: an anonymous object is the name `object` merged
+            // with its supertype constructors' calls, which is how the lexer
+            // writes it; the default arm read the node as nothing.
+            "object_expression" => {
+                let mut parts: Vec<String> = vec![String::from("[\"n\",\"object\"]")];
+                if let Some(list) = self.child_of_kind(id, "supertypes") {
+                    for child in self.children(list) {
+                        if self.is_layout(child) {
+                            continue;
+                        }
+                        let part = self.form(child);
+                        if part != "0" {
+                            parts.push(part);
+                        }
+                    }
+                }
+                Some(match parts.len() {
+                    0 => "0".to_string(),
+                    1 => parts.remove(0),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                })
+            }
             _ => None,
         }
     }
