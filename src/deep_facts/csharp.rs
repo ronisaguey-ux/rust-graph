@@ -1528,3 +1528,20 @@ fn cs_is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+
+impl<'a> Walker<'a> {
+    /// C# node forms the shared arms read as something else, or `None` when
+    /// they already read it right. `true`/`false`/`null` are literals the
+    /// record writes as names, not as the constant a missing value becomes.
+    pub(super) fn csharp_form(&mut self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "true" | "false" | "null" => {
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, &self.text_string(id));
+                out.push(']');
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}

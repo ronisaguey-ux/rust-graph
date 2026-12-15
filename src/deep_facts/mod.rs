@@ -10387,6 +10387,16 @@ impl<'a> Walker<'a> {
         None
     }
 
+    /// The form a language's own reader gives a node, or `None` when the shared
+    /// arms of `form` already read it. The dispatch lives here, in the module
+    /// the readers sit under, so a shared reader never has to name a language.
+    pub(crate) fn language_form(&mut self, id: u32) -> Option<String> {
+        if self.language.name == "csharp" {
+            return self.csharp_form(id);
+        }
+        None
+    }
+
     /// `true` for Rust: `impl` names itself from its type, `use` is a path
     /// import, and the flow events are expressions, not statements.
     pub(crate) fn is_rust(&self) -> bool {
