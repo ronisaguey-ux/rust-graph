@@ -152,6 +152,7 @@ rust_graph_deep::grammar! { FORTRAN {
         | do_statement
         | return_statement
         | stop_statement
+        | continue_statement
         | contains_statement
         | assignment_statement,
 
@@ -212,11 +213,16 @@ rust_graph_deep::grammar! { FORTRAN {
     /// `END IF`, so each is one clause of the open if, not a nested if.
     else_clause: ("else" [if_then] | "elseif" paren_expression "then") NEWLINE _body_item*,
     if_then: "if" paren_expression "then",
-    do_statement: "do" [do_header] NEWLINE _body_item* "end" "do",
-    do_header: _name "=" _expression "," _expression ["," _expression] | "while" paren_expression,
+    do_statement: "do" [do_header] NEWLINE _body_item* [end_do],
+    /// A labeled loop (`DO 10 I = 1, N`) ends at its label's `CONTINUE`, not at
+    /// `END DO`, so the terminator is optional: the body stops at the first
+    /// `END` that is not `END DO` and the enclosing statement resumes there.
+    end_do: "end" "do",
+    do_header: [NUMBER] _name "=" _expression "," _expression ["," _expression] | "while" paren_expression,
 
     return_statement: "return",
     stop_statement: "stop",
+    continue_statement: "continue",
     contains_statement: "contains",
 
     assignment_statement: _expression,
@@ -494,6 +500,16 @@ mod tests {
                 "assignment_statement",
                 "assignment_statement",
                 "io_statement",
+                "end_statement",
+            ],
+        ),
+        (
+            "loops.f",
+            &[
+                "program_statement",
+                "declaration",
+                "assignment_statement",
+                "do_statement",
                 "end_statement",
             ],
         ),
