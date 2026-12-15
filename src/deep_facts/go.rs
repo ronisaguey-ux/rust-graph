@@ -2012,7 +2012,7 @@ impl<'a> Walker<'a> {
     /// segment of it. Only that segment can be the receiver: renaming every
     /// leaf whose text matches the receiver spelled `cc.cc.mu` as
     /// `self.self.mu`, a value the lexer never writes (transport.go:2959).
-    fn decl_path_seg(&self, id: u32, root: bool) -> String {
+    pub(crate) fn decl_path_seg(&self, id: u32, root: bool) -> String {
         match self.kind(id) {
             "identifier" | "type_identifier" | "field_identifier" | "this" | "super" => {
                 let text = self.text_string(id);
@@ -2135,6 +2135,7 @@ impl<'a> Walker<'a> {
                 out
             }
             // `(InheritMe) from`: the type half of a cast.
+            "cast_type" if self.language.name == "java" => self.java_cast_type_path(id, root),
             "cast_type" => self.last_name(id).or_else(|| self.leaf_name(id)).unwrap_or_default(),
             "generic_type" => {
                 self.children(id).first().map(|&base| self.decl_path_seg(base, root)).unwrap_or_default()
