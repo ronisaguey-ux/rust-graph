@@ -1,0 +1,20 @@
+backup:  /tmp/opencode/mod.rs.bak-pre-split - 229 functions, 59097 lines
+current: /home/roni/Roni_workspace/projects/rust-graph/worktrees/rg-opus-py-1/src/deep_facts - 498 functions
+
+lines per file:
+  c_family.rs                2757 lines     58 functions
+  go.rs                     12742 lines    144 functions
+  java.rs                    1083 lines     26 functions
+  lane3.rs                    657 lines     15 functions
+  mod.rs                    59007 lines    228 functions
+  rust.rs                    1533 lines     27 functions
+  total                     77779 lines    498 functions
+  growth since backup      +18682 lines
+
+MISSING (1):
+  fn as_is_a_name: 1 in backup, 0 now (old lines [32518])
+DUPLICATED (1):
+  fn line_starts: 1 in backup, 2 now at [('c_family.rs', 2406), ('mod.rs', 41706)]
+added since backup: 269 functions (names the backup never had)
+
+VERDICT: FAILED - the split did not preserve the function set
