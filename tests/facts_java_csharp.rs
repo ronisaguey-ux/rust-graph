@@ -124,6 +124,36 @@ const COVERAGE: &[(&str, &str, Lang, &str)] = &[
 /// Shapes that still disagree, with the exact disagreement.
 const KNOWN_GAPS: &[(&str, &str, Lang, &str, &str)] = &[];
 
+/// An assignment in an argument list is the one-pass reader's keyword form
+/// only when it is a plain `name = value`: `f(index = mid)` is
+/// `k(index):n:mid` on both sides, while an augmented `f(est >>>= 1)` and a
+/// field target `f(holder.priority = p)` are merges of names, and the keyed
+/// form `k(est):0` / `k():n:p` was a value the lexer never writes.
+#[test]
+fn a_java_argument_assignment_is_keyed_only_when_it_is_a_plain_name() {
+    let cases = [
+        ("a plain name assignment", "class Combo {\n    int index;\n    void f(int mid) {\n        g(index = mid);\n    }\n}\n"),
+        (
+            "an augmented assignment after a keyed one",
+            "class Combo {\n    int index, est;\n    void f(int mid) {\n        g(index = mid, est >>>= 1);\n    }\n}\n",
+        ),
+        (
+            "a field target",
+            "class Threads {\n    void setPriority0(int p) {}\n    void f(Holder holder, int newPriority) {\n        setPriority0(holder.priority = newPriority);\n    }\n}\n",
+        ),
+    ];
+    let mut failed: Vec<String> = Vec::new();
+    for (name, source) in cases {
+        let lexer = lexer_facts("java", source);
+        let deep = deep_facts(Lang::Java, source);
+        let verdict = pipeline::loses(&lexer, &deep);
+        if verdict.lost() {
+            failed.push(format!("{name}: {verdict:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "a Java argument assignment disagrees with the lexer:\n{}", failed.join("\n"));
+}
+
 /// The symbol table each row must produce. Generics, annotations and
 /// attributes contribute no names of their own: `Box<T extends Comparable<T>>`
 /// declares `Box`, its constructor and its getter, and nothing else.
