@@ -2558,3 +2558,84 @@ impl<'a> Walker<'a> {
             if idents.is_empty() { return; }
             let mut parts: Vec<String> = Vec::new();
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in idents {
+                if seen.insert(id.as_str()) {
+                    parts.push(format!("[\"n\",\"{id}\"]"));
+                }
+            }
+            let val_s = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                format!("[\"m\",[{}]]", parts.join(","))
+            };
+            let prefix = format!("[\"{kind}\",{lno},");
+            if let Some(st) = events.find(&prefix) {
+                let bytes = events.as_bytes();
+                let mut depth = 0i32;
+                let mut in_s = false;
+                let mut end = st;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' && in_s { end += 2; continue; }
+                    if bytes[end] == b'"' { in_s = !in_s; end += 1; continue; }
+                    if !in_s {
+                        if bytes[end] == b'[' { depth += 1; }
+                        else if bytes[end] == b']' {
+                            depth -= 1;
+                            if depth == 0 { end += 1; break; }
+                        }
+                    }
+                    end += 1;
+                }
+                if kind == "x" || kind == "r" {
+                    let vstart = st + prefix.len();
+                    let vend = end - 1;
+                    if vstart < vend {
+                        let old_v = &events[vstart..vend];
+                        let merged = if old_v == "0" { val_s.clone() } else { format!("[\"m\",[{old_v},{}]]", parts.join(",")) };
+                        let repl = format!("[\"{kind}\",{lno},{merged}]");
+                        events.replace_range(st..end, &repl);
+                        return;
+                    }
+                }
+            }
+            let ev = if kind == "a" {
+                let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+                format!("[\"a\",{lno},[{}],{val_s},0]", t_json.join(","))
+            } else {
+                format!("[\"{kind}\",{lno},{val_s}]")
+            };
+            if !events.is_empty() { events.push(','); }
+            events.push_str(&ev);
+        };
+        let _ = (&extract_java_idents, &patch_or_emit_ev, &strip_java_comment, &find_owner, &lines_v);
+
+        // A1: switch case LABEL: followed by if (cond) or stacked case labels
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("case ") && tr.ends_with(':') {
+                let next_c = lines_v.get(idx + 1).map(|l| strip_java_comment(l)).unwrap_or_default();
+                let next_tr = next_c.trim();
+                let owner = find_owner(&self.facts.symbols, lno);
+                if next_tr.starts_with("if ") || next_tr.starts_with("if(") {
+                    let mut ids = extract_java_idents(&tr[5..tr.len() - 1]);
+                    ids.extend(extract_java_idents(next_tr));
+                    patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
+                } else if next_tr.starts_with("case ") && next_tr.ends_with(':') {
+                    let mut ids: Vec<String> = Vec::new();
+                    for k in idx..lines_v.len().min(idx + 8) {
+                        let ck = strip_java_comment(lines_v[k]);
+                        let ctk = ck.trim();
+                        if ctk.starts_with("case ") && ctk.ends_with(':') {
+                            ids.extend(extract_java_idents(ctk));
+                        } else {
+                            break;
+                        }
+                    }
+                    patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
+                }
+            }
+        }
+    }
+}
