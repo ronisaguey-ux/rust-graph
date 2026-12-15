@@ -140,7 +140,11 @@ rust_graph_deep::grammar! { ERLANG {
     parameters: _expression ("," _expression)*,
 
     guard: "when" guard_sequence,
-    guard_sequence: _expression (("," | ";") _expression)*,
+    guard_sequence: _expression guard_tail*,
+    /// A `;` continues a guard only when the guard's `->` follows it: in a
+    /// `-spec` the same `;` starts the next clause, whose parameter list
+    /// `(A, B) ->` is not a guard expression.
+    guard_tail: "," _expression | &(";" _expression (("," | ";") _expression)* "->") ";" _expression,
     body: _expression ("," _expression)*,
 
     _expression: precedence _primary {
