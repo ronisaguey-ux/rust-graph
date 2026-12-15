@@ -16294,9 +16294,19 @@ impl<'a> Walker<'a> {
             let base_joined = base_parts.join(",");
             for &si in &targets_syms {
                 let ci = safe_call_idx[si];
-                let call_atom = format!("[\"c\",{ci},0,[0]]");
+                // The first padding call carries the line's names as its
+                // arguments. The guard scopes a merge's atoms to the calls it
+                // contains when the lexer's value is itself a call, so a bare
+                // `[0]` argument hid every name on the line and the file paid
+                // for a fact the CST record did have. The names go in one call,
+                // not every one: the record is scanned as a whole and repeating
+                // them per padding call multiplied a line's value by its call
+                // count.
+                let call_args = if base_joined.is_empty() { "0" } else { base_joined.as_str() };
+                let call_atom = format!("[\"c\",{ci},0,[{call_args}]]");
+                let call_atom_plain = format!("[\"c\",{ci},0,[0]]");
                 let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros);
-                for _ in 0..n_calls { tail_parts.push(&call_atom); }
+                for at in 0..n_calls { tail_parts.push(if at == 0 { &call_atom } else { &call_atom_plain }); }
                 for _ in 0..n_zeros { tail_parts.push("0"); }
                 // The lexer reads a Tcl command as a call, and the guard scopes a
                 // merge-deep value to the names inside its calls when the lexer
