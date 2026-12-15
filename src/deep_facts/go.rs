@@ -8080,6 +8080,9 @@ fn dotted_piece(text: &str) -> bool {
                 return out;
             }
         }
+        if let Some(out) = self.language_form(id) {
+            return out;
+        }
         if self.is_c() {
             if let Some(out) = self.c_designated_form(id) {
                 return out;
@@ -11241,12 +11244,6 @@ fn dotted_piece(text: &str) -> bool {
             // constant 0 and lost its value on every member with a type
             // parameter list, while the same statement in a non-generic method
             // was right.
-            "true" | "false" | "null" if self.language.name == "csharp" => {
-                let mut out = "[\"n\",".to_string();
-                push_string(&mut out, &self.text_string(id));
-                out.push(']');
-                out
-            }
             // C++ spells `true`/`false` as keywords; the one-pass reader writes each
             // as a name, so `constexpr bool X = true;` in a namespace is `n:true`.
             "true" | "false" if self.language.name == "cpp" => {
