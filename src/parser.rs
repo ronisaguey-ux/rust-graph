@@ -660,6 +660,16 @@ impl<'a> Parser<'a> {
             }
         }
         if self.lang.semicolons || self.lang.period_only {
+            // A leex/yacc template directive (`##module`, `##code`, `##tab_size`)
+            // is a whole form with no period. Left open it swallowed the next
+            // form, and the event named that form's names as the directive's.
+            if self.lang.tag == "ERL"
+                && self.stmt.len() >= 2
+                && self.raw(&self.stmt[0]) == b"#"
+                && self.raw(&self.stmt[1]) == b"#"
+            {
+                self.end_statement();
+            }
             return;
         }
         // `import kotlin.test.*` above a declaration: a star import is a whole
