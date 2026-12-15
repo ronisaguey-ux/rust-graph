@@ -1981,6 +1981,26 @@ impl<'a> Walker<'a> {
                     Some(out)
                 }
             }
+            // `get() = ::periodPatternCategory`: a bare callable reference has
+            // no receiver, so the grammar files it as `absolute_reference`.
+            "absolute_reference" => {
+                let children = self.children(id);
+                let mut text = String::new();
+                for child in children {
+                    if self.is_layout(child) || self.kind(child) == "::" {
+                        continue;
+                    }
+                    text.push_str(&self.text_string(child));
+                }
+                if text.is_empty() {
+                    Some("0".to_string())
+                } else {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &text);
+                    out.push(']');
+                    Some(out)
+                }
+            }
             _ => None,
         }
     }
