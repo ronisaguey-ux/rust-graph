@@ -407,7 +407,7 @@ rust_graph_deep::grammar! { C {
         // binds a value — `x * y = 1;` is not an assignment anyone writes, so
         // the initialiser is what tells this declaration from the product,
         // and `x * y;` still reads as one.
-        | &(user_type_name pointer+ IDENT "=") user_pointer_declaration
+        | &(user_type_name pointer+ IDENT _declarator_suffix* "=") user_pointer_declaration
         // `TEST("create list") { … }`: a function-like macro that opens a
         // block is a call and a statement in one, and no C rule reads the two
         // together - the expression statement needs its `;` and cannot start
@@ -896,6 +896,10 @@ mod kinds {
         (
             "c_parameter_macro.c",
             &[("trailing_macro", "__stored_key")],
+        ),
+        (
+            "c_pointer_array.c",
+            &[("user_pointer_declaration", "entry *slots[4] = { 0 };")],
         ),
         (
             "c_typedef_names.c",
