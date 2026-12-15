@@ -521,6 +521,15 @@ impl<'a> Lexer<'a> {
                             }
                         }
                     }
+                    // A backslash never hides a brace: `f"\{x}"` is still a
+                    // field and `f"\{{"` an escaped brace, as the CST reads
+                    // them. Skipping the `{` left the second one to open a
+                    // field the CST never writes (test_fstring's backslash
+                    // before a double bracket).
+                    if interp == Interp::PyFormat && matches!(self.peek(1), b'{' | b'}') {
+                        self.pos += 1;
+                        continue;
+                    }
                     self.pos += 1;
                     if self.peek(0) == b'\n' {
                         self.newline();

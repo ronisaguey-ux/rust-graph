@@ -575,6 +575,10 @@ pub fn lex_fstring_text(c: &mut Cursor) -> Kind {
                 }
                 c.bump_n(if c.peek_at(at) == b'}' { at + 1 } else { 2 });
             }
+            // A backslash never hides a brace: `f"\{x}"` is still a field
+            // and `f"\{{"` an escaped brace. Skipping the `{` read the second
+            // one as a field the string could not close.
+            b'\\' if matches!(c.peek_at(1), b'{' | b'}') => c.bump(),
             b'\\' => c.bump_n(2),
             b'{' | b'}' if c.peek_at(1) == byte => c.bump_n(2),
             _ => c.bump(),
