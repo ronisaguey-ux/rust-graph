@@ -188,11 +188,13 @@ rust_graph_deep::grammar! { JULIA {
         left "&&" => logical_expression,
         left "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" => comparison,
         left "|>" => pipe_expression,
+        range: left ":" => range_expression,
         left "=>" => pair,
         left "->" => anonymous_function,
         left "+" | "-" => arithmetic,
         left "*" | "/" | "//" | "%" => arithmetic,
         prefix "!" | "-" | "+" | "~" => unary_expression,
+        symbol: prefix ":" => symbol_literal,
         right "^" => arithmetic,
         left "&" | "|" => bitwise_expression,
         postfix call_arguments => call,
@@ -393,5 +395,34 @@ fn keyword(text: &[u8]) -> Kind {
         b"false" => KW_FALSE,
         b"nothing" => KW_NOTHING,
         _ => IDENT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deep::syntax::ERROR;
+    use crate::deep::{Budget, Workspace};
+
+    fn parse(src: &[u8]) -> Workspace {
+        let mut workspace = Workspace::default();
+        workspace
+            .parse(src, &JULIA, &Budget::default())
+            .unwrap_or_else(|_| panic!("julia: input too large"));
+        workspace
+    }
+
+    fn errors(workspace: &Workspace) -> usize {
+        workspace.tree.nodes.iter().filter(|node| node.kind == ERROR).count()
+    }
+
+    /// `:` is both the range operator (`1:n`, `a:b:c`, `x[lo:hi]`) and the
+    /// symbol literal prefix (`:name`, `Dict(:a => 1)`); neither was in the
+    /// expression table, so every range and every symbol in the corpus became
+    /// an ERROR.
+    #[test]
+    fn julia_colon_reads_ranges_and_symbols() {
+        let workspace = parse(b"x = 1:10\ny = a:b:c\ns = :sym\nd = Dict(:a => 1)\n");
+        assert_eq!(errors(&workspace), 0);
     }
 }
