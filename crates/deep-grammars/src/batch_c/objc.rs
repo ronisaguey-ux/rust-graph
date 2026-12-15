@@ -98,6 +98,9 @@ rust_graph_deep::grammar! { OBJC {
         AT_AUTORELEASEPOOL = "@autoreleasepool",
         AT_SYNCHRONIZED = "@synchronized",
         AT_IMPORT = "@import",
+        /// `if (@available(iOS 13.0, *))`: the platform check, an expression
+        /// only where a condition is expected.
+        AT_AVAILABLE = "@available",
         AT_DEFS = "@defs",
         AT_MACRO = "@macro",
         /// `IBOutlet` / `IBInspectable`: interface-builder words that stand
@@ -447,6 +450,7 @@ rust_graph_deep::grammar! { OBJC {
         | selector_expression
         | protocol_expression
         | at_macro_expression
+        | availability_expression
         | dictionary_literal
         | array_literal
         | encode_expression
@@ -497,6 +501,14 @@ rust_graph_deep::grammar! { OBJC {
     /// `@word` and takes arguments. The one-pass reader files it as a call of
     /// the word without the `@`, so the tree has to see a call here.
     at_macro_expression: AT_MACRO [arguments],
+    /// `if (@available(iOS 13.0, tvOS 13, macOS 10.15, *))`: one entry per
+    /// platform, each a name and a dotted version, and the `*` that says the
+    /// list is over. Nothing read it, so every availability check was an error
+    /// and the `if` around it took the rest of the method with it.
+    availability_expression: "@available" availability_arguments,
+    availability_arguments: "(" (_availability_entry % ",") ")",
+    _availability_entry: IDENT [_availability_version] | "*",
+    _availability_version: NUMBER ("." NUMBER)*,
     /// `@{ @"key": @1 }` and `@[ @1, @2 ]`: the literal forms every modern
     /// Objective-C file writes instead of dictionaryWithObjectsAndKeys.
     dictionary_literal: AT_LBRACE (dictionary_entry %? ",") "}",
@@ -597,6 +609,7 @@ fn at_word(c: &mut Cursor) -> Kind {
         b"autoreleasepool" => AT_AUTORELEASEPOOL,
         b"synchronized" => AT_SYNCHRONIZED,
         b"import" => AT_IMPORT,
+        b"available" => AT_AVAILABLE,
         b"defs" => AT_DEFS,
         // `@weakify(self)`, `@keypath(self.enabled)`, `@onExit { … }`: an
         // `@word` the grammar has no keyword for is a libextobjc macro. Reading
