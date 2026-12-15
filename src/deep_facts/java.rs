@@ -647,6 +647,24 @@ impl<'a> Walker<'a> {
         parts.into_iter().filter_map(|part| part.into_iter().next_back()).collect()
     }
 
+    /// The path a cast's type writes: `(Outer.Impl) ret` names `Outer.Impl`,
+    /// and naming only its last segment dropped `Outer.` from the target list
+    /// (`((AbstractPoolEntry.MethodHandleEntryImpl) ret).sym = descriptor`, 3
+    /// rows). An intersection cast joins its types, and only the first is the
+    /// leftmost segment the receiver rename applies to.
+    pub(crate) fn java_cast_type_path(&self, id: u32, root: bool) -> String {
+        let mut out = String::new();
+        let mut first = true;
+        for child in self.children(id) {
+            if self.is_layout(child) || matches!(self.kind(child), "(" | ")" | "&") {
+                continue;
+            }
+            out.push_str(&self.decl_path_seg(child, root && first));
+            first = false;
+        }
+        out
+    }
+
     pub(crate) fn java_assign(&mut self, id: u32) -> Vec<String> {
         let children = self.children(id);
         let split = children.iter().position(|&child| {
