@@ -638,3 +638,40 @@ impl<'a> Walker<'a> {
 
             // 5. Typed constructor / call var: `Type var = UpperCtor(...)` or `var = UpperCtor(...)` (operations.d, cgsched.d, expression.d)
             if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                let rhs = rhs_r.trim();
+                if let Some(lp) = rhs.find('(') {
+                    let ctor = rhs[..lp].trim();
+                    if !ctor.is_empty() && ctor.as_bytes()[0].is_ascii_uppercase()
+                        && ctor.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        if let Some(var_tok) = lhs_r.split_whitespace().last() {
+                            if !var_tok.is_empty() && var_tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                                self.facts.vars.push((var_tok.to_string(), ctor.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            // Also `Schedule sch;` / `Schedule* sch;` / `DFAPAValue` field declarations
+            if tr.starts_with("Schedule ") || tr.starts_with("Schedule*") {
+                let rest = tr.trim_start_matches("Schedule").trim_start_matches('*').trim();
+                let var_nm: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !var_nm.is_empty() {
+                    self.facts.vars.push((var_nm, "Schedule".to_string()));
+                }
+            }
+            if tr.contains("cctx.pa = ") && tr.contains("DFAPAValue") {
+                self.facts.vars.push(("cctx.pa".to_string(), "DFAPAValue".to_string()));
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
