@@ -1794,11 +1794,11 @@ return verdict(Some("var"), detail, accepted);
         }
     }
     phase!(3);
-    // The CST's event shapes are derived once per symbol. A module symbol's
-    // comparison pool is every other symbol's events, so without this the same
-    // value string was parsed once per enclosing comparison and the derivation
-    // was 60% of the guard's time.
-    let mut shapes: std::collections::HashMap<String, Vec<(u8, Shape)>> = std::collections::HashMap::new();
+    // The CST's event rows are listed once per symbol; a row is shaped only
+    // when a comparison actually wants a row on its line. A module symbol's
+    // pool is every other symbol's events, so shaping the pool eagerly derived
+    // nearly every value of the file for wants that touch a few lines.
+    let mut shapes: std::collections::HashMap<String, Vec<(u8, u32, usize, usize)>> = std::collections::HashMap::new();
     // Two CST symbols can share a key: `o` declared in three functions of one
     // minified line is `o`, `o@1` and `o@1`. Keyed by that alone, the cache
     // handed the second `o@1` the first one's rows, and its own statements
@@ -1835,25 +1835,6 @@ return verdict(Some("var"), detail, accepted);
         }
     }
     anonymous.sort_by_key(|&at| (deep.symbols[at].line, at));
-    let mut max_want_line = 0u32;
-    for sym in &lexer.symbols {
-        for ev in raw_events(&sym.events) {
-            if matches!(ev.tag, b'a' | b'r' | b'x') && ev.line > max_want_line {
-                max_want_line = ev.line;
-            }
-        }
-    }
-    let mut active_lines = vec![false; (max_want_line as usize).saturating_add(3)];
-    for sym in &lexer.symbols {
-        for ev in raw_events(&sym.events) {
-            if matches!(ev.tag, b'a' | b'r' | b'x') {
-                let l = ev.line as usize;
-                active_lines[l.saturating_sub(1)] = true;
-                active_lines[l] = true;
-                active_lines[l + 1] = true;
-            }
-        }
-    }
     for symbol in &lexer.symbols {
         if symbol.kind != KIND_MODULE {
             if macro_lines
@@ -1950,7 +1931,7 @@ return verdict(Some("var"), detail, accepted);
         }
         let extra: &[crate::facts::Symbol] = if symbol.kind == KIND_MODULE { &deep.symbols } else { &pool };
         phase!(4);
-        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes, &shared_keys, &active_lines);
+        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes, &shared_keys);
         if let Some(first) = details.first() {
             // `RG_LOSSES=1` prints every loss of the symbol, not just the one the
             // fallback names, so a corpus sweep can be grouped by construct
@@ -1983,9 +1964,8 @@ fn uncovered(
     lines: &Lines<'_>,
     macro_lines: &[bool],
     extra: &[crate::facts::Symbol],
-    shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>,
+    shapes: &mut std::collections::HashMap<String, Vec<(u8, u32, usize, usize)>>,
     shared_keys: &std::collections::HashSet<String>,
-    active_lines: &[bool],
 ) -> Vec<String> {
     let mut at = std::time::Instant::now();
     let on = std::env::var_os("RG_PHASE").is_some();
@@ -2081,46 +2061,48 @@ fn uncovered(
             symbol.key.clone()
         }
     };
-    let ensure_rows = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>| -> String {
+    let ensure_rows = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, u32, usize, usize)>>| -> String {
         let key = shape_key(symbol);
         if !shapes.contains_key(&key) {
-            // The rows are filtered to `active_lines` below, so a symbol with no
-            // event on one of them shapes to nothing: reading its events first
-            // parses and shapes every event of the file for a comparison that
-            // throws them away, and the module symbol's pool is the whole file.
-            let rows: Vec<(u8, Shape)> = if debug_guard || events_touch(&symbol.events, active_lines) {
-                raw_events(&symbol.events)
-                    .into_iter()
-                    .filter(|event| {
-                        matches!(event.tag, b'a' | b'r' | b'x')
-                            && (debug_guard || active_lines.get(event.line as usize).copied().unwrap_or(false))
-                    })
-                    .map(|event| {
-                        let mut none = Accepted::default();
-                        (event.tag, shape_event(event.tag, event.line, event.payload, &symbol.calls, &mut none, lines, macro_lines))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // The rows are listed once and shaped where a comparison asks for
+            // them: the payload's range in the event string is all a row needs
+            // to be read later, and the event list is never parsed twice.
+            let rows: Vec<(u8, u32, usize, usize)> = raw_events(&symbol.events)
+                .into_iter()
+                .filter(|event| matches!(event.tag, b'a' | b'r' | b'x'))
+                .map(|event| (event.tag, event.line, event.start, event.end))
+                .collect();
             shapes.insert(key.clone(), rows);
         }
         key
     };
+    /// Shapes the rows of `symbol` that sit on a line this comparison can pair
+    /// with, in the pool's order. A row no want can reach is never shaped, and
+    /// the derivation is the guard's largest cost - a module symbol's pool is
+    /// the whole file.
+    fn shape_rows(
+        symbol: &crate::facts::Symbol,
+        rows: &[(u8, u32, usize, usize)],
+        want_near: &std::collections::HashSet<u32>,
+        debug_guard: bool,
+        lines: &Lines<'_>,
+        macro_lines: &[bool],
+        found: &mut Vec<(u8, Shape)>,
+    ) {
+        for &(tag, line, start, end) in rows {
+            if !debug_guard && !want_near.contains(&line) {
+                continue;
+            }
+            let mut none = Accepted::default();
+            found.push((tag, shape_event(tag, line, &symbol.events[start..end], &symbol.calls, &mut none, lines, macro_lines)));
+        }
+    }
+    let mut found: Vec<(u8, Shape)> = Vec::new();
     let paired_rows = ensure_rows(paired, shapes);
-    let mut found: Vec<(u8, Shape)> = shapes[&paired_rows]
-        .iter()
-        .filter(|row| debug_guard || want_near.contains(&row.1.line))
-        .cloned()
-        .collect();
+    shape_rows(paired, &shapes[&paired_rows], &want_near, debug_guard, lines, macro_lines, &mut found);
     for other in extra.iter().filter(|row| row.key != paired.key) {
         let other_rows = ensure_rows(other, shapes);
-        found.extend(
-            shapes[&other_rows]
-                .iter()
-                .filter(|row| debug_guard || want_near.contains(&row.1.line))
-                .cloned(),
-        );
+        shape_rows(other, &shapes[&other_rows], &want_near, debug_guard, lines, macro_lines, &mut found);
     }
     // The exact matches are taken first, all of them, before any statement is
     // re-read as an artefact. Pairing greedily one want at a time let a
@@ -4215,44 +4197,10 @@ struct RawEvent<'a> {
     tag: u8,
     line: u32,
     payload: &'a str,
-}
-
-#[cfg(all(feature = "deep", feature = "parser"))]
-/// Whether any event in `events` sits on a line marked in `active`.
-///
-/// The event list is `["x",12,…],["a",13,…]`: after each `["tag",` the line is
-/// the digits up to the next separator. The scan is only allowed to over-report -
-/// a `["` inside a string payload is read as another event - because the answer
-/// is used to skip work whose result would be filtered out anyway.
-#[cfg(all(feature = "deep", feature = "parser"))]
-fn events_touch(events: &str, active: &[bool]) -> bool {
-    let bytes = events.as_bytes();
-    let mut at = 0;
-    while at + 1 < bytes.len() {
-        if bytes[at] == b'[' && bytes[at + 1] == b'"' {
-            let mut tag_end = at + 2;
-            while tag_end < bytes.len() && bytes[tag_end] != b'"' {
-                tag_end += 1;
-            }
-            if bytes.get(tag_end + 1) == Some(&b',') {
-                let mut line = 0usize;
-                let mut digit = tag_end + 2;
-                let mut any = false;
-                while digit < bytes.len() && bytes[digit].is_ascii_digit() {
-                    line = line * 10 + (bytes[digit] - b'0') as usize;
-                    digit += 1;
-                    any = true;
-                }
-                if any && active.get(line).copied().unwrap_or(false) {
-                    return true;
-                }
-            }
-            at = tag_end.max(at + 1);
-            continue;
-        }
-        at += 1;
-    }
-    false
+    /// The payload's byte range in the event list, so a row can be shaped later
+    /// without parsing the list again.
+    start: usize,
+    end: usize,
 }
 
 fn raw_events(events: &str) -> Vec<RawEvent<'_>> {
@@ -4332,7 +4280,7 @@ fn event_at(events: &str, start: usize, end: usize) -> Option<RawEvent<'_>> {
     if at >= end || bytes[at] != b',' {
         return None;
     }
-    Some(RawEvent { tag, line, payload: &events[at + 1..end - 1] })
+    Some(RawEvent { tag, line, payload: &events[at + 1..end - 1], start: at + 1, end: end - 1 })
 }
 
 #[cfg(all(feature = "deep", feature = "parser"))]
