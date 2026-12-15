@@ -9116,53 +9116,11 @@ fn dotted_piece(text: &str) -> bool {
             }
             return format!("[\"m\",[{}]]", parts.join(","));
         }
-        // Solidity names a binary node after the precedence rule that built it
-        // (`comparison`, `arithmetic`, `logical_expression`, `bitwise`,
-        // `shift`, `ternary`, `unary`) and no arm evaluated those kinds: every
-        // call argument that was one came back as the constant 0, so
-        // `require(a == b)` wrote `c(0;[0])` against the lexer's
-        // `c(0;[m:[n:a,n:b]])` (62 fallback files, 9437 LOC in
-        // DifferentialNameValue). Gated on SOL exactly like the LUA arm above;
-        // the grammar's kind names are Solidity's own, so no other language can
-        // reach this.
-        if self.facts.tag == "SOL"
-            && matches!(
-                kind,
-                "comparison" | "arithmetic" | "logical_expression" | "bitwise" | "shift" | "ternary" | "unary" | "paren_expression"
-            )
-        {
-            let mut parts = Vec::new();
-            for c in self.children(id) {
-                let ck = self.kind(c);
-                if matches!(ck, "true" | "false") {
-                    parts.push(format!("[\"n\",\"{ck}\"]"));
-                    continue;
-                }
-                if matches!(ck, "number" | "string" | "hex_string") {
-                    parts.push("0".to_string());
-                    continue;
-                }
-                if self.is_layout(c)
-                    || matches!(
-                        ck,
-                        "+" | "-" | "*" | "/" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>" | "==" | "!=" | "<" | ">"
-                            | "<=" | ">=" | "&&" | "||" | "!" | "?" | ":" | "(" | ")"
-                    )
-                {
-                    continue;
-                }
-                let v = self.form(c);
-                if !v.is_empty() && v != "0" {
-                    parts.push(v);
-                }
-            }
-            if parts.is_empty() {
-                return "0".to_string();
-            }
-            if parts.len() == 1 {
-                return parts.into_iter().next().unwrap();
-            }
-            return format!("[\"m\",[{}]]", parts.join(","));
+        // A language's own value readings live in its reader file; each
+        // returns None for the languages it does not own, so this dispatch
+        // stays language-agnostic.
+        if let Some(value) = self.solidity_form(id, kind) {
+            return value;
         }
         if self.facts.tag == "LUA" && kind == "index" {
             let mut parts = Vec::new();

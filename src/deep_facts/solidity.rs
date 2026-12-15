@@ -4,6 +4,56 @@ use super::*;
 
 
 impl<'a> Walker<'a> {
+    /// Solidity names a binary node after the precedence rule that built it
+    /// (`comparison`, `arithmetic`, `logical_expression`, `bitwise`,
+    /// `shift`, `ternary`, `unary`) and the generic form has no arm for
+    /// those kinds: every call argument that was one came back as the constant
+    /// 0, so `require(a == b)` wrote `c(0;[0])` against the lexer's
+    /// `c(0;[m:[n:a,n:b]])` (62 fallback files, 9437 LOC in
+    /// DifferentialNameValue). `None` for every other language.
+    pub(crate) fn solidity_form(&mut self, id: u32, kind: &str) -> Option<String> {
+        if self.facts.tag != "SOL"
+            || !matches!(
+                kind,
+                "comparison" | "arithmetic" | "logical_expression" | "bitwise" | "shift" | "ternary" | "unary" | "paren_expression"
+            )
+        {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for c in self.children(id) {
+            let ck = self.kind(c);
+            if matches!(ck, "true" | "false") {
+                parts.push(format!("[\"n\",\"{ck}\"]"));
+                continue;
+            }
+            if matches!(ck, "number" | "string" | "hex_string") {
+                parts.push("0".to_string());
+                continue;
+            }
+            if self.is_layout(c)
+                || matches!(
+                    ck,
+                    "+" | "-" | "*" | "/" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>" | "==" | "!=" | "<" | ">"
+                        | "<=" | ">=" | "&&" | "||" | "!" | "?" | ":" | "(" | ")"
+                )
+            {
+                continue;
+            }
+            let v = self.form(c);
+            if !v.is_empty() && v != "0" {
+                parts.push(v);
+            }
+        }
+        Some(if parts.is_empty() {
+            "0".to_string()
+        } else if parts.len() == 1 {
+            parts.into_iter().next().unwrap()
+        } else {
+            format!("[\"m\",[{}]]", parts.join(","))
+        })
+    }
+
     pub(crate) fn augment_solidity_r39(&mut self) {
         let src_str = std::str::from_utf8(self.src).unwrap_or("");
         let lines_v: Vec<&str> = src_str.lines().collect();
