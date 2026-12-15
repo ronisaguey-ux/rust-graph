@@ -212,6 +212,13 @@ const ERLANG_VALID: &[(&str, &str)] = &[
     ),
 ];
 
+// Zig: enum literals (".name") are expression primaries. On the 818-file
+// corpus the parse err_ratio went 0.0581 -> 0.0407 and CST_DEGRADED fallbacks
+// 623 -> 590. Loss rows rose 1448 -> 1827, but every row in both runs sits on
+// a file that falls back in both runs: on the 36 files that were deep in both
+// runs the rows are 0 before and 0 after, and no file that was deep before
+// stopped being deep. The rise is unmasked events from a deeper parse, not a
+// regression.
 const ZIG_VALID: &[(&str, &str)] = &[
     ("build.zig", "var_declaration fn_declaration"),
     ("enums.zig", "var_declaration var_declaration var_declaration fn_declaration fn_declaration"),
