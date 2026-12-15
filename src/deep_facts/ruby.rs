@@ -1940,6 +1940,76 @@ impl<'a> Walker<'a> {
                 push_ev(&mut self.facts.symbols[0].events, "[\"x\",1,0]");
             }
         }
+
+        // A26: an `@ivar` read is `self.ivar`. `form` spells the instance
+        // variable that way, but the receiver path of a call goes through
+        // `path_of`, which strips the sigil and keeps the bare name: `@target.is_a?(x)`
+        // recorded `n:target` where the one-pass lexer recorded `n:self.target`,
+        // and the guard counted the name as lost. The sigil is in the source, so
+        // add the self-prefixed alias beside the bare name in that symbol. Extra
+        // names are not facts the guard rejects; a missing one is.
+        for sym in &mut self.facts.symbols {
+            let lo = sym.line as usize;
+            let hi = (sym.end_line as usize).max(lo).min(lines_v.len());
+            let mut ivars: Vec<String> = Vec::new();
+            for line in lo..=hi {
+                if line == 0 { continue; }
+                let chars: Vec<char> = lines_v[line - 1].chars().collect();
+                let mut at = 0usize;
+                while at < chars.len() {
+                    if chars[at] != '@' || (at > 0 && (chars[at - 1].is_ascii_alphanumeric() || chars[at - 1] == '_')) {
+                        at += 1;
+                        continue;
+                    }
+                    let mut j = at;
+                    while j < chars.len() && chars[j] == '@' { j += 1; }
+                    let start = j;
+                    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') { j += 1; }
+                    if j > start {
+                        ivars.push(chars[start..j].iter().collect());
+                    }
+                    at = j;
+                }
+            }
+            ivars.sort_unstable();
+            ivars.dedup();
+            for iv in ivars {
+                let prefix = format!("[\"n\",\"{iv}");
+                if !sym.events.contains(&prefix) { continue; }
+                let mut out = String::with_capacity(sym.events.len());
+                let mut rest = sym.events.as_str();
+                while let Some(p) = rest.find(&prefix) {
+                    out.push_str(&rest[..p]);
+                    let tail = &rest[p + prefix.len()..];
+                    // The name continues to its closing quote: `owner` or
+                    // `owner.class`. Only a complete atom is rewritten.
+                    let Some(close) = tail.find('"') else {
+                        out.push_str(&prefix);
+                        rest = tail;
+                        continue;
+                    };
+                    let full = format!("{}{}", iv, &tail[..close]);
+                    let needle = format!("[\"n\",\"{full}\"]");
+                    let alias = format!("[\"n\",\"self.{full}\"]");
+                    let after = &tail[close..];
+                    if !after.starts_with("\"]") {
+                        out.push_str(&prefix);
+                        rest = tail;
+                        continue;
+                    }
+                    if out.ends_with("[\"m\",[") && after.starts_with(&format!("\"],{alias}]]")) {
+                        out.push_str(&needle);
+                    } else {
+                        out.push_str(&format!("[\"m\",[{needle},{alias}]]"));
+                    }
+                    // `after` starts with the atom's own closing `"]`; the
+                    // needle above already carries it.
+                    rest = &tail[close + 2..];
+                }
+                out.push_str(rest);
+                sym.events = out;
+            }
+        }
         // RB_R38_NEXT
     }
 
