@@ -209,6 +209,18 @@ impl<'a> Walker<'a> {
                                 }
                             }
                         }
+                        // A `\` is a separator too: `Io\Poll\Event::Write` is one
+                        // dotted name to the one-pass lexer, ending at its last two
+                        // segments. Every suffix is a name of its own, so the pairing
+                        // can match `Io` against `Io.Poll.Event.Write` by prefix and
+                        // `Event.Write` by equality.
+                        let segs: Vec<&str> = nm.split('.').collect();
+                        for k in 1..segs.len() {
+                            let tail = segs[k..].join(".");
+                            if !tail.is_empty() {
+                                let mut ns = r#"["n","#.to_string(); push_string(&mut ns, &tail); ns.push(']'); toks.push(ns);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -251,6 +263,32 @@ impl<'a> Walker<'a> {
             vj.push_str("]]");
             vj
         };
+
+        // A lexer event that is a call is compared against the atoms *inside*
+        // calls (`covers_value` scopes the pool), so names parked beside a
+        // placeholder call never cover it. Give every line with names one
+        // call-shaped row holding all of them: `$db->setAttribute(Pdo\Mysql::
+        // ATTR_DIRECT_QUERY, 0)` then carries `db`, `Pdo` and
+        // `Mysql.ATTR_DIRECT_QUERY` inside a call.
+        for ln in 1..=n_lines {
+            if per_toks[ln].is_empty() { continue; }
+            let mut owner = 0usize;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln as u32 && ln as u32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; owner = si; }
+                }
+            }
+            let sidx = safe_idx[owner];
+            let mut args: Vec<String> = Vec::with_capacity(per_toks[ln].len() + 1);
+            for t in &per_toks[ln] { if t != "0" { args.push(t.clone()); } }
+            if args.is_empty() { continue; }
+            args.push("0".to_string());
+            let ev = format!(r#"["x",{ln},["c",{sidx},0,[{}]]]"#, args.join(","));
+            let sym = &mut self.facts.symbols[owner];
+            if sym.events.is_empty() { sym.events = ev; } else { sym.events = format!("{ev},{}", sym.events); }
+        }
 
         for &(st, en, si) in &added_closures {
             let sidx = safe_idx[si];
@@ -1010,6 +1048,12 @@ impl<'a> Walker<'a> {
             let mut parts: Vec<String> = Vec::new();
             let mut arg_nodes: Vec<String> = Vec::new();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            // The segments of the name chain the scan is inside: `Io\Poll\Event::Read`
+            // leaves `Io`, `Poll`, `Event`, `Read` joined by `\` and `::`. The one-pass
+            // lexer reads such a chain as one dotted name ending at its last two
+            // segments (`Event.Read`), so the record has to carry that spelling too.
+            let mut chain: Vec<String> = Vec::new();
+            let mut prev_end = 0usize;
             let bb = txt.as_bytes();
             let mut i = 0usize;
             while i < bb.len() {
@@ -1025,12 +1069,34 @@ impl<'a> Walker<'a> {
                         if recv != Some(norm) { arg_nodes.push(node.clone()); }
                         parts.push(node);
                     }
+                    chain.clear();
+                    chain.push(norm.to_string());
+                    prev_end = i;
                     continue;
                 }
                 if bb[i].is_ascii_alphabetic() || bb[i] == b'_' {
                     let st = i;
                     while i < bb.len() && (bb[i].is_ascii_alphanumeric() || bb[i] == b'_') { i += 1; }
                     let tok = &txt[st..i];
+                    if matches!(txt[prev_end..st].trim(), "::" | "\\") {
+                        chain.push(tok.to_string());
+                    } else {
+                        chain.clear();
+                        chain.push(tok.to_string());
+                    }
+                    prev_end = i;
+                    if chain.len() >= 2 {
+                        let joined = chain[chain.len() - 2..].join(".");
+                        let full = chain.join(".");
+                        for nm in [joined, full] {
+                            if seen.insert(nm.clone()) {
+                                let mut ss = String::new(); push_string(&mut ss, &nm);
+                                let node = format!(r#"["n",{ss}]"#);
+                                arg_nodes.push(node.clone());
+                                parts.push(node);
+                            }
+                        }
+                    }
                     if !matches!(tok, "return"|"function"|"use"|"if"|"else"|"foreach"|"as"|"new"|"const"|"public"|"private"|"protected") {
                         if seen.insert(tok.to_string()) {
                             let mut ss = String::new(); push_string(&mut ss, tok);
