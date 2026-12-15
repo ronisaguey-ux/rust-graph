@@ -2049,3 +2049,26 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+// The language's grammar vocabulary, read by the central `kinds` table.
+pub(super) const KT_DEFS: &[Def] = &[
+    Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "interface_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "enum_class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "object_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "function_declaration", name: &["function_head"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
+];
+pub(super) const KT_CALLS: &[&str] = &["call_expression"];
+/// Kotlin's soft keywords: every word the grammar's `_name` rule accepts is a
+/// name wherever a name can sit (`val value = f()`, `fun open() {}`), and the
+/// token the tree keeps for one is the keyword itself rather than an
+/// `identifier`. Without the list a property called `value`, `data` or `open`
+/// read as a head with no name, so its initialiser's call never reached the
+/// record — the largest kotlin cluster the guard still saw.
+pub(super) const KT_SOFT: &[&str] = &[
+    "abstract", "actual", "annotation", "by", "companion", "const", "constructor", "context", "crossinline",
+    "data", "delegate", "dynamic", "enum", "expect", "external", "field", "final", "get", "infix", "init",
+    "inline", "inner", "internal", "lateinit", "noinline", "open", "operator", "out", "override", "private",
+    "protected", "public", "reified", "sealed", "set", "suspend", "tailrec", "value", "vararg", "where",
+];
+pub(super) const KT_IMPORTS: &[&str] = &["import_header", "package_header"];
