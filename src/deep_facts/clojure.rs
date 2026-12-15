@@ -288,12 +288,15 @@ impl<'a> Walker<'a> {
                 pdepth += per_line_pdelta[cur];
                 cur += 1;
             }
-            let mut val_json = String::from(r#"["m",["#);
-            for (ti, tok) in vals.iter().enumerate() {
-                if ti > 0 { val_json.push(','); }
-                val_json.push_str(tok);
-            }
-            val_json.push_str("]]");
+            // The one-pass reader writes a statement's names as call
+            // arguments (`c(0;[m:[n:a,n:b]])`), and the guard scopes a merge
+            // value to the calls inside it: names loose in the merge were not
+            // covered even though the merge carried them (1023 rows in the
+            // clojure corpus). Wrap the same names in a call, as gather_stmt
+            // does for the other languages: the receiver is the anonymous 0 and
+            // the argument list holds every token read for the statement.
+            let joined = vals.join(",");
+            let val_json = format!(r#"["m",[{joined},["c",0,0,[{joined}]]]]"#);
 
             let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
             for &tsi in &target_syms {
