@@ -184,6 +184,10 @@ const AWK_VALID: &[(&str, &str)] = &[
 
 const PERL_VALID: &[(&str, &str)] = &[
     (
+        "loops.pl",
+        "use_statement my_declaration for_statement for_statement",
+    ),
+    (
         "report.pl",
         "use_statement use_statement my_declaration sub_definition sub_definition expression_statement expression_statement print_statement",
     ),
