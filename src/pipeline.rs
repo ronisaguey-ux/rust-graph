@@ -4043,7 +4043,11 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
             exact_set.insert(row.as_str());
             if row.starts_with("n:") && row.len() > 2 {
                 for (i, b) in row.as_bytes()[2..].iter().enumerate() {
-                    if *b == b'.' && i > 0 {
+                    // Erlang writes a qualified name with a colon
+                    // (`Mod:fun`), and the one-pass reader may keep only the
+                    // module while the CST keeps the pair: the prefix is the
+                    // same name in two spellings.
+                    if (*b == b'.' || (*b == b':' && tag == "ERL")) && i > 0 {
                         prefix_set.insert(&row[..2 + i]);
                     }
                 }
@@ -4060,7 +4064,7 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
                 let matched_prefix = name.as_bytes()[2..]
                     .iter()
                     .enumerate()
-                    .any(|(i, b)| *b == b'.' && i > 0 && exact_set.contains(&name[..2 + i]));
+                    .any(|(i, b)| (*b == b'.' || (*b == b':' && tag == "ERL")) && i > 0 && exact_set.contains(&name[..2 + i]));
                 if matched_prefix {
                     continue;
                 }
@@ -4083,8 +4087,13 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
             let prefix_same = |row: &&String| {
                 row.starts_with("n:") && name.starts_with("n:") && {
                     let (row, name) = (&row[2..], &name[2..]);
-                    !row.is_empty() && !name.is_empty()
-                        && (row.starts_with(&format!("{name}.")) || name.starts_with(&format!("{row}.")))
+                    // Erlang's qualified name is `Mod:fun`, so a colon is a
+                    // prefix separator there exactly as a dot is elsewhere.
+                    let starts = |long: &str, short: &str| {
+                        long.starts_with(&format!("{short}."))
+                            || (tag == "ERL" && long.starts_with(&format!("{short}:")))
+                    };
+                    !row.is_empty() && !name.is_empty() && (starts(row, name) || starts(name, row))
                 }
             };
             if !found.iter().any(|row| row.as_str() == name.as_str() || prefix_same(&row)) {
