@@ -1484,3 +1484,16 @@ impl<'a> Walker<'a> {
         parts
     }
 }
+
+impl<'a> Walker<'a> {
+    /// PHP node forms the shared arms read as something else, or `None` when
+    /// they already read it right. `true`, `false` and `null` are keyword
+    /// leaves in PHP and names to the one-pass reader, so an assignment's
+    /// value was the constant 0 on one side only.
+    pub(super) fn php_form(&mut self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "true" | "false" | "null" => Some(format!("[\"n\",\"{}\"]", self.kind(id))),
+            _ => None,
+        }
+    }
+}

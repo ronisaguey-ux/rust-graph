@@ -10400,6 +10400,9 @@ impl<'a> Walker<'a> {
         if self.language.name == "scala" {
             return self.scala_form(id);
         }
+        if self.facts.tag == "PHP" {
+            return self.php_form(id);
+        }
         None
     }
 
