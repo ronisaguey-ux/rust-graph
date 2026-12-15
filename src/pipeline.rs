@@ -2084,17 +2084,25 @@ fn uncovered(
     let ensure_rows = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, Shape)>>| -> String {
         let key = shape_key(symbol);
         if !shapes.contains_key(&key) {
-            let rows: Vec<(u8, Shape)> = raw_events(&symbol.events)
-                .into_iter()
-                .filter(|event| {
-                    matches!(event.tag, b'a' | b'r' | b'x')
-                        && (debug_guard || active_lines.get(event.line as usize).copied().unwrap_or(false))
-                })
-                .map(|event| {
-                    let mut none = Accepted::default();
-                    (event.tag, shape_event(event.tag, event.line, event.payload, &symbol.calls, &mut none, lines, macro_lines))
-                })
-                .collect();
+            // The rows are filtered to `active_lines` below, so a symbol with no
+            // event on one of them shapes to nothing: reading its events first
+            // parses and shapes every event of the file for a comparison that
+            // throws them away, and the module symbol's pool is the whole file.
+            let rows: Vec<(u8, Shape)> = if debug_guard || events_touch(&symbol.events, active_lines) {
+                raw_events(&symbol.events)
+                    .into_iter()
+                    .filter(|event| {
+                        matches!(event.tag, b'a' | b'r' | b'x')
+                            && (debug_guard || active_lines.get(event.line as usize).copied().unwrap_or(false))
+                    })
+                    .map(|event| {
+                        let mut none = Accepted::default();
+                        (event.tag, shape_event(event.tag, event.line, event.payload, &symbol.calls, &mut none, lines, macro_lines))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             shapes.insert(key.clone(), rows);
         }
         key
@@ -4208,6 +4216,43 @@ struct RawEvent<'a> {
 }
 
 #[cfg(all(feature = "deep", feature = "parser"))]
+/// Whether any event in `events` sits on a line marked in `active`.
+///
+/// The event list is `["x",12,…],["a",13,…]`: after each `["tag",` the line is
+/// the digits up to the next separator. The scan is only allowed to over-report -
+/// a `["` inside a string payload is read as another event - because the answer
+/// is used to skip work whose result would be filtered out anyway.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn events_touch(events: &str, active: &[bool]) -> bool {
+    let bytes = events.as_bytes();
+    let mut at = 0;
+    while at + 1 < bytes.len() {
+        if bytes[at] == b'[' && bytes[at + 1] == b'"' {
+            let mut tag_end = at + 2;
+            while tag_end < bytes.len() && bytes[tag_end] != b'"' {
+                tag_end += 1;
+            }
+            if bytes.get(tag_end + 1) == Some(&b',') {
+                let mut line = 0usize;
+                let mut digit = tag_end + 2;
+                let mut any = false;
+                while digit < bytes.len() && bytes[digit].is_ascii_digit() {
+                    line = line * 10 + (bytes[digit] - b'0') as usize;
+                    digit += 1;
+                    any = true;
+                }
+                if any && active.get(line).copied().unwrap_or(false) {
+                    return true;
+                }
+            }
+            at = tag_end.max(at + 1);
+            continue;
+        }
+        at += 1;
+    }
+    false
+}
+
 fn raw_events(events: &str) -> Vec<RawEvent<'_>> {
     let bytes = events.as_bytes();
     let mut out = Vec::new();
@@ -4363,13 +4408,23 @@ fn strip_literal_prefixes(mut value: String, src: &Lines<'_>, line: u32) -> Stri
     // `r"..."` is, and the one-pass lexer reads both as one.
     const QUOTED: [&str; 5] = ["br", "b", "r", "c", "f"];
     const CONVERTED: [&str; 4] = ["r", "s", "a", "g"];
+    // The probes are searched as byte windows: each `format!` was an allocation
+    // per prefix per shaped row, and there are eight prefixes and five shapes.
+    let text_bytes = text.as_bytes();
+    let has_after = |prefix: &str, after: u8| {
+        let prefix = prefix.as_bytes();
+        text_bytes.windows(prefix.len() + 1).any(|window| window.starts_with(prefix) && window[prefix.len()] == after)
+    };
+    let has_between = |before: u8, prefix: &str, after: u8| {
+        let prefix = prefix.as_bytes();
+        text_bytes
+            .windows(prefix.len() + 2)
+            .any(|window| window[0] == before && window[1..].starts_with(prefix) && window[prefix.len() + 1] == after)
+    };
     for prefix in ["br", "b", "r", "c", "f", "s", "a", "g"] {
-        let quoted = QUOTED.contains(&prefix)
-            && (text.contains(&format!("{prefix}'")) || text.contains(&format!("{prefix}\"")));
+        let quoted = QUOTED.contains(&prefix) && (has_after(prefix, b'\'') || has_after(prefix, b'"'));
         let converted = CONVERTED.contains(&prefix)
-            && (text.contains(&format!("!{prefix}}}"))
-                || text.contains(&format!("!{prefix}:"))
-                || text.contains(&format!(":{prefix}}}")));
+            && (has_between(b'!', prefix, b'}') || has_between(b'!', prefix, b':') || has_between(b':', prefix, b'}'));
         if !quoted && !converted {
             continue;
         }
@@ -4445,7 +4500,15 @@ fn shape_at(
     let inner = &body[4..body.len() - 1];
     let inner_bytes = inner.as_bytes();
     match tag {
-        b'n' => format!("n:{}", inner.trim_start_matches(',').trim_matches('"')),
+        b'n' => {
+            // The name is written once into the result: the trim is two passes
+            // over the same bytes and `format!` a third copy of them.
+            let name = inner.trim_start_matches(',').trim_matches('"');
+            let mut out = String::with_capacity(name.len() + 2);
+            out.push_str("n:");
+            out.push_str(name);
+            out
+        }
         b'c' => {
             let mut at = 1;
             let comma = inner[at..].find(',').map(|value| value + at).unwrap_or(inner.len());
@@ -4455,7 +4518,11 @@ fn shape_at(
             if inner_bytes.get(at) == Some(&b',') {
                 at += 1;
             }
-            let mut arguments = Vec::new();
+            // The arguments are appended as they are read: a `Vec<String>` plus
+            // `join` copied every argument twice, and this is the branch every
+            // call event of the file goes through.
+            let mut arguments = String::new();
+            let mut argument_count = 0usize;
             if inner_bytes.get(at) == Some(&b'[') {
                 let list_end = element_end(inner_bytes, at);
                 let list = &inner[at + 1..list_end.saturating_sub(1)];
@@ -4464,7 +4531,11 @@ fn shape_at(
                     if list.as_bytes()[item] == b'[' || list.as_bytes()[item] == b'0' {
                         let arg = shape_at(list, &mut item, calls, accepted, src, macro_lines);
                         if !arg.is_empty() {
-                            arguments.push(arg);
+                            if argument_count > 0 {
+                                arguments.push(',');
+                            }
+                            arguments.push_str(&arg);
+                            argument_count += 1;
                         }
                     } else {
                         item += 1;
@@ -4482,7 +4553,7 @@ fn shape_at(
             // the type argument right before the call, so its arguments are kept.
             // A qualified call `a.b(args)` has no `<T>` and still folds.
             let typed_call = receiver.starts_with("m:[n:")
-                && !arguments.is_empty()
+                && argument_count > 0
                 && (path.is_empty() || path.starts_with('.'))
                 && call.is_some_and(|call| {
                     src.get(call.line).is_some_and(|text| text.contains(&format!(">{path}(")))
@@ -4494,11 +4565,16 @@ fn shape_at(
             }
             if phantom_call(path) == Some(Phantom::Keyword) {
                 let name = call.map(|call| call.path.as_str()).unwrap_or("");
-                return if arguments.is_empty() {
-                    format!("n:{name}")
-                } else {
-                    format!("m:[n:{name},{}]", arguments.join(","))
-                };
+                if argument_count == 0 {
+                    return format!("n:{name}");
+                }
+                let mut out = String::with_capacity(name.len() + arguments.len() + 6);
+                out.push_str("m:[n:");
+                out.push_str(name);
+                out.push(',');
+                out.push_str(&arguments);
+                out.push(']');
+                return out;
             }
             if let Some(call) = call {
                 let name = call.path.rsplit('.').next().unwrap_or(&call.path);
@@ -4506,14 +4582,21 @@ fn shape_at(
                     return String::new();
                 }
             }
-            format!("c({receiver};[{}])", arguments.join(","))
+            let mut out = String::with_capacity(receiver.len() + arguments.len() + 6);
+            out.push_str("c(");
+            out.push_str(&receiver);
+            out.push_str(";[");
+            out.push_str(&arguments);
+            out.push_str("])");
+            out
         }
         b't' | b'm' => {
             let mut at = 0;
             while at < inner_bytes.len() && inner_bytes[at] != b'[' {
                 at += 1;
             }
-            let mut items = Vec::new();
+            let mut items = String::new();
+            let mut item_count = 0usize;
             if at < inner_bytes.len() {
                 at += 1;
                 let stop = inner_bytes.len().saturating_sub(1);
@@ -4521,14 +4604,23 @@ fn shape_at(
                     if inner_bytes[at] == b'[' || inner_bytes[at] == b'0' {
                         let item = shape_at(inner, &mut at, calls, accepted, src, macro_lines);
                         if !item.is_empty() {
-                            items.push(item);
+                            if item_count > 0 {
+                                items.push(',');
+                            }
+                            items.push_str(&item);
+                            item_count += 1;
                         }
                     } else {
                         at += 1;
                     }
                 }
             }
-            format!("{}:[{}]", tag as char, items.join(","))
+            let mut out = String::with_capacity(items.len() + 4);
+            out.push(tag as char);
+            out.push_str(":[");
+            out.push_str(&items);
+            out.push(']');
+            out
         }
         b'k' => {
             let mut at = 0;
@@ -4544,7 +4636,13 @@ fn shape_at(
             if inner_bytes.get(at) == Some(&b',') {
                 at += 1;
             }
-            format!("k({name}):{}", shape_at(inner, &mut at, calls, accepted, src, macro_lines))
+            let shaped = shape_at(inner, &mut at, calls, accepted, src, macro_lines);
+            let mut out = String::with_capacity(name.len() + shaped.len() + 5);
+            out.push_str("k(");
+            out.push_str(&name);
+            out.push_str("):");
+            out.push_str(&shaped);
+            out
         }
         _ => body.to_string(),
     }
