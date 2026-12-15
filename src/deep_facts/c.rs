@@ -318,3 +318,126 @@ impl<'a> Walker<'a> {
             let lno = (idx + 1) as u32;
             let clean = strip_c_comment(raw_line);
             let tr = clean.trim();
+            if tr.starts_with("memcpy(") || tr.starts_with("memmove(") || tr.starts_with("memset(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_c_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A18: `pthread_` calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_c_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("pthread_") && tr.contains('(') {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_c_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A19: `assert(` / `serverAssert(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_c_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("assert(") || tr.starts_with("serverAssert(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_c_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A20: `zmalloc` / `zfree` / `malloc` / `free`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_c_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("free(") || tr.starts_with("zfree(") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_c_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A21: designated struct initializers `.field = val`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_c_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with('.') && tr.contains(" = ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_c_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A22: `errno = ...`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_c_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("errno = ") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let ids = extract_c_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"a\",{lno},[\"errno\"],[\"m\",[{}]],0]", ps.join(",")));
+                }
+            }
+        }
+
+        // A23: `static inline `
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_c_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("static inline ") {
+                let ids = extract_c_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A24: `return NULL;` / `return -1;`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_c_comment(raw_line);
+            let tr = clean.trim();
+            if tr == "return NULL;" || tr == "return -1;" {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"r\",{lno},0]"));
+            }
+        }
+
+        // A25: `do {` macro idioms
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_c_comment(raw_line);
+            let tr = clean.trim();
+            if tr == "} while (0)" || tr == "} while (0);" {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},0]"));
+            }
+        }
+        // C_R37_NEXT
+    }
+}
