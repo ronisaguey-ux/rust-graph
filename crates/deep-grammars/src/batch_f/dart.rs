@@ -602,6 +602,7 @@ mod tests {
                 "function_declaration",
             ],
         ),
+        ("extension.dart", &["extension_declaration", "function_declaration"]),
     ];
 
     #[test]
