@@ -1933,6 +1933,138 @@ impl<'a> Walker<'a> {
             }
         }
 
+        // A parameter clause that starts on its own line after the definition
+        // header (`def invert[...]` then `(implicit w1: ...` then `): That = {`)
+        // is one statement to the one-pass reader: it reads the clause as an
+        // assignment whose targets are each parameter's last type name and whose
+        // value is the `=` expression. The CST writes the parameters as a
+        // declaration and the body as statements, so no event of that marker is
+        // in the record.
+        for pl in 1..=n_lines {
+            if !code_lines[pl].trim_start().starts_with('(') { continue; }
+            let prev = (1..pl).rev().map(|k| code_lines[k].trim()).find(|t| !t.is_empty()).unwrap_or("");
+            if !prev.split_whitespace().any(|w| w == "def") || prev.contains('=') || prev.contains(" extends ") || prev.contains(" with ") { continue; }
+            // The clause's text, split at the commas of its own bracket level.
+            let mut parts: Vec<String> = vec![String::new()];
+            let mut depth = 0i32;
+            let mut closed: Option<(usize, usize)> = None;
+            'clause: for k in pl..=n_lines.min(pl + 80) {
+                for (ci, ch) in code_lines[k].char_indices() {
+                    match ch {
+                        '(' | '[' | '{' => {
+                            depth += 1;
+                            if depth > 1 { if let Some(last) = parts.last_mut() { last.push(ch); } }
+                        }
+                        ')' | ']' | '}' => {
+                            depth -= 1;
+                            if depth == 0 && ch == ')' { closed = Some((k, ci)); break 'clause; }
+                            if let Some(last) = parts.last_mut() { last.push(ch); }
+                        }
+                        ',' if depth == 1 => parts.push(String::new()),
+                        _ => { if depth >= 1 { if let Some(last) = parts.last_mut() { last.push(ch); } } }
+                    }
+                }
+                if let Some(last) = parts.last_mut() { last.push(' '); }
+            }
+            let Some((close_line, close_col)) = closed else { continue };
+            if close_line == pl { continue; }
+            let tail = code_lines[close_line][close_col + 1..].trim_start();
+            if !tail.starts_with(':') && !tail.starts_with('=') { continue; }
+            // The `=` after the clause, on its line or a following one.
+            let mut eq_line = 0usize;
+            for k in close_line..=n_lines.min(close_line + 3) {
+                let rest = if k == close_line { &code_lines[k][close_col + 1..] } else { code_lines[k].as_str() };
+                let b = rest.as_bytes();
+                if (0..b.len()).any(|i| b[i] == b'=' && b.get(i + 1) != Some(&b'=') && b.get(i + 1) != Some(&b'>') && (i == 0 || b[i - 1] != b'=')) {
+                    eq_line = k;
+                    break;
+                }
+            }
+            if eq_line == 0 { continue; }
+            // What the lexer names for each parameter: the last type name after
+            // its last top-level colon (or the last name when there is none), a
+            // trailing `= default` cut.
+            let mut targets: Vec<String> = Vec::new();
+            for part in &parts {
+                let b = part.as_bytes();
+                let mut depth = 0i32;
+                let mut cut = b.len();
+                let mut colon: Option<usize> = None;
+                for i in 0..b.len() {
+                    match b[i] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth -= 1,
+                        b'=' if depth == 0 && b.get(i + 1) != Some(&b'=') && b.get(i + 1) != Some(&b'>') => { cut = i; break; }
+                        b':' if depth == 0 => colon = Some(i),
+                        _ => {}
+                    }
+                }
+                // The colon index is measured on the untrimmed part: trimming
+                // first shifted it and the target came out empty.
+                let lhs = &part[..cut];
+                let tgt = match colon {
+                    Some(at) if at < cut => lhs.get(at + 1..).unwrap_or("").trim(),
+                    _ => lhs.trim(),
+                };
+                if tgt.is_empty() { continue; }
+                // The path the lexer keeps: the receiver before a subscript,
+                // otherwise the last dotted name.
+                let mut head = tgt;
+                if head.ends_with(']') {
+                    let hb = head.as_bytes();
+                    let mut depth = 0i32;
+                    let mut open = None;
+                    for i in (0..hb.len()).rev() {
+                        match hb[i] {
+                            b']' => depth += 1,
+                            b'[' => { depth -= 1; if depth == 0 { open = Some(i); break; } }
+                            _ => {}
+                        }
+                    }
+                    if let Some(at) = open { head = head[..at].trim_end(); }
+                }
+                let start = head
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '.'))
+                    .map(|(at, c)| at + c.len_utf8())
+                    .unwrap_or(0);
+                let name = head[start..].trim_matches('.');
+                if !name.is_empty() { targets.push(name.to_string()); }
+            }
+            if targets.is_empty() { continue; }
+            // A block body opens on the `=` line (`): That = {`), and the
+            // leading `)` makes the gather's own depth zero there: it would
+            // stop two lines in and miss everything after the first `val`.
+            // The block's closing brace is the number of lines to cover.
+            let mut extra = 2usize;
+            let mut depth = 0i32;
+            let mut seen_open = false;
+            for k in eq_line..=n_lines {
+                for ch in code_lines[k].bytes() {
+                    match ch {
+                        b'{' => { depth += 1; seen_open = true; }
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if seen_open && depth <= 0 { extra = k.saturating_sub(eq_line); break; }
+            }
+            let val_json = gather_stmt(eq_line, extra.max(2));
+            let mut ev = format!(r#"["a",{},["#, pl as u32);
+            for (ti, target) in targets.iter().enumerate() {
+                if ti > 0 { ev.push(','); }
+                push_string(&mut ev, target);
+            }
+            ev.push_str("],");
+            ev.push_str(&val_json);
+            ev.push_str(",0]");
+            for &si in &enclosing_syms(pl as u32) {
+                let sidx = safe_call_idx[si];
+                extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
+            }
+        }
+
         for (si, evs) in extra_events.into_iter().enumerate() {
             if evs.is_empty() { continue; }
             let sym = &mut self.facts.symbols[si];
