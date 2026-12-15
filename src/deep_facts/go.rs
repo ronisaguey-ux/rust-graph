@@ -11838,3 +11838,323 @@ fn dotted_piece(text: &str) -> bool {
     /// body there (`add(CommandLineArgumentProvider { … })` is
     /// `c(0;[n:add, m:[n:CommandLineArgumentProvider, m:[…]]]])`), while read as
     /// the DSL name alone the argument was the bare name and the body's calls
+    /// were written as statements of their own.
+    fn kotlin_trailing_lambda_call(&self, id: u32) -> bool {
+        let kind = self.kind(id);
+        self.kinds.calls.contains(&kind)
+            && self.children(id).iter().any(|&child| {
+                matches!(self.kind(child), "lambda_literal" | "annotated_lambda" | "labeled_lambda" | "lambda_expression")
+            })
+    }
+
+    /// The name of a Kotlin DSL call: an identifier followed by a single
+    /// lambda argument, which the lexer reads as the name alone.
+    fn kotlin_dsl_name(&self, id: u32) -> Option<String> {
+        let children = self.children(id);
+        let callee = children
+            .iter()
+            .copied()
+            .find(|&child| !matches!(self.kind(child), "argument_list" | "arguments" | "type_arguments" | "(" | ")"))?;
+        if !matches!(self.kind(callee), "identifier" | "simple_identifier") {
+            return None;
+        }
+        // The grammar keeps a trailing lambda as a direct child of the call,
+        // not inside an `arguments` node, which is why the check below has to
+        // look at both.
+        let args: Vec<u32> = children
+            .into_iter()
+            .filter(|&child| {
+                matches!(
+                    self.kind(child),
+                    "lambda_literal" | "annotated_lambda" | "lambda_expression" | "argument_list" | "arguments"
+                )
+            })
+            .flat_map(|child| {
+                if matches!(self.kind(child), "argument_list" | "arguments") {
+                    self.children(child)
+                } else {
+                    vec![child]
+                }
+            })
+            .filter(|&arg| !self.is_layout(arg))
+            .collect();
+        if args.len() != 1 || !matches!(self.kind(args[0]), "lambda_literal" | "annotated_lambda") {
+            return None;
+        }
+        Some(self.text_string(callee))
+    }
+
+    pub(crate) fn call_form(&mut self, id: u32) -> String {
+        self.call_form_link(id).0
+    }
+
+    /// A PHP call through a namespaced name, the way the one-pass lexer reads
+    /// it: a `\` separates words, so every segment before the last is a name
+    /// of its own and only the last is called. `\strlen($s)` is
+    /// `c(strlen;[n:s])`, `new \Foo\Bar($s)` is `m:[n:Foo,c(Bar;[n:s])]` and
+    /// `\Foo\Bar::make($s)` is `m:[n:Foo,c(Bar.make;n:Bar;[n:s])]`. The
+    /// grammar keeps the separators as children of the call, and the generic
+    /// arm took the leading `\` for the callee, so the call had no name.
+    /// `None` when no segment is separated by `\`.
+    fn php_qualified_call(&mut self, id: u32) -> Option<String> {
+        let children = self.children(id);
+        let args = children.iter().copied().find(|&c| self.kind(c) == "arguments")?;
+        let scoped = children.iter().copied().find(|&c| self.kind(c) == "scoped_property_access_expression");
+        let head = scoped.map(|s| self.children(s)).unwrap_or_else(|| children.clone());
+        if !head.iter().any(|&c| self.kind(c) == "\\") {
+            return None;
+        }
+        let mut words = Vec::new();
+        let mut member = None;
+        let mut after_scope = false;
+        for &c in &head {
+            match self.kind(c) {
+                "::" => after_scope = true,
+                "name" if after_scope => member = Some(self.text_string(c)),
+                "name" => words.push(self.text_string(c)),
+                "\\" | "new" | "arguments" => {}
+                _ if self.is_layout(c) => {}
+                // Anything else (`static::`, a variable class) is not a
+                // namespaced name; the generic arm reads it.
+                _ => return None,
+            }
+        }
+        let last = words.pop()?;
+        if scoped.is_some() && member.is_none() {
+            return None;
+        }
+        let line = self.line(id);
+        let arguments = self.arguments(args);
+        let call = match member {
+            Some(member) => {
+                let index = self.push_call(format!("{last}.{member}"), line);
+                let mut callee = String::from("[\"n\",");
+                push_string(&mut callee, &last);
+                callee.push(']');
+                format!("[\"c\",{index},{callee},{arguments}]")
+            }
+            None => {
+                let index = self.push_call(last, line);
+                format!("[\"c\",{index},0,{arguments}]")
+            }
+        };
+        if words.is_empty() {
+            return Some(call);
+        }
+        let mut parts = Vec::new();
+        for word in &words {
+            let mut out = String::from("[\"n\",");
+            push_string(&mut out, word);
+            out.push(']');
+            parts.push(out);
+        }
+        parts.push(call);
+        Some(format!("[\"m\",[{}]]", parts.join(",")))
+    }
+
+    /// A PHP double-quoted string the way the one-pass lexer's string reader
+    /// sees it: every `$name` in the text is a name, braces or not
+    /// (`"{$o->m($x)}"` is `o` and `x`), and a `${expr}` field is its
+    /// expression. One part is the value, several are a merge, none is `0`.
+    /// `None` when `id` holds no double-quoted string, so a single-quoted
+    /// literal keeps the default reading.
+    fn php_interpolated_form(&mut self, id: u32) -> Option<String> {
+        let strings: Vec<u32> = if self.kind(id) == "double_quoted_string" {
+            vec![id]
+        } else {
+            self.children(id).into_iter().filter(|&c| self.kind(c) == "double_quoted_string").collect()
+        };
+        if strings.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for string in strings {
+            for part in self.children(string) {
+                match self.kind(part) {
+                    "interpolation" if self.text_string(part).starts_with("${") => {
+                        let inner = self
+                            .children(part)
+                            .into_iter()
+                            .find(|&c| !self.is_layout(c) && !matches!(self.text_string(c).as_str(), "${" | "}"));
+                        if let Some(inner) = inner {
+                            let formed = self.form(inner);
+                            if !formed.is_empty() && formed != "0" {
+                                parts.push(formed);
+                            }
+                        }
+                    }
+                    "interpolation" | "interpolated_variable" => {
+                        let text = self.text_string(part);
+                        let bytes = text.as_bytes();
+                        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+                        let mut at = 0;
+                        while at < bytes.len() {
+                            if bytes[at] != b'$' || !bytes.get(at + 1).is_some_and(|&b| ident(b)) {
+                                at += 1;
+                                continue;
+                            }
+                            let start = at + 1;
+                            at = start;
+                            while at < bytes.len() && ident(bytes[at]) {
+                                at += 1;
+                            }
+                            // `"$1"` lexes as a number, the constant the
+                            // reader drops; `"$this->p"` names the receiver
+                            // the lexer spells `self`.
+                            if !bytes[start].is_ascii_digit() {
+                                let name = &text[start..at];
+                                let mut out = String::from("[\"n\",");
+                                push_string(&mut out, if name == "this" { "self" } else { name });
+                                out.push(']');
+                                parts.push(out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.remove(0),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        })
+    }
+
+    /// A call's form, and — when the callee is a name — the index it was
+    /// recorded under together with the receiver it is called on, so the call
+    /// above it can name its receiver without guessing: `A().run` links `.run`
+    /// to `(0, "0")`, the call `A`.
+    pub(crate) fn call_form_link(&mut self, id: u32) -> (String, Option<(u32, String)>) {
+        let children = self.children(id);
+        let is_new = self.kind(id) == "new_expression";
+        let callee = children
+            .iter()
+            .copied()
+            .find(|&child| !matches!(self.kind(child), "new" | "argument_list" | "arguments" | "type_arguments" | "(" | ")" | "?."))
+            .unwrap_or(id);
+        // `type("H", (), {...})()`: the callee is a value produced by another
+        // call. That inner call is the fact and its arguments are where the
+        // dictionary (and everything in it) lives; the outer call has no name
+        // of its own, so it adds none. `callee != id` keeps a recovered call
+        // whose own callee is itself from descending forever.
+        // Scala's `new X(args)` is a `call` whose callee is a `new_expression`
+        // holding only `new` and the type name; the arguments live on the outer
+        // node. Unwrapping to the inner form dropped every argument, so each
+        // construction read as `c(0;[])` against the lexer's `c(0;[n:arg])`.
+        // Read it as a plain call named after the type instead.
+        let nested_callee = matches!(
+            self.kind(callee),
+            "call" | "call_expression" | "invocation_expression" | "object_creation"
+                | "object_creation_expression" | "generic_invocation" | "implicit_creation"
+                | "conditional_invocation"
+        ) || (self.kind(callee) == "new_expression" && self.language.name != "scala");
+        if callee != id && nested_callee {
+            let inner = self.form(callee);
+            if let Some(list) = children.iter().copied().find(|&child| matches!(self.kind(child), "argument_list" | "arguments")) {
+                self.arguments(list);
+            }
+            return (inner, None);
+        }
+        // `f().g()`: the receiver is a call, and it is a fact of its own. The
+        // call's own index and receiver go in the slot above it, so the record
+        // says which call produced the receiver: `A().run` records `A`, `.run`
+        // and the link between them. The calls array alone cannot say it — in
+        // `TaintAnalyzer(a, b(), c).run()` the argument `b()` is recorded
+        // between the two — and the path keeps the name the source spells.
+        let mut receiver_call = None;
+        // Scala's `select` is `object.name`: `s"...$x".format(y)` has the
+        // interpolated string as its receiver, and that receiver is a value.
+        let scala_select = self.language.name == "scala" && self.kind(callee) == "select";
+        if scala_select || matches!(self.kind(callee), "attribute" | "member_expression" | "member_access_expression" | "nullsafe_member_access_expression" | "member_access" | "null_aware_member" | "conditional_member_access" | "navigation_expression" | "member" | "safe_member" | "scope" | "scoped_property_access_expression") {
+            if let Some(&object) = self.children(callee).first() {
+                if self.named_call(object) {
+                    // `new URL(x).toString()`, `A().b()`, `A().b().c()`: a
+                    // receiver that is a call the walk records, whose own
+                    // receiver is carried along so a chain stays readable one
+                    // call at a time.
+                    // The receiver is the inner call's whole form, arguments
+                    // included: rebuilding it from the link alone wrote `[]` for
+                    // every argument and lost `Path(path)` in `Path(path).resolve()`.
+                    let (form, _link) = self.call_form_link(object);
+                    receiver_call = Some(form);
+                } else {
+                    // `[...xs].filter(f)`, `handlers[k](x)`: any expression,
+                    // whose calls are facts of their own. Its value is also the
+                    // receiver the lexer writes: `(a or b).split('-')` has
+                    // `a or b` there, and dropping it lost every name the
+                    // receiver held.
+                    let value = self.form(object);
+                    let object_path = self.path_of(object);
+                    if object_path.is_empty() || object_path.starts_with('.') {
+                        receiver_call = Some(value);
+                    }
+                }
+            }
+        } else if callee != id && !matches!(self.kind(callee), "identifier" | "property_identifier" | "type_identifier") {
+            // `(_SockFilter * len(filters))(*filters)`, `handlers[k](x)` and
+            // `f()()`: a callee that is not a plain name is an expression, and
+            // the calls inside it are facts. A name has none, so it is skipped.
+            let value = self.form(callee);
+            // `foo(K).map(f)`: a Scala field callee whose base is a call has
+            // a path that starts with `.` (no name before it), so the base's
+            // value is the receiver and its arguments must be kept too.
+            let path = self.path_of(callee);
+            if path.is_empty() || path.starts_with('.') {
+                receiver_call = Some(value);
+            }
+        }
+        let (path, mut receiver) = self.call_target(callee, receiver_call);
+        // A function literal is not a name: `go func() { … }()` has no callee to
+        // record, and writing a call with an empty path invented an entry the
+        // lexer never had — the literal's own invocation is not an edge.
+        if path.is_empty() && matches!(self.kind(callee), "func_literal") {
+            return ("0".to_string(), None);
+        }
+        let line = self.call_line(callee, id);
+        let args = children
+            .iter()
+            .copied()
+            .find(|&child| (matches!(self.kind(child), "argument_list" | "arguments" | "template_string") || (self.kind(child) == "call_arguments" && !matches!(self.facts.tag.as_str(), "ZIG" | "R"))));
+        let mut targ = None;
+        if let Some(list) = args.filter(|&list| self.kind(list) == "template_string") {
+            let inner = self.form(list);
+            if path.is_empty() && inner != "0" {
+                receiver = format!("[\"m\",[{receiver},{inner}]]");
+            } else if inner != "0" {
+                targ = Some(format!("[{inner}]"));
+            }
+        }
+        // `new Product { ExpiryDate = new DateTime(2000, 9, 28) }`: an object
+        // initialiser is not an argument list, so nothing walked its items and
+        // every call written inside one was lost - `DateTime` alone cost 58
+        // files. Each item's value is a value of its own, and a lambda among
+        // them keeps its own reading, which `c_calls_in_pub` already honours.
+        let mut nested = Vec::new();
+        for child in children.iter().copied() {
+            if matches!(self.kind(child), "object_initializer" | "array_initializer" | "collection_initializer") {
+                self.c_calls_in_pub(child, &mut nested);
+            }
+        }
+        for call in nested {
+            self.form(call);
+        }
+        let index = self.push_call(path, line);
+        let mut arg_list = match args {
+            Some(list) if self.kind(list) == "template_string" => targ.unwrap_or_else(|| "[]".to_string()),
+            Some(list) => self.arguments(list),
+            None if matches!(self.facts.tag.as_str(), "RB" | "CR") => {
+                let mut items = Vec::new();
+                let mut past_callee = false;
+                for &child in &children {
+                    if !past_callee {
+                        if child == callee {
+                            past_callee = true;
+                        }
+                        continue;
+                    }
+                    let ck = self.kind(child);
+                    if (self.is_layout(child) && !matches!(ck, "simple_symbol" | "symbol")) || matches!(ck, "do_block" | "brace_block" | "block" | ",") {
+                        continue;
+                    }
+                    if ck == "label_argument" {
