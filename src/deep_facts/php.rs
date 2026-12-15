@@ -1434,3 +1434,53 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+impl<'a> Walker<'a> {
+    /// The names a PHP member's `modifiers` give its header event.
+    /// `public private(set) string $name;`: the one-pass lexer reads the
+    /// keyword before the parenthesis as a call over the word inside it
+    /// (`c(0;[n:set])`) and keeps no name for that keyword. Read leaf by leaf
+    /// the tree wrote `n:private` and dropped `set` (php-src
+    /// dom/php_dom.stub.php, every property of the DOM classes).
+    pub(super) fn php_modifier_values(&mut self, modifiers: u32) -> Vec<String> {
+        let children: Vec<u32> = self
+            .children(modifiers)
+            .into_iter()
+            .filter(|&child| self.kind(child) == "set_visibility" || !self.text_string(child).trim().is_empty())
+            .collect();
+        let mut parts = Vec::new();
+        let mut index = 0;
+        while index < children.len() {
+            let child = children[index];
+            index += 1;
+            if self.kind(child) == "set_visibility" {
+                continue;
+            }
+            let word = self.text_string(child);
+            if !word.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic()) {
+                continue;
+            }
+            if children.get(index).is_some_and(|&next| self.kind(next) == "set_visibility") {
+                let args: Vec<String> = self
+                    .children(children[index])
+                    .into_iter()
+                    .filter_map(|leaf| self.leaf_name(leaf))
+                    .map(|name| {
+                        let mut out = "[\"n\",".to_string();
+                        push_string(&mut out, &name);
+                        out.push(']');
+                        out
+                    })
+                    .collect();
+                let call = self.push_call(word, self.line(child));
+                parts.push(format!("[\"c\",{call},0,[{}]]", args.join(",")));
+                continue;
+            }
+            let mut out = "[\"n\",".to_string();
+            push_string(&mut out, &word);
+            out.push(']');
+            parts.push(out);
+        }
+        parts
+    }
+}
