@@ -230,7 +230,8 @@ rust_graph_deep::grammar! { ELIXIR {
     list_literal: "[" [(argument %? ",")] "]",
     tuple_literal: "{" [(argument %? ",")] "}",
     map_literal: "%" [map_name] map_body,
-    map_name: VARIABLE | NAME | ATOM,
+    // `%Ecto.Query{}`, `%Mix.NoTaskError{}`: a struct is named by an alias path.
+    map_name: ATOM | module_name,
     map_body: "{" [(argument %? ",")] "}",
     fn_literal: "fn" fn_clause+ "end",
     /// `try do ... rescue e -> ... after ... end`: the clause bodies read as statements.
