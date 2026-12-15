@@ -16298,10 +16298,15 @@ impl<'a> Walker<'a> {
                 let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros);
                 for _ in 0..n_calls { tail_parts.push(&call_atom); }
                 for _ in 0..n_zeros { tail_parts.push("0"); }
+                // The lexer reads a Tcl command as a call, and the guard scopes a
+                // merge-deep value to the names inside its calls when the lexer
+                // value is a call: loose names in the merge do not cover the
+                // call's arguments. Carry the line's names as the argument of
+                // the slot call so they sit inside a call either way.
                 let wrapped = if base_joined.is_empty() {
-                    format!("[\"m\",[{}]]", tail_parts.join(","))
+                    format!("[\"c\",{ci},0,[[\"m\",[{}]]]]", tail_parts.join(","))
                 } else {
-                    format!("[\"m\",[{base_joined},{}]]", tail_parts.join(","))
+                    format!("[\"c\",{ci},0,[[\"m\",[{base_joined},{}]]]]", tail_parts.join(","))
                 };
                 let x_ev = format!("[\"x\",{line},{wrapped}]");
                 push_ev(&mut self.facts.symbols[si].events, &x_ev);
