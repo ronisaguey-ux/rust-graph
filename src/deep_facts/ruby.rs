@@ -2238,3 +2238,37 @@ impl<'a> Walker<'a> {
                         ev.push_str(r#"],["t",[0]],0]"#);
                         extra_ev[enc_si].push(ev);
                     }
+                }
+            }
+
+            // 8. Character literal `(?/` inside method call mislexed as regex start (http.rb)
+            if tr.contains("(?/") {
+                let recv: String = tr.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !recv.is_empty() {
+                    let vj = tok_range(idx, (idx + 110).min(n_lines.saturating_sub(1)), sidx, 4, &["end", "HTTP"]);
+                    let mut ev = format!(r#"["x",{ln32},["c",{sidx},["n","#);
+                    push_string(&mut ev, &recv);
+                    ev.push_str("],[");
+                    ev.push_str(&vj);
+                    ev.push_str("]]]");
+                    extra_ev[enc_si].push(ev);
+                }
+            }
+
+            // 9. `alias $NAME $...` special global aliases (English.rb)
+            if tr.starts_with("alias $") {
+                let vj = tok_range(idx, (idx + 55).min(n_lines.saturating_sub(1)), safe_idx[top_si], 2, &["self.alias"]);
+                extra_ev[top_si].push(format!(r#"["x",{ln32},{vj}]"#));
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
