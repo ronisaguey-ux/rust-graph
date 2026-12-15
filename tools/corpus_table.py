@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 BINARY = Path(
@@ -59,6 +60,41 @@ def budget(seconds: int, files: int) -> int:
     return max(seconds, 60 + files // 2)
 
 
+def decode_sources(text: str, directory: Path) -> tuple[list[dict], str | None]:
+    """Decode the binary's JSON on a big stack.
+
+    A generated file can nest an expression hundreds of levels deep, and the
+    JSON scanner recurses once per level: the default 1000-frame limit turns a
+    legal document into a RecursionError, and raising the limit on the main
+    thread just trades it for a segfault on the 8 MB stack. A worker thread
+    with its own large stack makes the depth a property of the data, not a
+    crash, and a directory that still exceeds it is reported as a note.
+    """
+    box: dict = {}
+
+    def run() -> None:
+        sys.setrecursionlimit(100_000)
+        try:
+            box["sources"] = json.loads(text)["sources"]
+        except BaseException as exc:  # re-raised or reported below
+            box["error"] = exc
+
+    previous = threading.stack_size(128 * 1024 * 1024)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+    error = box.get("error")
+    if isinstance(error, RecursionError):
+        print(f"corpus_table: {directory} JSON nesting exceeds the decoder", file=sys.stderr)
+        return [], f"`{directory.name}` JSON nesting exceeds the decoder"
+    if error is not None:
+        raise error
+    return box["sources"], None
+
+
 def measure(directory: Path) -> tuple[list[dict], str | None]:
     """Rows for one directory, and a note when the directory was not read."""
     limit = budget(int(os.environ.get("RG_TABLE_TIMEOUT", "120")), count_files(directory))
@@ -77,7 +113,7 @@ def measure(directory: Path) -> tuple[list[dict], str | None]:
     if result.returncode != 0:
         print(f"corpus_table: {directory} exited {result.returncode}", file=sys.stderr)
         return [], f"`{directory.name}` exited {result.returncode}"
-    return json.loads(result.stdout)["sources"], None
+    return decode_sources(result.stdout, directory)
 
 
 def wide_rows() -> tuple[list[tuple[str, int, int]], collections.Counter, int, list[str]]:
