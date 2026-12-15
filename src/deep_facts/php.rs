@@ -1111,8 +1111,16 @@ impl<'a> Walker<'a> {
                 }
                 i += 1;
             }
-            if !arg_nodes.is_empty() {
-                let args_j = arg_nodes.join(",");
+            // A call's argument list is every name the statement wrote, not only
+            // the constants: the one-pass lexer reads an argument as a name, and
+            // the guard scopes a call-shaped want to the atoms inside calls, so a
+            // name left in the merge beside the call cannot cover it.
+            let mut all_args: Vec<String> = arg_nodes.clone();
+            for p in &parts {
+                if p.starts_with(r#"["n","#) && !all_args.contains(p) { all_args.push(p.clone()); }
+            }
+            if !all_args.is_empty() {
+                let args_j = all_args.join(",");
                 let r_json = if let Some(rv) = recv {
                     let mut rs = String::new(); push_string(&mut rs, rv);
                     format!(r#"["n",{rs}]"#)
