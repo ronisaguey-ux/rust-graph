@@ -78,7 +78,6 @@ mod zig;
 mod go;
 mod java;
 mod lane3;
-mod perl;
 mod rust;
 
 use crate::deep::syntax::Language;
