@@ -103,8 +103,14 @@ impl<'a> Walker<'a> {
                             let mut emitted = false;
                             let before = code[..p_req].trim_end();
                             if let Some(eq_p) = before.rfind('=') {
-                                let lhs = before[..eq_p].trim();
-                                if let (Some(lb), Some(rb)) = (lhs.find('{'), lhs.rfind('}')) {
+                                let lhs = before[..eq_p].trim().trim_end_matches(';').trim_end();
+                                // The target is the expression just before `=`: a
+                                // trailing `{…}` is a destructuring pattern, anything
+                                // else is the name path at the end. Minified
+                                // `…}}(),t=e.require("jquery.select2")` has braces
+                                // earlier on the line that are not its pattern.
+                                let pattern = if lhs.ends_with('}') { lhs.find('{').zip(lhs.rfind('}')) } else { None };
+                                if let Some((lb, rb)) = pattern {
                                     if lb < rb {
                                         for seg in lhs[lb + 1..rb].split(',') {
                                             let st = seg.trim();
@@ -126,11 +132,17 @@ impl<'a> Walker<'a> {
                                         }
                                     }
                                 } else {
-                                    let al = lhs.split_whitespace().last().unwrap_or("").trim_end_matches(';');
+                                    let mut st = lhs.len();
+                                    while st > 0 {
+                                        let b = lhs.as_bytes()[st - 1];
+                                        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.') { st -= 1; } else { break; }
+                                    }
+                                    let al = &lhs[st..];
                                     // Minified `return c?d:d.toString();na||(na=require("fs"))`
                                     // has no space before the name, so the last word was the
-                                    // whole run `c?d:d.toString();na||(na`. An alias is a name
-                                    // path (`fs`, `module.exports.p`) or nothing.
+                                    // whole run `c?d:d.toString();na||(na`. The target is the
+                                    // trailing name path (`fs`, `module.exports.p`, `t` in
+                                    // `t=e.require(…)`) or nothing.
                                     let name_path = al.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'));
                                     if !al.is_empty() && is_id_start(al.as_bytes()[0]) && name_path {
                                         if existing_imports.insert((mod_name.to_string(), String::new(), al.to_string())) {

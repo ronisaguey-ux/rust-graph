@@ -50,3 +50,17 @@ fn a_minified_require_takes_no_code_run_as_its_alias() {
     let verdict = pipeline::loses_in(&lexer, &deep, source);
     assert!(!verdict.lost(), "{}", verdict.detail());
 }
+
+#[test]
+fn a_minified_require_after_an_object_takes_the_trailing_name() {
+    // select2.full.min.js: `…}}(),t=e.require("jquery.select2")`. The braces
+    // before the assignment belong to an earlier expression, and the alias is
+    // the name just before `=`, not the object's keys.
+    let source = "var x={a:1},t=e.require(\"jquery.select2\");\n";
+    let language = langs::by_content("js", source.as_bytes()).expect("a JavaScript row");
+    let lexer = parser::parse(source.as_bytes(), language);
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a JavaScript tree");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::JavaScript);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{}", verdict.detail());
+}
