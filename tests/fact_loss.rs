@@ -358,6 +358,20 @@ fn fact_loss_tcl_a_continued_statement_writes_both_lines() {
     assert!(events.contains("[\"a\",2,"), "no assignment at the line the run began: {events}");
 }
 
+/// Perl: `for my $x (@list)` is the same loop as `foreach my $x (@list)`, and
+/// the one-pass reader writes the loop variable as an assignment. The CST
+/// writes the same row for the for-list form, not only for `foreach`.
+#[test]
+fn fact_loss_perl_for_list_binds_its_variable() {
+    let source = b"my @items = (1, 2);\nfor my $item (@items) {\n    print $item;\n}\n";
+    let lexer = lexer_facts(source, "pm");
+    let deep = deep_facts(source, Lang::Perl);
+    let events: String = deep.symbols.iter().map(|symbol| symbol.events.as_str()).collect();
+    assert!(events.contains("[\"a\",2,[\"item\"]"), "no assignment for the loop variable: {events}");
+    let losses = guard_losses(&lexer, &deep);
+    assert!(losses.is_empty(), "Perl guard losses: {losses:?}");
+}
+
 /// Report one file into `out`; returns whether it had a loss and the tally.
 fn report_file(path: &Path, out: &mut String) -> (bool, Tally) {
     let bytes = fs::read(path).expect("file");
