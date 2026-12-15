@@ -154,6 +154,17 @@ fn a_java_argument_assignment_is_keyed_only_when_it_is_a_plain_name() {
     assert!(failed.is_empty(), "a Java argument assignment disagrees with the lexer:\n{}", failed.join("\n"));
 }
 
+/// `((Outer.Impl) ret).sym = v`: a cast's type is a path, and the target
+/// list named only its last segment (`Implret.sym` for `Outer.Implret.sym`).
+#[test]
+fn a_java_cast_target_keeps_its_qualified_type() {
+    let source = "class A {\n    static class Outer { static class Impl { int sym; } }\n    void f(Object ret) {\n        ((Outer.Impl) ret).sym = 1;\n    }\n}\n";
+    let lexer = lexer_facts("java", source);
+    let deep = deep_facts(Lang::Java, source);
+    let verdict = pipeline::loses(&lexer, &deep);
+    assert!(!verdict.lost(), "{verdict:?}");
+}
+
 /// `for (Object u; (u = next()) != null;)`: the condition's assignment is an
 /// assignment event of its own to the one-pass reader, and a condition read
 /// only as a value left it out of the record.
