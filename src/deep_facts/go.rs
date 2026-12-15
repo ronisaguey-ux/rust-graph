@@ -281,19 +281,6 @@ impl<'a> Walker<'a> {
         true
     }
 
-    /// Calls written in a Scala lambda body. The generic walk reaches the
-    /// lambda node but nothing forms its expression body, so a call there
-    /// (`(x: T) => self.apply(x)`) stayed out of the call table. A nested
-    /// lambda is left to its own visit so a call is not recorded twice.
-    pub(crate) fn scala_calls_in_lambda(&self, id: u32, out: &mut Vec<u32>) {
-        for child in self.children(id) {
-            match self.kind(child) {
-                "call" | "call_expression" => out.push(child),
-                "lambda_expression" => {}
-                _ => self.scala_calls_in_lambda(child, out),
-            }
-        }
-    }
 
     /// Every call inside `id`, for readers that own the node in another file.
     pub(crate) fn c_calls_in_pub(&self, id: u32, out: &mut Vec<u32>) {
