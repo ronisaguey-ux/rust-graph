@@ -58,6 +58,19 @@ fn a_variable_named_like_an_import_word_imports_nothing() {
 }
 
 #[test]
+fn yield_from_is_not_a_call_to_from() {
+    let source = "<?php\nfunction f($item, $depth)\n{\n    yield from $item;\n    yield from (new static($item))->flatten($depth - 1);\n}\n";
+    let (lexer, deep) = records(source);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+    assert!(
+        lexer.calls.iter().all(|row| row.path != "from"),
+        "{:?}",
+        lexer.calls.iter().map(|row| &row.path).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn a_closure_with_captures_is_its_own_symbol() {
     let source = "<?php\nclass A\n{\n    public function m($b, $c)\n    {\n        $f = function ($b) use ($c) {\n            $b->each(function ($u) use ($c) {\n                $u->where($c);\n            });\n        };\n    }\n}\n";
     let (lexer, deep) = records(source);

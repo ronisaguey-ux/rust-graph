@@ -2457,6 +2457,15 @@ impl Emit<'_> {
                 // after them is not a call to `static` / `type`. The CST files no
                 // such call; read as one it cost six corpus45-large files.
                 || (self.lang.tag == "NIM" && matches!(word.as_str(), "static" | "type") && self.op_byte(1) == b'(')
+                // `yield from $gen;`: `from` is the yield's keyword, not a callee.
+                // Read as one, the lexer filed a call the CST (a yield_expression)
+                // never writes, and the file fell back
+                // (laravel Collections/LazyCollection.php:502).
+                || (self.lang.tag == "PHP"
+                    && word == "from"
+                    && self.pos > 0
+                    && self.toks[self.pos - 1].kind == Kind::Ident
+                    && lexeme(self.src, &self.toks[self.pos - 1], self.lang) == "yield")
         };
         if noise && !go_word {
             self.pos += 1;
