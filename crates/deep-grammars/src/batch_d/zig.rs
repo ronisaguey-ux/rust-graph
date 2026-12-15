@@ -181,8 +181,7 @@ rust_graph_deep::grammar! { ZIG {
     },
 
     call_arguments: "(" [(argument %? ",")] ")",
-    argument: field_initializer | _expression,
-    field_initializer: "." IDENT "=" _expression,
+    argument: _expression,
     index_arguments: "[" [_expression] "]",
     builtin_name: "@" IDENT,
     builtin_call: builtin_name call_arguments,
@@ -199,6 +198,7 @@ rust_graph_deep::grammar! { ZIG {
         | paren_expression
         | array_literal
         | struct_literal
+        | enum_literal
         | builtin_call,
 
     paren_expression: "(" [(argument %? ",")] ")",
@@ -207,6 +207,8 @@ rust_graph_deep::grammar! { ZIG {
     type_suffix: ["const"] _primary,
     array_items: _expression [( ":" _expression)* ] [";" _expression],
     struct_literal: "." struct_body,
+    /// `.name`: an enum member, a switch case label, a default value.
+    enum_literal: "." IDENT,
     struct_body: "{" [(argument %? ",")] "}",
     switch_body: "{" switch_case* "}",
 } }
