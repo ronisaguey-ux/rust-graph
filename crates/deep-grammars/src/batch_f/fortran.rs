@@ -118,6 +118,7 @@ rust_graph_deep::grammar! { FORTRAN {
         KW_INTRINSIC = "intrinsic",
         KW_GO = "go",
         KW_TO = "to",
+        KW_GOTO = "goto",
         KW_CYCLE = "cycle",
         KW_EXIT = "exit",
         KW_ALLOCATE = "allocate",
@@ -157,6 +158,7 @@ rust_graph_deep::grammar! { FORTRAN {
         | external_statement
         | intrinsic_statement
         | parameter_statement
+        | go_statement
         | contains_statement
         | assignment_statement,
 
@@ -236,6 +238,13 @@ rust_graph_deep::grammar! { FORTRAN {
     parameter_statement: "parameter" parameter_block,
     parameter_block: "(" parameter_item ("," parameter_item)* ")",
     parameter_item: _expression,
+    /// `GO TO n`, computed `GO TO ( n, ... ), i`, and the one-word `GOTO n`.
+    go_statement:
+        "go" "to" label_ref
+        | "go" "to" label_group ["," _name]
+        | "goto" label_ref,
+    label_group: "(" label_ref ("," label_ref)* ")",
+    label_ref: NUMBER | _name,
     contains_statement: "contains",
 
     assignment_statement: _expression,
@@ -463,6 +472,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"INTRINSIC" => KW_INTRINSIC,
         b"GO" => KW_GO,
         b"TO" => KW_TO,
+        b"GOTO" => KW_GOTO,
         b"CYCLE" => KW_CYCLE,
         b"EXIT" => KW_EXIT,
         b"ALLOCATE" => KW_ALLOCATE,
@@ -520,6 +530,21 @@ mod tests {
                 "assignment_statement",
                 "assignment_statement",
                 "io_statement",
+                "end_statement",
+            ],
+        ),
+        (
+            "goto.f",
+            &[
+                "program_statement",
+                "declaration",
+                "assignment_statement",
+                "go_statement",
+                "go_statement",
+                "go_statement",
+                "continue_statement",
+                "continue_statement",
+                "continue_statement",
                 "end_statement",
             ],
         ),
