@@ -63,10 +63,11 @@ fn yield_from_is_not_a_call_to_from() {
     let (lexer, deep) = records(source);
     let verdict = pipeline::loses_in(&lexer, &deep, source);
     assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+    let calls: Vec<&facts::Call> = lexer.symbols.iter().flat_map(|symbol| symbol.calls.iter()).collect();
     assert!(
-        lexer.calls.iter().all(|row| row.path != "from"),
+        calls.iter().all(|row| row.path != "from"),
         "{:?}",
-        lexer.calls.iter().map(|row| &row.path).collect::<Vec<_>>()
+        calls.iter().map(|row| &row.path).collect::<Vec<_>>()
     );
 }
 
