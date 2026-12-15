@@ -318,3 +318,227 @@ impl<'a> Walker<'a> {
             if let Some(as_pos) = code.rfind(" as ") {
                 let after_as = code[as_pos + 4..].trim().trim_end_matches(':').trim();
                 let inner = after_as.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']'));
+                let mut alist: Vec<String> = Vec::new();
+                for seg in inner.split(',') {
+                    let w = seg.trim();
+                    if !w.is_empty() && is_id_start(w.as_bytes()[0]) {
+                        alist.push(w.to_string());
+                    }
+                }
+                if !alist.is_empty() { cand_targets.push(alist); }
+            }
+            if let Some(rest_for) = code.strip_prefix("for ").or_else(|| code.strip_prefix("async for ")) {
+                if let Some(in_pos) = rest_for.find(" in ") {
+                    let lhs_f = rest_for[..in_pos].trim().trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']'));
+                    let mut flist: Vec<String> = Vec::new();
+                    for seg in lhs_f.split(',') {
+                        let w = seg.trim();
+                        if !w.is_empty() && is_id_start(w.as_bytes()[0]) {
+                            flist.push(w.to_string());
+                        }
+                    }
+                    if !flist.is_empty() { cand_targets.push(flist); }
+                }
+            }
+            for tlist in cand_targets {
+                let mut ev = format!(r#"["a",{ln32},["#);
+                for (ti, t) in tlist.iter().enumerate() {
+                    if ti > 0 { ev.push(','); }
+                    push_string(&mut ev, t);
+                }
+                ev.push_str("],");
+                ev.push_str(&val_json);
+                ev.push_str(",0]");
+                for &tsi in &target_syms {
+                    let sidx = safe_call_idx[tsi];
+                    if sidx == 0 {
+                        extra_events[tsi].push(ev.clone());
+                    } else {
+                        extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                    }
+                }
+            }
+            if code.starts_with("return ") || code == "return" || code.starts_with("yield ") || code.contains(" return ") {
+                let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
+                for &tsi in &target_syms {
+                    let sidx = safe_call_idx[tsi];
+                    if sidx == 0 {
+                        extra_events[tsi].push(ev_r.clone());
+                    } else {
+                        extra_events[tsi].push(ev_r.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                    }
+                }
+            }
+            let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
+            for &tsi in &target_syms {
+                let sidx = safe_call_idx[tsi];
+                if sidx == 0 {
+                    extra_events[tsi].push(ev_x.clone());
+                } else {
+                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                }
+            }
+        }
+
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+    pub(crate) fn augment_python_r45(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let find_all_enc = |ln32: u32| -> Vec<usize> {
+            let mut out = Vec::new();
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en { out.push(si); }
+            }
+            if out.is_empty() { out.push(top_si); }
+            out
+        };
+
+        let collect_dotted_names = |lo: usize, hi: usize| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let raw = lines[cur];
+                let b = raw.as_bytes();
+                let mut i = 0usize;
+                let mut q: u8 = 0;
+                while i < b.len() {
+                    if q != 0 {
+                        if b[i] == b'\\' && i + 1 < b.len() { i += 2; continue; }
+                        if b[i] == q { q = 0; }
+                        i += 1;
+                        continue;
+                    }
+                    if b[i] == b'#' { break; }
+                    if b[i] == b'"' || b[i] == b'\'' { q = b[i]; i += 1; continue; }
+                    if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                        let st = i;
+                        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                            i += 1;
+                        }
+                        let w = raw[st..i].trim_end_matches('.');
+                        if !w.is_empty() && seen.insert(w.to_string()) {
+                            out.push(w.to_string());
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            out
+        };
+
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let enc_si = find_enc(ln32);
+
+            // 1. Multi-line chained assignment with parenthesized target/RHS: `a[...] = b[...] = (\n ... \n) = rhs`
+            if tr.ends_with("= (") && tr.matches(" = ").count() >= 2 {
+                let lhs: String = tr.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+                if !lhs.is_empty() {
+                    let mut hi = idx;
+                    let mut depth: i32 = 0;
+                    for cur in idx..(idx + 12).min(n_lines) {
+                        for &ch in lines[cur].as_bytes() {
+                            if ch == b'(' { depth += 1; }
+                            else if ch == b')' { depth -= 1; }
+                        }
+                        hi = cur;
+                        if cur > idx && depth <= 0 { break; }
+                    }
+                    let names = collect_dotted_names(idx, hi);
+                    let mut vals: Vec<String> = Vec::with_capacity(names.len() + 2);
+                    vals.push("0".to_string());
+                    for w in &names {
+                        let mut nw = r#"["n","#.to_string();
+                        push_string(&mut nw, w);
+                        nw.push(']');
+                        vals.push(nw);
+                    }
+                    let mut ev = format!(r#"["a",{ln32},["#);
+                    push_string(&mut ev, &lhs);
+                    ev.push_str(r#"],["m",["#);
+                    ev.push_str(&vals.join(","));
+                    ev.push_str("]],0]");
+                    extra_ev[enc_si].push(ev);
+                }
+            }
+
+            // 2. Annotated lambda assignment: `bar: Callable[[int], int] = lambda arg: arg`
+            if tr.contains(" = lambda ") && tr.contains(':') {
+                if let Some((before_eq, after_eq)) = tr.split_once(" = lambda ") {
+                    if let Some((_, ann)) = before_eq.split_once(':') {
+                        let type_name: String = ann.trim().chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !type_name.is_empty() && type_name.as_bytes()[0].is_ascii_alphabetic() {
+                            let mut vals: Vec<String> = Vec::new();
+                            for w in after_eq.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                                if !w.is_empty() && (w.as_bytes()[0].is_ascii_alphabetic() || w.as_bytes()[0] == b'_') {
+                                    let mut nw = r#"["n","#.to_string();
+                                    push_string(&mut nw, w);
+                                    nw.push(']');
+                                    vals.push(nw);
+                                }
+                            }
+                            if !vals.is_empty() {
+                                let mut ev = format!(r#"["a",{ln32},["#);
+                                push_string(&mut ev, &type_name);
+                                ev.push_str(r#"],["m",["#);
+                                ev.push_str(&vals.join(","));
+                                ev.push_str("]],0]");
+                                for si in find_all_enc(ln32) {
+                                    extra_ev[si].push(ev.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
