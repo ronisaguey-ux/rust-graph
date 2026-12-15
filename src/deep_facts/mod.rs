@@ -10377,6 +10377,16 @@ impl<'a> Walker<'a> {
         self.kinds.imports.iter().any(|kind| *kind == "package_header")
     }
 
+    /// The path a language's own reader gives a node, or `None` when the shared
+    /// arms of `path_of` already name it. The dispatch lives here, in the module
+    /// the readers sit under, so a shared reader never has to name a language.
+    pub(crate) fn language_path(&self, id: u32) -> Option<String> {
+        if self.is_kotlin() {
+            return self.kotlin_path(id);
+        }
+        None
+    }
+
     /// `true` for Rust: `impl` names itself from its type, `use` is a path
     /// import, and the flow events are expressions, not statements.
     pub(crate) fn is_rust(&self) -> bool {

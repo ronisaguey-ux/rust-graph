@@ -1673,3 +1673,15 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+impl<'a> Walker<'a> {
+    /// Kotlin's path spellings the shared `path_of` arms cannot name, or
+    /// `None` when they already do. `this@label` is one node but names the
+    /// receiver it qualifies, and the record writes `this` as `self`.
+    pub(super) fn kotlin_path(&self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "labeled_this" => Some("self".to_string()),
+            _ => None,
+        }
+    }
+}
