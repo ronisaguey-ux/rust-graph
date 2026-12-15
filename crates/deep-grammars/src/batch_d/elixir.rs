@@ -160,6 +160,9 @@ rust_graph_deep::grammar! { ELIXIR {
         left "<-" => generator,
         left "||" | "or" => logical_expression,
         left "&&" | "and" => logical_expression,
+        // `unix_start..unix_end`: a range is two dots, and the expression
+        // rule had no row for them, so every range in the corpus recovered.
+        left "." "." => range_expression,
         left "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" => comparison,
         left "|>" => pipe_expression,
         left "<>" => concatenation,
