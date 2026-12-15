@@ -638,3 +638,323 @@ impl<'a> Walker<'a> {
                         kind: IMPORT_STAR,
                         ..Import::default()
                     });
+                }
+                "scoped_use_list" => {
+                    let inner = self.children(child);
+                    let Some(&path) = inner.first() else { continue };
+                    let module = self.rust_module_text(path);
+                    let Some(&list) = inner.iter().find(|&&node| self.kind(node) == "use_list") else { continue };
+                    self.rust_use_list(list, &module, line);
+                }
+                "use_list" => self.rust_use_list(child, "", line),
+                _ => {
+                    let module = self.rust_module_text(child);
+                    if module.is_empty() {
+                        continue;
+                    }
+                    let alias = module.rsplit('.').next().unwrap_or("").to_string();
+                    self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rust_use_list(&mut self, id: u32, module: &str, line: u32) {
+        for child in self.children(id) {
+            match self.kind(child) {
+                "scoped_use_list" => {
+                    let inner = self.children(child);
+                    let Some(&path) = inner.first() else { continue };
+                    let sub = if self.kind(path) == "use_list" { String::new() } else { self.rust_module_text(path) };
+                    let Some(&list) = inner.iter().find(|&&node| self.kind(node) == "use_list") else { continue };
+                    let next_module = match (module.is_empty(), sub.is_empty()) {
+                        (true, _) => sub,
+                        (_, true) => module.to_string(),
+                        _ => format!("{module}.{sub}"),
+                    };
+                    self.rust_use_list(list, &next_module, line);
+                }
+                "use_list" => self.rust_use_list(child, module, line),
+                "use_wildcard" | "*" => {
+                    let sub = self.rust_module_text(child);
+                    let star_module = match (module.is_empty(), sub.is_empty() || sub == "*") {
+                        (true, true) => String::new(),
+                        (true, false) => sub,
+                        (false, true) => module.to_string(),
+                        (false, false) => format!("{module}.{sub}"),
+                    };
+                    self.facts.imports.push(Import {
+                        line,
+                        module: star_module,
+                        kind: IMPORT_STAR,
+                        ..Import::default()
+                    });
+                }
+                "use_as_clause" => {
+                    let inner = self.children(child);
+                    let Some(&path) = inner.first() else { continue };
+                    let full = self.rust_module_text(path);
+                    let (module_name, name) = match full.rsplit_once('.') {
+                        Some((sub, member)) if module.is_empty() => (sub.to_string(), member.to_string()),
+                        Some((sub, member)) => (format!("{module}.{sub}"), member.to_string()),
+                        None => (module.to_string(), full),
+                    };
+                    let alias = inner.last().filter(|&&last| last != path).map(|&last| self.text_string(last));
+                    self.facts.imports.push(Import {
+                        line,
+                        module: module_name,
+                        name: name.clone(),
+                        alias: alias.unwrap_or(name),
+                        kind: IMPORT_MODULE,
+                    });
+                }
+                kind if matches!(kind, "identifier" | "scoped_identifier" | "type_identifier" | "self" | "super" | "crate")
+                    || self.kinds.soft.contains(&kind) =>
+                {
+                    let path = self.rust_module_text(child);
+                    let (module_name, member) = match path.rsplit_once('.') {
+                        Some((sub, member)) if module.is_empty() => (sub.to_string(), member.to_string()),
+                        Some((sub, member)) => (format!("{module}.{sub}"), member.to_string()),
+                        None => (module.to_string(), path),
+                    };
+                    self.facts.imports.push(Import {
+                        line,
+                        module: module_name,
+                        name: member.clone(),
+                        alias: member,
+                        kind: IMPORT_MODULE,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A path as the lexer spells it: `std::path::PathBuf` is `std.path.PathBuf`,
+    /// `crate` and `super` keep their word.
+    pub(crate) fn rust_module_text(&self, id: u32) -> String {
+        match self.kind(id) {
+            "use_wildcard" => self.children(id).first().map(|&child| self.rust_module_text(child)).unwrap_or_default(),
+            _ => self.text_string(id).replace("::", "."),
+        }
+    }
+
+    /// Rust's value forms, or `None` for a node the shared arms already read.
+    pub(crate) fn rust_form(&mut self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "call_expression" => Some(self.rust_call(id)),
+            // `async { s }.boxed()` as a statement: after a block-like operand
+            // the grammar keeps the method call as one `field_expression` with
+            // its `arguments` inside, so no `call_expression` exists to read
+            // and the call left the record.
+            "field_expression" if self.rust_block_method(id) => Some(self.rust_call(id)),
+            "macro_invocation" => Some(self.rust_macro(id)),
+            // `use crate::HttpMessage as _;` folded into a block's value (an
+            // `async { … }` argument): the lexer writes the path and the alias,
+            // `n:crate.HttpMessage, n:_`; reading the clause as its path alone
+            // dropped the alias from the value the guard compares.
+            "use_as_clause" => {
+                let inner = self.children(id);
+                let &path = inner.first()?;
+                let path_form = self.form(path);
+                Some(match inner.last().filter(|&&last| last != path) {
+                    Some(&alias) => {
+                        let mut name = "[\"n\",".to_string();
+                        push_string(&mut name, &self.text_string(alias));
+                        name.push(']');
+                        format!("[\"m\",[{path_form},{name}]]")
+                    }
+                    None => path_form,
+                })
+            }
+            // `Facts { tag, lines }`: the constructor and its fields.
+            "struct_expression" => Some(self.rust_struct_expression(id)),
+            "field_initializer_list" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                Some(if items.is_empty() { "0".to_string() } else { self.merge_form(&items) })
+            }
+            "field_initializer" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                match items.as_slice() {
+                    [name, value] => {
+                        let key = self.form(*name);
+                        let value = self.form(*value);
+                        Some(format!("[\"m\",[{key},{value}]]"))
+                    }
+                    _ => Some("0".to_string()),
+                }
+            }
+            // `Language { a: 1, ..BASE }`: the spread names a value the lexer
+            // records, and without a form here the struct literal lost it.
+            "base_field_initializer" => {
+                let kids: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "..")
+                    .collect();
+                kids.into_iter().find_map(|child| {
+                    let form = self.form(child);
+                    (form != "0").then_some(form)
+                })
+            }
+            "shorthand_field_initializer" => {
+                let name = self.children(id).into_iter().next().map(|child| self.form(child)).unwrap_or_else(|| "0".to_string());
+                Some(name)
+            }
+            "type_cast_expression" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !matches!(self.kind(child), "as")).collect();
+                Some(if items.is_empty() { "0".to_string() } else { self.merge_form(&items) })
+            }
+            // `&x`, `*x`, `x?`, `x.await`, `return x`: the operator is not a
+            // value, the operand is, and it is where the calls are.
+            "reference_expression" | "try_expression" | "await_expression" | "return_expression" | "trait_bound" => {
+                self.expression_child(id).map(|child| self.form(child))
+            }
+            "dynamic_type" => {
+                let mut parts = vec!["[\"n\",\"dyn\"]".to_string()];
+                for child in self.children(id) {
+                    if !self.is_layout(child) {
+                        let value = self.form(child);
+                        if value != "0" {
+                            parts.push(value);
+                        }
+                    }
+                }
+                Some(format!("[\"m\",[{}]]", parts.join(",")))
+            }
+            // `dyn Fn(usize) -> bool`, `impl Fn(&mut Value)`: the trait names a
+            // type and its parameters name types, and the lexer writes all of
+            // them — `Fn`, `usize`, `bool`. With no arm here the node formed as
+            // the constant and every one of those names left the record, so a
+            // closure whose parameter is a `dyn Fn(..)` was blamed for names the
+            // CST had dropped.
+            "function_trait" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                Some(if items.is_empty() { "0".to_string() } else { self.merge_form(&items) })
+            }
+            // `PhantomData::<RT>`, `None::<Vec<Entry>>`: a path with a turbofish
+            // and nothing called. The turbofish names a type; the value is the
+            // path in front of it, which the lexer writes as a name. With no arm
+            // here the node formed as the constant and the name left the record.
+            "generic_function" if self.is_rust() => {
+                let head = self.children(id).into_iter().find(|&child| !matches!(self.kind(child), "type_arguments" | "::"))?;
+                Some(self.form(head))
+            }
+            "let_declaration" => {
+                let mut parts = Vec::new();
+                let children = self.children(id);
+                if let Some(&pattern) = children.iter().find(|&&child| !matches!(self.kind(child), "let" | ";" | ":")) {
+                    for name in self.rust_pattern_names(pattern) {
+                        let mut atom = String::from("[\"n\",");
+                        push_string(&mut atom, &name);
+                        atom.push(']');
+                        parts.push(atom);
+                    }
+                }
+                if let Some(equal) = children.iter().position(|&child| self.kind(child) == "=") {
+                    if let Some(&init) = children.get(equal + 1) {
+                        let form = self.form(init);
+                        if form != "0" {
+                            parts.push(form);
+                        }
+                    }
+                }
+                Some(match parts.len() {
+                    0 => "0".to_string(),
+                    1 => parts.remove(0),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                })
+            }
+            "assignment_expression" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != "=").collect();
+                Some(if items.is_empty() { "0".to_string() } else { self.merge_form(&items) })
+            }
+            "range_expression" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                Some(if items.is_empty() { "0".to_string() } else { self.merge_form(&items) })
+            }
+            "index_expression" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                match items.split_first() {
+                    Some((base, rest)) => {
+                        let base = self.form(*base);
+                        if rest.is_empty() {
+                            Some(base)
+                        } else {
+                            let mut all = vec![base];
+                            all.extend(rest.iter().map(|&item| self.form(item)));
+                            Some(format!("[\"m\",[{}]]", all.join(",")))
+                        }
+                    }
+                    None => Some("0".to_string()),
+                }
+            }
+            "tuple_expression" | "array_expression" | "tuple_type" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                Some(if items.is_empty() { "0".to_string() } else { self.tuple_form(&items) })
+            }
+            // `|mut v| ...`: a binding modifier wraps the parameter name; the
+            // one-pass reader sees the name, so `form` unwraps it too.
+            "mut_pattern" | "ref_pattern" | "reference_pattern" => {
+                let mut out = "0".to_string();
+                for child in self.children(id) {
+                    if !self.is_layout(child)
+                        && !matches!(self.kind(child), "mut" | "ref" | "&" | "mutable_specifier")
+                    {
+                        let value = self.form(child);
+                        if value != "0" {
+                            out = value;
+                            break;
+                        }
+                    }
+                }
+                Some(out)
+            }
+            // `|x| self.string()`: the parameters and body form the closure value.
+            "closure_expression" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != "move" && self.kind(child) != "async").collect();
+                let mut parts = Vec::new();
+                for item in items {
+                    if self.kind(item) == "closure_parameters" {
+                        let params: Vec<u32> = self.children(item).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                        for param in params {
+                            let value = self.form(param);
+                            if value != "0" {
+                                parts.push(value);
+                            }
+                        }
+                    } else if !matches!(self.kind(item), "block") {
+                        let value = self.form(item);
+                        if value != "0" {
+                            parts.push(value);
+                        }
+                    }
+                }
+                Some(match parts.as_slice() {
+                    [] => "0".to_string(),
+                    [one] => one.clone(),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                })
+            }
+            // `value >>= 7` / `bytes += src.len()`: the lexer reads the target
+            // as the value, but the right side is still evaluated and its calls
+            // are facts — reading only the target dropped `src.len` here.
+            // Folded into a block's value (a closure or `async` body passed as an
+            // argument), the lexer writes the statement as target and right
+            // side, `m:[n:received, c(n:bytes;[])]`; returning the target
+            // alone dropped `bytes` from the value the guard compares. A bare
+            // constant on the right (`+= 1`) still reads as the target.
+            "compound_assignment_expr" => {
+                let children = self.children(id);
+                let rhs = if children.len() > 1 { children.last().map(|&value| self.form(value)) } else { None };
+                let target = children.first().map(|&first| self.form(first)).unwrap_or_else(|| "0".to_string());
+                Some(match rhs {
+                    Some(rhs) if rhs != "0" => format!("[\"m\",[{target},{rhs}]]"),
+                    _ => target,
+                })
+            }
+            "break_expression" | "continue_expression" => {
+                let word = if self.kind(id) == "break_expression" { "break" } else { "continue" };
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                if items.is_empty() {
+                    Some(format!("[\"n\",\"{word}\"]"))
