@@ -123,8 +123,11 @@ rust_graph_deep::grammar! { ERLANG {
     attribute: "-" attribute_name [declaration_name] [attribute_group] [attribute_tail] ".",
     declaration_name: ATOM | QUOTED_ATOM,
     attribute_tail: attribute_type | spec_clause | _expression,
-    spec_clause: [guard] "->" _expression [guard] (";" spec_continuation)*,
-    spec_continuation: [parameter_group] [guard] "->" _expression [guard],
+    spec_clause: [guard] "->" _expression [spec_guard] (";" spec_continuation)*,
+    spec_continuation: [parameter_group] [guard] "->" _expression [spec_guard],
+    /// A spec's trailing guard is comma-separated: a `;` there starts the next
+    /// clause (`; (Args) -> ...`), so it is not a guard alternative.
+    spec_guard: "when" _expression ("," _expression)*,
     attribute_type: "::" _expression,
     attribute_group: "(" [attribute_arguments] ")",
     attribute_name: ATOM | NAME,
