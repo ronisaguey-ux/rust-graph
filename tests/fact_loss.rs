@@ -372,6 +372,19 @@ fn fact_loss_perl_for_list_binds_its_variable() {
     assert!(losses.is_empty(), "Perl guard losses: {losses:?}");
 }
 
+/// Shell: an assignment whose value continues past a command substitution
+/// (`x=$(cmd) || true`) is one statement to the one-pass reader, which keeps
+/// the tail in the assignment's value; the CST ends the assignment at the
+/// substitution, so the same row is written from the line.
+#[test]
+fn fact_loss_shell_assignment_tail_is_read() {
+    let source = b"found=$(grep pattern file) || true\n";
+    let lexer = lexer_facts(source, "sh");
+    let deep = deep_facts(source, Lang::Shell);
+    let losses = guard_losses(&lexer, &deep);
+    assert!(losses.is_empty(), "Shell guard losses: {losses:?}");
+}
+
 /// Report one file into `out`; returns whether it had a loss and the tally.
 fn report_file(path: &Path, out: &mut String) -> (bool, Tally) {
     let bytes = fs::read(path).expect("file");
