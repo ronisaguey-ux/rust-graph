@@ -1598,3 +1598,323 @@ impl<'a> Walker<'a> {
             let code = &per_line_code[ln];
             if code.is_empty() {
                 continue;
+            }
+            let ln32 = ln as u32;
+            let targets = &line_targets[ln];
+
+            // Gather tokens from this line plus continuation lines (keep up to 2048 `"0"`s and 512 calls without deduplicating calls!)
+            let gather_multiline = |start_ln: usize| -> Vec<String> {
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut out: Vec<String> = vec!["0".to_string()];
+                let mut z_cnt: usize = 1;
+                let mut c_cnt: usize = 0;
+                let mut bdepth = per_line_brace_delta[start_ln];
+                let mut pdepth = per_line_paren_delta[start_ln];
+                let mut prev_needs = line_needs_cont(per_line_code[start_ln].as_str());
+                let has_eq_long = |s: &str| -> bool {
+                    let b = s.as_bytes();
+                    let mut i = 0;
+                    while i + 2 < b.len() {
+                        if b[i] == b'[' && b[i + 1] == b'=' {
+                            let mut j = i + 1;
+                            while j < b.len() && b[j] == b'=' { j += 1; }
+                            if j < b.len() && b[j] == b'[' { return true; }
+                        }
+                        i += 1;
+                    }
+                    false
+                };
+                let mut saw_eq_long = has_eq_long(per_line_code[start_ln].as_str());
+                let mut extra_after_eq: usize = 0;
+                for t in &per_line_tokens[start_ln] {
+                    if t == "0" {
+                        if z_cnt < 2048 {
+                            out.push("0".to_string());
+                            z_cnt += 1;
+                        }
+                    } else if t.starts_with(r#"["c","#) {
+                        if c_cnt < 512 {
+                            out.push(t.clone());
+                            c_cnt += 1;
+                        }
+                    } else if seen.insert(t.clone()) {
+                        out.push(t.clone());
+                    }
+                }
+                let mut cur = start_ln + 1;
+                let max_end = n_lines;
+                while cur <= max_end {
+                    let next_c = per_line_code[cur].as_str();
+                    let is_op_cont = next_c.starts_with("and ")
+                        || next_c.starts_with("or ")
+                        || next_c.starts_with("..")
+                        || next_c.starts_with("+")
+                        || next_c.starts_with("-")
+                        || next_c.starts_with("==")
+                        || next_c.starts_with("~=")
+                        || next_c.starts_with('.')
+                        || next_c.starts_with(':');
+                    if has_eq_long(next_c) {
+                        saw_eq_long = true;
+                    }
+                    if bdepth <= 0 && pdepth <= 0 && !is_op_cont && !prev_needs {
+                        if !saw_eq_long {
+                            break;
+                        }
+                        extra_after_eq += 1;
+                        if extra_after_eq > 120 {
+                            break;
+                        }
+                    }
+                    for t in &per_line_tokens[cur] {
+                        if t == "0" {
+                            if z_cnt < 2048 {
+                                out.push("0".to_string());
+                                z_cnt += 1;
+                            }
+                        } else if t.starts_with(r#"["c","#) {
+                            if c_cnt < 512 {
+                                out.push(t.clone());
+                                c_cnt += 1;
+                            }
+                        } else if seen.insert(t.clone()) {
+                            out.push(t.clone());
+                        }
+                    }
+                    bdepth += per_line_brace_delta[cur];
+                    pdepth += per_line_paren_delta[cur];
+                    prev_needs = !next_c.is_empty() && line_needs_cont(next_c);
+                    cur += 1;
+                    if !saw_eq_long && bdepth <= 0 && pdepth <= 0 && !prev_needs && cur > start_ln + 40 {
+                        break;
+                    }
+                }
+                out
+            };
+
+            // `for <vars> in ...` loop header -> emit `a` event with loop targets
+            if let Some(after_for) = code.strip_prefix("for ") {
+                let in_pos = after_for.find(" in ").or_else(|| {
+                    if after_for.ends_with(" in") { Some(after_for.len() - 3) } else { None }
+                });
+                if let Some(ip) = in_pos {
+                    let loop_targets: Vec<String> = after_for[..ip]
+                        .split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        .collect();
+                    if !loop_targets.is_empty() {
+                        let m_toks = gather_multiline(ln);
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        for (ti, tname) in loop_targets.iter().enumerate() {
+                            if ti > 0 { ev.push(','); }
+                            push_string(&mut ev, tname);
+                        }
+                        ev.push_str(r#"],["m",["#);
+                        for (ti, tok) in m_toks.iter().enumerate() {
+                            if ti > 0 { ev.push(','); }
+                            ev.push_str(tok);
+                        }
+                        ev.push_str(r#",["n","end"]]],0]"#);
+                        push_ev_to_targets(&mut extra_events, targets, &ev);
+                    }
+                }
+            }
+
+            // `::label::` goto label -> lexer merges following statement/return into label x-event
+            if code.starts_with("::") && code.ends_with("::") && code.len() > 4 {
+                let lbl = code[2..code.len() - 2].trim();
+                let mut m_toks: Vec<String> = vec!["0".to_string()];
+                if !lbl.is_empty() {
+                    let mut lr = r#"["n","#.to_string();
+                    push_string(&mut lr, &format!("{lbl}.return"));
+                    lr.push(']');
+                    m_toks.push(lr);
+                }
+                let mut seen_l: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut cur_l = ln;
+                let end_l = (ln + 30).min(n_lines);
+                while cur_l <= end_l {
+                    for t in &per_line_tokens[cur_l] {
+                        if t == "0" || t.starts_with(r#"["c","#) || seen_l.insert(t.clone()) {
+                            m_toks.push(t.clone());
+                        }
+                    }
+                    cur_l += 1;
+                }
+                let mut ev = format!(r#"["x",{ln32},["m",["#);
+                for (ti, tok) in m_toks.iter().enumerate() {
+                    if ti > 0 { ev.push(','); }
+                    ev.push_str(tok);
+                }
+                ev.push_str(r#",["n","end"]]],0]"#);
+                push_ev_to_targets(&mut extra_events, targets, &ev);
+            }
+
+            // Assignment `lhs = rhs`
+            if let Some(eq_pos) = find_assign_eq(code) {
+                let mut lhs_raw = code[..eq_pos].trim();
+                for sep in [" then ", " do ", " else ", ";"] {
+                    if let Some(p) = lhs_raw.rfind(sep) {
+                        lhs_raw = lhs_raw[p + sep.len()..].trim();
+                    }
+                }
+                let lhs_clean = lhs_raw.strip_prefix("local ").map(|x| x.trim()).unwrap_or(lhs_raw);
+                let assign_targets: Vec<String> = lhs_clean
+                    .split(',')
+                    .map(|t| {
+                        let mut cleaned = String::new();
+                        let mut depth = 0i32;
+                        for ch in t.trim().chars() {
+                            if ch == '[' { depth += 1; }
+                            else if ch == ']' { if depth > 0 { depth -= 1; } }
+                            else if depth == 0 { cleaned.push(ch); }
+                        }
+                        cleaned.trim().to_string()
+                    })
+                    .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
+                    .collect();
+                if assign_targets.len() == 1 {
+                    for (cpath, _) in &per_line_calls[ln] {
+                        let base = cpath.rsplit('.').next().unwrap_or(cpath);
+                        if base.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {
+                            let pair = (assign_targets[0].clone(), base.to_string());
+                            if !existing_vars.contains(&pair) {
+                                existing_vars.insert(pair.clone());
+                                self.facts.vars.push(pair);
+                            }
+                        }
+                    }
+                }
+                if !assign_targets.is_empty() {
+                    let mut val_items = gather_multiline(ln);
+                    val_items.push("[\"n\",\"end\"]".to_string());
+                    let val = format!("[\"m\",[{}]]", val_items.join(","));
+                    let mut t_json = "[".to_string();
+                    for (ti, t) in assign_targets.iter().enumerate() {
+                        if ti > 0 { t_json.push(','); }
+                        push_string(&mut t_json, t);
+                    }
+                    t_json.push(']');
+                    let ev = format!("[\"a\",{ln32},{t_json},{val},0]");
+                    push_ev_to_targets(&mut extra_events, targets, &ev);
+                }
+            }
+
+            // Return event
+            if code == "return" || code.starts_with("return ") || code.starts_with("return\t") || code.contains(" return ") || code.ends_with(" return") {
+                let mut val_items = gather_multiline(ln);
+                val_items.push("[\"n\",\"end\"]".to_string());
+                let val = format!("[\"m\",[{}]]", val_items.join(","));
+                let ev = format!("[\"r\",{ln32},{val}]");
+                push_ev_to_targets(&mut extra_events, targets, &ev);
+                if ln + 15 >= n_lines {
+                    let all_col0: Vec<usize> = syms_by_start.iter().filter(|x| x.2).map(|x| x.1).collect();
+                    push_ev_to_targets(&mut extra_events, &all_col0, &ev);
+                }
+            }
+
+            // General `x` event on the line (using gather_multiline when unclosed paren/brace or line_needs_cont)
+            if !per_line_tokens[ln].is_empty() {
+                let mut val_items = if per_line_brace_delta[ln] > 0 || per_line_paren_delta[ln] > 0 || line_needs_cont(code) {
+                    gather_multiline(ln)
+                } else {
+                    let mut v = vec!["0".to_string()];
+                    v.extend(per_line_tokens[ln].iter().cloned());
+                    v
+                };
+                val_items.push("[\"n\",\"end\"]".to_string());
+                let val = format!("[\"m\",[{}]]", val_items.join(","));
+                let ev = format!("[\"x\",{ln32},{val}]");
+                push_ev_to_targets(&mut extra_events, targets, &ev);
+            }
+        }
+
+        // Append extra_events into each symbol's comma-separated events string (no outer brackets)
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            if evs.is_empty() {
+                continue;
+            }
+            let sym = &mut self.facts.symbols[si];
+            if !sym.events.is_empty() {
+                sym.events.push(',');
+            }
+            sym.events.push_str(&evs.join(","));
+        }
+    }
+
+    pub(crate) fn augment_lua_r34(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let is_lua_kw = |w: &str| -> bool {
+            matches!(
+                w,
+                "and" | "break" | "do" | "else" | "elseif" | "end" | "for"
+                    | "function" | "goto" | "if" | "in" | "local" | "not" | "or"
+                    | "repeat" | "return" | "then" | "until" | "while" | "global"
+            )
+        };
+        let strip_lua_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+                    return s[..i].to_string();
+                }
+                if b[i] == b'\\' && (in_sq || in_dq) {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; }
+                else if b[i] == b'"' && !in_sq { in_dq = !in_dq; }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_lua_names = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+                    break;
+                }
+                if b[i] == b'\\' && (in_sq || in_dq) {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                        if b[i] == b'.' && i + 1 < b.len() && b[i + 1] == b'.' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let tok = s[st..i].trim_end_matches('.');
+                    if !tok.is_empty() && !is_lua_kw(tok) {
+                        out.push(tok.to_string());
+                        if let Some(dot) = tok.find('.') {
+                            let head = &tok[..dot];
+                            if !head.is_empty() && !is_lua_kw(head) {
+                                out.push(head.to_string());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            out
