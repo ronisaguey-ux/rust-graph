@@ -159,7 +159,9 @@ rust_graph_deep::grammar! { ELIXIR {
         left "*" | "/" => arithmetic,
         prefix "!" | "not" | "-" | "+" => unary,
         postfix call_arguments => call,
-        postfix "." NAME => member,
+        // `Calendar.ISO`, `Date.Range.t()`: a member is a function (`map`) or
+        // an alias segment (`Enum`), and Elixir spells both after the dot.
+        postfix "." (NAME | VARIABLE) => member,
     },
 
     call_arguments: "(" [(argument %? ",")] ")",
