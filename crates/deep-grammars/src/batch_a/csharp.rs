@@ -614,6 +614,9 @@ rust_graph_deep::grammar! { CSHARP {
         postfix "?." _name => conditional_member_access,
         postfix "?." arguments => conditional_invocation,
         postfix "." _name => member_access,
+        // `global::System.Math.Max(1, 2)`: the alias qualifier is a name
+        // separator in expressions too, not only in types and attributes.
+        postfix "::" _name => alias_qualified_expression,
         postfix "." type_arguments _name => member_access,
         postfix subscript => element_access,
         postfix "!" => null_forgiving,
@@ -1233,6 +1236,8 @@ mod tests {
         // the class header below it.
         assert!(fixtures::clean(&CSHARP, "namespace N { [global::System.Serializable()] class C : global::System.Data.DataSet { } }"));
         assert!(fixtures::clean(&CSHARP, "namespace N { class C { [return: global::System.Diagnostics.CodeAnalysis.NotNull] int F() => 1; } }"));
+        // ... and in an expression, where `global` was a name and `::` ended it.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var g = global::System.Math.Max(1, 2); } }"));
     }
 
     #[test]
