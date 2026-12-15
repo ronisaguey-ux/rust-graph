@@ -2023,6 +2023,28 @@ impl<'a> Walker<'a> {
                     _ => format!("[\"m\",[{}]]", parts.join(",")),
                 })
             }
+            // A `when` and its parts are one value to the lexer: the subject,
+            // the conditions and the branch bodies are the names and calls the
+            // record carries, so every non-layout child is merged.
+            "when_statement" | "when_subject" | "when_body" | "when_entry" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| {
+                        !self.is_layout(child)
+                            && !matches!(
+                                self.kind(child),
+                                "when" | "(" | ")" | "val" | "var" | "=" | "{" | "}" | ";" | "LINE_END"
+                                    | "else" | "in" | "!in" | "is" | "!is" | "->" | ","
+                            )
+                    })
+                    .collect();
+                Some(match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                })
+            }
             _ => None,
         }
     }
