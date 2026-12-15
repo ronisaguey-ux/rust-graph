@@ -2238,3 +2238,181 @@ impl<'a> Walker<'a> {
                                 let key = if owner.is_empty() { sname.clone() } else { format!("{owner}.{sname}") };
                                 self.facts.symbols.push(Symbol { key, name: sname, owner, kind: 2, line: lno, end_line: lno, ..Symbol::default() });
                             }
+                        }
+                    }
+                }
+            }
+
+            // 7. Swift optional-chaining assignment `a?.prop = val` -> emit `event a` on `prop`.
+            if let Some(qp) = trimmed_code.windows(2).position(|w| w == b"?.") {
+                let mut p0 = qp + 2;
+                let mut p1 = p0;
+                while p1 < trimmed_code.len() && (trimmed_code[p1].is_ascii_alphanumeric() || trimmed_code[p1] == b'_') { p1 += 1; }
+                if p1 > p0 {
+                    let mut eq = p1;
+                    while eq < trimmed_code.len() && matches!(trimmed_code[eq], b' ' | b'\t') { eq += 1; }
+                    if eq < trimmed_code.len() && trimmed_code[eq] == b'=' && (eq + 1 >= trimmed_code.len() || !matches!(trimmed_code[eq + 1], b'=' | b'>')) {
+                        let prop = String::from_utf8_lossy(&trimmed_code[p0..p1]).to_string();
+                        let ev = format!("[\"a\",{lno},[\"{prop}\"],0,0]");
+                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                            if !sym.events.is_empty() { sym.events.push(','); }
+                            sym.events.push_str(&ev);
+                        }
+                    }
+                }
+            }
+
+            if li < n && src[li] == b'\n' {
+                li += 1;
+                lno += 1;
+            }
+        }
+    }
+
+    pub(crate) fn augment_swift_r43(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let strip_sw_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_sw_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && in_dq { i += 2; continue; }
+                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+                if !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let patch_or_emit_ev = |events: &mut String, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
+            if idents.is_empty() { return; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in idents {
+                if seen.insert(id.as_str()) {
+                    parts.push(format!("[\"n\",\"{id}\"]"));
+                }
+            }
+            let val_s = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                format!("[\"m\",[{}]]", parts.join(","))
+            };
+            // Always emit in native array format: ["a",lno,[targets],val,0] or ["x"/"r",lno,val]
+            let ev = if kind == "a" {
+                let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
+                format!("[\"a\",{lno},[{}],{val_s},0]", t_json.join(","))
+            } else {
+                format!("[\"{kind}\",{lno},{val_s}]")
+            };
+            // Also upgrade any existing ["a",lno,[...],0,0] or ["x",lno,0] in-place if present
+            let zero_a = format!("[\"a\",{lno},");
+            if kind == "a" {
+                if let Some(st) = events.find(&zero_a) {
+                    if let Some(rb) = events[st..].find("],0,0]") {
+                        let end = st + rb + 6;
+                        let prefix = &events[st..st + rb + 2]; // ["a",lno,[...],
+                        let repl = format!("{prefix}{val_s},0]");
+                        events.replace_range(st..end, &repl);
+                        return;
+                    }
+                }
+            } else {
+                let zero_xr = format!("[\"{kind}\",{lno},0]");
+                if let Some(st) = events.find(&zero_xr) {
+                    events.replace_range(st..st + zero_xr.len(), &ev);
+                    return;
+                }
+            }
+            if !events.is_empty() { events.push(','); }
+            events.push_str(&ev);
+        };
+        let _ = (&extract_sw_idents, &patch_or_emit_ev, &strip_sw_comment, &find_owner, &lines_v);
+
+        // A13: let/var x = Type(...) into facts.vars
+        for raw_line in &lines_v {
+            let clean = strip_sw_comment(raw_line);
+            let tr = clean.trim();
+            let rest = tr.strip_prefix("let ").or_else(|| tr.strip_prefix("var "));
+            if let Some(r) = rest {
+                if let Some(eq) = r.find(" = ") {
+                    let lhs = r[..eq].split(':').next().unwrap_or("").trim();
+                    let rhs = r[eq + 3..].trim().trim_start_matches("try ").trim_start_matches("await ");
+                    if let Some(lp) = rhs.find('(') {
+                        let ty = rhs[..lp].trim();
+                        if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            && !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase()
+                            && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            if !self.facts.vars.iter().any(|(a, b)| a == lhs && b == &*ty) {
+                                self.facts.vars.push((lhs.to_string(), ty.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A15: rethrows -> T { / throws -> Type? {
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_sw_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("rethrows -> ") {
+                let ret = rest.trim_end_matches('{').trim().trim_end_matches('?');
+                if !ret.is_empty() {
+                    patch_or_emit_ev(&mut self.facts.symbols[0].events, "x", lno, &[], &[format!("rethrows.{ret}"), ret.to_string()]);
+                }
+            } else if let Some(rest) = tr.strip_prefix("throws -> ") {
+                let ret = rest.trim_end_matches('{').trim().trim_end_matches('?');
+                if !ret.is_empty() {
+                    patch_or_emit_ev(&mut self.facts.symbols[0].events, "x", lno, &[], &[ret.to_string()]);
+                }
+            }
+        }
+
+        // A16: ? .ident ternary enum-case
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_sw_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("? .") {
+                let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !id.is_empty() {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &[id]);
+                }
+            }
+        }
+    }
+}
