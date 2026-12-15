@@ -11068,16 +11068,6 @@ fn dotted_piece(text: &str) -> bool {
                     self.merge_form(&items)
                 }
             }
-            // `reportConnectFailure { … }`: Scala's argument block is a call to
-            // the name before the brace, and the lexer files the line as that
-            // name. The default arm read the node as nothing, so the event was
-            // lost; the block's own statements are read by the walk.
-            "block_argument" if self.language.name == "scala" => {
-                match self.children(id).into_iter().find(|&child| !self.is_layout(child)) {
-                    Some(callee) => self.form(callee),
-                    None => "0".to_string(),
-                }
-            }
             // `ResettableValue<(Int, Int) -> Bool>`: a tuple type in a type
             // list is its element types, which the lexer reads as a tuple. The
             // generic arm below read the node as nothing, so `Int, Int` were
