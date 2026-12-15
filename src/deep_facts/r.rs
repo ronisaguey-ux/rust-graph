@@ -193,7 +193,40 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let args_s = if kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]" } else { "[0]" };
+                        // The arguments the call reads stay inside the call: the
+                        // lexer writes `as.matrix(x)` as `c(0;[n:x])`, and the guard
+                        // compares a lexer call against the atoms inside the CST's
+                        // calls. Bare placeholders there dropped every argument name
+                        // the surrounding merge carried beside it.
+                        let mut args: Vec<String> = Vec::new();
+                        if kf + 1 < cb.len() && cb[kf + 1] != b')' {
+                            args.push("0".to_string());
+                            let mut ai = kf + 1;
+                            let mut depth = 0i32;
+                            while ai < cb.len() {
+                                let b = cb[ai];
+                                if matches!(b, b'(' | b'[' | b'{') { depth += 1; ai += 1; continue; }
+                                if matches!(b, b')' | b']' | b'}') {
+                                    if depth == 0 { break; }
+                                    depth -= 1; ai += 1; continue;
+                                }
+                                if is_id_start(b) {
+                                    let st = ai;
+                                    ai += 1;
+                                    while ai < cb.len() && is_id_cont(cb[ai]) { ai += 1; }
+                                    let id = &code[st..ai];
+                                    if !matches!(id, "function" | "if" | "else" | "for" | "while" | "repeat" | "in") {
+                                        let mut a = r#"["n","#.to_string();
+                                        push_string(&mut a, &id.replace('$', ".").replace("::", "."));
+                                        a.push(']');
+                                        args.push(a);
+                                    }
+                                    continue;
+                                }
+                                ai += 1;
+                            }
+                        }
+                        let args_s = format!("[{}]", args.join(","));
                         toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
                     }
                     let mut n_out = r#"["n","#.to_string();
