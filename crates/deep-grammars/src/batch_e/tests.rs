@@ -37,6 +37,7 @@ const OCAML_VALID: &[(&str, &str)] = &[
 ];
 
 const D_VALID: &[(&str, &str)] = &[
+    ("attributes.d", "module_declaration import_declaration aggregate_definition function_definition"),
     ("build.d", "module_declaration import_declaration import_declaration import_declaration enum_definition aggregate_definition function_definition function_definition"),
     ("scanner.d", "module_declaration import_declaration import_declaration alias_declaration enum_definition template_definition aggregate_definition function_definition function_definition"),
     ("server.d", "module_declaration import_declaration aggregate_definition function_definition"),
