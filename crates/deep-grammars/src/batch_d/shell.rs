@@ -242,7 +242,9 @@ rust_graph_deep::grammar! { SHELL {
         | process_substitution
         | arithmetic,
 
-    function_definition: "function" _name [empty_parens] _terminator* _compound,
+    /// `function f() { … }`: the one-pass reader writes `f` as FUNCTION_NAME
+    /// when the parens follow it, so the name after `function` is either token.
+    function_definition: "function" (_name | FUNCTION_NAME) [empty_parens] _terminator* _compound,
     paren_function: FUNCTION_NAME empty_parens _terminator* _compound,
     empty_parens: "(" ")",
 
