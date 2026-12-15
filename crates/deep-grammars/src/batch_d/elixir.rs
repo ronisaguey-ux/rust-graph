@@ -117,6 +117,8 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_RESCUE = "rescue",
         KW_CATCH = "catch",
         KW_AFTER = "after",
+        KW_FOR = "for",
+        KW_RECEIVE = "receive",
     }
 
     program: _statement*,
@@ -219,6 +221,8 @@ rust_graph_deep::grammar! { ELIXIR {
         | case_expression
         | cond_expression
         | try_expression
+        | for_expression
+        | receive_expression
         | fn_literal
         | attribute,
 
@@ -231,6 +235,9 @@ rust_graph_deep::grammar! { ELIXIR {
     fn_literal: "fn" fn_clause+ "end",
     /// `try do ... rescue e -> ... after ... end`: the clause bodies read as statements.
     try_expression: "try" "do" body ("rescue" body | "catch" body | "after" body | "else" body)* "end",
+    /// `for x <- xs, into: %{}, do: x`: generators and keyword options, then an optional block.
+    for_expression: "for" _expression ("," (_expression | keyword_argument))* ["do" body "end"],
+    receive_expression: "receive" "do" case_clause* ("after" case_clause+ "end" | "end"),
     // `fn -> x end`: a clause may have no head at all.
     fn_clause: [_expression@match ("," _expression@match)*] "->" _expression,
 
@@ -408,6 +415,8 @@ fn keyword(text: &[u8]) -> Kind {
         b"rescue" => KW_RESCUE,
         b"catch" => KW_CATCH,
         b"after" => KW_AFTER,
+        b"for" => KW_FOR,
+        b"receive" => KW_RECEIVE,
         _ => NAME,
     }
 }
