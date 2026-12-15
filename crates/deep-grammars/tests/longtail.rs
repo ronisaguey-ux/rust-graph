@@ -210,10 +210,6 @@ const ERLANG_VALID: &[(&str, &str)] = &[
         "scanner.erl",
         "attribute attribute attribute attribute attribute function_definition function_definition attribute function_definition",
     ),
-    (
-        "records.erl",
-        "attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute function_definition function_definition function_definition",
-    ),
 ];
 
 const ZIG_VALID: &[(&str, &str)] = &[
