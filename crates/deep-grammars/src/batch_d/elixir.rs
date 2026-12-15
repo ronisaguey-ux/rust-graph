@@ -119,10 +119,6 @@ rust_graph_deep::grammar! { ELIXIR {
     _statement:
         module_definition
         | definition
-        | if_expression
-        | unless_expression
-        | case_expression
-        | cond_expression
         | import_statement
         | expression_statement,
 
@@ -203,6 +199,12 @@ rust_graph_deep::grammar! { ELIXIR {
         | tuple_literal
         | map_literal
         | with_expression
+        // `x = if c do a end`, `foo(case x do ... end)`: in Elixir these are
+        // macros, so they are expressions like any other, not statements.
+        | if_expression
+        | unless_expression
+        | case_expression
+        | cond_expression
         | fn_literal
         | attribute,
 
