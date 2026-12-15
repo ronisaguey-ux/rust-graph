@@ -4096,6 +4096,20 @@ impl<'a> Parser<'a> {
 
     fn end_family_statement(&mut self, stmt: &[Token]) {
         let Some(word) = self.head_word(stmt) else {
+            // A Lua header continued onto the next line can begin with a group
+            // and end with the `end` that closes a block opened above it:
+            // `if (imark == "I" and (m == 1 or m == 2)) or` / `(m == nil and
+            // (vsreg or vreg)) then waction("MARK") end`. The continuation line
+            // has no head word, so the closer was read as a plain value and the
+            // `if` stayed open; the function's own `end` then closed it and the
+            // function frame leaked to EOF (dasm_x86.lua wputmrmsib, 143 loss
+            // rows). Lua only: the closer branch below also serves Ruby, but no
+            // Ruby measurement covers this path.
+            if self.lang.tag == "LUA" && self.trailing_closer(stmt) {
+                self.simple_statement(&stmt[..stmt.len() - 1]);
+                self.close_end_block();
+                return;
+            }
             self.simple_statement(stmt);
             return;
         };
@@ -8006,6 +8020,25 @@ mod brace_context_tests {
         assert_eq!(g.end_line, 7, "g stayed open: {:?}", g);
         assert!(!f.events.contains("\"end\""), "f leaked end: {}", f.events);
         assert!(!g.events.contains("\"end\""), "g leaked end: {}", g.events);
+    }
+
+    #[test]
+    fn lua_group_led_continuation_with_trailing_end_closes_control_frame() {
+        let lua_src = b"local function f(imark, m, vsreg, vreg)
+  if (imark == \"I\" and (m == 1 or m == 2)) or
+     (m == nil and (vsreg or vreg)) then waction(\"MARK\") end
+end
+local function after()
+  return 1
+end
+";
+        let lua_lang = crate::langs::by_content("lua", lua_src).unwrap();
+        let lua_facts = parse(lua_src, lua_lang);
+        let f = lua_facts.symbols.iter().find(|s| s.name == "f").expect("f");
+        let after = lua_facts.symbols.iter().find(|s| s.name == "after").expect("after");
+        assert_eq!(f.end_line, 4, "f stayed open: {:?}", f);
+        assert_eq!(after.end_line, 7, "after stayed open: {:?}", after);
+        assert!(!f.events.contains("\"end\""), "f leaked end: {}", f.events);
     }
 
     #[test]
