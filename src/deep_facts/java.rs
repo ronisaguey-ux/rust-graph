@@ -49,7 +49,7 @@ impl<'a> Walker<'a> {
         // The header line: the keyword after the modifiers where a language
         // writes attributes on their own line, the declaration's own line
         // everywhere else.
-        let line = self.header_keyword_line(id);
+        let line = self.line(id);
         if !value.is_empty() {
             self.lexer_event(b'x', line, &[], &value, false);
         }
@@ -170,7 +170,7 @@ impl<'a> Walker<'a> {
             1 => parts.pop().unwrap_or_default(),
             _ => format!("[\"m\",[{}]]", parts.join(",")),
         };
-        let line = self.header_keyword_line(id);
+        let line = self.line(id);
         self.lexer_event(b'x', line, &[], &value, false);
     }
 
