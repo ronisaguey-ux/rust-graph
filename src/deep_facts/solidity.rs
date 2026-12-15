@@ -638,3 +638,6 @@ impl<'a> Walker<'a> {
             if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
             sym.events = prefix;
         }
+        // end augment_solidity_r52
+    }
+}
