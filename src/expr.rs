@@ -3364,7 +3364,9 @@ impl Emit<'_> {
                 // Lua has no `::` scope operator: `::name::` is a goto label,
                 // and chaining through it glued the next statement's call onto
                 // the label's name (`err::post_rpc_event(...)`).
-                || (self.is_op(0, b"::") && !matches!(self.lang.tag, "SH" | "LUA"))
+                // Erlang's `::` is a type annotation (`Handle :: select_handle()`),
+                // never a member separator: read as one it named `Handle.select_handle`.
+                || (self.is_op(0, b"::") && !matches!(self.lang.tag, "SH" | "LUA" | "ERL"))
                 || self.is_op(0, b"?.")
                 || (self.is_op(0, b":") && self.op_byte(2) == b'(' && self.lang.tag == "LUA");
             if separator {
