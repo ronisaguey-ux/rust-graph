@@ -638,3 +638,86 @@ impl<'a> Walker<'a> {
                         else if eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
                     }
                     end += 1;
+                }
+                if end > pos && depth == 0 {
+                    sym.events.replace_range(pos..end, &new_ev);
+                    return;
+                }
+            }
+            if !sym.events.is_empty() {
+                sym.events.push(',');
+            }
+            sym.events.push_str(&new_ev);
+        };
+
+        // A4: Pascal `const` section header followed by blank/comment line then `NAME = VAL;`
+        {
+            for (idx, raw) in lines_v.iter().enumerate() {
+                let lno = (idx + 1) as u32;
+                let tr = raw.trim();
+                if !tr.eq_ignore_ascii_case("const") { continue; }
+                let mut j = idx + 1;
+                while j < lines_v.len() && j <= idx + 6 {
+                    let nt = lines_v[j].trim();
+                    if nt.is_empty() || nt.starts_with("//") || nt.starts_with('{') || nt.starts_with("(*") {
+                        j += 1;
+                        continue;
+                    }
+                    if let Some(eq) = nt.find('=') {
+                        if !nt[..eq].contains(':') {
+                            let lhs = nt[..eq].trim().to_ascii_lowercase();
+                            let rhs = nt[eq + 1..].trim().trim_end_matches(';').trim();
+                            if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                let val_json = if let Some(hex) = rhs.strip_prefix('$') {
+                                    let h: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_lowercase();
+                                    if h.chars().any(|c| c.is_ascii_alphabetic()) {
+                                        format!("[\"n\",\"{}\"]", h)
+                                    } else {
+                                        "0".to_string()
+                                    }
+                                } else {
+                                    let ids = extract_idents(rhs);
+                                    make_val_json(&ids)
+                                };
+                                patch_or_emit_ev(&mut self.facts.symbols, 0, "a", lno, &[lhs], &val_json);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // A5: Pascal dotted calls Obj.Method(...) on if/assignment lines
+        {
+            for (idx, raw) in lines_v.iter().enumerate() {
+                let lno = (idx + 1) as u32;
+                let tr = raw.trim();
+                if tr.starts_with("//") || tr.starts_with('{') || tr.starts_with("(*") || !tr.contains('.') || !tr.contains('(') { continue; }
+                let b = tr.as_bytes();
+                let mut k = 0;
+                let mut in_sq = false;
+                while k < b.len() {
+                    if b[k] == b'\'' { in_sq = !in_sq; k += 1; continue; }
+                    if !in_sq && (b[k].is_ascii_alphabetic() || b[k] == b'_') {
+                        let st = k;
+                        while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_' || b[k] == b'.') { k += 1; }
+                        if k < b.len() && b[k] == b'(' {
+                            let path = tr[st..k].trim_matches('.').to_ascii_lowercase();
+                            if path.contains('.') && !path.starts_with("inherited") {
+                                let owner_idx = find_owner(&self.facts.symbols, lno);
+                                if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                    if !sym.calls.iter().any(|c| c.line == lno && c.path == path) {
+                                        sym.calls.push(Call { path, line: lno });
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    k += 1;
+                }
+            }
+        }
+    }
+}
