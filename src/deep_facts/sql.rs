@@ -159,7 +159,56 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let args_s = if kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]" } else { "[0]" };
+                        // Argument names, not a bare placeholder: the guard scopes a
+                        // lexer call to the CST's call atoms, so `["c",0,0,[0]]` drops
+                        // every name the call read and the statement falls back
+                        // (jsonb.sql `explain (costs off)` lost `costs` and `off`).
+                        let args_s = if kf < cb.len() && cb[kf] == b'(' {
+                            let mut depth = 0i32;
+                            let mut k = kf;
+                            let mut quote: Option<u8> = None;
+                            let mut names: Vec<&str> = Vec::new();
+                            while k < cb.len() {
+                                let b = cb[k];
+                                if let Some(q) = quote {
+                                    if b == b'\\' { k += 2; continue; }
+                                    if b == q { quote = None; }
+                                    k += 1;
+                                    continue;
+                                }
+                                match b {
+                                    b'\'' | b'"' => quote = Some(b),
+                                    b'(' | b'[' | b'{' => depth += 1,
+                                    b')' | b']' | b'}' => {
+                                        depth -= 1;
+                                        if depth == 0 { break; }
+                                    }
+                                    _ if depth > 0 && is_id_start(b) => {
+                                        let s2 = k;
+                                        k += 1;
+                                        while k < cb.len() && (is_id_cont(cb[k]) || (cb[k] == b'.' && k + 1 < cb.len() && is_id_start(cb[k + 1]))) { k += 1; }
+                                        let n2 = &code[s2..k];
+                                        if !names.contains(&n2) { names.push(n2); }
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                            if names.is_empty() {
+                                if kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]".to_string() } else { "[0]".to_string() }
+                            } else {
+                                let mut out = String::from("[");
+                                for (ni, n2) in names.iter().enumerate() {
+                                    if ni > 0 { out.push(','); }
+                                    out.push_str(r#"["n","#);
+                                    push_string(&mut out, n2);
+                                    out.push(']');
+                                }
+                                out.push(']');
+                                out
+                            }
+                        } else { "[0]".to_string() };
                         toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
                     } else if kf < cb.len() && cb[kf] == b'=' && (kf + 1 >= cb.len() || cb[kf + 1] != b'=') {
                         let mut k_out = r#"["k","#.to_string();
@@ -614,5 +663,52 @@ impl<'a> Walker<'a> {
             sym.events = prefix;
         }
         // end augment_sql_r52
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deep_integration::{self, Lang};
+
+    /// The guard scopes a lexer call to the CST's call atoms, so a placeholder
+    /// call (`["c",0,0,[0]]`) used to drop every argument name: jsonb.sql's
+    /// `explain (costs off)` fell back on the missing `costs` and `off`.
+    #[test]
+    fn a_parenthesized_argument_stays_inside_a_call_atom() {
+        let source = "explain (costs off) select 1;\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::Sql).expect("a tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::Sql);
+        let events = &facts.symbols[0].events;
+        let mut carried = false;
+        let mut rest = events.as_str();
+        while let Some(pos) = rest.find(r#"["c","#) {
+            let atom_src = &rest[pos..];
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut end = atom_src.len();
+            for (k, ch) in atom_src.char_indices() {
+                if in_str {
+                    if ch == '"' { in_str = false; }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 { end = k + 1; break; }
+                    }
+                    _ => {}
+                }
+            }
+            let atom = &atom_src[..end];
+            if atom.contains(r#"["n","costs"]"#) && atom.contains(r#"["n","off"]"#) {
+                carried = true;
+                break;
+            }
+            rest = &atom_src[end..];
+        }
+        assert!(carried, "no call atom carries the arguments: {events}");
     }
 }
