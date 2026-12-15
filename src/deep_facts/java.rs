@@ -638,3 +638,323 @@ impl<'a> Walker<'a> {
                 && matches!(self.text_string(child).as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=")
         });
         let Some(at) = split else {
+            let value = self.decl_value(id);
+            let line = self.line(id);
+            self.lexer_event(b'x', line, &[], &value, false);
+            return if !value.is_empty() && value != "0" { vec![value] } else { Vec::new() };
+        };
+        let operator = self.text_string(children[at]);
+        let targets: Vec<String> = children[..at]
+            .iter()
+            .filter(|&&child| !self.is_layout(child))
+            .filter_map(|&child| self.decl_target(child))
+            .collect();
+        // `path = new UnixPath(rp);`: an assignment constructs a class for the
+        // name it writes exactly as a declaration does, and the one-pass reader
+        // records the binding there. Read only out of declarations, every
+        // reassignment in the corpus was a binding the CST did not have (java:
+        // 358 files, `var path = UnixPath`).
+        if let Some(class) = children[at + 1..].first().and_then(|&value| self.constructed_class(value)) {
+            if let Some(target) = targets.first() {
+                self.facts.vars.push((target.clone(), class));
+            }
+        }
+        let split = match &children[at + 1..] {
+            [node, ..] if children.len() == at + 2 => self.java_anonymous_split(*node),
+            _ => None,
+        };
+        let value = match &split {
+            Some((creation, _)) => creation.clone(),
+            None => self.decl_values(&children[at + 1..]),
+        };
+        let line = self.line(id);
+        self.lexer_event(b'a', line, &targets, &value, operator != "=");
+        if let Some((_, rest)) = split {
+            self.lexer_event(b'x', line, &[], &rest, false);
+        }
+        let mut out = Vec::new();
+        for target in &targets {
+            let mut n = "[\"n\",".to_string();
+            push_string(&mut n, target);
+            n.push(']');
+            out.push(n);
+        }
+        if !value.is_empty() && value != "0" {
+            out.push(value);
+        }
+        out
+    }
+
+    /// `target = params -> body`: one assignment whose value is the lambda.
+    pub(crate) fn java_lambda_assignment(&mut self, id: u32) {
+        let children = self.children(id);
+        let Some(assign) = children.iter().copied().find(|&child| self.kind(child) == "assignment_expression") else { return };
+        let assign_children = self.children(assign);
+        let Some(equal) = assign_children.iter().position(|&child| self.kind(child) == "=") else { return };
+        let Some(&lhs) = assign_children.first() else { return };
+        // `this.validator = …`: a field access is a target like any other path,
+        // and the one-pass reader spells it `self.validator`.
+        let targets: Vec<String> = self.decl_target(lhs).into_iter().collect();
+        if targets.is_empty() {
+            return;
+        }
+        let params = assign_children[equal + 1..]
+            .iter()
+            .copied()
+            .find(|&child| !self.is_layout(child))
+            .map(|child| {
+                let value = self.decl_value(child);
+                if value.is_empty() { "0".to_string() } else { value }
+            })
+            .unwrap_or_else(|| "0".to_string());
+        let body = children
+            .iter()
+            .position(|&child| self.kind(child) == "->")
+            .and_then(|at| children[at + 1..].iter().copied().find(|&child| !self.is_layout(child)))
+            .map(|child| {
+                let value = self.decl_value(child);
+                if value.is_empty() { "0".to_string() } else { value }
+            })
+            .unwrap_or_else(|| "0".to_string());
+        let value = format!("[\"m\",[{params},{body}]]");
+        let line = self.line(id);
+        self.lexer_event(b'a', line, &targets, &value, false);
+    }
+
+    /// `try (A a = f(); B b = g())`: one part per declaration piece in source
+    /// order — the type, the name, the initialiser's value — exactly as the
+    /// one-pass reader merges the header, and one `x` event on the header's
+    /// line. A bare `try (a)` states the name alone.
+    pub(crate) fn java_resource_specification(&mut self, id: u32) {
+        let mut parts = Vec::new();
+        for resource in self.children(id) {
+            if self.is_layout(resource) {
+                continue;
+            }
+            for piece in self.children(resource) {
+                if self.is_layout(piece) {
+                    continue;
+                }
+                let value = self.decl_value(piece);
+                if !value.is_empty() {
+                    parts.push(value);
+                }
+            }
+        }
+        let value = match parts.len() {
+            0 => return,
+            1 => parts.pop().unwrap_or_default(),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        };
+        let line = self.line(id);
+        self.lexer_event(b'x', line, &[], &value, false);
+    }
+
+    pub(crate) fn java_return(&mut self, id: u32) {
+        let children = self.children(id);
+        let rest: Vec<u32> = children.into_iter().skip(1).collect();
+        let value = self.decl_values(&rest);
+        let line = self.line(id);
+        self.lexer_event(b'r', line, &[], &value, false);
+    }
+
+    pub(crate) fn java_header(&mut self, id: u32) {
+        if self.kind(id) == "enhanced_for_statement" {
+            let children = self.children(id);
+            if let Some(colon) = children.iter().position(|&c| self.kind(c) == ":") {
+                if let Some(name) = children[..colon].iter().rev().find_map(|&c| self.leaf_name(c)) {
+                    let rhs = children[colon + 1..].iter().copied().find(|&c| !self.is_layout(c));
+                    let val = rhs.map(|c| self.form(c)).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".to_string());
+                    self.lexer_event(b'a', self.line(id), &[name], &val, false);
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        for child in self.children(id) {
+            if self.is_layout(child) {
+                continue;
+            }
+            let kind = self.kind(child);
+            if matches!(
+                kind,
+                "block" | "class_body" | "constructor_body" | "else_clause" | "catch_clause" | "finally_clause"
+                    | "resource_specification" | "switch_block"
+            ) {
+                continue;
+            }
+            // `if (c) return y;`, `while (p) break;`, `for (…) go(i);`: the
+            // body is a statement of its own — the lexer writes the header's
+            // value and the body's events as two things — and folded into the
+            // header's value it became one merge that put every body event on
+            // the header's line (return/throw/break and the merged `for` body,
+            // 1,376 losses with no event on a line both readers can mean).
+            // Only the statement kinds the walk never otherwise reads are read
+            // here: a nested `if`/`for`/`while` is a node of its own and
+            // `java_enter` reaches it, so reading it here would write its events
+            // twice.
+            if kind == "for_header" {
+                let fline = self.line(child);
+                let fchildren = self.children(child);
+                if let Some(semi) = fchildren.iter().position(|&n| self.kind(n) == ";") {
+                    // `for (Entry e = tab[i]; ...)` / `for (i = s.start; ...)`:
+                    // Java values live in `decl_value`/`java_assign`, not `form`,
+                    // which returned `0` for `field_access`, `method_invocation`,
+                    // and `array_access`. Walking the condition and update here
+                    // and continuing avoids evaluating init calls a second time.
+                    for &fc in &fchildren[..semi] {
+                        match self.kind(fc) {
+                            "variable_declarator" => {
+                                let dch = self.children(fc);
+                                if let Some(eq) = dch.iter().position(|&n| self.kind(n) == "=") {
+                                    if let Some(name) = dch[..eq].iter().rev().find_map(|&n| self.leaf_name(n)) {
+                                        let val = self.decl_values(&dch[eq + 1..]);
+                                        self.lexer_event(b'a', fline, &[name.clone()], &val, false);
+                                        let mut n = "[\"n\",".to_string();
+                                        push_string(&mut n, &name);
+                                        n.push(']');
+                                        parts.push(n);
+                                        if !val.is_empty() && val != "0" {
+                                            parts.push(val);
+                                        }
+                                    } else {
+                                        let value = self.decl_value(fc);
+                                        if !value.is_empty() && value != "0" {
+                                            parts.push(value);
+                                        }
+                                    }
+                                } else {
+                                    let value = self.decl_value(fc);
+                                    if !value.is_empty() && value != "0" {
+                                        parts.push(value);
+                                    }
+                                }
+                            }
+                            "assignment_expression" => parts.extend(self.java_assign(fc)),
+                            _ if !self.is_layout(fc) => {
+                                let value = self.decl_value(fc);
+                                if !value.is_empty() && value != "0" {
+                                    parts.push(value);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for &fc in &fchildren[semi + 1..] {
+                        if !self.is_layout(fc) {
+                            let value = self.decl_value(fc);
+                            if !value.is_empty() && value != "0" {
+                                parts.push(value);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if self.text(child).contains(&b':') {
+                    let non_layout: Vec<u32> = fchildren.into_iter().filter(|&n| !self.is_layout(n)).collect();
+                    if non_layout.len() >= 2 {
+                        let rhs = non_layout[non_layout.len() - 1];
+                        let target_node = non_layout[non_layout.len() - 2];
+                        if let Some(name) = self.leaf_name(target_node) {
+                            let val = {
+                                let f = self.form(rhs);
+                                if !f.is_empty() { f } else { "0".to_string() }
+                            };
+                            self.lexer_event(b'a', fline, &[name], &val, false);
+                        }
+                    }
+                }
+            }
+            if matches!(
+                kind,
+                "expression_statement"
+                    | "local_variable_declaration"
+                    | "field_declaration"
+                    | "constant_declaration"
+                    | "return_statement"
+                    | "throw_statement"
+                    | "assert_statement"
+                    | "break_statement"
+                    | "continue_statement"
+                    | "yield_statement"
+                    | "labeled_statement"
+                    | "synchronized_statement"
+                    | "try_statement"
+            ) {
+                self.java_statement(child);
+                continue;
+            }
+            let value = self.decl_value(child);
+            if !value.is_empty() && value != "0" {
+                parts.push(value);
+            }
+        }
+        let value = match parts.len() {
+            0 => String::new(),
+            1 => parts.pop().unwrap_or_default(),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        };
+        if !value.is_empty() {
+            let line = self.line(id);
+            self.lexer_event(b'x', line, &[], &value, false);
+        }
+        self.event("[\"b\"]");
+    }
+
+    pub(crate) fn java_case(&mut self, id: u32) {
+        self.event("[\"e\"]");
+        for child in self.children(id) {
+            self.java_statement(child);
+        }
+    }
+
+    /// `catch (InterruptedException e) { … }` read as a value (inside a
+    /// lambda's body, a field's initialiser): the one-pass reader has no
+    /// keyword table in value position, so the declaration is a call of the
+    /// keyword itself with the exception as its only argument, followed by the
+    /// block. The CST read the parameter list as a merge and wrote no call, so
+    /// every try/catch that a value carries was a call the record did not have
+    /// (30 rows of the java corpus, guava's SimpleTimeLimiter two of them).
+    pub(crate) fn java_catch_clause(&mut self, id: u32) -> String {
+        let mut parts = Vec::new();
+        for child in self.children(id) {
+            if self.is_layout(child) {
+                continue;
+            }
+            if self.kind(child) == "catch_formal_parameter" {
+                let value = self.decl_value(child);
+                if value.is_empty() || value == "0" {
+                    continue;
+                }
+                let line = self.line(id);
+                let index = self.push_call("catch".to_string(), line);
+                parts.push(format!("[\"c\",{index},0,[{value}]]"));
+                continue;
+            }
+            let value = self.decl_value(child);
+            if !value.is_empty() && value != "0" {
+                parts.push(value);
+            }
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        }
+    }
+
+    /// The Java CST nests one `import_declaration` per dotted segment, so
+    /// `import java.util.List;` reaches `java_import` once per prefix and files
+    /// carry both `java.util` and `java.util.List`. One statement is one
+    /// import: keep the longest module on each line and drop its prefixes.
+    /// Java spells the receiver `this.` where every other reader spells `self.`,
+    /// and two readers can file the same call. Normalise first, then keep the
+    /// first row for each (path, line) — one call is one row — and remap every
+    /// `["c", idx, ...]` reference in `symbol.events` so indices stay valid.
+    pub(crate) fn normalize_java_calls(&mut self) {
+        for symbol in self.facts.symbols.iter_mut() {
+            for call in symbol.calls.iter_mut() {
+                if let Some(rest) = call.path.strip_prefix("this.") {
+                    call.path = format!("self.{rest}");
+                }
+            }
+            let old_len = symbol.calls.len();
