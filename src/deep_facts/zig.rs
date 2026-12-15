@@ -638,3 +638,66 @@ impl<'a> Walker<'a> {
                         if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                             let vj = tok_range(idx, idx, sidx, 2);
                             let mut ev = format!(r#"["a",{ln32},["#);
+                            push_string(&mut ev, lhs);
+                            ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                            extra_ev[enc_si].push(ev);
+                        }
+                    }
+                }
+            }
+
+            // 5. Multi-line `\\` string literal assignment (http/test.zig)
+            if (tr.starts_with("const ") || tr.starts_with("var ")) && tr.ends_with(" =") && idx + 1 < n_lines && lines[idx + 1].trim().starts_with("\\\\") {
+                let rest = tr.trim_start_matches("const ").trim_start_matches("var ");
+                let lhs: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !lhs.is_empty() {
+                    let mut ev = format!(r#"["a",{ln32},["#);
+                    push_string(&mut ev, &lhs);
+                    ev.push_str(r#"],["m",[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],0]"#);
+                    extra_ev[top_si].push(ev);
+                }
+            }
+
+            // 6. `asm` comment `Shuffle(` (mips, mips64, mipsn32, or1k)
+            if tr.contains("Shuffle(") && existing_calls[enc_si].insert(("Shuffle".to_string(), ln32)) {
+                self.facts.symbols[enc_si].calls.push(Call { path: "Shuffle".to_string(), line: ln32 });
+            }
+
+            // 7. `defer recv.method(...)` / `try recv.method(...)` / `posix.fn(...)` / `break;` / `return asm`
+            if enc_si != top_si {
+                if let Some((kw, rest)) = tr.strip_prefix("defer ").map(|r| ("defer", r))
+                    .or_else(|| tr.strip_prefix("try ").map(|r| ("try", r)))
+                {
+                    if let Some(lp) = rest.find('(') {
+                        let callee = rest[..lp].trim();
+                        if let Some(dp) = callee.rfind('.') {
+                            let recv = &callee[..dp];
+                            let vj = tok_range(idx, idx, sidx, 1);
+                            let mut ev = format!(r#"["x",{ln32},["m",[["n","{kw}"],["c",{sidx},["n","#);
+                            push_string(&mut ev, recv);
+                            ev.push_str(&format!(r#"],[{vj}]]]]]"#));
+                            extra_ev[enc_si].push(ev);
+                        }
+                    }
+                } else if tr.starts_with("posix.") && tr.contains('(') {
+                    let vj = tok_range(idx, idx, sidx, 2);
+                    extra_ev[enc_si].push(format!(r#"["x",{ln32},["c",{sidx},["n","posix"],[{vj}]]]"#));
+                } else if tr == "break;" || tr.starts_with("break ") {
+                    extra_ev[enc_si].push(format!(r#"["x",{ln32},["n","break"]]"#));
+                } else if tr.starts_with("return asm") {
+                    let vj = tok_range(idx, (idx + 20).min(n_lines.saturating_sub(1)), sidx, 2);
+                    extra_ev[enc_si].push(format!(r#"["r",{ln32},{vj}]"#));
+                }
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
