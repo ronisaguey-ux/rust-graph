@@ -774,6 +774,26 @@ impl<'a> Walker<'a> {
         self.lexer_event(b'r', line, &[], &value, false);
     }
 
+    /// The assignment events inside a `for` header's condition. The one-pass
+    /// reader writes `(u = next()) != null` as an assignment event beside the
+    /// condition's value, and a condition read only as a value emitted none.
+    /// Only the wrappers a condition puts around it are descended: an
+    /// assignment inside a call's arguments is the keyword form there, not an
+    /// assignment event.
+    fn java_condition_events(&mut self, id: u32) {
+        match self.kind(id) {
+            "assignment_expression" => {
+                let _ = self.java_assign(id);
+            }
+            "parenthesized_expression" | "binary_expression" => {
+                for child in self.children(id) {
+                    self.java_condition_events(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn java_header(&mut self, id: u32) {
         if self.kind(id) == "enhanced_for_statement" {
             let children = self.children(id);
@@ -853,6 +873,22 @@ impl<'a> Walker<'a> {
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                    // `for (Object u; (u = next()) != null;)`: the condition's
+                    // assignment is a statement of its own to the one-pass
+                    // reader, and read only as a value it emitted no event
+                    // (ForkJoinPool.helpQuiesce, LinkedTransferQueue and
+                    // SynchronousQueue: 3 rows).
+                    if let Some(second) = fchildren
+                        .iter()
+                        .enumerate()
+                        .skip(semi + 1)
+                        .find(|(_, &n)| self.kind(n) == ";")
+                        .map(|(at, _)| at)
+                    {
+                        for &fc in &fchildren[semi + 1..second] {
+                            self.java_condition_events(fc);
                         }
                     }
                     for &fc in &fchildren[semi + 1..] {
