@@ -8318,3 +8318,323 @@ fn dotted_piece(text: &str) -> bool {
                                 | "char"
                                 | "decimal"
                                 | "double"
+                                | "float"
+                                | "int"
+                                | "uint"
+                                | "nint"
+                                | "nuint"
+                                | "long"
+                                | "ulong"
+                                | "short"
+                                | "ushort"
+                                | "object"
+                                | "string"
+                        )
+                    });
+                if is_predefined_cast {
+                    if let Some(args) = children
+                        .into_iter()
+                        .find(|&c| matches!(self.kind(c), "argument_list" | "arguments"))
+                    {
+                        return self.form(args);
+                    }
+                }
+            }
+            return self.call_form(id);
+        }
+        // `val on = false`: the lexer writes a boolean or `null` literal as the
+        // name it spells, and the tree keeps the word as its own leaf kind. Read
+        // through the default arm the value was the constant 0, so every
+        // property initialised to `false` disagreed with the lexer.
+        if self.is_kotlin() && matches!(kind, "true" | "false" | "null") {
+            let mut out = "[\"n\",".to_string();
+            push_string(&mut out, kind);
+            out.push(']');
+            return out;
+        }
+        // Python has no boolean keyword in this grammar, but the lexer reads
+        // `True`, `False` and `None` as names, so they are names here too.
+        if matches!(kind, "True" | "False" | "None") {
+            let text = self.text_string(id);
+            let mut out = "[\"n\",".to_string();
+            push_string(&mut out, &text);
+            out.push(']');
+            return out;
+        }
+        // Kotlin's and Scala's `true`, `false` and `null` are keyword leaves
+        // here, and the lexer reads each of them as a name: `channel = null`
+        // is `a:[n:channel,n:null]` there and formed as the constant 0 here,
+        // which lost every such assignment.
+        if (self.is_kotlin() || self.language.name == "scala" || self.facts.tag == "NIM") && matches!(kind, "true" | "false" | "null" | "nil") {
+            let text = self.text_string(id);
+            let mut out = "[\"n\",".to_string();
+            push_string(&mut out, &text);
+            out.push(']');
+            return out;
+        }
+        // `resiliencyChecks.creatingOutOfBoundsIndicesBehavior = .trap`: Swift's
+        // `.trap` is an implicit member, a bare name with no receiver. The lexer
+        // reads it as the name `n:trap`; read through the default arm it was the
+        // constant 0. A call on one (`.macOS("10")`) is a call_expression, so it
+        // never reaches this arm.
+        if self.language.name == "swift" && kind == "implicit_member_expression" {
+            let name = self.member_name(id);
+            if !name.is_empty() {
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, &name);
+                out.push(']');
+                return out;
+            }
+        }
+        if let Some(name) = self.soft_name(id) {
+            let mut out = "[\"n\",".to_string();
+            push_string(&mut out, &name);
+            out.push(']');
+            return out;
+        }
+        if matches!(self.facts.tag.as_str(), "NIM" | "SOL") && kind == "argument" {
+            let children = self.children(id);
+            let mut parts = Vec::new();
+            for &c in &children {
+                let ck = self.kind(c);
+                if self.is_layout(c) || ck == ":" || ck == "," {
+                    continue;
+                }
+                let f = self.form(c);
+                if !f.is_empty() && f != "0" {
+                    parts.push(f);
+                }
+            }
+            return match parts.len() {
+                0 => "0".to_string(),
+                1 => parts.remove(0),
+                _ => format!("[\"m\",[{}]]", parts.join(",")),
+            };
+        }
+        if self.facts.tag == "NIM" && kind == "unary_expression" {
+            let children = self.children(id);
+            if let Some(&op) = children.first() {
+                let op_txt = self.text_string(op);
+                if matches!(op_txt.as_str(), "addr" | "cast") {
+                    let line = self.line(op);
+                    let idx = self.push_call(op_txt, line);
+                    let mut args = Vec::new();
+                    for &c in children.iter().skip(1) {
+                        if self.is_layout(c) {
+                            continue;
+                        }
+                        if self.kind(c) == "parenthesized" {
+                            for inner in self.children(c) {
+                                if !self.is_layout(inner) && !matches!(self.kind(inner), "(" | ")" | ",") {
+                                    args.push(self.form(inner));
+                                }
+                            }
+                        } else {
+                            args.push(self.form(c));
+                        }
+                    }
+                    return format!("[\"c\",{idx},0,[{}]]", args.join(","));
+                }
+            }
+        }
+        if self.facts.tag == "DART" && matches!(kind, "await_expression" | "null_assertion") {
+            for c in self.children(id) {
+                let ck = self.kind(c);
+                if self.is_layout(c) || matches!(ck, "await" | "new" | "const" | "!") {
+                    continue;
+                }
+                let f = self.form(c);
+                if !f.is_empty() {
+                    return f;
+                }
+            }
+        }
+        if self.facts.tag == "DART" && kind == "list_literal" {
+            let mut items = Vec::new();
+            for c in self.children(id) {
+                let ck = self.kind(c);
+                if matches!(ck, "[" | "]" | ",") {
+                    continue;
+                }
+                if self.is_layout(c) && !matches!(ck, "string_literal" | "string" | "number" | "true" | "false" | "null") {
+                    continue;
+                }
+                let f = if matches!(ck, "true" | "false" | "null") {
+                    format!("[\"n\",\"{ck}\"]")
+                } else {
+                    self.form(c)
+                };
+                items.push(if f.is_empty() { "0".to_string() } else { f });
+            }
+            if items.is_empty() {
+                return "0".to_string();
+            }
+            return format!("[\"t\",[{}]]", items.join(","));
+        }
+        if self.facts.tag == "PHP" && kind == "variable_name" {
+            let nm = self.text_string(id).trim_start_matches('$').to_string();
+            if !nm.is_empty() {
+                let mut out = String::from("[\"n\",");
+                push_string(&mut out, &nm);
+                out.push(']');
+                return out;
+            }
+        }
+        // `array('remove_path' => $p, 'add_path' => 'x/')`: the one-pass lexer
+        // reads the keyword as a call named `array` whose arguments are the
+        // element values, keys dropped (`c(0;[n:p,0])`). Read through the
+        // default arm the whole expression was the constant 0, so every
+        // `$options = array(...)` disagreed with the lexer.
+        // `(int) ($argv[1] ?? 2048)`, `(string) $x`: a cast is one token to
+        // the grammar, and the one-pass lexer reads it as the parenthesised
+        // name `int`. Followed by a parenthesis that name is called
+        // (`.call`, callee `n:int`); followed by anything else the two sit
+        // side by side as a merge. Read through the default arm the type was
+        // dropped and the call never happened.
+        if self.facts.tag == "PHP" && kind == "cast_expression" {
+            let children = self.children(id);
+            if let (Some(&cast), Some(&operand)) = (children.first(), children.last()) {
+                if cast != operand {
+                    let ty = self.text_string(cast).trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace()).to_string();
+                    let mut callee = String::from("[\"n\",");
+                    push_string(&mut callee, &ty);
+                    callee.push(']');
+                    if self.kind(operand) == "parenthesized_expression" {
+                        let inner = self
+                            .children(operand)
+                            .into_iter()
+                            .find(|&c| !matches!(self.kind(c), "(" | ")") && !self.is_layout(c))
+                            .map(|c| self.form(c))
+                            .filter(|f| !f.is_empty())
+                            .unwrap_or_else(|| "0".to_string());
+                        let index = self.push_call(".call".to_string(), self.line(id));
+                        return format!("[\"c\",{index},{callee},[{inner}]]");
+                    }
+                    let value = self.form(operand);
+                    let value = if value.is_empty() { "0".to_string() } else { value };
+                    return format!("[\"m\",[{callee},{value}]]");
+                }
+            }
+        }
+        if self.facts.tag == "PHP" && matches!(kind, "string_literal" | "double_quoted_string") {
+            if let Some(out) = self.php_interpolated_form(id) {
+                return out;
+            }
+        }
+        // `isset($x['k'])`, `empty($y)`, `unset($a->b[$k])`: a language
+        // construct to the grammar, a call named after its keyword to the
+        // one-pass lexer. Read through the default arms they were a merge of
+        // the keyword and the argument's words, and the statement form had
+        // no value at all.
+        if self.facts.tag == "PHP" && matches!(kind, "isset_expression" | "empty_expression" | "unset_statement") {
+            let keyword = match kind {
+                "isset_expression" => "isset",
+                "empty_expression" => "empty",
+                _ => "unset",
+            };
+            let list = self.children(id).into_iter().find(|&c| self.kind(c).ends_with("_arguments"));
+            let mut items = Vec::new();
+            if let Some(list) = list {
+                self.delim_depth += 1;
+                for c in self.children(list) {
+                    if self.is_layout(c) || matches!(self.kind(c), "(" | ")" | ",") {
+                        continue;
+                    }
+                    let f = self.form(c);
+                    items.push(if f.is_empty() { "0".to_string() } else { f });
+                }
+                self.delim_depth -= 1;
+            }
+            let index = self.push_call(keyword.to_string(), self.line(id));
+            return format!("[\"c\",{index},0,[{}]]", items.join(","));
+        }
+        if self.facts.tag == "PHP" && kind == "array_expression" {
+            let mut items = Vec::new();
+            if let Some(list) = self.child_of_kind(id, "array_arguments") {
+                self.delim_depth += 1;
+                for c in self.children(list) {
+                    let ck = self.kind(c);
+                    if matches!(ck, "(" | ")" | ",") {
+                        continue;
+                    }
+                    // Literal leaves read as layout, but each is one value.
+                    let valued = |w: &Self, n: u32| {
+                        !w.is_layout(n) || matches!(w.kind(n), "string" | "encapsed_string" | "integer" | "float" | "true" | "false" | "null")
+                    };
+                    let value = if ck == "pair_element" {
+                        self.children(c).into_iter().rev().find(|&pc| self.kind(pc) != "=>" && valued(self, pc))
+                    } else {
+                        Some(c).filter(|&n| valued(self, n))
+                    };
+                    let Some(value) = value else { continue };
+                    let vk = self.kind(value);
+                    let f = if matches!(vk, "true" | "false" | "null") {
+                        format!("[\"n\",\"{vk}\"]")
+                    } else {
+                        self.form(value)
+                    };
+                    items.push(if f.is_empty() { "0".to_string() } else { f });
+                }
+                self.delim_depth -= 1;
+            }
+            let index = self.push_call("array".to_string(), self.line(id));
+            return format!("[\"c\",{index},0,[{}]]", items.join(","));
+        }
+        if self.facts.tag == "PHP" && kind == "array_literal" {
+            let mut items = Vec::new();
+            for c in self.children(id) {
+                let ck = self.kind(c);
+                if matches!(ck, "[" | "]" | ",") {
+                    continue;
+                }
+                if self.is_layout(c) && !matches!(ck, "string" | "encapsed_string" | "integer" | "float" | "true" | "false" | "null") {
+                    continue;
+                }
+                if ck == "pair_element" {
+                    for pc in self.children(c) {
+                        let pck = self.kind(pc);
+                        if pck == "=>" || (self.is_layout(pc) && !matches!(pck, "string" | "encapsed_string" | "integer" | "float" | "true" | "false" | "null")) {
+                            continue;
+                        }
+                        let f = if matches!(pck, "true" | "false" | "null") {
+                            format!("[\"n\",\"{pck}\"]")
+                        } else {
+                            self.form(pc)
+                        };
+                        items.push(if f.is_empty() { "0".to_string() } else { f });
+                    }
+                } else {
+                    let f = if matches!(ck, "true" | "false" | "null") {
+                        format!("[\"n\",\"{ck}\"]")
+                    } else {
+                        self.form(c)
+                    };
+                    items.push(if f.is_empty() { "0".to_string() } else { f });
+                }
+            }
+            if items.is_empty() {
+                return "0".to_string();
+            }
+            return format!("[\"t\",[{}]]", items.join(","));
+        }
+        if self.facts.tag == "PAS" && kind == "identifier" {
+            let nm = self.text_string(id).to_ascii_lowercase();
+            let mut out = String::from("[\"n\",");
+            push_string(&mut out, &nm);
+            out.push(']');
+            return out;
+        }
+        if self.facts.tag == "PAS" && kind == "member" {
+            let path = self.path_of(id).to_ascii_lowercase();
+            if !path.is_empty() && !path.starts_with('.') {
+                let mut out = String::from("[\"n\",");
+                push_string(&mut out, &path);
+                out.push(']');
+                return out;
+            }
+            if path.starts_with('.') {
+                let ch = self.children(id);
+                if let Some(&base) = ch.first() {
+                    let bf = self.form(base);
+                    let mname = self.member_name(id).to_ascii_lowercase();
+                    if !bf.is_empty() && bf != "0" && !mname.is_empty() {
