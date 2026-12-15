@@ -2878,3 +2878,323 @@ impl<'a> Walker<'a> {
         let targets = self.pattern_names(name_node);
         self.assignment_parts(targets, value, line, false);
     }
+
+    /// `a.lineStartAngle = function () { … }`: an assignment whose value is a
+    /// definition. The function node names itself from nothing — it is an
+    /// expression — so the target is the only place its name exists, exactly as
+    /// the `const f = () => {}` declarator above reads its own binding.
+    pub(crate) fn assignment_definition(&mut self, id: u32) {
+        let children = self.children(id);
+        let equal = children
+            .iter()
+            .position(|&child| matches!(self.kind(child), "=" | "??=" | "||=" | "&&="));
+        let Some(equal) = equal else { return };
+        let Some(&value) = children.get(equal + 1) else { return };
+        let mut def_node = value;
+        while matches!(
+            self.kind(def_node),
+            "as_expression" | "satisfies_expression" | "parenthesized_expression"
+        ) {
+            let Some(inner) = self.expression_child(def_node) else { break };
+            def_node = inner;
+        }
+        if !self.kinds.definitions.iter().any(|def| def.kind == self.kind(def_node)) {
+            return;
+        }
+        let Some(&target) = children.first() else { return };
+        // `t.g = function(){}, t.satisfies = function(e){}`: a property named
+        // with a keyword (`as`, `satisfies`) is a keyword leaf, not a
+        // `property_identifier`, so last_name skipped it and named the function
+        // `t`. The member's last child is the property as written.
+        let property = (self.kind(target) == "member_expression")
+            .then(|| self.children(target).last().copied())
+            .flatten()
+            .map(|prop| self.text_string(prop))
+            .filter(|text| {
+                text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+                    && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            });
+        let Some(name) = property.or_else(|| self.last_name(target)) else { return };
+        self.bound.push((def_node, name));
+    }
+
+    /// A class field: `#store = new Map()` writes on the enclosing symbol, the
+    /// way the lexer treats a statement in a class body.
+    pub(crate) fn field(&mut self, id: u32) {
+        let children = self.children(id);
+        // `static count = 0` has the modifier first: the name is the first child
+        // that is not layout, not the first child outright. A decorator is also
+        // not the name: `@dec\nfield: number = 1` opens with the decorator node,
+        // and reading it as the binder wrote `a dec` on the decorator's line
+        // while the member's own event vanished.
+        let Some(&name_node) = children.iter().find(|&&child| {
+            !self.is_layout(child)
+                && !matches!(
+                    self.kind(child),
+                    "decorator" | "decorator_call_expression" | "readonly" | "accessor"
+                )
+        }) else {
+            return
+        };
+        let Some(equal) = children.iter().position(|&child| self.kind(child) == "=") else { return };
+        let Some(&value) = children.get(equal + 1) else { return };
+        let targets = self.pattern_names(name_node);
+        if self.kinds.definitions.iter().any(|def| def.kind == self.kind(value)) {
+            if let Some(name) = targets.first() {
+                // A private field holding a function keeps its `#`: the CST's
+                // `private_property_identifier` node carries the bare name and
+                // pattern_names strips the marker, so `class A { #m = () => 1 }`
+                // opened the symbol `A.m` while the one-pass reader opened
+                // `A.#m`. Only the definition's name is marked: a plain private
+                // field writes its bare name on both sides.
+                let name = if self.kind(name_node) == "private_property_identifier" {
+                    format!("#{}", name)
+                } else {
+                    name.clone()
+                };
+                self.bound.push((value, name));
+            }
+            // A field whose value is a function *declares* it, and the
+            // one-pass reader writes a definition with no assignment beside it
+            // (`static create = <O …>( ): Z<O> => …` is `U.create` and no `a`
+            // event). Falling through wrote an assignment the source does not
+            // contain, and it was the only fact the two records disagreed on.
+            return;
+        }
+        // `#chains = { load: [{ fn: require('m').defaultLoad }] }`: a field
+        // initialised from a module binds it the way `const x = require('m')`
+        // does, and the one-pass reader files the import under the field's
+        // name, `#` included. Read as a plain assignment the module was never
+        // recorded, so node's esm/hooks.js lost its import.
+        if let Some(module) = self.require_module(value) {
+            if let Some(name) = targets.first() {
+                let alias = if self.kind(name_node) == "private_property_identifier" {
+                    format!("#{}", name)
+                } else {
+                    name.clone()
+                };
+                let line = self.line(id);
+                self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
+                return;
+            }
+        }
+        // `@serializeAsTexture()` / `@expandToProperty(..)` / `public accessor
+        // t: T = null;`: the node starts at its first decorator, and the
+        // member's own line is where the first non-decorator child sits. With
+        // two decorators the event was stamped two lines above the statement
+        // the lexer reads, past the guard's one-line window.
+        let line = children
+            .iter()
+            .find(|&&child| !self.is_layout(child) && !matches!(self.kind(child), "decorator" | "decorator_call_expression"))
+            .map(|&child| self.line(child))
+            .unwrap_or_else(|| self.line(id));
+        self.assignment_parts(targets, value, line, false);
+    }
+
+    /// A `for` header's initializer. The grammar wraps a non-declaration init in
+    /// an `expressions` node, so `for (i = length; …)` files its assignment one
+    /// level down where a statement reader never looks.
+    pub(crate) fn for_init(&mut self, id: u32) {
+        if self.is_layout(id) {
+            return;
+        }
+        match self.kind(id) {
+            "assignment" | "assignment_expression" => self.assignment(id, false),
+            "augmented_assignment" | "augmented_assignment_expression" | "compound_assignment_expr" => {
+                self.assignment(id, true)
+            }
+            // `for (a = 1, b = 2; …)`: one node holds both assignments.
+            "expressions" | "sequence_expression" | "expression_list" => {
+                for item in self.children(id) {
+                    self.for_init(item);
+                }
+            }
+            // `for (var a, b = 1; …)`: the header holds a declaration node the
+            // walk never visits as a statement, so every declarator's binding
+            // and value is read here, in source order, instead of as one
+            // expression form the lexer's assignment cannot pair with.
+            "variable_declaration" | "lexical_declaration" | "const_declaration" if self.is_js() => {
+                for item in self.children(id) {
+                    match self.kind(item) {
+                        "variable_declarator" => self.declarator_in(item, true),
+                        _ => {
+                            let _ = self.form(item);
+                        }
+                    }
+                }
+            }
+            "variable_declarator" if self.is_js() => self.declarator_in(id, true),
+            _ => {
+                let _ = self.form(id);
+            }
+        }
+    }
+
+    pub(crate) fn assignment(&mut self, id: u32, augmented: bool) {
+        self.assignment_at(id, augmented, self.line(id));
+    }
+
+    pub(crate) fn assignment_at(&mut self, id: u32, augmented: bool, line: u32) {
+        let children = self.children(id);
+        let Some(&first) = children.first() else { return };
+        let Some(&last) = children.last() else { return };
+        if first == last {
+            return;
+        }
+        // `expression_statement` dispatches `assignment_expression` here
+        // directly, bypassing the walk arm in `mod.rs`, so a statement-level
+        // lambda assignment (`_handler = x => ...;` or `cfg.P = x => ...;`)
+        // must also declare its function symbol here.
+        if !augmented && self.language.name == "csharp" {
+            self.cs_lambda_symbol(id);
+        }
+        if std::env::var("RG_ASSIGN_DEBUG").is_ok() {
+            let dump: Vec<String> = children.iter().map(|&c| format!("{}:{:?}", self.kind(c), self.text_string(c).chars().take(8).collect::<String>())).collect();
+            eprintln!("assign: {:?}", dump);
+        }
+        // The left-hand side can itself carry calls (e.g. `c[f() ? 0 : 1] = v`);
+        // `assignment_targets` only extracts the target name, so walk `first`
+        // as an expression to record those calls in source order.
+        let _ = self.form(first);
+        let targets = self.assignment_targets(first);
+        // `$cb = function ($x) use ($xs) { … }`, `$this->rc = function …`: the
+        // closure is a definition, and the one-pass lexer names it after the
+        // target's last segment and files its body there. A subscripted target
+        // (`$arr['k'] = function …`) names no symbol on either side, and a
+        // `static function` is a different node the lexer reads as a value.
+        if !augmented
+            && self.facts.tag == "PHP"
+            && self.kind(last) == "anonymous_function"
+            && matches!(
+                self.kind(first),
+                "variable_name" | "member_access_expression" | "scoped_property_access_expression"
+            )
+        {
+            if let [target] = targets.as_slice() {
+                // `self::$q` keeps the sigil on its last segment; the lexer's
+                // name never carries it.
+                let name = target.rsplit('.').next().unwrap_or(target).trim_start_matches('$').to_string();
+                if !name.is_empty() {
+                    self.bound.push((last, name));
+                    return;
+                }
+            }
+        }
+        // C# spells a subscripted target `element_access`.
+        let weak = augmented || matches!(self.kind(first), "subscript" | "subscript_expression" | "index_expression" | "element_access");
+        // `a = b = value` arrives flat: two `=` and the middle binder is an
+        // ordinary child. The one-pass lexer reads the line left to right, so its
+        // value names that binder as well; reading only the last child dropped
+        // it and every chained assignment in the corpus fell back.
+        let equals: Vec<usize> = children
+            .iter()
+            .enumerate()
+            .filter(|(_, &child)| self.kind(child) == "=")
+            .map(|(at, _)| at)
+            .collect();
+        // The chain arrives nested: `a = (b = value)` is two assignment nodes,
+        // and the inner binder is the first child of the inner one.
+        // `a = b = c = value` nests one assignment per binder, and the one-pass
+        // lexer reads the line left to right into one flat merge. Walking the
+        // chain to its end and naming every binder keeps the two forms equal
+        // instead of nesting a merge inside a merge.
+        let mut mids = Vec::new();
+        let mut tail = last;
+        loop {
+            if !matches!(self.kind(tail), "assignment" | "assignment_expression") {
+                break;
+            }
+            let inner = self.children(tail);
+            let Some(&binder) = inner.first() else { break };
+            if binder == tail {
+                break;
+            }
+            // The binder itself is an expression: `a[i] = b[f(x)] = v` calls
+            // `f` in the middle of the chain, and naming the binder alone left
+            // that call unrecorded.
+            let _ = self.form(binder);
+            if let Some(name) = self.value_path(binder) {
+                mids.push(name);
+            }
+            let Some(&next) = inner.last().filter(|&&child| child != binder) else { break };
+            if next == tail {
+                break;
+            }
+            tail = next;
+        }
+        let nested = tail != last;
+        if equals.len() > 1 {
+            for pair in equals.windows(2) {
+                for &child in &children[pair[0] + 1..pair[1]] {
+                    if let Some(name) = self.value_path(child) {
+                        mids.push(name);
+                    }
+                }
+            }
+        }
+        if !mids.is_empty() {
+            {
+                let expr = self.form(if nested { tail } else { last });
+                let mut merged = String::from("[\"m\",[");
+                for name in &mids {
+                    merged.push_str("[\"n\",");
+                    push_string(&mut merged, name);
+                    merged.push_str("],");
+                }
+                merged.push_str(&expr);
+                merged.push_str("]]");
+                let mut list = String::from("[");
+                for (index, name) in targets.iter().enumerate() {
+                    if index > 0 {
+                        list.push(0x2c as char);
+                    }
+                    push_string(&mut list, name);
+                }
+                list.push(']');
+                self.event(&format!("[\"a\",{line},{list},{merged}]"));
+                return;
+            }
+        }
+        self.assignment_parts(targets, last, line, weak);
+    }
+
+    pub(crate) fn assignment_targets(&self, id: u32) -> Vec<String> {
+        match self.kind(id) {
+            "subscript" | "subscript_expression" | "index_expression" | "element_access" | "element_reference" | "index" | "dereference" => {
+                let base = self.children(id).first().copied().unwrap_or(id);
+                self.assignment_targets(base)
+            }
+            "array" | "array_pattern" | "object" | "object_pattern" => self.pattern_names(id),
+            "pattern_list" | "tuple_pattern" | "list_pattern" | "tuple" | "list"
+            // `(a, b) = compute()` in Rust: the left side is a plain
+            // `tuple_expression`, the same node a value uses, so a tuple
+            // target bound only when the grammar called it a pattern. Without
+            // it the event lost its targets and the lexer's `a ["a","b"]` had
+            // no counterpart.
+            | "tuple_expression" | "expression_list" => self.children(id).into_iter().flat_map(|child| self.unpacked_names(child)).collect(),
+            // `(fd, path) = mkstemp()`: the Python grammar keeps a parenthesised
+            // target list as a `parenthesized_expression` with one child per
+            // name, so it fell to the path arm below and bound only the first.
+            "parenthesized_expression" => {
+                let inner: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                if inner.len() == 1 {
+                    self.assignment_targets(inner[0])
+                } else {
+                    inner.into_iter().flat_map(|child| self.unpacked_names(child)).collect()
+                }
+            }
+            // The left side of a Python multi-target assignment (`a, b = g(x),
+            // 1`) is a `pattern_list` here, and this arm maps it, so the
+            // `["a",2,["a","b"],...]` event the lexer writes is written here
+            // too. The arm has always listed the kind, but the note it carried
+            // said the mapping was left out because `pipeline::loses` compared
+            // event *counts* and so could not see the value the CST cannot read
+            // on such a file's f-string return (`["r",3,0]` where the lexer
+            // follows `["r",3,["n","a"]]`); with a count-only guard, mapping the
+            // target would have kept that record. That condition is now met:
+            // the guard compares targets and value shapes, so the same file
+            // falls back on the value it lost. `tests/guard_truth.rs` checks
+            // both halves — the target kind is `pattern_list` and both names
+            // reach the record — and the full suite is green with the mapping
+            // on. The `expression_list` in the arm above is the *value* form,
+            // read by `form`, and adds nothing to a target.
