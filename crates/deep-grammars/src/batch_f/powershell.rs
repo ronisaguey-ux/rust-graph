@@ -851,6 +851,10 @@ mod tests {
 
     const VALID: &[(&str, &[&str])] = &[
         (
+            "Switch.ps1",
+            &["param_declaration", "switch_statement", "try_statement"],
+        ),
+        (
             "Build.ps1",
             &[
                 "param_declaration",
