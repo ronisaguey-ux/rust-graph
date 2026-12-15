@@ -318,6 +318,33 @@ fn guard_losses(lexer: &facts::Facts, deep: &facts::Facts) -> Vec<String> {
     out
 }
 
+/// Tcl: every script nested in braces, brackets or quotes is code to the
+/// one-pass lexer, so the CST walk must read it as code too. The blocks are the
+/// shapes the corpus is built from: a proc body, an `if` header and body, a
+/// `foreach` body, a `catch` handler, and a quoted word with a substitution.
+#[test]
+fn fact_loss_tcl_nested_scripts_are_read() {
+    let cases: &[&[u8]] = &[
+        b"proc outer {args} {\n    set x [string length $args]\n    return $x\n}\n",
+        b"if {[llength $args] > 0} {\n    puts yes\n} else {\n    puts no\n}\n",
+        b"foreach item $items {\n    puts \"item $item [incr x]\"\n}\n",
+        b"catch {error \"boom\"} msg\nputs $msg\n",
+        b"set value [expr {1 + [llength $list]}]\n",
+        b"namespace eval ::ns {\n    proc p {} {\n        return [clock seconds]\n    }\n}\n",
+        b"proc p {} {\n    while {[gets $chan line] >= 0} {\n        puts $line\n    }\n}\n",
+    ];
+    let mut failed = Vec::new();
+    for (index, source) in cases.iter().enumerate() {
+        let lexer = lexer_facts(source, "tcl");
+        let deep = deep_facts(source, Lang::Tcl);
+        let losses = guard_losses(&lexer, &deep);
+        if !losses.is_empty() {
+            failed.push(format!("case {index}: {losses:?}\n  source: {}", String::from_utf8_lossy(source)));
+        }
+    }
+    assert!(failed.is_empty(), "Tcl guard losses:\n{}", failed.join("\n"));
+}
+
 /// Report one file into `out`; returns whether it had a loss and the tally.
 fn report_file(path: &Path, out: &mut String) -> (bool, Tally) {
     let bytes = fs::read(path).expect("file");
