@@ -118,3 +118,126 @@ fn each_language_reads_its_own_longtail_fixtures() {
     }
     assert!(checked >= LANGS.len(), "only {checked} languages checked, the table lists {}", LANGS.len());
 }
+
+/// No reader file reaches into a sibling reader's module.
+///
+/// `mod.rs` declares every reader and `use super::*` already brings the shared
+/// items in, so two forms are a hidden cross-language dependency: a `use` that
+/// names a sibling module, and a `self.method()` whose method exactly one other
+/// reader defines. Either one means a change to that language can break this
+/// one without its own fixtures moving. `mod.rs` is the hub and `go.rs` is the
+/// generic walker every reader dispatches through, so their items are shared,
+/// not another language's.
+#[test]
+fn language_readers_do_not_reach_into_each_other() {
+    fn ident_at(text: &str, at: usize) -> &str {
+        let bytes = text.as_bytes();
+        let mut end = at;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        &text[at..end]
+    }
+
+    let readers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deep_facts");
+    let mut sources: Vec<(String, String)> = fs::read_dir(&readers)
+        .expect("src/deep_facts")
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let stem = path.file_stem()?.to_str()?.to_string();
+            (path.extension()? == "rs").then(|| {
+                let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+                (stem, text)
+            })
+        })
+        .collect();
+    sources.sort();
+
+    const SHARED: &[&str] = &["mod", "go"];
+    let is_shared = |name: &str| SHARED.contains(&name);
+
+    // Every `fn name` and the readers that define it: the private item set a
+    // sibling could reach into.
+    let mut defined: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for (name, text) in &sources {
+        let mut at = 0usize;
+        while let Some(found) = text[at..].find("fn ") {
+            let pos = at + found;
+            let before_ok = pos == 0
+                || (!text.as_bytes()[pos - 1].is_ascii_alphanumeric() && text.as_bytes()[pos - 1] != b'_');
+            let ident = ident_at(text, pos + 3);
+            if before_ok && !ident.is_empty() {
+                let owners = defined.entry(ident).or_default();
+                if !owners.contains(&name.as_str()) {
+                    owners.push(name.as_str());
+                }
+            }
+            at = pos + 3;
+        }
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    for (name, text) in &sources {
+        // The hub and the walker dispatch into every reader by design; the
+        // dependency this gate forbids is one language reaching into another.
+        if is_shared(name) {
+            continue;
+        }
+        for (line, raw) in text.lines().enumerate() {
+            let trimmed = raw.trim_start();
+            if !trimmed.starts_with("use ") {
+                continue;
+            }
+            for (other, _) in &sources {
+                if other == name || is_shared(other) {
+                    continue;
+                }
+                let needle = format!("{other}::");
+                if let Some(found) = trimmed.find(&needle) {
+                    let boundary = found == 0
+                        || (!trimmed.as_bytes()[found - 1].is_ascii_alphanumeric()
+                            && trimmed.as_bytes()[found - 1] != b'_');
+                    if boundary {
+                        violations.push(format!("{name}.rs:{}: use names sibling {other}", line + 1));
+                    }
+                }
+            }
+        }
+        let mut at = 0usize;
+        while let Some(found) = text[at..].find("self.") {
+            let pos = at + found + 5;
+            let ident = ident_at(text, pos);
+            at = pos;
+            if ident.is_empty() {
+                continue;
+            }
+            let mut after = pos + ident.len();
+            while after < text.len() && matches!(text.as_bytes()[after], b' ' | b'\t') {
+                after += 1;
+            }
+            if text.as_bytes().get(after) != Some(&b'(') {
+                continue;
+            }
+            if let Some(owners) = defined.get(ident) {
+                let local = owners.iter().any(|owner| *owner == name.as_str() || is_shared(owner));
+                let elsewhere: Vec<&str> = owners
+                    .iter()
+                    .copied()
+                    .filter(|owner| *owner != name.as_str() && !is_shared(owner))
+                    .collect();
+                if !local && elsewhere.len() == 1 {
+                    violations.push(format!("{name}.rs: self.{ident}() is private to {}", elsewhere[0]));
+                }
+            }
+        }
+    }
+
+    violations.sort();
+    violations.dedup();
+    assert!(
+        violations.is_empty(),
+        "language readers reach into each other:\n{}",
+        violations.join("\n")
+    );
+}
