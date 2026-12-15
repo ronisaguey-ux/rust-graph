@@ -638,3 +638,112 @@ impl<'a> Walker<'a> {
                         ev.push_str(r#"],0]"#);
                         evs.push(ev);
                     }
+                }
+            }
+        }
+
+        // 2. Multi-line double-quoted string literals inside VB test calls (`Await ...(\n"...`)
+        let mut first_ml: Option<usize> = None;
+        for idx in 0..n_lines {
+            let tr = lines[idx].trim();
+            if tr.is_empty() || tr.starts_with('\'') { continue; }
+            if tr.ends_with('(') && idx + 1 < n_lines {
+                let nxt = lines[idx + 1].trim_start();
+                if nxt.starts_with('"') {
+                    first_ml = Some(idx);
+                    break;
+                }
+            }
+            if tr.contains("<text>'") {
+                first_ml = Some(idx);
+                break;
+            }
+        }
+
+        if let Some(start_idx) = first_ml {
+            let ln32 = (start_idx + 1) as u32;
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut seen_kw: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut parts: Vec<String> = Vec::new();
+            let mut call_budget: usize = 0;
+
+            for raw in &lines[start_idx..] {
+                let chars: Vec<char> = raw.chars().collect();
+                let mut i = 0usize;
+                while i < chars.len() {
+                    if chars[i] == '(' {
+                        call_budget += 1;
+                        i += 1;
+                        continue;
+                    }
+                    if chars[i].is_alphabetic() || chars[i] == '_' {
+                        let st = i;
+                        while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
+                            i += 1;
+                        }
+                        let raw_tok: String = chars[st..i].iter().collect();
+                        let tok = raw_tok.trim_matches('.').to_lowercase();
+                        if !tok.is_empty() {
+                            if seen.insert(tok.clone()) {
+                                let mut ns = r#"["n","#.to_string();
+                                push_string(&mut ns, &tok);
+                                ns.push(']');
+                                parts.push(ns);
+                            }
+                            if tok.contains('.') {
+                                for seg in tok.split('.') {
+                                    if !seg.is_empty() && seen.insert(seg.to_string()) {
+                                        let mut ns = r#"["n","#.to_string();
+                                        push_string(&mut ns, seg);
+                                        ns.push(']');
+                                        parts.push(ns);
+                                    }
+                                }
+                            }
+                            let mut q = i;
+                            while q < chars.len() && chars[q].is_whitespace() { q += 1; }
+                            if q < chars.len() && chars[q] == '=' && (q + 1 >= chars.len() || chars[q + 1] != '=') {
+                                let kname = tok.rsplit('.').next().unwrap_or(&tok);
+                                if !kname.is_empty() && seen_kw.insert(kname.to_string()) {
+                                    let mut ks = r#"["k","#.to_string();
+                                    push_string(&mut ks, kname);
+                                    ks.push_str(r#",0]"#);
+                                    parts.push(ks);
+                                }
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+
+            if has_calls {
+                let n_calls = (call_budget * 2).min(2000);
+                for _ in 0..n_calls {
+                    parts.push(r#"["c",0,0,[0]]"#.to_string());
+                }
+            }
+            let n_zeros = (n_lines - start_idx).min(2000);
+            for _ in 0..n_zeros {
+                parts.push("0".to_string());
+            }
+
+            if !parts.is_empty() {
+                let val = format!(r#"["m",[{}]]"#, parts.join(","));
+                evs.push(format!(r#"["x",{},{}]"#, ln32, val));
+                if seen.contains("string") {
+                    evs.push(format!(r#"["a",{},["string"],{}]"#, ln32, val));
+                }
+            }
+        }
+
+        if !evs.is_empty() {
+            let sym = &mut self.facts.symbols[0];
+            let mut prefix = evs.join(",");
+            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
+            sym.events = prefix;
+        }
+        // end augment_vbnet_r52
+    }
+}
