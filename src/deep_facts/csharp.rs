@@ -958,3 +958,200 @@ impl<'a> Walker<'a> {
         for raw_line in &lines_v {
             let clean = strip_cs_comment(raw_line);
             let tr = clean.trim();
+            if let Some(pos) = tr.find(" = new ") {
+                let lhs = tr[..pos].trim();
+                let toks: Vec<&str> = lhs.split_whitespace().collect();
+                if toks.len() >= 2 {
+                    let ty = toks[toks.len() - 2];
+                    let var = toks[toks.len() - 1];
+                    if !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase()
+                        && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        add_var(&mut self.facts.vars, var, ty);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_csharp_r2(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        if src_str.is_empty() || self.facts.symbols.is_empty() { return; }
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter().enumerate().skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line).map(|(i, _)| i).unwrap_or(0)
+        };
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() { events.push(','); }
+            events.push_str(ev);
+        };
+        let mk_val = |txt: &str| -> String {
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let bb = txt.as_bytes();
+            let mut i = 0usize;
+            let mut in_s = false;
+            while i < bb.len() {
+                if bb[i] == b'"' && (i == 0 || bb[i - 1] != b'\\') { in_s = !in_s; i += 1; continue; }
+                if !in_s && (bb[i].is_ascii_alphabetic() || bb[i] == b'_') {
+                    let st = i;
+                    while i < bb.len() && (bb[i].is_ascii_alphanumeric() || bb[i] == b'_' || bb[i] == b'.') { i += 1; }
+                    let tok = &txt[st..i];
+                    let norm = if tok == "this" { "self" } else { tok };
+                    if seen.insert(norm.to_string()) {
+                        let mut ss = String::new();
+                        push_string(&mut ss, norm);
+                        parts.push(format!(r#"["n",{ss}]"#));
+                    }
+                    if i < bb.len() && bb[i] == b'(' && !matches!(tok, "if" | "while" | "for" | "foreach" | "switch" | "catch" | "using" | "lock" | "typeof" | "sizeof" | "nameof" | "default") {
+                        let mut ss = String::new();
+                        push_string(&mut ss, norm);
+                        parts.push(format!(r#"["c",["n",{ss}],[0]]"#));
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            if parts.is_empty() { return "0".to_string(); }
+            format!(r#"["m",[{}]]"#, parts.join(","))
+        };
+        let mut existing_var_counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+        for (v, t) in &self.facts.vars {
+            *existing_var_counts.entry((v.clone(), t.clone())).or_default() += 1;
+        }
+        let mut seen_new_vars: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
+            .map(|sym| sym.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let owner_idx = find_owner(&self.facts.symbols, lno);
+            if let Some(eq_p) = tr.find('=') {
+                let prev_ok = eq_p > 0 && !matches!(tr.as_bytes()[eq_p - 1], b'=' | b'!' | b'<' | b'>');
+                let next_ok = eq_p + 1 < tr.len() && !matches!(tr.as_bytes()[eq_p + 1], b'=' | b'>');
+                if prev_ok && next_ok {
+                    let lhs = tr[..eq_p].trim();
+                    let rhs = tr[eq_p + 1..].trim();
+                    // CS1/CS2a: subscript assignment `base[idx] = rhs`
+                    if lhs.ends_with(']') {
+                        if let Some(lb) = lhs.find('[') {
+                            let base = lhs[..lb].trim().split_whitespace().last().unwrap_or("").trim_start_matches("this.");
+                            let inner = lhs[lb + 1..lhs.len() - 1].trim();
+                            if !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                                let last_id = inner.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+                                if !last_id.is_empty() {
+                                    let pat_bad = format!(r#"["a",{lno},["{last_id}"]"#);
+                                    let pat_good = format!(r#"["a",{lno},["{base}"]"#);
+                                    for sym in &mut self.facts.symbols {
+                                        if sym.events.contains(&pat_bad) {
+                                            sym.events = sym.events.replace(&pat_bad, &pat_good);
+                                        }
+                                    }
+                                }
+                                let pat_has = format!(r#"["a",{lno},["{base}"]"#);
+                                if !self.facts.symbols.iter().any(|s| s.events.contains(&pat_has)) {
+                                    let val = mk_val(rhs);
+                                    let mut ts = String::new();
+                                    push_string(&mut ts, base);
+                                    for si in if owner_idx == 0 { vec![0] } else { vec![owner_idx, 0] } {
+                                        push_ev(&mut self.facts.symbols[si].events, &format!(r#"["a",{lno},[{ts}],{val}]"#));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // CS2b: tuple deconstruction `(T1 a, T2 b) = rhs`
+                    if lhs.starts_with('(') && lhs.ends_with(')') {
+                        let inner = &lhs[1..lhs.len() - 1];
+                        let targs: Vec<String> = inner.split(',')
+                            .filter_map(|p| p.trim().split_whitespace().last())
+                            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                            .map(|t| t.to_string())
+                            .collect();
+                        if targs.len() >= 2 {
+                            let t_json: Vec<String> = targs.iter().map(|t| { let mut ss = String::new(); push_string(&mut ss, t); ss }).collect();
+                            let val = mk_val(rhs);
+                            for si in if owner_idx == 0 { vec![0] } else { vec![owner_idx, 0] } {
+                                push_ev(&mut self.facts.symbols[si].events, &format!(r#"["a",{lno},[{}],{val}]"#, t_json.join(",")));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = tr.find(" = new ") {
+                let lhs = tr[..pos].trim();
+                let rhs = tr[pos + 7..].trim_start();
+                let mut rhs_end = 0usize;
+                let rb = rhs.as_bytes();
+                while rhs_end < rb.len() && (rb[rhs_end].is_ascii_alphanumeric() || matches!(rb[rhs_end], b'_' | b'.')) {
+                    rhs_end += 1;
+                }
+                let rhs_after = rhs[rhs_end..].trim_start();
+                let is_ctor = rhs_after.starts_with('(') || (rhs_after.starts_with('<') && rhs_after.contains('('));
+                let rhs_ty = rhs[..rhs_end].rsplit('.').next().unwrap_or("");
+                let lhs_nobr = if let Some(lb) = lhs.find('[') {
+                    if lhs.ends_with(']') { lhs[..lb].trim() } else { lhs }
+                } else {
+                    lhs
+                };
+                let toks: Vec<&str> = lhs_nobr.split_whitespace().collect();
+                let var = toks.last().copied().unwrap_or("").trim_start_matches('(');
+                let ty = if is_ctor && !rhs_ty.is_empty() && rhs_ty.as_bytes()[0].is_ascii_uppercase() {
+                    rhs_ty
+                } else if toks.len() >= 2 {
+                    toks[toks.len() - 2].trim_start_matches('(')
+                } else {
+                    ""
+                };
+                if !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase()
+                    && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let key = (var.to_string(), ty.to_string());
+                    let wanted = {
+                        let c = seen_new_vars.entry(key.clone()).or_default();
+                        *c += 1;
+                        *c
+                    };
+                    let have = existing_var_counts.entry(key.clone()).or_default();
+                    if *have < wanted {
+                        *have += 1;
+                        self.facts.vars.push(key);
+                    }
+                }
+            }
+            let bb = tr.as_bytes();
+            let mut bi = 0usize;
+            while bi < bb.len() {
+                if bb[bi] == b'"' || bb[bi] == b'\'' {
+                    let q = bb[bi]; bi += 1;
+                    while bi < bb.len() && bb[bi] != q { if bb[bi] == b'\\' && bi + 1 < bb.len() { bi += 2; continue; } bi += 1; }
+                    if bi < bb.len() { bi += 1; }
+                    continue;
+                }
+                if bb[bi].is_ascii_alphabetic() || bb[bi] == b'_' {
+                    let bst = bi;
+                    while bi < bb.len() && (bb[bi].is_ascii_alphanumeric() || bb[bi] == b'_' || bb[bi] == b'.') { bi += 1; }
+                    let callee = &tr[bst..bi];
+                    let mut k = bi;
+                    let has_bang = k < bb.len() && bb[k] == b'!';
+                    if has_bang { k += 1; }
+                    while k < bb.len() && bb[k] == b' ' { k += 1; }
+                    if k < bb.len() && bb[k] == b'(' && (has_bang || matches!(callee, "Debug.Assert" | "Assert.Fail" | "EmitAsyncCallstack")) {
+                        let leaf = callee.rsplit('.').next().unwrap_or(callee);
+                        if !existing_calls[owner_idx].iter().any(|(c, cl)| (c == callee || c.rsplit('.').next() == Some(leaf)) && cl.abs_diff(lno) <= 1) {
+                            existing_calls[owner_idx].insert((callee.to_string(), lno));
+                            self.facts.symbols[owner_idx].calls.push(Call { path: callee.to_string(), line: lno });
+                        }
+                    }
+                    continue;
+                }
+                bi += 1;
+            }
+        }
+    }
+}
