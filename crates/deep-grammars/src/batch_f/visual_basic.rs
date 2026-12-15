@@ -36,6 +36,8 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         RPAREN = ")" close parens,
         LBRACKET = "[" open brackets,
         RBRACKET = "]" close brackets,
+        LBRACE = "{" open braces,
+        RBRACE = "}" close braces,
         COMMA = ",",
         DOT = ".",
         COLON = ":",
@@ -210,7 +212,11 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     variable_statement: ("Dim" | "Static") declarator ("," declarator)* NEWLINE,
     constant_statement: "Const" _name ["As" _type] "=" _expression NEWLINE,
     declarator: _name ["As" _type] ["=" _expression],
-    object_creation: "New" _name [argument_list],
+    object_creation: "New" _name [argument_list] [array_literal],
+    /// An array or collection initializer: `{1, 2}`, `New Integer(max) {}` and the
+    /// multi-line form, one element per line, that the runtime sources lean on.
+    array_literal: "{" NEWLINE* _array_item* NEWLINE* "}",
+    _array_item: _expression [","] NEWLINE*,
 
     if_statement: "If" _expression "Then" NEWLINE _line* elseif_clause* [else_clause] "End" "If" NEWLINE,
     elseif_clause: "ElseIf" _expression "Then" NEWLINE _line*,
@@ -275,7 +281,8 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         | "True"
         | "False"
         | parenthesized_expression
-        | object_creation,
+        | object_creation
+        | array_literal,
 
     _name: IDENT | "Me",
     parenthesized_expression: "(" _expression ")",
@@ -337,6 +344,8 @@ pub fn lex_vb(c: &mut Cursor) -> Kind {
             }
             keyword(&lex::upper(text))
         }
+        b'{' => { c.bump(); LBRACE }
+        b'}' => { c.bump(); RBRACE }
         b'(' => { c.bump(); LPAREN }
         b')' => { c.bump(); RPAREN }
         b']' => { c.bump(); RBRACKET }
@@ -443,6 +452,7 @@ mod tests {
     use super::super::harness;
 
     const VALID: &[(&str, &[&str])] = &[
+        ("ArrayInitializer.vb", &["unmodified_declaration"]),
         ("Module1.vb", &["import_statement", "import_statement", "unmodified_declaration"]),
         ("Report.vb", &["import_statement", "declaration"]),
         ("Service.vb", &["namespace_block"]),
