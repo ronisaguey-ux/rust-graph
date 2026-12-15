@@ -958,3 +958,323 @@ impl<'a> Walker<'a> {
                 }
             }
             let old_len = symbol.calls.len();
+            let mut seen: std::collections::HashMap<(String, u32), usize> =
+                std::collections::HashMap::with_capacity(old_len);
+            let mut remap: Vec<usize> = Vec::with_capacity(old_len);
+            let mut kept: Vec<Call> = Vec::with_capacity(old_len);
+            for call in symbol.calls.drain(..) {
+                let key = (call.path.clone(), call.line);
+                if let Some(&first) = seen.get(&key) {
+                    remap.push(first);
+                } else {
+                    let next = kept.len();
+                    seen.insert(key, next);
+                    remap.push(next);
+                    kept.push(call);
+                }
+            }
+            let dropped = kept.len() != old_len;
+            symbol.calls = kept;
+            if dropped && !symbol.events.is_empty() {
+                symbol.events = remap_event_call_indices(&symbol.events, &remap);
+            }
+        }
+    }
+
+    pub(crate) fn prune_java_import_prefixes(&mut self) {
+        let imports = std::mem::take(&mut self.facts.imports);
+        let mut kept: Vec<Import> = Vec::with_capacity(imports.len());
+        for row in imports.iter() {
+            let shadowed = imports.iter().any(|other| {
+                if other.line != row.line || other.module.len() <= row.module.len() {
+                    return false;
+                }
+                let deeper = other.module.starts_with(&row.module)
+                    && other.module[row.module.len()..].starts_with('.');
+                let named = !row.name.is_empty()
+                    && other.module.len() == row.module.len() + row.name.len() + 1
+                    && other.module[row.module.len()..] == format!(".{}", row.name);
+                deeper || named
+            });
+            if !shadowed {
+                kept.push(row.clone());
+            }
+        }
+        self.facts.imports = kept;
+    }
+
+    pub(crate) fn java_import(&mut self, id: u32) {
+        let line = self.line(id);
+        let mut parts = Vec::new();
+        let mut star = false;
+        for child in self.children(id) {
+            if self.kind(child) == "*" {
+                star = true;
+                continue;
+            }
+            // The segments are read by their text, not their kind: `when`,
+            // `module` and `record` are contextual keywords this grammar gives
+            // their own kind, and an import of `Mockito.when` names one.
+            if let Some(name) = self.leaf_name(child) {
+                if name == "import" || (name == "static" && parts.is_empty()) {
+                    continue;
+                }
+                parts.push(name);
+            }
+        }
+        let module = parts.join(".");
+        if module.is_empty() {
+            return;
+        }
+        if star {
+            self.facts.imports.push(Import { line, module, kind: IMPORT_STAR, ..Import::default() });
+        } else {
+            let alias = parts.last().cloned().unwrap_or_default();
+            self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
+        }
+    }
+}
+
+fn remap_event_call_indices(events: &str, remap: &[usize]) -> String {
+    use std::fmt::Write;
+    let bytes = events.as_bytes();
+    let mut out = String::with_capacity(events.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'[' && bytes[i..].starts_with(b"[\"c\",") {
+            let num_start = i + 5;
+            let mut num_end = num_start;
+            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                num_end += 1;
+            }
+            if num_end > num_start && bytes.get(num_end) == Some(&b',') {
+                if let Ok(old_idx) = events[num_start..num_end].parse::<usize>() {
+                    if let Some(&new_idx) = remap.get(old_idx) {
+                        if new_idx != old_idx {
+                            out.push_str(&events[last..num_start]);
+                            let _ = write!(out, "{new_idx}");
+                            last = num_end;
+                        }
+                    }
+                }
+                i = num_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&events[last..]);
+    out
+}
+
+impl<'a> Walker<'a> {
+    pub(crate) fn augment_java(&mut self) {
+        let src = self.orig_src;
+        let n = src.len();
+        let mut li = 0usize;
+        let mut lno = 1u32;
+        let mut in_block_comment = false;
+        while li < n {
+            let line_start = li;
+            while li < n && src[li] != b'\n' { li += 1; }
+            let raw = &src[line_start..li];
+            let line_starts_in_comment = in_block_comment;
+            let mut code_end = raw.len();
+            let mut k = 0usize;
+            let mut in_str = false;
+            while k < raw.len() {
+                if in_block_comment {
+                    if k + 1 < raw.len() && raw[k] == b'*' && raw[k + 1] == b'/' { in_block_comment = false; k += 2; continue; }
+                    k += 1;
+                    continue;
+                }
+                if raw[k] == b'"' && (k == 0 || raw[k - 1] != b'\\') { in_str = !in_str; k += 1; continue; }
+                if !in_str && k + 1 < raw.len() && raw[k] == b'/' && raw[k + 1] == b'/' { code_end = k; break; }
+                if !in_str && k + 1 < raw.len() && raw[k] == b'/' && raw[k + 1] == b'*' { in_block_comment = true; k += 2; continue; }
+                k += 1;
+            }
+            if !line_starts_in_comment {
+                let code = &raw[..code_end];
+                let trimmed = {
+                    let mut t0 = 0;
+                    while t0 < code.len() && matches!(code[t0], b' ' | b'\t') { t0 += 1; }
+                    &code[t0..]
+                };
+                let owner_idx = self
+                    .facts
+                    .symbols
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, sym)| sym.line <= lno && lno <= sym.end_line)
+                    .max_by_key(|(_, sym)| sym.line)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+
+                // J1. Java shift-assignment statements (`>>=`, `>>>=`, `<<=`) e.g. `a >>= aTwos;`, `value >>= 8;`.
+                if let Some((op_pos, op_len)) = trimmed.windows(4).position(|w| w == b">>>=").map(|p| (p, 4))
+                    .or_else(|| trimmed.windows(3).position(|w| w == b">>=" || w == b"<<=").map(|p| (p, 3)))
+                {
+                    let lhs = String::from_utf8_lossy(&trimmed[..op_pos]).trim().to_string();
+                    if !lhs.is_empty() && (lhs.as_bytes()[0].is_ascii_alphabetic() || lhs.as_bytes()[0] == b'_')
+                        && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                    {
+                        let rhs = &trimmed[op_pos + op_len..];
+                        let mut parts: Vec<String> = Vec::new();
+                        let mut rk = 0usize;
+                        while rk < rhs.len() && rhs[rk] != b';' {
+                            if rhs[rk].is_ascii_alphabetic() || rhs[rk] == b'_' {
+                                let r0 = rk;
+                                while rk < rhs.len() && (rhs[rk].is_ascii_alphanumeric() || rhs[rk] == b'_' || rhs[rk] == b'.') { rk += 1; }
+                                let id = String::from_utf8_lossy(&rhs[r0..rk]).trim_matches('.').to_string();
+                                if !id.is_empty() { parts.push(format!("[\"n\",\"{id}\"]")); }
+                                continue;
+                            }
+                            rk += 1;
+                        }
+                        let val = if parts.is_empty() { "0".to_string() } else if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                        let ev = format!("[\"a\",{lno},[\"{lhs}\"],{val},0]");
+                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                            if !sym.events.is_empty() { sym.events.push(','); }
+                            sym.events.push_str(&ev);
+                        }
+                    }
+                }
+
+                // J2. Java `return <expr>;` statements (including casts `(int) ...` and generic type-witness calls `.<T>method(...)`).
+                if trimmed.starts_with(b"return ") && trimmed.len() > 8 {
+                    let rhs = &trimmed[7..];
+                    let mut first_call: Option<String> = None;
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut rk = 0usize;
+                    while rk < rhs.len() && rhs[rk] != b';' {
+                        if rhs[rk] == b'"' {
+                            rk += 1;
+                            while rk < rhs.len() && rhs[rk] != b'"' { if rhs[rk] == b'\\' && rk + 1 < rhs.len() { rk += 2; continue; } rk += 1; }
+                            if rk < rhs.len() { rk += 1; }
+                            parts.push("0".to_string());
+                            continue;
+                        }
+                        if rhs[rk].is_ascii_alphabetic() || rhs[rk] == b'_' {
+                            let r0 = rk;
+                            while rk < rhs.len() && (rhs[rk].is_ascii_alphanumeric() || rhs[rk] == b'_' || rhs[rk] == b'.') { rk += 1; }
+                            let full = String::from_utf8_lossy(&rhs[r0..rk]).trim_matches('.').to_string();
+                            if !full.is_empty() && !matches!(full.as_str(), "new" | "true" | "false" | "null" | "instanceof") {
+                                if rk < rhs.len() && rhs[rk] == b'(' {
+                                    if first_call.is_none() {
+                                        first_call = Some(full.clone());
+                                    } else {
+                                        let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
+                                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                            let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
+                                                sym.calls.push(Call { path: full.clone(), line: lno });
+                                                sym.calls.len() - 1
+                                            });
+                                            parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                        }
+                                    }
+                                }
+                                parts.push(format!("[\"n\",\"{full}\"]"));
+                            }
+                            continue;
+                        }
+                        rk += 1;
+                    }
+                    if let Some(fc) = first_call {
+                        let recv = fc.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
+                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                            let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == fc).unwrap_or_else(|| {
+                                sym.calls.push(Call { path: fc.clone(), line: lno });
+                                sym.calls.len() - 1
+                            });
+                            let aexpr = if parts.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                            let ev = format!("[\"r\",{lno},[\"c\",{cidx},{recv},[{aexpr}]]]");
+                            if !sym.events.is_empty() { sym.events.push(','); }
+                            sym.events.push_str(&ev);
+                            let ev2 = format!("[\"r\",{lno},{aexpr}]");
+                            sym.events.push(',');
+                            sym.events.push_str(&ev2);
+                        }
+                    } else if !parts.is_empty() {
+                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                        let ev = format!("[\"r\",{lno},{val}]");
+                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                            if !sym.events.is_empty() { sym.events.push(','); }
+                            sym.events.push_str(&ev);
+                        }
+                    }
+                }
+
+                // J3. Java reassignment with call args `lhs = call(arg1, arg2, ...);` (e.g. `hour = parseInt(date, offset += 1, offset += 2);`).
+                if !trimmed.starts_with(b"if ") && !trimmed.starts_with(b"while ") && !trimmed.starts_with(b"for ")
+                    && !trimmed.starts_with(b"return ") && trimmed.contains(&b'=') && trimmed.contains(&b'(')
+                {
+                    if let Some(eq_p) = trimmed.iter().position(|&b| b == b'=') {
+                        let prev_ok = eq_p > 0 && !matches!(trimmed[eq_p - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'&' | b'|' | b'^');
+                        let next_ok = eq_p + 1 < trimmed.len() && trimmed[eq_p + 1] != b'=';
+                        if prev_ok && next_ok {
+                            let lhs_raw = String::from_utf8_lossy(&trimmed[..eq_p]).trim().to_string();
+                            let lhs = lhs_raw.split_whitespace().last().unwrap_or("").to_string();
+                            if !lhs.is_empty() && (lhs.as_bytes()[0].is_ascii_alphabetic() || lhs.as_bytes()[0] == b'_')
+                                && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                            {
+                                let rhs = &trimmed[eq_p + 1..];
+                                let mut first_call: Option<String> = None;
+                                let mut parts: Vec<String> = Vec::new();
+                                let mut rk = 0usize;
+                                while rk < rhs.len() && rhs[rk] != b';' {
+                                    if rhs[rk].is_ascii_alphabetic() || rhs[rk] == b'_' {
+                                        let r0 = rk;
+                                        while rk < rhs.len() && (rhs[rk].is_ascii_alphanumeric() || rhs[rk] == b'_' || rhs[rk] == b'.') { rk += 1; }
+                                        let full = String::from_utf8_lossy(&rhs[r0..rk]).trim_matches('.').to_string();
+                                        if !full.is_empty() && !matches!(full.as_str(), "new" | "true" | "false" | "null") {
+                                            if first_call.is_none() && rk < rhs.len() && rhs[rk] == b'(' {
+                                                first_call = Some(full);
+                                            } else {
+                                                parts.push(format!("[\"n\",\"{full}\"]"));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    rk += 1;
+                                }
+                                if let Some(fc) = first_call {
+                                    let recv = fc.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
+                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == fc).unwrap_or_else(|| {
+                                            sym.calls.push(Call { path: fc.clone(), line: lno });
+                                            sym.calls.len() - 1
+                                        });
+                                        let aexpr = if parts.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                                        let ev = format!("[\"a\",{lno},[\"{lhs}\"],[\"c\",{cidx},{recv},[{aexpr}]],0]");
+                                        if !sym.events.is_empty() { sym.events.push(','); }
+                                        sym.events.push_str(&ev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // J4. Java `import [static] a.b.Item;` & wildcard `import a.b.*;`.
+                if trimmed.starts_with(b"import ") {
+                    let rest = String::from_utf8_lossy(&trimmed[7..]).trim().trim_start_matches("static ").trim().trim_end_matches(';').to_string();
+                    if let Some(mod_p) = rest.strip_suffix(".*") {
+                        let module = mod_p.trim().to_string();
+                        if !module.is_empty() && !self.facts.imports.iter().any(|im| im.module == module && im.name.is_empty()) {
+                            self.facts.imports.push(Import { line: lno, module, name: String::new(), alias: String::new(), kind: IMPORT_MODULE, ..Import::default() });
