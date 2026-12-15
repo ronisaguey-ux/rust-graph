@@ -241,6 +241,10 @@ const COVERAGE: &[(&str, &str)] = &[
         "a multi-line var list is one statement",
         "function queue() {\n  var\n    first,\n    second = 1,\n    third = function() {\n      first = second;\n    };\n  return third;\n}\n",
     ),
+    (
+        "a minified require after an object takes the name after the comma",
+        "var x={a:1},t=e.require(\"jquery.select2\");\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.
