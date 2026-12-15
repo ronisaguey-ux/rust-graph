@@ -125,7 +125,8 @@ rust_graph_deep::grammar! { ELIXIR {
     body: _statement*,
     do_body: "do" body "end",
 
-    attribute: "@" NAME [_expression],
+    // `@spec f(t) :: t` is an expression; `@doc since: "1.0"` is a keyword list.
+    attribute: "@" NAME [((_expression | keyword_argument) % ",")],
     module_definition: "defmodule" module_name "do" body "end",
     module_name: _alias ("." _alias)*,
     _alias: NAME | VARIABLE,
@@ -159,6 +160,8 @@ rust_graph_deep::grammar! { ELIXIR {
         // `->` that ends the head is still the clause's.
         ts: left "::" => type_spec,
         arrow: right "->" => function_type,
+        // `(-> any)`: a typespec arrow with no left side.
+        arrow_prefix: prefix "->" => function_type,
         match: right "=" => match,
         left "<-" => generator,
         left "||" | "or" => logical_expression,
