@@ -399,6 +399,7 @@ mod tests {
                 "let_binding",
             ],
         ),
+        ("Loops.fs", &["module_declaration", "let_binding", "let_binding", "let_binding"]),
     ];
 
     #[test]
