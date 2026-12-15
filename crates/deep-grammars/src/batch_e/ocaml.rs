@@ -10,8 +10,9 @@
 //!
 //! - **Structure items.** `open`, `include`, `module`/`module type` with a
 //!   `struct ... end` or `sig ... end`, `type` with records, variants and `and`
-//!   groups, `external`, `exception`, `class ... object ... end`, and `let`
-//!   (with or without `rec`).
+//!   groups, `external`, `exception`, `class ... object ... end`, `let` (with
+//!   or without `rec`), and `val` - an interface is a signature, and its
+//!   specifications sit at the top level of an `.mli` with no `sig` wrapper.
 //! - **Expressions.** One precedence table from `:=` down to application;
 //!   `let ... in`, `if`/`then`/`else`, `match`/`with`, `function`, `fun`,
 //!   `try`/`with`, `while`/`do`/`done`, `for ... to ... do ... done`,
@@ -174,6 +175,7 @@ rust_graph_deep::grammar! { OCAML {
         | exception_definition
         | external_definition
         | class_definition
+        | val_specification
         | ";;",
 
     // ---- structure ----
@@ -182,7 +184,8 @@ rust_graph_deep::grammar! { OCAML {
     include_statement: "include" (module_path | signature),
     module_path: UIDENT ("." UIDENT)*,
 
-    module_definition: "module" ["rec"] UIDENT [":" _type] "=" module_expression,
+    // `=` is optional so an interface's `module X : S` reads as the same item.
+    module_definition: "module" ["rec"] UIDENT [":" _type] ["=" module_expression],
     module_expression: structure | module_path,
     structure: "struct" _structure_item* "end",
     module_type_definition: "module" "type" UIDENT "=" signature,
