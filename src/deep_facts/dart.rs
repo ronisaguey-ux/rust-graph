@@ -158,6 +158,8 @@ impl<'a> Walker<'a> {
             if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
             sym.events = prefix;
         }
+        // Last, so every event the other Dart passes wrote is already in place.
+        self.dart_bool_named_args();
     }
 
     pub(crate) fn augment_dart(&mut self) {
@@ -1388,5 +1390,64 @@ impl<'a> Walker<'a> {
             }
         }
         // DART_R38_NEXT
+    }
+
+    /// A named argument whose value is a boolean literal:
+    /// `matchTextDirection: true`. The one-pass lexer reads the literal as the
+    /// name `true`, while the CST's argument form wrote the constant 0
+    /// (icons.dart: every IconData constant). The raw event is rewritten, not
+    /// re-emitted: the argument's own targets and line stay as the CST wrote
+    /// them, only the value gains its name.
+    pub(crate) fn dart_bool_named_args(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            if raw_line.trim_start().starts_with("//") { continue; }
+            let mut keys: Vec<(String, &str)> = Vec::new();
+            for word in ["true", "false"] {
+                let mut rest = *raw_line;
+                while let Some(p) = rest.find(&format!(": {word}")) {
+                    let head = &rest[..p];
+                    let key_rev: String = head.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    let key: String = key_rev.chars().rev().collect();
+                    if !key.is_empty() && !key.as_bytes()[0].is_ascii_digit() {
+                        keys.push((key, word));
+                    }
+                    rest = &rest[p + 2 + word.len()..];
+                }
+            }
+            if keys.is_empty() { continue; }
+            let owner = find_owner(&self.facts.symbols, lno);
+            // The statement's event can sit on the enclosing symbol or on the
+            // file's own, and which one is not the point: the argument is the
+            // same fact either way.
+            let mut at = vec![top_si, owner];
+            at.dedup();
+            for si in at {
+                let mut events = std::mem::take(&mut self.facts.symbols[si].events);
+                for (key, word) in &keys {
+                    // The raw payload spells a named argument as
+                    // `["k","name",value]`; the shaped form is built later. Every
+                    // event on the line carries the argument (the call and the
+                    // merge around it), so replace them all - patching only the
+                    // first left the call the guard pairs with still at 0.
+                    let pat = format!(r#"["k","{key}",0]"#);
+                    let rep = format!(r#"["k","{key}",["n","{word}"]]"#);
+                    events = events.replace(&pat, &rep);
+                }
+                self.facts.symbols[si].events = events;
+            }
+        }
     }
 }
