@@ -1278,3 +1278,323 @@ impl<'a> Walker<'a> {
                         module,
                         alias,
                         kind: IMPORT_MODULE,
+                        ..Import::default()
+                    });
+                    at = next + 1;
+                    continue;
+                }
+                // `use std::{thread::sleep, time::Duration};` in a macro body
+                // (ripgrep's `rgtest!(…, |dir| { … })`): a grouped use is a
+                // prefix, `::` and a brace tree, and the single-path arm above
+                // stops at the brace, so none of the imports was written while
+                // the one-pass reader wrote each. One import per item; a nested
+                // group falls through.
+                if !module.is_empty()
+                    && next + 2 < kids.len()
+                    && self.text_string(kids[next]) == "::"
+                    && self.kind(kids[next + 1]) == "token_tree_brace"
+                    && self.text_string(kids[next + 2]) == ";"
+                {
+                    let inner = self.children(kids[next + 1]);
+                    let mut items: Vec<(String, String)> = Vec::new();
+                    let mut ok = true;
+                    let mut i = 0;
+                    while i < inner.len() {
+                        let text = self.text_string(inner[i]);
+                        if matches!(text.as_str(), "{" | "}" | ",") {
+                            i += 1;
+                            continue;
+                        }
+                        let item = self.rust_tt_path(&inner, &mut i);
+                        if item.is_empty() {
+                            ok = false;
+                            break;
+                        }
+                        let full = if item == "self" { module.clone() } else { format!("{module}.{item}") };
+                        let mut alias = full.rsplit('.').next().unwrap_or("").to_string();
+                        if i + 1 < inner.len() && self.text_string(inner[i]) == "as" {
+                            alias = self.text_string(inner[i + 1]);
+                            i += 2;
+                        }
+                        if i < inner.len() && !matches!(self.text_string(inner[i]).as_str(), "," | "}") {
+                            ok = false;
+                            break;
+                        }
+                        items.push((full, alias));
+                    }
+                    if ok && !items.is_empty() {
+                        let line = self.line(kids[start]);
+                        // Spelled as the one-pass reader spells a grouped
+                        // item: the path up to its last segment is the
+                        // module and the segment is the name.
+                        for (full, alias) in items {
+                            let (module, name) = match full.rsplit_once('.') {
+                                Some((module, name)) => (module.to_string(), name.to_string()),
+                                None => (String::new(), full),
+                            };
+                            self.facts.imports.push(Import { line, module, name, alias, kind: IMPORT_MODULE, ..Import::default() });
+                        }
+                        at = next + 3;
+                        continue;
+                    }
+                }
+            }
+            let mut path = self.rust_tt_path(&kids, &mut at);
+            // `size_of::<Node>()`: the turbofish sits between the path and the
+            // argument list, so without stepping over it the walker never
+            // reached the parentheses and the call was recorded as a name.
+            // `Vec::<T>::new()` keeps naming after the `>`: `new` belongs to
+            // `Vec`, and stopping at the turbofish read the call as a bare
+            // `new` with no receiver.
+            while !path.is_empty()
+                && at + 1 < kids.len()
+                && self.text_string(kids[at]) == "::"
+                && self.text_string(kids[at + 1]) == "<"
+            {
+                let mut depth = 0i32;
+                while at < kids.len() {
+                    let text = self.text_string(kids[at]);
+                    if text == "<" {
+                        depth += 1;
+                    } else if text == ">" {
+                        depth -= 1;
+                        if depth == 0 {
+                            at += 1;
+                            break;
+                        }
+                    }
+                    at += 1;
+                }
+                if at < kids.len() && self.text_string(kids[at]) == "::" {
+                    at += 1;
+                } else {
+                    break;
+                }
+                let rest = self.rust_tt_path(&kids, &mut at);
+                if rest.is_empty() {
+                    break;
+                }
+                path = format!("{path}.{rest}");
+            }
+            if !path.is_empty() {
+                if at + 1 < kids.len() && self.kind(kids[at]) == "!" && matches!(self.kind(kids[at + 1]), "token_tree" | "token_tree_bracket" | "token_tree_brace") {
+                    let args = self.rust_tt_value(kids[at + 1]);
+                    parts.push(format!("[\"m\",[[\"n\",\"{path}\"],{args}]]"));
+                    at += 2;
+                    continue;
+                }
+                if at < kids.len() && self.kind(kids[at]) == "token_tree" {
+                    let line = self.line(kids[at]);
+                    let index = self.push_call(path.clone(), line);
+                    let receiver = match path.rsplit_once('.') {
+                        Some((head, _)) if !head.is_empty() => format!("[\"n\",\"{head}\"]"),
+                        _ => "0".to_string(),
+                    };
+                    let args = self.rust_tt_value(kids[at]);
+                    parts.push(format!("[\"c\",{index},{receiver},[{args}]]"));
+                    at += 1;
+                    continue;
+                }
+                parts.push(format!("[\"n\",\"{path}\"]"));
+                continue;
+            }
+            let node = kids[start];
+            // `match_expression` writes `["n","match"]` (matching `expr.rs`),
+            // and inside a macro token tree (`json!({ "a": match … })`) the
+            // grammar keeps `match` as a keyword leaf; without this arm the
+            // layout filter drops it and the lexer's `n:match` has no match.
+            // `iterator! {struct IterMut -> *mut T, …, mut, {mut}, as_mut, …}`
+            // (core slice/iter.rs): a bare `mut` standing alone between
+            // separators is a whole macro argument, and the one-pass reader
+            // writes an argument with no value as the constant `0`. Dropped as
+            // a keyword here, the CST's value held one constant fewer. `*mut T`
+            // and `&'a mut T` keep `mut` as a modifier and are not touched.
+            let alone = |at: usize| {
+                let before = at.checked_sub(1).map(|prev| self.text_string(kids[prev]));
+                let after = kids.get(at + 1).map(|&next| self.text_string(next));
+                before.as_deref().is_none_or(|text| matches!(text, "," | "(" | "[" | "{"))
+                    && after.as_deref().is_none_or(|text| matches!(text, "," | ")" | "]" | "}"))
+            };
+            if self.kind(node) == "match" {
+                parts.push("[\"n\",\"match\"]".to_string());
+            } else if self.kind(node) == "mut" && alone(start) {
+                parts.push("0".to_string());
+            } else if !self.is_layout(node) {
+                parts.push(self.form(node));
+            }
+            at = start + 1;
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ => {
+                let tag = if self.kind(id) == "token_tree_bracket" { "t" } else { "m" };
+                format!("[\"{tag}\",[{}]]", parts.join(","))
+            }
+        }
+    }
+
+    pub(crate) fn rust_macro(&mut self, id: u32) -> String {
+        let mut items = Vec::new();
+        for child in self.children(id) {
+            match self.kind(child) {
+                "token_tree" | "token_tree_bracket" | "token_tree_brace" => items.push(self.form(child)),
+                "identifier" | "scoped_identifier" => {
+                    let path = self.path_of(child);
+                    let mut text = "[\"n\",".to_string();
+                    push_string(&mut text, &path);
+                    text.push(']');
+                    items.push(text);
+                }
+                _ => {}
+            }
+        }
+        if items.is_empty() {
+            "0".to_string()
+        } else {
+            format!("[\"m\",[{}]]", items.join(","))
+        }
+    }
+
+
+    pub(crate) fn rust_struct_expression(&mut self, id: u32) -> String {
+        let mut items = Vec::new();
+        let children = self.children(id);
+        if let Some(&name) = children.first() {
+            let path = self.path_of(name);
+            if !path.is_empty() {
+                let mut text = "[\"n\",".to_string();
+                push_string(&mut text, &path);
+                text.push(']');
+                items.push(text);
+            }
+        }
+        for child in children.iter().skip(1) {
+            if self.kind(*child) == "field_initializer_list" {
+                items.push(self.form(*child));
+            }
+        }
+        if items.is_empty() {
+            "0".to_string()
+        } else {
+            format!("[\"m\",[{}]]", items.join(","))
+        }
+    }
+
+    /// Rust's path spellings, or `None` when the shared `path_of` arm is right
+    /// (a plain identifier, a literal).
+    pub(crate) fn rust_path(&self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            // A call has no name of its own, in either spelling of one.
+            "field_expression" if self.rust_block_method(id) => Some(String::new()),
+            "field_expression" => {
+                let name = self.member_name(id);
+                let object = self.children(id).first().copied()?;
+                let base = self.path_of(object);
+                Some(if base.is_empty() { format!(".{name}") } else { format!("{base}.{name}") })
+            }
+            // `u32::from` is `u32.from`, the lexer's spelling of a path. The turbofish
+            // arm is Rust-only: `scoped_identifier` is not a Rust node, so routing
+            // Python's dotted names through it made the CST invent calls the lexer
+            // never read (`asyncio|7` on the python fixture `async_worker.py`).
+            "scoped_identifier" | "scoped_type_identifier" => {
+                if self.is_rust() {
+                    Some(self.rust_turbofish_path(id).unwrap_or_else(|| self.text_string(id).replace("::", ".")))
+                } else {
+                    Some(self.text_string(id).replace("::", "."))
+                }
+            }
+            "call_expression" | "macro_invocation" => Some(String::new()),
+            "struct_expression" => self.children(id).first().map(|&name| self.path_of(name)),
+            "generic_function" => self.children(id).into_iter().find(|&child| self.kind(child) != "type_arguments").map(|child| self.path_of(child)),
+            _ => None,
+        }
+    }
+
+    /// The path of a scoped name with a turbofish before its last segment, or
+    /// `None` when it has none and the source text already is the path.
+    ///
+    /// `Option::<T>::None` names `Option.None`: the turbofish is a type, not a
+    /// segment, and the lexer steps over it. Spelled off the source text the
+    /// path was `Option.<T>.None`, a name no reader of the value writes, so
+    /// every variant picked through a turbofish read as a name the CST lost.
+    fn rust_turbofish_path(&self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "scoped_identifier" | "scoped_type_identifier" => {
+                let children = self.children(id);
+                let base = self.rust_turbofish_path(*children.first()?)?;
+                let name = children.iter().rev().find_map(|&child| self.leaf_name(child))?;
+                Some(if base.is_empty() { name } else { format!("{base}.{name}") })
+            }
+            "generic_function" => self.children(id).first().map(|&head| self.path_of(head)),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    pub(crate) fn augment_rust(&mut self) {
+        let src = self.orig_src;
+        let n = src.len();
+        let mut li = 0usize;
+        let mut lno = 1u32;
+        let mut in_block_comment = 0usize;
+        while li < n {
+            let line_start = li;
+            while li < n && src[li] != b'\n' {
+                li += 1;
+            }
+            let raw = &src[line_start..li];
+            // Track nested `/* ... */` block comments and strip `//` line comments.
+            let mut code_end = raw.len();
+            let mut k = 0usize;
+            let mut in_str = false;
+            let line_starts_in_comment = in_block_comment > 0;
+            while k < raw.len() {
+                if in_block_comment > 0 {
+                    if k + 1 < raw.len() && raw[k] == b'/' && raw[k + 1] == b'*' {
+                        in_block_comment += 1;
+                        k += 2;
+                        continue;
+                    }
+                    if k + 1 < raw.len() && raw[k] == b'*' && raw[k + 1] == b'/' {
+                        in_block_comment -= 1;
+                        k += 2;
+                        continue;
+                    }
+                    k += 1;
+                    continue;
+                }
+                // `r#"{"value":"\"Inter\""}"#` (and `br"…"`): a raw string ends
+                // only at `"` plus its own hashes, so the quotes inside it do
+                // not toggle the string state. Counted one by one, an odd
+                // count left a `/*` inside the string reading as a comment
+                // that never closed, and no line after it was recovered.
+                if !in_str && raw[k] == b'r' && (k == 0 || !(raw[k - 1].is_ascii_alphanumeric() || raw[k - 1] == b'_') || (raw[k - 1] == b'b' && (k == 1 || !(raw[k - 2].is_ascii_alphanumeric() || raw[k - 2] == b'_')))) {
+                    let mut q = k + 1;
+                    while q < raw.len() && raw[q] == b'#' {
+                        q += 1;
+                    }
+                    if q < raw.len() && raw[q] == b'"' {
+                        let hashes = q - k - 1;
+                        let mut e = q + 1;
+                        let mut end = raw.len();
+                        while e < raw.len() {
+                            if raw[e] == b'"' && raw.len() - e - 1 >= hashes && raw[e + 1..e + 1 + hashes].iter().all(|&h| h == b'#') {
+                                end = e + 1 + hashes;
+                                break;
+                            }
+                            e += 1;
+                        }
+                        k = end;
+                        continue;
+                    }
+                }
+                if raw[k] == b'"' && (k == 0 || raw[k - 1] != b'\\') {
+                    in_str = !in_str;
+                    k += 1;
+                    continue;
+                }
+                if !in_str && k + 1 < raw.len() && raw[k] == b'/' && raw[k + 1] == b'/' {
+                    code_end = k;
+                    break;
