@@ -631,18 +631,16 @@ impl<'a> Walker<'a> {
                     });
                 }
                 "use_wildcard" => {
-                    let Some(&path) = self.children(child).first() else { continue };
                     self.facts.imports.push(Import {
                         line,
-                        module: self.rust_module_text(path),
+                        module: self.rust_use_module(child),
                         kind: IMPORT_STAR,
                         ..Import::default()
                     });
                 }
                 "scoped_use_list" => {
                     let inner = self.children(child);
-                    let Some(&path) = inner.first() else { continue };
-                    let module = self.rust_module_text(path);
+                    let module = self.rust_use_module(child);
                     let Some(&list) = inner.iter().find(|&&node| self.kind(node) == "use_list") else { continue };
                     self.rust_use_list(list, &module, line);
                 }
@@ -727,6 +725,23 @@ impl<'a> Walker<'a> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The module a use clause names, keeping a leading `::` the way the
+    /// one-pass reader writes it: `use ::alloc::boxed::Box` is `.alloc.boxed`
+    /// there, because a root separator is a token of its own and the reader
+    /// pushes a dot for it. Read off only the path child, `use ::a::{b}` lost
+    /// the `::` (module `.`) and then wrote `..b` for the item.
+    pub(crate) fn rust_use_module(&self, id: u32) -> String {
+        let children = self.children(id);
+        let leading = children.first().is_some_and(|&child| self.text_string(child) == "::");
+        let path = children.iter().copied().find(|&child| self.text_string(child) != "::");
+        let module = path.map(|child| self.rust_module_text(child)).unwrap_or_default();
+        if leading {
+            format!(".{module}")
+        } else {
+            module
         }
     }
 

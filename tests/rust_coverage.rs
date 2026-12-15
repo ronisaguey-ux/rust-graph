@@ -285,6 +285,27 @@ fn use_lists_parse_to_the_import_shape_both_readers_agree_on() {
     }
 }
 
+/// A leading `::` is a root separator, and the one-pass reader spells it as a
+/// leading dot (`.alloc.boxed`). The CST read the path child alone, dropped the
+/// separator and wrote `..boxed` for the item under it, so nothing paired.
+#[test]
+fn a_root_separator_keeps_the_leading_dot() {
+    let source = "use ::alloc::{boxed::Box};\nuse ::alloc::vec::Vec as V;\n";
+    fn shape(facts: &Facts) -> Vec<(String, String, String, bool)> {
+        let mut out: Vec<(String, String, String, bool)> = facts
+            .imports
+            .iter()
+            .map(|import| (import.module.clone(), import.name.clone(), import.alias.clone(), import.kind == facts::IMPORT_STAR))
+            .collect();
+        out.sort();
+        out
+    }
+    let lexer = shape(&lexer_facts(source));
+    let deep = shape(&deep_facts(source));
+    assert_eq!(lexer, deep, "the two readers import different things");
+    assert!(deep.contains(&(".alloc.boxed".to_string(), "Box".to_string(), "Box".to_string(), false)), "{deep:?}");
+}
+
 /// P5-11: every block keyword routes through the same block handling, so a
 /// statement inside a block is read as a statement — a new keyword cannot
 /// silently merge the body into one value and drop what is in it.
