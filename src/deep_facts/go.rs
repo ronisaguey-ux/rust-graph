@@ -318,3 +318,323 @@ impl<'a> Walker<'a> {
         for (idx, &child) in all.iter().enumerate() {
             if self.kind(child) == "=" {
                 found_eq = true;
+                let Some(&rhs) = all[idx + 1..].iter().find(|&&c| !self.is_layout(c) && self.kind(c) != "ref") else {
+                    continue;
+                };
+                if let Some(target) = self.cs_decl_target(&all[..idx]) {
+                    self.cs_bind_constructed(target, rhs);
+                }
+            }
+        }
+        if found_eq {
+            return;
+        }
+        let children: Vec<u32> = all.into_iter().filter(|&child| !self.is_layout(child)).collect();
+        // The grammar keeps no `=` in a declaration: `var webHost =
+        // CreateHostBuilder(..)?.Build()` is `local_variable_declaration var
+        // identifier invocation_expression`, so the initializer is the last
+        // child and the declarator is the name right before it.
+        let Some(&initializer) = children.last() else {
+            return;
+        };
+        if matches!(
+            self.kind(initializer),
+            "identifier" | "predefined_type" | "generic_type" | "qualified_type" | "nullable_type" | "pointer_type"
+        ) {
+            return;
+        }
+        // `var context.Response.Headers = ToBase64String(x)` binds the dotted
+        // path the one-pass reader writes, not just the last name.
+        let Some(target) = self.cs_decl_target(&children[..children.len() - 1]) else {
+            return;
+        };
+        self.cs_bind_constructed(target, initializer);
+    }
+
+    /// Extract the target name from the prefix before `=` in a C# declaration.
+    /// Skips trailing `[...]` when an element-access assignment (`bounds[i] = ...`)
+    /// was parsed as a declaration, accepts C# contextual keywords (`and`,
+    /// `file`, `set`, ...), and strips the verbatim `@` prefix (`@event`).
+    pub(crate) fn cs_decl_target(&self, prefix: &[u32]) -> Option<String> {
+        let mut i = prefix.len();
+        let mut bracket_depth = 0usize;
+        while i > 0 {
+            i -= 1;
+            let child = prefix[i];
+            let kind = self.kind(child);
+            if matches!(kind, "whitespace" | "comment") {
+                continue;
+            }
+            if kind == "]" {
+                bracket_depth += 1;
+                continue;
+            }
+            if kind == "[" {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                continue;
+            }
+            if bracket_depth > 0 {
+                continue;
+            }
+            let is_name = kind == "identifier"
+                || matches!(kind, "member_access" | "field_access")
+                || (self.language.name == "csharp"
+                    && (self.kinds.soft.contains(&kind)
+                        || matches!(
+                            kind,
+                            "file"
+                                | "set"
+                                | "remove"
+                                | "get"
+                                | "init"
+                                | "add"
+                                | "value"
+                                | "and"
+                                | "or"
+                                | "not"
+                                | "when"
+                                | "where"
+                                | "with"
+                                | "from"
+                                | "into"
+                                | "let"
+                                | "join"
+                                | "on"
+                                | "equals"
+                                | "by"
+                                | "ascending"
+                                | "descending"
+                                | "group"
+                                | "select"
+                                | "order"
+                                | "alias"
+                                | "async"
+                                | "await"
+                                | "dynamic"
+                                | "nameof"
+                                | "notnull"
+                                | "unmanaged"
+                                | "managed"
+                                | "required"
+                                | "scoped"
+                                | "args"
+                        )));
+            if is_name {
+                let raw = if matches!(kind, "member_access" | "field_access") {
+                    self.path_of(child)
+                } else {
+                    self.text_string(child)
+                };
+                let clean = if self.language.name == "csharp" {
+                    raw.strip_prefix('@').unwrap_or(&raw).to_string()
+                } else {
+                    raw
+                };
+                return (!clean.is_empty()).then_some(clean);
+            }
+        }
+        None
+    }
+
+    /// Bind `target` to the class of the call at the head of `value`: the
+    /// one-pass reader names a binding after the first call it reads, even when
+    /// the chain goes on past it (`CreateHostBuilder(..)?.Build()` binds
+    /// `CreateHostBuilder`), and only a capitalised name is a class.
+    pub(crate) fn cs_bind_constructed(&mut self, target: String, value: u32) {
+        let mut pending = vec![value];
+        let mut earliest: Option<(u32, u32)> = None;
+        while let Some(node) = pending.pop() {
+            if matches!(
+                self.kind(node),
+                "invocation_expression" | "object_creation" | "object_creation_expression" | "call_expression" | "generic_invocation"
+            ) {
+                let start = self.node(node).start;
+                if earliest.map_or(true, |(at, _)| start < at) {
+                    earliest = Some((start, node));
+                }
+            }
+            for child in self.children(node) {
+                pending.push(child);
+            }
+        }
+        let Some((_, call)) = earliest else {
+            return;
+        };
+        // `CreateHostBuilder(..)?.Build()`: the binding names the call at the
+        // head of the chain, so the callee is followed to its leftmost call
+        // before the name is read.
+        let mut node = call;
+        loop {
+            let callee = self.decl_callee(node);
+            if callee == node {
+                break;
+            }
+            let Some(inner) = self.children(callee).into_iter().find(|&child| !self.is_layout(child)) else {
+                break;
+            };
+            if !matches!(
+                self.kind(inner),
+                "invocation_expression" | "object_creation" | "object_creation_expression" | "call_expression" | "generic_invocation"
+            ) {
+                break;
+            }
+            node = inner;
+        }
+        let path = self.decl_path(node);
+        let last = path.rsplit('.').next().unwrap_or("");
+        if last.starts_with(|ch: char| ch.is_uppercase()) {
+            self.facts.vars.push((target, last.to_string()));
+        }
+    }
+
+    /// `int total = 0;`, `List<Item> items = f();`, `private Map<...> index;`.
+    /// With an initializer the lexer writes an assignment to the declared name;
+    /// without one the statement is an expression, and the type names are in it.
+
+    /// The names a Java declaration binds, read the way the lexer reads them:
+    /// every leaf before the initializer's `=`, split at commas, and the last
+    /// name of each part. The commas inside a generic type split too, because
+    /// the lexer's unpacker counts only brackets: `Map<K, List<Item>> items`
+    /// binds `K` and `items` to it.
+
+    /// Every leaf of a node, in source order.
+    pub(crate) fn collect_leaves(&self, id: u32, out: &mut Vec<u32>) {
+        let mut pending = vec![id];
+        let mut order = Vec::new();
+        while let Some(node) = pending.pop() {
+            let mut child = self.node(node).first_child;
+            let mut kids = Vec::new();
+            while child != NONE {
+                kids.push(child);
+                child = self.node(child).next_sibling;
+            }
+            if kids.is_empty() {
+                order.push(node);
+            } else {
+                for &kid in kids.iter().rev() {
+                    pending.push(kid);
+                }
+            }
+        }
+        out.extend(order);
+    }
+
+    /// `for _, v := range xs { ... }`: the lexer's `{` after the clause is not a
+    /// block (the clause holds a top-level assignment), so the loop is one
+    /// statement and the event's value carries the body's names too.
+    pub(crate) fn go_range_loop(&mut self, id: u32) {
+        let mut targets = Vec::new();
+        if let Some(clause) = self.child_of_kind(id, "range_clause") {
+            for child in self.children(clause) {
+                if matches!(self.text_string(child).as_str(), ":=" | "=") {
+                    break;
+                }
+                if self.is_layout(child) {
+                    continue;
+                }
+                if self.kind(child) == "expression_list" {
+                    for part in self.children(child) {
+                        if let Some(target) = self.decl_target(part) {
+                            targets.push(target);
+                        }
+                    }
+                } else if let Some(target) = self.decl_target(child) {
+                    targets.push(target);
+                }
+            }
+        }
+        // The whole statement, body included: the lexer writes the range clause
+        // and the loop body as one value (`for _, a := range xs { go f(a) }`
+        // merges both), so narrowing this to the clause alone invented a
+        // disagreement that was not there.
+        let value = self.decl_value(id);
+        let line = self.line(id);
+        self.lexer_event(b'a', line, &targets, &value, false);
+        self.event("[\"b\"]");
+    }
+
+    /// `a, b := f()`, `x = y`, `xs[i] += 1`.
+    pub(crate) fn go_assign(&mut self, id: u32) {
+        let children = self.children(id);
+        let split = children.iter().position(|&child| {
+            self.node(child).first_child == NONE
+                && matches!(self.text_string(child).as_str(), "=" | ":=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "&^=")
+        });
+        let Some(at) = split else { return };
+        let operator = self.text_string(children[at]);
+        let targets: Vec<String> = children[..at]
+            .iter()
+            .filter(|&&child| !self.is_layout(child))
+            .filter_map(|&child| self.decl_target(child))
+            .collect();
+        if !targets.is_empty() {
+            let mut rhs_exprs: Vec<u32> = Vec::new();
+            for &c in &children[at + 1..] {
+                if self.is_layout(c) || self.kind(c) == "," {
+                    continue;
+                }
+                if self.kind(c) == "expression_list" {
+                    for ec in self.children(c) {
+                        if !self.is_layout(ec) && self.kind(ec) != "," {
+                            rhs_exprs.push(ec);
+                        }
+                    }
+                } else {
+                    rhs_exprs.push(c);
+                }
+            }
+            for (t, &e) in targets.iter().zip(rhs_exprs.iter()) {
+                if let Some(class) = self.constructed_class(e) {
+                    self.facts.vars.push((t.clone(), class));
+                }
+            }
+        }
+        // `verifyString := func(s string) { … }`: the one-pass lexer opens a
+        // function symbol for the name a literal is bound to, because a `func(`
+        // that follows a binder reads as a definition to it. The tree keeps
+        // only the literal, so the name was the one fact every Go file with a
+        // callback lost — 1,162 symbol losses, one per file.
+        if let [target] = targets.as_slice() {
+            // The binder must be a plain name. `indexers[nodeIndex] = func(obj any) …`
+            // binds through an index expression, and the target read as the map's
+            // name filed the literal under `indexers`: a function symbol the
+            // lexer never opens, so every statement of that body was orphaned
+            // (kubernetes.go newIndexedPodsInformer: 10 rows).
+            let binder = children[..at].iter().copied().find(|&child| !self.is_layout(child));
+            let plain_name = binder.is_some_and(|child| {
+                let kind = self.kind(child);
+                kind == "identifier"
+                    || self.kinds.soft.contains(&kind)
+                    // `db.head.memTruncationCallBack = func() {`: a selector is
+                    // a name the lexer opens a symbol for too, so only targets
+                    // that are not names (`m["a"]`) are left out.
+                    || matches!(kind, "selector_expression" | "field_access" | "this" | "unary_expression")
+            });
+            if plain_name {
+                if let Some(literal) = self.go_find_func_literal(&children[at + 1..]) {
+                    let line = self.line(id);
+                    self.go_bind_func_literal(target, literal, line);
+                }
+            }
+        }
+        let value = self.decl_values(&children[at + 1..]);
+        let line = self.line(id);
+        let weak = !matches!(operator.as_str(), "=" | ":=");
+        self.lexer_event(b'a', line, &targets, &value, weak);
+    }
+
+
+    /// The first `func_literal` among these nodes: `x := func() {}`, or the
+    /// literal at the head of a call, `x := wrap(func() {})`.
+    fn go_find_func_literal(&self, nodes: &[u32]) -> Option<u32> {
+        for &node in nodes {
+            match self.kind(node) {
+                "func_literal" => return Some(node),
+                "call_expression" => {
+                    if let Some(callee) = self.children(node).into_iter().find(|&c| !self.is_layout(c)) {
+                        if self.kind(callee) == "func_literal" {
+                            return Some(callee);
+                        }
+                    }
+                }
+                "expression_list" => {
