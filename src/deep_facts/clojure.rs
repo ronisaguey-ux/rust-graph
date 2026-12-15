@@ -958,3 +958,282 @@ impl<'a> Walker<'a> {
         }
 
         // A3: defmulti / defmethod
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            for kw in ["(defmulti ", "(defmethod "] {
+                if tr.starts_with(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A4: defmacro / defonce / declare
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            let tr = clean.trim();
+            for kw in ["(defmacro ", "(defonce ", "(declare "] {
+                if tr.starts_with(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A5: threading macros
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(-> ", "(->> ", "(some-> ", "(some->> ", "(cond-> ", "(as-> "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A6: loop / recur
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(loop ", "(recur "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A7: letfn / if-let / when-let / if-some / when-some
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(letfn ", "(if-let ", "(when-let ", "(if-some ", "(when-some "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A8: cond / condp / case
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(cond ", "(condp ", "(case "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A9: try / catch / finally / throw
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(try ", "(catch ", "(finally ", "(throw "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A10: atom / swap! / reset! / deref
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(atom ", "(swap! ", "(reset! ", "(deref "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A11: assoc / update / dissoc
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(assoc ", "(assoc-in ", "(update ", "(update-in ", "(dissoc "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A12: map / filter / reduce / transduce
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(mapv ", "(filterv ", "(reduce ", "(transduce ", "(into "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A13: doseq / dotimes / for
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(doseq ", "(dotimes ", "(for "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A14: with-open / with-redefs / binding
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(with-open ", "(with-redefs ", "(binding "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A15: deftest / testing / is / are
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(deftest ", "(testing ", "(is ", "(are "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A16: clojure.spec forms
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(s/def ", "(s/fdef ", "(s/valid? ", "(s/conform "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    let leaf = kw.trim_start_matches('(').trim().rsplit('/').next().unwrap_or("");
+                    add_call(&mut self.facts.symbols, owner, leaf, lno);
+                }
+            }
+        }
+
+        // A17: reader conditionals
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            if clean.contains("#?(") || clean.contains("#?@(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_clj_idents(&clean);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A18: apply / partial / comp / juxt
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(apply ", "(partial ", "(comp ", "(juxt "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A19: ex-info / ex-data / ex-message
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(ex-info ", "(ex-data ", "(ex-message "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A20: future / promise / deliver / delay
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(future ", "(promise)", "(deliver ", "(delay "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    let name = kw.trim_matches(|c| c == '(' || c == ')' || c == ' ');
+                    add_call(&mut self.facts.symbols, owner, name, lno);
+                }
+            }
+        }
+
+        // A21: dosync / alter / ref-set / commute
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(dosync ", "(alter ", "(ref-set ", "(commute "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A22: doto / proxy / gen-class
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(doto ", "(proxy ", "(gen-class "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A23: lazy-seq / lazy-cat / doall / dorun
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(lazy-seq ", "(lazy-cat ", "(doall ", "(dorun "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A24: with-meta / vary-meta / meta
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(with-meta ", "(vary-meta ", "(meta "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+
+        // A25: require / refer / in-ns / alias
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_clj_comment(raw_line);
+            for kw in ["(require ", "(refer ", "(in-ns ", "(alias "] {
+                if clean.contains(kw) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+                }
+            }
+        }
+    }
+}
