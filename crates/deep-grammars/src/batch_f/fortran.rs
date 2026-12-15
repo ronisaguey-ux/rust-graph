@@ -115,6 +115,7 @@ rust_graph_deep::grammar! { FORTRAN {
         KW_CONTAINS = "contains",
         KW_RESULT = "result",
         KW_EXTERNAL = "external",
+        KW_INTRINSIC = "intrinsic",
         KW_GO = "go",
         KW_TO = "to",
         KW_CYCLE = "cycle",
@@ -153,6 +154,8 @@ rust_graph_deep::grammar! { FORTRAN {
         | return_statement
         | stop_statement
         | continue_statement
+        | external_statement
+        | intrinsic_statement
         | contains_statement
         | assignment_statement,
 
@@ -223,6 +226,10 @@ rust_graph_deep::grammar! { FORTRAN {
     return_statement: "return",
     stop_statement: "stop",
     continue_statement: "continue",
+    /// `EXTERNAL`/`INTRINSIC` name procedures the linker resolves; they are
+    /// specification statements with no type spec in front of them.
+    external_statement: "external" _name ("," _name)*,
+    intrinsic_statement: "intrinsic" _name ("," _name)*,
     contains_statement: "contains",
 
     assignment_statement: _expression,
@@ -441,6 +448,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"CONTAINS" => KW_CONTAINS,
         b"RESULT" => KW_RESULT,
         b"EXTERNAL" => KW_EXTERNAL,
+        b"INTRINSIC" => KW_INTRINSIC,
         b"GO" => KW_GO,
         b"TO" => KW_TO,
         b"CYCLE" => KW_CYCLE,
@@ -500,6 +508,16 @@ mod tests {
                 "assignment_statement",
                 "assignment_statement",
                 "io_statement",
+                "end_statement",
+            ],
+        ),
+        (
+            "specs.f",
+            &[
+                "program_statement",
+                "external_statement",
+                "intrinsic_statement",
+                "call_statement",
                 "end_statement",
             ],
         ),
