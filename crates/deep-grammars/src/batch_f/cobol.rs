@@ -32,7 +32,9 @@ rust_graph_deep::grammar! { COBOL {
     lex = lex_cobol;
 
     tokens {
-        NEWLINE = "newline",
+        // A COBOL sentence runs to its period; a line break is layout, not a
+        // statement end, so the parser never sees it.
+        NEWLINE = "newline" trivia,
         PERIOD = ".",
         COMMA = ",",
         LPAREN = "(" open parens,
@@ -119,9 +121,7 @@ rust_graph_deep::grammar! { COBOL {
         KW_OR = "OR",
     }
 
-    program: _line*,
-
-    _line: NEWLINE | _sentence,
+    program: _sentence*,
 
     _sentence:
         division_header
@@ -129,16 +129,16 @@ rust_graph_deep::grammar! { COBOL {
         | paragraph_header
         | _statement,
 
-    division_header: division_name "DIVISION" PERIOD [NEWLINE],
+    division_header: division_name "DIVISION" PERIOD,
     division_name:
         "IDENTIFICATION" | "ENVIRONMENT" | "DATA" | "PROCEDURE",
-    section_header: section_name "SECTION" PERIOD [NEWLINE],
+    section_header: section_name "SECTION" PERIOD,
     section_name:
         IDENT | "WORKING-STORAGE" | "LINKAGE" | "FILE" | "CONFIGURATION",
-    paragraph_header: paragraph_name PERIOD [NEWLINE],
+    paragraph_header: paragraph_name PERIOD,
     paragraph_name: IDENT | "PROGRAM-ID",
 
-    _statement: _statement_kind PERIOD [NEWLINE],
+    _statement: _statement_kind PERIOD,
 
     _statement_kind:
         move_statement
@@ -171,7 +171,7 @@ rust_graph_deep::grammar! { COBOL {
         | "DIVIDE" _operand+ "INTO" _operand+ ["GIVING" _operand+],
     if_statement: "IF" _expression ["THEN"] _if_item* [else_clause] ["END-IF"],
     else_clause: "ELSE" _if_item*,
-    _if_item: NEWLINE | _statement_kind,
+    _if_item: _statement_kind,
     stop_statement: "STOP" "RUN",
     goback_statement: "GOBACK",
     continue_statement: "CONTINUE" | "EXIT",
@@ -430,6 +430,23 @@ mod tests {
                 "accept_statement",
                 "set_statement",
                 "if_statement",
+                "stop_statement",
+            ],
+        ),
+        (
+            "multiline.cob",
+            &[
+                "division_header",
+                "paragraph_header",
+                "paragraph_header",
+                "division_header",
+                "section_header",
+                "data_description",
+                "data_description",
+                "division_header",
+                "paragraph_header",
+                "move_statement",
+                "display_statement",
                 "stop_statement",
             ],
         ),
