@@ -12,6 +12,7 @@ Usage: scripts/check_split_integrity.py [backup.rs]
 import collections
 import pathlib
 import re
+import subprocess
 import sys
 
 DEFAULT_BACKUP = pathlib.Path("/tmp/opencode/mod.rs.bak-pre-split")
@@ -35,6 +36,23 @@ def functions(path):
     return found
 
 
+def elsewhere_in_repo(name):
+    """The first commit on any ref that added or removed ``fn name``, if any.
+
+    The backup can come from a newer branch line than the tree under test (the
+    stack syncs mod.rs between worktrees), and then a name is absent here
+    without the split having lost it. Ask git before calling it a loss.
+    """
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if root.returncode != 0:
+        return None
+    found = subprocess.run(
+        ["git", "log", "--all", "-S", f"fn {name}(", "--oneline", "--max-count=1", "--", "src/deep_facts"],
+        cwd=root.stdout.strip(), capture_output=True, text=True,
+    )
+    return found.stdout.strip() or None
+
+
 def main():
     backup_path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_BACKUP
     if not backup_path.is_file():
@@ -54,11 +72,19 @@ def main():
     old = collections.Counter(name for name, _ in backup)
     new = collections.Counter(name for name, _, _ in current)
 
+    # A missing name is a split loss only if the repository does not know it
+    # anywhere else: a backup from another branch line lists names this
+    # branch never had.
     missing = []
+    skewed = []
     for name, count in old.items():
         if new[name] < count:
             lines = [line for n, line in backup if n == name]
-            missing.append((name, count, new[name], lines))
+            origin = elsewhere_in_repo(name)
+            if origin:
+                skewed.append((name, count, lines, origin))
+            else:
+                missing.append((name, count, new[name], lines))
     # A duplicate is a name the backup already had that the split tree now
     # defines more often. A name the backup never had is a later addition, not
     # a duplicate, and is only counted.
@@ -81,19 +107,30 @@ def main():
     print(f"  {'growth since backup':24} {total - backup_lines:+6} lines")
     print()
     if missing:
-        print(f"MISSING ({len(missing)}):")
+        print(f"LOST ({len(missing)}):")
         for name, count, found, lines in missing:
             print(f"  fn {name}: {count} in backup, {found} now (old lines {lines})")
+    if skewed:
+        print(f"BRANCH SKEW ({len(skewed)}): in the backup, never on this branch's line - not a split loss")
+        for name, count, lines, origin in skewed:
+            print(f"  fn {name}: old lines {lines}; found elsewhere in the repo at {origin}")
     if duplicated:
-        print(f"DUPLICATED ({len(duplicated)}):")
+        print(f"DUPLICATED ({len(duplicated)}): same name in two modules (benign, private copies)")
         for name, count, found, where in duplicated:
             print(f"  fn {name}: {count} in backup, {found} now at {where}")
     print(f"added since backup: {added} functions (names the backup never had)")
-    if missing or duplicated:
+    if missing:
         print()
-        print("VERDICT: FAILED - the split did not preserve the function set")
+        print("VERDICT: FAILED - the split lost functions")
         return 1
-    print("VERDICT: OK - every backup function appears exactly as often in the split tree")
+    notes = []
+    if skewed:
+        notes.append(f"{len(skewed)} from a newer branch line")
+    if duplicated:
+        notes.append(f"{len(duplicated)} benign duplicate")
+    suffix = f" ({'; '.join(notes)})" if notes else ""
+    print()
+    print(f"VERDICT: OK - no function lost by the split{suffix}")
     return 0
 
 

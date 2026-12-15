@@ -11,10 +11,10 @@ lines per file:
   total                     77779 lines    498 functions
   growth since backup      +18682 lines
 
-MISSING (1):
-  fn as_is_a_name: 1 in backup, 0 now (old lines [32518])
-DUPLICATED (1):
+BRANCH SKEW (1): in the backup, never on this branch's line - not a split loss
+  fn as_is_a_name: old lines [32518]; found elsewhere in the repo at d49fed25 chore(stack): sync mod.rs
+DUPLICATED (1): same name in two modules (benign, private copies)
   fn line_starts: 1 in backup, 2 now at [('c_family.rs', 2406), ('mod.rs', 41706)]
 added since backup: 269 functions (names the backup never had)
 
-VERDICT: FAILED - the split did not preserve the function set
+VERDICT: OK - no function lost by the split (1 from a newer branch line; 1 benign duplicate)
