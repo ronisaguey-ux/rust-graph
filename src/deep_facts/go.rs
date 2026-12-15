@@ -8764,6 +8764,10 @@ fn dotted_piece(text: &str) -> bool {
                     | "fun_after" | "fun_clauses" | "fun_ref" | "fun_ref_module" | "fun_ref_name"
                     | "string_concat" | "record_update" | "type_union" | "range_expression"
                     | "fun_named" | "fun_name"
+                    | "record_ref" | "record_suffix" | "binary_literal" | "binary_item"
+                    | "binary_value" | "binary_postfix" | "binary_type" | "binary_type_value"
+                    | "maybe_body" | "maybe_item" | "fun_form" | "fun_type_body" | "fun_inner"
+                    | "fun_ref_body" | "spec_continuation" | "map_update"
             )
         {
             let mut parts = Vec::new();
