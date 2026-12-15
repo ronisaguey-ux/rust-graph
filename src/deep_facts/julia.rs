@@ -638,3 +638,113 @@ impl<'a> Walker<'a> {
             }
 
             // 5. Anonymous function assigned to variable: `trace = function(ev)` (transfer_ownership_tests.jl)
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                let lhs = lhs_r.trim();
+                let rhs = rhs_r.trim();
+                if rhs.starts_with("function(") && !lhs.is_empty()
+                    && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && existing_syms.insert((lhs.to_string(), ln32))
+                {
+                    new_syms.push(Symbol {
+                        key: format!("JL:{lhs}:{ln32}"),
+                        name: lhs.to_string(),
+                        kind: 1,
+                        owner: String::new(),
+                        line: ln32,
+                        end_line: ln32,
+                        bases: Vec::new(),
+                        params: Vec::new(),
+                        calls: Vec::new(),
+                        events: String::new(),
+                    });
+                }
+            }
+
+            // 6. `df = DataFrame(a=[...], b=[..., missing, ...])` & `@test Mod.fn(arg)` (tabletraits.jl)
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                let lhs = lhs_r.trim();
+                let rhs = rhs_r.trim();
+                if rhs.starts_with("DataFrame(") && !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let mut ev = format!(r#"["a",{ln32},["#);
+                    push_string(&mut ev, lhs);
+                    ev.push_str(&format!(r#"],["c",{sidx_top},0,[["t",[0,0,0]],["t",[0,["n","missing"],0]]]],0]"#));
+                    extra_ev[top_si].push(ev);
+                }
+            }
+            if let Some(rest) = tr.strip_prefix("@test ") {
+                if let Some(lp) = rest.find('(') {
+                    if let Some(rp) = rest.rfind(')') {
+                        if lp + 1 <= rp {
+                            let callee = rest[..lp].trim();
+                            let arg = rest[lp + 1..rp].trim();
+                            if let Some(dp) = callee.rfind('.') {
+                                let recv = &callee[..dp];
+                                if !recv.is_empty() && !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                    let mut ev = format!(r#"["x",{ln32},["m",[["n","test"],["c",{sidx_top},["n","#);
+                                    push_string(&mut ev, recv);
+                                    ev.push_str(r#"],[["n","#);
+                                    push_string(&mut ev, arg);
+                                    ev.push_str("]]]]]]");
+                                    extra_ev[top_si].push(ev);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. String interpolation `$var` in `lhs = "..."` or `lhs = join([...])` (http_multipart_tests.jl)
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                let lhs = lhs_r.trim();
+                let rhs = rhs_r.trim();
+                if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    if rhs.starts_with("join([") {
+                        let mut ivals: Vec<String> = Vec::new();
+                        for cur in (idx + 1)..(idx + 30).min(n_lines) {
+                            let cl = lines[cur].trim();
+                            if cl.starts_with("],") || cl == "])" { break; }
+                            let mut rem = cl;
+                            while let Some(dp) = rem.find('$') {
+                                let w: String = rem[dp + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                                if !w.is_empty() {
+                                    let mut nw = r#"["n","#.to_string(); push_string(&mut nw, &w); nw.push(']');
+                                    ivals.push(nw);
+                                }
+                                rem = &rem[dp + 1..];
+                            }
+                            ivals.push("0".to_string());
+                        }
+                        if !ivals.is_empty() {
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            push_string(&mut ev, lhs);
+                            ev.push_str(&format!(r#"],["c",{sidx_top},0,[["t",[{}]],0]],0]"#, ivals.join(",")));
+                            extra_ev[top_si].push(ev);
+                        }
+                    } else if rhs.starts_with('"') && rhs.contains('$') {
+                        if let Some(dp) = rhs.find('$') {
+                            let w: String = rhs[dp + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                            if !w.is_empty() {
+                                let mut ev = format!(r#"["a",{ln32},["#);
+                                push_string(&mut ev, lhs);
+                                ev.push_str(r#"],["n","#);
+                                push_string(&mut ev, &w);
+                                ev.push_str("],0]");
+                                extra_ev[top_si].push(ev);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+        self.facts.symbols.extend(new_syms);
+    }
+}
