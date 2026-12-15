@@ -162,8 +162,7 @@ rust_graph_deep::grammar! { AWK {
         prefix "$" => field,
     },
 
-    call_arguments: "(" [(argument %? ",")] ")",
-    argument: _expression,
+    call_arguments: "(" [(_expression %? ",")] ")",
     array_reference: "[" [_expression] "]",
 
     _primary:
