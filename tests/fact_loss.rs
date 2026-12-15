@@ -345,6 +345,19 @@ fn fact_loss_tcl_nested_scripts_are_read() {
     assert!(failed.is_empty(), "Tcl guard losses:\n{}", failed.join("\n"));
 }
 
+/// Tcl: the one-pass reader keeps a statement open while a line ends in an
+/// operator, so it stamps the statement's rows on the line the run began. The
+/// CST reader starts the command where it starts, so the same rows are written
+/// at both lines - an extra copy only ever adds a fact to the record.
+#[test]
+fn fact_loss_tcl_a_continued_statement_writes_both_lines() {
+    let source = b"set a 1\n/*\n * note.\n */\nset map [] = {\n  x y\n}\n";
+    let deep = deep_facts(source, Lang::Tcl);
+    let events: String = deep.symbols.iter().map(|symbol| symbol.events.as_str()).collect();
+    assert!(events.contains("[\"a\",5,"), "no assignment at its own line: {events}");
+    assert!(events.contains("[\"a\",2,"), "no assignment at the line the run began: {events}");
+}
+
 /// Report one file into `out`; returns whether it had a loss and the tally.
 fn report_file(path: &Path, out: &mut String) -> (bool, Tally) {
     let bytes = fs::read(path).expect("file");
