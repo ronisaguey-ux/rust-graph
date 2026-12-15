@@ -133,6 +133,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         KW_HANDLES = "Handles",
         KW_WHEN = "When",
         KW_ME = "Me",
+        KW_TYPEOF = "TypeOf",
     }
 
     source: _line*,
@@ -272,8 +273,13 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         postfix "." _name => member_access,
     },
 
+    /// `TypeOf x Is T`: the operand and `Is T` are already an expression (a
+    /// comparison), so the node only marks the prefix the lexer had to read.
+    type_of_expression: "TypeOf" _expression,
+
     _primary:
-        _name
+        type_of_expression
+        | _name
         | NUMBER
         | STRING
         | DATE
@@ -442,6 +448,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"HANDLES" => KW_HANDLES,
         b"WHEN" => KW_WHEN,
         b"ME" => KW_ME,
+        b"TYPEOF" => KW_TYPEOF,
         _ => IDENT,
     }
 }
@@ -453,6 +460,7 @@ mod tests {
 
     const VALID: &[(&str, &[&str])] = &[
         ("ArrayInitializer.vb", &["unmodified_declaration"]),
+        ("TypeOfCheck.vb", &["unmodified_declaration"]),
         ("Module1.vb", &["import_statement", "import_statement", "unmodified_declaration"]),
         ("Report.vb", &["import_statement", "declaration"]),
         ("Service.vb", &["namespace_block"]),
