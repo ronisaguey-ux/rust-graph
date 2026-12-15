@@ -589,6 +589,15 @@ pub fn lex_sh(c: &mut Cursor) -> Kind {
             redirect_target(c);
             REDIRECT
         }
+        // zsh `&|` and bash `&!`: background the job and disown it. The second
+        // byte is not a pipe or a negation, so the pair is one `&` terminator;
+        // read apart, the `|` opened a pipeline with no command after it and
+        // the file ended in an error node (67 zsh completion files error at
+        // their closing `} &|` line).
+        b'&' if matches!(c.peek_at(1), b'|' | b'!') => {
+            c.bump_n(2);
+            AMP
+        }
         b'&' => {
             c.bump();
             AMP
