@@ -402,7 +402,28 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let args_s = if is_paren_call && kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]" } else { "[0]" };
+                        // The argument the call reads stays inside the call: the
+                        // lexer writes `onPress msg` as `c(0;[n:msg])`, and the
+                        // guard compares a lexer call against the atoms inside the
+                        // CST's calls. A bare `0` there dropped every argument name
+                        // the surrounding merge carried beside it.
+                        let args_s = if is_paren_call && kf + 1 < cb.len() && cb[kf + 1] == b')' {
+                            "[]".to_string()
+                        } else if kf < cb.len() && is_id_start(cb[kf]) {
+                            let ast = kf;
+                            let mut ai = kf + 1;
+                            while ai < cb.len() {
+                                if is_id_cont(cb[ai]) { ai += 1; }
+                                else if cb[ai] == b'.' && ai + 1 < cb.len() && is_id_start(cb[ai + 1]) { ai += 1; }
+                                else { break; }
+                            }
+                            let mut arg = r#"[0,["n","#.to_string();
+                            push_string(&mut arg, &code[ast..ai]);
+                            arg.push_str("]]");
+                            arg
+                        } else {
+                            "[0]".to_string()
+                        };
                         toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
                     }
                     if let Some(pd) = prev_ended_dot.take() {
