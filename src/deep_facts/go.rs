@@ -2013,6 +2013,9 @@ impl<'a> Walker<'a> {
     /// leaf whose text matches the receiver spelled `cc.cc.mu` as
     /// `self.self.mu`, a value the lexer never writes (transport.go:2959).
     pub(crate) fn decl_path_seg(&self, id: u32, root: bool) -> String {
+        if let Some(path) = self.language_path_segment(id, root) {
+            return path;
+        }
         match self.kind(id) {
             "identifier" | "type_identifier" | "field_identifier" | "this" | "super" => {
                 let text = self.text_string(id);
@@ -2135,7 +2138,6 @@ impl<'a> Walker<'a> {
                 out
             }
             // `(InheritMe) from`: the type half of a cast.
-            "cast_type" if self.language.name == "java" => self.java_cast_type_path(id, root),
             "cast_type" => self.last_name(id).or_else(|| self.leaf_name(id)).unwrap_or_default(),
             "generic_type" => {
                 self.children(id).first().map(|&base| self.decl_path_seg(base, root)).unwrap_or_default()
@@ -12705,9 +12707,7 @@ fn dotted_piece(text: &str) -> bool {
                 // one-pass reader files it as the keyword form
                 // (`k(route):c(0;[n:delegates])`); read as a plain merge it
                 // disagreed at every such call.
-                || (self.kinds.family == Family::Java
-                    && kind == "assignment_expression"
-                    && self.java_keyword_argument(child))
+                || (kind == "assignment_expression" && self.language_keyword_argument(child))
                 // PHP's `generateMPH($map, $fast = false)`: the one-pass reader
                 // drops the `$` and files `fast =` as the keyword form, and the
                 // tree formed the assignment as its value alone, so the name
