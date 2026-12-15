@@ -127,6 +127,13 @@ impl<'a> Walker<'a> {
             let lno = (idx + 1) as u32;
             let tr = raw.trim();
             if tr.is_empty() || tr.starts_with('#') { continue; }
+            // `{% skip_file unless ... %}`: the grammar does not model macro
+            // expressions, so the body is an ERROR, but the one-pass reader
+            // reads skip_file there as a call. Mirror it: the llvm enum tables
+            // all open with this line (17 files).
+            if tr.starts_with("{%") && tr.contains("skip_file") {
+                push_call(&mut self.facts.symbols, 0, "skip_file", lno);
+            }
             let rest = tr.strip_prefix("private ").or_else(|| tr.strip_prefix("protected ")).unwrap_or(tr);
             for kw in ["getter?", "property?", "getter!", "property!", "getter", "property"] {
                 if let Some(after) = rest.strip_prefix(kw).and_then(|s| s.strip_prefix(' ')) {
