@@ -354,14 +354,18 @@ rust_graph_deep::grammar! { C {
         // parenthesised abstract declarator and matched nothing below, so every
         // prototype with a callback parameter kept an error node.
         &(declaration_specifiers parenthesized_abstract)
-            declaration_specifiers parenthesized_abstract abstract_suffix*
-        | declaration_specifiers [user_type_name] [_declarator_or_abstract]
+            declaration_specifiers parenthesized_abstract abstract_suffix* [_parameter_macro]
+        | declaration_specifiers [user_type_name] [_declarator_or_abstract] [_parameter_macro]
         | user_parameter
         | "...",
     /// `Foo *self`, `Foo*`, `Foo`: a typedef name and either a named or an
     /// abstract declarator.
     user_parameter: user_type_name _declarator_or_abstract,
     _declarator_or_abstract: pointer* [direct_declarator] abstract_suffix*,
+    /// `void *key __stored_key`: a macro after a parameter's declarator is an
+    /// attribute of the parameter (`__attribute__((unused))` under another
+    /// name), and a parameter never ends with two names in a row otherwise.
+    _parameter_macro: attribute* trailing_macro,
 
     /// `*`, `**`, `*(*)(void)`: pointers, an optional parenthesised part and
     /// suffixes. It always starts with a `*`, so a `(` after a type id is still
@@ -870,6 +874,10 @@ mod kinds {
                 ("macro_qualified_item", "EXPORT int public_entry(int argc, char **argv);"),
                 ("specified_macro_item", "static EXPORT int hidden_entry(void) {\n    return 0;\n}"),
             ],
+        ),
+        (
+            "c_parameter_macro.c",
+            &[("trailing_macro", "__stored_key")],
         ),
         (
             "c_typedef_names.c",
