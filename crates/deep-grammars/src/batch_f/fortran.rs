@@ -578,6 +578,18 @@ mod tests {
                 "assignment_statement",
             ],
         ),
+        (
+            "do_while.f",
+            &[
+                "program_statement",
+                "implicit_statement",
+                "declaration",
+                "assignment_statement",
+                "do_statement",
+                "end_statement",
+                "assignment_statement",
+            ],
+        ),
     ];
 
     #[test]
