@@ -218,7 +218,12 @@ rust_graph_deep::grammar! { CRYSTAL {
         fun_declaration
         | struct_definition
         | alias_declaration
-        | type_declaration,
+        | type_declaration
+        | lib_constant,
+    /// A `NAME = value` constant inside `lib`: the C bindings declare their
+    /// flags and limits this way (`TCP_NODELAY = 1`), and `lib_body` otherwise
+    /// has no statement that starts with a constant.
+    lib_constant: CONSTANT "=" _expression,
     fun_declaration: "fun" IDENT [parameters] [":" _type],
     type_declaration: "type" IDENT "=" _type,
 
