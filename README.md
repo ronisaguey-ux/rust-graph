@@ -196,8 +196,6 @@ sweep ran and its rows were not counted separately.
 | Visual Basic | `.vb` `.bas` `.cls` `.vbs` | 1 | — |  |
 | Zig | `.zig` | 198 | 9,159 |  |
 | AWK | `.awk` | 284 | 883 |  |
-| Assembly | `.asm` `.s` | 0 | — |  |
-| JSON | `.json` | 0 | — |  |
 
 Adding a language means adding rows to one table (`src/langs.rs`) — extension,
 tag, keyword sets, comment style, definition patterns. There is no grammar to
@@ -213,7 +211,7 @@ are chosen by `auto`; Go and Java have tables but their records still lose to th
 lexer often enough that the guard keeps the lexer, so paying for a second parse
 would be wasted (`src/deep_facts/mod.rs:786`).
 
-The other 39 languages parse in `crates/deep-grammars` and pass the guard, but
+The other 37 languages parse in `crates/deep-grammars` and pass the guard, but
 have no fact-extraction table, so their files stay on the lexer path. That is the
 largest remaining gap, and it is a coverage decision, not a parser defect. The
 `--deep` column in the language table is the exact list: six rows, five readers.
@@ -248,8 +246,9 @@ Four corpora, 2026-11-17, release binary, `tools/phase4_gate.py`:
 | Python | 568 | 0 |
 | Rust | 1,816 | 3 |
 
-The per-language numbers in the table above come from the last full 45-language
-sweep, 2026-11-24, 91,953 files, release binary with `RG_LOSSES=1 RG_AUDIT=1`.
+The per-language numbers in the table above come from the last full sweep of
+the 45-language tuning corpus (`corpus45`), 2026-11-24, 91,953 files, release
+binary with `RG_LOSSES=1 RG_AUDIT=1`.
 The gates decide whether a language is done, not the raw count: files only fall
 when a file loses its *last* loss, so the row count is the honest progress bar,
 and a change that raises rows is a regression even when files fall.
@@ -266,11 +265,11 @@ do not start early; each one is gated by the numbers of the phase before it.
 - [x] **Phase 1 — the first five fact tables.** Python, JavaScript/TypeScript,
       Rust, Go and Java have CST readers that emit symbols, calls, imports and
       flow events. Four of them are wired into `auto`.
-- [ ] **Phase 2 — per-language targets for all 45.** Every language measured on
+- [ ] **Phase 2 — per-language targets for all 43.** Every language measured on
       its 1,000+ file corpus against the gates above, with a baseline recorded per
       language, so "progress" is a comparison against a number and not an
-      impression. The 2026-11-24 sweep is the current baseline for the 45.
-- [ ] **Phase 3 — a fact table for the remaining 40 languages**, in tiers so each
+      impression. The 2026-11-24 sweep is the current baseline.
+- [ ] **Phase 3 — a fact table for the remaining 37 languages**, in tiers so each
       landing is measurable:
       - tier 1 (web, cloud, enterprise SAST): PHP, C#, Ruby, Kotlin, Swift, Dart,
         C, C++;
@@ -289,7 +288,7 @@ do not start early; each one is gated by the numbers of the phase before it.
       regressions on pinned Python corpora. Extend the pinned 200-file slices to
       TypeScript, Rust, Go, Java, C#, PHP, Ruby and C++, so every release is
       checked on every wired language.
-- [ ] **Phase 6 — the blind sample.** Once all 45 languages pass on the tuning
+- [ ] **Phase 6 — the blind sample.** Once all 43 languages pass on the tuning
       corpora, stop trusting them: draw a sealed blind sample by repository (a
       slice that was never tuned against, drawn from repositories the corpus has
       not seen), run it once, and record the number. If it fails any gate, fix
@@ -302,13 +301,13 @@ do not start early; each one is gated by the numbers of the phase before it.
 
 **What is running now.** Phase 2 and 3: the four `auto` languages are held at
 their numbers above, and the next tables are the tier-1 languages (PHP, C#, Ruby,
-Kotlin, Swift, Dart, C, C++) measured on the 45-language corpora. The rule the
+Kotlin, Swift, Dart, C, C++) measured on the `corpus45` corpora. The rule the
 campaign runs on: measure before and after every change, track loss rows as well
 as files, revert any change that raises rows, and state the resume point when a
 run ends mid-language.
 
 **End goal.** A full tree-sitter equivalent — or better — rewritten in Rust:
-every grammar hand-written, no C, no crates, all 45 languages on one CST reader
+every grammar hand-written, no C, no crates, all 43 languages on one CST reader
 with fact tables on top. Everything above is the path there, not a detour from
 it.
 
