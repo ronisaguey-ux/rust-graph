@@ -12744,6 +12744,9 @@ fn dotted_piece(text: &str) -> bool {
                 return path;
             }
         }
+        if let Some(path) = self.language_path(id) {
+            return path;
+        }
         match self.kind(id) {
             "identifier" | "property_identifier" | "private_property_identifier" | "type_identifier"
             | "shorthand_property_identifier" | "this" | "super"
@@ -12763,7 +12766,6 @@ fn dotted_piece(text: &str) -> bool {
                     text.trim_start_matches('#').to_string()
                 }
             }
-            "labeled_this" if self.is_kotlin() => "self".to_string(),
             "quoted_atom" if self.facts.tag == "ERL" => {
                 self.text_string(id).trim_matches('\'').to_string()
             }
