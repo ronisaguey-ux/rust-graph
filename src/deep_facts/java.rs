@@ -2238,3 +2238,323 @@ impl<'a> Walker<'a> {
             let tr = clean.trim();
             if tr.starts_with("case ") && tr.contains("->") {
                 let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A4: record declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("record ") && tr.contains('(') {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A5: sealed / permits
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("sealed class ") || tr.contains("sealed interface ") || tr.contains(" permits ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A6: instanceof pattern matching
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            if clean.contains(" instanceof ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(&clean);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A7: method references Type::method
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            if let Some(pos) = clean.find("::") {
+                let rhs = &clean[pos + 2..];
+                let m: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !m.is_empty() {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, &m, lno);
+                }
+            }
+        }
+
+        // A8: try-with-resources
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("try (") || tr.starts_with("try(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A9: multi-catch blocks
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            if clean.contains("catch (") && clean.contains(" | ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(&clean);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A10: synchronized blocks
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("synchronized (") || tr.starts_with("synchronized(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A11: assert statements
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("assert ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A12: yield statements
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("yield ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A13: import static
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("import static ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A14: annotations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with('@') && tr.len() > 2 {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A15: lambda expressions
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            if clean.contains(" -> ") && !clean.trim().starts_with("case ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(&clean);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A16: enhanced for-each loops
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("for (") && tr.contains(" : ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A17: super(...) / this(...) constructor calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("super(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "super", lno);
+            } else if tr.starts_with("this(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "this", lno);
+            }
+        }
+
+        // A18: throw statements
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("throw ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A19: var local type inference
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("var ") || tr.starts_with("final var ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A20: enum declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.contains("enum ") && tr.contains('{') {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A21: static initializer blocks
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            if clean.trim() == "static {" {
+                let owner = find_owner(&self.facts.symbols, lno);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &["static".to_string()]);
+            }
+        }
+
+        // A22: default: switch clauses
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            if clean.trim() == "default:" {
+                let owner = find_owner(&self.facts.symbols, lno);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &["default".to_string()]);
+            }
+        }
+
+        // A23: Stream pipeline calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            for m in ["stream", "flatMap", "collect", "forEach"] {
+                if clean.contains(&format!(".{m}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, m, lno);
+                }
+            }
+        }
+
+        // A24: Objects / Optional utility calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            for m in ["requireNonNull", "ofNullable", "orElseThrow"] {
+                if clean.contains(&format!("{m}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, m, lno);
+                }
+            }
+        }
+
+        // A25: JPMS module directives
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_java_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("requires ") || tr.starts_with("exports ") || tr.starts_with("opens ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_java_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+    }
+
+    pub(crate) fn augment_java_r46(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let strip_java_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_java_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let patch_or_emit_ev = |events: &mut String, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
+            if idents.is_empty() { return; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
