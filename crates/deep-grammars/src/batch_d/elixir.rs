@@ -78,6 +78,9 @@ rust_graph_deep::grammar! { ELIXIR {
         VARIABLE = "variable",
         NUMBER = "number",
         STRING = "string",
+        /// `~r/.../i`, `~S"""..."""`: the sigil letter, its delimited body and
+        /// the modifiers, read as one literal.
+        SIGIL = "sigil",
         BAD_STRING = "bad_string" bad,
 
         KW_DEFMODULE = "defmodule",
@@ -174,6 +177,7 @@ rust_graph_deep::grammar! { ELIXIR {
         | ATOM
         | NUMBER
         | STRING
+        | SIGIL
         | "true"
         | "false"
         | "nil"
@@ -216,6 +220,50 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             if lex::quoted(c, b'"') { STRING } else { BAD_STRING }
         }
         b'\'' => if lex::quoted(c, b'\'') { STRING } else { BAD_STRING },
+        b'~' => {
+            // `~r/.../iu`, `~w[a b]a`, `~S"""..."""`: the sigil letter opens a
+            // literal whose body is opaque. A paired delimiter nests, any other
+            // delimiter closes on itself, a backslash escapes the next byte, and
+            // the modifiers are the letters just after the close.
+            if !c.peek_at(1).is_ascii_alphabetic() {
+                c.bump();
+                return UNKNOWN;
+            }
+            c.bump_n(2);
+            let heredoc: Option<&[u8]> = if c.starts_with(b"\"\"\"") {
+                Some(b"\"\"\"")
+            } else if c.starts_with(b"'''") {
+                Some(b"'''")
+            } else {
+                None
+            };
+            if let Some(triple) = heredoc {
+                c.bump_n(3);
+                loop {
+                    if c.at_end() { return BAD_STRING; }
+                    if c.starts_with(triple) { c.bump_n(3); break; }
+                    c.bump_char();
+                }
+            } else {
+                let open = c.peek();
+                let close = match open { b'(' => b')', b'[' => b']', b'{' => b'}', b'<' => b'>', other => other };
+                c.bump();
+                let mut depth = 1u32;
+                loop {
+                    if c.at_end() { return BAD_STRING; }
+                    let byte = c.peek();
+                    if byte == b'\\' { c.bump(); c.bump_char(); continue; }
+                    c.bump_char();
+                    if open != close && byte == open { depth += 1; }
+                    if byte == close {
+                        depth -= 1;
+                        if depth == 0 { break; }
+                    }
+                }
+            }
+            c.eat_while(|byte| byte.is_ascii_alphabetic());
+            SIGIL
+        }
         b':' => {
             c.bump();
             c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'!'));
