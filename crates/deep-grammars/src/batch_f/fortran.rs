@@ -231,7 +231,9 @@ rust_graph_deep::grammar! { FORTRAN {
     /// `EXTERNAL`/`INTRINSIC` name procedures the linker resolves; they are
     /// specification statements with no type spec in front of them.
     external_statement: "external" _name ("," _name)*,
-    intrinsic_statement: "intrinsic" _name ("," _name)*,
+    // `REAL` is both a type keyword and an intrinsic function name.
+    intrinsic_statement: "intrinsic" intrinsic_name ("," intrinsic_name)*,
+    intrinsic_name: _name | "real",
     /// `PARAMETER ( NAME = value, ... )`: the type-less form. Each item is an
     /// expression, so `NAME = value` reads as its assignment.
     parameter_statement: "parameter" parameter_block,
