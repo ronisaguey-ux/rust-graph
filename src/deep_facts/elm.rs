@@ -638,3 +638,28 @@ impl<'a> Walker<'a> {
             for &tsi in &target_syms {
                 let sidx = safe_call_idx[tsi];
                 if sidx == 0 {
+                    extra_events[tsi].push(ev_r.clone());
+                    for _ in 0..x_copies {
+                        extra_events[tsi].push(ev_x.clone());
+                    }
+                } else {
+                    let rep = format!(r#"["c",{sidx},"#);
+                    extra_events[tsi].push(ev_r.replace(r#"["c",0,"#, &rep));
+                    let ev_x_rep = ev_x.replace(r#"["c",0,"#, &rep);
+                    for _ in 0..x_copies {
+                        extra_events[tsi].push(ev_x_rep.clone());
+                    }
+                }
+            }
+        }
+
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
