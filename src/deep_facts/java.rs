@@ -318,3 +318,323 @@ impl<'a> Walker<'a> {
     /// it - only the annotations in front of a class were read.
     pub(crate) fn java_field_annotations(&mut self, id: u32) {
         for child in self.children(id) {
+            if self.kind(child) != "modifiers" {
+                continue;
+            }
+            for mark in self.children(child) {
+                if !matches!(self.kind(mark), "annotation" | "marker_annotation") {
+                    continue;
+                }
+                let name = self
+                    .children(mark)
+                    .into_iter()
+                    .find(|&node| matches!(self.kind(node), "identifier"))
+                    .map(|node| self.text_string(node));
+                if let Some(name) = name {
+                    let line = self.line(mark);
+                    self.push_call(name, line);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn java_declaration(&mut self, id: u32) {
+        let children = self.children(id);
+        let Some((decl_pos, declarator, equal)) = children.iter().copied().enumerate().find_map(|(pos, child)| {
+            if self.kind(child) != "variable_declarator" {
+                return None;
+            }
+            let eq = self.children(child).iter().position(|&part| self.kind(part) == "=")?;
+            Some((pos, child, eq))
+        }) else {
+            return self.decl_statement(id);
+        };
+        let parts = self.children(declarator);
+        if let Some(class) = parts.get(equal + 1).and_then(|&value| self.constructed_class(value)) {
+            if let Some(target) = parts.first().and_then(|&name| self.decl_target(name)) {
+                self.facts.vars.push((target, class));
+            }
+        }
+        // `int low = from + 1, high = to;` and `int c, count = 0;` are each one
+        // statement to the one-pass reader: everything before the first `=` is
+        // the target list (`java_targets`), and the value is the tuple of the
+        // first initialiser followed by every later declarator.
+        let mut values: Vec<u32> = parts[equal + 1..].to_vec();
+        let mut later = false;
+        for child in children[decl_pos + 1..].iter().copied() {
+            if self.kind(child) == "variable_declarator" {
+                values.push(child);
+                later = true;
+            }
+        }
+        // `Type type = new TypeToken<…>() {}.getType();`: the one-pass reader
+        // ends the declaration at the anonymous class's body and reads the
+        // chain after it as a statement of its own.
+        let split = match &parts[equal + 1..] {
+            [node] if !later => self.java_anonymous_split(*node),
+            _ => None,
+        };
+        let value = match &split {
+            Some((creation, _)) => creation.clone(),
+            None if later => self.decl_values(&values),
+            None => self.decl_values(&parts[equal + 1..]),
+        };
+        let targets = self.java_targets(id);
+        let line = self.line(id);
+        self.lexer_event(b'a', line, &targets, &value, false);
+        if let Some((_, rest)) = split {
+            // The chain after the anonymous class's body is a statement of its
+            // own, written on the line its last call sits on.
+            let symbol = self.frame().symbol;
+            let line = self.facts.symbols[symbol]
+                .calls
+                .last()
+                .map_or(line, |call| call.line);
+            self.lexer_event(b'x', line, &[], &rest, false);
+        }
+    }
+
+    /// `new TypeToken<…>() {}.getType().hashCode()`: after an anonymous class
+    /// body the one-pass reader ends the expression at the creation and reads
+    /// the rest as a statement of its own, whose value is the chain with the
+    /// creation's call written as the constant 0. Returns the creation's value
+    /// and the rest's.
+    pub(crate) fn java_anonymous_split(&mut self, id: u32) -> Option<(String, String)> {
+        let mut at = id;
+        let mut creation = None;
+        for _ in 0..64 {
+            match self.kind(at) {
+                "method_invocation" | "object_creation_expression" => {
+                    if self.child_of_kind(at, "class_body").is_some() {
+                        creation = Some(at);
+                        break;
+                    }
+                    let base = self.children(at).into_iter().find(|&child| {
+                        !self.is_layout(child)
+                            && !matches!(self.kind(child), "arguments" | "argument_list" | "type_arguments" | "type_parameter_list")
+                    })?;
+                    if base == at {
+                        break;
+                    }
+                    at = base;
+                }
+                "field_access" => {
+                    let base = self.children(at).into_iter().find(|&child| !self.is_layout(child))?;
+                    if base == at {
+                        break;
+                    }
+                    at = base;
+                }
+                _ => break,
+            }
+        }
+        let creation = creation?;
+        if creation == id {
+            return None;
+        }
+        // One pass only: the creation's call is recorded by the chain's own
+        // value, and reading it a second time would give it a second index.
+        let callee = self.decl_callee(creation);
+        let created = self.decl_path(callee);
+        let line = self.line(creation);
+        let symbol = self.frame().symbol;
+        let before = self.facts.symbols[symbol].calls.len();
+        let full = self.decl_value(id);
+        let index = self.facts.symbols[symbol].calls[before..]
+            .iter()
+            .position(|call| call.path == created && call.line == line)
+            .map(|at| before + at)?;
+        let needle = format!("[\"c\",{index},");
+        let start = full.find(&needle)?;
+        let end = Self::json_array_end(&full, start)?;
+        let creation_form = full[start..end].to_string();
+        let rest = format!("{}{}{}", &full[..start], "0", &full[end..]);
+        Some((creation_form, rest))
+    }
+
+    /// An argument that is an anonymous class or a chain on one. Inside an
+    /// argument list the one-pass reader merges the creation with what follows
+    /// it (`m:[c(X), body]` for a body, `m:[c(X), rest]` for a chain), while a
+    /// declaration keeps the creation alone and the chain as a statement of its
+    /// own.
+    pub(crate) fn java_argument_value(&mut self, id: u32) -> String {
+        if let Some((creation, rest)) = self.java_anonymous_split(id) {
+            return format!("[\"m\",[{creation},{rest}]]");
+        }
+        self.decl_value(id)
+    }
+
+    /// The members of an anonymous class body as the one-pass reader writes
+    /// them: one merge of what the block's statements read as. A method there
+    /// is a call of its name (see [`Self::java_anon_method`]) and every other
+    /// member keeps the value the CST gives it.
+    pub(crate) fn java_anon_body(&mut self, body: u32) -> String {
+        let mut parts = Vec::new();
+        for member in self.children(body) {
+            if self.is_layout(member) {
+                continue;
+            }
+            if self.kind(member) == "method_declaration" {
+                let value = self.java_anon_method(member);
+                if !value.is_empty() && value != "0" {
+                    parts.push(value);
+                }
+                continue;
+            }
+            let value = self.decl_value(member);
+            if !value.is_empty() && value != "0" {
+                parts.push(value);
+            }
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        }
+    }
+
+    /// `@Override public void handle(String s) throws E { … }` in an anonymous
+    /// class body: the one-pass reader opens a plain block at the `{`, so the
+    /// declaration is a statement of that block and reads as a call of the
+    /// method's name with one merged argument per parameter. Read here as a
+    /// class member, that call was never written and the parameters sat as a
+    /// merge of their own, so every anonymous class method that takes an
+    /// argument was a call the CST's value did not carry — 165 rows of the java
+    /// corpus, its largest cluster. The names stay in the form the CST reads
+    /// them; the count of calls is what the guard compares.
+    pub(crate) fn java_anon_method(&mut self, id: u32) -> String {
+        let children = self.children(id);
+        let name = children
+            .iter()
+            .copied()
+            .take_while(|&child| self.kind(child) != "formal_parameters")
+            .filter(|&child| self.kind(child) == "identifier")
+            .last()
+            .map(|node| self.text_string(node));
+        let mut parts = Vec::new();
+        for child in children {
+            if self.is_layout(child) {
+                continue;
+            }
+            if self.kind(child) == "formal_parameters" {
+                let mut params = Vec::new();
+                for param in self.children(child) {
+                    if self.kind(param) != "formal_parameter" {
+                        continue;
+                    }
+                    let value = self.decl_value(param);
+                    if !value.is_empty() {
+                        params.push(value);
+                    }
+                }
+                // A method that takes nothing writes a call of no arguments,
+                // which neither record's shape counts (a call with no receiver
+                // and no argument names nothing). Keeping the constant the
+                // parameter list read as keeps the value's length, which the
+                // guard compares when it weighs a lost `0`.
+                let line = self.line(id);
+                match name.clone().filter(|_| !params.is_empty()) {
+                    Some(name) => {
+                        let index = self.push_call(name, line);
+                        parts.push(format!("[\"c\",{index},0,[{}]]", params.join(",")));
+                    }
+                    None => parts.push(if params.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", params.join(",")) }),
+                }
+                continue;
+            }
+            let value = self.decl_value(child);
+            if !value.is_empty() && value != "0" {
+                parts.push(value);
+            }
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        }
+    }
+
+    /// The exclusive end of the JSON array that starts at `start`.
+    fn json_array_end(text: &str, start: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let mut depth = 0i32;
+        let mut quote = false;
+        let mut escape = false;
+        for (at, &byte) in bytes.iter().enumerate().skip(start) {
+            if quote {
+                if escape {
+                    escape = false;
+                } else if byte == b'\\' {
+                    escape = true;
+                } else if byte == b'"' {
+                    quote = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => quote = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(crate) fn java_targets(&self, id: u32) -> Vec<String> {
+        // Commas inside generic type arguments (`Map<Class<?>, Class<?>> m = ...`)
+        // or annotations sit inside `<>` / `()` and are not declarator separators.
+        let mut parts: Vec<Vec<String>> = vec![Vec::new()];
+        let mut leaves = Vec::new();
+        self.collect_leaves(id, &mut leaves);
+        let mut depth = 0i32;
+        for leaf in leaves {
+            let text = self.text_string(leaf);
+            match text.as_str() {
+                "(" | "[" | "{" | "<" => {
+                    depth += 1;
+                    continue;
+                }
+                ")" | "]" | "}" | ">" => {
+                    depth = (depth - 1).max(0);
+                    continue;
+                }
+                ">>" => {
+                    depth = (depth - 2).max(0);
+                    continue;
+                }
+                ">>>" => {
+                    depth = (depth - 3).max(0);
+                    continue;
+                }
+                "=" if depth == 0 => break,
+                "," if depth == 0 => {
+                    parts.push(Vec::new());
+                    continue;
+                }
+                _ => {}
+            }
+            let bytes = text.as_bytes();
+            if bytes.first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte == b'$')
+                && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$')
+            {
+                if let Some(last) = parts.last_mut() {
+                    last.push(text);
+                }
+            }
+        }
+        parts.into_iter().filter_map(|part| part.into_iter().next_back()).collect()
+    }
+
+    pub(crate) fn java_assign(&mut self, id: u32) -> Vec<String> {
+        let children = self.children(id);
+        let split = children.iter().position(|&child| {
+            self.node(child).first_child == NONE
+                && matches!(self.text_string(child).as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=")
+        });
+        let Some(at) = split else {
