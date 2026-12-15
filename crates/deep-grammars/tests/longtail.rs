@@ -61,6 +61,10 @@ const JSON_VALID: &[(&str, &str)] = &[
 
 const SHELL_VALID: &[(&str, &str)] = &[
     (
+        "background_disown.sh",
+        "paren_function paren_function",
+    ),
+    (
         "build.sh",
         "simple_command function_definition function_definition for_clause subshell simple_command simple_command simple_command simple_command",
     ),
