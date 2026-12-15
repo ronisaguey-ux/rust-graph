@@ -153,6 +153,18 @@ fn an_assignment_in_an_argument_is_the_keyword_form() {
 }
 
 #[test]
+fn a_named_argument_is_a_name_inside_the_call() {
+    // `hash_init("murmur3f", options: ["seed" => 42])`: the one-pass lexer reads
+    // the named argument as a name inside the call, and the guard only counts
+    // the atoms a call carries - the CST wrote `options` beside its call, not in
+    // it, so the file fell back (php-src/ext/hash/tests/murmurhash3_seed.phpt).
+    agrees(
+        "    $ctx = hash_init(\"murmur3f\", options: [\"seed\" => 42]);\n",
+        &[],
+    );
+}
+
+#[test]
 fn a_namespaced_static_chain_keeps_every_dotted_name() {
     // `Pdo\Mysql::ATTR_DIRECT_QUERY` is one dotted name to the one-pass lexer,
     // ending at its last two segments, and every segment is a name of its own:
