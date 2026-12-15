@@ -577,6 +577,10 @@ mod tests {
 
     const VALID: &[(&str, &[&str])] = &[
         (
+            "mixins.dart",
+            &["mixin_declaration", "class_declaration", "class_declaration", "function_declaration"],
+        ),
+        (
             "main.dart",
             &[
                 "import_directive",
