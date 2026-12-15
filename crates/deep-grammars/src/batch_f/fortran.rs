@@ -203,7 +203,7 @@ rust_graph_deep::grammar! { FORTRAN {
     io_statement: ("print" | "write" | "read") io_control [","] [io_items],
     io_control: io_control_list | "*",
     io_control_list: "(" io_control_item ("," io_control_item)* ")",
-    io_control_item: "*" | _expression,
+    io_control_item: _expression,
     io_items: _expression_list,
 
     if_statement: "if" paren_expression if_rest,
@@ -258,6 +258,10 @@ rust_graph_deep::grammar! { FORTRAN {
         | STRING
         | ".true."
         | ".false."
+        // `A( LDA, * )`, `WORK( * )`: an assumed-size dimension is a `*`
+        // where an expression is expected, and a declaration is the only
+        // place the language lets it stand alone.
+        | "*"
         | parenthesized_expression,
 
     /// `RESULT` is a keyword only in `function f(...) result(r)`; a program is
@@ -508,6 +512,17 @@ mod tests {
                 "assignment_statement",
                 "assignment_statement",
                 "io_statement",
+                "end_statement",
+            ],
+        ),
+        (
+            "dims.f",
+            &[
+                "program_statement",
+                "declaration",
+                "declaration",
+                "assignment_statement",
+                "call_statement",
                 "end_statement",
             ],
         ),
