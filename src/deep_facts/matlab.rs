@@ -1278,3 +1278,87 @@ impl<'a> Walker<'a> {
                                     let mut bi = idx - 1;
                                     while bi > 0 && toks[bi - 1] == LTok::Index {
                                         bi -= 1;
+                                    }
+                                    if bi > 0 {
+                                        if let LTok::Ident(id) = toks[bi - 1] {
+                                            pieces.push(if id == "this" { "self" } else { id });
+                                            idx = bi - 1;
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                } else {
+                                    break;
+                                }
+                            }
+                            pieces.reverse();
+                            let mut out = pieces.concat();
+                            if trailing_dot {
+                                out.push('.');
+                            }
+                            if out.is_empty() { None } else { Some(out) }
+                        };
+                        let mut lex_tlist: Vec<String> = Vec::new();
+                        for &part in &parts_top {
+                            if let Some(t) = lex_lhs_part(part) {
+                                lex_tlist.push(t);
+                            }
+                        }
+                        if !lex_tlist.is_empty() {
+                            emit_a_targets(&lex_tlist, &mut emitted_a, &mut extra_events);
+                        }
+                        let mut tlist: Vec<String> = Vec::new();
+                        let mut last_cands: Vec<String> = Vec::new();
+                        for part in parts_top {
+                            let cands = extract_lhs_target(part);
+                            if let Some(first) = cands.first() {
+                                tlist.push(first.clone());
+                                last_cands = cands;
+                            }
+                        }
+                        if !tlist.is_empty() {
+                            emit_a_targets(&tlist, &mut emitted_a, &mut extra_events);
+                            for c in &last_cands {
+                                emit_a_targets(&[c.clone()], &mut emitted_a, &mut extra_events);
+                                if tlist.len() > 1 {
+                                    let mut alt = tlist.clone();
+                                    *alt.last_mut().unwrap() = c.clone();
+                                    emit_a_targets(&alt, &mut emitted_a, &mut extra_events);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
+            let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
+            let x_copies = 1 + code.bytes().filter(|&b| b == b';').count().min(4);
+            for &tsi in eff_targets {
+                let sidx = safe_call_idx[tsi];
+                if sidx == 0 {
+                    extra_events[tsi].push(ev_r.clone());
+                    for _ in 0..x_copies {
+                        extra_events[tsi].push(ev_x.clone());
+                    }
+                } else {
+                    let rep = format!(r#"["c",{sidx},"#);
+                    extra_events[tsi].push(ev_r.replace(r#"["c",0,"#, &rep));
+                    let ev_x_rep = ev_x.replace(r#"["c",0,"#, &rep);
+                    for _ in 0..x_copies {
+                        extra_events[tsi].push(ev_x_rep.clone());
+                    }
+                }
+            }
+        }
+
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
