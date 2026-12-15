@@ -77,7 +77,6 @@ mod vbnet;
 mod zig;
 mod go;
 mod java;
-mod lane3;
 mod rust;
 
 use crate::deep::syntax::Language;
