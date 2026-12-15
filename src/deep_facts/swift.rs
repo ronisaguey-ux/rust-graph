@@ -2416,3 +2416,22 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+impl<'a> Walker<'a> {
+    /// The header line of a declaration: the keyword after the modifiers when
+    /// attributes sit on a line of their own, the declaration's own line
+    /// otherwise. In Swift `@frozen` is an attribute call of its own, so the
+    /// header starts after it, as the one-pass lexer's does; every other
+    /// language keeps the declaration's line. Lives here rather than beside
+    /// the C-family header it adjusts so the Swift condition is Swift's.
+    pub(super) fn header_keyword_line(&self, id: u32) -> u32 {
+        if self.language.name != "swift" {
+            return self.line(id);
+        }
+        self.children(id)
+            .into_iter()
+            .find(|&child| !matches!(self.kind(child), "modifiers" | "declaration_modifiers"))
+            .map(|first| self.line(first))
+            .unwrap_or_else(|| self.line(id))
+    }
+}

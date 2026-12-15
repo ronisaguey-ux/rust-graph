@@ -46,15 +46,10 @@ impl<'a> Walker<'a> {
             1 => parts.pop().unwrap_or_default(),
             _ => format!("[\"m\",[{}]]", parts.join(",")),
         };
-        let mut line = self.line(id);
-        // Swift: `@frozen` on its own line is an attribute call of its own, so the
-        // header starts at the keyword after the modifiers, as the lexer's does.
-        if self.language.name == "swift" {
-            let first = self.children(id).into_iter().find(|&child| !matches!(self.kind(child), "modifiers" | "declaration_modifiers"));
-            if let Some(first) = first {
-                line = self.line(first);
-            }
-        }
+        // The header line: the keyword after the modifiers where a language
+        // writes attributes on their own line, the declaration's own line
+        // everywhere else.
+        let line = self.header_keyword_line(id);
         if !value.is_empty() {
             self.lexer_event(b'x', line, &[], &value, false);
         }
@@ -175,15 +170,7 @@ impl<'a> Walker<'a> {
             1 => parts.pop().unwrap_or_default(),
             _ => format!("[\"m\",[{}]]", parts.join(",")),
         };
-        let mut line = self.line(id);
-        // Swift: `@frozen` on its own line is an attribute call of its own, so the
-        // header starts at the keyword after the modifiers, as the lexer's does.
-        if self.language.name == "swift" {
-            let first = self.children(id).into_iter().find(|&child| !matches!(self.kind(child), "modifiers" | "declaration_modifiers"));
-            if let Some(first) = first {
-                line = self.line(first);
-            }
-        }
+        let line = self.header_keyword_line(id);
         self.lexer_event(b'x', line, &[], &value, false);
     }
 
