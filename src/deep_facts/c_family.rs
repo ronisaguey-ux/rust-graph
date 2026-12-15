@@ -2056,6 +2056,22 @@ impl<'a> Walker<'a> {
             .collect()
     }
 
+    /// `s = ++star_s`: the one-pass reader writes the name under the
+    /// increment, so an update expression forms as its operand. The shared
+    /// fallback below took the `++` token itself - a leaf with no name - and
+    /// wrote the constant 0, so every assignment whose value was `++x`,
+    /// `x++` or `--x` disagreed with the lexer (curl's fnmatch loop).
+    pub(crate) fn c_update_form(&mut self, id: u32) -> Option<String> {
+        if self.kind(id) != "update_expression" {
+            return None;
+        }
+        let operand = self
+            .children(id)
+            .into_iter()
+            .find(|&child| !self.is_layout(child) && !matches!(self.kind(child), "++" | "--"))?;
+        Some(self.form(operand))
+    }
+
     /// `.field = value` inside a brace list. The one-pass reader writes the
     /// field name and, when the value is one it writes, the value beside it in
     /// one merge: `.getExpireMeta = getMyItemExpireMeta` reads as
@@ -2598,6 +2614,34 @@ mod designated_initializer_tests {
             .find(|symbol| symbol.kind == KIND_MODULE)
             .map(|symbol| symbol.events.clone())
             .unwrap_or_default()
+    }
+
+    /// The events of the first symbol named `name`.
+    fn symbol_events(source: &str, name: &str) -> String {
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::C).expect("a C tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::C);
+        facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == name)
+            .map(|symbol| symbol.events.clone())
+            .unwrap_or_default()
+    }
+
+    /// `s = ++star_s;`: the value of an update expression is the name under
+    /// it. The shared fallback took the `++` token - a leaf with no name - and
+    /// wrote the constant 0, so every assignment from `++x`, `x++` or `--x`
+    /// disagreed with the one-pass reader (curl's fnmatch loop).
+    #[test]
+    fn an_update_expression_assignment_keeps_its_operand() {
+        for source in [
+            "int loop(int star_s)\n{\n  int s;\n  s = ++star_s;\n}\n",
+            "int loop(int star_s)\n{\n  int s;\n  s = star_s++;\n}\n",
+            "int loop(int star_s)\n{\n  int s;\n  s = --star_s;\n}\n",
+        ] {
+            let events = symbol_events(source, "loop");
+            assert!(events.contains("[\"a\",4,[\"s\"],[\"n\",\"star_s\"],0]"), "{source}: {events}");
+        }
     }
 
     /// `.x = y` is the field and its value in one merge: the one-pass reader
