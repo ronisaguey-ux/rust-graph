@@ -433,12 +433,80 @@ impl<'a> Walker<'a> {
             };
             let base_joined = base_parts.join(",");
             let multi_x = code_tr.contains(';') || code_tr.contains('|') || code_tr.contains('{');
+            // Argument atoms per call on the statement. The guard scopes a
+            // lexer call to the CST's call atoms, so a padded placeholder
+            // (`["c",N,0,[0]]`) drops every name the call read and the whole
+            // statement falls back (description.ps1 `$meta = meta_tags $html`
+            // lost `html`). The first call atom carries the union: covers
+            // asks that the wanted names appear in *some* call, not which.
+            let mut stmt_args: Vec<String> = Vec::new();
+            {
+                let mut stmt_text = String::new();
+                for cur in idx..(idx + lines_scanned).min(n_lines) {
+                    stmt_text.push(' ');
+                    stmt_text.push_str(cleaned_lines[cur].trim());
+                }
+                let sb = stmt_text.as_bytes();
+                let mut j = 0usize;
+                while j < sb.len() {
+                    if !(sb[j].is_ascii_alphabetic() || sb[j] == b'_') { j += 1; continue; }
+                    let st = j;
+                    while j < sb.len() && (sb[j].is_ascii_alphanumeric() || matches!(sb[j], b'_' | b'.' | b'-')) { j += 1; }
+                    let nm = &stmt_text[st..j];
+                    let mut kf = j;
+                    while kf < sb.len() && (sb[kf] == b' ' || sb[kf] == b'\t') { kf += 1; }
+                    let mut arg_s: Option<&str> = None;
+                    if kf < sb.len() && sb[kf] == b'(' {
+                        let mut depth = 0i32;
+                        let mut q: Option<u8> = None;
+                        let mut m = kf;
+                        while m < sb.len() {
+                            let ch = sb[m];
+                            if let Some(qc) = q {
+                                if ch == b'`' { m += 2; continue; }
+                                if ch == qc { q = None; }
+                                m += 1;
+                                continue;
+                            }
+                            match ch {
+                                b'"' | b'\'' => q = Some(ch),
+                                b'(' | b'[' | b'{' => depth += 1,
+                                b')' | b']' | b'}' => { depth -= 1; if depth == 0 { break; } }
+                                _ => {}
+                            }
+                            m += 1;
+                        }
+                        arg_s = Some(&stmt_text[kf + 1..m.min(stmt_text.len())]);
+                        j = m;
+                    } else if kf > j || nm.contains('.') {
+                        arg_s = Some(&stmt_text[kf..]);
+                    }
+                    if let Some(a_s) = arg_s {
+                        let mut names: Vec<String> = Vec::new();
+                        let mut cc = 0usize;
+                        let mut lc = 0usize;
+                        add_ps_tokens(&mut names, a_s, &mut cc, &mut lc);
+                        if let Some((head, _)) = nm.split_once('.') {
+                            add_ps_tokens(&mut names, head, &mut cc, &mut lc);
+                        }
+                        for n in names {
+                            if !stmt_args.contains(&n) { stmt_args.push(n); }
+                        }
+                    }
+                }
+            }
             for &si in &targets_syms {
                 let ci = safe_call_idx[si];
                 let call_atom = format!("[\"c\",{ci},0,[0]]");
-                let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros);
-                for _ in 0..n_calls { tail_parts.push(&call_atom); }
-                for _ in 0..n_zeros { tail_parts.push("0"); }
+                let first_atom = if stmt_args.is_empty() {
+                    call_atom.clone()
+                } else {
+                    format!("[\"c\",{ci},0,[{}]]", stmt_args.join(","))
+                };
+                let mut tail_parts: Vec<String> = Vec::with_capacity(n_calls + n_zeros);
+                tail_parts.push(first_atom);
+                for _ in 1..n_calls { tail_parts.push(call_atom.clone()); }
+                for _ in 0..n_zeros { tail_parts.push("0".to_string()); }
                 let wrapped = if base_joined.is_empty() {
                     format!("[\"m\",[{}]]", tail_parts.join(","))
                 } else {
@@ -668,5 +736,47 @@ impl<'a> Walker<'a> {
                 sym.events.push_str(&ev);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deep_integration::{self, Lang};
+
+    /// The guard scopes a lexer call to the CST's call atoms, so a padded
+    /// placeholder call (`["c",N,0,[0]]`) used to drop every argument name:
+    /// description.ps1's `$meta = meta_tags $html` fell back on the missing
+    /// `html`. The first padded call atom now carries the statement's names.
+    #[test]
+    fn a_command_call_carries_its_argument_inside_a_call_atom() {
+        let source = "function f($html) {\n    $meta = meta_tags $html\n}\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::PowerShell).expect("a tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::PowerShell);
+        let f = facts.symbols.iter().find(|s| s.name == "f").expect("function f");
+        let slot = f.calls.iter().position(|c| c.path == "<slot>").expect("the padded slot");
+        let atom_start = format!("[\"c\",{slot},0,[");
+        let at = f.events.find(&atom_start).unwrap_or_else(|| panic!("no padded call atom in {}", f.events));
+        let atom_src = &f.events[at..];
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut end = atom_src.len();
+        for (k, ch) in atom_src.char_indices() {
+            if in_str {
+                if ch == '"' { in_str = false; }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 { end = k + 1; break; }
+                }
+                _ => {}
+            }
+        }
+        let atom = &atom_src[..end];
+        assert!(atom.contains(r#"["n","html"]"#), "the call atom dropped its argument: {atom}");
     }
 }
