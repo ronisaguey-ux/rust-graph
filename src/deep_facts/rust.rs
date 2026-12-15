@@ -958,3 +958,323 @@ impl<'a> Walker<'a> {
                 let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
                 if items.is_empty() {
                     Some(format!("[\"n\",\"{word}\"]"))
+                } else {
+                    let mut parts = vec![format!("[\"n\",\"{word}\"]")];
+                    for item in items {
+                        let value = self.form(item);
+                        if value != "0" {
+                            parts.push(value);
+                        }
+                    }
+                    Some(if parts.len() == 1 { parts.pop().unwrap() } else { format!("[\"m\",[{}]]", parts.join(",")) })
+                }
+            }
+            // A token tree is the macro's argument list; its names and nested
+            // calls are values, its punctuation is not.
+            "token_tree" | "token_tree_bracket" | "token_tree_brace" => Some(self.rust_tt_value(id)),
+            "if_expression"
+            | "else_clause"
+            | "block"
+            | "labeled_block"
+            | "for_expression"
+            | "while_expression"
+            | "loop_expression" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                Some(match items.as_slice() {
+                    [] => "0".to_string(),
+                    [one] => self.form(*one),
+                    _ => self.merge_form(&items),
+                })
+            }
+            "match_expression" => {
+                let mut parts = vec!["[\"n\",\"match\"]".to_string()];
+                for child in self.children(id) {
+                    if self.kind(child) == "match" {
+                        continue;
+                    }
+                    let value = self.form(child);
+                    if value != "0" {
+                        parts.push(value);
+                    }
+                }
+                Some(if parts.len() == 1 { parts.pop().unwrap() } else { format!("[\"m\",[{}]]", parts.join(",")) })
+            }
+            "match_block" | "match_arm" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != "=>").collect();
+                Some(match items.as_slice() {
+                    [] => "0".to_string(),
+                    [one] => self.form(*one),
+                    _ => self.merge_form(&items),
+                })
+            }
+            "expression_statement" => {
+                Some(self.expression_child(id).map(|child| self.form(child)).unwrap_or_else(|| "0".to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A method call the grammar wrote as a `field_expression` carrying its own
+    /// `arguments`: the shape a `.name(…)` takes after a block-like operand in
+    /// statement position (`_block_like_chain`), where a `call_expression`
+    /// would let `if a {} (b)` read as one statement.
+    pub(crate) fn rust_block_method(&self, id: u32) -> bool {
+        self.kind(id) == "field_expression" && self.child_of_kind(id, "arguments").is_some()
+    }
+
+    pub(crate) fn rust_call(&mut self, id: u32) -> String {
+        if let Some(text) = self.call_texts.get(&id) {
+            return text.clone();
+        }
+        let children = self.children(id);
+        // The block-like form is its own callee: the receiver, the name and
+        // the argument list are all children of the one node.
+        let callee = if self.rust_block_method(id) {
+            id
+        } else {
+            children
+                .iter()
+                .copied()
+                .find(|&child| !matches!(self.kind(child), "arguments" | "type_arguments" | "(" | ")"))
+                .unwrap_or(id)
+        };
+        if !self.rust_block_method(id) && self.kind(callee) == "field_expression" {
+            if let Some(&object) = self.children(callee).first() {
+                if self.kind(object) == "macro_invocation" {
+                    let mut macro_name = None;
+                    let mut tt_form = None;
+                    for child in self.children(object) {
+                        match self.kind(child) {
+                            "identifier" | "scoped_identifier" => {
+                                let p = self.path_of(child);
+                                let mut text = "[\"n\",".to_string();
+                                push_string(&mut text, &p);
+                                text.push(']');
+                                macro_name = Some(text);
+                            }
+                            "token_tree" | "token_tree_bracket" | "token_tree_brace" => {
+                                tt_form = Some(self.form(child));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(macro_name) = macro_name {
+                        let name = self.member_name(callee);
+                        let line = self.rust_call_line(callee, id);
+                        let index = self.push_call(format!(".{name}"), line);
+                        let receiver = tt_form.unwrap_or_else(|| "0".to_string());
+                        let mut call = format!("[\"c\",{index},{receiver},");
+                        match children.iter().copied().find(|&child| self.kind(child) == "arguments") {
+                            Some(list) => call.push_str(&self.arguments(list)),
+                            None => call.push_str("[]"),
+                        }
+                        call.push(']');
+                        let out = format!("[\"m\",[{macro_name},{call}]]");
+                        self.call_texts.insert(id, out.clone());
+                        return out;
+                    }
+                }
+            }
+        }
+        let (path, receiver) = if !self.rust_block_method(id) && callee == id {
+            (String::new(), "0".to_string())
+        } else {
+            self.rust_callee(callee)
+        };
+        let line = self.rust_call_line(callee, id);
+        let index = self.push_call(path, line);
+        let mut out = format!("[\"c\",{index},{receiver},");
+        match children.iter().copied().find(|&child| self.kind(child) == "arguments") {
+            Some(list) => out.push_str(&self.arguments(list)),
+            None => out.push_str("[]"),
+        }
+        out.push(']');
+        self.call_texts.insert(id, out.clone());
+        out
+    }
+
+    /// The called path and the receiver form: `render` -> (`render`, `0`),
+    /// `self.bytes.get` -> (`self.bytes.get`, `["n","self.bytes"]`),
+    /// `u32::from` -> (`u32.from`, `0`), `make().run` -> (`.run`, the call's
+    /// form).
+    pub(crate) fn rust_callee(&mut self, callee: u32) -> (String, String) {
+        match self.kind(callee) {
+            "field_expression" => {
+                let children = self.children(callee);
+                let name = self.member_name(callee);
+                let Some(&object) = children.first() else {
+                    return (format!(".{name}"), "0".to_string());
+                };
+                if matches!(self.kind(object), "call_expression" | "macro_invocation") || self.rust_block_method(object) {
+                    let inner = self.form(object);
+                    return (format!(".{name}"), inner);
+                }
+                // `CompleteWorkflowExecution { result: None }.into()`: the
+                // receiver is a struct value, not a path. Reading its path
+                // named the constructor and dropped every field, so the lexer's
+                // merge had no counterpart and the fields counted as lost.
+                if self.kind(object) == "struct_expression" {
+                    let inner = self.form(object);
+                    return (format!(".{name}"), inner);
+                }
+                // `w[i - 15].rotate_right(7)`: the receiver is an index into a
+                // named value, and the lexer names the call by that value. Read
+                // as a bare index the call has no name at all and the two
+                // readers could not agree on it.
+                let mut receiver = self.path_of(object);
+                if receiver.is_empty() && self.kind(object) == "index_expression" {
+                    receiver = self
+                        .children(object)
+                        .into_iter()
+                        .find(|&child| !self.is_layout(child))
+                        .map(|child| self.path_of(child))
+                        .unwrap_or_default();
+                }
+                // `(value ^ u64::from(b)).wrapping_mul(k)`: the receiver is an
+                // expression, and the lexer writes its value there. Reading the
+                // call for its facts and then writing 0 as the receiver lost
+                // every name in the parenthesised receiver.
+                let formed = self.form(object);
+                if receiver.is_empty() {
+                    (format!(".{name}"), formed)
+                } else if receiver.starts_with('.') {
+                    (format!("{receiver}.{name}"), formed)
+                } else {
+                    let mut text = "[\"n\",".to_string();
+                    push_string(&mut text, &receiver);
+                    text.push(']');
+                    (format!("{receiver}.{name}"), text)
+                }
+            }
+            // `String::from(x)`: the qualifier is the receiver, as the lexer
+            // writes it, so a reader can tell `String::from` from `Vec::from`.
+            "scoped_identifier" | "scoped_type_identifier" => {
+                let path = self.path_of(callee);
+                match path.rsplit_once('.') {
+                    Some((head, _)) if !head.is_empty() => {
+                        let mut text = "[\"n\",".to_string();
+                        push_string(&mut text, head);
+                        text.push(']');
+                        (path, text)
+                    }
+                    _ => (path, "0".to_string()),
+                }
+            }
+            "generic_function" => {
+                let inner = self.children(callee).into_iter().find(|&child| self.kind(child) != "type_arguments");
+                match inner {
+                    Some(inner) => self.rust_callee(inner),
+                    None => (String::new(), "0".to_string()),
+                }
+            }
+            "call_expression" | "macro_invocation" => {
+                let formed = self.form(callee);
+                (".call".to_string(), formed)
+            }
+            "tuple_expression" | "parenthesized_expression" => {
+                let items: Vec<u32> = self.children(callee).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                if items.len() == 1 {
+                    let formed = self.form(items[0]);
+                    (".call".to_string(), formed)
+                } else {
+                    (String::new(), "0".to_string())
+                }
+            }
+            _ => (self.path_of(callee), "0".to_string()),
+        }
+    }
+
+    /// The line a Rust call is written on: for `a.iter()\n  .map(f)` that is
+    /// the line of `map`, which is what a reader points at and where the lexer
+    /// stamps it.
+    pub(crate) fn rust_call_line(&self, callee: u32, call: u32) -> u32 {
+        match self.kind(callee) {
+            "field_expression" => {
+                let children = self.children(callee);
+                if let Some(&name) = children.iter().rev().find(|&&child| {
+                    self.node(child).first_child == NONE && !self.is_layout(child)
+                }) {
+                    return self.line(name);
+                }
+                self.line(call)
+            }
+            _ => self.line(callee),
+        }
+    }
+
+    /// `assert_eq!(a, b)` is a merge of the macro's name and its arguments, not
+    /// a call: the lexer reads the name as a name, and a resolver has no callee
+    /// called `assert_eq!`.
+
+    /// A macro's token tree, read the way the one-pass lexer reads it: a name
+    /// followed by a tree is a call (`assert_eq!(…, shown())` calls `shown`),
+    /// everything else is a value. The tokens are not code to the parser, but
+    /// they are arguments to a macro that will evaluate them, so the calls in
+    /// them are facts.
+    pub(crate) fn rust_tt_path(&self, kids: &[u32], at: &mut usize) -> String {
+        let mut path = String::new();
+        while *at < kids.len() {
+            let node = kids[*at];
+            let kind = self.kind(node);
+            let text = self.text_string(node);
+            // A token tree is where nothing re-spells a contextual keyword, so
+            // a path that stopped at `identifier` lost the call the macro will
+            // evaluate: `matches!(self.raw(&t), …)` lexes `raw` as its own.
+            // `crate::a::b` and `Self::x` are paths too: the keyword is a node
+            // of its own kind, and dropping it made `crate::a::b` read as
+            // `a::b`, a name the lexer never wrote.
+            if matches!(
+                kind,
+                "identifier" | "scoped_identifier" | "type_identifier" | "self" | "this" | "super" | "crate"
+                    | "Self"
+            ) || self.kinds.soft.contains(&kind)
+            {
+                if !path.is_empty() && !path.ends_with('.') {
+                    break;
+                }
+                // `this.accent(…)` inside a macro: every other path in this
+                // reader spells a receiver `self` (`path_of`, the shared form
+                // arm) and the one-pass reader does the same, so the token tree
+                // was the one place that kept the source's spelling and the same
+                // name reached the record under two spellings.
+                if text == "this" {
+                    path.push_str("self");
+                } else {
+                    path.push_str(&text);
+                }
+                *at += 1;
+            } else if text == "." || text == "::" {
+                if path.is_empty() || path.ends_with('.') {
+                    break;
+                }
+                path.push('.');
+                *at += 1;
+            } else {
+                break;
+            }
+        }
+        if path.ends_with('.') {
+            path.pop();
+            *at -= 1;
+        }
+        path
+    }
+
+    /// Macro invocations and calls inside a macro's argument list: the calls in
+    /// them are facts.
+    pub(crate) fn rust_tt_value(&mut self, id: u32) -> String {
+        let kids = self.children(id);
+        let mut parts = Vec::new();
+        let mut at = 0;
+        while at < kids.len() {
+            let start = at;
+            if self.kind(kids[start]) == "use" {
+                let mut next = start + 1;
+                let module = self.rust_tt_path(&kids, &mut next);
+                if !module.is_empty() && next < kids.len() && self.text_string(kids[next]) == ";" {
+                    let alias = module.rsplit('.').next().unwrap_or("").to_string();
+                    self.facts.imports.push(Import {
+                        line: self.line(kids[start]),
+                        module,
+                        alias,
+                        kind: IMPORT_MODULE,
