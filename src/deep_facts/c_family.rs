@@ -1363,6 +1363,9 @@ impl<'a> Walker<'a> {
                     pending = None;
                     continue;
                 }
+                // `int f(void) ATTR;`: the suffix macro is an attribute of the
+                // declaration, not the value of the name before it.
+                "trailing_macro" => continue,
                 _ => {}
             }
             if self.is_layout(child) {
@@ -2600,6 +2603,15 @@ mod designated_initializer_tests {
     /// `.x = y` is the field and its value in one merge: the one-pass reader
     /// writes both, and reading the field as a constant lost every designated
     /// initializer in the corpus.
+    /// `.it_value.tv_sec = seconds`: the designator chains, and the one-pass
+    /// reader keeps the chain as one dotted name. Reading only the first
+    /// identifier made the rest of the chain the value.
+    #[test]
+    fn a_chained_designated_field_keeps_its_dotted_name() {
+        let events = module_events("struct S { struct T x; };\nstruct S s = { .x.y = z };\n");
+        assert!(events.contains("[\"m\",[[\"n\",\"x.y\"],[\"n\",\"z\"]]]"), "{events}");
+    }
+
     #[test]
     fn a_designated_field_keeps_its_name_and_value() {
         let events = module_events("struct S { int x; };\nstruct S s = { .x = y };\n");
