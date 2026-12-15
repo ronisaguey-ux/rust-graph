@@ -202,6 +202,7 @@ const PERL_VALID: &[(&str, &str)] = &[
 ];
 
 const ELIXIR_VALID: &[(&str, &str)] = &[
+    ("nested_alias.ex", "module_definition"),
     ("pipeline.ex", "module_definition"),
     ("rules.ex", "module_definition"),
     ("scanner.ex", "module_definition"),
