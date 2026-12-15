@@ -775,18 +775,12 @@ impl<'a> Lexer<'a> {
             let byte = self.src[self.pos];
             match byte {
                 b'\'' | b'"' => {
-                    self.pos += 1;
-                    while self.pos < self.src.len() {
-                        match self.src[self.pos] {
-                            b'\\' => self.pos = (self.pos + 2).min(self.src.len()),
-                            q if q == byte => {
-                                self.pos += 1;
-                                break;
-                            }
-                            b'\n' => {
-                                self.newline();
-                            }
-                            _ => self.pos += 1,
+                    let end = Self::py_string_end(self.src, self.pos);
+                    while self.pos < end {
+                        if self.src[self.pos] == b'\n' {
+                            self.newline();
+                        } else {
+                            self.pos += 1;
                         }
                     }
                 }
@@ -828,6 +822,31 @@ impl<'a> Lexer<'a> {
         (start as u32, self.pos as u32)
     }
 
+    /// The index past the string literal that starts at `at` (a quote byte):
+    /// a triple quote closes only on its own triple, and a backslash escapes
+    /// the next byte. `"""eric"s"""` is one string, not `""` `eric` `"s"` `""`.
+    fn py_string_end(bytes: &[u8], at: usize) -> usize {
+        let q = bytes[at];
+        let triple = bytes.len() >= at + 3 && bytes[at + 1] == q && bytes[at + 2] == q;
+        let mut i = at + if triple { 3 } else { 1 };
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i = (i + 2).min(bytes.len()),
+                b if b == q => {
+                    if !triple {
+                        return i + 1;
+                    }
+                    if bytes.len() >= i + 3 && bytes[i + 1] == q && bytes[i + 2] == q {
+                        return i + 3;
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        bytes.len()
+    }
+
     fn py_format_parts(&self, start: u32, end: u32, parts: &mut Vec<(u32, u32)>) {
         let bytes = &self.src[start as usize..end as usize];
         let mut depth = 0usize;
@@ -837,18 +856,7 @@ impl<'a> Lexer<'a> {
         while i < bytes.len() {
             match bytes[i] {
                 b'\'' | b'"' => {
-                    let q = bytes[i];
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' {
-                            i += 2;
-                        } else if bytes[i] == q {
-                            i += 1;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
+                    i = Self::py_string_end(bytes, i);
                     continue;
                 }
                 b'(' | b'[' | b'{' => depth += 1,
@@ -878,18 +886,7 @@ impl<'a> Lexer<'a> {
                             // in it: `f'{3:{"}"}>10}'` closed at the string's
                             // `}` and the spec read a broken expression.
                             b'\'' | b'"' => {
-                                let q = bytes[j];
-                                j += 1;
-                                while j < bytes.len() {
-                                    if bytes[j] == b'\\' {
-                                        j = (j + 2).min(bytes.len());
-                                    } else if bytes[j] == q {
-                                        j += 1;
-                                        break;
-                                    } else {
-                                        j += 1;
-                                    }
-                                }
+                                j = Self::py_string_end(bytes, j);
                             }
                             b'{' => {
                                 d += 1;

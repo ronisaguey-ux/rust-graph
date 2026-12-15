@@ -112,6 +112,10 @@ const COVERAGE: &[(&str, &str)] = &[
         "f-string: an escaped brace pair reads the literal text as a name",
         "def f(count):\n    joined = f\"{'{'}literal{'}':>{count}}\"\n    return joined\n",
     ),
+    (
+        "f-string: a triple-quoted string inside a field",
+        "class T:\n    def test(self):\n        self.assertEqual(f\"{'''x'''}\", \"x\")\n        self.assertEqual(f'{\"x\" \"\"\"eric\"s\"\"\" \"y\"}', 'xeric\"sy')\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.
