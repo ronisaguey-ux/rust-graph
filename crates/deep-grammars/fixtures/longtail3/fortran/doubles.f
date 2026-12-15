@@ -1,0 +1,4 @@
+      PROGRAM DOUBLES
+      DOUBLE PRECISION X
+      X = 1.0D0 + 2.5D-3
+      END

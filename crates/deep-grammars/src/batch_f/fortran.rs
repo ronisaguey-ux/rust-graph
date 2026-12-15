@@ -330,7 +330,25 @@ pub fn lex_fortran(c: &mut Cursor) -> Kind {
                 BAD_STRING
             }
         }
-        b'0'..=b'9' => { super::super::batch_d::lex::number(c); NUMBER }
+        b'0'..=b'9' => {
+            super::super::batch_d::lex::number(c);
+            // Fortran's double-precision exponent: `1.0D0`, `2.5d-3`. The
+            // shared number reads `e`/`E` only, and takes a lowercase `d` as a
+            // suffix, so the `d` may already be inside the token.
+            if matches!(c.behind(1), b'd' | b'D') {
+                if matches!(c.peek(), b'+' | b'-') && c.peek_at(1).is_ascii_digit() {
+                    c.bump();
+                }
+                c.eat_while(|byte| byte.is_ascii_digit());
+            } else if matches!(c.peek(), b'd' | b'D') {
+                let sign = usize::from(matches!(c.peek_at(1), b'+' | b'-'));
+                if c.peek_at(1 + sign).is_ascii_digit() {
+                    c.bump_n(1 + sign);
+                    c.eat_while(|byte| byte.is_ascii_digit());
+                }
+            }
+            NUMBER
+        }
         b'.' if c.peek_at(1).is_ascii_alphabetic() => dotted_word(c),
         b'.' if c.peek_at(1).is_ascii_digit() => { c.bump(); super::super::batch_d::lex::number(c); NUMBER }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -534,6 +552,10 @@ mod tests {
                 "io_statement",
                 "end_statement",
             ],
+        ),
+        (
+            "doubles.f",
+            &["program_statement", "declaration", "assignment_statement", "end_statement"],
         ),
         (
             "kinds.f",
