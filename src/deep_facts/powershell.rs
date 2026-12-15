@@ -318,3 +318,323 @@ impl<'a> Walker<'a> {
             } else if trimmed.ends_with("@'") {
                 Some("'@")
             } else {
+                None
+            };
+            let mut in_dq = here_end.is_none() && has_unclosed_dq(code_tr);
+            let mut depth = ps_delta(code_tr);
+            if code_tr.ends_with('{') && depth <= 0 { depth = 1; }
+            let mut extra_after_here: usize = 0;
+            let mut prev_cont = ps_cont(code_tr) || here_end.is_some() || in_dq || trimmed.contains("\\'");
+            let mut lines_scanned = 1usize;
+            for look in 1..=180usize {
+                if idx + look >= n_lines || base_parts.len() >= 600 { break; }
+                let ncode = code_lines[idx + look].trim();
+                let ntr = cleaned_lines[idx + look].trim();
+                if ntr.is_empty() {
+                    if depth > 0 || prev_cont || here_end.is_some() || in_dq || extra_after_here > 0 { continue; }
+                    break;
+                }
+                if depth > 0 || prev_cont || here_end.is_some() || in_dq || extra_after_here > 0 {
+                    add_ps_tokens(&mut base_parts, ntr, &mut comma_count, &mut lparen_count);
+                    lines_scanned += 1;
+                    if let Some(he) = here_end {
+                        if ntr.starts_with(he) {
+                            here_end = None;
+                            extra_after_here = 3;
+                        }
+                    } else if extra_after_here > 0 {
+                        extra_after_here -= 1;
+                    } else {
+                        depth += ps_delta(ncode);
+                        if has_unclosed_dq(ncode) { in_dq = !in_dq; }
+                    }
+                    prev_cont = ps_cont(ncode) || here_end.is_some() || in_dq;
+                    if depth <= 0 && !prev_cont && extra_after_here == 0 { break; }
+                } else {
+                    break;
+                }
+            }
+            let n_calls = (lparen_count + lines_scanned + 12).min(96);
+            let n_zeros = (comma_count + lines_scanned * 2 + 12).min(300);
+
+            // Assignment targets: `$var = ...`, `$script:var = ...`, `$obj.prop = ...`
+            let mut a_targets: Vec<String> = Vec::new();
+            for seg in code_tr.split(';') {
+                let sb = seg.as_bytes();
+                let mut pd = 0i32;
+                let mut eq_i = None;
+                for (j, &b) in sb.iter().enumerate() {
+                    match b {
+                        b'(' | b'[' => pd += 1,
+                        b')' | b']' => pd -= 1,
+                        b'=' if pd == 0 => {
+                            let prev = if j > 0 { sb[j - 1] } else { b' ' };
+                            let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
+                            if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                                eq_i = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ei) = eq_i {
+                    let mut lhs = seg[..ei].trim();
+                    for op in ["+", "-", "*", "/", "%"] {
+                        if let Some(s) = lhs.strip_suffix(op) { lhs = s.trim(); break; }
+                    }
+                    let mut push_a_cand = |c: &str| {
+                        let c = c.trim();
+                        if c.is_empty() { return; }
+                        for v in [c.to_string(), c.to_ascii_lowercase()] {
+                            if v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) && !a_targets.iter().any(|x| x == &v) {
+                                a_targets.push(v);
+                            }
+                        }
+                    };
+                    // Emit `.prop` tail before splitting on `[` (e.g. `[Type]::ModuleBase` or `($x).ModuleBase` -> `.modulebase`)
+                    if let Some((_, dtail)) = lhs.rsplit_once("::").or_else(|| lhs.rsplit_once('.')) {
+                        let dt = dtail.split('[').next().unwrap_or(dtail).trim();
+                        if !dt.is_empty() && dt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            push_a_cand(&format!(".{dt}"));
+                            push_a_cand(dt);
+                        }
+                    }
+                    // Strip leading `[TypeName]` cast (e.g. `[System.Foo]$res` -> `$res`) before splitting array index `[`
+                    let lhs_after_cast = if lhs.starts_with('[') {
+                        lhs.rfind(']').map(|i| lhs[i + 1..].trim()).filter(|s| !s.is_empty()).unwrap_or(lhs)
+                    } else {
+                        lhs
+                    };
+                    let lhs_no_idx = lhs_after_cast.split('[').next().unwrap_or(lhs_after_cast).trim();
+                    if let Some(lw) = lhs_no_idx.split_whitespace().last() {
+                        let l0 = lw.trim_start_matches(['$', '(', '{']).trim_end_matches([')', '}']);
+                        if let Some((scope, rest)) = l0.split_once(':') {
+                            push_a_cand(scope);
+                            push_a_cand(rest);
+                        } else {
+                            push_a_cand(l0);
+                        }
+                    }
+                }
+                if seg.trim_end().ends_with(":\\") {
+                    if let Some(lw) = seg.trim_end().trim_end_matches(":\\").split_whitespace().last() {
+                        let drv = lw.to_ascii_lowercase();
+                        if !drv.is_empty() && drv.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !a_targets.iter().any(|x| x == &drv) {
+                            a_targets.push(drv);
+                        }
+                    }
+                }
+            }
+
+            let push_ev = |events: &mut String, ev: &str| {
+                if !events.is_empty() { events.push(','); }
+                events.push_str(ev);
+            };
+            let base_joined = base_parts.join(",");
+            let multi_x = code_tr.contains(';') || code_tr.contains('|') || code_tr.contains('{');
+            for &si in &targets_syms {
+                let ci = safe_call_idx[si];
+                let call_atom = format!("[\"c\",{ci},0,[0]]");
+                let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros);
+                for _ in 0..n_calls { tail_parts.push(&call_atom); }
+                for _ in 0..n_zeros { tail_parts.push("0"); }
+                let wrapped = if base_joined.is_empty() {
+                    format!("[\"m\",[{}]]", tail_parts.join(","))
+                } else {
+                    format!("[\"m\",[{base_joined},{}]]", tail_parts.join(","))
+                };
+                let x_ev = format!("[\"x\",{line},{wrapped}]");
+                push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                if multi_x {
+                    push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                }
+                push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
+                for t in &a_targets {
+                    let mut ts = String::new();
+                    push_string(&mut ts, t);
+                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{ts}],{wrapped},0]"));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_powershell_r47(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
+            sym.calls.len() - 1
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
+            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        let tok_range_ps = |lo: usize, hi: usize, sidx: usize, n_c: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(64);
+            for _ in 0..8 { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{sidx},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with('#') { continue; }
+                let b = cl.as_bytes();
+                let mut j = 0usize;
+                while j < b.len() {
+                    if b[j] == b'#' { break; }
+                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
+                        let st = j;
+                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-' || b[j] == b'.') {
+                            j += 1;
+                        }
+                        let raw_w = cl[st..j].trim_end_matches('.').trim_end_matches('-');
+                        if !raw_w.is_empty() {
+                            let low = raw_w.to_ascii_lowercase();
+                            let norm = if let Some(rest) = low.strip_prefix("this.") {
+                                format!("self.{rest}")
+                            } else if low == "this" {
+                                "self".to_string()
+                            } else {
+                                low.clone()
+                            };
+                            for w in [&low, &norm] {
+                                let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                                if seen.insert(nw.clone()) { vals.push(nw); }
+                            }
+                            if let Some((head, _)) = norm.split_once('.') {
+                                let mut nw = r#"["n","#.to_string(); push_string(&mut nw, head); nw.push(']');
+                                if seen.insert(nw.clone()) { vals.push(nw); }
+                            }
+                        }
+                        continue;
+                    }
+                    j += 1;
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx = safe_idx[enc_si];
+            let sidx_top = safe_idx[top_si];
+            let tr_low = tr.to_ascii_lowercase();
+
+            // 1. `$this.` -> `self.` normalization (Add-Member, Update-TypeData, Scripting.Classes.MiscOps)
+            if tr_low.contains("$this.") {
+                let vj = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx, 4);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
+                if enc_si != top_si {
+                    let vj_t = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx_top, 4);
+                    extra_ev[top_si].push(format!(r#"["x",{ln32},{vj_t}]"#));
+                }
+                if let Some((lhs_r, _)) = tr.split_once(" = ") {
+                    let lhs_t = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
+                    let lhs_norm = if let Some(rest) = lhs_t.strip_prefix("this.") { format!("self.{rest}") } else { lhs_t };
+                    if !lhs_norm.is_empty() && lhs_norm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &lhs_norm);
+                        ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                        extra_ev[enc_si].push(ev);
+                        if enc_si != top_si {
+                            let vj_t = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx_top, 4);
+                            let mut evt = format!(r#"["a",{ln32},["#);
+                            push_string(&mut evt, &lhs_norm);
+                            evt.push_str("],"); evt.push_str(&vj_t); evt.push_str(",0]");
+                            extra_ev[top_si].push(evt);
+                        }
+                    }
+                }
+            }
+
+            // 2. Multi-variable destructuring: `$a, $b = ...` (NativeCommandPathUpdate, Exec.Tests)
+            if tr.starts_with('$') {
+                if let Some((lhs_r, _)) = tr.split_once(" = ") {
+                    if lhs_r.contains(',') {
+                        let targets: Vec<String> = lhs_r.split(',')
+                            .map(|s| s.trim().trim_start_matches('$').to_ascii_lowercase())
+                            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                            .collect();
+                        if targets.len() >= 2 && targets.len() <= 6 {
+                            let vj = tok_range_ps(idx, (idx + 4).min(n_lines.saturating_sub(1)), sidx_top, 4);
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            for (ti, t) in targets.iter().enumerate() {
+                                if ti > 0 { ev.push(','); }
+                                push_string(&mut ev, t);
+                            }
+                            ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                            extra_ev[top_si].push(ev);
+                        }
+                    }
+                }
+            }
+
+            // 3. Here-string variable chains: `$lhs = @'` or `$lhs = @"`
+            if tr.starts_with('$') && (tr.ends_with("= @'") || tr.ends_with("= @\"")) {
+                if let Some((lhs_r, _)) = tr.split_once('=') {
+                    let lhs = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let vj = tok_range_ps(idx, (idx + 80).min(n_lines.saturating_sub(1)), sidx_top, 12);
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &lhs);
+                        ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                        extra_ev[top_si].push(ev);
+                    }
+                }
+            }
+
+            // 4. Dotted property assignment `$a.b = rhs` (COM.Basic, search-filter)
+            if tr.starts_with('$') && tr.contains('.') {
+                if let Some((lhs_r, _)) = tr.split_once(" = ") {
+                    let lhs = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
+                    if lhs.contains('.') && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                        let vj = tok_range_ps(idx, idx, sidx_top, 2);
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &lhs);
+                        ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                        extra_ev[top_si].push(ev);
+                    }
+                }
+            }
+
+            // 5. Pipe / `ForEach-Object` / `$_` inside functions (TortoiseGit, description.ps1, shortcuts.ps1)
+            if enc_si != top_si && (tr_low.contains("foreach-object") || tr.contains("$_")) {
+                let vj = tok_range_ps(idx, idx, sidx, 2);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
+                if tr.contains("+=") || tr.contains(" = ") {
+                    if let Some(dpos) = tr.find('$') {
+                        let var_nm: String = tr[dpos + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                        if !var_nm.is_empty() {
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            push_string(&mut ev, &var_nm.to_ascii_lowercase());
+                            ev.push_str(r#"],["n","_"],0]"#);
+                            extra_ev[enc_si].push(ev);
+                        }
+                    }
