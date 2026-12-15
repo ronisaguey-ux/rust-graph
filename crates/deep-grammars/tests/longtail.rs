@@ -204,6 +204,10 @@ const ELIXIR_VALID: &[(&str, &str)] = &[
 ];
 
 const ERLANG_VALID: &[(&str, &str)] = &[
+    (
+        "records.erl",
+        "attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute function_definition function_definition function_definition",
+    ),
     ("report.erl", "attribute attribute function_definition function_definition function_definition"),
     ("rules.erl", "attribute attribute attribute attribute function_definition function_definition"),
     (
