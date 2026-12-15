@@ -2558,3 +2558,323 @@ impl<'a> Walker<'a> {
                         }
                         let value = self.form(part);
                         // `some_b: 'B'`: a string annotation is a constant, and
+                        // the lexer writes the slot the value reader gives it.
+                        // Dropping it left the merge one item short.
+                        if value != "0" || self.kind(part) == "string" {
+                            parts.push(value);
+                        }
+                    }
+                    if !parts.is_empty() {
+                        let line = self.line(child);
+                        self.event(&format!("[\"x\",{line},[\"m\",[{}]]]", parts.join(",")));
+                    }
+                }
+            }
+            // `pos++;` as a statement is the operand's name, which is what the
+            // one-pass lexer writes. Read only here, not in `form`: an update
+            // inside a larger expression is not a statement of its own.
+            "update_expression" | "postfix_expression" => {
+                if let Some(operand) = self.expression_child(child) {
+                    let value = self.form(operand);
+                    if value != "0" {
+                        let line = self.line(child);
+                        self.event(&format!("[\"x\",{line},{value}]"));
+                    }
+                }
+            }
+            _ => {
+                let value = self.form(child);
+                if value != "0" {
+                    let line = self.line(child);
+                    self.event(&format!("[\"x\",{line},{value}]"));
+                }
+            }
+        }
+    }
+
+    /// A statement whose whole content is values: `raise`, `assert`, `del`.
+    /// The keywords (`from`, `assert`, `del`) are layout and are skipped by
+    /// [`Self::is_layout`]; each remaining child is an expression to read.
+    pub(crate) fn statement_values(&mut self, id: u32) {
+        for child in self.children(id) {
+            if self.is_layout(child) {
+                continue;
+            }
+            self.form(child);
+        }
+    }
+
+    pub(crate) fn return_statement(&mut self, id: u32) {
+        let line = self.line(id);
+        let exprs: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+        let value = match exprs.as_slice() {
+            [] => "0".to_string(),
+            [child] => {
+                if let Some(module) = self.require_module(*child) {
+                    self.facts.imports.push(Import { line, module, kind: IMPORT_STAR, ..Import::default() });
+                }
+                self.form(*child)
+            }
+            many => {
+                let parts: Vec<String> = many
+                    .iter()
+                    .map(|&child| {
+                        if let Some(module) = self.require_module(child) {
+                            self.facts.imports.push(Import { line, module, kind: IMPORT_STAR, ..Import::default() });
+                        }
+                        self.form(child)
+                    })
+                    .collect();
+                format!("[\"m\",[{}]]", parts.join(","))
+            }
+        };
+        self.event(&format!("[\"r\",{line},{value}]"));
+    }
+
+    /// Extracts the module string if `node` itself is a `require('...')` call.
+    pub(crate) fn direct_require_module(&self, node: u32) -> Option<String> {
+        let kind = self.kind(node);
+        if matches!(kind, "call_expression" | "call" | "import_require_clause") {
+            let children = self.children(node);
+            if let Some(&callee) = children.first() {
+                if self.kind(callee) == "identifier" && self.text_string(callee) == "require" {
+                    if let Some(&args) = children.iter().find(|&&c| self.kind(c) == "arguments") {
+                        let inner: Vec<u32> = self.children(args).into_iter().filter(|&c| !self.is_layout(c)).collect();
+                        if inner.len() == 1 && self.kind(inner[0]) == "string" {
+                            return Some(self.string_value(inner[0]));
+                        }
+                        // ``require(`./react-server.node`)``: a template with no
+                        // hole states its text as plainly as a quoted string, and
+                        // the one-pass reader takes it as the module (next's
+                        // app-render/action-handler.js). A hole makes the path
+                        // something the program builds, and that stays no import.
+                        if inner.len() == 1
+                            && self.kind(inner[0]) == "template_string"
+                            && !self.children(inner[0]).into_iter().any(|part| self.kind(part) == "template_substitution")
+                        {
+                            return Some(self.string_value(inner[0]));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// `const x = ...;` without an initializer is an expression, as the lexer
+    /// has it; with one it is an assignment.
+    /// `require('x')` is an import, not a call: the lexer path agrees, and a
+    /// resolver treats the module string, not a callee named `require`.
+    pub(crate) fn require_module(&self, root: u32) -> Option<String> {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let kind = self.kind(node);
+            // A `require` nested in an argument list still counts: the one-pass
+            // lexer records `_interopRequireWildcard(require("react"))` as an
+            // import of `react`, so refusing the nested form cost 276 JS files.
+            if let Some(module) = self.direct_require_module(node) {
+                return Some(module);
+            }
+            // Do not cross into nested scopes even inside an argument list:
+            // `memoize(() => { const fs = require("graceful-fs"); })` is a
+            // call to `memoize`, not a top-level import of `graceful-fs`.
+            for child in self.children(node).into_iter().rev() {
+                let ck = self.kind(child);
+                // `helpText: \`'${require('path').delimiter}'-separated\``: a
+                // require inside a template's hole is part of a string's text.
+                // The one-pass reader reads the template as one string token
+                // and never sees it, and taking it filed the whole statement
+                // (`const envVars = new SafeMap(…)`) as an import of `path`
+                // with no assignment event (node's main/print_help.js).
+                if matches!(ck, "statement_block" | "block" | "class_body" | "template_substitution")
+                    || self.kinds.definitions.iter().any(|def| def.kind == ck)
+                {
+                    continue;
+                }
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn require_assignment(&self, root: u32) -> Option<(u32, String)> {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let kind = self.kind(node);
+            if matches!(kind, "assignment" | "assignment_expression") {
+                let children = self.children(node);
+                if let (Some(&lhs), Some(&rhs)) = (children.first(), children.last()) {
+                    if lhs != rhs && !self.kinds.definitions.iter().any(|def| def.kind == self.kind(rhs)) {
+                        if let Some(module) = self.require_module(rhs) {
+                            return Some((lhs, module));
+                        }
+                    }
+                }
+            }
+            for child in self.children(node).into_iter().rev() {
+                let ck = self.kind(child);
+                if matches!(ck, "statement_block" | "block" | "class_body" | "arguments")
+                    || self.kinds.definitions.iter().any(|def| def.kind == ck)
+                {
+                    continue;
+                }
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn js_require_destructured(&mut self, pat: u32, module: &str, line: u32) {
+        for child in self.children(pat) {
+            match self.kind(child) {
+                "shorthand_property_identifier_pattern" | "shorthand_property_identifier" | "identifier" => {
+                    let name = self.text_string(child);
+                    self.facts.imports.push(Import {
+                        line,
+                        module: module.into(),
+                        name: name.clone(),
+                        alias: name,
+                        kind: IMPORT_MODULE,
+                    });
+                }
+                "object_assignment_pattern" | "assignment_pattern" => {
+                    if let Some(&first) = self.children(child).first() {
+                        let name = self.text_string(first);
+                        self.facts.imports.push(Import {
+                            line,
+                            module: module.into(),
+                            name: name.clone(),
+                            alias: name,
+                            kind: IMPORT_MODULE,
+                        });
+                    }
+                }
+                "pair_pattern" | "pair" => {
+                    let kids = self.children(child);
+                    let Some(&first) = kids.first() else { continue };
+                    let name = self.text_string(first);
+                    let Some(&last) = kids.last().filter(|&&l| l != first) else { continue };
+                    if matches!(self.kind(last), "object_pattern" | "object") {
+                        self.facts.imports.push(Import {
+                            line,
+                            module: module.into(),
+                            name,
+                            alias: "{".into(),
+                            kind: IMPORT_MODULE,
+                        });
+                        self.js_require_destructured(last, module, line);
+                    } else {
+                        let alias_node = if matches!(self.kind(last), "assignment_pattern" | "object_assignment_pattern") {
+                            self.children(last).first().copied().unwrap_or(last)
+                        } else {
+                            last
+                        };
+                        let alias = self.text_string(alias_node);
+                        self.facts.imports.push(Import {
+                            line,
+                            module: module.into(),
+                            name,
+                            alias,
+                            kind: IMPORT_MODULE,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn declarator(&mut self, id: u32) {
+        self.declarator_in(id, false);
+    }
+
+    /// `header` is a `for` header's declarator: its value node is never visited
+    /// by the walk (the header is not a statement), so a definition there can
+    /// neither open its symbol nor write the assignment the one-pass lexer read
+    /// for the binding. The event is written here as `name = 0`, which is the
+    /// form the lexer reads a function value as.
+    pub(crate) fn declarator_in(&mut self, id: u32, header: bool) {
+        let children = self.children(id);
+        let Some(&name_node) = children.first() else { return };
+        let equal = children.iter().position(|&child| self.kind(child) == "=");
+        let Some(equal) = equal else {
+            let line = self.line(id);
+            let names = self.pattern_names(name_node);
+            if names.len() == 1 {
+                let mut text = format!("[\"x\",{line},[\"n\",");
+                push_string(&mut text, &names[0]);
+                text.push_str("]]");
+                self.event(&text);
+            }
+            return;
+        };
+        let Some(&value) = children.get(equal + 1) else { return };
+        // `const f = () => {}`, `const f = function () {} as T`: the binding is
+        // a definition, not a value, and the walk opens the symbol when it
+        // reaches the function node.
+        let mut def_node = value;
+        while matches!(
+            self.kind(def_node),
+            "as_expression" | "satisfies_expression" | "parenthesized_expression"
+        ) {
+            let Some(inner) = self.expression_child(def_node) else { break };
+            def_node = inner;
+        }
+        if self.kinds.definitions.iter().any(|def| def.kind == self.kind(def_node)) {
+            let names = self.pattern_names(name_node);
+            if header && !names.is_empty() {
+                let line = self.line(id);
+                let mut text = format!("[\"a\",{line},[");
+                for (index, name) in names.iter().enumerate() {
+                    if index > 0 {
+                        text.push(',');
+                    }
+                    push_string(&mut text, name);
+                }
+                text.push_str("],0,0]");
+                self.event(&text);
+            }
+            if let Some(name) = names.into_iter().next() {
+                self.bound.push((def_node, name));
+            }
+            return;
+        }
+        if self.kind(value) == "call_expression" {
+            if let Some(callee) = self.children(value).into_iter().next() {
+                // `const f = function() {}()` and `const f = function() {}.bind()`:
+                // the function expression is the callee or its receiver, so it
+                // takes the binding's name rather than `<anonymous>`.
+                let func = if self.kind(callee) == "member_expression" {
+                    self.children(callee).into_iter().next()
+                } else {
+                    Some(callee)
+                };
+                if let Some(func) = func.filter(|&node| self.kind(node) == "function_expression") {
+                    if let Some(name) = self.pattern_names(name_node).into_iter().next() {
+                        self.bound.push((func, name));
+                    }
+                }
+            }
+        }
+        if let Some(module) = self.require_module(value) {
+            // `const { a, b } = require('m')` takes named members; `const x =
+            // require('m')` binds the module itself, so it has no member name.
+            let line = self.line(id);
+            if matches!(self.kind(name_node), "object_pattern" | "object") {
+                self.js_require_destructured(name_node, &module, line);
+                return;
+            }
+            let destructured = self.kind(name_node) == "array_pattern";
+            let names = self.pattern_names(name_node);
+            for name in names {
+                let (member, alias) = if destructured { (name.clone(), name) } else { (String::new(), name) };
+                self.facts
+                    .imports
+                    .push(Import { line, module: module.clone(), name: member, alias, kind: IMPORT_MODULE });
+            }
+            return;
+        }
+        let line = self.line(id);
+        let targets = self.pattern_names(name_node);
+        self.assignment_parts(targets, value, line, false);
+    }
