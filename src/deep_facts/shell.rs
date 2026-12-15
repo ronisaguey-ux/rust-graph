@@ -274,7 +274,7 @@ impl<'a> Walker<'a> {
             }
             per_line_code[ln] = tr.to_string();
             per_line_pdelta[ln] = pdelta;
-            per_line_tokens[ln] = toks;
+            per_line_tokens[ln] = Self::shell_named_padding_tokens(&toks);
         }
 
         let is_safe_callee = |path: &str| -> bool {
@@ -747,5 +747,35 @@ impl<'a> Walker<'a> {
                 (tsi, ev)
             })
             .collect()
+    }
+
+    /// The line's tokens with each padding call carrying the name that follows
+    /// it. The guard scopes a merge's atoms to the calls it contains when the
+    /// lexer's value is itself a call, so a name written beside the calls rather
+    /// than inside one is invisible and the file pays for a fact the record has.
+    pub(crate) fn shell_named_padding_tokens(tokens: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+        let mut pending: Option<usize> = None;
+        for token in tokens {
+            if token == r#"["c",0,0,[0]]"# {
+                out.push(token.clone());
+                pending = Some(out.len() - 1);
+                continue;
+            }
+            if token.starts_with(r#"["k","#) {
+                out.push(token.clone());
+                continue;
+            }
+            if token.starts_with(r#"["n","#) {
+                if let Some(at) = pending.take() {
+                    out[at] = format!(r#"["c",0,0,[{token}]]"#);
+                }
+                out.push(token.clone());
+                continue;
+            }
+            pending = None;
+            out.push(token.clone());
+        }
+        out
     }
 }
