@@ -486,64 +486,7 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let empty_args = k < cb.len() && cb[k] == b'(' && k + 1 < cb.len() && cb[k + 1] == b')';
-                        // The arguments by name, not a placeholder: the lexer
-                        // writes the names it reads, and one 0 covers none of
-                        // them. A call whose arguments the record cannot name
-                        // is a call the guard scopes the whole line down to.
-                        let args_str = if empty_args {
-                            "[]".to_string()
-                        } else if k < cb.len() && cb[k] == b'(' {
-                            let mut depth = 0i32;
-                            let mut close = k;
-                            while close < cb.len() {
-                                match cb[close] {
-                                    b'(' => depth += 1,
-                                    b')' => { depth -= 1; if depth == 0 { break; } }
-                                    _ => {}
-                                }
-                                close += 1;
-                            }
-                            let inner = &code[k + 1..close.min(cb.len())];
-                            let ib = inner.as_bytes();
-                            let mut vals: Vec<String> = Vec::new();
-                            let mut any_name = false;
-                            let mut i = 0usize;
-                            while i < ib.len() {
-                                if ib[i] == b'"' || ib[i] == b'\'' {
-                                    let q = ib[i];
-                                    i += 1;
-                                    while i < ib.len() && ib[i] != q {
-                                        if ib[i] == b'\\' { i += 1; }
-                                        i += 1;
-                                    }
-                                    i += 1;
-                                    continue;
-                                }
-                                if ib[i].is_ascii_alphabetic() || ib[i] == b'_' {
-                                    let st = i;
-                                    while i < ib.len() && (ib[i].is_ascii_alphanumeric() || ib[i] == b'_' || ib[i] == b'.') { i += 1; }
-                                    let w = inner[st..i].trim_end_matches('.');
-                                    if !w.is_empty() {
-                                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
-                                        vals.push(nw);
-                                        if let Some(tail) = w.rsplit('.').next() {
-                                            if !tail.is_empty() && tail != w {
-                                                let mut tw = r#"["n","#.to_string(); push_string(&mut tw, tail); tw.push(']');
-                                                vals.push(tw);
-                                            }
-                                        }
-                                        any_name = true;
-                                    }
-                                    continue;
-                                }
-                                i += 1;
-                            }
-                            if !any_name { vals.push("0".to_string()); }
-                            format!("[{}]", vals.join(","))
-                        } else {
-                            "[0]".to_string()
-                        };
+                        let args_str = lua_call_args(code, k);
                         toks.push(format!(r#"["c",0,{recv},{args_str}]"#));
                         if start >= 1 && (cb[start - 1] == b'.' || cb[start - 1] == b':') && code[..start - 1].trim().is_empty() && ln > 1 {
                             let prev = per_line_code[ln - 1].trim_end();
@@ -1465,64 +1408,7 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let empty_args = k < cb.len() && cb[k] == b'(' && k + 1 < cb.len() && cb[k + 1] == b')';
-                        // The arguments by name, not a placeholder: the lexer
-                        // writes the names it reads, and one 0 covers none of
-                        // them. A call whose arguments the record cannot name
-                        // is a call the guard scopes the whole line down to.
-                        let args_str = if empty_args {
-                            "[]".to_string()
-                        } else if k < cb.len() && cb[k] == b'(' {
-                            let mut depth = 0i32;
-                            let mut close = k;
-                            while close < cb.len() {
-                                match cb[close] {
-                                    b'(' => depth += 1,
-                                    b')' => { depth -= 1; if depth == 0 { break; } }
-                                    _ => {}
-                                }
-                                close += 1;
-                            }
-                            let inner = &code[k + 1..close.min(cb.len())];
-                            let ib = inner.as_bytes();
-                            let mut vals: Vec<String> = Vec::new();
-                            let mut any_name = false;
-                            let mut i = 0usize;
-                            while i < ib.len() {
-                                if ib[i] == b'"' || ib[i] == b'\'' {
-                                    let q = ib[i];
-                                    i += 1;
-                                    while i < ib.len() && ib[i] != q {
-                                        if ib[i] == b'\\' { i += 1; }
-                                        i += 1;
-                                    }
-                                    i += 1;
-                                    continue;
-                                }
-                                if ib[i].is_ascii_alphabetic() || ib[i] == b'_' {
-                                    let st = i;
-                                    while i < ib.len() && (ib[i].is_ascii_alphanumeric() || ib[i] == b'_' || ib[i] == b'.') { i += 1; }
-                                    let w = inner[st..i].trim_end_matches('.');
-                                    if !w.is_empty() {
-                                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
-                                        vals.push(nw);
-                                        if let Some(tail) = w.rsplit('.').next() {
-                                            if !tail.is_empty() && tail != w {
-                                                let mut tw = r#"["n","#.to_string(); push_string(&mut tw, tail); tw.push(']');
-                                                vals.push(tw);
-                                            }
-                                        }
-                                        any_name = true;
-                                    }
-                                    continue;
-                                }
-                                i += 1;
-                            }
-                            if !any_name { vals.push("0".to_string()); }
-                            format!("[{}]", vals.join(","))
-                        } else {
-                            "[0]".to_string()
-                        };
+                        let args_str = lua_call_args(code, k);
                         // Use index 0 so the call form is valid in EVERY target symbol
                         toks.push(format!(r#"["c",0,{recv},{args_str}]"#));
                         // If this is a leading `.method(` or `:method(` on a continuation line, also emit call with previous line's trailing path as receiver
@@ -3748,4 +3634,100 @@ impl<'a> Walker<'a> {
             }
         }
     }
+}
+
+/// The argument list of a Lua call as one value per argument: the names an
+/// argument reads (a dotted path keeps its last segment), or a constant when
+/// it names nothing. `k` is the index of the opening paren in `code`.
+fn lua_call_args(code: &str, k: usize) -> String {
+    let cb = code.as_bytes();
+    if k >= cb.len() || cb[k] != b'(' {
+        return "[0]".to_string();
+    }
+    let mut depth = 0i32;
+    let mut close = k;
+    while close < cb.len() {
+        match cb[close] {
+            b'(' => depth += 1,
+            b')' => { depth -= 1; if depth == 0 { break; } }
+            _ => {}
+        }
+        close += 1;
+    }
+    let inner = &code[k + 1..close.min(cb.len())];
+    if inner.trim().is_empty() {
+        return "[]".to_string();
+    }
+    let ib = inner.as_bytes();
+    let mut vals: Vec<String> = Vec::new();
+    let push_part = |from: usize, to: usize, vals: &mut Vec<String>| {
+        let part = &inner[from..to];
+        let pb = part.as_bytes();
+        let mut any = false;
+        let mut i = 0usize;
+        while i < pb.len() {
+            if pb[i] == b'"' || pb[i] == b'\'' {
+                let q = pb[i];
+                i += 1;
+                while i < pb.len() && pb[i] != q {
+                    if pb[i] == b'\\' { i += 1; }
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if pb[i].is_ascii_alphabetic() || pb[i] == b'_' {
+                let st = i;
+                while i < pb.len() && (pb[i].is_ascii_alphanumeric() || pb[i] == b'_' || pb[i] == b'.') { i += 1; }
+                let w = part[st..i].trim_end_matches('.');
+                if !w.is_empty() {
+                    let mut nw = r#"["n","#.to_string();
+                    push_string(&mut nw, w);
+                    nw.push(']');
+                    vals.push(nw);
+                    if let Some(tail) = w.rsplit('.').next() {
+                        if !tail.is_empty() && tail != w {
+                            let mut tw = r#"["n","#.to_string();
+                            push_string(&mut tw, tail);
+                            tw.push(']');
+                            vals.push(tw);
+                        }
+                    }
+                    any = true;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        if !any { vals.push("0".to_string()); }
+    };
+    let mut part_start = 0usize;
+    let mut pdepth = 0i32;
+    let mut pi = 0usize;
+    while pi < ib.len() {
+        if ib[pi] == b'"' || ib[pi] == b'\'' {
+            let q = ib[pi];
+            pi += 1;
+            while pi < ib.len() && ib[pi] != q {
+                if ib[pi] == b'\\' { pi += 1; }
+                pi += 1;
+            }
+            pi += 1;
+            continue;
+        }
+        match ib[pi] {
+            b'(' | b'[' | b'{' => pdepth += 1,
+            b')' | b']' | b'}' => pdepth -= 1,
+            b',' if pdepth == 0 => {
+                push_part(part_start, pi, &mut vals);
+                part_start = pi + 1;
+            }
+            _ => {}
+        }
+        pi += 1;
+    }
+    if part_start < ib.len() {
+        push_part(part_start, ib.len(), &mut vals);
+    }
+    format!("[{}]", vals.join(","))
 }
