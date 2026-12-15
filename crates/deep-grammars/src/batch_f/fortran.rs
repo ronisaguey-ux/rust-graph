@@ -178,13 +178,12 @@ rust_graph_deep::grammar! { FORTRAN {
     declaration: type_spec [attribute_clause] [declaration_separator] entity_list,
     attribute_clause: "," attribute ("," attribute)*,
     type_spec:
-        "integer" [paren_expression]
-        | "real" [paren_expression]
-        | "double" "precision"
-        | "character" [paren_expression]
-        | "logical"
-        | "complex"
+        ("integer" | "real" | "character" | "logical" | "complex")
+            [type_length] [paren_expression]
+        | "double" "precision" [type_length]
         | "type" paren_name,
+    /// `COMPLEX*16`, `REAL*8`, `CHARACTER*(*)`: the byte length after the type.
+    type_length: "*" (NUMBER | paren_expression),
     attribute:
         "dimension" paren_expression
         | "intent" paren_expression
@@ -533,6 +532,17 @@ mod tests {
                 "assignment_statement",
                 "assignment_statement",
                 "io_statement",
+                "end_statement",
+            ],
+        ),
+        (
+            "kinds.f",
+            &[
+                "program_statement",
+                "declaration",
+                "declaration",
+                "declaration",
+                "declaration",
                 "end_statement",
             ],
         ),
