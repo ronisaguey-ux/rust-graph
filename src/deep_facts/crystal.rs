@@ -30,12 +30,28 @@ impl<'a> Walker<'a> {
             if !sym.events.is_empty() { sym.events.push(','); }
             sym.events.push_str(&new_ev);
         };
-        // A1: Crystal `def self.name : RetType` emitting return-type symbol kind 1
+        // A1: Crystal `def name(...) : RetType` emitting return-type symbol kind 1
+        // The return-type colon is the one at paren depth 0: `def self.new(name :
+        // String = "") : Path` declares Path, not String.
         for (idx, raw) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw.trim();
-            if tr.starts_with("def self.") {
-                if let Some(col) = tr.find(" : ") {
+            if tr.starts_with("def ") {
+                let b = tr.as_bytes();
+                let (mut depth, mut ret_colon, mut i) = (0i32, None, 0usize);
+                while i + 2 < b.len() {
+                    match b[i] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth -= 1,
+                        b' ' if depth == 0 && b[i + 1] == b':' && b[i + 2] == b' ' => {
+                            ret_colon = Some(i);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if let Some(col) = ret_colon {
                     let rty: String = tr[col + 3..].trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                     if !rty.is_empty() && !self.facts.symbols.iter().any(|s| s.name == rty && s.line == lno && s.kind == 1) {
                         self.facts.symbols.push(Symbol {
