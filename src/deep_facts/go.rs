@@ -5401,6 +5401,41 @@ impl<'a> Walker<'a> {
             }
 
             let base_joined = parts.join(",");
+            // The receiver of the line's first real call: `aw.clearRetainingCapacity()`
+            // is a call on `aw`, and the lexer writes that name as the call's
+            // callee. A bare `0` here left the name outside every call atom, and
+            // the guard compares a wanted call against the call atoms alone.
+            let recv_atom = {
+                let mut atom = String::from("0");
+                let bytes = code_tr.as_bytes();
+                for at in code_tr.match_indices('(').map(|(at, _)| at) {
+                    let mut end = at;
+                    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') { end -= 1; }
+                    let mut start = end;
+                    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || matches!(bytes[start - 1], b'_' | b'.' | b'@')) { start -= 1; }
+                    let callee = code_tr[start..end].trim_matches(['.', '@']);
+                    if callee.is_empty() { continue; }
+                    let head = callee.split('.').next().unwrap_or(callee);
+                    if !head.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') { continue; }
+                    if matches!(head, "if" | "else" | "while" | "for" | "switch" | "catch" | "return" | "fn" | "orelse" | "and" | "or" | "test") { continue; }
+                    let mut named = String::from("[\"m\",[");
+                    let mut one = String::from("[\"n\",");
+                    push_string(&mut one, head);
+                    one.push(']');
+                    named.push_str(&one);
+                    if callee != head {
+                        named.push(',');
+                        let mut whole = String::from("[\"n\",");
+                        push_string(&mut whole, callee);
+                        whole.push(']');
+                        named.push_str(&whole);
+                    }
+                    named.push_str("]]");
+                    atom = named;
+                    break;
+                }
+                atom
+            };
             let n_calls = if (is_decl_brace || is_comma_body_head) && call_hints > 9 { (call_hints + 4).min(1200) } else { (call_hints + 5).clamp(5, 16) };
             let n_zeros = if is_decl_brace {
                 (const_hints + 8).min(120000)
@@ -5411,7 +5446,7 @@ impl<'a> Walker<'a> {
             };
             for &si in &targets_syms {
                 let ci = safe_call_idx[si];
-                let call_atom = format!("[\"c\",{ci},0,[0,0]]");
+                let call_atom = format!("[\"c\",{ci},{recv_atom},[0,0]]");
                 let mut tail_parts: Vec<String> = Vec::with_capacity(n_calls + n_zeros + 1);
                 // A call the statement writes, carrying the receiver and the
                 // argument names the one-pass lexer flattens into its own call

@@ -621,3 +621,33 @@ fn a_generic_arrow_with_two_closing_angles_is_a_definition() {
         "a definition writes no assignment: {json}"
     );
 }
+/// Zig: `aw.clearRetainingCapacity()` is a call on `aw`, and the flat per-line
+/// call atom the Zig augmenter writes has to carry that name inside the call.
+/// A bare `0` there left the name outside every call atom, and the guard's
+/// call-scoped comparison then read the lexer's call as lost.
+#[test]
+fn a_zig_method_call_names_its_receiver() {
+    let tree = Tree::new("zig-method-call", &[(
+        "app/aw.zig",
+        "fn f() void {\n    var aw: T = undefined;\n    aw.clearRetainingCapacity();\n}\n",
+    )]);
+    let out = Command::new(BIN)
+        .arg("build")
+        .arg(&tree.0)
+        .args(["--stdout", "--no-cache"])
+        .env("RG_AUDIT", "1")
+        .env("RG_LOSSES", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let json = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let row = source_row(&json, "app/aw.zig");
+    assert!(row.contains("\"parsed_by\":\"deep\""), "{row}");
+    assert!(!row.contains("deep_fallback"), "nothing to fall back on: {row}");
+    assert!(json.contains(r#""fallbacks":0"#), "{json}");
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("loss\t")),
+        "the guard lost a fact: {stderr}"
+    );
+}
