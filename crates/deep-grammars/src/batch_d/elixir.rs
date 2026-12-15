@@ -59,6 +59,10 @@ rust_graph_deep::grammar! { ELIXIR {
         STAR = "*",
         SLASH = "/",
         CONCAT = "<>",
+        /// `<<` and `>>`: a bitstring's delimiters, distinct from `<` and `>` so
+        /// the closing pair is not read as two comparison operators.
+        LSHIFT = "<<",
+        RSHIFT = ">>",
         LIST_CONCAT = "++",
         LIST_SUB = "--",
         ARROW = "->",
@@ -223,6 +227,7 @@ rust_graph_deep::grammar! { ELIXIR {
         | try_expression
         | for_expression
         | receive_expression
+        | bitstring_literal
         | fn_literal
         | attribute,
 
@@ -239,6 +244,7 @@ rust_graph_deep::grammar! { ELIXIR {
     /// `for x <- xs, into: %{}, do: x`: generators and keyword options, then an optional block.
     for_expression: "for" _expression ("," (_expression | keyword_argument))* ["do" body "end"],
     receive_expression: "receive" "do" case_clause* ("after" case_clause+ "end" | "end"),
+    bitstring_literal: "<<" [(argument % ",")] ">>",
     // `fn -> x end`: a clause may have no head at all.
     fn_clause: [_expression@match ("," _expression@match)*] "->" _expression,
 
@@ -361,8 +367,10 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'<' if c.peek_at(1) == b'-' => { c.bump_n(2); ARROW_LEFT }
         b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
         b'<' if c.peek_at(1) == b'>' => { c.bump_n(2); CONCAT }
+        b'<' if c.peek_at(1) == b'<' && c.peek_at(2) != b'<' => { c.bump_n(2); LSHIFT }
         b'<' => { c.bump(); LT }
         b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
+        b'>' if c.peek_at(1) == b'>' && c.peek_at(2) != b'>' => { c.bump_n(2); RSHIFT }
         b'>' => { c.bump(); GT }
         b'+' if c.peek_at(1) == b'+' => { c.bump_n(2); LIST_CONCAT }
         b'+' => { c.bump(); PLUS }
