@@ -73,7 +73,7 @@ const FAMILY: &[(&str, Lang, usize, usize)] = &[
     ("go", Lang::Go, 8, 3),
     ("java", Lang::Java, 8, 3),
     ("kotlin", Lang::Kotlin, 8, 3),
-    ("objc", Lang::ObjC, 9, 3),
+    ("objc", Lang::ObjC, 10, 3),
     ("scala", Lang::Scala, 8, 3),
     ("swift", Lang::Swift, 8, 3),
 ];
