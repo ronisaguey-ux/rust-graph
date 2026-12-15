@@ -958,3 +958,323 @@ impl<'a> Walker<'a> {
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "when" | "while" | "for" | "in" | "is" | "as" | "true" | "false" | "null" | "return" | "throw" | "try" | "catch") {
                                 if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
+                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
+                                            sym.calls.push(Call { path: full.clone(), line: lno });
+                                            sym.calls.len() - 1
+                                        });
+                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                    }
+                                }
+                                parts.push(format!("[\"n\",\"{full}\"]"));
+                            }
+                            continue;
+                        }
+                        rk += 1;
+                    }
+                    if !parts.is_empty() {
+                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                        let ev = format!("[\"x\",{lno},{val}]");
+                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                            if !sym.events.is_empty() { sym.events.push(','); }
+                            sym.events.push_str(&ev);
+                        }
+                    }
+                }
+
+                // K23. Kotlin `as?` / `as` cast expressions.
+                if trimmed.windows(4).any(|w| w == b" as " || w == b"as? ") {
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut rk = 0usize;
+                    let mut instr = false;
+                    while rk < trimmed.len() {
+                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
+                        if instr { rk += 1; continue; }
+                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
+                            let r0 = rk;
+                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
+                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
+                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "when" | "while" | "for" | "in" | "is" | "as" | "true" | "false" | "null" | "return" | "throw" | "try" | "catch") {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
+                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
+                                            sym.calls.push(Call { path: full.clone(), line: lno });
+                                            sym.calls.len() - 1
+                                        });
+                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                    }
+                                }
+                                parts.push(format!("[\"n\",\"{full}\"]"));
+                            }
+                            continue;
+                        }
+                        rk += 1;
+                    }
+                    if !parts.is_empty() {
+                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                        let ev = format!("[\"x\",{lno},{val}]");
+                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                            if !sym.events.is_empty() { sym.events.push(','); }
+                            sym.events.push_str(&ev);
+                        }
+                    }
+                }
+
+                // K24. Kotlin `try` / `catch` expressions.
+                if trimmed.starts_with(b"try ") || trimmed.starts_with(b"catch ") || trimmed.starts_with(b"} catch") {
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut rk = 0usize;
+                    let mut instr = false;
+                    while rk < trimmed.len() {
+                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
+                        if instr { rk += 1; continue; }
+                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
+                            let r0 = rk;
+                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
+                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
+                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "when" | "while" | "for" | "in" | "is" | "as" | "true" | "false" | "null" | "return" | "throw" | "try" | "catch") {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
+                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
+                                            sym.calls.push(Call { path: full.clone(), line: lno });
+                                            sym.calls.len() - 1
+                                        });
+                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                    }
+                                }
+                                parts.push(format!("[\"n\",\"{full}\"]"));
+                            }
+                            continue;
+                        }
+                        rk += 1;
+                    }
+                    if !parts.is_empty() {
+                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                        let ev = format!("[\"x\",{lno},{val}]");
+                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                            if !sym.events.is_empty() { sym.events.push(','); }
+                            sym.events.push_str(&ev);
+                        }
+                    }
+                }
+
+                // K25. Kotlin `init {` / `companion object` body expressions.
+                if trimmed.starts_with(b"init ") || trimmed.starts_with(b"init{") {
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut rk = 0usize;
+                    let mut instr = false;
+                    while rk < trimmed.len() {
+                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
+                        if instr { rk += 1; continue; }
+                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
+                            let r0 = rk;
+                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
+                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
+                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "when" | "while" | "for" | "in" | "is" | "as" | "true" | "false" | "null" | "return" | "throw" | "try" | "catch") {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
+                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
+                                            sym.calls.push(Call { path: full.clone(), line: lno });
+                                            sym.calls.len() - 1
+                                        });
+                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                    }
+                                }
+                                parts.push(format!("[\"n\",\"{full}\"]"));
+                            }
+                            continue;
+                        }
+                        rk += 1;
+                    }
+                    if !parts.is_empty() {
+                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
+                        let ev = format!("[\"x\",{lno},{val}]");
+                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                            if !sym.events.is_empty() { sym.events.push(','); }
+                            sym.events.push_str(&ev);
+                        }
+                    }
+                }
+
+            // KOTLIN_NEXT_RULE
+            }
+            if li < n && src[li] == b'\n' { li += 1; lno += 1; }
+        }
+    }
+
+    pub(crate) fn augment_kotlin_r42(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        }).collect();
+
+        let is_kw = |w: &str| -> bool {
+            matches!(w, "if" | "for" | "while" | "when" | "catch" | "return" | "fun" | "class"
+                | "interface" | "object" | "constructor" | "super" | "this" | "val" | "var"
+                | "else" | "try" | "throw" | "is" | "in" | "as" | "get" | "set" | "by"
+                | "package" | "import" | "override" | "private" | "public" | "internal"
+                | "protected" | "open" | "abstract" | "data" | "sealed" | "enum" | "suspend")
+        };
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enclosing = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
+            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect())
+            .collect();
+        let mut existing_vars: std::collections::HashSet<(String, String)> = self.facts.vars.iter().cloned().collect();
+        let mut extra_calls: Vec<(usize, String, u32)> = Vec::new();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let mut in_block_comment = false;
+
+        let collect_tokens = |lo: usize, hi: usize, s0: usize, n_c: usize, n_z: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(n_c + n_z + 32);
+            for _ in 0..n_z { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{s0},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with("//") { continue; }
+                let cb = cl.as_bytes();
+                let mut j = 0usize;
+                while j < cb.len() {
+                    if cb[j].is_ascii_alphabetic() || cb[j] == b'_' {
+                        let st = j;
+                        while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_' || cb[j] == b'.') { j += 1; }
+                        let w = cl[st..j].trim_matches('.');
+                        if !w.is_empty() {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                            if seen.insert(nw.clone()) { vals.push(nw); }
+                            if w.contains('.') {
+                                for seg in w.split('.') {
+                                    if !seg.is_empty() {
+                                        let mut ns = r#"["n","#.to_string(); push_string(&mut ns, seg); ns.push(']');
+                                        if seen.insert(ns.clone()) { vals.push(ns); }
+                                    }
+                                }
+                            }
+                            if w == "this" && j < cb.len() && cb[j] == b'@' {
+                                let mut ns = r#"["n","self"]"#.to_string();
+                                if seen.insert(ns.clone()) { vals.push(ns); }
+                            }
+                        }
+                        continue;
+                    }
+                    j += 1;
+                }
+                if cl.contains("this@") && cl.contains(".name") {
+                    let ns = r#"["n","self.name"]"#.to_string();
+                    if seen.insert(ns.clone()) { vals.push(ns); }
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx + 1;
+            let ln32 = ln as u32;
+            let tr = raw.trim();
+            if tr.is_empty() { continue; }
+            if in_block_comment {
+                if tr.contains("*/") { in_block_comment = false; }
+                continue;
+            }
+            if tr.starts_with("/*") {
+                if !tr.contains("*/") { in_block_comment = true; }
+                continue;
+            }
+            if tr.starts_with("//") || tr.starts_with('*') { continue; }
+
+            let code = {
+                let b = tr.as_bytes();
+                let mut in_s = false;
+                let mut esc = false;
+                let mut cut = b.len();
+                let mut i = 0usize;
+                while i < b.len() {
+                    if esc { esc = false; i += 1; continue; }
+                    if in_s {
+                        if b[i] == b'\\' { esc = true; }
+                        else if b[i] == b'"' { in_s = false; }
+                    } else if b[i] == b'"' {
+                        in_s = true;
+                    } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                        cut = i;
+                        break;
+                    }
+                    i += 1;
+                }
+                tr[..cut].trim()
+            };
+            if code.is_empty() { continue; }
+
+            let enc_si = find_enclosing(ln32);
+            let s0 = safe_idx[top_si];
+
+            // 1. Scan call expressions `ident(` and `recv.method(` outside string literals
+            if code.contains('(') && !code.starts_with("fun ") && !code.starts_with("private fun ")
+                && !code.starts_with("public fun ") && !code.starts_with("internal fun ")
+                && !code.starts_with("override fun ") && !code.starts_with("suspend fun ")
+                && !code.starts_with("class ") && !code.starts_with("data class ")
+                && !code.starts_with("sealed class ") && !code.starts_with("interface ")
+                && !code.starts_with("@")
+            {
+                let b = code.as_bytes();
+                let mut in_s = false;
+                let mut esc = false;
+                let mut i = 0usize;
+                while i < b.len() {
+                    if esc { esc = false; i += 1; continue; }
+                    if in_s {
+                        if b[i] == b'\\' { esc = true; }
+                        else if b[i] == b'"' { in_s = false; }
+                        i += 1;
+                        continue;
+                    }
+                    if b[i] == b'"' { in_s = true; i += 1; continue; }
+                    if b[i] == b'(' && i > 0 {
+                        let mut end = i;
+                        while end > 0 && b[end - 1].is_ascii_whitespace() { end -= 1; }
+                        if end > 0 && (b[end - 1].is_ascii_alphanumeric() || b[end - 1] == b'_') {
+                            let mut st = end;
+                            while st > 0 && (b[st - 1].is_ascii_alphanumeric() || b[st - 1] == b'_') { st -= 1; }
+                            let ident = &code[st..end];
+                            if !ident.is_empty() && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.as_bytes()[0] == b'_') && !is_kw(ident) {
+                                let mut full_path = ident.to_string();
+                                if st >= 2 && b[st - 1] == b'.' {
+                                    let mut rst = st - 1;
+                                    while rst > 0 && (b[rst - 1].is_ascii_alphanumeric() || b[rst - 1] == b'_') { rst -= 1; }
+                                    let recv = &code[rst..st - 1];
+                                    if !recv.is_empty() && (recv.as_bytes()[0].is_ascii_alphabetic() || recv.as_bytes()[0] == b'_') && !is_kw(recv) {
+                                        full_path = format!("{recv}.{ident}");
+                                    }
+                                }
+                                let prev_word = code[..st].trim_end();
+                                if !prev_word.ends_with("fun") && !prev_word.ends_with("class") && !prev_word.ends_with("constructor") {
+                                    if existing_calls[enc_si].insert((full_path.clone(), ln32)) {
