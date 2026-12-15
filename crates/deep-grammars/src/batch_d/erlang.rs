@@ -37,6 +37,8 @@ rust_graph_deep::grammar! { ERLANG {
         COMMA = ",",
         SEMI = ";",
         DOT = ".",
+        DOTDOT = "..",
+        ELLIPSIS = "...",
         COLON = ":",
         ARROW = "->",
         PIPE = "|",
@@ -141,6 +143,7 @@ rust_graph_deep::grammar! { ERLANG {
     _expression: precedence _primary {
         right "::" => type_annotation,
         left "|" => type_union,
+        left ".." => range_type,
         right "=" => match_expression,
         left "!" => send_expression,
         left "or" | "and" | "andalso" | "orelse" => logical_expression,
@@ -199,12 +202,15 @@ rust_graph_deep::grammar! { ERLANG {
     case_expression: "case" _expression "of" case_clauses "end",
     case_clauses: case_clause (";" case_clause)*,
     case_clause: _expression [guard] "->" body,
-    if_expression: "if" case_clauses "end",
+    if_expression: "if" if_clauses "end",
+    if_clauses: if_clause (";" if_clause)*,
+    if_clause: if_guard "->" body,
+    if_guard: _expression ("," _expression)*,
     fun_expression: "fun" fun_form,
     fun_form: &(fun_type_body) fun_type_body | &(fun_ref_body) fun_ref_body | [NAME] anonymous_clauses "end",
     fun_type_body: "(" fun_inner ")",
     fun_inner: parameter_group "->" _expression,
-    fun_ref_body: _primary module_call "/" _expression,
+    fun_ref_body: _primary [module_call] "/" _expression,
     anonymous_clauses: anonymous_clause (";" anonymous_clause)*,
     anonymous_clause: parameter_group [guard] "->" body,
     begin_expression: "begin" body "end",
@@ -220,9 +226,9 @@ rust_graph_deep::grammar! { ERLANG {
     record_suffix: "#" record_name [record_body],
     record_name: ATOM | VARIABLE | QUOTED_ATOM,
     record_body: "{" [(record_field %? ",")] "}",
-    record_field: _expression,
+    record_field: _expression | ELLIPSIS,
     map_body: "{" [(map_field %? ",")] "}",
-    map_field: _expression [map_assoc],
+    map_field: _expression [map_assoc] | ELLIPSIS,
     map_assoc: ("=>" | ":=") _expression,
     binary_literal: "<<" [(binary_item %? ",")] ">>",
     binary_item: binary_value [":" binary_value] [binary_type],
@@ -245,10 +251,41 @@ pub fn lex_erlang(c: &mut Cursor) -> Kind {
             WHITESPACE
         }
         b'%' => { lex::line_comment(c); COMMENT }
-        b'"' => if lex::quoted(c, b'"') { STRING } else { BAD_STRING },
-        b'\'' => if lex::quoted(c, b'\'') { QUOTED_ATOM } else { BAD_STRING },
+        // OTP 27 documents a module with a triple-quoted string. Read one
+        // quote at a time, `"""` closed at the second quote and the rest of the
+        // doc became garbage the grammar errored on, in most of OTP.
+        b'"' => {
+            if c.peek_at(1) == b'"' && c.peek_at(2) == b'"' {
+                c.bump_n(3);
+                while !c.at_end() && !c.starts_with(b"\"\"\"") {
+                    if c.peek() == b'\\' { c.bump_n(2); } else { c.bump_char(); }
+                }
+                c.bump_n(3);
+                STRING
+            } else {
+                // An Erlang string may span lines: OTP writes -doc "..." over
+                // several. Stopping at the newline made the rest of the doc
+                // garbage the grammar errored on.
+                c.bump();
+                if c.quoted(b'"', false) { STRING } else { BAD_STRING }
+            }
+        }
+        b'\'' => {
+            c.bump();
+            if c.quoted(b'\'', false) { QUOTED_ATOM } else { BAD_STRING }
+        }
 
-        b'0'..=b'9' => { lex::number(c); NUMBER }
+        b'0'..=b'9' => {
+            lex::number(c);
+            // `16#FF`, `2#1010`: Erlang writes a number in any base as digits
+            // `#` digits. Read as two tokens, the `#` opened a record and the
+            // form errored.
+            if c.peek() == b'#' && (c.peek_at(1).is_ascii_alphanumeric() || c.peek_at(1) == b'_') {
+                c.bump();
+                c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            }
+            NUMBER
+        }
         b'a'..=b'z' => {
             let start = c.rest();
             let length = c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@'));
@@ -271,6 +308,8 @@ pub fn lex_erlang(c: &mut Cursor) -> Kind {
         b'}' => { c.bump(); RBRACE }
         b',' => { c.bump(); COMMA }
         b';' => { c.bump(); SEMI }
+        b'.' if c.peek_at(1) == b'.' && c.peek_at(2) == b'.' => { c.bump_n(3); ELLIPSIS }
+        b'.' if c.peek_at(1) == b'.' => { c.bump_n(2); DOTDOT }
         b'.' => { c.bump(); DOT }
         b':' if c.peek_at(1) == b':' => { c.bump_n(2); DOUBLE_COLON }
         b':' if c.peek_at(1) == b'=' => { c.bump_n(2); UPDATE }
@@ -279,18 +318,51 @@ pub fn lex_erlang(c: &mut Cursor) -> Kind {
         b'?' if c.peek_at(1) == b'=' => { c.bump_n(2); MATCH_OP }
         b'?' => { c.bump(); QUESTION }
         b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); ZIPPED }
+        // `~"..."`, `~s"..."`, `~S"""..."""`: an OTP 27 sigil is a string with a
+        // letter in front. The `~` was unknown, and every doc string using one
+        // was an error.
+        b'~' => {
+            c.bump();
+            c.eat_while(|b| b.is_ascii_alphabetic());
+            match c.peek() {
+                b'"' => {
+                    if c.peek_at(1) == b'"' && c.peek_at(2) == b'"' {
+                        c.bump_n(3);
+                        while !c.at_end() && !c.starts_with(b"\"\"\"") {
+                            if c.peek() == b'\\' { c.bump_n(2); } else { c.bump_char(); }
+                        }
+                        c.bump_n(3);
+                    } else {
+                        lex::quoted(c, b'"');
+                    }
+                    STRING
+                }
+                b'\'' => { lex::quoted(c, b'\''); STRING }
+                _ => UNKNOWN,
+            }
+        }
         // `$a`, `$\n`, `$\\`, `$\x{1F600}`: a character literal, one Erlang
         // value. The byte after `$` is the value, or an escape that runs on.
         b'$' => {
             c.bump();
             if c.peek() == b'\\' {
                 c.bump();
-                if c.peek() == b'x' { c.bump(); }
-                if c.peek() == b'{' {
-                    while c.peek() != 0 && c.peek() != b'}' { c.bump(); }
-                    c.eat(b'}');
+                if c.peek() == b'x' {
+                    c.bump();
+                    if c.peek() == b'{' {
+                        while c.peek() != 0 && c.peek() != b'}' { c.bump(); }
+                        c.eat(b'}');
+                    }
+                } else if c.peek() == b'^' {
+                    // `$\^@`: a control character is `^` and the byte it names.
+                    c.bump();
+                    c.bump_char();
+                } else if c.peek().is_ascii_digit() {
+                    // `$\123`: an octal value.
+                    c.eat_while(|b| b.is_ascii_digit());
                 } else {
-                    c.eat_while(|b| b.is_ascii_alphanumeric());
+                    // `$\n`, `$\\`, `$\|`: the escaped byte itself.
+                    c.bump_char();
                 }
             } else {
                 c.bump_char();
