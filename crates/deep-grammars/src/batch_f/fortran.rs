@@ -282,7 +282,10 @@ rust_graph_deep::grammar! { FORTRAN {
     /// `RESULT` is a keyword only in `function f(...) result(r)`; a program is
     /// free to call a variable `result`.
     _name: IDENT | "result",
-    paren_expression: "(" _expression ")",
+    /// A parenthesised list: `A( LDA, M )` is one dimension list, and an
+    /// attribute like `DIMENSION(3,3)` or a type like `INTEGER(KIND=4)` reads
+    /// the same way.
+    paren_expression: "(" _expression ("," _expression)* ")",
     /// Also the complex constant `( real, imaginary )`, which is a pair in
     /// parentheses and nothing else.
     parenthesized_expression: "(" _expression ["," _expression] ")",
@@ -530,6 +533,16 @@ mod tests {
                 "assignment_statement",
                 "assignment_statement",
                 "io_statement",
+                "end_statement",
+            ],
+        ),
+        (
+            "matrix.f",
+            &[
+                "program_statement",
+                "declaration",
+                "declaration",
+                "declaration",
                 "end_statement",
             ],
         ),
