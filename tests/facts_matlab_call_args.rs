@@ -62,3 +62,9 @@ fn nested_calls_and_literals_survive_the_guard() {
     no_loss("y = outer (inner (w), 12);\n");
     no_loss("s = sum (a .* b);\n");
 }
+
+#[test]
+fn a_call_continued_on_the_next_line_survives_the_guard() {
+    no_loss("errmsg = sprintf (\"%s must be greater\", ...\n                  label, c, numel (bad_idx));\n");
+    no_loss("x = foo (a, ...\n         b);\n");
+}

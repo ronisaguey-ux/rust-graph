@@ -785,9 +785,15 @@ impl<'a> Walker<'a> {
                         // a name the CST cannot be shown to carry.
                         let mut args: Vec<String> = Vec::new();
                         let mut depth = 0i32;
+                        // The list may continue on the next lines while the paren is
+                        // open (`sprintf ("...", ...` then `label, c, ...)`); the
+                        // lexer reads those names as arguments too.
+                        let mut li = idx;
+                        let mut text: &str = code.as_str();
                         let mut t = kf;
-                        while t < cb.len() {
-                            match cb[t] {
+                        while t < text.len() {
+                            let tb = text.as_bytes();
+                            match tb[t] {
                                 b'(' => { depth += 1; t += 1; }
                                 b')' => {
                                     depth -= 1;
@@ -795,26 +801,31 @@ impl<'a> Walker<'a> {
                                     if depth == 0 { break; }
                                 }
                                 b'0'..=b'9' => {
-                                    while t < cb.len() && (cb[t].is_ascii_alphanumeric() || cb[t] == b'.') { t += 1; }
+                                    while t < tb.len() && (tb[t].is_ascii_alphanumeric() || tb[t] == b'.') { t += 1; }
                                     args.push("0".to_string());
                                 }
                                 b'\'' | b'"' => {
-                                    let q = cb[t];
+                                    let q = tb[t];
                                     t += 1;
-                                    while t < cb.len() && cb[t] != q { t += 1; }
-                                    if t < cb.len() { t += 1; }
+                                    while t < tb.len() && tb[t] != q { t += 1; }
+                                    if t < tb.len() { t += 1; }
                                     args.push("0".to_string());
                                 }
                                 b if is_id_start(b) => {
                                     let ast = t;
                                     t += 1;
-                                    while t < cb.len() && (is_id_cont(cb[t]) || (cb[t] == b'.' && t + 1 < cb.len() && is_id_start(cb[t + 1]))) { t += 1; }
+                                    while t < tb.len() && (is_id_cont(tb[t]) || (tb[t] == b'.' && t + 1 < tb.len() && is_id_start(tb[t + 1]))) { t += 1; }
                                     let mut a = r#"["n","#.to_string();
-                                    push_string(&mut a, &code[ast..t]);
+                                    push_string(&mut a, &text[ast..t]);
                                     a.push(']');
                                     args.push(a);
                                 }
                                 _ => t += 1,
+                            }
+                            if t >= text.len() && depth > 0 && li + 1 < lines.len() && li < idx + 25 {
+                                li += 1;
+                                text = lines[li];
+                                t = 0;
                             }
                         }
                         let args_s = format!("[{}]", args.join(","));
