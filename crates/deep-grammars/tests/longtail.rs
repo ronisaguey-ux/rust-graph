@@ -206,6 +206,7 @@ const ELIXIR_VALID: &[(&str, &str)] = &[
     ("pipeline.ex", "module_definition"),
     ("rules.ex", "module_definition"),
     ("scanner.ex", "module_definition"),
+    ("sigils.ex", "module_definition"),
 ];
 
 const ERLANG_VALID: &[(&str, &str)] = &[
