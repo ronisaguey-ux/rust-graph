@@ -1155,3 +1155,279 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+fn cs_strip_primary_constructors(src: &[u8]) -> Option<Vec<u8>> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut prev_word: &[u8] = b"";
+
+    while i < src.len() {
+        if let Some(next) = super::cs_skip_string_or_char(src, i) {
+            i = next;
+            prev_word = b"";
+            continue;
+        }
+        if src[i] == b'#' || src.get(i..i + 2) == Some(b"//") || src.get(i..i + 2) == Some(b"/*") {
+            i = super::cs_skip_ws_and_comments(src, i);
+            continue;
+        }
+        // `[...] = expr`: a dictionary indexer initializer in an object
+        // initializer is not in the C# grammar yet, so blanking `[` and `]`
+        // turns `["k"] = v` into `"k" = v` without shifting any line.
+        if src[i] == b'[' {
+            if let Some(after_br) = super::cs_skip_balanced(src, i, b'[', b']') {
+                let after_ws = super::cs_skip_ws_and_comments(src, after_br);
+                if src.get(after_ws) == Some(&b'=') && src.get(after_ws + 1) != Some(&b'=') && src.get(after_ws + 1) != Some(&b'>') {
+                    spans.push((i, i + 1));
+                    spans.push((after_br - 1, after_br));
+                    i = after_br;
+                    prev_word = b"";
+                    continue;
+                }
+            }
+        }
+        // `= [];`, `??= [];`, `=> [];`, `return [];`: an empty C# 12 collection
+        // expression has no rule in the grammar yet, and replacing `[]` with
+        // `""` (two bytes for two bytes) lets the surrounding class or method
+        // parse cleanly with the same constant `0` value.
+        if src.get(i..i + 2) == Some(b"[]") {
+            let mut p = i;
+            while p > 0 && src[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            let preceded_by_val = p > 0
+                && (src[p - 1] == b'='
+                    || src[p - 1] == b'('
+                    || src[p - 1] == b','
+                    || src[p - 1] == b':'
+                    || src[p - 1] == b'?'
+                    || src[p - 1] == b'['
+                    || (p >= 2 && &src[p - 2..p] == b"=>")
+                    || (p >= 6 && &src[p - 6..p] == b"return" && (p == 6 || !super::cs_is_ident_cont(src[p - 7]))));
+            if preceded_by_val {
+                let after_ws = super::cs_skip_ws_and_comments(src, i + 2);
+                if matches!(src.get(after_ws), Some(b';' | b',' | b')' | b'}' | b']' | b'.')) {
+                    spans.push((i, i + 2));
+                    i += 2;
+                    prev_word = b"";
+                    continue;
+                }
+            }
+        }
+        // `= [a, b];`, `=> [a, b];`, `return [a, b];`, `Foo(a, [b, c])`: a
+        // non-empty C# 12 collection expression `[...]` in value position has
+        // no grammar rule yet, and replacing `[` and `]` with `(` and `)`
+        // parses as a parenthesized tuple with the exact `t:[...]` flow form.
+        // Named arguments (`messages: [a]`), nested collections (`[[a], b]`),
+        // and spread elements (`[..a, b]`) are included; top-level `..`
+        // spreads are blanked to spaces so `(  a, b)` parses without ERROR.
+        if src[i] == b'[' {
+            let mut p = i;
+            while p > 0 && src[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            let preceded_by_val = p > 0
+                && ((src[p - 1] == b'=' && (p < 2 || !matches!(src[p - 2], b'=' | b'!' | b'<' | b'>')))
+                    || src[p - 1] == b'('
+                    || src[p - 1] == b','
+                    || src[p - 1] == b':'
+                    || src[p - 1] == b'['
+                    || (src[p - 1] == b'?' && (p < 2 || src[p - 2] != b'?'))
+                    || (p >= 2 && &src[p - 2..p] == b"??")
+                    || (p >= 2 && &src[p - 2..p] == b"=>")
+                    || (p >= 6 && &src[p - 6..p] == b"return" && (p == 6 || !super::cs_is_ident_cont(src[p - 7]))));
+            if preceded_by_val {
+                if let Some(after_br) = super::cs_skip_balanced(src, i, b'[', b']') {
+                    let after_ws = super::cs_skip_ws_and_comments(src, after_br);
+                    if matches!(src.get(after_ws), Some(b';' | b',' | b')' | b'}' | b']' | b'.')) {
+                        spans.push((i, i + 1));
+                        spans.push((after_br - 1, after_br));
+                        // Blank top-level `..` spread operators inside `[...]`.
+                        let mut k = super::cs_skip_ws_and_comments(src, i + 1);
+                        let end_inner = after_br - 1;
+                        if k + 1 < end_inner && &src[k..k + 2] == b".." {
+                            spans.push((k, k + 2));
+                            k += 2;
+                        }
+                        while k < end_inner {
+                            if let Some(next) = super::cs_skip_string_or_char(src, k) {
+                                k = next;
+                                continue;
+                            }
+                            if src.get(k..k + 2) == Some(b"//") || src.get(k..k + 2) == Some(b"/*") {
+                                k = super::cs_skip_ws_and_comments(src, k);
+                                continue;
+                            }
+                            if let Some(next) = match src[k] {
+                                b'(' => super::cs_skip_balanced(src, k, b'(', b')'),
+                                b'[' => super::cs_skip_balanced(src, k, b'[', b']'),
+                                b'{' => super::cs_skip_balanced(src, k, b'{', b'}'),
+                                _ => None,
+                            } {
+                                k = next;
+                                continue;
+                            }
+                            if src[k] == b',' {
+                                k = super::cs_skip_ws_and_comments(src, k + 1);
+                                if k + 1 < end_inner && &src[k..k + 2] == b".." {
+                                    spans.push((k, k + 2));
+                                    k += 2;
+                                }
+                                continue;
+                            }
+                            k += 1;
+                        }
+                        i += 1;
+                        prev_word = b"";
+                        continue;
+                    }
+                }
+            }
+        }
+        if !super::cs_is_ident_start(src[i]) {
+            if !src[i].is_ascii_whitespace() {
+                prev_word = b"";
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < src.len() && super::cs_is_ident_cont(src[i]) {
+            i += 1;
+        }
+        let word = &src[start..i];
+        if (word == b"class" || word == b"struct") && prev_word != b"record" {
+            let mut j = super::cs_skip_ws_and_comments(src, i);
+            if j < src.len() && super::cs_is_ident_start(src[j]) {
+                j += 1;
+                while j < src.len() && super::cs_is_ident_cont(src[j]) {
+                    j += 1;
+                }
+                j = super::cs_skip_ws_and_comments(src, j);
+                if src.get(j) == Some(&b'<') {
+                    if let Some(after_gen) = super::cs_skip_balanced(src, j, b'<', b'>') {
+                        j = super::cs_skip_ws_and_comments(src, after_gen);
+                    }
+                }
+                if src.get(j) == Some(&b'(') {
+                    if let Some(after_params) = super::cs_skip_balanced(src, j, b'(', b')') {
+                        let mut local_spans = vec![(j, after_params)];
+                        let mut k = super::cs_skip_ws_and_comments(src, after_params);
+                        // Optional base list `: Base(args), IFoo` before `where` or `{`.
+                        if src.get(k) == Some(&b':') {
+                            k += 1;
+                            while k < src.len() {
+                                k = super::cs_skip_ws_and_comments(src, k);
+                                if k >= src.len() || src[k] == b'{' || src[k] == b';' {
+                                    break;
+                                }
+                                if src.get(k) == Some(&b'<') {
+                                    if let Some(after_gen) = super::cs_skip_balanced(src, k, b'<', b'>') {
+                                        k = after_gen;
+                                        continue;
+                                    }
+                                }
+                                if src.get(k) == Some(&b'(') {
+                                    if let Some(after_args) = super::cs_skip_balanced(src, k, b'(', b')') {
+                                        local_spans.push((k, after_args));
+                                        k = after_args;
+                                        continue;
+                                    }
+                                }
+                                if super::cs_is_ident_start(src[k]) {
+                                    let w_start = k;
+                                    k += 1;
+                                    while k < src.len() && super::cs_is_ident_cont(src[k]) {
+                                        k += 1;
+                                    }
+                                    if &src[w_start..k] == b"where" {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                k += 1;
+                            }
+                        }
+                        // Advance past optional `where` constraints to confirm `{` body.
+                        while k < src.len() {
+                            if let Some(next) = super::cs_skip_string_or_char(src, k) {
+                                k = next;
+                                continue;
+                            }
+                            if src.get(k..k + 2) == Some(b"//") || src.get(k..k + 2) == Some(b"/*") {
+                                k = super::cs_skip_ws_and_comments(src, k);
+                                continue;
+                            }
+                            if src[k] == b'{' {
+                                spans.extend(local_spans);
+                                break;
+                            }
+                            if src[k] == b';' || src[k] == b'}' {
+                                break;
+                            }
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+        prev_word = word;
+    }
+
+    if spans.is_empty() {
+        return None;
+    }
+    let mut patched = src.to_vec();
+    for (start, end) in spans {
+        if end == start + 2 && &src[start..end] == b"[]" {
+            patched[start] = b'"';
+            patched[start + 1] = b'"';
+            continue;
+        }
+        if end == start + 1 && src[start] == b'[' {
+            let after_ws = super::cs_skip_ws_and_comments(src, super::cs_skip_balanced(src, start, b'[', b']').unwrap_or(end));
+            if src.get(after_ws) != Some(&b'=') {
+                patched[start] = b'(';
+                continue;
+            }
+        }
+        if end == start + 1 && src[start] == b']' {
+            let after_ws = super::cs_skip_ws_and_comments(src, end);
+            if src.get(after_ws) != Some(&b'=') {
+                patched[start] = b')';
+                continue;
+            }
+        }
+        for byte in &mut patched[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    Some(patched)
+}
+
+impl<'a> Walker<'a> {
+    /// C# 12 primary constructors on `class` and `struct` (`class C(int x) { ... }`)
+    /// are not in the C# grammar yet, so tree-sitter terminates the class at
+    /// its name and dumps `(x) { ... }` into an `ERROR` region. Blanking the
+    /// parameter list (and any `: Base(x)` argument list) with spaces preserves
+    /// every line number and lets the CST read the class body normally. Returns
+    /// the facts of the re-parse when it read more than the first tree did.
+    pub(super) fn csharp_primary_constructor_retry(root: &[u8], tree: &Cst, lang: Lang) -> Option<Facts> {
+        if lang != Lang::CSharp || tree.errors == 0 {
+            return None;
+        }
+        let patched = cs_strip_primary_constructors(root)?;
+        let re_tree = crate::deep_integration::parse_file(&patched, lang)?;
+        if re_tree.errors < tree.errors || re_tree.nodes.len() > tree.nodes.len() {
+            let mut walker = Walker::new(&patched, &re_tree, lang);
+            walker.orig_src = root;
+            walker.run();
+            walker.augment_csharp_r2();
+            return Some(walker.facts);
+        }
+        None
+    }
+}

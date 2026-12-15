@@ -1184,7 +1184,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
 
 }
 
-fn cs_skip_ws_and_comments(src: &[u8], mut i: usize) -> usize {
+pub(super) fn cs_skip_ws_and_comments(src: &[u8], mut i: usize) -> usize {
     while i < src.len() {
         if src[i].is_ascii_whitespace() {
             i += 1;
@@ -1211,7 +1211,7 @@ fn cs_skip_ws_and_comments(src: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn cs_skip_string_or_char(src: &[u8], i: usize) -> Option<usize> {
+pub(super) fn cs_skip_string_or_char(src: &[u8], i: usize) -> Option<usize> {
     if src.get(i..i + 2) == Some(b"@\"") {
         let mut j = i + 2;
         while j < src.len() {
@@ -1244,7 +1244,7 @@ fn cs_skip_string_or_char(src: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-fn cs_skip_balanced(src: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
+pub(super) fn cs_skip_balanced(src: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
     if src.get(i) != Some(&open) {
         return None;
     }
@@ -1272,11 +1272,11 @@ fn cs_skip_balanced(src: &[u8], i: usize, open: u8, close: u8) -> Option<usize> 
     None
 }
 
-fn cs_is_ident_start(b: u8) -> bool {
+pub(super) fn cs_is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'@'
 }
 
-fn cs_is_ident_cont(b: u8) -> bool {
+pub(super) fn cs_is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
