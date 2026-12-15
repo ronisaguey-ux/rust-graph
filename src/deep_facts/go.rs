@@ -12698,7 +12698,9 @@ fn dotted_piece(text: &str) -> bool {
                 // one-pass reader files it as the keyword form
                 // (`k(route):c(0;[n:delegates])`); read as a plain merge it
                 // disagreed at every such call.
-                || (self.kinds.family == Family::Java && kind == "assignment_expression")
+                || (self.kinds.family == Family::Java
+                    && kind == "assignment_expression"
+                    && self.java_keyword_argument(child))
                 // PHP's `generateMPH($map, $fast = false)`: the one-pass reader
                 // drops the `$` and files `fast =` as the keyword form, and the
                 // tree formed the assignment as its value alone, so the name

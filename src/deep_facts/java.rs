@@ -464,6 +464,22 @@ impl<'a> Walker<'a> {
         self.decl_value(id)
     }
 
+    /// Whether an assignment in an argument list is the one-pass reader's
+    /// keyword argument: it reads a keyword form only for a bare name followed
+    /// by a plain `=` (`f(index = mid)`). An augmented `f(est >>>= 1)` and a
+    /// field target `f(holder.priority = p)` are merges of names to it, so the
+    /// keyed form `k(est):0` / `k():n:p` was a value the lexer never writes.
+    pub(crate) fn java_keyword_argument(&self, id: u32) -> bool {
+        // The operator is a layout leaf to the walk (`=` is its own kind), so
+        // it is read by position rather than skipped: the reader's rule is a
+        // bare name followed by a plain `=`.
+        let children = self.children(id);
+        matches!(
+            children.as_slice(),
+            [first, operator, ..] if self.kind(*first) == "identifier" && self.kind(*operator) == "="
+        )
+    }
+
     /// The members of an anonymous class body as the one-pass reader writes
     /// them: one merge of what the block's statements read as. A method there
     /// is a call of its name (see [`Self::java_anon_method`]) and every other
