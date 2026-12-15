@@ -404,8 +404,19 @@ rust_graph_deep::grammar! { C {
         // the initialiser is what tells this declaration from the product,
         // and `x * y;` still reads as one.
         | &(user_type_name pointer+ IDENT "=") user_pointer_declaration
+        // `TEST("create list") { … }`: a function-like macro that opens a
+        // block is a call and a statement in one, and no C rule reads the two
+        // together - the expression statement needs its `;` and cannot start
+        // the block. The shape is the macro name, its arguments, then a
+        // compound statement, and it is guarded by the block so a plain call
+        // keeps its statement.
+        | &(IDENT arguments "{") macro_block_statement
         | declaration_statement
         | expression_statement,
+
+    /// A macro invocation that is the header of a block, with or without the
+    /// semicolon some macros still write after the body.
+    macro_block_statement: IDENT arguments compound_statement [";"],
 
     /// A body that is nothing: `while ((r=read())==-1);`, `for (; *p; p++);`.
     /// The null statement is also what follows a label with no work of its own:
@@ -844,6 +855,10 @@ mod kinds {
                 "linkage_specification",
                 "extern \"C\" {\n#endif\n\nint widget_open(const char *name);\nint widget_close(int handle);\n\n#ifdef __cplusplus\n}",
             )],
+        ),
+        (
+            "c_macro_block.c",
+            &[("macro_block_statement", "TEST(\"count\") {\n        seen = n;\n        TEST(\"nested\") {\n            seen++;\n        }\n    }")],
         ),
         (
             "c_macro_field.c",
