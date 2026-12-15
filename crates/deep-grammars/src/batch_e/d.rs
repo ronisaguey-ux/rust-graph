@@ -214,6 +214,7 @@ rust_graph_deep::grammar! { D {
         | enum_definition
         | template_definition
         | alias_declaration
+        | _attribute+ [":"]
         | _statement,
 
     module_declaration: "module" module_path ";",
@@ -243,9 +244,15 @@ rust_graph_deep::grammar! { D {
         | enum_definition
         | template_definition
         | alias_declaration
-        | &(declaration_statement) declaration_statement,
+        | &(declaration_statement) declaration_statement
+        | _attribute+ [":"],
     member_attribute: _visibility ":",
     _visibility: "public" | "private" | "protected" | "package" | "export" | "static" | "final" | "abstract" | "override" | "immutable" | "const" | "shared" | "synchronized",
+    // A user-defined attribute or an attribute block: @safe, @("uda"), @nogc:,
+    // pure nothrow:. The marker stands on its own; the declaration it applies
+    // to is the next item and parses exactly as it would without it.
+    _attribute: "@" _attribute_content | "pure" | "nothrow",
+    _attribute_content: IDENT [arguments] | arguments,
     invariant_block: "invariant" member_body,
     unit_test_block: "unittest" member_body,
     constructor_definition: "this" parameters [member_body],
