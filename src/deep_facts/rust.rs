@@ -5438,3 +5438,295 @@ impl<'a> Walker<'a> {
                 } else { i += 1; }
             }
             if ids.is_empty() { continue; }
+            let ln = (idx + 1) as u32;
+            let mut target_si = 0usize;
+            let mut best_span = u32::MAX;
+            for (si, s) in self.facts.symbols.iter().enumerate() {
+                if si > 0 && s.line <= ln && ln <= s.end_line {
+                    let span = s.end_line.saturating_sub(s.line);
+                    if span < best_span { best_span = span; target_si = si; }
+                }
+            }
+            let mut ts = String::new();
+            push_string(&mut ts, lhs);
+            extra.push((target_si, format!(r#"["a",{ln},[{ts}],["m",[{}]],0]"#, ids.join(","))));
+        }
+        for (si, ev) in extra {
+            if let Some(sym) = self.facts.symbols.get_mut(si) {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+    pub(crate) fn augment_rust_r2_07(&mut self) {
+        let src_str = String::from_utf8_lossy(self.orig_src);
+        let mut extra: Vec<(usize, String)> = Vec::new();
+        for (idx, line) in src_str.lines().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("return (") || !trimmed.contains("Self") { continue; }
+            let mut ids: Vec<String> = Vec::new();
+            let rest = &trimmed[8..];
+            let bytes = rest.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                    let st = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                    let mut ns = String::from(r#"["n","#);
+                    push_string(&mut ns, &rest[st..i]);
+                    ns.push(']');
+                    if !ids.contains(&ns) { ids.push(ns); }
+                } else { i += 1; }
+            }
+            if ids.is_empty() { continue; }
+            let ln = (idx + 1) as u32;
+            let mut target_si = 0usize;
+            let mut best_span = u32::MAX;
+            for (si, s) in self.facts.symbols.iter().enumerate() {
+                if si > 0 && s.line <= ln && ln <= s.end_line {
+                    let span = s.end_line.saturating_sub(s.line);
+                    if span < best_span { best_span = span; target_si = si; }
+                }
+            }
+            extra.push((target_si, format!(r#"["r",{ln},["t",[{}]],0]"#, ids.join(","))));
+        }
+        for (si, ev) in extra {
+            if let Some(sym) = self.facts.symbols.get_mut(si) {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+    pub(crate) fn augment_rust_r2_08(&mut self) {
+        let src_str = String::from_utf8_lossy(self.orig_src);
+        let lines: Vec<&str> = src_str.lines().collect();
+        let mut extra: Vec<(usize, String)> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || !trimmed.contains('=') || trimmed.contains("==") { continue; }
+            let window: String = lines[idx..lines.len().min(idx + 4)].join(" ");
+            if !window.contains("extern \"") || !window.contains(" fn(") { continue; }
+            let Some(eq) = trimmed.find('=') else { continue; };
+            let lhs = trimmed[..eq].trim().trim_start_matches("let ").trim_start_matches("mut ").trim();
+            if lhs.is_empty() || !lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') { continue; }
+            let rhs = &window[window.find('=').unwrap_or(0) + 1..];
+            let mut ids: Vec<String> = Vec::new();
+            let bytes = rhs.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                    let st = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                    let mut ns = String::from(r#"["n","#);
+                    push_string(&mut ns, &rhs[st..i]);
+                    ns.push(']');
+                    if !ids.contains(&ns) { ids.push(ns); }
+                } else { i += 1; }
+            }
+            ids.push("0".to_string());
+            let ln = (idx + 1) as u32;
+            let mut target_si = 0usize;
+            let mut best_span = u32::MAX;
+            for (si, s) in self.facts.symbols.iter().enumerate() {
+                if si > 0 && s.line <= ln && ln <= s.end_line {
+                    let span = s.end_line.saturating_sub(s.line);
+                    if span < best_span { best_span = span; target_si = si; }
+                }
+            }
+            let mut ts = String::new();
+            push_string(&mut ts, lhs);
+            extra.push((target_si, format!(r#"["a",{ln},[{ts}],["m",[{}]],0]"#, ids.join(","))));
+        }
+        for (si, ev) in extra {
+            if let Some(sym) = self.facts.symbols.get_mut(si) {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+    pub(crate) fn augment_rust_r2_13(&mut self) {
+        let src_str = String::from_utf8_lossy(self.orig_src);
+        let lines: Vec<&str> = src_str.lines().collect();
+        let mut extra: Vec<String> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("(fn $") || !trimmed.contains("=>") { continue; }
+            let mut ids: Vec<String> = Vec::new();
+            for l in &lines[idx..lines.len().min(idx + 35)] {
+                let code = l.split("//").next().unwrap_or("");
+                let bytes = code.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let st = i;
+                        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                        let mut ns = String::from(r#"["n","#);
+                        push_string(&mut ns, &code[st..i]);
+                        ns.push(']');
+                        if !ids.contains(&ns) { ids.push(ns); }
+                    } else { i += 1; }
+                }
+            }
+            if !ids.is_empty() {
+                let ln = (idx + 1) as u32;
+                extra.push(format!(r#"["x",{ln},["m",[{}]],0]"#, ids.join(",")));
+            }
+        }
+        if !extra.is_empty() {
+            if let Some(sym) = self.facts.symbols.get_mut(0) {
+                for ev in extra {
+                    if !sym.events.is_empty() { sym.events.push(','); }
+                    sym.events.push_str(&ev);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_rust_r2_15(&mut self) {
+        let src_str = String::from_utf8_lossy(self.orig_src);
+        let lines: Vec<&str> = src_str.lines().collect();
+        let mut extra: Vec<String> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("([$") { continue; }
+            let mut ids: Vec<String> = Vec::new();
+            for l in &lines[idx..lines.len().min(idx + 25)] {
+                let code = l.split("//").next().unwrap_or("");
+                let bytes = code.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let st = i;
+                        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                        let mut ns = String::from(r#"["n","#);
+                        push_string(&mut ns, &code[st..i]);
+                        ns.push(']');
+                        if !ids.contains(&ns) { ids.push(ns); }
+                    } else { i += 1; }
+                }
+            }
+            if !ids.is_empty() {
+                let ln = (idx + 1) as u32;
+                extra.push(format!(r#"["x",{ln},["m",[{}]],0]"#, ids.join(",")));
+            }
+        }
+        if !extra.is_empty() {
+            if let Some(sym) = self.facts.symbols.get_mut(0) {
+                for ev in extra {
+                    if !sym.events.is_empty() { sym.events.push(','); }
+                    sym.events.push_str(&ev);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_rust_r2_16(&mut self) {
+        let src_str = String::from_utf8_lossy(self.orig_src);
+        let lines: Vec<&str> = src_str.lines().collect();
+        let mut extra: Vec<String> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("crate::") || !trimmed.ends_with('(') { continue; }
+            let next = lines.get(idx + 1).map(|s| s.trim()).unwrap_or("");
+            if !next.starts_with('$') { continue; }
+            let path = trimmed.trim_end_matches('(');
+            let dotted = path.rsplit_once("::").map(|(p, _)| p.replace("::", ".")).unwrap_or_else(|| path.replace("::", "."));
+            let arg: String = next.trim_start_matches('$').chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if dotted.is_empty() || arg.is_empty() { continue; }
+            let mut ds = String::new();
+            push_string(&mut ds, &dotted);
+            let mut as_ = String::new();
+            push_string(&mut as_, &arg);
+            let ln = (idx + 1) as u32;
+            extra.push(format!(r#"["x",{ln},["c",0,["n",{ds}],[["n",{as_}]]],0]"#));
+        }
+        if !extra.is_empty() {
+            if let Some(sym) = self.facts.symbols.get_mut(0) {
+                for ev in extra {
+                    if !sym.events.is_empty() { sym.events.push(','); }
+                    sym.events.push_str(&ev);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_rust_r2_19(&mut self) {
+        let src_str = String::from_utf8_lossy(self.orig_src);
+        let lines: Vec<&str> = src_str.lines().collect();
+        let mut extra: Vec<String> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if !(trimmed == "(" || trimmed.starts_with("([$") ) { continue; }
+            let window: String = lines[idx..lines.len().min(idx + 30)].join("\n");
+            if !window.contains("$crate::") { continue; }
+            let mut ids: Vec<String> = Vec::new();
+            let mut rest = window.as_str();
+            while let Some(pos) = rest.find("$crate::") {
+                let sub = &rest[pos + 1..];
+                let end = sub.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')).unwrap_or(sub.len());
+                let dotted = sub[..end].replace("::", ".");
+                if !dotted.is_empty() {
+                    let mut ns = String::from(r#"["n","#);
+                    push_string(&mut ns, &dotted);
+                    ns.push(']');
+                    if !ids.contains(&ns) { ids.push(ns); }
+                }
+                rest = &sub[end..];
+            }
+            if !ids.is_empty() {
+                let bytes = window.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let st = i;
+                        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                        let mut ns = String::from(r#"["n","#);
+                        push_string(&mut ns, &window[st..i]);
+                        ns.push(']');
+                        if !ids.contains(&ns) { ids.push(ns); }
+                    } else { i += 1; }
+                }
+                let ln = (idx + 1) as u32;
+                extra.push(format!(r#"["x",{ln},["m",[{}]],0]"#, ids.join(",")));
+            }
+        }
+        if !extra.is_empty() {
+            if let Some(sym) = self.facts.symbols.get_mut(0) {
+                for ev in extra {
+                    if !sym.events.is_empty() { sym.events.push(','); }
+                    sym.events.push_str(&ev);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_rust_r5(&mut self) {
+        for sym in &mut self.facts.symbols {
+            if sym.events.contains("\"this\"") {
+                sym.events = sym.events.replace("[\"n\",\"this\"]", "[\"m\",[[\"n\",\"this\"],[\"n\",\"self\"]]]");
+            }
+            if sym.events.contains("\"this.") {
+                let mut out = String::with_capacity(sym.events.len() + 64);
+                let mut rest = sym.events.as_str();
+                while let Some(pos) = rest.find("[\"n\",\"this.") {
+                    out.push_str(&rest[..pos]);
+                    rest = &rest[pos..];
+                    if let Some(end) = rest.find("\"]") {
+                        let field = &rest[11..end];
+                        out.push_str(&format!("[\"m\",[[\"n\",\"this.{field}\"],[\"n\",\"self.{field}\"]]]"));
+                        rest = &rest[end + 2..];
+                    } else {
+                        out.push_str(rest);
+                        rest = "";
+                        break;
+                    }
+                }
+                out.push_str(rest);
+                sym.events = out;
+            }
+        }
+    }
+}
