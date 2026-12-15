@@ -63,6 +63,7 @@ rust_graph_deep::grammar! { ELIXIR {
         /// the closing pair is not read as two comparison operators.
         LSHIFT = "<<",
         RSHIFT = ">>",
+        FATARROW = "=>",
         LIST_CONCAT = "++",
         LIST_SUB = "--",
         ARROW = "->",
@@ -166,6 +167,8 @@ rust_graph_deep::grammar! { ELIXIR {
     expression_statement: _expression,
 
     _expression: precedence _primary {
+        // `%{key => value}`: the pair of a map with a non-atom key.
+        assoc: left "=>" => assoc_pair,
         // Typespecs: `@spec f(t) :: t` and `(a, b -> c)`, the weakest
         // operators in the language. A clause head enters at `match` so the
         // `->` that ends the head is still the clause's.
@@ -318,7 +321,11 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b':' => {
             if c.peek_at(1) == b':' { c.bump_n(2); return COLONCOLON; }
             c.bump();
-            c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'!'));
+            let named = c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'!'));
+            if named == 0 {
+                // `:|`, `:==`, `:&&`: an atom named by punctuation is one token.
+                c.eat_while(|byte| matches!(byte, b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'!' | b'~' | b'^'));
+            }
             ATOM
         }
         b'0'..=b'9' => { lex::number(c); NUMBER }
@@ -360,6 +367,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'\\' => { c.bump(); BACKSLASH }
         b'.' => { c.bump(); DOT }
         b'=' if c.peek_at(1) == b'=' && c.peek_at(2) == b'=' => { c.bump_n(3); IDENTICAL }
+        b'=' if c.peek_at(1) == b'>' => { c.bump_n(2); FATARROW }
         b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
         b'=' => { c.bump(); ASSIGN }
         b'!' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
