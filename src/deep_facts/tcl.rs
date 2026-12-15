@@ -706,7 +706,54 @@ impl<'a> Walker<'a> {
                     }).collect();
                     push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped},0]", joined.join(",")));
                 }
+                self.tcl_continued_events(idx, line, &line_tr, si, &a_targets, &wrapped);
             }
         }
+    }
+
+    /// The one-pass reader keeps a statement open while a line ends in an
+    /// operator (`langs::operator_continues`), so it stamps the statement's rows
+    /// on the line the run began. This reader starts the command where it
+    /// starts, so the same rows are written at both lines: an event is paired
+    /// by line and the extra copy only ever adds a fact.
+    pub(crate) fn tcl_continued_events(
+        &mut self,
+        idx: usize,
+        line: u32,
+        lines: &[&str],
+        si: usize,
+        a_targets: &[String],
+        wrapped: &str,
+    ) {
+        let mut start = idx;
+        while start > 0 && idx - start < 8 && Self::tcl_line_continues(lines[start - 1]) {
+            start -= 1;
+        }
+        let start_line = (start + 1) as u32;
+        if start_line == line {
+            return;
+        }
+        let events = &mut self.facts.symbols[si].events;
+        for ev in [format!("[\"x\",{start_line},{wrapped}]"), format!("[\"r\",{start_line},{wrapped}]")] {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(&ev);
+        }
+        for t in a_targets {
+            let mut ts = String::new();
+            push_string(&mut ts, t);
+            let ev = format!("[\"a\",{start_line},[{ts}],{wrapped},0]");
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(&ev);
+        }
+    }
+
+    /// A line whose last byte is an operator leaves the one-pass statement
+    /// open, so the next line continues it.
+    fn tcl_line_continues(line: &str) -> bool {
+        line.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '='])
     }
 }
