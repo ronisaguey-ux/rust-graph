@@ -209,6 +209,7 @@ mod tests {
     ];
 
     const OBJC_VALID: &[(&str, &str)] = &[
+        ("availability.m", "objc_interface objc_implementation"),
         ("collections.m", "function_definition"),
         ("exceptions.m", "function_definition function_definition function_definition objc_interface objc_implementation"),
         ("expressions.m", "declaration_statement declaration_statement function_definition function_definition function_definition function_definition"),
