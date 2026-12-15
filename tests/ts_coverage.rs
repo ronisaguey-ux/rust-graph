@@ -156,7 +156,11 @@ const COVERAGE: &[(&str, &str)] = &[
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.
-const KNOWN_GAPS: &[(&str, &str, &str)] = &[];
+const KNOWN_GAPS: &[(&str, &str, &str)] = &[(
+    "a generic call in a multi-line chain: sql<number>`count(*)::int`",
+    "const [{ count }] = await db\n    .select({ count: sql<number>`count(*)::int` })\n    .from(UploadEvents);\n",
+    "LEX_OVER_EMIT:name: the lexer writes the generic callee and its type argument as names, the CST writes one call",
+)];
 
 /// Rows that need the source in hand: the guard excuses them by reading the
 /// line the fact sits on, so they can only be compared through `loses_in`.
