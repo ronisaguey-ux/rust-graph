@@ -207,7 +207,7 @@ rust_graph_deep::grammar! { ERLANG {
     if_clause: if_guard "->" body,
     if_guard: _expression ("," _expression)*,
     fun_expression: "fun" fun_form,
-    fun_form: &(fun_type_body) fun_type_body | &(fun_ref_body) fun_ref_body | [NAME] anonymous_clauses "end",
+    fun_form: &(fun_type_body) fun_type_body | &(fun_ref_body) fun_ref_body | [VARIABLE] anonymous_clauses "end",
     fun_type_body: "(" fun_inner ")",
     fun_inner: parameter_group "->" _expression,
     fun_ref_body: _primary [module_call] "/" _expression,
