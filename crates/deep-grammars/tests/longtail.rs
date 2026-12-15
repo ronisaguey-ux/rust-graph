@@ -214,6 +214,7 @@ const ERLANG_VALID: &[(&str, &str)] = &[
 
 const ZIG_VALID: &[(&str, &str)] = &[
     ("build.zig", "var_declaration fn_declaration"),
+    ("enums.zig", "var_declaration var_declaration var_declaration fn_declaration fn_declaration"),
     ("graph.zig", "var_declaration var_declaration var_declaration"),
     ("main.zig", "var_declaration var_declaration fn_declaration fn_declaration"),
 ];
