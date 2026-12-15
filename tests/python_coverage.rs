@@ -101,6 +101,10 @@ const COVERAGE: &[(&str, &str)] = &[
         "class T:\n    def test_nonlocal_vars(self):\n        self.assertEqual(_nonlocal_vars((lambda x: lambda y: x + y)(3)),\n                         {'x': 3})\n        return (lambda: 0)()\n",
     ),
     (
+        "f-string: a backslash before an escaped brace pair",
+        "class T:\n    def test_brackets(self):\n        self.assertEqual(rf\"\\{{\\}}\", \"\\\\{\\\\}\")\n        self.assertEqual(rf\"\\{{{1+1}\", \"\\\\{2\")\n        return f\"\\{1+1}\"\n",
+    ),
+    (
         "f-string: a named Unicode escape beside a field",
         "class T:\n    def test_backslashes(self):\n        self.assertEqual(f\"\\N{GREEK CAPITAL LETTER DELTA}\", \"\\u0394\")\n        self.assertEqual(f\"{2}\\N{GREEK CAPITAL LETTER DELTA}\", \"2\\u0394\")\n        return rf\"\\N{self}\"\n",
     ),
