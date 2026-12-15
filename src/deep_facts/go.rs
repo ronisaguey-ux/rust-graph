@@ -638,3 +638,323 @@ impl<'a> Walker<'a> {
                     }
                 }
                 "expression_list" => {
+                    let non_layout: Vec<u32> = self.children(node).into_iter().filter(|&c| !self.is_layout(c)).collect();
+                    if non_layout.len() == 1 {
+                        if let Some(found) = self.go_find_func_literal(&non_layout) {
+                            return Some(found);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Open the symbol a literal is bound to, with the literal's own parameters.
+    fn go_bind_func_literal(&mut self, target: &str, literal: u32, line: u32) {
+        if target.is_empty() || target == "self" {
+            return;
+        }
+        let params = self
+            .child_of_kind(literal, "parameter_list")
+            .map(|list| self.params(literal, list))
+            .unwrap_or_default();
+        let index = self.add_symbol(target.to_string(), String::new(), KIND_FUNCTION, line, params);
+        self.go_literal_frames.insert(literal, index);
+    }
+
+    pub(crate) fn go_return(&mut self, id: u32) {
+        let children = self.children(id);
+        let rest: Vec<u32> = children.into_iter().skip(1).collect();
+        let value = self.decl_values(&rest);
+        let line = self.line(id);
+        self.lexer_event(b'r', line, &[], &value, false);
+    }
+
+
+    /// `var zero V` is an expression to the lexer; `var x = f()` is an
+    /// assignment to `x`; a `var (...)` group is one expression statement.
+    pub(crate) fn go_var(&mut self, id: u32) {
+        let children = self.children(id);
+        if let Some(list) = children
+            .iter()
+            .copied()
+            .find(|&child| matches!(self.kind(child), "var_spec_list" | "const_spec_list"))
+        {
+            return self.go_decl_block(id, list);
+        }
+        let Some(spec) = children.iter().copied().find(|&child| matches!(self.kind(child), "var_spec" | "const_spec"))
+        else {
+            return self.decl_statement(id);
+        };
+        let parts = self.children(spec);
+        let Some(equal) = parts.iter().position(|&child| self.kind(child) == "=") else {
+            return self.decl_statement(id);
+        };
+        let value = self.decl_values(&parts[equal + 1..]);
+        let line = self.line(id);
+        // `var a, b int = 1, 2` binds two names, and the lexer writes one event
+        // per declarator; reading the first name alone left every later binder
+        // with no counterpart and the file fell back. A name is the identifier
+        // that opens a comma-separated group: the one after it is the type.
+        let mut declared: Vec<String> = Vec::new();
+        let mut expect_name = true;
+        for &part in &parts[..equal] {
+            let kind = self.kind(part);
+            if kind == "," {
+                expect_name = true;
+                continue;
+            }
+            match (expect_name, kind) {
+                (true, "identifier") => {
+                    declared.extend(self.decl_target(part));
+                    expect_name = false;
+                }
+                _ => break,
+            }
+        }
+        if declared.is_empty() {
+            let target = parts.first().and_then(|&name| self.decl_target(name)).into_iter().collect::<Vec<_>>();
+            self.lexer_event(b'a', line, &target, &value, false);
+            return;
+        }
+        if declared.len() == 1 {
+            if let Some(literal) = self.go_find_func_literal(&parts[equal + 1..]) {
+                self.go_bind_func_literal(&declared[0], literal, line);
+            }
+            // `var emptyJSON = JSONText("{}")` binds the name to the class it
+            // converts to, as `emptyJSON := JSONText("{}")` does in `go_assign`.
+            // The value is the spec's one expression, possibly in a list.
+            let values: Vec<u32> = parts[equal + 1..]
+                .iter()
+                .flat_map(|&part| match self.kind(part) {
+                    "expression_list" => self.children(part).into_iter().filter(|&child| !self.is_layout(child)).collect(),
+                    _ => vec![part],
+                })
+                .collect();
+            if let [value] = values[..] {
+                if let Some(class) = self.constructed(value).or_else(|| self.constructed_class(value)) {
+                    self.facts.vars.push((declared[0].clone(), class));
+                }
+            }
+        } else if declared.len() > 1 {
+            let values: Vec<u32> = parts[equal + 1..]
+                .iter()
+                .flat_map(|&part| match self.kind(part) {
+                    "expression_list" => self.children(part).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != ",").collect(),
+                    _ => vec![part],
+                })
+                .collect();
+            for (t, &v) in declared.iter().zip(values.iter()) {
+                if let Some(class) = self.constructed(v).or_else(|| self.constructed_class(v)) {
+                    self.facts.vars.push((t.clone(), class));
+                }
+            }
+        }
+        for name in declared {
+            self.lexer_event(b'a', line, std::slice::from_ref(&name), &value, false);
+        }
+    }
+
+    /// `var ( a = 1; b string = "x" )`: the one-pass lexer opens no block at the
+    /// group's `(`, so the whole group is one expression statement whose value
+    /// is every name, type and initialiser in it, flat and in source order. The
+    /// `var` keyword is not a name to it and a spec is not a value of its own,
+    /// so reading the group as a merge of nested specs matched no file that
+    /// declares one: 425 corpus files made this their only loss.
+    pub(crate) fn go_decl_block(&mut self, id: u32, list: u32) {
+        let mut parts: Vec<String> = Vec::new();
+        for spec in self.children(list) {
+            if !matches!(self.kind(spec), "var_spec" | "const_spec") {
+                continue;
+            }
+            for child in self.children(spec) {
+                let kind = self.kind(child);
+                if self.is_layout(child) || matches!(kind, "," | "=" | "(" | ")") {
+                    continue;
+                }
+                if kind == "function_type" {
+                    let inner = self.children(child);
+                    let lists: Vec<u32> = inner
+                        .iter()
+                        .copied()
+                        .filter(|&row| self.kind(row) == "parameter_list")
+                        .collect();
+                    if let Some(&params) = lists.first() {
+                        let args = self.arguments(params);
+                        // The call atom has to name an entry in the symbol's call
+                        // table or the guard folds it back to the receiver.
+                        let index = self.push_call("func".to_string(), self.line(child));
+                        parts.push(format!("[\"c\",{index},0,{args}]"));
+                    }
+                    // `func(int) error`: an unparenthesised single result is a
+                    // name of its own beside the type's call. A parenthesised
+                    // result list (a second parameter list) is no name at all.
+                    if lists.len() == 1 {
+                        let result = inner.iter().copied().find(|&row| {
+                            !self.is_layout(row)
+                                && !matches!(self.kind(row), "func" | "parameter_list" | "pointer_type" | "map_type" | "slice_type" | "array_type")
+                        });
+                        if let Some(result) = result {
+                            let value = self.decl_value(result);
+                            if !value.is_empty() {
+                                parts.push(value);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let value = self.decl_value(child);
+                if !value.is_empty() {
+                    parts.push(value);
+                }
+            }
+        }
+        let line = self.line(id);
+        let value = match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        };
+        self.lexer_event(b'x', line, &[], &value, false);
+    }
+
+    /// `ch <- v`: the lexer reads the arrow as an assignment and names the
+    /// channel as its target, so the CST has to write an `a` row with the same
+    /// target and the sent value; as a plain expression the marker never
+    /// matched and every send statement lost its line.
+    pub(crate) fn go_send(&mut self, id: u32) {
+        let children = self.children(id);
+        let Some(arrow) = children
+            .iter()
+            .position(|&child| self.kind(child) == "<-" || self.text_string(child) == "<-")
+        else {
+            return self.decl_statement(id);
+        };
+        let target = children[..arrow]
+            .iter()
+            .filter(|&&child| !self.is_layout(child))
+            .find_map(|&child| self.decl_target(child))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let value = self.decl_values(&children[arrow + 1..]);
+        let line = self.line(id);
+        self.lexer_event(b'a', line, &target, &value, false);
+    }
+
+    /// `if cond {`, `for i := 0; i < n; i++ {`, `switch x {`: every statement the
+    /// lexer writes before the body is written here, one event each, and a
+    /// branch marker for the body.
+    pub(crate) fn go_header(&mut self, id: u32) {
+        for child in self.children(id) {
+            if self.is_layout(child) {
+                continue;
+            }
+            let kind = self.kind(child);
+            if matches!(kind, "block" | "else_clause" | "literal_value" | "field_declaration_list") {
+                continue;
+            }
+            // `for i := 0; i < n; i++ {`: the lexer ends a statement at every
+            // `;`, so the init is an `a`, the condition an `x` and the post an
+            // `x`. Read as one header value they were a single `x` the record
+            // never wrote.
+            if kind == "for_clause" {
+                for part in self.children(child) {
+                    if self.is_layout(part) || self.kind(part) == ";" {
+                        continue;
+                    }
+                    if self.go_statement(part) {
+                        continue;
+                    }
+                    let value = self.decl_value(part);
+                    let line = self.line(part);
+                    self.lexer_event(b'x', line, &[], &value, false);
+                }
+                continue;
+            }
+            if self.go_statement(child) {
+                continue;
+            }
+            let value = self.decl_value(child);
+            let line = self.line(child);
+            self.lexer_event(b'x', line, &[], &value, false);
+            if self.language.name == "go" && self.line(id) == line && self.child_of_kind(id, "short_var_declaration").is_some() {
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
+        }
+        // `switch v := f(x); v {` and `if v := f(x); p(v) {`: the lexer writes
+        // one condition event over the whole header as well, and a value that
+        // holds the names of all of it covers that event.
+        if let Some(value) = self.header_value(id) {
+            let line = self.line(id);
+            // `if s.end > s.start || s.err != nil { advance, token, err := … }`:
+            // the one-pass reader does not open the block at every header. Where
+            // the body opens with a multi-target binding it keeps the statement
+            // open and merges the body into the header's row, and the narrower
+            // row then lacks names the lexer read. A row holding the header *and*
+            // the body covers both readings, and an extra atom is never a loss,
+            // so the wider row is written beside it.
+            let body = self
+                .child_of_kind(id, "block")
+                .map(|block| self.decl_value(block))
+                .unwrap_or_default();
+            if !body.is_empty() && body != "0" {
+                self.lexer_event(b'x', line, &[], &format!("[\"m\",[{value},{body}]]"), false);
+            }
+            self.lexer_event(b'x', line, &[], &value, false);
+        }
+        if self.language.name == "go" && self.kind(id) == "if_statement" {
+            let mut parts = Vec::new();
+            for child in self.children(id) {
+                if !self.is_layout(child) && self.kind(child) != "else_clause" {
+                    let v = self.decl_value(child);
+                    if !v.is_empty() && v != "0" {
+                        parts.push(v);
+                    }
+                }
+            }
+            if parts.len() > 1 {
+                let line = self.line(id);
+                let val = format!("[\"m\",[{}]]", parts.join(","));
+                self.lexer_event(b'x', line, &[], &val, false);
+            }
+        }
+        self.event("[\"b\"]");
+    }
+
+    /// The header's values as one expression, or `None` when there is nothing
+    /// but the block left.
+    pub(crate) fn header_value(&mut self, id: u32) -> Option<String> {
+        let mut parts = Vec::new();
+        for child in self.children(id) {
+            if self.is_layout(child) {
+                continue;
+            }
+            let kind = self.kind(child);
+            if matches!(
+                kind,
+                "block" | "else_clause" | "literal_value" | "field_declaration_list" | "switch_block"
+                    | "catch_clause" | "finally_clause"
+            ) {
+                continue;
+            }
+            let value = self.decl_value(child);
+            if !value.is_empty() && value != "0" {
+                parts.push(value);
+            }
+        }
+        match parts.len() {
+            0 => None,
+            1 => parts.pop(),
+            _ => Some(format!("[\"m\",[{}]]", parts.join(","))),
+        }
+    }
+
+    /// `[]string{"a", "b"}`: the elements, at the line of the first one, which
+    /// is the line the lexer's statement starts on.
+    pub(crate) fn go_literal(&mut self, id: u32) {
+        let line = self
+            .children(id)
+            .into_iter()
+            .find(|&child| !matches!(self.kind(child), "{" | "}" | ","))
