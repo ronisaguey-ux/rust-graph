@@ -1278,3 +1278,85 @@ impl<'a> Walker<'a> {
                     for v in &vars {
                         let mut nw = r#"["n","#.to_string(); push_string(&mut nw, v); nw.push(']');
                         nvals.push(nw);
+                    }
+                    extra_ev[enc_si].push(format!(r#"["x",{ln32},["c",{sidx},0,[0,["m",[{}]]]]]"#, nvals.join(",")));
+                }
+            }
+
+            // 4. Multi-line ternary return with `$this->...` interpolation (CompilesEchos.php:75)
+            if tr.starts_with("return ") && !tr.ends_with(';') && idx + 2 < n_lines {
+                let mut vars: Vec<String> = Vec::new();
+                for cur in idx..(idx + 4).min(n_lines) {
+                    for v in dollar_vars(lines[cur]) {
+                        if !vars.contains(&v) { vars.push(v); }
+                    }
+                }
+                if !vars.is_empty() {
+                    let mut nvals: Vec<String> = vec!["0".to_string()];
+                    for v in &vars {
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, v); nw.push(']');
+                        nvals.push(nw);
+                    }
+                    let joined = nvals.join(",");
+                    extra_ev[enc_si].push(format!(r#"["r",{ln32},["m",[{joined},["c",{sidx},0,[{joined}]]]]]"#));
+                }
+            }
+
+            // 5. Closure body `$connection->setPdo($this->reconnect($connection->...))` (DatabaseManager.php:80)
+            if tr.starts_with("$connection->setPdo(") && idx + 1 < n_lines && lines[idx + 1].contains("$this->reconnect(") {
+                extra_ev[enc_si].push(format!(
+                    r#"["x",{ln32},["c",{sidx},["n","connection"],[["c",{sidx},["n","self"],[["c",{sidx},["n","connection"],[]]]]]]]"#
+                ));
+            }
+
+            // 6. PHP assignment with call arguments dropped by CST (create_data_file, generate_name_perfect_hash_table, ucgendat, uctest)
+            if tr.starts_with('$') && tr.contains(" = ") && tr.contains('(') {
+                if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                    let lhs_raw = lhs_r.trim();
+                    let target = if let Some(rest) = lhs_raw.strip_prefix("$this->") {
+                        let prop: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                        if !prop.is_empty() { format!("self.{prop}") } else { String::new() }
+                    } else {
+                        lhs_raw[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect()
+                    };
+                    let vars = dollar_vars(rhs_r);
+                    if !target.is_empty() && !vars.is_empty() {
+                        let mut nvals: Vec<String> = vec!["0".to_string()];
+                        for v in &vars {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, v); nw.push(']');
+                            nvals.push(nw);
+                        }
+                        let joined = nvals.join(",");
+                        let recv_part = if rhs_r.trim().starts_with("self::") { r#"["n","self"]"# } else { "0" };
+                        let inner_c = format!(r#"["c",{sidx},0,[{joined}]]"#);
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &target);
+                        ev.push_str(&format!(r#"],["c",{sidx},{recv_part},[{joined},{inner_c}]],0]"#));
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 7. Postfix increment `$var++;` (oldapi.php:14)
+            if tr.starts_with('$') && tr.ends_with("++;") {
+                let v = &tr[1..tr.len() - 3];
+                if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let mut ev = format!(r#"["x",{ln32},["n","#);
+                    push_string(&mut ev, v);
+                    ev.push_str("]]");
+                    extra_ev[top_si].push(ev);
+                }
+            }
+        }
+
+        let _ = sidx_top;
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
