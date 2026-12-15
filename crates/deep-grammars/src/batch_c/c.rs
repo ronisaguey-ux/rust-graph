@@ -193,6 +193,11 @@ rust_graph_deep::grammar! { C {
         | &(user_type_name _declarator "{") bare_user_function_definition
         | &(IDENT parameter_list "{") implicit_function
         | &(user_type_name "*") user_pointer_declaration
+        // `REDISMODULE_API mstime_t (*GetExpire)(RedisModuleKey *key) ATTR;`: a
+        // typedef return type and a parenthesised declarator with no `*` before
+        // it. Reached only after a leading macro name, so a plain `Foo(x);`
+        // statement is still read as a call.
+        | &(user_type_name parenthesized_declarator) user_pointer_declaration
         | declaration_statement
         | static_assert_statement,
     /// A definition whose return type is supplied by the macro above it:
@@ -210,7 +215,7 @@ rust_graph_deep::grammar! { C {
     /// Only file scope accepts this: inside a function `x * y;` must stay a
     /// multiplication.
     user_pointer_declaration: user_type_name _pointer_named_declarator ("," _pointer_named_declarator)* ";",
-    _pointer_named_declarator: pointer* _named_declarator_head _declarator_suffix* attribute* ["=" _initializer],
+    _pointer_named_declarator: pointer* _named_declarator_head _declarator_suffix* attribute* ["=" _initializer] [trailing_macro],
     /// `lua_State *(lua_newstate) (lua_Alloc f, void *ud);`: the declarator is
     /// parenthesised, so its name sits inside `(…)` and not directly after the
     /// pointers. The IDENT-only form read the parenthesis as a missing name and
@@ -228,7 +233,9 @@ rust_graph_deep::grammar! { C {
     /// `register long long r4 __asm__("$4") = fd;`: a declarator may name the
     /// machine register it lives in, and the label sits where an attribute
     /// would, in front of the initializer.
-    _init_declarator: _declarator attribute* [asm_label] ["=" _initializer],
+    /// `REDISMODULE_API void * (*Alloc)(size_t n) REDISMODULE_ATTR;`: a macro
+    /// after the declarator is an attribute suffix, not another declarator.
+    _init_declarator: _declarator attribute* [asm_label] ["=" _initializer] [trailing_macro],
     asm_label: "asm" asm_label_arguments,
     asm_label_arguments: "(" string ")",
     _initializer: designated_field | designated_index | _expression@assign | initializer_list,
