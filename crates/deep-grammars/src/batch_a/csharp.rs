@@ -591,6 +591,11 @@ rust_graph_deep::grammar! { CSHARP {
         xor: left "^" => binary_expression,
         band: left "&" => binary_expression,
         eq: left "==" | "!=" => binary_expression,
+        // `Comparer<T>.Default`, `Helper<int, string>.Bar()`: a generic name as
+        // the receiver of a member access or a static call. Without it `<` read
+        // as a comparison and the `>` closed it with a MISSING operand. The
+        // predicate keeps `a < b > c` a comparison: only `Name<...>.` is a name.
+        generic_name: postfix &(type_arguments ".") type_arguments => generic_type,
         rel: left "<" | ">" | "<=" | ">=" | "as" => binary_expression,
         // `o is string s`, `o is not null`, `o is { Length: 0 }`: the right
         // side of `is` is a pattern (a type with an optional designator, a
@@ -1221,6 +1226,16 @@ mod tests {
         // the class header below it.
         assert!(fixtures::clean(&CSHARP, "namespace N { [global::System.Serializable()] class C : global::System.Data.DataSet { } }"));
         assert!(fixtures::clean(&CSHARP, "namespace N { class C { [return: global::System.Diagnostics.CodeAnalysis.NotNull] int F() => 1; } }"));
+    }
+
+    #[test]
+    fn csharp_generic_receiver_takes_its_member() {
+        // `Comparer<T>.Default`, `Helper<int, string>.Bar()`: the `<` after a
+        // name was read as a comparison, and its `>` closed the left operand
+        // with a MISSING right one. Only `Name<...>.` is a name; the predicate
+        // keeps `a < b > c` a comparison chain.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
     }
 
     #[test]
