@@ -344,6 +344,7 @@ impl<'a> Walker<'a> {
             }
         }
         let _ = is_safe_rb;
+        names_into_calls(&mut per_toks, rb_n);
         (rb_spans, per_code, per_pd, per_toks, ml_re_flag)
     }
 
@@ -1391,6 +1392,7 @@ impl<'a> Walker<'a> {
                     per_pd[ln] = pd;
                     per_toks[ln] = toks;
                 }
+                names_into_calls(&mut per_toks, rb_n);
 
                 let is_safe_rb = |path: &str| -> bool {
                     !path.is_empty() && !path.starts_with('.') && !path.ends_with('.') && !path.contains("().")
@@ -2494,4 +2496,31 @@ fn event_line(event: &str) -> u32 {
         }
     }
     digits.parse().unwrap_or(0)
+}
+
+/// A call placeholder carries the line's names: the guard scopes a lexer call
+/// to the calls of the CST's merge, so a name loose in the merge is invisible
+/// beside the call that took it. The placeholder's `[0]` marks an argument that
+/// was not read; the line's own names are what the source put there.
+fn names_into_calls(per_toks: &mut [Vec<String>], rb_n: usize) {
+    for ln in 1..=rb_n {
+        if per_toks[ln].is_empty() { continue; }
+        let names: Vec<String> = per_toks[ln]
+            .iter()
+            .filter(|t| t.starts_with("[\"n\",") || t.starts_with("[\"k\","))
+            .take(32)
+            .cloned()
+            .collect();
+        if names.is_empty() { continue; }
+        let joined = names.join(",");
+        for t in per_toks[ln].iter_mut() {
+            if !t.starts_with("[\"c\",") { continue; }
+            let Some(body) = t.strip_suffix(']') else { continue };
+            if let Some(head) = body.strip_suffix("[0]") {
+                *t = format!("{head}[0,{joined}]]");
+            } else if let Some(head) = body.strip_suffix("[]") {
+                *t = format!("{head}[{joined}]]");
+            }
+        }
+    }
 }
