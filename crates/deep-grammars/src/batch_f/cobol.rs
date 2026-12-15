@@ -396,6 +396,28 @@ mod tests {
 
     const VALID: &[(&str, &[&str])] = &[
         (
+            "call.cob",
+            &[
+                "division_header",
+                "paragraph_header",
+                "paragraph_header",
+                "division_header",
+                "section_header",
+                "data_description",
+                "data_description",
+                "data_description",
+                "division_header",
+                "paragraph_header",
+                "perform_statement",
+                "call_statement",
+                "display_statement",
+                "stop_statement",
+                "paragraph_header",
+                "arithmetic_statement",
+                "display_statement",
+            ],
+        ),
+        (
             "hello.cob",
             &[
                 "division_header",

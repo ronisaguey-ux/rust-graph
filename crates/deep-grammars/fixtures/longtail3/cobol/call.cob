@@ -1,0 +1,16 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CALLC.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-NAME PIC X(10) VALUE 'WORLD'.
+       01 WS-COUNT PIC 9(2) VALUE 3.
+       01 WS-I PIC 9(2) VALUE 0.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           PERFORM INIT-PARA WS-COUNT TIMES.
+           CALL 'SUBPGM' USING WS-NAME.
+           DISPLAY 'DONE ' WS-I.
+           STOP RUN.
+       INIT-PARA.
+           ADD 1 TO WS-I.
+           DISPLAY WS-I.
