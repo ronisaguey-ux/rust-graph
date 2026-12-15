@@ -469,7 +469,7 @@ impl<'a> Walker<'a> {
     /// by a plain `=` (`f(index = mid)`). An augmented `f(est >>>= 1)` and a
     /// field target `f(holder.priority = p)` are merges of names to it, so the
     /// keyed form `k(est):0` / `k():n:p` was a value the lexer never writes.
-    pub(crate) fn java_keyword_argument(&self, id: u32) -> bool {
+    pub(super) fn java_keyword_argument(&self, id: u32) -> bool {
         // The operator is a layout leaf to the walk (`=` is its own kind), so
         // it is read by position rather than skipped: the reader's rule is a
         // bare name followed by a plain `=`.
@@ -647,22 +647,28 @@ impl<'a> Walker<'a> {
         parts.into_iter().filter_map(|part| part.into_iter().next_back()).collect()
     }
 
-    /// The path a cast's type writes: `(Outer.Impl) ret` names `Outer.Impl`,
-    /// and naming only its last segment dropped `Outer.` from the target list
+    /// The path segment a Java node names where the shared arms stop short:
+    /// `(Outer.Impl) ret` is a cast whose type is a path, and naming only its
+    /// last segment dropped `Outer.` from the target list
     /// (`((AbstractPoolEntry.MethodHandleEntryImpl) ret).sym = descriptor`, 3
     /// rows). An intersection cast joins its types, and only the first is the
     /// leftmost segment the receiver rename applies to.
-    pub(crate) fn java_cast_type_path(&self, id: u32, root: bool) -> String {
-        let mut out = String::new();
-        let mut first = true;
-        for child in self.children(id) {
-            if self.is_layout(child) || matches!(self.kind(child), "(" | ")" | "&") {
-                continue;
+    pub(super) fn java_path_segment(&self, id: u32, root: bool) -> Option<String> {
+        match self.kind(id) {
+            "cast_type" => {
+                let mut out = String::new();
+                let mut first = true;
+                for child in self.children(id) {
+                    if self.is_layout(child) || matches!(self.kind(child), "(" | ")" | "&") {
+                        continue;
+                    }
+                    out.push_str(&self.decl_path_seg(child, root && first));
+                    first = false;
+                }
+                Some(out)
             }
-            out.push_str(&self.decl_path_seg(child, root && first));
-            first = false;
+            _ => None,
         }
-        out
     }
 
     pub(crate) fn java_assign(&mut self, id: u32) -> Vec<String> {

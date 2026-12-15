@@ -10755,6 +10755,26 @@ impl<'a> Walker<'a> {
         self.kinds.family == Family::Rust
     }
 
+    /// The path segment a language's own reader gives a node, or `None` when
+    /// the shared arms of `decl_path_seg` already name it. The dispatch lives
+    /// here, in the module the readers sit under, so a shared reader never has
+    /// to name a language.
+    pub(crate) fn language_path_segment(&self, id: u32, root: bool) -> Option<String> {
+        if self.language.name == "java" {
+            return self.java_path_segment(id, root);
+        }
+        None
+    }
+
+    /// Whether a language reads an assignment in an argument list as its
+    /// keyword form. The dispatch lives here for the same reason.
+    pub(crate) fn language_keyword_argument(&self, id: u32) -> bool {
+        if self.kinds.family == Family::Java {
+            return self.java_keyword_argument(id);
+        }
+        false
+    }
+
     // -- definitions --------------------------------------------------------
 
     pub(crate) fn open_definition(&mut self, id: u32, def: &Def) {
