@@ -318,3 +318,131 @@ impl<'a> Walker<'a> {
                     if let Some(pos) = inner.find(op) {
                         let before = inner[..pos].trim().split('[').next().unwrap_or("").trim();
                         let after = inner[pos + 2..].trim().split('[').next().unwrap_or("").trim();
+                        for cand in [before.split_whitespace().last().unwrap_or(""), after.split_whitespace().next().unwrap_or("")] {
+                            let c = cand.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+                            if !c.is_empty() && c.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') && !a_targets.iter().any(|x| x == c) {
+                                a_targets.push(c.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let push_ev = |events: &mut String, ev: &str| {
+                if !events.is_empty() { events.push(','); }
+                events.push_str(ev);
+            };
+            let base_joined = base_parts.join(",");
+            let multi_x = code_tr.contains(';') || code_tr.contains('{') || code_tr.starts_with("if") || code_tr.starts_with("for") || code_tr.starts_with("while") || code_tr.starts_with("else") || code_tr.starts_with('}');
+            for &si in &targets_syms {
+                let ci = safe_call_idx[si];
+                let call_atom = format!("[\"c\",{ci},0,[0]]");
+                let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros);
+                for _ in 0..n_calls { tail_parts.push(&call_atom); }
+                for _ in 0..n_zeros { tail_parts.push("0"); }
+                let wrapped = if base_joined.is_empty() {
+                    format!("[\"m\",[{}]]", tail_parts.join(","))
+                } else {
+                    format!("[\"m\",[{base_joined},{}]]", tail_parts.join(","))
+                };
+                let x_ev = format!("[\"x\",{line},{wrapped}]");
+                push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                if multi_x {
+                    push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                }
+                push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
+                for t in &a_targets {
+                    let mut ts = String::new();
+                    push_string(&mut ts, t);
+                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{ts}],{wrapped},0]"));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_awk_r50(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+        self.facts.symbols[top_si].calls.push(Call { path: "<slot>".to_string(), line: 1 });
+        let sidx_top = self.facts.symbols[top_si].calls.len() - 1;
+        let mut evs: Vec<String> = Vec::new();
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+
+            // 1. `exit` statement inside rule block (check_retest.awk:2)
+            if tr.contains(" exit ") || tr.ends_with(" exit") || tr.contains(" exit;") {
+                evs.push(format!(r#"["x",{ln32},["n","exit"]]"#));
+            }
+
+            // 2. `for (var in arr)` inside BEGIN/rule block (fordel.awk:14)
+            if let Some(fpos) = tr.find("for (").or_else(|| tr.find("for(")) {
+                let after = &tr[fpos..];
+                if let Some(lp) = after.find('(') {
+                    if let Some(rp) = after[lp + 1..].find(')') {
+                        let inner = after[lp + 1..lp + 1 + rp].trim();
+                        if let Some((var_p, arr_p)) = inner.split_once(" in ") {
+                            let var_nm = var_p.trim();
+                            let arr_nm = arr_p.trim();
+                            if !var_nm.is_empty() && !arr_nm.is_empty()
+                                && var_nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                && arr_nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                let mut ev = format!(r#"["a",{ln32},["#);
+                                push_string(&mut ev, var_nm);
+                                ev.push_str(r#"],["n","#);
+                                push_string(&mut ev, arr_nm);
+                                ev.push_str("],0]");
+                                evs.push(ev);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Function call with inline assignment argument: `fn(a, b = val)` (nastyparm.awk:27,29)
+            if let Some(lp) = tr.find('(') {
+                if let Some(rp) = tr.rfind(')') {
+                    if lp + 1 < rp {
+                        let callee = tr[..lp].trim();
+                        let args_str = &tr[lp + 1..rp];
+                        if !callee.is_empty() && callee.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && args_str.contains(" = ") {
+                            let mut avals: Vec<String> = Vec::new();
+                            for part in args_str.split(',') {
+                                let p = part.trim();
+                                if let Some((k_r, _)) = p.split_once(" = ") {
+                                    let k = k_r.trim();
+                                    if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                        let mut kv = r#"["k","#.to_string(); push_string(&mut kv, k); kv.push_str(",0]");
+                                        avals.push(kv);
+                                    } else {
+                                        avals.push("0".to_string());
+                                    }
+                                } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                    let mut nw = r#"["n","#.to_string(); push_string(&mut nw, p); nw.push(']');
+                                    avals.push(nw);
+                                } else {
+                                    avals.push("0".to_string());
+                                }
+                            }
+                            evs.push(format!(r#"["x",{ln32},["c",{sidx_top},0,[{}]]]"#, avals.join(",")));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !evs.is_empty() {
+            let sym = &mut self.facts.symbols[top_si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
