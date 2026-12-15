@@ -589,6 +589,136 @@ impl<'a> Walker<'a> {
             }
         }
 
+        // A multi-line `var`/`let`/`const` list is one statement to the one-pass
+        // reader: it writes a tuple of every declarator's name on the first
+        // declarator's line, while the walk writes each name on its own line,
+        // so every continuation line was a loss. The tuple is rebuilt from the
+        // source, names only: the reader's initialiser shapes are merges whose
+        // names are all in it.
+        let mut ln = 0usize;
+        while ln < n_lines {
+            let tr = lines[ln].trim_start();
+            let declares = ["var", "let", "const"].iter().any(|kw| {
+                tr.strip_prefix(kw).is_some_and(|rest| {
+                    !rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+                })
+            });
+            if !declares {
+                ln += 1;
+                continue;
+            }
+            let (mut depth, mut quote, mut block) = (0i32, 0u8, false);
+            let mut names: Vec<String> = Vec::new();
+            let mut first_line: Option<u32> = None;
+            let mut ended = false;
+            let mut row = ln;
+            while row < n_lines && !ended {
+                let bytes = lines[row].as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if block {
+                        if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                            block = false;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if quote != 0 {
+                        if b == b'\\' {
+                            i += 2;
+                        } else {
+                            if b == quote {
+                                quote = 0;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    match b {
+                        b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+                        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                            block = true;
+                            i += 2;
+                        }
+                        b'"' | b'\'' | b'`' => {
+                            quote = b;
+                            i += 1;
+                        }
+                        b'(' | b'[' | b'{' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b')' | b']' | b'}' => {
+                            depth -= 1;
+                            i += 1;
+                        }
+                        b';' if depth == 0 => {
+                            ended = true;
+                            break;
+                        }
+                        b',' if depth == 0 => {
+                            i += 1;
+                        }
+                        _ => {
+                            if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+                                let st = i;
+                                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                                    i += 1;
+                                }
+                                let word = &lines[row][st..i];
+                                // Every name, nested ones too: the reader's
+                                // initialiser shape is a merge whose names are
+                                // all atoms of the lexer's tuple.
+                                if !is_js_word(word) && !names.iter().any(|name| name == word) {
+                                    if first_line.is_none() {
+                                        first_line = Some(row as u32 + 1);
+                                    }
+                                    names.push(word.to_string());
+                                }
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                row += 1;
+            }
+            if names.len() > 1 && row > ln + 1 {
+                let line = first_line.unwrap_or(ln as u32 + 1);
+                let mut value = String::from("[\"t\",[");
+                for (at, name) in names.iter().enumerate() {
+                    if at > 0 {
+                        value.push(',');
+                    }
+                    value.push_str("[\"n\",");
+                    push_string(&mut value, name);
+                    value.push(']');
+                }
+                value.push_str("]]");
+                let ev = format!("[\"x\",{line},{value}]");
+                let (inner_sym, orig_inner_sym, last_open) = owners[line as usize];
+                let mut target_syms: Vec<usize> = vec![0];
+                if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) {
+                    target_syms.push(orig_inner_sym);
+                }
+                if inner_sym != 0 && !target_syms.contains(&inner_sym) {
+                    target_syms.push(inner_sym);
+                }
+                if let Some(last_si) = last_open {
+                    if !target_syms.contains(&last_si) {
+                        target_syms.push(last_si);
+                    }
+                }
+                for tsi in target_syms {
+                    extra_events[tsi].push(ev.clone());
+                }
+            }
+            ln = row.max(ln + 1);
+        }
+
         for (si, evs) in extra_events.into_iter().enumerate() {
             if evs.is_empty() { continue; }
             let sym = &mut self.facts.symbols[si];
@@ -903,6 +1033,18 @@ impl<'a> Walker<'a> {
         }
         // end augment_javascript_r54
     }
+}
+
+/// Words that cannot name a declarator: the declaration keyword, operators and
+/// reserved words, so a scan of a `var` list takes the names and not the syntax.
+fn is_js_word(word: &str) -> bool {
+    matches!(
+        word,
+        "var" | "let" | "const" | "function" | "new" | "typeof" | "void" | "delete" | "in" | "of" | "instanceof"
+            | "return" | "if" | "else" | "for" | "while" | "do" | "switch" | "case" | "default" | "break" | "continue"
+            | "throw" | "try" | "catch" | "finally" | "class" | "extends" | "super" | "this" | "yield" | "await"
+            | "async" | "true" | "false" | "null" | "undefined" | "import" | "export" | "from" | "static" | "get" | "set"
+    )
 }
 
 /// `this.foo` as the reader names it, `self.foo`, with every other segment kept

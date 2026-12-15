@@ -237,6 +237,10 @@ const COVERAGE: &[(&str, &str)] = &[
         "jQuery $this is a name, not this",
         "function f(x) {\n  const $this = $(x);\n  $this.nextAll('.a');\n}\n",
     ),
+    (
+        "a multi-line var list is one statement",
+        "function queue() {\n  var\n    first,\n    second = 1,\n    third = function() {\n      first = second;\n    };\n  return third;\n}\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.
