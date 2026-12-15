@@ -2527,11 +2527,13 @@ impl std::ops::Deref for Lines<'_> {
 /// and the CST records no call for it.
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn is_positional_call(src: &Lines<'_>, macro_lines: &[bool], name: &str, line: u32) -> bool {
-    is_attribute_call(src, line)
-        || is_declaration_call(src, name, line)
+    // Cheapest first: the macro test is one lookup, the pattern test walks the
+    // line's brackets, and every check is a pure predicate so the order is free.
+    macro_lines.get(line.saturating_sub(1) as usize).copied().unwrap_or(false)
+        || is_attribute_call(src, line)
         || is_visibility_call(src, line, name)
         || is_variant_declaration(src, line)
-        || macro_lines.get(line.saturating_sub(1) as usize).copied().unwrap_or(false)
+        || is_declaration_call(src, name, line)
         || is_pattern_call(src, name, line)
 }
 
@@ -4345,7 +4347,8 @@ fn shape_event(
 ) -> Shape {
     if tag != b'a' {
         let mut pos = 0;
-        let value = shape_at(payload, &mut pos, calls, accepted, src, macro_lines);
+        let mut value = String::new();
+        shape_at(payload, &mut pos, calls, accepted, src, macro_lines, &mut value);
         return Shape { line, targets: String::new(), value: strip_literal_prefixes(value, src, line) };
     }
     let targets_end = element_end(payload.as_bytes(), 0);
@@ -4354,7 +4357,8 @@ fn shape_event(
     if payload.as_bytes().get(pos) == Some(&b',') {
         pos += 1;
     }
-    let value = shape_at(payload, &mut pos, calls, accepted, src, macro_lines);
+    let mut value = String::new();
+    shape_at(payload, &mut pos, calls, accepted, src, macro_lines, &mut value);
     Shape { line, targets, value: strip_literal_prefixes(value, src, line) }
 }
 
@@ -4476,25 +4480,29 @@ fn shape_at(
     accepted: &mut Accepted,
     src: &Lines<'_>,
     macro_lines: &[bool],
-) -> String {
+    out: &mut String,
+) {
     let bytes = text.as_bytes();
     if *pos >= bytes.len() {
-        return "0".to_string();
+        out.push('0');
+        return;
     }
     if bytes[*pos] == b'0' {
         *pos += 1;
-        return "0".to_string();
+        out.push('0');
+        return;
     }
     if bytes[*pos] != b'[' {
         *pos += 1;
-        return String::new();
+        return;
     }
     let start = *pos;
     let end = element_end(bytes, start);
     *pos = end;
     let body = &text[start..end];
     if body.len() < 7 || body.as_bytes()[1] != b'"' {
-        return body.to_string();
+        out.push_str(body);
+        return;
     }
     let tag = body.as_bytes()[2];
     let inner = &body[4..body.len() - 1];
@@ -4504,17 +4512,16 @@ fn shape_at(
             // The name is written once into the result: the trim is two passes
             // over the same bytes and `format!` a third copy of them.
             let name = inner.trim_start_matches(',').trim_matches('"');
-            let mut out = String::with_capacity(name.len() + 2);
             out.push_str("n:");
             out.push_str(name);
-            out
         }
         b'c' => {
             let mut at = 1;
             let comma = inner[at..].find(',').map(|value| value + at).unwrap_or(inner.len());
             let id: usize = inner[at..comma].parse().unwrap_or(usize::MAX);
             at = comma + 1;
-            let receiver = shape_at(inner, &mut at, calls, accepted, src, macro_lines);
+            let mut receiver = String::new();
+            shape_at(inner, &mut at, calls, accepted, src, macro_lines, &mut receiver);
             if inner_bytes.get(at) == Some(&b',') {
                 at += 1;
             }
@@ -4529,7 +4536,8 @@ fn shape_at(
                 let mut item = 0;
                 while item < list.len() {
                     if list.as_bytes()[item] == b'[' || list.as_bytes()[item] == b'0' {
-                        let arg = shape_at(list, &mut item, calls, accepted, src, macro_lines);
+                        let mut arg = String::new();
+                        shape_at(list, &mut item, calls, accepted, src, macro_lines, &mut arg);
                         if !arg.is_empty() {
                             if argument_count > 0 {
                                 arguments.push(',');
@@ -4556,39 +4564,51 @@ fn shape_at(
                 && argument_count > 0
                 && (path.is_empty() || path.starts_with('.'))
                 && call.is_some_and(|call| {
-                    src.get(call.line).is_some_and(|text| text.contains(&format!(">{path}(")))
+                    // `>path(` without building the needle: the path is scanned
+                    // for, and the two bytes around it checked.
+                    src.get(call.line).is_some_and(|text| {
+                        let mut from = 0;
+                        while let Some(at) = text[from..].find(path) {
+                            let at = from + at;
+                            if at > 0 && text.as_bytes()[at - 1] == b'>' && text.as_bytes().get(at + path.len()) == Some(&b'(') {
+                                return true;
+                            }
+                            from = at + path.len().max(1);
+                        }
+                        false
+                    })
                 });
             if anonymous_shape_call(path, &receiver) || path.contains("().") {
                 if !typed_call {
-                    return receiver;
+                    out.push_str(&receiver);
+                    return;
                 }
             }
             if phantom_call(path) == Some(Phantom::Keyword) {
                 let name = call.map(|call| call.path.as_str()).unwrap_or("");
                 if argument_count == 0 {
-                    return format!("n:{name}");
+                    out.push_str("n:");
+                    out.push_str(name);
+                } else {
+                    out.push_str("m:[n:");
+                    out.push_str(name);
+                    out.push(',');
+                    out.push_str(&arguments);
+                    out.push(']');
                 }
-                let mut out = String::with_capacity(name.len() + arguments.len() + 6);
-                out.push_str("m:[n:");
-                out.push_str(name);
-                out.push(',');
-                out.push_str(&arguments);
-                out.push(']');
-                return out;
+                return;
             }
             if let Some(call) = call {
                 let name = call.path.rsplit('.').next().unwrap_or(&call.path);
                 if !src.is_empty() && is_positional_call(src, macro_lines, name, call.line) {
-                    return String::new();
+                    return;
                 }
             }
-            let mut out = String::with_capacity(receiver.len() + arguments.len() + 6);
             out.push_str("c(");
             out.push_str(&receiver);
             out.push_str(";[");
             out.push_str(&arguments);
             out.push_str("])");
-            out
         }
         b't' | b'm' => {
             let mut at = 0;
@@ -4602,7 +4622,8 @@ fn shape_at(
                 let stop = inner_bytes.len().saturating_sub(1);
                 while at < stop {
                     if inner_bytes[at] == b'[' || inner_bytes[at] == b'0' {
-                        let item = shape_at(inner, &mut at, calls, accepted, src, macro_lines);
+                        let mut item = String::new();
+                        shape_at(inner, &mut at, calls, accepted, src, macro_lines, &mut item);
                         if !item.is_empty() {
                             if item_count > 0 {
                                 items.push(',');
@@ -4615,12 +4636,10 @@ fn shape_at(
                     }
                 }
             }
-            let mut out = String::with_capacity(items.len() + 4);
             out.push(tag as char);
             out.push_str(":[");
             out.push_str(&items);
             out.push(']');
-            out
         }
         b'k' => {
             let mut at = 0;
@@ -4636,15 +4655,12 @@ fn shape_at(
             if inner_bytes.get(at) == Some(&b',') {
                 at += 1;
             }
-            let shaped = shape_at(inner, &mut at, calls, accepted, src, macro_lines);
-            let mut out = String::with_capacity(name.len() + shaped.len() + 5);
             out.push_str("k(");
             out.push_str(&name);
             out.push_str("):");
-            out.push_str(&shaped);
-            out
+            shape_at(inner, &mut at, calls, accepted, src, macro_lines, out);
         }
-        _ => body.to_string(),
+        _ => out.push_str(body),
     }
 }
 /// The facts for one file, and the record of which parser produced them.
