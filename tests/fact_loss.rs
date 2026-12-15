@@ -385,6 +385,19 @@ fn fact_loss_shell_assignment_tail_is_read() {
     assert!(losses.is_empty(), "Shell guard losses: {losses:?}");
 }
 
+/// Shell: a padding call in the line's value carries the name that follows
+/// it, so the guard's call-scoped comparison can still see that name.
+#[test]
+fn fact_loss_shell_a_padding_call_carries_the_name_after_it() {
+    let source = b"highlight $start\n";
+    let deep = deep_facts(source, Lang::Shell);
+    let events: String = deep.symbols.iter().map(|symbol| symbol.events.as_str()).collect();
+    assert!(
+        events.contains(r#",[["n","start"]]]"#),
+        "no padding call carries the name: {events}"
+    );
+}
+
 /// Report one file into `out`; returns whether it had a loss and the tally.
 fn report_file(path: &Path, out: &mut String) -> (bool, Tally) {
     let bytes = fs::read(path).expect("file");
