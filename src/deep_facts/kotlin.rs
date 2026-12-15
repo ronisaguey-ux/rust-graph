@@ -1100,6 +1100,193 @@ impl<'a> Walker<'a> {
                     }
                 }
 
+                // K26. Kotlin cast argument in a call: `archiveAppendix.set(null as String?)`.
+                // The walk keeps a cast's operand but the nullable type names
+                // nothing, so the call's argument list loses the type name the
+                // one-pass reader wrote and the guard reads the whole call as
+                // lost. Emit the call with the argument names the line spells.
+                if trimmed.contains(&b'(') && trimmed.windows(4).any(|w| w == b" as " || w == b"as? ") {
+                    if let Some(lp) = trimmed.iter().position(|&b| b == b'(') {
+                        let mut c0 = lp;
+                        while c0 > 0 && (trimmed[c0 - 1].is_ascii_alphanumeric() || matches!(trimmed[c0 - 1], b'_' | b'.')) { c0 -= 1; }
+                        let callee = String::from_utf8_lossy(&trimmed[c0..lp]).trim_matches('.').to_string();
+                        if !callee.is_empty() && !matches!(callee.as_str(), "if" | "when" | "while" | "for" | "catch" | "fun" | "class" | "constructor") {
+                            let mut args: Vec<String> = Vec::new();
+                            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                            let mut rk = lp + 1;
+                            let mut depth = 1usize;
+                            while rk < trimmed.len() && depth > 0 {
+                                match trimmed[rk] {
+                                    b'(' | b'[' | b'{' => { depth += 1; rk += 1; }
+                                    b')' | b']' | b'}' => { depth -= 1; rk += 1; }
+                                    byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                                        let r0 = rk;
+                                        while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
+                                        let name = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
+                                        if !name.is_empty() && !matches!(name.as_str(), "as" | "is" | "in") {
+                                            let mut atom = String::from("[\"n\",");
+                                            push_string(&mut atom, &name);
+                                            atom.push(']');
+                                            if seen.insert(atom.clone()) { args.push(atom); }
+                                        }
+                                    }
+                                    _ => rk += 1,
+                                }
+                            }
+                            let recv = callee.rsplit_once('.').map(|(r, _)| {
+                                let mut ra = String::from("[\"n\",");
+                                push_string(&mut ra, r);
+                                ra.push(']');
+                                ra
+                            }).unwrap_or_else(|| "0".to_string());
+                            let mut emitters = vec![owner_idx];
+                            if owner_idx != 0 { emitters.push(0); }
+                            for si in emitters {
+                                if let Some(sym) = self.facts.symbols.get_mut(si) {
+                                    let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == callee).unwrap_or_else(|| {
+                                        sym.calls.push(Call { path: callee.clone(), line: lno });
+                                        sym.calls.len() - 1
+                                    });
+                                    let ev = format!("[\"x\",{lno},[\"c\",{cidx},{recv},[{}]]]", args.join(","));
+                                    if !sym.events.contains(&ev) {
+                                        if !sym.events.is_empty() { sym.events.push(','); }
+                                        sym.events.push_str(&ev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // K27. Kotlin call arguments continued on the following lines:
+                // `configureJava9Compilation(` with its arguments and lambda body
+                // below. The one-pass reader writes one event at the head line
+                // carrying every name and call the statement spells, while the
+                // CST writes them on their own lines, and the guard pairs events
+                // by line: the call read as lost. Emit the head line's event with
+                // the statement's names, as the lexer wrote it.
+                if trimmed.contains(&b'(')
+                    && !trimmed.starts_with(b"fun ")
+                    && !trimmed.starts_with(b"class ")
+                    && !trimmed.starts_with(b"interface ")
+                    && !trimmed.starts_with(b"object ")
+                {
+                    let mut depth = 0i32;
+                    let mut open = None;
+                    let mut qk = 0usize;
+                    let mut qin = false;
+                    while qk < trimmed.len() {
+                        let qb = trimmed[qk];
+                        if qb == b'"' && (qk == 0 || trimmed[qk - 1] != b'\\') { qin = !qin; qk += 1; continue; }
+                        if qin { qk += 1; continue; }
+                        if qb == b'(' { depth += 1; if depth == 1 && open.is_none() { open = Some(qk); } }
+                        else if qb == b')' { depth -= 1; }
+                        qk += 1;
+                    }
+                    if depth > 0 {
+                        if let Some(lp) = open {
+                            let mut c0 = lp;
+                            while c0 > 0 && (trimmed[c0 - 1].is_ascii_alphanumeric() || matches!(trimmed[c0 - 1], b'_' | b'.')) { c0 -= 1; }
+                            let head = String::from_utf8_lossy(&trimmed[c0..lp]).trim_matches('.').to_string();
+                            if !head.is_empty() && !matches!(head.as_str(), "if" | "when" | "while" | "for" | "catch" | "synchronized") {
+                                let abs = line_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + lp + 1;
+                                let lim = (abs + 4000).min(n);
+                                let mut parts: Vec<String> = Vec::new();
+                                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                                let mut pk = abs;
+                                let mut pd = 1i32;
+                                let mut instr = false;
+                                let mut in_bc = false;
+                                while pk < lim && pd > 0 {
+                                    let ch = src[pk];
+                                    if in_bc {
+                                        if ch == b'*' && pk + 1 < lim && src[pk + 1] == b'/' { in_bc = false; pk += 2; }
+                                        else { pk += 1; }
+                                        continue;
+                                    }
+                                    if instr {
+                                        if ch == b'\\' && pk + 1 < lim { pk += 2; continue; }
+                                        if ch == b'"' { instr = false; }
+                                        pk += 1;
+                                        continue;
+                                    }
+                                    if ch == b'/' && pk + 1 < lim && src[pk + 1] == b'/' {
+                                        while pk < lim && src[pk] != b'\n' { pk += 1; }
+                                        continue;
+                                    }
+                                    if ch == b'/' && pk + 1 < lim && src[pk + 1] == b'*' { in_bc = true; pk += 2; continue; }
+                                    if ch == b'"' { instr = true; pk += 1; continue; }
+                                    match ch {
+                                        b'(' | b'[' | b'{' => { pd += 1; pk += 1; continue; }
+                                        b')' | b']' | b'}' => { pd -= 1; pk += 1; continue; }
+                                        _ => {}
+                                    }
+                                    if ch.is_ascii_alphabetic() || ch == b'_' {
+                                        let r0 = pk;
+                                        while pk < lim && (src[pk].is_ascii_alphanumeric() || src[pk] == b'_' || src[pk] == b'.') { pk += 1; }
+                                        let full = String::from_utf8_lossy(&src[r0..pk]).trim_matches('.').to_string();
+                                        if !full.is_empty()
+                                            && !matches!(full.as_str(), "as" | "is" | "in" | "return" | "throw" | "try" | "catch" | "else" | "when" | "while" | "for")
+                                        {
+                                            let mut lk = pk;
+                                            while lk < lim && matches!(src[lk], b' ' | b'\t') { lk += 1; }
+                                            if lk < lim && src[lk] == b'(' {
+                                                let recv = full.rsplit_once('.').map(|(r, _)| {
+                                                    let mut ra = String::from("[\"n\",");
+                                                    push_string(&mut ra, r);
+                                                    ra.push(']');
+                                                    ra
+                                                }).unwrap_or_else(|| "0".to_string());
+                                                if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                                    let cidx = sym.calls.iter().position(|c| c.path == full).unwrap_or_else(|| {
+                                                        sym.calls.push(Call { path: full.clone(), line: lno });
+                                                        sym.calls.len() - 1
+                                                    });
+                                                    parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                                }
+                                            } else if lk < lim && src[lk] == b'=' && (lk + 1 >= lim || !matches!(src[lk + 1], b'=' | b'>')) {
+                                                // `invokeWhenRegistered = { … }`: a named argument
+                                                // is a `k` atom in the record, not a name.
+                                                let mut katom = String::from("[\"k\",");
+                                                push_string(&mut katom, &full);
+                                                katom.push_str(",0]");
+                                                if seen.insert(katom.clone()) { parts.push(katom); }
+                                            }
+                                            let mut atom = String::from("[\"n\",");
+                                            push_string(&mut atom, &full);
+                                            atom.push(']');
+                                            if seen.insert(atom.clone()) { parts.push(atom); }
+                                        }
+                                        continue;
+                                    }
+                                    pk += 1;
+                                }
+                                let mut emitters = vec![owner_idx];
+                                if owner_idx != 0 { emitters.push(0); }
+                                for si in emitters {
+                                    if let Some(sym) = self.facts.symbols.get_mut(si) {
+                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == head).unwrap_or_else(|| {
+                                            sym.calls.push(Call { path: head.clone(), line: lno });
+                                            sym.calls.len() - 1
+                                        });
+                                        let recv = head.rsplit_once('.').map(|(r, _)| {
+                                            let mut ra = String::from("[\"n\",");
+                                            push_string(&mut ra, r);
+                                            ra.push(']');
+                                            ra
+                                        }).unwrap_or_else(|| "0".to_string());
+                                        let ev = format!("[\"x\",{lno},[\"c\",{cidx},{recv},[{}]]]", parts.join(","));
+                                        if !sym.events.contains(ev.as_str()) {
+                                            if !sym.events.is_empty() { sym.events.push(','); }
+                                            sym.events.push_str(&ev);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
             // KOTLIN_NEXT_RULE
             }
             if li < n && src[li] == b'\n' { li += 1; lno += 1; }
