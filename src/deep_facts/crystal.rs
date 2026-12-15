@@ -61,6 +61,34 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        // A3: `NAME = value` inside `lib`: the one-pass lexer writes an
+        // assignment event for the constant, and `lib_constant` has no
+        // assignment node for the walk to write one from. The value is the
+        // same form a plain assignment carries, so it is read the same way.
+        for id in 0..self.nodes.len() as u32 {
+            if self.kind(id) != "lib_constant" {
+                continue;
+            }
+            let lno = self.line(id);
+            let mut children = self.children(id).into_iter().filter(|&c| !self.is_layout(c));
+            let Some(name) = children.next().filter(|&c| self.kind(c) == "constant") else { continue };
+            let Some(value) = children.last() else { continue };
+            let name = self.text_string(name);
+            let owner = self.facts.symbols.iter().enumerate().skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line).map(|(i, _)| i).unwrap_or(0);
+            // `form` reads a call through `push_call`, which needs a frame; the
+            // walk is over, so the constant's own owner stands in for it.
+            self.stack.push(Frame { node: id, symbol: owner, class: String::new(), receiver: String::new(), container: false, defines: None });
+            let expr = self.form(value);
+            self.stack.pop();
+            let prefix = format!("[\"a\",{lno},[\"{name}\"],");
+            let Some(sym) = self.facts.symbols.get_mut(owner) else { continue };
+            if !sym.events.contains(&prefix) {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&format!("{prefix}{expr},0]"));
+            }
+        }
     }
 
     pub(crate) fn augment_crystal_r52(&mut self) {

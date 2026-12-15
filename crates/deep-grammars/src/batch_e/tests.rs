@@ -43,6 +43,7 @@ const D_VALID: &[(&str, &str)] = &[
 ];
 
 const CRYSTAL_VALID: &[(&str, &str)] = &[
+    ("lib_constants.cr", "lib_definition"),
     ("scanner.cr", "require_statement module_definition"),
     ("server.cr", "require_statement module_definition expression_statement expression_statement if_statement expression_statement"),
     ("store.cr", "require_statement module_definition lib_definition expression_statement expression_statement expression_statement while_statement"),
