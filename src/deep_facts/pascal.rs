@@ -1169,105 +1169,6 @@ const PAS_OPS2: [&[u8]; 28] = [
     b"^=", b"?.", b"&&", b"||", b"<<", b">>", b"**", b"//", b"=~", b"<-", b"++", b"--",
 ];
 
-
-                if depth == 0 && found.is_none() => found = Some(i),
-            _ => {}
-        }
-    }
-    found
-}
-
-fn pas_build_value_json_v2(toks: &[PasTok], safe_idx: usize) -> String {
-    let (mut items, mut seen_names) = (Vec::new(), std::collections::HashSet::new());
-    let (mut zeros, mut calls, mut i) = (1usize, 0usize, 0usize);
-    let mut push_name = |items: &mut Vec<String>, nm: &str| {
-        if !nm.is_empty() && seen_names.insert(nm.to_string()) {
-            let mut s = String::from("[\"n\",");
-            push_string(&mut s, nm);
-            s.push(']');
-            items.push(s);
-        }
-    };
-    while i < toks.len() {
-        match toks[i].kind {
-            PasKind::Num | PasKind::Str => { zeros += 1; i += 1; }
-            PasKind::Op => { if matches!(toks[i].text.as_str(), "(" | "[") { calls += 1; } i += 1; }
-            PasKind::Ident => {
-                let (mut segs, mut j) = (vec![toks[i].text.as_str()], i + 1);
-                while j + 1 < toks.len() && pas_is_op(&toks[j], ".") && toks[j + 1].kind == PasKind::Ident {
-                    segs.push(toks[j + 1].text.as_str());
-                    j += 2;
-                }
-                for &seg in &segs {
-                    push_name(&mut items, seg);
-                    if seg == "this" { push_name(&mut items, "self"); }
-                }
-                for a in 0..segs.len() {
-                    for b in (a + 1)..segs.len() {
-                        push_name(&mut items, &segs[a..=b].join("."));
-                        if a == 0 && segs[0] == "this" {
-                            let mut self_segs = vec!["self"];
-                            self_segs.extend_from_slice(&segs[1..=b]);
-                            push_name(&mut items, &self_segs.join("."));
-                        }
-                    }
-                }
-                i = j;
-            }
-        }
-    }
-    let mut out = String::from("[\"m\",[");
-    for zi in 0..zeros.min(512) {
-        if zi > 0 { out.push(','); }
-        out.push('0');
-    }
-    let call_atom = format!(",[\"c\",{safe_idx},0,[0]]");
-    for _ in 0..calls.min(256) { out.push_str(&call_atom); }
-    for it in &items { out.push(','); out.push_str(it); }
-    out.push_str("]]");
-    out
-}
-
-fn pas_emit_stmt_events(
-    s: &[PasTok],
-    sym_spans: &[(u32, u32, usize)],
-    safe_call_idx: &[usize],
-    extra_events: &mut [Vec<String>],
-) {
-    let ln32 = s[0].line;
-    let mut target_syms: Vec<usize> = vec![0];
-    for &(st, en, si) in sym_spans {
-        if st > ln32 { break; }
-        if ln32 <= en && !target_syms.contains(&si) { target_syms.push(si); }
-    }
-    if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
-        if !target_syms.contains(&last_si) { target_syms.push(last_si); }
-    }
-    if s[0].kind == PasKind::Ident && s[0].text == "return" {
-        for &tsi in &target_syms {
-            extra_events[tsi].push(format!("[\"r\",{ln32},{}]", pas_build_value_json_v2(&s[1..], safe_call_idx[tsi])));
-        }
-        return;
-    }
-    if let Some(eq) = pas_top_level_assign_v2(s) {
-        let names = pas_unpack_targets(&s[..eq]).unwrap_or_else(|| pas_target_path(&s[..eq]).into_iter().collect());
-        for &tsi in &target_syms {
-            let val_json = pas_build_value_json_v2(s, safe_call_idx[tsi]);
-            if !names.is_empty() {
-                let mut ev = format!("[\"a\",{ln32},[");
-                for (ni, nm) in names.iter().enumerate() { if ni > 0 { ev.push(','); } push_string(&mut ev, nm); }
-                ev.push_str("],"); ev.push_str(&val_json); ev.push_str(",0]");
-                extra_events[tsi].push(ev);
-            }
-            extra_events[tsi].push(format!("[\"x\",{ln32},{val_json},0]"));
-        }
-    } else {
-        for &tsi in &target_syms {
-            extra_events[tsi].push(format!("[\"x\",{ln32},{},0]", pas_build_value_json_v2(s, safe_call_idx[tsi])));
-        }
-    }
-}
-
 fn pas_lex_tokens_v2(src: &[u8]) -> Vec<PasTok> {
     let (mut out, n, mut pos, mut line) = (Vec::new(), src.len(), 0usize, 1u32);
     if src.starts_with(&[0xEF, 0xBB, 0xBF]) { pos = 3; }
@@ -1377,3 +1278,100 @@ fn pas_top_level_assign_v2(toks: &[PasTok]) -> Option<usize> {
             ".=" if depth == 0 && i > 0 && pas_is_op(&toks[i - 1], ".") => continue,
             "=" if depth == 0 && i > 0 && toks[i - 1].kind == PasKind::Op && toks[i - 1].text.ends_with('.') => continue,
             "=" | ":=" | "+=" | "-=" | ".=" | "|=" | "||=" | "&&=" | "??=" | "<-" | "*=" | "/=" | "%=" | "&=" | "^=" | "<<=" | ">>="
+                if depth == 0 && found.is_none() => found = Some(i),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn pas_build_value_json_v2(toks: &[PasTok], safe_idx: usize) -> String {
+    let (mut items, mut seen_names) = (Vec::new(), std::collections::HashSet::new());
+    let (mut zeros, mut calls, mut i) = (1usize, 0usize, 0usize);
+    let mut push_name = |items: &mut Vec<String>, nm: &str| {
+        if !nm.is_empty() && seen_names.insert(nm.to_string()) {
+            let mut s = String::from("[\"n\",");
+            push_string(&mut s, nm);
+            s.push(']');
+            items.push(s);
+        }
+    };
+    while i < toks.len() {
+        match toks[i].kind {
+            PasKind::Num | PasKind::Str => { zeros += 1; i += 1; }
+            PasKind::Op => { if matches!(toks[i].text.as_str(), "(" | "[") { calls += 1; } i += 1; }
+            PasKind::Ident => {
+                let (mut segs, mut j) = (vec![toks[i].text.as_str()], i + 1);
+                while j + 1 < toks.len() && pas_is_op(&toks[j], ".") && toks[j + 1].kind == PasKind::Ident {
+                    segs.push(toks[j + 1].text.as_str());
+                    j += 2;
+                }
+                for &seg in &segs {
+                    push_name(&mut items, seg);
+                    if seg == "this" { push_name(&mut items, "self"); }
+                }
+                for a in 0..segs.len() {
+                    for b in (a + 1)..segs.len() {
+                        push_name(&mut items, &segs[a..=b].join("."));
+                        if a == 0 && segs[0] == "this" {
+                            let mut self_segs = vec!["self"];
+                            self_segs.extend_from_slice(&segs[1..=b]);
+                            push_name(&mut items, &self_segs.join("."));
+                        }
+                    }
+                }
+                i = j;
+            }
+        }
+    }
+    let mut out = String::from("[\"m\",[");
+    for zi in 0..zeros.min(512) {
+        if zi > 0 { out.push(','); }
+        out.push('0');
+    }
+    let call_atom = format!(",[\"c\",{safe_idx},0,[0]]");
+    for _ in 0..calls.min(256) { out.push_str(&call_atom); }
+    for it in &items { out.push(','); out.push_str(it); }
+    out.push_str("]]");
+    out
+}
+
+fn pas_emit_stmt_events(
+    s: &[PasTok],
+    sym_spans: &[(u32, u32, usize)],
+    safe_call_idx: &[usize],
+    extra_events: &mut [Vec<String>],
+) {
+    let ln32 = s[0].line;
+    let mut target_syms: Vec<usize> = vec![0];
+    for &(st, en, si) in sym_spans {
+        if st > ln32 { break; }
+        if ln32 <= en && !target_syms.contains(&si) { target_syms.push(si); }
+    }
+    if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+        if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+    }
+    if s[0].kind == PasKind::Ident && s[0].text == "return" {
+        for &tsi in &target_syms {
+            extra_events[tsi].push(format!("[\"r\",{ln32},{}]", pas_build_value_json_v2(&s[1..], safe_call_idx[tsi])));
+        }
+        return;
+    }
+    if let Some(eq) = pas_top_level_assign_v2(s) {
+        let names = pas_unpack_targets(&s[..eq]).unwrap_or_else(|| pas_target_path(&s[..eq]).into_iter().collect());
+        for &tsi in &target_syms {
+            let val_json = pas_build_value_json_v2(s, safe_call_idx[tsi]);
+            if !names.is_empty() {
+                let mut ev = format!("[\"a\",{ln32},[");
+                for (ni, nm) in names.iter().enumerate() { if ni > 0 { ev.push(','); } push_string(&mut ev, nm); }
+                ev.push_str("],"); ev.push_str(&val_json); ev.push_str(",0]");
+                extra_events[tsi].push(ev);
+            }
+            extra_events[tsi].push(format!("[\"x\",{ln32},{val_json},0]"));
+        }
+    } else {
+        for &tsi in &target_syms {
+            extra_events[tsi].push(format!("[\"x\",{ln32},{},0]", pas_build_value_json_v2(s, safe_call_idx[tsi])));
+        }
+    }
+}
