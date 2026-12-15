@@ -4516,7 +4516,11 @@ fn shape_at(
                     // for, and the two bytes around it checked.
                     src.get(call.line).is_some_and(|text| {
                         let mut from = 0;
-                        while let Some(at) = text[from..].find(path) {
+                        // `get`, not a slice: an empty path matches at every
+                        // position, so `from` walks one past the end and
+                        // `text[from..]` panicked on a real Python file.
+                        while let Some(rest) = text.get(from..) {
+                            let Some(at) = rest.find(path) else { break };
                             let at = from + at;
                             if at > 0 && text.as_bytes()[at - 1] == b'>' && text.as_bytes().get(at + path.len()) == Some(&b'(') {
                                 return true;
