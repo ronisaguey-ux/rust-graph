@@ -638,3 +638,323 @@ impl<'a> Walker<'a> {
                 return false;
             }
             !matches!(
+                path,
+                "assert" | "return" | "yield" | "await" | "throw" | "raise" | "del" | "delete"
+                    | "new" | "sizeof" | "defined" | "if" | "elif" | "else" | "for" | "foreach"
+                    | "while" | "until" | "unless" | "switch" | "try" | "except" | "finally"
+                    | "with" | "do" | "match"
+            )
+        };
+        let safe_call_idx: Vec<usize> = self
+            .facts
+            .symbols
+            .iter()
+            .map(|sym| sym.calls.iter().position(|c| is_safe_callee(&c.path)).unwrap_or(0))
+            .collect();
+        let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        for ln in 1..=n_lines {
+            let code = per_line_code[ln].as_str();
+            if code.is_empty() {
+                continue;
+            }
+            let ln32 = ln as u32;
+            let mut active_syms: Vec<usize> = vec![0usize];
+            for &(st, en, si) in &sym_spans {
+                if st > ln32 { break; }
+                if ln32 <= en { active_syms.push(si); }
+            }
+            // Only emit augmented events into module symbol 0 and the innermost enclosing symbol
+            let inner_sym = *active_syms.last().unwrap_or(&0);
+            let target_syms: Vec<usize> = if inner_sym == 0 { vec![0] } else { vec![0, inner_sym] };
+
+            // Check assignment `lhs = rhs` (excluding ==, =>, !=, <=, >=)
+            let cb_a = code.as_bytes();
+            let mut eq_pos: Option<usize> = None;
+            let mut qch: u8 = 0;
+            let mut bdepth = 0i32;
+            for ci in 0..cb_a.len() {
+                let b = cb_a[ci];
+                if qch != 0 {
+                    if b == b'\\' { continue; }
+                    if b == qch { qch = 0; }
+                    continue;
+                }
+                if b == b'\'' || b == b'"' { qch = b; continue; }
+                if b == b'(' || b == b'[' || b == b'{' { bdepth += 1; continue; }
+                if b == b')' || b == b']' || b == b'}' { if bdepth > 0 { bdepth -= 1; } continue; }
+                if bdepth == 0 && b == b'=' {
+                    let prev = if ci > 0 { cb_a[ci - 1] } else { 0 };
+                    let next = if ci + 1 < cb_a.len() { cb_a[ci + 1] } else { 0 };
+                    if next != b'=' && next != b'>' && !matches!(prev, b'=' | b'!' | b'<' | b'>') {
+                        eq_pos = Some(ci);
+                        break;
+                    }
+                }
+            }
+
+            // Dart multi-line constructor initializer list (`ClassName(...) : field = expr;`):
+            // when a header opens `(` on `ln` with no `=` on `ln`, locate the first top-level
+            // initializer assignment after its closing `)` and `:`.
+            let ctor_init: Option<(String, usize)> = if eq_pos.is_none() && per_line_pdelta[ln] > 0 {
+                let mut found: Option<(String, usize)> = None;
+                let mut d = 0i32;
+                let mut saw_open = false;
+                let mut q: u8 = 0;
+                let scan_lim = (ln + 150).min(n_lines);
+                'ctor_scan: for cur in ln..=scan_lim {
+                    let sc = per_line_code[cur].as_bytes();
+                    let mut i = 0usize;
+                    while i < sc.len() {
+                        let b = sc[i];
+                        if q != 0 {
+                            if b == b'\\' { i += 2; continue; }
+                            if b == q { q = 0; }
+                            i += 1;
+                            continue;
+                        }
+                        if b == b'\'' || b == b'"' { q = b; i += 1; continue; }
+                        if matches!(b, b'(' | b'[' | b'{') { d += 1; saw_open = true; i += 1; continue; }
+                        if matches!(b, b')' | b']' | b'}') {
+                            if d > 0 { d -= 1; }
+                            i += 1;
+                            if saw_open && d == 0 {
+                                let mut tail = per_line_code[cur][i..].to_string();
+                                let mut end_ln = cur;
+                                let tail_lim = (cur + 40).min(n_lines);
+                                for k in (cur + 1)..=tail_lim {
+                                    if tail.contains(';') || tail.contains('{') { break; }
+                                    tail.push(' ');
+                                    tail.push_str(&per_line_code[k]);
+                                    end_ln = k;
+                                }
+                                if let Some(col_i) = tail.find(':') {
+                                    let sub = &tail[col_i + 1..];
+                                    let sb = sub.as_bytes();
+                                    let mut d2 = 0i32;
+                                    let mut q2: u8 = 0;
+                                    let mut j = 0usize;
+                                    while j < sb.len() {
+                                        let ch = sb[j];
+                                        if q2 != 0 {
+                                            if ch == b'\\' { j += 2; continue; }
+                                            if ch == q2 { q2 = 0; }
+                                            j += 1;
+                                            continue;
+                                        }
+                                        if ch == b'\'' || ch == b'"' { q2 = ch; j += 1; continue; }
+                                        if matches!(ch, b'(' | b'[' | b'{') { d2 += 1; j += 1; continue; }
+                                        if matches!(ch, b')' | b']' | b'}') { if d2 > 0 { d2 -= 1; } j += 1; continue; }
+                                        if d2 == 0 && (ch == b';' || ch == b'{') { break; }
+                                        if d2 == 0 && ch == b'=' {
+                                            let prev = if j > 0 { sb[j - 1] } else { 0 };
+                                            let next = if j + 1 < sb.len() { sb[j + 1] } else { 0 };
+                                            if next != b'=' && next != b'>' && !matches!(prev, b'=' | b'!' | b'<' | b'>') {
+                                                let lhs_p = sub[..j].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~')).trim_end();
+                                                let lpb = lhs_p.as_bytes();
+                                                let mut li = lpb.len();
+                                                while li > 0 && (is_id_cont(lpb[li - 1]) || lpb[li - 1] == b'.') { li -= 1; }
+                                                let nm = lhs_p[li..].trim_matches('.');
+                                                if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
+                                                    found = Some((nm.to_string(), end_ln));
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        j += 1;
+                                    }
+                                }
+                                break 'ctor_scan;
+                            }
+                            continue;
+                        }
+                        i += 1;
+                    }
+                }
+                found
+            } else {
+                None
+            };
+
+            let is_big_assign = code.contains('=')
+                && (per_line_pdelta[ln] > 0 || (ln < n_lines && per_line_pdelta[ln + 1] > 0));
+            let gather = |start_ln: usize, extra_end: Option<usize>| -> Vec<String> {
+                let mut vals: Vec<String> = vec!["0".to_string()];
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut zc = 1usize;
+                let mut cc = 0usize;
+                let (z_cap, c_cap, max_span) = if is_big_assign {
+                    (24576usize, 8192usize, 8000usize)
+                } else {
+                    (256usize, 128usize, 100usize)
+                };
+                let mut pdepth = per_line_pdelta[start_ln];
+                for t in &per_line_tokens[start_ln] {
+                    if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
+                    else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
+                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                }
+                let mut cur = start_ln + 1;
+                let max_cur = extra_end.unwrap_or(start_ln + max_span).max(start_ln + max_span).min(n_lines);
+                while cur <= max_cur {
+                    let prev_c = per_line_code[cur - 1].as_str();
+                    if pdepth <= 0 && (prev_c.ends_with(';') || prev_c.ends_with('}') || (extra_end.is_some() && prev_c.ends_with('{'))) {
+                        break;
+                    }
+                    if pdepth <= 0 && extra_end.map_or(cur > start_ln + 4, |end_ln| cur > end_ln) {
+                        break;
+                    }
+                    for t in &per_line_tokens[cur] {
+                        if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
+                        else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
+                        else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                    }
+                    pdepth += per_line_pdelta[cur];
+                    cur += 1;
+                }
+                vals
+            };
+
+            let vals = gather(ln, ctor_init.as_ref().map(|&(_, end)| end));
+            let mut val_json = String::from(r#"["m",["#);
+            for (ti, tok) in vals.iter().enumerate() {
+                if ti > 0 { val_json.push(','); }
+                val_json.push_str(tok);
+            }
+            val_json.push_str("]]");
+
+            if let Some((ref ctor_target, _)) = ctor_init {
+                let mut ev = format!(r#"["a",{ln32},["#);
+                push_string(&mut ev, ctor_target);
+                ev.push_str("],");
+                ev.push_str(&val_json);
+                ev.push_str(",0]");
+                for &tsi in &target_syms {
+                    let sidx = safe_call_idx[tsi];
+                    if sidx == 0 {
+                        extra_events[tsi].push(ev.clone());
+                    } else {
+                        extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                    }
+                }
+            }
+            if let Some(ep) = eq_pos {
+                let lhs_part = code[..ep].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~')).trim_end();
+                let lb = lhs_part.as_bytes();
+                let mut li = lb.len();
+                while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') {
+                    li -= 1;
+                }
+                let lhs_nm = lhs_part[li..].trim_matches('.');
+                if !lhs_nm.is_empty() && is_id_start(lhs_nm.as_bytes()[0]) {
+                    let mut cand_targets: Vec<Vec<String>> = vec![vec![lhs_nm.to_string()]];
+                    // a006_dart: lexer treats `$` as a separator in Dart identifiers (e.g. `_$foo` -> `foo`)
+                    if let Some((_, after_dollar)) = lhs_nm.rsplit_once('$') {
+                        if !after_dollar.is_empty() && is_id_start(after_dollar.as_bytes()[0]) {
+                            cand_targets.push(vec![after_dollar.to_string()]);
+                        }
+                    }
+                    // a006_dart: generic type args with comma in LHS (e.g. `Map<K, V> name = ...` -> `["K", "name"]`)
+                    if let (Some(lt), Some(gt)) = (lhs_part.find('<'), lhs_part.rfind('>')) {
+                        if lt < gt && lhs_part[lt..gt].contains(',') {
+                            let inner_g = &lhs_part[lt + 1..gt];
+                            let mut g_targets: Vec<String> = Vec::new();
+                            let parts: Vec<&str> = inner_g.split(',').collect();
+                            for p in &parts[..parts.len() - 1] {
+                                let pt = p.trim();
+                                let pb = pt.as_bytes();
+                                let mut wi = pb.len();
+                                while wi > 0 && is_id_cont(pb[wi - 1]) { wi -= 1; }
+                                let w = &pt[wi..];
+                                if !w.is_empty() && is_id_start(w.as_bytes()[0]) {
+                                    g_targets.push(w.to_string());
+                                }
+                            }
+                            if !g_targets.is_empty() {
+                                g_targets.push(lhs_nm.to_string());
+                                cand_targets.push(g_targets);
+                            }
+                        }
+                    }
+                    for tlist in cand_targets {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        for (ti, t) in tlist.iter().enumerate() {
+                            if ti > 0 { ev.push(','); }
+                            push_string(&mut ev, t);
+                        }
+                        ev.push_str("],");
+                        ev.push_str(&val_json);
+                        ev.push_str(",0]");
+                        for &tsi in &target_syms {
+                            let sidx = safe_call_idx[tsi];
+                            if sidx == 0 {
+                                extra_events[tsi].push(ev.clone());
+                            } else {
+                                extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                            }
+                        }
+                    }
+                }
+            }
+            if code.starts_with("return ") || code.starts_with("return\t") || code == "return;" {
+                let ev = format!(r#"["r",{ln32},{val_json}]"#);
+                for &tsi in &target_syms {
+                    let sidx = safe_call_idx[tsi];
+                    if sidx == 0 {
+                        extra_events[tsi].push(ev.clone());
+                    } else {
+                        extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                    }
+                }
+            }
+            // Emit `x` event on every non-empty code line
+            let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
+            for &tsi in &target_syms {
+                let sidx = safe_call_idx[tsi];
+                if sidx == 0 {
+                    extra_events[tsi].push(ev_x.clone());
+                } else {
+                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                }
+            }
+        }
+
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            if evs.is_empty() {
+                continue;
+            }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() {
+                    sym.events.push(',');
+                }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+    pub(crate) fn augment_dart_r38(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let strip_dart_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
