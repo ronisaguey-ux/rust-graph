@@ -233,6 +233,10 @@ const COVERAGE: &[(&str, &str)] = &[
         "labelled statement",
         "function f(xs) {\n  outer: for (const x of xs) {\n    if (x) continue outer;\n  }\n}\n",
     ),
+    (
+        "jQuery $this is a name, not this",
+        "function f(x) {\n  const $this = $(x);\n  $this.nextAll('.a');\n}\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.

@@ -374,8 +374,10 @@ impl<'a> Walker<'a> {
                         else { break; }
                     }
                     let raw_id = &code[st..j];
-                    let norm = raw_id.replace("?.", ".").replace("this.", "self.");
-                    let norm = if norm == "this" { "self".to_string() } else { norm };
+                    // Whole segments only: `this.foo` is `self.foo`, but
+                    // `$this.nextAll` is jQuery's variable and not `this` -
+                    // a substring replace renamed `$this` to `$self`.
+                    let norm = this_as_self(&raw_id.replace("?.", "."));
                     let mut kf = j;
                     while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
                     if kf < cb.len() && cb[kf] == b':' && (kf + 1 >= cb.len() || cb[kf + 1] != b':') {
@@ -532,7 +534,7 @@ impl<'a> Walker<'a> {
                 let lb = lhs_full.as_bytes();
                 let mut li = lb.len();
                 while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') { li -= 1; }
-                let nm = lhs_full[li..].trim_matches('.').replace("this.", "self.");
+                let nm = this_as_self(lhs_full[li..].trim_matches('.'));
                 if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
                     cand_targets.push(vec![nm]);
                 }
@@ -901,4 +903,21 @@ impl<'a> Walker<'a> {
         }
         // end augment_javascript_r54
     }
+}
+
+/// `this.foo` as the reader names it, `self.foo`, with every other segment kept
+/// whole: `$this` and `_this` are ordinary names, not the keyword.
+fn this_as_self(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for (at, part) in path.split('.').enumerate() {
+        if at > 0 {
+            out.push('.');
+        }
+        if part == "this" {
+            out.push_str("self");
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
 }
