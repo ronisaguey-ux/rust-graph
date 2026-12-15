@@ -10397,6 +10397,9 @@ impl<'a> Walker<'a> {
         if self.language.name == "swift" {
             return self.swift_form(id);
         }
+        if self.language.name == "scala" {
+            return self.scala_form(id);
+        }
         None
     }
 

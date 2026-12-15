@@ -2536,3 +2536,19 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+impl<'a> Walker<'a> {
+    /// Scala node forms the shared arms read as something else, or `None` when
+    /// they already read it right. A block argument is a call to the name
+    /// before the brace - `reportConnectFailure { ... }` - and the default arm
+    /// read the node as nothing, so the event was lost.
+    pub(super) fn scala_form(&mut self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "block_argument" => Some(match self.children(id).into_iter().find(|&child| !self.is_layout(child)) {
+                Some(callee) => self.form(callee),
+                None => "0".to_string(),
+            }),
+            _ => None,
+        }
+    }
+}
