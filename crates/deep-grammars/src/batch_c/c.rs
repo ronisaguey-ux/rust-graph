@@ -497,7 +497,12 @@ rust_graph_deep::grammar! { C {
 
     _name: IDENT,
     _member: IDENT,
-    string: STR+,
+    string: STR _string_tail*,
+    /// `"%" PRIx64 "\n"`: the format macros are strings too, and a string with
+    /// a macro spliced between its pieces is one string to the one-pass reader.
+    /// A macro may take arguments (`STRINGIFY(n)`) and the last piece may be
+    /// the macro alone, so the tail takes an identifier with its call.
+    _string_tail: STR | IDENT [arguments],
     cast_expression: cast_type _expression@unary,
     /// `(posix_spawnattr_t){ 0 }`, `(long[]){ (long)m, type }`: a compound
     /// literal is a type and an initializer list, not a cast of one. Read as a
@@ -842,6 +847,10 @@ mod kinds {
                 ("designated_index", "[1] = 7"),
                 ("sequence_expression", "left = input, right = input + 1"),
             ],
+        ),
+        (
+            "c_format_macro.c",
+            &[("string", "\"%\" PRIu64 \"\\n\"")],
         ),
         (
             "c_function_pointers.c",
