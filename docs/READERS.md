@@ -104,7 +104,7 @@ Rows the guard excuses by reading its line (3):
 
 ## Python — `tests/python_coverage.rs`
 
-Covered (14):
+Covered (16):
 
 - indentation suites: if, for, with and try/except/else/finally
 - decorators: a plain one and a stacked one with arguments
@@ -118,13 +118,14 @@ Covered (14):
 - ellipsis: an element of a tuple and of a list
 - a call on a parenthesised signed number
 - lambda: a lambda whose body is a lambda, called in place
+- f-string: a backslash before an escaped brace pair
 - f-string: a named Unicode escape beside a field
-- with: several items, continued, parenthesised and partly unbound
+- f-string: an escaped brace pair reads the literal text as a name
+- f-string: a triple-quoted string inside a field
 
 Known gaps (1):
 
-- f-string: an escaped brace pair reads the literal text as a name
-
+- with: several items, continued, parenthesised and partly unbound
 ## Rust — `tests/rust_coverage.rs`
 
 Covered (44):
