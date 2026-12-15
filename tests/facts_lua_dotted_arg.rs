@@ -8,6 +8,16 @@
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
+// The Lua campaign's floor, recorded where the next lane will look: 184 loss
+// rows at the start, 41 after the first pass, 15 after the dotted-name and
+// paren-free argument fix, 8 after one value per call argument. The 8 left sit
+// in 7 files and are 8 distinct shapes, not one class: response.lua 341/344 (a
+// call whose first argument the lexer reads as a merge), node.lua 206 (an
+// argument list one constant short), manager.lua 695, connector.lua 166,
+// init.lua 1132, access.lua 854, mp_rpc.lua 38 (a receiver the augment did not
+// carry into its call). Each would be a heuristic of its own with a corpus
+// cycle behind it, so they are left as the floor rather than chased.
+
 #[path = "../src/facts.rs"]
 mod facts;
 #[path = "../src/json.rs"]
