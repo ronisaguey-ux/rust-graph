@@ -45,6 +45,7 @@ rust_graph_deep::grammar! { ELIXIR {
         SEMI = ";",
         DOT = ".",
         COLON = ":",
+        COLONCOLON = "::",
         ASSIGN = "=",
         EQ = "==",
         NE = "!=",
@@ -147,9 +148,9 @@ rust_graph_deep::grammar! { ELIXIR {
     case_expression: "case" _expression "do" case_clause* "end",
     /// `with pat <- expr, ... do ... [else pat -> expr ...] end`.
     with_expression: "with" (_expression % ",") "do" body ["else" with_else_clause*] "end",
-    with_else_clause: _expression "->" _expression,
+    with_else_clause: _expression@match "->" _expression,
     cond_expression: "cond" "do" case_clause* "end",
-    case_clause: _expression ("," _expression)* ["when" _expression] "->" _expression,
+    case_clause: _expression@match ("," _expression@match)* ["when" _expression@match] "->" _expression,
 
     import_statement: ("import" | "use" | "alias" | "require") module_name [import_options],
     import_options: "," (NAME ":" _expression)*,
@@ -157,7 +158,12 @@ rust_graph_deep::grammar! { ELIXIR {
     expression_statement: _expression,
 
     _expression: precedence _primary {
-        right "=" => match,
+        // Typespecs: `@spec f(t) :: t` and `(a, b -> c)`, the weakest
+        // operators in the language. A clause head enters at `match` so the
+        // `->` that ends the head is still the clause's.
+        ts: left "::" => type_spec,
+        arrow: right "->" => function_type,
+        match: right "=" => match,
         left "<-" => generator,
         left "||" | "or" => logical_expression,
         left "&&" | "and" => logical_expression,
@@ -207,7 +213,7 @@ rust_graph_deep::grammar! { ELIXIR {
     map_name: VARIABLE | NAME | ATOM,
     map_body: "{" [(argument %? ",")] "}",
     fn_literal: "fn" fn_clause+ "end",
-    fn_clause: _expression ("," _expression)* "->" _expression,
+    fn_clause: _expression@match ("," _expression@match)* "->" _expression,
 
 } }
 
@@ -277,6 +283,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             SIGIL
         }
         b':' => {
+            if c.peek_at(1) == b':' { c.bump_n(2); return COLONCOLON; }
             c.bump();
             c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'!'));
             ATOM
