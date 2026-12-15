@@ -10293,11 +10293,6 @@ fn dotted_piece(text: &str) -> bool {
             },
             // `unsafe (a, b)` (Swift 6.2): a marker on its operand, which is the
             // value, as `&` and `!` are. The one-pass reader reads the operand.
-            // `x!`: the postfix force-unwrap is its operand, as the prefix `!` is.
-            "force_unwrap" if self.language.name == "swift" => match self.expression_child(id) {
-                Some(child) => self.form(child),
-                None => "0".to_string(),
-            },
             "unsafe_expression" if self.language.name == "swift" => match self.expression_child(id) {
                 Some(child) => self.form(child),
                 None => "0".to_string(),
