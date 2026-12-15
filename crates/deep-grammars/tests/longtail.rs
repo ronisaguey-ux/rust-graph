@@ -209,10 +209,9 @@ const ELIXIR_VALID: &[(&str, &str)] = &[
 ];
 
 const ERLANG_VALID: &[(&str, &str)] = &[
-    (
-        "records.erl",
-        "attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute attribute function_definition function_definition function_definition",
-    ),
+    // records.erl is not here: main dropped it (1315230f, "until its grammar is
+    // merged") and this branch's table entry outlived the file. Restore both
+    // together or neither.
     ("report.erl", "attribute attribute function_definition function_definition function_definition"),
     ("rules.erl", "attribute attribute attribute attribute function_definition function_definition"),
     (
