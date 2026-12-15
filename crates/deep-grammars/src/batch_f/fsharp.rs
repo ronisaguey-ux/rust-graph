@@ -68,6 +68,10 @@ rust_graph_deep::grammar! { FSHARP {
         NUMBER = "number",
         STRING = "string_literal",
         CHAR = "char",
+        /// One whole `[<...>]` attribute: its contents are metadata, not code
+        /// the tree reads, and naming it as a token keeps every attribute
+        /// form (`[<Struct>]`, `[<return: Struct>]`, `[<A; B>]`) one item.
+        ATTR = "attribute",
         BAD_STRING = "bad_string" bad,
 
         KW_MODULE = "module",
@@ -114,7 +118,7 @@ rust_graph_deep::grammar! { FSHARP {
 
     module_file: _line*,
 
-    _line: NEWLINE | _declaration,
+    _line: NEWLINE | ATTR | _declaration,
 
     _declaration:
         module_declaration
@@ -287,6 +291,30 @@ pub fn lex_fsharp(c: &mut Cursor) -> Kind {
         }
         b'(' => { c.bump(); LPAREN }
         b')' => { c.bump(); RPAREN }
+        // `[<Struct>]`: one attribute token. The brackets are F#'s metadata
+        // syntax, not a list, and its contents are not code the tree reads.
+        // A quoted string inside keeps its own `>]` out of the scan, and an
+        // unclosed attribute stops at the line break rather than swallowing
+        // the rest of the file.
+        b'[' if c.peek_at(1) == b'<' => {
+            c.bump_n(2);
+            loop {
+                if c.at_end() || c.peek() == b'\n' {
+                    break;
+                }
+                if c.peek() == b'"' {
+                    c.bump();
+                    c.quoted(b'"', true);
+                    continue;
+                }
+                if c.peek() == b'>' && c.peek_at(1) == b']' {
+                    c.bump_n(2);
+                    break;
+                }
+                c.bump();
+            }
+            ATTR
+        }
         b'[' => { c.bump(); LBRACKET }
         b']' => { c.bump(); RBRACKET }
         b'{' => { c.bump(); LBRACE }
@@ -410,6 +438,10 @@ mod tests {
         (
             "Params.fs",
             &["module_declaration", "let_binding", "let_binding", "let_binding"],
+        ),
+        (
+            "Attributes.fs",
+            &["module_declaration", "type_declaration", "type_declaration", "let_binding"],
         ),
         (
             "Pipeline.fs",
