@@ -64,6 +64,7 @@ rust_graph_deep::grammar! { ELIXIR {
         LSHIFT = "<<",
         RSHIFT = ">>",
         FATARROW = "=>",
+        MATCH_OP = "=~",
         LIST_CONCAT = "++",
         LIST_SUB = "--",
         ARROW = "->",
@@ -184,11 +185,12 @@ rust_graph_deep::grammar! { ELIXIR {
         left "||" | "or" => logical_expression,
         // `x in [1, 2]`, `e in RuntimeError`: membership is an operator.
         left "in" => in_expression,
+        left "not" "in" => in_expression,
         left "&&" | "and" => logical_expression,
         // `unix_start..unix_end`: a range is two dots, and the expression
         // rule had no row for them, so every range in the corpus recovered.
         left "." "." => range_expression,
-        left "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" => comparison,
+        left "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" | "=~" => comparison,
         left "|>" => pipe_expression,
         left "<>" => concatenation,
         left "++" | "--" => list_operator,
@@ -367,6 +369,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'\\' => { c.bump(); BACKSLASH }
         b'.' => { c.bump(); DOT }
         b'=' if c.peek_at(1) == b'=' && c.peek_at(2) == b'=' => { c.bump_n(3); IDENTICAL }
+        b'=' if c.peek_at(1) == b'~' => { c.bump_n(2); MATCH_OP }
         b'=' if c.peek_at(1) == b'>' => { c.bump_n(2); FATARROW }
         b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
         b'=' => { c.bump(); ASSIGN }
