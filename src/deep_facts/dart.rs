@@ -638,14 +638,28 @@ impl<'a> Walker<'a> {
                             }
                             g += 1;
                         }
-                        let args_text = match close {
-                            Some(end) => &code[kc + 1..end],
-                            None => &code[kc + 1..],
+                        // A call whose argument list runs past the line (a
+                        // declaration's parameters, a wrapped call) keeps its
+                        // names on the following lines: read them until the
+                        // brackets balance or the statement ends.
+                        let mut args_text = match close {
+                            Some(end) => code[kc + 1..end].to_string(),
+                            None => code[kc + 1..].to_string(),
                         };
+                        if close.is_none() {
+                            let mut d = depth;
+                            for cur in (idx + 1)..n_lines.min(idx + 41) {
+                                let text = lines[cur];
+                                args_text.push(' ');
+                                args_text.push_str(text);
+                                d += dart_paren_delta(text);
+                                if d <= 0 || text.trim_end().ends_with(';') { break; }
+                            }
+                        }
                         let args_s = if args_text.trim().is_empty() {
                             "[]".to_string()
                         } else {
-                            format!("[{}]", dart_argument_list(args_text))
+                            format!("[{}]", dart_argument_list(&args_text))
                         };
                         toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
                     }
@@ -1597,4 +1611,31 @@ fn dart_value_shape(text: &str) -> String {
         1 => atoms.pop().unwrap(),
         _ => format!(r#"["m",[{}]]"#, atoms.join(",")),
     }
+}
+
+/// The net bracket depth of one source line, with strings and line comments
+/// skipped: what an argument list that opens on this line still needs.
+fn dart_paren_delta(line: &str) -> i32 {
+    let bytes = line.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: u8 = 0;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if quote != 0 {
+            if b == b'\\' { at += 2; continue; }
+            if b == quote { quote = 0; }
+            at += 1;
+            continue;
+        }
+        if b == b'/' && at + 1 < bytes.len() && bytes[at + 1] == b'/' { break; }
+        match b {
+            b'\'' | b'"' => quote = b,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    depth
 }
