@@ -61,6 +61,8 @@ rust_graph_deep::grammar! { ELIXIR {
         LIST_CONCAT = "++",
         LIST_SUB = "--",
         ARROW = "->",
+        /// `<-`: a `with` clause or a `for` generator.
+        ARROW_LEFT = "<-",
         PIPE = "|>",
         PIPE_SEP = "|",
         AND = "&&",
@@ -88,6 +90,7 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_DEFP = "defp",
         KW_DEFMACRO = "defmacro",
         KW_DEFMACROP = "defmacrop",
+        KW_WITH = "with",
         KW_DO = "do",
         KW_END = "end",
         KW_IF = "if",
@@ -141,6 +144,9 @@ rust_graph_deep::grammar! { ELIXIR {
     unless_expression: "unless" _expression "do" body [else_clause] "end",
     else_clause: "else" body,
     case_expression: "case" _expression "do" case_clause* "end",
+    /// `with pat <- expr, ... do ... [else pat -> expr ...] end`.
+    with_expression: "with" (_expression % ",") "do" body ["else" with_else_clause*] "end",
+    with_else_clause: _expression "->" _expression,
     cond_expression: "cond" "do" case_clause* "end",
     case_clause: _expression ("," _expression)* ["when" _expression] "->" _expression,
 
@@ -151,6 +157,7 @@ rust_graph_deep::grammar! { ELIXIR {
 
     _expression: precedence _primary {
         right "=" => match,
+        left "<-" => generator,
         left "||" | "or" => logical_expression,
         left "&&" | "and" => logical_expression,
         left "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" => comparison,
@@ -185,6 +192,7 @@ rust_graph_deep::grammar! { ELIXIR {
         | list_literal
         | tuple_literal
         | map_literal
+        | with_expression
         | fn_literal
         | attribute,
 
@@ -311,6 +319,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'=' => { c.bump(); ASSIGN }
         b'!' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
         b'!' => { c.bump(); BANG }
+        b'<' if c.peek_at(1) == b'-' => { c.bump_n(2); ARROW_LEFT }
         b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
         b'<' if c.peek_at(1) == b'>' => { c.bump_n(2); CONCAT }
         b'<' => { c.bump(); LT }
@@ -342,6 +351,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"defp" => KW_DEFP,
         b"defmacro" => KW_DEFMACRO,
         b"defmacrop" => KW_DEFMACROP,
+        b"with" => KW_WITH,
         b"do" => KW_DO,
         b"end" => KW_END,
         b"if" => KW_IF,
