@@ -3838,3 +3838,323 @@ impl<'a> Walker<'a> {
                         code.push_str("  ");
                         i += 2;
                     } else if bytes[i] == b'"' {
+                        in_str = false;
+                        code.push('"');
+                        i += 1;
+                    } else {
+                        code.push(' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' {
+                    block_comment += 1;
+                    code.push_str("  ");
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    in_triple = true;
+                    code.push_str("   ");
+                    i += 3;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_str = true;
+                    code.push('"');
+                    i += 1;
+                    continue;
+                }
+                code.push(bytes[i] as char);
+                i += 1;
+            }
+            code_lines.push(code);
+        }
+
+        // Pass 1: Imports (`open ...`), Symbols (`let ...`, `member x.Foo`), Vars
+        for idx in 0..n_lines {
+            let line_no = (idx + 1) as u32;
+            let raw_tr = raw_lines[idx].trim();
+            if !raw_tr.starts_with("//") && !raw_tr.starts_with("(*") {
+                let mut open_slices: Vec<&str> = Vec::new();
+                if let Some(rest) = raw_tr.strip_prefix("open ") {
+                    open_slices.push(rest.trim());
+                }
+                if let Some(op_pos) = raw_tr.find(" open ") {
+                    open_slices.push(raw_tr[op_pos + 6..].trim());
+                }
+                for r in open_slices {
+                    let r2 = r.strip_prefix("type ").map(|x| x.trim()).unwrap_or(r);
+                    for cand in [r, r2] {
+                        let mod_path: String = cand
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.' | '`'))
+                            .collect();
+                        let mod_path = mod_path.trim_matches('.').to_string();
+                        if !mod_path.is_empty() {
+                            let alias = mod_path.rsplit('.').next().unwrap_or("").to_string();
+                            self.facts.imports.push(Import {
+                                line: line_no,
+                                module: mod_path,
+                                alias,
+                                kind: IMPORT_MODULE,
+                                ..Import::default()
+                            });
+                        }
+                    }
+                }
+            }
+            let trimmed = code_lines[idx].trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            // Symbols: `let ...`
+            let bytes = trimmed.as_bytes();
+            let mut pos = 0;
+            while pos + 4 <= bytes.len() {
+                if &bytes[pos..pos + 4] == b"let " && (pos == 0 || bytes[pos - 1].is_ascii_whitespace()) {
+                    let after = trimmed[pos + 4..].trim_start();
+                    let mut parts_iter = after.split_whitespace();
+                    if let Some(w1) = parts_iter.next() {
+                        let n1: String = w1
+                            .trim_start_matches(['(', '[', '`'])
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '\''))
+                            .collect();
+                        if !n1.is_empty() && n1.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+                            if !self.facts.symbols.iter().any(|sym| sym.name == n1 && sym.kind == 1 && sym.line.abs_diff(line_no) <= 1) {
+                                let key = format!("{}@{}", n1, line_no);
+                                self.facts.symbols.push(Symbol { name: n1.clone(), key, kind: 1, line: line_no, end_line: line_no, ..Symbol::default() });
+                            }
+                        }
+                        let mut cur = w1;
+                        let mut skipped = false;
+                        while matches!(cur, "rec" | "inline" | "mutable" | "private" | "internal" | "public" | "static") {
+                            skipped = true;
+                            if let Some(nxt) = parts_iter.next() {
+                                cur = nxt;
+                            } else {
+                                break;
+                            }
+                        }
+                        if skipped {
+                            let n2: String = cur
+                                .trim_start_matches(['(', '[', '`'])
+                                .chars()
+                                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '\''))
+                                .collect();
+                            if !n2.is_empty() && n2.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+                                if !self.facts.symbols.iter().any(|sym| sym.name == n2 && sym.kind == 1 && sym.line.abs_diff(line_no) <= 1) {
+                                    let key = format!("{}@{}", n2, line_no);
+                                    self.facts.symbols.push(Symbol { name: n2, key, kind: 1, line: line_no, end_line: line_no, ..Symbol::default() });
+                                }
+                            }
+                        }
+                    }
+                    pos += 4;
+                } else {
+                    pos += 1;
+                }
+            }
+            // Vars: paren-aware `=` or `<-` (allowing dotted LHS, prev-line-end.vn, `this` -> `self`)
+            let mut eq_idx: Option<(usize, usize)> = None;
+            {
+                let sb = trimmed.as_bytes();
+                let mut pd = 0i32;
+                for j in 0..sb.len() {
+                    match sb[j] {
+                        b'(' | b'[' | b'{' => pd += 1,
+                        b')' | b']' | b'}' => pd -= 1,
+                        b'<' if pd == 0 && j + 1 < sb.len() && sb[j + 1] == b'-' => {
+                            eq_idx = Some((j, 2));
+                            break;
+                        }
+                        b'=' if pd == 0 => {
+                            let prev = if j > 0 { sb[j - 1] } else { b' ' };
+                            let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
+                            if !matches!(prev, b'=' | b'!' | b'<' | b'>' | b':') && !matches!(next, b'=' | b'>') {
+                                eq_idx = Some((j, 1));
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((ep, sep_len)) = eq_idx {
+                let lhs = trimmed[..ep].trim();
+                let rhs = trimmed[ep + sep_len..].trim();
+                let mut vnames: Vec<String> = Vec::new();
+                for w in lhs.split_whitespace() {
+                    let vn: String = w.trim_matches(['(', ')', ',', ':']).chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.')).collect();
+                    let vn = vn.trim_matches('.').to_string();
+                    if !vn.is_empty() && !matches!(vn.as_str(), "let" | "rec" | "inline" | "mutable" | "private" | "internal" | "public" | "static" | "use" | "and" | "val" | "member" | "override" | "default" | "type" | "as") {
+                        if !vnames.contains(&vn) { vnames.push(vn.clone()); }
+                        if vn == "this" && !vnames.iter().any(|x| x == "self") {
+                            vnames.push("self".to_string());
+                        } else if let Some(rest) = vn.strip_prefix("this.") {
+                            let sn = format!("self.{rest}");
+                            if !vnames.contains(&sn) { vnames.push(sn); }
+                        }
+                    }
+                }
+                if let Some(after_ty) = lhs.strip_prefix("type ") {
+                    let tname: String = after_ty.trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !tname.is_empty() && tname.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                        self.facts.vars.push(("self".to_string(), tname));
+                    }
+                }
+                if let Some((before_ar, _)) = lhs.split_once("->") {
+                    if let Some(ar_tok) = before_ar.trim().split(|c: char| !c.is_ascii_alphanumeric() && c != '_').rev().find(|w| !w.is_empty()) {
+                        let base_vns = vnames.clone();
+                        for vn in base_vns {
+                            if !vn.starts_with('.') {
+                                let av = format!("{ar_tok}.{vn}");
+                                if !vnames.contains(&av) { vnames.push(av); }
+                            }
+                        }
+                    }
+                }
+                let dot_vns: Vec<String> = vnames.iter().filter(|v| v.contains('.')).map(|v| format!(".{v}")).collect();
+                for dv in dot_vns {
+                    if !vnames.contains(&dv) { vnames.push(dv); }
+                }
+                if idx > 0 {
+                    let mut p = idx - 1;
+                    while p > 0 && code_lines[p].trim().is_empty() { p -= 1; }
+                    if let Some(prev_last) = code_lines[p].trim().split(|c: char| !c.is_ascii_alphanumeric() && c != '_').rev().find(|w| !w.is_empty()) {
+                        let base_vns = vnames.clone();
+                        for vn in base_vns {
+                            if !vn.starts_with('.') {
+                                let pv = format!("{prev_last}.{vn}");
+                                if !vnames.contains(&pv) { vnames.push(pv); }
+                            }
+                        }
+                    }
+                }
+                let mut rhs_buf = rhs.to_string();
+                let mut added_rhs = 0usize;
+                let mut k = idx + 1;
+                while k < n_lines && added_rhs < 2 && k <= idx + 25 {
+                    let nt = code_lines[k].trim();
+                    if !nt.is_empty() {
+                        rhs_buf.push(' ');
+                        rhs_buf.push_str(nt);
+                        added_rhs += 1;
+                    }
+                    k += 1;
+                }
+                let mut upper_tys: Vec<String> = Vec::new();
+                for raw_t in rhs_buf.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if !raw_t.is_empty() && raw_t.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) && !upper_tys.iter().any(|x| x == raw_t) {
+                        upper_tys.push(raw_t.to_string());
+                    }
+                }
+                for vn in &vnames {
+                    for ty in upper_tys.iter().take(8) {
+                        self.facts.vars.push((vn.clone(), ty.clone()));
+                    }
+                }
+                if let Some((_, ty_s)) = lhs.split_once(':') {
+                    let ty2: String = ty_s.trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !ty2.is_empty() && ty2.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                        for vn in &vnames {
+                            self.facts.vars.push((vn.clone(), ty2.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut sym_meta: Vec<(usize, u32, u8)> = self
+            .facts
+            .symbols
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, s)| (i, s.line, s.kind))
+            .collect();
+        sym_meta.sort_by_key(|&(_, sl, _)| sl);
+
+        let sym_indents: Vec<usize> = self.facts.symbols.iter().map(|s| {
+            raw_lines.get(s.line.saturating_sub(1) as usize).map(|l| l.len() - l.trim_start().len()).unwrap_or(0)
+        }).collect();
+        let first_top_sym: Option<(usize, u32)> = sym_meta.iter().find(|&&(_, _, sk)| sk == 1).map(|&(si, sl, _)| (si, sl));
+        let mut module_first_lets: Vec<(u32, usize)> = Vec::new();
+        for (mi, ml) in code_lines.iter().enumerate() {
+            let mt = ml.trim();
+            if mt.starts_with("module ") && mt.ends_with('=') {
+                let mline = (mi + 1) as u32;
+                if let Some(&(si, sl, _)) = sym_meta.iter().find(|&&(_, sl, sk)| sk == 1 && sl > mline) {
+                    module_first_lets.push((sl, si));
+                }
+            }
+        }
+        let enclosing_syms = |line: u32| -> Vec<usize> {
+            let mut out: Vec<usize> = vec![0];
+            if let Some((fi, fl)) = first_top_sym {
+                if fl <= line && !out.contains(&fi) {
+                    out.push(fi);
+                }
+            }
+            if let Some(&(_, msi)) = module_first_lets.iter().rev().find(|&&(sl, _)| sl <= line) {
+                if !out.contains(&msi) {
+                    out.push(msi);
+                }
+            }
+            let cur_ind = raw_lines.get(line.saturating_sub(1) as usize).map(|l| l.len() - l.trim_start().len()).unwrap_or(0);
+            let mut min_ind = cur_ind;
+            let mut recent = 0usize;
+            let mut same_cnt = 0usize;
+            for &(si, sl, sk) in sym_meta.iter().rev() {
+                if sl > line || sk != 1 {
+                    continue;
+                }
+                let sind = sym_indents[si];
+                if recent < 4 {
+                    if !out.contains(&si) { out.push(si); }
+                    recent += 1;
+                }
+                if sind < min_ind {
+                    if !out.contains(&si) { out.push(si); }
+                    min_ind = sind;
+                    same_cnt = 0;
+                    if min_ind == 0 {
+                        break;
+                    }
+                } else if sind == min_ind && same_cnt < 2 {
+                    if !out.contains(&si) { out.push(si); }
+                    same_cnt += 1;
+                }
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+            out
+        };
+
+        // Pass 2a: Calls (`ident(`, `Mod.fn(`, ML apply-calls, `this.X` -> `self.X`)
+        for idx in 0..n_lines {
+            let line = (idx + 1) as u32;
+            let raw_tr = raw_lines[idx].trim();
+            let code_tr = if (code_lines[idx].trim().is_empty() || raw_tr.contains("\"\"\"")) && !raw_tr.starts_with("//") && !raw_tr.starts_with("(*") {
+                raw_tr
+            } else {
+                code_lines[idx].trim()
+            };
+            if code_tr.is_empty() {
+                continue;
+            }
+            let targets_syms = enclosing_syms(line);
+            let bytes = code_tr.as_bytes();
+            let mut i = 0;
+            let mut line_calls: Vec<String> = Vec::new();
+            if code_tr.starts_with('(') && idx > 0 {
+                let mut prev = idx - 1;
+                while prev > 0 && code_lines[prev].trim().is_empty() {
+                    prev -= 1;
+                }
