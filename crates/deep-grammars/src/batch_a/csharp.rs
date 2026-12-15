@@ -450,7 +450,7 @@ rust_graph_deep::grammar! { CSHARP {
     // a switch section), so the parameter rule names `default_expression`
     // itself. Without it every signature with a defaulted parameter was one
     // ERROR and the whole file fell back to the lexer (180 rows in the corpus).
-    parameter: [attributes] _parameter_modifier* _type ["?"] _name ["=" (_expression@assign | default_expression)],
+    parameter: [attributes] _parameter_modifier* _type ["?"] _name ["=" _expression@assign],
     _parameter_modifier: "this" | "ref" | "out" | "in" | "params" | "scoped" | "readonly",
     arguments: "(" (_argument %? ",") ")",
     // `f(timeout: 5, default)` and `new Foo(reader, path: null)`: a named
@@ -476,6 +476,7 @@ rust_graph_deep::grammar! { CSHARP {
         | &([attributes] [modifiers] "interface" _name) interface_declaration
         | &([attributes] [modifiers] "record" ["class" | "struct"] _name) record_declaration
         | &(_name ":") labeled_statement
+        | &("default" ":") switch_default_label
         | block
         | ";"
         | if_statement
@@ -501,6 +502,7 @@ rust_graph_deep::grammar! { CSHARP {
     local_variable_declaration: _local_modifiers _type _variable_declarator ("," _variable_declarator)* ";",
     using_declaration: "using" _local_modifiers _type _name "=" _expression ";",
     labeled_statement: _name ":" _statement,
+    switch_default_label: "default" ":",
     if_statement: "if" parenthesized_expression _statement ["else" _statement],
     while_statement: "while" parenthesized_expression _statement,
     do_statement: "do" _statement "while" parenthesized_expression ";",
@@ -654,7 +656,12 @@ rust_graph_deep::grammar! { CSHARP {
         | nameof_expression
         | checked_expression
         | _predefined_type
-        | stackalloc_expression,
+        | stackalloc_expression
+        // `F(default)`, `x = default`, `=> default`: the zero value is an
+        // expression. The word also labels a switch section, and a section's
+        // statement list would swallow that label -- `_statement` reads it as a
+        // label statement below, so both meanings stay.
+        | default_expression,
     _literal:
         INTEGER | FLOAT | CHAR | STRING | VERBATIM_STRING | INTERPOLATED_STRING | RAW_STRING
         | "true" | "false" | "null",
@@ -670,7 +677,7 @@ rust_graph_deep::grammar! { CSHARP {
     // The full expression, not the assignment tier: `Func<int, int> f = x => x`
     // puts a lambda where the value goes, and the lambda postfix sits above that
     // tier, so every lambda initialiser was an error.
-    _declared_value: default_expression | ["ref"] _expression,
+    _declared_value: ["ref"] _expression,
     lambda_parameters: "(" (lambda_parameter %? ",") ")",
     lambda_parameter: [attributes] [_local_modifiers] _type _name | _name,
     cast_type: "(" _type ")",
@@ -1236,6 +1243,15 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_default_is_a_value_outside_a_switch_label() {
+        // `F(default)`, `x = default`, `=> default`: the zero value is an
+        // expression everywhere a switch section label cannot be.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { F(default); F(default(int)); int x = default; x = default; } int P => default; }"));
+        // ... and the label is still a label.
+        assert!(fixtures::clean(&CSHARP, "class C { void M(int x) { switch (x) { case 1: F(); break; default: return; } } }"));
     }
 
     #[test]
