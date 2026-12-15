@@ -4203,6 +4203,7 @@ struct RawEvent<'a> {
     end: usize,
 }
 
+#[cfg(all(feature = "deep", feature = "parser"))]
 fn raw_events(events: &str) -> Vec<RawEvent<'_>> {
     let bytes = events.as_bytes();
     let mut out = Vec::new();
