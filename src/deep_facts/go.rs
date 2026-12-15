@@ -4798,3 +4798,323 @@ impl<'a> Walker<'a> {
         }
 
         // Pass 2b: Per-line flat x/r/a events (fixes Code 53 DifferentialConstantZero + Code 15/51/52)
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        for idx in 0..n_lines {
+            let line = (idx + 1) as u32;
+            let code_tr = code_lines[idx].trim();
+            if code_tr.is_empty() {
+                continue;
+            }
+            let targets_syms = enclosing_syms(line);
+            let mut seen_toks: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut parts: Vec<String> = Vec::new();
+            let mut call_hints = 0usize;
+            let mut const_hints = 0usize;
+            let mut push_line_toks = |line_s: &str, parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, call_hints: &mut usize, const_hints: &mut usize| {
+                for &b in line_s.as_bytes() {
+                    if b == b'(' {
+                        *call_hints += 1;
+                    } else if b == b',' || b == b'"' || b == b'\'' {
+                        *const_hints += 1;
+                    }
+                }
+                *const_hints += 1;
+                for raw_tok in line_s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '@')) {
+                    let tok = raw_tok.trim_matches('.');
+                    if tok.is_empty() { continue; }
+                    let s = tok.trim_start_matches('@');
+                    if !s.is_empty() && s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+                        if seen.insert(s.to_string()) {
+                            let mut atom = String::from("[\"n\",");
+                            push_string(&mut atom, s);
+                            atom.push(']');
+                            parts.push(atom);
+                        }
+                    }
+                    if tok.contains('.') {
+                        for seg in tok.split('.') {
+                            let ss = seg.trim_start_matches('@');
+                            if !ss.is_empty() && ss.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+                                if seen.insert(ss.to_string()) {
+                                    let mut atom = String::from("[\"n\",");
+                                    push_string(&mut atom, ss);
+                                    atom.push(']');
+                                    parts.push(atom);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            push_line_toks(code_tr, &mut parts, &mut seen_toks, &mut call_hints, &mut const_hints);
+
+            let mut depth = 0i32;
+            let mut brace_depth = 0i32;
+            for &b in code_tr.as_bytes() {
+                match b {
+                    b'(' | b'[' => depth += 1,
+                    b')' | b']' => depth -= 1,
+                    b'{' => brace_depth += 1,
+                    b'}' => brace_depth -= 1,
+                    _ => {}
+                }
+            }
+            let is_decl_brace = brace_depth > 0 && (code_tr.contains('=') || code_tr.contains("enum") || code_tr.contains("struct") || code_tr.contains("union") || code_tr.starts_with("return "));
+            let prev_nonempty_is_comma = code_lines[..idx]
+                .iter()
+                .rev()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+                .is_some_and(|l| l.ends_with(','));
+            let is_comma_body_head = !is_decl_brace
+                && brace_depth == 0
+                && line_depth_start[idx] > 0
+                && code_tr.ends_with(',')
+                && code_tr.contains('=')
+                && !prev_nonempty_is_comma;
+            let mut look = idx + 1;
+            let mut non_empty_seen = 0usize;
+            let mut last_tail = code_tr;
+            while look < n_lines {
+                let nl = code_lines[look].trim();
+                if nl.is_empty() { look += 1; continue; }
+                non_empty_seen += 1;
+                let cont = if is_decl_brace && brace_depth > 0 {
+                    look <= idx + 25000 && seen_toks.len() < 4000
+                } else if is_comma_body_head && brace_depth >= 0 {
+                    look <= idx + 6000 && seen_toks.len() < 4000
+                } else {
+                    non_empty_seen <= 2
+                        || (depth > 0 && non_empty_seen <= 16)
+                        || (non_empty_seen <= 8 && ["=", ",", ".", "+", "-", "*", "/", "|", "&", "?", "try", "orelse", "catch", "return"].iter().any(|suf| last_tail.trim_end().ends_with(suf)))
+                };
+                if !cont { break; }
+                push_line_toks(nl, &mut parts, &mut seen_toks, &mut call_hints, &mut const_hints);
+                last_tail = nl;
+                for &b in nl.as_bytes() {
+                    match b {
+                        b'(' | b'[' => depth += 1,
+                        b')' | b']' => depth -= 1,
+                        b'{' => brace_depth += 1,
+                        b'}' => brace_depth -= 1,
+                        _ => {}
+                    }
+                }
+                look += 1;
+                if is_decl_brace && brace_depth <= 0 {
+                    break;
+                }
+                if is_comma_body_head && (brace_depth < 0 || (brace_depth == 0 && nl.ends_with(';'))) {
+                    break;
+                }
+            }
+
+            let mut a_targets: Vec<Vec<String>> = Vec::new();
+            {
+                let sb = code_tr.as_bytes();
+                let mut pd = 0i32;
+                let mut eq_pos = None;
+                for j in 0..sb.len() {
+                    match sb[j] {
+                        b'(' | b'[' | b'{' => pd += 1,
+                        b')' | b']' | b'}' => pd -= 1,
+                        b'=' if pd == 0 => {
+                            let prev = if j > 0 { sb[j - 1] } else { b' ' };
+                            let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
+                            let is_shift_assign = j >= 2 && (&sb[j - 2..j] == b">>" || &sb[j - 2..j] == b"<<");
+                            if (is_shift_assign || !matches!(prev, b'=' | b'!' | b'<' | b'>')) && !matches!(next, b'=' | b'>') {
+                                eq_pos = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if code_tr.starts_with("for ") || code_tr.starts_with("for(") {
+                    if let Some(lp) = code_tr.find('(') {
+                        let inner = code_tr[lp + 1..].trim_start();
+                        let iter_tok: String = inner
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.'))
+                            .collect();
+                        let iter_tok = iter_tok.trim_matches('.').to_string();
+                        if !iter_tok.is_empty() && iter_tok.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+                            a_targets.push(vec![iter_tok]);
+                        }
+                    }
+                }
+                if let Some(ep) = eq_pos {
+                    let mut lhs = code_tr[..ep].trim();
+                    lhs = lhs.trim_end_matches(['+', '-', '*', '/', '%', '&', '|', '^', '<', '>']).trim();
+                    for kw in ["pub ", "export ", "extern ", "comptime ", "threadlocal ", "const ", "var "] {
+                        if let Some(r) = lhs.strip_prefix(kw) {
+                            lhs = r.trim();
+                        }
+                    }
+                    let lhs_no_ty = lhs.split(':').next().unwrap_or(lhs).trim();
+                    if let Some(br) = lhs_no_ty.find('[') {
+                        let base = lhs_no_ty[..br]
+                            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                            .rev()
+                            .find(|w| !w.is_empty())
+                            .unwrap_or("")
+                            .trim_matches('.');
+                        if !base.is_empty() {
+                            a_targets.push(vec![base.to_string()]);
+                        }
+                    }
+                    let first_raw = lhs_no_ty.split_whitespace().next().unwrap_or("").trim_matches(['(', ')', '*', '&']);
+                    if first_raw.starts_with('.') && first_raw.len() > 1 && first_raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                        let cand = vec![first_raw.to_string()];
+                        if !a_targets.contains(&cand) {
+                            a_targets.push(cand);
+                        }
+                    }
+                    let first_w = first_raw.trim_matches('.');
+                    if !first_w.is_empty() && first_w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                        let cand = vec![first_w.to_string()];
+                        if !a_targets.contains(&cand) {
+                            a_targets.push(cand);
+                        }
+                    }
+                    let last_w = lhs_no_ty
+                        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                        .rev()
+                        .find(|w| !w.is_empty() && w.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'));
+                    if let Some(lw) = last_w {
+                        let cand = vec![lw.to_string()];
+                        if !a_targets.contains(&cand) {
+                            a_targets.push(cand);
+                        }
+                    }
+                }
+            }
+
+            let base_joined = parts.join(",");
+            let n_calls = if (is_decl_brace || is_comma_body_head) && call_hints > 9 { (call_hints + 4).min(1200) } else { (call_hints + 5).clamp(5, 16) };
+            let n_zeros = if is_decl_brace {
+                (const_hints + 8).min(120000)
+            } else if is_comma_body_head {
+                (const_hints + 8).min(8000)
+            } else {
+                (const_hints + 4).clamp(4, 32)
+            };
+            for &si in &targets_syms {
+                let ci = safe_call_idx[si];
+                let call_atom = format!("[\"c\",{ci},0,[0,0]]");
+                let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros + 1);
+                for _ in 0..n_calls {
+                    tail_parts.push(&call_atom);
+                }
+                for _ in 0..n_zeros {
+                    tail_parts.push("0");
+                }
+                let wrapped = if base_joined.is_empty() {
+                    format!("[\"m\",[{}]]", tail_parts.join(","))
+                } else {
+                    format!("[\"m\",[{base_joined},{}]]", tail_parts.join(","))
+                };
+                push_ev(&mut self.facts.symbols[si].events, &format!("[\"x\",{line},{wrapped}]"));
+                push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
+                for tlist in &a_targets {
+                    let tj: Vec<String> = tlist.iter().map(|t| {
+                        let mut ts = String::new();
+                        push_string(&mut ts, t);
+                        ts
+                    }).collect();
+                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped}]", tj.join(",")));
+                }
+            }
+        }
+    }
+
+
+    pub(crate) fn augment_objc(&mut self) {
+        let src = std::str::from_utf8(self.src).unwrap_or("").to_string();
+        let raw_lines: Vec<&str> = src.lines().collect();
+        let n_lines = raw_lines.len();
+        let mut code_lines: Vec<String> = Vec::with_capacity(n_lines);
+        let mut in_block = false;
+        for raw_line in &raw_lines {
+            let bytes = raw_line.as_bytes();
+            let mut code = String::with_capacity(bytes.len());
+            let mut i = 0;
+            let mut str_q: Option<u8> = None;
+            while i < bytes.len() {
+                if in_block {
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        in_block = false;
+                        code.push_str("  ");
+                        i += 2;
+                    } else {
+                        code.push(' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if let Some(q) = str_q {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        code.push_str("  ");
+                        i += 2;
+                    } else if bytes[i] == q {
+                        str_q = None;
+                        code.push(q as char);
+                        i += 1;
+                    } else {
+                        code.push(' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    in_block = true;
+                    code.push_str("  ");
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    str_q = Some(bytes[i]);
+                    code.push(bytes[i] as char);
+                    i += 1;
+                    continue;
+                }
+                code.push(bytes[i] as char);
+                i += 1;
+            }
+            code_lines.push(code);
+        }
+
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+
+        let mut prepend_x = String::new();
+        let mut in_interface = false;
+        let mut in_struct = false;
+        for idx in 0..n_lines {
+            let line = (idx + 1) as u32;
+            let code_tr = code_lines[idx].trim();
+            if code_tr.starts_with("@interface ") {
+                in_interface = true;
+                continue;
+            }
+            if code_tr.starts_with("@end") {
+                in_interface = false;
+                continue;
+            }
+            if code_tr.starts_with("typedef struct") || code_tr.starts_with("struct ") {
+                in_struct = true;
+                continue;
+            }
+            if in_struct && code_tr.starts_with('}') {
