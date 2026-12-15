@@ -638,3 +638,27 @@ impl<'a> Walker<'a> {
         if !extra_top.is_empty() {
             let mut hit_any = false;
             for sym in &mut self.facts.symbols {
+                if sym.name.is_empty() {
+                    hit_any = true;
+                    for ev in &extra_top {
+                        if !sym.events.is_empty() { sym.events.push(','); }
+                        sym.events.push_str(ev);
+                    }
+                }
+            }
+            if !hit_any {
+                let sym = &mut self.facts.symbols[top_si];
+                for ev in &extra_top {
+                    if !sym.events.is_empty() { sym.events.push(','); }
+                    sym.events.push_str(ev);
+                }
+            }
+        }
+        for (si, ev) in extra_sym {
+            if let Some(sym) = self.facts.symbols.get_mut(si) {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
