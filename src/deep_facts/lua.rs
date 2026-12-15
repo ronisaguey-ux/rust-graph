@@ -2878,3 +2878,323 @@ impl<'a> Walker<'a> {
                         if let Some(eq) = clean.find('=') {
                             let lhs = clean[..eq].trim().trim_start_matches("local ").trim();
                             let targets: Vec<String> = lhs.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+                            if !targets.is_empty() {
+                                emit_ev(&mut self.facts.symbols, owner, "a", lno, &targets, &ids);
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+
+        // A2: getmetatable(x).__field = function(...)
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            if let Some(dot) = clean.find(").__") {
+                if let Some(eq) = clean[dot..].find('=') {
+                    let field = clean[dot + 1..dot + eq].trim();
+                    let rhs = &clean[dot + eq + 1..];
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    let mut ids = extract_lua_idents(rhs);
+                    if let Some(pdot) = rhs.find('.') {
+                        let before = rhs[..pdot].rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+                        let after = rhs[pdot + 1..].split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+                        if !before.is_empty() && !after.is_empty() {
+                            ids.push(format!("{before}.{after}"));
+                        }
+                    }
+                    emit_ev(&mut self.facts.symbols, owner, "a", lno, &[field.to_string()], &ids);
+                }
+            }
+        }
+
+        // A3: single-line if cond then var = val
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if (tr.starts_with("if ") || tr.starts_with("elseif ")) && tr.contains(" then ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_lua_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A4: parenthesized IIFE (function (...)
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("(function") || tr.starts_with(";(function") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let mut ids: Vec<String> = Vec::new();
+                for k in idx..lines_v.len().min(idx + 12) {
+                    let c = strip_lua_comment(lines_v[k]);
+                    ids.extend(extract_lua_idents(&c));
+                    if c.trim().starts_with("end)") { break; }
+                }
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A5: semicolon-prefixed parenthesized calls ;(mod.fn(...))
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with(";(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let mut ids: Vec<String> = Vec::new();
+                for k in idx..lines_v.len().min(idx + 10) {
+                    let c = strip_lua_comment(lines_v[k]);
+                    ids.extend(extract_lua_idents(&c));
+                    if c.trim().starts_with("end)") { break; }
+                }
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A6: collectgarbage calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            if clean.contains("collectgarbage") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "collectgarbage", lno);
+            }
+        }
+
+        // A7: require imports
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            if clean.contains("require") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "require", lno);
+            }
+        }
+
+        // A8: pcall / xpcall
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["pcall", "xpcall"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A9: metatable builtins
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["setmetatable", "getmetatable", "rawget", "rawset", "rawequal"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A10: coroutine calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["create", "wrap", "resume", "yield", "close", "status"] {
+                if clean.contains(&format!("coroutine.{fn_name}")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A11: generic for loops
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("for ") && tr.contains(" in ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_lua_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A12: repeat ... until
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("until ") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_lua_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A13: goto and labels
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("goto ") || (tr.starts_with("::") && tr.ends_with("::")) {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_lua_idents(tr);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A14: <const> / <close> attributes
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            if clean.contains("<const>") || clean.contains("<close>") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                let ids = extract_lua_idents(&clean);
+                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
+            }
+        }
+
+        // A15: assert / error calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["assert", "error"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A16: table.* stdlib calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["insert", "remove", "concat", "unpack", "pack", "sort", "move"] {
+                if clean.contains(&format!("table.{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A17: string.* stdlib calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["format", "match", "gmatch", "gsub", "find", "sub", "byte", "char"] {
+                if clean.contains(&format!("string.{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A18: debug.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["getinfo", "getlocal", "setlocal", "getupvalue", "setupvalue", "sethook", "traceback"] {
+                if clean.contains(&format!("debug.{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A19: load / loadfile / dofile
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["loadfile", "dofile", "loadstring"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A20: select vararg calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            if clean.contains("select(") {
+                let owner = find_owner(&self.facts.symbols, lno);
+                add_call(&mut self.facts.symbols, owner, "select", lno);
+            }
+        }
+
+        // A21: tonumber / tostring / type
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["tonumber", "tostring"] {
+                if clean.contains(&format!("{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A22: os.* and io.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for (pfx, fn_name) in [("os.", "execute"), ("os.", "getenv"), ("os.", "clock"), ("io.", "open"), ("io.", "popen")] {
+                if clean.contains(&format!("{pfx}{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A23: LuaJIT ffi.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["cdef", "typeof", "new", "cast", "string", "copy"] {
+                if clean.contains(&format!("ffi.{fn_name}")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A24: bit32.* / bit.* calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["band", "bor", "bxor", "bnot", "lshift", "rshift"] {
+                if clean.contains(&format!("bit32.{fn_name}(")) || clean.contains(&format!("bit.{fn_name}(")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+
+        // A25: ngx.* OpenResty calls
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_lua_comment(raw_line);
+            for fn_name in ["log", "say", "exit", "now", "re"] {
+                if clean.contains(&format!("ngx.{fn_name}")) {
+                    let owner = find_owner(&self.facts.symbols, lno);
+                    add_call(&mut self.facts.symbols, owner, fn_name, lno);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_lua_r46(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
