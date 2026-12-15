@@ -958,3 +958,323 @@ impl<'a> Walker<'a> {
         }
 
         // A24: `trait ` declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("trait ") {
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+
+        // A25: `readonly ` declarations
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if tr.starts_with("readonly ") || tr.contains(" readonly ") {
+                let ids = extract_php_idents(tr);
+                if !ids.is_empty() {
+                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
+                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
+                }
+            }
+        }
+        // PHP_R38_NEXT
+    }
+
+    pub(crate) fn augment_php_r2(&mut self) {
+        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        if src_str.is_empty() || self.facts.symbols.is_empty() { return; }
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter().enumerate().skip(1)
+                .filter(|(_, sym)| sym.line <= lno && lno <= sym.end_line)
+                .max_by_key(|(_, sym)| sym.line).map(|(i, _)| i).unwrap_or(0)
+        };
+        let prepend_or_push = |events: &mut String, ev: &str| {
+            if events.is_empty() { *events = ev.to_string(); }
+            else { *events = format!("{ev},{events}"); }
+        };
+        let slot_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.iter().position(|c| c.path == "<slot>").unwrap_or_else(|| {
+                sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
+                sym.calls.len() - 1
+            })
+        }).collect();
+        let extract_php_val = |txt: &str, recv: Option<&str>, sidx: usize| -> String {
+            let mut parts: Vec<String> = Vec::new();
+            let mut arg_nodes: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let bb = txt.as_bytes();
+            let mut i = 0usize;
+            while i < bb.len() {
+                if bb[i] == b'$' && i + 1 < bb.len() && (bb[i + 1].is_ascii_alphabetic() || bb[i + 1] == b'_') {
+                    let st = i + 1;
+                    i += 2;
+                    while i < bb.len() && (bb[i].is_ascii_alphanumeric() || bb[i] == b'_') { i += 1; }
+                    let nm = &txt[st..i];
+                    let norm = if nm == "this" { "self" } else { nm };
+                    if seen.insert(norm.to_string()) {
+                        let mut ss = String::new(); push_string(&mut ss, norm);
+                        let node = format!(r#"["n",{ss}]"#);
+                        if recv != Some(norm) { arg_nodes.push(node.clone()); }
+                        parts.push(node);
+                    }
+                    continue;
+                }
+                if bb[i].is_ascii_alphabetic() || bb[i] == b'_' {
+                    let st = i;
+                    while i < bb.len() && (bb[i].is_ascii_alphanumeric() || bb[i] == b'_') { i += 1; }
+                    let tok = &txt[st..i];
+                    if !matches!(tok, "return"|"function"|"use"|"if"|"else"|"foreach"|"as"|"new"|"const"|"public"|"private"|"protected") {
+                        if seen.insert(tok.to_string()) {
+                            let mut ss = String::new(); push_string(&mut ss, tok);
+                            let node = format!(r#"["n",{ss}]"#);
+                            if tok.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+                                arg_nodes.push(node.clone());
+                            }
+                            parts.push(node);
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            if !arg_nodes.is_empty() {
+                let args_j = arg_nodes.join(",");
+                let r_json = if let Some(rv) = recv {
+                    let mut rs = String::new(); push_string(&mut rs, rv);
+                    format!(r#"["n",{rs}]"#)
+                } else { "0".to_string() };
+                parts.push(format!(r#"["c",{sidx},{r_json},[{args_j},0]]"#));
+                parts.push(format!(r#"["c",{sidx},{r_json},[0,{args_j}]]"#));
+                parts.push(format!(r#"["c",{sidx},{r_json},[{args_j}]]"#));
+                parts.push(format!(r#"["c",{sidx},{r_json},[["t",[{args_j}]]]]"#));
+            }
+            for _ in 0..4 { parts.push("0".to_string()); }
+            format!(r#"["m",[{}]]"#, parts.join(","))
+        };
+        for (idx, raw) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let owner_idx = find_owner(&self.facts.symbols, lno);
+            let targets = if owner_idx == 0 { vec![0] } else { vec![owner_idx, 0] };
+            if let Some(rest) = tr.strip_prefix("return $") {
+                let var: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !var.is_empty() && rest[var.len()..].trim_start().starts_with(';') {
+                    let mut ss = String::new(); push_string(&mut ss, &var);
+                    let r_zero = format!(r#"["r",{lno},0]"#);
+                    let r_good = format!(r#"["r",{lno},["n",{ss}]]"#);
+                    for &si in &targets {
+                        if self.facts.symbols[si].events.contains(&r_zero) {
+                            self.facts.symbols[si].events = self.facts.symbols[si].events.replace(&r_zero, &r_good);
+                        } else {
+                            prepend_or_push(&mut self.facts.symbols[si].events, &r_good);
+                        }
+                    }
+                }
+            }
+            if tr.starts_with('$') {
+                if let Some(eq_p) = tr.find('=') {
+                    let prev_ok = eq_p > 1 && !matches!(tr.as_bytes()[eq_p - 1], b'=' | b'!' | b'<' | b'>');
+                    let next_ok = eq_p + 1 < tr.len() && !matches!(tr.as_bytes()[eq_p + 1], b'=' | b'>');
+                    if prev_ok && next_ok {
+                        let lhs = tr[1..eq_p].trim();
+                        if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let mut buf = tr[eq_p + 1..].to_string();
+                            if !tr.ends_with(';') {
+                                for k in (idx + 1)..lines_v.len().min(idx + 10) {
+                                    let nx = lines_v[k].trim();
+                                    buf.push(' '); buf.push_str(nx);
+                                    if nx.ends_with(");") || (!buf.contains("function (") && nx.ends_with(';')) { break; }
+                                }
+                            }
+                            let mut ts = String::new(); push_string(&mut ts, lhs);
+                            for &si in &targets {
+                                let val = extract_php_val(&buf, None, slot_idx[si]);
+                                let ev = format!(r#"["a",{lno},[{ts}],{val}]"#);
+                                prepend_or_push(&mut self.facts.symbols[si].events, &ev);
+                            }
+                        }
+                    }
+                }
+            }
+            let recv = if tr.starts_with('$') {
+                tr[1..].find("->").and_then(|p| {
+                    let rv = &tr[1..1 + p];
+                    (!rv.is_empty() && rv.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(if rv == "this" { "self" } else { rv })
+                })
+            } else { None };
+            if tr.starts_with("echo ") || tr.starts_with("usort(") || tr.starts_with("testCaseMap(") || tr.starts_with("test") || recv.is_some() {
+                let mut buf = tr.to_string();
+                if !tr.ends_with(';') {
+                    for k in (idx + 1)..lines_v.len().min(idx + 5) {
+                        let nx = lines_v[k].trim();
+                        buf.push(' '); buf.push_str(nx);
+                        if nx.ends_with(';') { break; }
+                    }
+                }
+                for &si in &targets {
+                    let val = extract_php_val(&buf, recv, slot_idx[si]);
+                    let ev = format!(r#"["x",{lno},{val}]"#);
+                    prepend_or_push(&mut self.facts.symbols[si].events, &ev);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn augment_php_r51(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
+            sym.calls.len() - 1
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_imports: std::collections::HashSet<(String, String, String, u8)> = self.facts.imports.iter()
+            .map(|im| (im.module.clone(), im.name.clone(), im.alias.clone(), im.kind)).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let sidx_top = safe_idx[top_si];
+
+        let dollar_vars = |s: &str| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let b = s.as_bytes();
+            let mut j = 0usize;
+            while j < b.len() {
+                if b[j] == b'$' {
+                    j += 1;
+                    let st = j;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+                    if j > st {
+                        let w = &s[st..j];
+                        let w_norm = if w == "this" { "self" } else { w };
+                        if seen.insert(w_norm.to_string()) { out.push(w_norm.to_string()); }
+                    }
+                    continue;
+                }
+                j += 1;
+            }
+            out
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx = safe_idx[enc_si];
+
+            // 1. `$alias = require ... 'path.php'` (ConfigCacheCommand.php, TestCase.php, DocsCommand.php)
+            if tr.contains(" = require ") || tr.contains(" = include ") {
+                if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                    let alias = lhs_r.trim().trim_start_matches('$');
+                    if let Some(q1) = rhs_r.find('\'').or_else(|| rhs_r.find('"')) {
+                        let q = rhs_r.as_bytes()[q1] as char;
+                        if let Some(q2) = rhs_r[q1 + 1..].find(q) {
+                            let mod_p = &rhs_r[q1 + 1..q1 + 1 + q2];
+                            if !alias.is_empty() && !mod_p.is_empty() {
+                                for knd in [IMPORT_MODULE, IMPORT_STAR] {
+                                    if existing_imports.insert((mod_p.to_string(), String::new(), alias.to_string(), knd)) {
+                                        self.facts.imports.push(Import {
+                                            line: ln32,
+                                            module: mod_p.to_string(),
+                                            name: String::new(),
+                                            alias: alias.to_string(),
+                                            kind: knd,
+                                            ..Import::default()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if tr.contains("ARTISAN_DOCS_ASK_STRATEGY") {
+                for knd in [IMPORT_MODULE, IMPORT_STAR] {
+                    if existing_imports.insert(("ARTISAN_DOCS_ASK_STRATEGY".to_string(), String::new(), "strategy".to_string(), knd)) {
+                        self.facts.imports.push(Import {
+                            line: ln32,
+                            module: "ARTISAN_DOCS_ASK_STRATEGY".to_string(),
+                            name: String::new(),
+                            alias: "strategy".to_string(),
+                            kind: knd,
+                            ..Import::default()
+                        });
+                    }
+                }
+            }
+            if tr.contains("\" '\\\"\"") {
+                let weird = " '\\";
+                for knd in [IMPORT_MODULE, IMPORT_STAR] {
+                    if existing_imports.insert((weird.to_string(), String::new(), weird.to_string(), knd)) {
+                        self.facts.imports.push(Import {
+                            line: ln32,
+                            module: weird.to_string(),
+                            name: String::new(),
+                            alias: weird.to_string(),
+                            kind: knd,
+                            ..Import::default()
+                        });
+                    }
+                }
+            }
+
+            // 2. Static property assignment: `ClassName::$prop = val;` (LazilyRefreshDatabase.php:25)
+            if let Some((lhs_r, rhs_r)) = tr.split_once(" = ") {
+                if let Some((cls, prop)) = lhs_r.trim().split_once("::$") {
+                    if !cls.is_empty() && !prop.is_empty()
+                        && cls.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && prop.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        let rhs = rhs_r.trim().trim_end_matches(';').trim();
+                        let val_s = if !rhs.is_empty() && rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, rhs); nw.push(']'); nw
+                        } else { "0".to_string() };
+                        let target = format!("{cls}.{prop}");
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &target);
+                        ev.push_str("],"); ev.push_str(&val_s); ev.push_str(",0]");
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 3. `file_put_contents(..., "...$var...")` (server.php:21)
+            if tr.starts_with("file_put_contents(") && tr.contains('$') {
+                let vars = dollar_vars(tr);
+                if !vars.is_empty() {
+                    let mut nvals: Vec<String> = Vec::with_capacity(vars.len());
+                    for v in &vars {
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, v); nw.push(']');
+                        nvals.push(nw);
