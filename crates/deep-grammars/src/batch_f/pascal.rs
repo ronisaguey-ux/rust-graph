@@ -101,6 +101,17 @@ rust_graph_deep::grammar! { PASCAL {
         KW_SHR = "shr",
         KW_TRUE = "true",
         KW_FALSE = "false",
+        KW_CLASS = "class",
+        KW_PROPERTY = "property",
+        KW_PRIVATE = "private",
+        KW_PROTECTED = "protected",
+        KW_PUBLIC = "public",
+        KW_PUBLISHED = "published",
+        KW_AUTOMATED = "automated",
+        KW_STRICT = "strict",
+        KW_OPERATOR = "operator",
+        KW_CONSTRUCTOR = "constructor",
+        KW_DESTRUCTOR = "destructor",
     }
 
     file: _item*,
@@ -138,17 +149,47 @@ rust_graph_deep::grammar! { PASCAL {
 
     _type:
         "record" field_list "end"
+        | class_type
+        | interface_type
         | array_type
         | enumeration_type
         | "set" "of" _type
         | "^" _type
         | _name,
 
+    // Object Pascal class types: a declaration with a member body, a class
+    // reference (class of T) or a forward class. The body is optional so a
+    // forward declaration does not leave a MISSING end behind.
+    class_type:
+        "class" "of" _type
+        | "class" [class_parents] [class_body "end"],
+    interface_type: "interface" [class_parents] [class_body "end"],
+    class_parents: "(" _name ("," _name)* ")",
+    class_body: class_member*,
+    class_member:
+        class_visibility
+        | class_operator
+        | routine_declaration
+        | property_declaration
+        | const_section
+        | type_section
+        | var_section
+        | class_field
+        | class_directive,
+    class_visibility: ["strict"] ("private" | "protected" | "public" | "published" | "automated"),
+    class_operator: "class" ("operator" | "procedure" | "function") _name [parameters] [":" _type] ";",
+    class_field: identifier_list ":" _type ["=" _expression] ";",
+    property_declaration: "property" _name [":" _type] property_specifier* ";",
+    property_specifier: _name [_expression] | property_parameters,
+    property_parameters: "[" [_parameter %? ";"] "]",
+    // virtual;, override;, overload;, cdecl; and the other method directives.
+    class_directive: _name ";",
+
     field_list: (identifier_list ":" _type ";")*,
     parameters: "(" [_parameter %? ";"] ")",
     _parameter: [("const" | "var" | "out")] identifier_list ":" _type,
     routine_declaration:
-        ("procedure" | "function")
+        ("procedure" | "function" | "constructor" | "destructor")
         _name
         [parameters]
         [":" _type]
@@ -199,7 +240,7 @@ rust_graph_deep::grammar! { PASCAL {
     },
 
     _argument: _expression | _name ":" _expression,
-    array_type: "array" array_indices "of" _type,
+    array_type: "array" [array_indices] "of" _type,
     array_indices: "[" _expression (".." _expression)? ("," _expression (".." _expression)?)* "]",
     enumeration_type: "(" _name ("," _name)* ")",
     index_expression: "[" _expression ("," _expression)* "]",
@@ -358,6 +399,17 @@ fn keyword(text: &[u8]) -> Kind {
         b"SHR" => KW_SHR,
         b"TRUE" => KW_TRUE,
         b"FALSE" => KW_FALSE,
+        b"CLASS" => KW_CLASS,
+        b"PROPERTY" => KW_PROPERTY,
+        b"PRIVATE" => KW_PRIVATE,
+        b"PROTECTED" => KW_PROTECTED,
+        b"PUBLIC" => KW_PUBLIC,
+        b"PUBLISHED" => KW_PUBLISHED,
+        b"AUTOMATED" => KW_AUTOMATED,
+        b"STRICT" => KW_STRICT,
+        b"OPERATOR" => KW_OPERATOR,
+        b"CONSTRUCTOR" => KW_CONSTRUCTOR,
+        b"DESTRUCTOR" => KW_DESTRUCTOR,
         _ => IDENT,
     }
 }
@@ -439,5 +491,26 @@ mod tests {
             .filter(|kind| *kind != "whitespace")
             .collect();
         assert_eq!(kinds, ["begin", "identifier", ":=", "string", ";", "end"]);
+    }
+
+    /// `array of T` is an open array (a parameter type, and a dynamic array
+    /// variable) and carries no index list: the indices are optional, not
+    /// required, and demanding them put a MISSING node before every `of`.
+    #[test]
+    fn open_array_type_has_no_missing_indices() {
+        let src = b"procedure p(a: array of integer); begin end;\nvar y: array of string;";
+        let result = harness::parse(&PASCAL, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
+    }
+
+    /// Object Pascal declares types as `class`/`interface` bodies: fields,
+    /// method headers with directives, properties, constructors, and the
+    /// `class of T` reference. Without a body rule every one of them fell into
+    /// `_type = _name` and cascaded to the end of the file.
+    #[test]
+    fn class_and_interface_type_bodies_parse() {
+        let src = b"type\n  IFoo = interface\n    procedure Bar;\n  end;\n  TFoo = class(TObject)\n  private\n    FX: Integer;\n  public\n    procedure Bar; virtual;\n    property X: Integer read FX write FX;\n    constructor Create;\n  end;\n  TForward = class;\n  TRef = class of TFoo;";
+        let result = harness::parse(&PASCAL, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
     }
 }
