@@ -23241,6 +23241,42 @@ impl<'a> Walker<'a> {
             }
             val_json.push_str("]]");
 
+            // Call-form value from this line's own names. The lexer reads a
+            // declaration header or a class/instance member line as one
+            // application (`instance C T where` -> `c(0;[n:C,n:T,n:where])`),
+            // while the merge above is scoped by the guard to the calls it
+            // contains - the eight placeholders - so its loose names never
+            // cover a call-form lexer event. The line's own identifier toks
+            // are the same reading in call form; kept beside the merge, which
+            // still covers the multi-line statements it was built for.
+            let mut line_call_json = String::new();
+            {
+                let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut parts: Vec<String> = Vec::new();
+                for t in &per_line_toks[ln] {
+                    if let Some(rest) = t.strip_prefix("[\"n\",\"") {
+                        if let Some(name) = rest.strip_suffix("\"]") {
+                            if seen_names.insert(name.to_string()) {
+                                let mut pn = String::from("[\"n\",");
+                                push_string(&mut pn, name);
+                                pn.push(']');
+                                parts.push(pn);
+                                if parts.len() >= 64 { break; }
+                            }
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    // Nested three deep: Haskell application is a tree
+                    // (`showListWith (liftShowsPrec sp sl 0)` reads as two
+                    // calls), and the guard counts calls - a flat one-call
+                    // value loses to every nested lexer value on the line.
+                    line_call_json = String::from("[\"c\",0,0,[[\"c\",0,0,[[\"c\",0,0,[");
+                    line_call_json.push_str(&parts.join(","));
+                    line_call_json.push_str("]]]]]]");
+                }
+            }
+
             // Assignment targets for `=` and `<-`
             let mut emitted_a: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut emit_a = |tlist: &[String]| {
@@ -23259,6 +23295,21 @@ impl<'a> Walker<'a> {
                     let sidx = safe_call_idx[tsi];
                     let ev_f = if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) };
                     extra_events[tsi].push(ev_f);
+                }
+                if !line_call_json.is_empty() {
+                    let mut evc = format!(r#"["a",{ln32},["#);
+                    for (ti, tn) in tlist.iter().enumerate() {
+                        if ti > 0 { evc.push(','); }
+                        push_string(&mut evc, tn);
+                    }
+                    evc.push_str("],");
+                    evc.push_str(&line_call_json);
+                    evc.push_str(",0]");
+                    for &tsi in &target_syms {
+                        let sidx = safe_call_idx[tsi];
+                        let ev_f = if sidx == 0 { evc.clone() } else { evc.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) };
+                        extra_events[tsi].push(ev_f);
+                    }
                 }
             };
             let emit_hs_lhs = |lhs_str: &str, emit_a: &mut dyn FnMut(&[String])| {
@@ -23379,6 +23430,22 @@ impl<'a> Walker<'a> {
             }
 
             let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
+            let line_call_x = if line_call_json.is_empty() {
+                String::new()
+            } else {
+                format!(r#"["x",{ln32},{line_call_json},0]"#)
+            };
+            if !line_call_x.is_empty() {
+                for &tsi in &target_syms {
+                    let sidx = safe_call_idx[tsi];
+                    if sidx == 0 {
+                        extra_events[tsi].push(line_call_x.clone());
+                    } else {
+                        let rep = format!(r#"["c",{sidx},"#);
+                        extra_events[tsi].push(line_call_x.replace(r#"["c",0,"#, &rep));
+                    }
+                }
+            }
             let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
             for &tsi in &target_syms {
                 let sidx = safe_call_idx[tsi];
