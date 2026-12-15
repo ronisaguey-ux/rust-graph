@@ -132,7 +132,11 @@ rust_graph_deep::grammar! { FSHARP {
     let_binding: "let" ["rec"] ["mutable"] binding_pattern "=" let_body,
     binding_pattern: IDENT _argument_pattern*,
     _argument_pattern: IDENT | UNDERSCORE | parenthesized_pattern,
-    parenthesized_pattern: "(" [_argument_pattern %? ","] ")",
+    /// `(table: int)`, `(rows: int[])`, `(x: ILType option)`: a typed
+    /// parameter is the parameter and its type, and the type is read by
+    /// `_type` below rather than left to recover.
+    parenthesized_pattern: "(" [_pattern_with_type %? ","] ")",
+    _pattern_with_type: _argument_pattern [":" _type],
 
     let_body: _expression [NEWLINE] | NEWLINE block,
     block: INDENT _line* DEDENT,
@@ -157,7 +161,24 @@ rust_graph_deep::grammar! { FSHARP {
     union_case: IDENT ["of" _type],
     abbreviation: _type NEWLINE,
 
-    _type: qualified_name | "int" | "float" | "string" | "bool" | "unit",
+    /// A type is a sequence of type words: `int`, `ILType`, `PublicKey
+    /// option`, `int[]`, `Map<string, int>`, `int * string`, `int -> unit`.
+    /// The corpus writes all of them in parameters and record fields, and a
+    /// single word left the rest to recovery.
+    _type: _type_item+,
+    _type_item:
+        qualified_name
+        | "int" | "float" | "string" | "bool" | "unit"
+        | array_type
+        | generic_type
+        | parenthesized_type
+        | function_type
+        | tuple_type,
+    array_type: "[" "]",
+    generic_type: "<" _type ("," _type)* ">",
+    parenthesized_type: "(" _type ")",
+    function_type: "->" _type,
+    tuple_type: "*" _type,
 
     /// A `match` expression ends with the newline of its last clause, so the
     /// statement's own line break is optional here.
@@ -385,6 +406,10 @@ mod tests {
         (
             "Types.fs",
             &["module_declaration", "type_declaration", "type_declaration", "type_declaration", "let_binding"],
+        ),
+        (
+            "Params.fs",
+            &["module_declaration", "let_binding", "let_binding", "let_binding"],
         ),
         (
             "Pipeline.fs",
