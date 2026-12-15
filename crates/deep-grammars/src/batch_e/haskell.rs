@@ -151,7 +151,7 @@ rust_graph_deep::grammar! { HASKELL {
     module_name: QUALIFIED | CONID,
     declaration_name: _name | CONID,
     export_list: "(" (export_item %? ",") ")",
-    export_item: declaration_name [export_constructors] | "module" module_name,
+    export_item: declaration_name [export_constructors] | "module" module_name | qualified_operator | "not",
     export_constructors: "(" (".." | exported_names) ")",
     exported_names: declaration_name ("," declaration_name)* [","],
 
@@ -174,9 +174,9 @@ rust_graph_deep::grammar! { HASKELL {
     import_declaration: "import" ["qualified"] module_name ["as" module_name] [import_tail] [NEWLINE],
     import_tail: "hiding" import_list | import_list,
     import_list: "(" (import_item %? ",") ")",
-    import_item: _name | qualified_operator | "type" _name,
+    import_item: _name | qualified_operator | "type" _name | CONID [export_constructors] | "not",
     qualified_operator: "(" operator_name ")",
-    operator_name: OP | CONID | ":" | "::" | ".." | "!" | "+" | "-" | "*" | "/" | "<" | ">" | "==" | "$",
+    operator_name: OP | CONID | ":" | "::" | ".." | "!" | "+" | "-" | "*" | "/" | "<" | ">" | "==" | "$" | ">>" | "<<" | "&&" | "||" | "++" | "<>" | "/=" | "<=" | ">=" | "->" | "<-" | "=>" | "." | "=" | "|" | "@" | "~" | "\\" | "%" | "&" | "^",
 
     data_declaration: "data" declaration_name type_variables [data_constructors] [gadt_body] data_tail,
     gadt_body: "where" NEWLINE gadt_block,
@@ -239,7 +239,7 @@ rust_graph_deep::grammar! { HASKELL {
 
     _expression: precedence _operand {
         dollar: right "$" => application_expression,
-        annotation: left "::" _type => type_annotation,
+        annotation: postfix "::" _type => type_annotation,
         disjunction: left "||" => binary_expression,
         conjunction: left "&&" => binary_expression,
         compare: left "==" | "/=" | "<" | ">" | "<=" | ">=" => binary_expression,
@@ -592,5 +592,45 @@ fn known_operator(text: &[u8]) -> Kind {
         b"%" => PERCENT,
         b"&" => AMP,
         _ => OP,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deep::syntax::ERROR;
+    use crate::deep::{Budget, Workspace};
+
+    fn parse(src: &[u8]) -> Workspace {
+        let mut workspace = Workspace::default();
+        workspace
+            .parse(src, &HASKELL, &Budget::default())
+            .unwrap_or_else(|_| panic!("haskell: input too large"));
+        workspace
+    }
+
+    fn errors(workspace: &Workspace) -> usize {
+        workspace.tree.nodes.iter().filter(|node| node.kind == ERROR).count()
+    }
+
+    /// Import and export items are not only names: an operator in parentheses
+    /// (`(&&)`, `(<>)`), a reserved word (`not`) and a constructor with its
+    /// constructors (`Dual (..)`) are items too, and the base/pandoc modules
+    /// export and import them on nearly every file.
+    #[test]
+    fn haskell_import_and_export_items_take_operators_keywords_and_constructors() {
+        let src = b"module A\n  ( Foldable1(..)\n  , (&&)\n  , not\n  ) where\n\nimport Data.Semigroup (Dual (..), (<>), not)\nimport Data.List (foldl')\n";
+        let workspace = parse(src);
+        assert_eq!(errors(&workspace), 0);
+    }
+
+    /// `e :: T` is an annotation in an expression, and `::` binds loosest of
+    /// all: the type is the operator's whole right side, and nothing follows it.
+    /// Read as a left-associative operator the annotation demanded a second
+    /// operand and every `(x :: Int)` in base/pandoc carried a MISSING node.
+    #[test]
+    fn haskell_expression_type_annotation_is_not_recovery() {
+        let workspace = parse(b"module A where\n\na = x :: Int\nb = (x :: Int)\nc = f (read \"3\" :: Int) y\n");
+        assert_eq!(errors(&workspace), 0);
     }
 }
