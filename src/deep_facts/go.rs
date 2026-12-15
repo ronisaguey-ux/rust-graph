@@ -8002,6 +8002,11 @@ fn dotted_piece(text: &str) -> bool {
             if let Some(out) = self.c_designated_form(id) {
                 return out;
             }
+            // `s = ++x`: the increment is the operand to the one-pass reader,
+            // and the shared fallback named the `++` token instead.
+            if let Some(out) = self.c_update_form(id) {
+                return out;
+            }
         }
         // `[obj insertObject:x atIndex:1]`: an Objective-C message send is a
         // call whose receiver is the expression before the selector.
