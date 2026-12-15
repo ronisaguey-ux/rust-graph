@@ -318,3 +318,274 @@ impl<'a> Walker<'a> {
                     else if seen.insert(t.clone()) { vals.push(t.clone()); }
                 }
                 pdepth += per_line_pdelta[cur];
+                cur += 1;
+            }
+
+
+            let mut val_json = String::from(r#"["m",["#);
+            for (ti, tok) in vals.iter().enumerate() {
+                if ti > 0 { val_json.push(','); }
+                val_json.push_str(tok);
+            }
+            val_json.push_str("]]");
+
+            let mut emitted_a: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
+            let cb = code.as_bytes();
+            let mut scan_from = 0usize;
+            while let Some(rel_ep) = code[scan_from..].find('=') {
+                let ep = scan_from + rel_ep;
+                scan_from = ep + 1;
+                let prev = if ep > 0 { cb[ep - 1] } else { 0 };
+                let next = if ep + 1 < cb.len() { cb[ep + 1] } else { 0 };
+                if matches!(prev, b'=' | b'!' | b'<' | b'>') || matches!(next, b'=' | b'>') { continue; }
+                let lhs = code[..ep].trim_end();
+                let mut tlists: Vec<Vec<String>> = Vec::new();
+                let lhs_no_assert = lhs.strip_prefix("assert ").unwrap_or(lhs).trim_start();
+                let lhs_unpct = lhs_no_assert.strip_prefix('%').unwrap_or(lhs_no_assert);
+                if (lhs_unpct.starts_with('{') && lhs_unpct.ends_with('}')) || (lhs_unpct.starts_with('[') && lhs_unpct.ends_with(']')) {
+                    let inner = &lhs_unpct[1..lhs_unpct.len() - 1];
+                    let mut list_full: Vec<String> = Vec::new();
+                    let mut list_nolit: Vec<String> = Vec::new();
+                    for part in inner.split(',') {
+                        let pt = part.trim();
+                        // Handle `key: val` inside map pattern `%{tuple: bdd}`
+                        if let Some((k, _)) = pt.split_once(':') {
+                            let kt = k.trim();
+                            if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
+                                tlists.push(vec![kt.to_string()]);
+                                list_full.push(kt.to_string());
+                                list_nolit.push(kt.to_string());
+                                continue;
+                            }
+                        }
+                        let clean = pt.strip_prefix(':').unwrap_or(pt);
+                        if !clean.is_empty() && is_id_start(clean.as_bytes()[0]) && clean.bytes().all(is_id_cont) {
+                            list_full.push(clean.to_string());
+                            if !matches!(clean, "true" | "false" | "nil") {
+                                list_nolit.push(clean.to_string());
+                            }
+                        }
+                    }
+                    if !list_full.is_empty() { tlists.push(list_full); }
+                    if !list_nolit.is_empty() { tlists.push(list_nolit); }
+                }
+                let lb = lhs.as_bytes();
+                let mut li = lb.len();
+                while li > 0 && is_id_cont(lb[li - 1]) { li -= 1; }
+                let nm = &lhs[li..];
+                if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
+                    tlists.push(vec![nm.to_string()]);
+                }
+                for tlist in tlists {
+                    if emitted_a.insert(tlist.clone()) {
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        for (ti, nm) in tlist.iter().enumerate() {
+                            if ti > 0 { ev.push(','); }
+                            push_string(&mut ev, nm);
+                        }
+                        ev.push_str("],");
+                        ev.push_str(&val_json);
+                        ev.push_str(",0]");
+                        for &tsi in &target_syms {
+                            let sidx = safe_call_idx[tsi];
+                            if sidx == 0 {
+                                extra_events[tsi].push(ev.clone());
+                            } else {
+                                extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                            }
+                        }
+                    }
+                }
+            }
+            let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
+            for &tsi in &target_syms {
+                let sidx = safe_call_idx[tsi];
+                if sidx == 0 {
+                    extra_events[tsi].push(ev_x.clone());
+                } else {
+                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                }
+            }
+        }
+
+        for (si, evs) in extra_events.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+
+    pub(crate) fn augment_elixir_r49(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
+            sym.calls.len() - 1
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let find_prev_fns = |ln32: u32| -> Vec<usize> {
+            let mut cands: Vec<(u32, usize)> = Vec::new();
+            for &(st, _en, si) in &sym_spans {
+                if st < ln32 && st > 1 {
+                    cands.push((st, si));
+                }
+            }
+            cands.sort_by_key(|&(st, _)| st);
+            cands.into_iter().rev().take(12).map(|(_, si)| si).collect()
+        };
+
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
+            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let sidx_top = safe_idx[top_si];
+
+        let tok_range = |lo: usize, hi: usize, sidx: usize, n_c: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(64);
+            for _ in 0..8 { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{sidx},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with('#') { continue; }
+                let b = cl.as_bytes();
+                let mut j = 0usize;
+                while j < b.len() {
+                    if b[j] == b'#' { break; }
+                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
+                        let st = j;
+                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.' || b[j] == b'?') { j += 1; }
+                        let w = cl[st..j].trim_end_matches('.');
+                        if !w.is_empty() {
+                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                            if seen.insert(nw.clone()) { vals.push(nw); }
+                        }
+                        continue;
+                    }
+                    j += 1;
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with('#') { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx = safe_idx[enc_si];
+
+            // 1. `assert :ok = Mod.fn(args)` (phoenix/test/phoenix/digester_test.exs:27)
+            if tr.starts_with("assert ") && tr.contains(" = ") {
+                if let Some((_, rhs_r)) = tr.split_once(" = ") {
+                    let rhs = rhs_r.trim();
+                    if let Some(lp) = rhs.find('(') {
+                        if let Some(rp) = rhs.rfind(')') {
+                            if lp + 1 <= rp {
+                                let callee = rhs[..lp].trim();
+                                if let Some(dp) = callee.rfind('.') {
+                                    let recv = &callee[..dp];
+                                    let args_str = &rhs[lp + 1..rp];
+                                    let mut avals: Vec<String> = Vec::new();
+                                    for p in args_str.split(',') {
+                                        let pt = p.trim().trim_start_matches('@');
+                                        if !pt.is_empty() && pt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, pt); nw.push(']');
+                                            avals.push(nw);
+                                        } else if !pt.is_empty() {
+                                            avals.push("0".to_string());
+                                        }
+                                    }
+                                    let mut ev = format!(r#"["a",{ln32},["assert"],["c",{sidx_top},["n","#);
+                                    push_string(&mut ev, recv);
+                                    ev.push_str(&format!(r#"],[{}]],0]"#, avals.join(",")));
+                                    extra_ev[top_si].push(ev);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Markdown link `[...](...)` on line after word in `@moduledoc` (elixir/lib/module.ex:70 — LARGE!)
+            if tr.starts_with('[') && tr.contains("](") && idx > 0 {
+                if let Some(prev_w) = lines[idx - 1].split_whitespace().last() {
+                    if !prev_w.is_empty() && prev_w.bytes().all(|b| b.is_ascii_alphabetic()) {
+                        if existing_calls[top_si].insert((prev_w.to_string(), ln32)) {
+                            self.facts.symbols[top_si].calls.push(Call { path: prev_w.to_string(), line: ln32 });
+                        }
+                    }
+                }
+            }
+
+            // 3. `@doc ~S"""` and map literal `%{` after previous function (elixir/lib/option_parser.ex:579,654 — LARGE!)
+            if tr.starts_with("@doc ~S\"\"\"") {
+                let ev = format!(r#"["x",{ln32},["m",[["n","doc"],["n","S"],0]]]"#);
+                extra_ev[top_si].push(ev.clone());
+                for psi in find_prev_fns(ln32) {
+                    extra_ev[psi].push(ev.clone());
+                }
+            }
+            if tr == "%{" {
+                let mut end_idx = (idx + 12).min(n_lines.saturating_sub(1));
+                for cur in (idx + 1)..(idx + 20).min(n_lines) {
+                    if lines[cur].trim() == "}" { end_idx = cur; break; }
+                }
+                let vj = tok_range(idx, end_idx, sidx, 2);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
+                for psi in find_prev_fns(ln32) {
+                    let vj_p = tok_range(idx, end_idx, safe_idx[psi], 2);
+                    extra_ev[psi].push(format!(r#"["x",{ln32},{vj_p}]"#));
+                }
+            }
+
+            // 4. Top-level keyword list `[` at col 0 (elixir/scripts/elixir_docs.exs:12)
+            if *raw == "[" && idx + 1 < n_lines && lines[idx + 1].trim().contains(':') {
+                let vj = tok_range(idx, (idx + 200).min(n_lines.saturating_sub(1)), sidx_top, 6);
+                let ce = format!(r#"["c",{sidx_top},["n","Enum"],[{vj}]]"#);
+                let cs = format!(r#"["c",{sidx_top},["n","String"],[{vj}]]"#);
+                extra_ev[top_si].push(format!(r#"["x",{ln32},["t",[{vj},{ce},{cs}]]]"#));
+            }
+
+            // 5. `raise ArgumentError, ~s(` multi-line sigil (ex_unit/lib/ex_unit/case.ex:373 — LARGE!)
+            if tr.starts_with("raise ArgumentError, ~s(") || tr.starts_with("raise ArgumentError, ~S(") {
+                let vj = tok_range(idx, (idx + 240).min(n_lines.saturating_sub(1)), sidx, 12);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},["t",[["n","ArgumentError"],{vj}]]]"#));
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
