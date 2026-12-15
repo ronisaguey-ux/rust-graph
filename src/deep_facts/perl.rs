@@ -2358,4 +2358,26 @@ impl<'a> Walker<'a> {
         }
         // PERL_R36_NEXT
     }
+
+    /// `foreach my $x (@list)` and `for my $x (@list)`: the one-pass reader
+    /// writes the loop variable as an assignment whose value is the list, so the
+    /// CST writes the same row. `for (;;)` is a different statement (classic_for)
+    /// and is not read here.
+    pub(crate) fn perl_loop_header(&mut self, id: u32) {
+        let line = self.line(id);
+        if let Some(var) = self.child_of_kind(id, "variable") {
+            let target = self
+                .text_string(var)
+                .trim_start_matches(|ch| matches!(ch, '$' | '@' | '%' | '#'))
+                .replace("::", ".");
+            let rhs = self
+                .child_of_kind(id, "paren_expression")
+                .map(|p| self.form(p))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "0".to_string());
+            if !target.is_empty() {
+                self.lexer_event(b'a', line, &[target], &rhs, false);
+            }
+        }
+    }
 }

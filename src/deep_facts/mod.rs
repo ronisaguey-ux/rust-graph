@@ -78,6 +78,7 @@ mod zig;
 mod go;
 mod java;
 mod lane3;
+mod perl;
 mod rust;
 
 use crate::deep::syntax::Language;
@@ -5521,22 +5522,12 @@ impl<'a> Walker<'a> {
                 let val = format!("[\"c\",{idx},0,[{}]]", args.join(","));
                 self.lexer_event(b'x', line, &[], &val, false);
             }
-            "foreach_statement" if self.facts.tag == "PL" => {
-                let line = self.line(id);
-                if let Some(var) = self.child_of_kind(id, "variable") {
-                    let target = self
-                        .text_string(var)
-                        .trim_start_matches(|ch| matches!(ch, '$' | '@' | '%' | '#'))
-                        .replace("::", ".");
-                    let rhs = self
-                        .child_of_kind(id, "paren_expression")
-                        .map(|p| self.form(p))
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| "0".to_string());
-                    if !target.is_empty() {
-                        self.lexer_event(b'a', line, &[target], &rhs, false);
-                    }
-                }
+            // `for my $x (@list)` reads like `foreach` in the one-pass reader;
+            // `for (;;)` is classic_for and keeps its own arm.
+            "foreach_statement" | "for_statement"
+                if self.facts.tag == "PL" && self.child_of_kind(id, "classic_for").is_none() =>
+            {
+                self.perl_loop_header(id);
             }
             "return_statement" if self.facts.tag == "PL" => {
                 let line = self.line(id);
