@@ -108,15 +108,14 @@ const COVERAGE: &[(&str, &str)] = &[
         "f-string: a named Unicode escape beside a field",
         "class T:\n    def test_backslashes(self):\n        self.assertEqual(f\"\\N{GREEK CAPITAL LETTER DELTA}\", \"\\u0394\")\n        self.assertEqual(f\"{2}\\N{GREEK CAPITAL LETTER DELTA}\", \"2\\u0394\")\n        return rf\"\\N{self}\"\n",
     ),
+    (
+        "f-string: an escaped brace pair reads the literal text as a name",
+        "def f(count):\n    joined = f\"{'{'}literal{'}':>{count}}\"\n    return joined\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.
 const KNOWN_GAPS: &[(&str, &str, &str)] = &[
-    (
-    "f-string: an escaped brace pair reads the literal text as a name",
-    "def f(count):\n    joined = f\"{'{'}literal{'}':>{count}}\"\n    return joined\n",
-    "the CST writes the whole f-string as one constant; the lexer reads the escaped braces as a nested literal and `literal` as a name (wanted m:[0,n:literal,m:[m:[0,m:[n:count]]]] against m:[0,0,n:count])",
-    ),
     (
         "with: several items, continued, parenthesised and partly unbound",
         "class T:\n    def test_items(self):\n        with self.Dummy(value=(1,2)) as (a1, a2), \\\n             self.Dummy(value=(10, 20)) as (b1, b2):\n            pass\n        with open(a) as fa, open(b) as fb:\n            pass\n        with (open(a) as fa, open(b) as fb):\n            pass\n        with lock, open(b) as fb:\n            pass\n",

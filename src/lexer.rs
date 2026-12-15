@@ -480,7 +480,7 @@ impl<'a> Lexer<'a> {
                         self.pos += 2;
                     } else {
                         self.pos += 1;
-                        let (start, end) = self.balanced(b'{', b'}');
+                        let (start, end) = self.balanced_py_field();
                         self.py_format_parts(start, end, &mut parts);
                     }
                 }
@@ -548,7 +548,7 @@ impl<'a> Lexer<'a> {
                         self.pos += 2;
                     } else {
                         self.pos += 1;
-                        let (start, end) = self.balanced(b'{', b'}');
+                        let (start, end) = self.balanced_py_field();
                         self.py_format_parts(start, end, &mut parts);
                     }
                 }
@@ -764,6 +764,70 @@ impl<'a> Lexer<'a> {
         (start as u32, self.pos as u32)
     }
 
+    /// `{...}` of a Python replacement field: the partner brace, with a quoted
+    /// string inside the field read as text. Counting the string's braces,
+    /// `f'{"{"}'` never closed its field and the part ran on into the next
+    /// statement, whose code was then read again as a call.
+    fn balanced_py_field(&mut self) -> (u32, u32) {
+        let start = self.pos;
+        let mut depth = 1usize;
+        while self.pos < self.src.len() {
+            let byte = self.src[self.pos];
+            match byte {
+                b'\'' | b'"' => {
+                    self.pos += 1;
+                    while self.pos < self.src.len() {
+                        match self.src[self.pos] {
+                            b'\\' => self.pos = (self.pos + 2).min(self.src.len()),
+                            q if q == byte => {
+                                self.pos += 1;
+                                break;
+                            }
+                            b'\n' => {
+                                self.newline();
+                            }
+                            _ => self.pos += 1,
+                        }
+                    }
+                }
+                // `f"""{ # comment
+                // }"""`: a `#` in the expression runs to the end of the
+                // line, and its braces are text. A `#` in a format spec
+                // (`f'{x:#x}'`) is text too, and there a `}` follows on the
+                // same line, so a `#` with no `}` before the newline is the
+                // only one read as a comment.
+                b'#' => {
+                    let mut at = self.pos + 1;
+                    while at < self.src.len() && !matches!(self.src[at], b'\n' | b'}') {
+                        at += 1;
+                    }
+                    if at >= self.src.len() || self.src[at] == b'\n' {
+                        self.pos = at;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                b'{' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.pos += 1;
+                        return (start as u32, (self.pos - 1) as u32);
+                    }
+                    self.pos += 1;
+                }
+                b'\n' => {
+                    self.newline();
+                }
+                _ => self.pos += 1,
+            }
+        }
+        (start as u32, self.pos as u32)
+    }
+
     fn py_format_parts(&self, start: u32, end: u32, parts: &mut Vec<(u32, u32)>) {
         let bytes = &self.src[start as usize..end as usize];
         let mut depth = 0usize;
@@ -810,11 +874,33 @@ impl<'a> Lexer<'a> {
                     j += 1;
                     while j < bytes.len() && d > 0 {
                         match bytes[j] {
-                            b'{' => d += 1,
-                            b'}' => d -= 1,
-                            _ => {}
+                            // A nested field may hold a string with a brace
+                            // in it: `f'{3:{"}"}>10}'` closed at the string's
+                            // `}` and the spec read a broken expression.
+                            b'\'' | b'"' => {
+                                let q = bytes[j];
+                                j += 1;
+                                while j < bytes.len() {
+                                    if bytes[j] == b'\\' {
+                                        j = (j + 2).min(bytes.len());
+                                    } else if bytes[j] == q {
+                                        j += 1;
+                                        break;
+                                    } else {
+                                        j += 1;
+                                    }
+                                }
+                            }
+                            b'{' => {
+                                d += 1;
+                                j += 1;
+                            }
+                            b'}' => {
+                                d -= 1;
+                                j += 1;
+                            }
+                            _ => j += 1,
                         }
-                        j += 1;
                     }
                     let sub_end = if d == 0 { j - 1 } else { j };
                     self.py_format_parts(start + sub_start as u32, start + sub_end as u32, parts);
