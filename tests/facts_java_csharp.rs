@@ -154,6 +154,18 @@ fn a_java_argument_assignment_is_keyed_only_when_it_is_a_plain_name() {
     assert!(failed.is_empty(), "a Java argument assignment disagrees with the lexer:\n{}", failed.join("\n"));
 }
 
+/// `for (Object u; (u = next()) != null;)`: the condition's assignment is an
+/// assignment event of its own to the one-pass reader, and a condition read
+/// only as a value left it out of the record.
+#[test]
+fn a_java_for_condition_assignment_writes_its_event() {
+    let source = "class A {\n    Object next() { return null; }\n    void f() {\n        for (Object u; (u = next()) != null;)\n            u.hashCode();\n    }\n}\n";
+    let lexer = lexer_facts("java", source);
+    let deep = deep_facts(Lang::Java, source);
+    let verdict = pipeline::loses(&lexer, &deep);
+    assert!(!verdict.lost(), "{verdict:?}");
+}
+
 /// The symbol table each row must produce. Generics, annotations and
 /// attributes contribute no names of their own: `Box<T extends Comparable<T>>`
 /// declares `Box`, its constructor and its getter, and nothing else.
