@@ -404,3 +404,14 @@ fn a_csharp_collection_expression_parses() {
     let join = facts.symbols.iter().find(|symbol| symbol.key == "L.Join").expect("L.Join");
     assert!(join.events.contains("[\"r\",8,[\"t\",[0,[\"n\",\"rest\"]]]]"), "{}", join.events);
 }
+
+/// `[global::System.Serializable()]`: a generated DataSet writes every
+/// attribute with an alias-qualified name, and the attribute name rule only
+/// knew `.` between segments, so each one was an ERROR node that recovery
+/// spread over the class header below it.
+#[test]
+fn a_csharp_attribute_with_an_alias_qualified_name_parses() {
+    let source = "namespace N {\n    [global::System.Serializable()]\n    [global::System.ComponentModel.DesignerCategoryAttribute(\"code\")]\n    public partial class C : global::System.Data.DataSet {\n    }\n}\n";
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::CSharp).expect("a deep parse");
+    assert_eq!(cst.errors, 0);
+}

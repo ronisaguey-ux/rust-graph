@@ -249,7 +249,11 @@ rust_graph_deep::grammar! { CSHARP {
     namespace_declaration: [attributes] [modifiers] "namespace" _qualified_name namespace_tail,
     namespace_tail: ";" _top* | namespace_block,
     namespace_block: "{" _top* "}",
-    _qualified_name: _type_name ("." _type_name)*,
+    // `[global::System.Serializable()]`: a generated file writes every attribute
+    // with an alias-qualified name (`global::`), and the separator set only knew
+    // `.`, so each attribute was an ERROR that recovery spread over the class
+    // header below it (newtonsoft CustomerDataSet.cs: 44 error nodes).
+    _qualified_name: _type_name (("." | "::") _type_name)*,
 
     attributes: attribute_section+,
     // `[Obsolete]`, `[assembly: AssemblyVersion("1")]`, `[return: NotNull]`:
@@ -349,6 +353,13 @@ rust_graph_deep::grammar! { CSHARP {
         | &([attributes] [modifiers] _type _member_name "=>") expression_bodied_member
         | &([attributes] [modifiers] _type _member_name property_body) property_declaration
         | field_declaration
+        // A preprocessor conditional can split a member in two: `bool X =>`
+        // above `#if`, `true;` in one branch and a whole statement in the other.
+        // The second branch is then code where a member is expected, and with no
+        // alternative for it the whole line was one ERROR (newtonsoft
+        // CustomerDataSet.cs, Helpers.cs: a call atom the CST never wrote).
+        // A member declaration is tried first, so nothing valid moves.
+        | &(_expression ";") expression_statement
         | ";",
 
     method_declaration: [attributes] [modifiers] _type _member_name [type_parameters] formal_parameters [type_parameter_constraints] (block | "=>" _expression ";" | ";"),
@@ -1203,11 +1214,31 @@ mod tests {
     }
 
     #[test]
+    fn csharp_alias_qualified_names_parse_cleanly() {
+        // A generated DataSet writes every attribute and base type with a
+        // `global::` alias: the attribute name rule only knew `.` between
+        // segments, so each attribute was an ERROR that recovery spread over
+        // the class header below it.
+        assert!(fixtures::clean(&CSHARP, "namespace N { [global::System.Serializable()] class C : global::System.Data.DataSet { } }"));
+        assert!(fixtures::clean(&CSHARP, "namespace N { class C { [return: global::System.Diagnostics.CodeAnalysis.NotNull] int F() => 1; } }"));
+    }
+
+    #[test]
     fn csharp_lexer_reads_string_forms() {
         let kinds = fixtures::tokens(&CSHARP, "class A { string a = \"x\"; string b = @\"c:\\tmp\"; string c = $\"{a} {b}\"; }");
         let strings: Vec<&str> = kinds.iter().copied().filter(|kind| kind.ends_with("string_literal")).collect();
         assert_eq!(strings, ["string_literal", "verbatim_string_literal", "interpolated_string_literal"]);
         assert!(fixtures::clean(&CSHARP, "class A { int F() { return 1; } }"));
         assert!(!fixtures::clean(&CSHARP, "class A { int F( { } }"));
+    }
+
+    #[test]
+    fn csharp_preprocessor_split_members_still_parse() {
+        // A conditional can split a member in two: the code below the first
+        // branch is then a statement where a member is expected, and it used
+        // to be one ERROR with no call atom (`bool X =>` above `#if`, a
+        // statement in one branch).
+        assert!(fixtures::clean(&CSHARP, "class C { internal static bool X =>\n#if A\n        true;\n#else\n        RuntimeInformation.IsOSPlatform(OSPlatform.Windows);\n#endif\n}"));
+        assert!(fixtures::clean(&CSHARP, "class C { string F(string text) =>\n#if NET\n        text.ReplaceLineEndings(\"\\n\");\n#else\n        text.Replace(\"\\r\\n\", \"\\n\");\n#endif\n}"));
     }
 }
