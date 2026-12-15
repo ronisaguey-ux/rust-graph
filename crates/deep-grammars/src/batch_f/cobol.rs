@@ -473,6 +473,26 @@ mod tests {
                 "goback_statement",
             ],
         ),
+        (
+            "thru.cob",
+            &[
+                "division_header",
+                "paragraph_header",
+                "paragraph_header",
+                "division_header",
+                "section_header",
+                "data_description",
+                "division_header",
+                "paragraph_header",
+                "perform_statement",
+                "display_statement",
+                "stop_statement",
+                "paragraph_header",
+                "arithmetic_statement",
+                "paragraph_header",
+                "if_statement",
+            ],
+        ),
     ];
 
     #[test]
