@@ -361,11 +361,11 @@ cargo test --release --target x86_64-unknown-linux-musl --test benchmark -- --no
 
 | Measure | Target | Measured |
 |:--|--:|--:|
-| Static binary size | under 2 MB | 840,368 bytes |
-| Cold start | under 50 ms | 0.28 ms |
-| 1,000 files, median | under 300 ms | 224 ms |
-| 10,000 files, peak RSS | under 64 MB | 9.8 MB |
-| 10,000 files, time | none set | 2.2 s |
+| Static binary size | under 2 MB | 1,244,104 bytes |
+| Cold start | under 50 ms | 0.41 ms |
+| 1,000 files, median | under 300 ms | 708 ms (misses the limit since the deep reader covered every language - a real regression, tracked) |
+| 10,000 files, peak RSS | under 64 MB | 10.6 MB |
+| 10,000 files, time | none set | 5.2 s |
 
 The 10,000-file graph is 72 MB of JSON. Peak RSS stays low because facts spool to
 disk while the walk runs and the JSON is streamed out, so the graph is never held
