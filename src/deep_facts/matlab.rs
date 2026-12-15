@@ -778,7 +778,46 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let args_s = if kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]" } else { "[0]" };
+                        // The argument list is read, not flattened to `[0]`: the
+                        // one-pass lexer writes the names it found inside the
+                        // call, and the guard scopes a lost call to the calls a
+                        // merge contains, so a placeholder makes every argument
+                        // a name the CST cannot be shown to carry.
+                        let mut args: Vec<String> = Vec::new();
+                        let mut depth = 0i32;
+                        let mut t = kf;
+                        while t < cb.len() {
+                            match cb[t] {
+                                b'(' => { depth += 1; t += 1; }
+                                b')' => {
+                                    depth -= 1;
+                                    t += 1;
+                                    if depth == 0 { break; }
+                                }
+                                b'0'..=b'9' => {
+                                    while t < cb.len() && (cb[t].is_ascii_alphanumeric() || cb[t] == b'.') { t += 1; }
+                                    args.push("0".to_string());
+                                }
+                                b'\'' | b'"' => {
+                                    let q = cb[t];
+                                    t += 1;
+                                    while t < cb.len() && cb[t] != q { t += 1; }
+                                    if t < cb.len() { t += 1; }
+                                    args.push("0".to_string());
+                                }
+                                b if is_id_start(b) => {
+                                    let ast = t;
+                                    t += 1;
+                                    while t < cb.len() && (is_id_cont(cb[t]) || (cb[t] == b'.' && t + 1 < cb.len() && is_id_start(cb[t + 1]))) { t += 1; }
+                                    let mut a = r#"["n","#.to_string();
+                                    push_string(&mut a, &code[ast..t]);
+                                    a.push(']');
+                                    args.push(a);
+                                }
+                                _ => t += 1,
+                            }
+                        }
+                        let args_s = format!("[{}]", args.join(","));
                         toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
                     }
                     if let Some(ref gd) = glued_from_dot {
