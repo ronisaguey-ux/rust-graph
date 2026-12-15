@@ -259,6 +259,18 @@ impl<'a> Walker<'a> {
                             }
                         }
                     }
+                    // `new this` with no argument list is the same constructor
+                    // call: the lexer records it, and there is no `(` for the
+                    // branch above. `new this.foo` / `new this[x]` name another
+                    // callee and are left alone.
+                    let new_callee = pre.strip_suffix("new").is_some_and(|p| !p.as_bytes().last().is_some_and(|b| is_id_cont(*b)));
+                    if raw_id == "this" && new_callee && !matches!(cb.get(k).copied(), Some(b'(' | b'.' | b'[')) {
+                        if let Some(&si) = target_syms.last() {
+                            if si < n_syms && existing_calls[si].insert(("this".to_string(), ln32)) {
+                                self.facts.symbols[si].calls.push(Call { path: "this".to_string(), line: ln32 });
+                            }
+                        }
+                    }
                     continue;
                 }
                 j += 1;
