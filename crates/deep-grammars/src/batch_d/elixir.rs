@@ -133,15 +133,16 @@ rust_graph_deep::grammar! { ELIXIR {
     module_name: _alias ("." _alias)*,
     _alias: NAME | VARIABLE,
 
-    definition: definition_head call_head [guard_clause] (do_body | "," "do" ":" _expression),
+    definition: definition_head call_head [guard_clause] (do_body | "," KEYWORD_KEY _expression),
     definition_head: "def" | "defp" | "defmacro" | "defmacrop",
     call_head: NAME [parameters],
     parameters: "(" [parameter ("," parameter)*] ")",
     parameter: _expression ["\\\\" _expression],
     guard_clause: "when" _expression,
 
-    if_expression: "if" _expression "do" body [else_clause] "end",
-    unless_expression: "unless" _expression "do" body [else_clause] "end",
+    if_expression: "if" _expression (_do_block | "," keyword_argument ("," keyword_argument)*),
+    unless_expression: "unless" _expression (_do_block | "," keyword_argument ("," keyword_argument)*),
+    _do_block: "do" body [else_clause] "end",
     else_clause: "else" body,
     case_expression: "case" _expression "do" case_clause* "end",
     /// `with pat <- expr, ... do ... [else pat -> expr ...] end`.
@@ -293,16 +294,17 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             if text.first().is_some_and(u8::is_ascii_uppercase) {
                 return VARIABLE;
             }
-            // A reserved word stays a reserved word even before `:`; other
-            // names are one key token, `name:`, which is what a keyword list
-            // and a map hold.
-            let kind = keyword(text);
-            if kind != NAME {
-                return kind;
-            }
+            // `name:` is one key token, which is what a keyword list and a map
+            // hold. It comes before the reserved-word table because `do:`,
+            // `else:` and `after:` are keys too: `def f(x), do: x` is a
+            // definition, not a `do` block, and `quote(do: x)` is an argument.
             if c.peek() == b':' && c.peek_at(1) != b':' {
                 c.bump();
                 return KEYWORD_KEY;
+            }
+            let kind = keyword(text);
+            if kind != NAME {
+                return kind;
             }
             NAME
         }
