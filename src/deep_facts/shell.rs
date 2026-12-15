@@ -638,3 +638,48 @@ impl<'a> Walker<'a> {
             }
 
             // 8. Multi-line backslash/pipe command with `--flag=val` or `ENV=val` (git ci/tools/k8s)
+            if (tr.ends_with('\\') || tr == "(") && idx + 1 < n_lines {
+                let mut end_idx = idx;
+                for cur in (idx + 1)..(idx + 12).min(n_lines) {
+                    let cl = lines[cur].trim();
+                    end_idx = cur;
+                    if cl.is_empty() { break; }
+                }
+                let vj = tok_range(idx, end_idx, sidx_top, 3);
+                for cur in (idx + 1)..=end_idx {
+                    let cl = lines[cur].trim();
+                    if let Some(dpos) = cl.find("--") {
+                        let rest = &cl[dpos + 2..];
+                        if let Some((flag, _)) = rest.split_once('=') {
+                            if !flag.is_empty() && flag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                                let mut ev = format!(r#"["a",{ln32},["#);
+                                push_string(&mut ev, flag);
+                                ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                                extra_ev[top_si].push(ev);
+                                break;
+                            }
+                        }
+                    } else if let Some((env_r, _)) = cl.split_once('=') {
+                        let env_nm = env_r.trim();
+                        if !env_nm.is_empty() && env_nm.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()) {
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            push_string(&mut ev, env_nm);
+                            ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                            extra_ev[top_si].push(ev);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
