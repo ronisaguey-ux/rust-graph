@@ -69,6 +69,10 @@ const SHELL_VALID: &[(&str, &str)] = &[
         "simple_command simple_command simple_command simple_command paren_function paren_function if_clause simple_command paren_function paren_function for_clause if_clause simple_command simple_command",
     ),
     (
+        "function_parens.sh",
+        "function_definition function_definition function_definition",
+    ),
+    (
         "rotate.sh",
         "simple_command simple_command simple_command if_clause simple_command while_clause simple_command until_clause simple_command simple_command",
     ),
