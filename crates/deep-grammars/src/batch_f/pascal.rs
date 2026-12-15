@@ -421,6 +421,10 @@ mod tests {
 
     const VALID: &[(&str, &[&str])] = &[
         (
+            "classes.pas",
+            &["program_header", "type_section", "var_section", "block"],
+        ),
+        (
             "program.pas",
             &[
                 "program_header",
