@@ -142,7 +142,7 @@ rust_graph_deep::grammar! { PERL {
     unless_statement: "unless" paren_expression block,
     while_statement: "while" paren_expression block,
     foreach_statement: "foreach" ["my" | "our" | "local"] VARIABLE paren_expression block,
-    for_statement: "for" classic_for block,
+    for_statement: "for" (classic_for block | ["my" | "our" | "local"] VARIABLE paren_expression block),
     classic_for: "(" [expression_statement] ";" [_expression] ";" [_expression] ")",
 
     return_statement: "return" [_expression] ";",
