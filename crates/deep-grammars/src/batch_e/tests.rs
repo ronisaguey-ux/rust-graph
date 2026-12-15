@@ -32,6 +32,8 @@ fn languages() -> Vec<(&'static str, &'static Language, &'static [(&'static str,
 
 const OCAML_VALID: &[(&str, &str)] = &[
     ("config.ml", "type_definition type_definition let_definition let_definition let_definition let_definition"),
+    // An interface is a signature: `val` and `module X : S` are top-level items.
+    ("interface.mli", "val_specification val_specification type_definition module_definition"),
     ("scan.ml", "module_type_definition module_definition class_definition"),
     ("server.ml", "open_statement module_definition external_definition let_definition let_definition"),
 ];
