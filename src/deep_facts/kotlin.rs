@@ -1952,3 +1952,36 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+impl<'a> Walker<'a> {
+    /// Kotlin node forms the shared arms read as something else, or `None`
+    /// when they already read it right. A callable reference names its
+    /// receiver and the referenced name as one path: `Foo::bar` is `Foo.bar`
+    /// to the one-pass reader, while the tree writes them as two nodes.
+    pub(super) fn kotlin_form(&mut self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "callable_reference" => {
+                let children = self.children(id);
+                let mut text = String::new();
+                for child in children {
+                    if self.is_layout(child) || self.kind(child) == "::" {
+                        continue;
+                    }
+                    if !text.is_empty() {
+                        text.push('.');
+                    }
+                    text.push_str(&self.text_string(child));
+                }
+                if text.is_empty() {
+                    Some("0".to_string())
+                } else {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &text);
+                    out.push(']');
+                    Some(out)
+                }
+            }
+            _ => None,
+        }
+    }
+}

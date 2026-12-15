@@ -10605,6 +10605,9 @@ impl<'a> Walker<'a> {
         if self.facts.tag == "PHP" {
             return self.php_form(id);
         }
+        if self.is_kotlin() {
+            return self.kotlin_form(id);
+        }
         None
     }
 
