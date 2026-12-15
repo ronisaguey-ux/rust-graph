@@ -32,6 +32,8 @@ rust_graph_deep::grammar! { ERLANG {
         RBRACKET = "]" close brackets,
         LBRACE = "{" open braces,
         RBRACE = "}" close braces,
+        BIN_OPEN = "<<" open bins,
+        BIN_CLOSE = ">>" close bins,
         COMMA = ",",
         SEMI = ";",
         DOT = ".",
@@ -78,6 +80,9 @@ rust_graph_deep::grammar! { ERLANG {
         NUMBER = "number",
         STRING = "string",
         BAD_STRING = "bad_string" bad,
+        CHAR = "char",
+        ZIPPED = "&&",
+        MATCH_OP = "?=",
 
         KW_MODULE = "module",
         KW_EXPORT = "export",
@@ -93,6 +98,10 @@ rust_graph_deep::grammar! { ERLANG {
         KW_WHEN = "when",
         KW_OF = "of",
         KW_END = "end",
+        KW_MAYBE = "maybe",
+        KW_ELSE = "else",
+        KW_ANDALSO = "andalso",
+        KW_ORELSE = "orelse",
         KW_CASE = "case",
         KW_IF = "if",
         KW_RECEIVE = "receive",
@@ -111,8 +120,9 @@ rust_graph_deep::grammar! { ERLANG {
 
     attribute: "-" attribute_name [declaration_name] [attribute_group] [attribute_tail] ".",
     declaration_name: ATOM | QUOTED_ATOM,
-    attribute_tail: attribute_type | spec_clause,
-    spec_clause: [guard] "->" _expression,
+    attribute_tail: attribute_type | spec_clause | _expression,
+    spec_clause: [guard] "->" _expression [guard] (";" spec_continuation)*,
+    spec_continuation: [parameter_group] [guard] "->" _expression [guard],
     attribute_type: "::" _expression,
     attribute_group: "(" [attribute_arguments] ")",
     attribute_name: ATOM | NAME,
@@ -129,9 +139,11 @@ rust_graph_deep::grammar! { ERLANG {
     body: _expression ("," _expression)*,
 
     _expression: precedence _primary {
+        right "::" => type_annotation,
+        left "|" => type_union,
         right "=" => match_expression,
         left "!" => send_expression,
-        left "or" | "and" => logical_expression,
+        left "or" | "and" | "andalso" | "orelse" => logical_expression,
         left "==" | "/=" | "=:=" | "=/=" | "<" | ">" | "=<" | ">=" => comparison,
         left "++" | "--" => list_operation,
         left "+" | "-" => arithmetic,
@@ -141,12 +153,14 @@ rust_graph_deep::grammar! { ERLANG {
         prefix "not" | "-" | "+" | "catch" => unary,
         postfix call_arguments => call,
         postfix module_call => remote_call,
+        postfix map_update => map_update_expression,
+        postfix record_suffix => record_update,
         postfix "." NAME => record_access,
     },
 
     call_arguments: "(" [(argument %? ",")] ")",
     argument: _expression,
-    module_call: ":" (ATOM | VARIABLE | QUOTED_ATOM | "type" | "module" | "export" | "import" | "record" | "include" | "define" | "spec" | "behaviour") call_arguments,
+    module_call: ":" (ATOM | VARIABLE | QUOTED_ATOM | "type" | "module" | "export" | "import" | "record" | "include" | "define" | "spec" | "behaviour") [call_arguments],
 
     _primary:
         ATOM
@@ -154,8 +168,10 @@ rust_graph_deep::grammar! { ERLANG {
         | QUOTED_ATOM
         | NUMBER
         | STRING
+        | CHAR
         | "true"
         | "false"
+        | "module"
         | NAME
         | paren_expression
         | list_literal
@@ -167,6 +183,9 @@ rust_graph_deep::grammar! { ERLANG {
         | receive_expression
         | try_expression
         | map_literal
+        | record_ref
+        | binary_literal
+        | maybe_expression
         | macro_reference,
 
     paren_expression: "(" _expression ")",
@@ -175,12 +194,16 @@ rust_graph_deep::grammar! { ERLANG {
     list_item: _expression,
     list_tail: "|" _expression,
     tuple_literal: "{" [(_expression %? ",")] "}",
-    qualifier: _expression ["<-" _expression],
+    qualifier: _expression ["<-" _expression] ["&&" qualifier],
     case_expression: "case" _expression "of" case_clauses "end",
     case_clauses: case_clause (";" case_clause)*,
     case_clause: _expression [guard] "->" body,
     if_expression: "if" case_clauses "end",
-    fun_expression: "fun" [NAME] anonymous_clauses "end",
+    fun_expression: "fun" fun_form,
+    fun_form: &(fun_type_body) fun_type_body | &(fun_ref_body) fun_ref_body | [NAME] anonymous_clauses "end",
+    fun_type_body: "(" fun_inner ")",
+    fun_inner: parameter_group "->" _expression,
+    fun_ref_body: _primary module_call "/" _expression,
     anonymous_clauses: anonymous_clause (";" anonymous_clause)*,
     anonymous_clause: parameter_group [guard] "->" body,
     begin_expression: "begin" body "end",
@@ -191,10 +214,25 @@ rust_graph_deep::grammar! { ERLANG {
     catch_clauses: catch_item (";" catch_item)*,
     catch_item: _expression [":" _expression] [":" _expression] [guard] "->" body,
     map_literal: "#" map_body,
+    map_update: "#" map_body,
+    record_ref: "#" record_name [record_body],
+    record_suffix: "#" record_name [record_body],
+    record_name: ATOM | VARIABLE | QUOTED_ATOM,
+    record_body: "{" [(record_field %? ",")] "}",
+    record_field: _expression,
     map_body: "{" [(map_field %? ",")] "}",
     map_field: _expression [map_assoc],
     map_assoc: ("=>" | ":=") _expression,
-    macro_reference: "?" (ATOM | VARIABLE | NAME),
+    binary_literal: "<<" [(binary_item %? ",")] ">>",
+    binary_item: binary_value [":" binary_value] [binary_type],
+    binary_value: _primary binary_postfix*,
+    binary_postfix: call_arguments | record_suffix | map_update,
+    binary_type: "/" binary_type_value [":" _expression],
+    binary_type_value: binary_value ("-" binary_value)*,
+    maybe_expression: "maybe" maybe_body ["else" case_clauses] "end",
+    maybe_body: maybe_item ("," maybe_item)*,
+    maybe_item: _expression ["?=" _expression],
+    macro_reference: "?" "?"? (ATOM | VARIABLE | NAME),
 } }
 
 pub fn lex_erlang(c: &mut Cursor) -> Kind {
@@ -237,7 +275,27 @@ pub fn lex_erlang(c: &mut Cursor) -> Kind {
         b':' if c.peek_at(1) == b'=' => { c.bump_n(2); UPDATE }
         b':' => { c.bump(); COLON }
         b'#' => { c.bump(); HASH }
+        b'?' if c.peek_at(1) == b'=' => { c.bump_n(2); MATCH_OP }
         b'?' => { c.bump(); QUESTION }
+        b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); ZIPPED }
+        // `$a`, `$\n`, `$\\`, `$\x{1F600}`: a character literal, one Erlang
+        // value. The byte after `$` is the value, or an escape that runs on.
+        b'$' => {
+            c.bump();
+            if c.peek() == b'\\' {
+                c.bump();
+                if c.peek() == b'x' { c.bump(); }
+                if c.peek() == b'{' {
+                    while c.peek() != 0 && c.peek() != b'}' { c.bump(); }
+                    c.eat(b'}');
+                } else {
+                    c.eat_while(|b| b.is_ascii_alphanumeric());
+                }
+            } else {
+                c.bump_char();
+            }
+            CHAR
+        }
         b'=' if c.peek_at(1) == b':' && c.peek_at(2) == b'=' => { c.bump_n(3); EXACTLY }
         b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
         b'=' if c.peek_at(1) == b'/' && c.peek_at(2) == b'=' => { c.bump_n(3); NOT_EXACTLY }
@@ -246,10 +304,12 @@ pub fn lex_erlang(c: &mut Cursor) -> Kind {
         b'=' => { c.bump(); ASSIGN }
         b'/' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
         b'/' => { c.bump(); SLASH }
+        b'<' if c.peek_at(1) == b'<' => { c.bump_n(2); BIN_OPEN }
         b'<' if c.peek_at(1) == b'-' => { c.bump_n(2); GENERATOR }
         b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
         b'<' => { c.bump(); LT }
         b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
+        b'>' if c.peek_at(1) == b'>' => { c.bump_n(2); BIN_CLOSE }
         b'>' => { c.bump(); GT }
         b'+' if c.peek_at(1) == b'+' => { c.bump_n(2); PLUS_PLUS }
         b'+' => { c.bump(); PLUS }
@@ -288,6 +348,10 @@ fn keyword(text: &[u8]) -> Kind {
         b"catch" => KW_CATCH,
         b"fun" => KW_FUN,
         b"begin" => KW_BEGIN,
+        b"maybe" => KW_MAYBE,
+        b"else" => KW_ELSE,
+        b"andalso" => KW_ANDALSO,
+        b"orelse" => KW_ORELSE,
         b"true" => KW_TRUE,
         b"false" => KW_FALSE,
         b"div" => DIV,
