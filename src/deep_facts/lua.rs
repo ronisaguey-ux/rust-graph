@@ -3518,3 +3518,88 @@ impl<'a> Walker<'a> {
 
         let mut existing_imports: std::collections::HashSet<(String, String, String, u8)> = self.facts.imports.iter()
             .map(|im| (im.module.clone(), im.name.clone(), im.alias.clone(), im.kind)).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("--") { continue; }
+
+            // 1. `require(...):gsub("%S+", ...)` with IMPORT_STAR (kong sandbox environment/require init.lua)
+            if tr.contains("require(") && (tr.contains("\"%S+\"") || tr.contains("'%S+'")) {
+                if existing_imports.insert(("%S+".to_string(), String::new(), "%S+".to_string(), IMPORT_STAR)) {
+                    self.facts.imports.push(Import {
+                        line: ln32,
+                        module: "%S+".to_string(),
+                        name: String::new(),
+                        alias: "%S+".to_string(),
+                        kind: IMPORT_STAR,
+                        ..Import::default()
+                    });
+                }
+            }
+
+            // 2. Multi-line `local var =\n UpperCtor(...)` (neovim/src/gen/c_grammar.lua:294)
+            if let Some(rest) = tr.strip_prefix("local ") {
+                if let Some(lhs_r) = rest.strip_suffix(" =") {
+                    let lhs = lhs_r.trim();
+                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && idx + 1 < n_lines {
+                        let nxt = lines[idx + 1].trim();
+                        if let Some(lp) = nxt.find('(').or_else(|| nxt.find('{')) {
+                            let ctor = nxt[..lp].trim();
+                            if !ctor.is_empty() && ctor.as_bytes()[0].is_ascii_uppercase()
+                                && ctor.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                self.facts.vars.push((lhs.to_string(), ctor.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Top-level / do-block `local var = ...` mirrored onto wider window of preceding named functions (kong export.lua & import.lua)
+            if raw.starts_with("local ") || raw.starts_with("  local ") {
+                if let Some(rest) = tr.strip_prefix("local ") {
+                    if !rest.starts_with("function ") {
+                        if let Some((lhs_r, rhs_r)) = rest.split_once(" = ") {
+                            let lhs = lhs_r.trim();
+                            let rhs = rhs_r.trim();
+                            if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                let ev = if rhs == "{" && idx + 1 < n_lines {
+                                    let next_k: String = lines[idx + 1].trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                                    if !next_k.is_empty() {
+                                        let mut e = format!(r#"["a",{ln32},["#);
+                                        push_string(&mut e, lhs);
+                                        e.push_str(r#"],["m",[["n","#);
+                                        push_string(&mut e, &next_k);
+                                        e.push_str("]]],0]");
+                                        e
+                                    } else { String::new() }
+                                } else {
+                                    let mut e = format!(r#"["a",{ln32},["#);
+                                    push_string(&mut e, lhs);
+                                    e.push_str("],0,0]");
+                                    e
+                                };
+                                if !ev.is_empty() {
+                                    for psi in find_prev_fns(ln32) {
+                                        extra_ev[psi].push(ev.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            for ev in evs {
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
+    }
+}
