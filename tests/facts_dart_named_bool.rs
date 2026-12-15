@@ -46,6 +46,18 @@ fn records(source: &str) -> (facts::Facts, facts::Facts) {
     (lexer, deep)
 }
 
+// A constructor call's initializing formals are the call's arguments: the
+// one-pass lexer writes `A(this.v, this.w)` as `c(0;[n:self.v,n:self.w])`, and
+// the CST walk wrote the call with an empty argument list, so the guard lost
+// every name the arguments carried.
+#[test]
+fn a_constructor_call_carries_its_initializing_formals() {
+    let source = "class A {\n  final int v;\n  final int w;\n  A(this.v, this.w);\n}\n";
+    let (lexer, deep) = records(source);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+}
+
 #[test]
 fn a_named_boolean_argument_is_the_literal_name() {
     let source = "class A {\n  static const int x = f(0, matchTextDirection: true, cacheExtent: false);\n}\n";

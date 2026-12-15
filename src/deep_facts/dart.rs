@@ -612,7 +612,41 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let args_s = if kc + 1 < cb.len() && cb[kc + 1] == b')' { "[]" } else { "[0]" };
+                        // The argument names, not a placeholder: the comparison
+                        // scopes a lexer call to the calls of a CST merge, so a call
+                        // written with no names inside it loses every name its
+                        // arguments carried.
+                        let mut depth = 0i32;
+                        let mut close: Option<usize> = None;
+                        let mut quote: u8 = 0;
+                        let mut g = kc;
+                        while g < cb.len() {
+                            let b = cb[g];
+                            if quote != 0 {
+                                if b == b'\\' { g += 2; continue; }
+                                if b == quote { quote = 0; }
+                            } else {
+                                match b {
+                                    b'\'' | b'"' => quote = b,
+                                    b'(' | b'[' | b'{' => depth += 1,
+                                    b')' | b']' | b'}' => {
+                                        depth -= 1;
+                                        if depth == 0 { close = Some(g); break; }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            g += 1;
+                        }
+                        let args_text = match close {
+                            Some(end) => &code[kc + 1..end],
+                            None => &code[kc + 1..],
+                        };
+                        let args_s = if args_text.trim().is_empty() {
+                            "[]".to_string()
+                        } else {
+                            format!("[{}]", dart_argument_list(args_text))
+                        };
                         toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
                     }
                     // Name token (and last segment if dotted)
@@ -1449,5 +1483,118 @@ impl<'a> Walker<'a> {
                 self.facts.symbols[si].events = events;
             }
         }
+    }
+}
+
+/// The raw argument list of one Dart call, from the source text between its
+/// parentheses.
+///
+/// The event payload is written in the record's own form: a name is
+/// ["n","name"], a merge ["m",[...]], a named argument ["k","name",value] and a
+/// constant 0. The one-pass lexer writes every argument as the merge of what it
+/// read ('int start' merges 'int' and 'start', 'null' is its name) and keeps a
+/// named argument's key as a k element. The CST walk knows the call but not its
+/// arguments, so it wrote the placeholder [0]; the comparison scopes a lexer
+/// call to the calls of a CST merge, and a call with no names in it loses every
+/// name its arguments carried.
+fn dart_argument_list(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut items: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: u8 = 0;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if quote != 0 {
+            if b == b'\\' { at += 2; continue; }
+            if b == quote { quote = 0; }
+            at += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = b,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                let item = text[start..at].trim();
+                if !item.is_empty() { items.push(dart_argument_shape(item)); }
+                start = at + 1;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() { items.push(dart_argument_shape(tail)); }
+    items.join(",")
+}
+
+/// One argument: a named argument keeps its key (a k element),
+/// everything else is the merge of the atoms it writes.
+fn dart_argument_shape(item: &str) -> String {
+    let bytes = item.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'$')) { at += 1; }
+    if at > 0 && at < bytes.len() && bytes[at] == b':' && (at + 1 >= bytes.len() || bytes[at + 1] != b':') {
+        let mut out = r#"["k","#.to_string();
+        push_string(&mut out, &item[..at]);
+        out.push(',');
+        out.push_str(&dart_value_shape(&item[at + 1..]));
+        out.push(']');
+        return out;
+    }
+    dart_value_shape(item)
+}
+
+/// The atoms of one expression: names (with 'this.' read as 'self.' and '?.'
+/// as '.'), constants as 0, combined as a merge when there is more than one.
+fn dart_value_shape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut atoms: Vec<String> = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b.is_ascii_digit() {
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'.')) { at += 1; }
+            atoms.push("0".to_string());
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            at += 1;
+            while at < bytes.len() && bytes[at] != quote {
+                if bytes[at] == b'\\' { at += 1; }
+                at += 1;
+            }
+            if at < bytes.len() { at += 1; }
+            atoms.push("0".to_string());
+            continue;
+        }
+        if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') {
+            let start = at;
+            while at < bytes.len() {
+                if bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'$') { at += 1; }
+                else if bytes[at] == b'.' && at + 1 < bytes.len() && (bytes[at + 1].is_ascii_alphabetic() || matches!(bytes[at + 1], b'_' | b'$')) { at += 1; }
+                else if bytes[at] == b'?' && at + 1 < bytes.len() && bytes[at + 1] == b'.' && at + 2 < bytes.len() && (bytes[at + 2].is_ascii_alphabetic() || matches!(bytes[at + 2], b'_' | b'$')) { at += 2; }
+                else { break; }
+            }
+            let raw = &text[start..at];
+            let norm = raw.replace("?.", ".").replace("this.", "self.");
+            let norm = if norm == "this" { "self".to_string() } else { norm };
+            if !norm.is_empty() {
+                let mut name = r#"["n","#.to_string();
+                push_string(&mut name, &norm);
+                name.push(']');
+                atoms.push(name);
+            }
+            continue;
+        }
+        at += 1;
+    }
+    match atoms.len() {
+        0 => "0".to_string(),
+        1 => atoms.pop().unwrap(),
+        _ => format!(r#"["m",[{}]]"#, atoms.join(",")),
     }
 }
