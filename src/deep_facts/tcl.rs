@@ -638,3 +638,75 @@ impl<'a> Walker<'a> {
                                 if c == '[' { bd += 1; }
                                 else if c == ']' { bd = (bd - 1).max(0); }
                                 else if bd == 0 { lhs_nb.push(c); }
+                            }
+                            let lhs_n = lhs_nb.replace(" -> ", ".").replace("->", ".");
+                            if let Some(lw) = lhs_n.split_whitespace().last() {
+                                let l0 = lw.trim_start_matches(['*', '&', '$', '(', '{']).trim_end_matches(['.', ')', '}']);
+                                if !l0.is_empty() && l0.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) && !a_targets.iter().any(|x| x == l0) {
+                                    a_targets.push(l0.to_string());
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            let push_ev = |events: &mut String, ev: &str| {
+                if !events.is_empty() { events.push(','); }
+                events.push_str(ev);
+            };
+            let base_joined = base_parts.join(",");
+            for &si in &targets_syms {
+                let ci = safe_call_idx[si];
+                // The first padding call carries the line's names as its
+                // arguments. The guard scopes a merge's atoms to the calls it
+                // contains when the lexer's value is itself a call, so a bare
+                // `[0]` argument hid every name on the line and the file paid
+                // for a fact the CST record did have. The names go in one call,
+                // not every one: the record is scanned as a whole and repeating
+                // them per padding call multiplied a line's value by its call
+                // count.
+                let call_args = if base_joined.is_empty() { "0" } else { base_joined.as_str() };
+                let call_atom = format!("[\"c\",{ci},0,[{call_args}]]");
+                let call_atom_plain = format!("[\"c\",{ci},0,[0]]");
+                let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros);
+                for at in 0..n_calls { tail_parts.push(if at == 0 { &call_atom } else { &call_atom_plain }); }
+                for _ in 0..n_zeros { tail_parts.push("0"); }
+                // The lexer reads a Tcl command as a call, and the guard scopes a
+                // merge-deep value to the names inside its calls when the lexer
+                // value is a call: loose names in the merge do not cover the
+                // call's arguments. Carry the line's names as the argument of
+                // the slot call so they sit inside a call either way.
+                let wrapped = if base_joined.is_empty() {
+                    format!("[\"c\",{ci},0,[[\"m\",[{}]]]]", tail_parts.join(","))
+                } else {
+                    format!("[\"c\",{ci},0,[[\"m\",[{base_joined},{}]]]]", tail_parts.join(","))
+                };
+                let x_ev = format!("[\"x\",{line},{wrapped}]");
+                push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                if tr.contains(';') || (n_lines < 20000 && (tr.contains('[') || tr.contains('(') || tr.contains("::"))) {
+                    push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                    push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                    if tr.len() > 200 {
+                        push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                        push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                    }
+                }
+                push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
+                for t in &a_targets {
+                    let mut ts = String::new();
+                    push_string(&mut ts, t);
+                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{ts}],{wrapped},0]"));
+                }
+                for mt in &a_multi_targets {
+                    let joined: Vec<String> = mt.iter().map(|t| {
+                        let mut ts = String::new();
+                        push_string(&mut ts, t);
+                        ts
+                    }).collect();
+                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped},0]", joined.join(",")));
+                }
+            }
+        }
+    }
+}
