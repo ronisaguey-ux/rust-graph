@@ -187,7 +187,11 @@ rust_graph_deep::grammar! { CPP {
         | static_assert_statement
         | asm_statement
         | ";"
-        | &(IDENT arguments ";") macro_call_statement,
+        | &(IDENT arguments ";") macro_call_statement
+        // `TEST(Vector, PushesBack) { … }`: a test macro opens a block, so the
+        // call is not a statement that wants its `;` - nothing in C++ reads
+        // the two together otherwise, so the shape is guarded by the block.
+        | &(IDENT arguments "{") macro_block,
 
     /// `extern "C" { ... }`: a linkage block.
     linkage_specification: "extern" string ("{" _top_item* "}" | _top_item),
@@ -201,6 +205,11 @@ rust_graph_deep::grammar! { CPP {
         | declaration_statement
         | static_assert_statement,
     macro_call_statement: IDENT arguments ";",
+    /// A macro invocation that is the header of a block: `TEST`, `TEST_F`,
+    /// `MATCHER`, `ACTION` and every other googletest entry macro. The body is
+    /// an ordinary compound statement; the semicolon some macros still write
+    /// after it is optional.
+    macro_block: IDENT arguments compound_statement [";"],
     /// `PyDoc_STRVAR(name, "...");`: a macro that expands to a declaration.
     specified_user_function: declaration_specifiers user_type_name _declarator _function_tail compound_statement,
     /// `Greenlet::Greenlet(PyGreenlet *p) : base(p) { ... }`: an out-of-line
@@ -397,6 +406,7 @@ rust_graph_deep::grammar! { CPP {
         | &(scoped_type_name _declarator) declaration_statement
         | &(plain_type_name IDENT) declaration_statement
         | &(plain_type_name "*" IDENT) declaration_statement
+        | &(IDENT arguments "{") macro_block
         | expression_statement,
 
     if_statement: "if" parenthesized_expression _statement ["else" _statement],
@@ -861,6 +871,10 @@ mod kinds {
                     "class_specifier",
                     "class Holder {\npublic:\n    Holder() : value(0) {\n    }\n    int value;\n}",
                 )],
+        ),
+        (
+            "cpp_test_macro.cpp",
+            &[("macro_block", "TEST(Vector, PushesBack)\n{\n    int values[4] = {0};\n    values[0] = 1;\n}")],
         ),
         (
             "cpp_user_types.cpp",
