@@ -202,9 +202,16 @@ rust_graph_deep::grammar! { FORTRAN {
     io_control_item: "*" | _expression,
     io_items: _expression_list,
 
-    if_statement:
-        "if" paren_expression "then" NEWLINE _body_item* [else_clause] "end" "if",
-    else_clause: "else" NEWLINE _body_item*,
+    if_statement: "if" paren_expression if_rest,
+    /// After the condition: a block `THEN ... END IF`, or the one-line form
+    /// (`IF (x) RETURN`) that has no `THEN` and no `END IF` of its own.
+    if_rest:
+        "then" NEWLINE _body_item* else_clause* "end" "if"
+        | _statement_kind [NEWLINE],
+    /// `ELSE`, `ELSE IF (...)` and `ELSEIF (...)`: all three continue the same
+    /// `END IF`, so each is one clause of the open if, not a nested if.
+    else_clause: ("else" [if_then] | "elseif" paren_expression "then") NEWLINE _body_item*,
+    if_then: "if" paren_expression "then",
     do_statement: "do" [do_header] NEWLINE _body_item* "end" "do",
     do_header: _name "=" _expression "," _expression ["," _expression] | "while" paren_expression,
 
@@ -533,6 +540,24 @@ mod tests {
     fn dump_top_level_kinds() {
         harness::dump("fortran", &FORTRAN);
         harness::dump("malformed", &FORTRAN);
+    }
+
+    #[test]
+    fn an_else_if_continues_the_open_if() {
+        // `ELSE IF` and `ELSEIF` are clauses of the same `END IF`, not a nested if.
+        let src = b"      PROGRAM P\n      IF( X.LT.0 ) THEN\n         Y = 1\n      ELSE IF( X.EQ.0 ) THEN\n         Y = 2\n      ELSEIF( X.GT.0 ) THEN\n         Y = 3\n      ELSE\n         Y = 4\n      END IF\n      END\n";
+        let result = harness::parse(&FORTRAN, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src));
+        assert_eq!(result.top, ["program_statement", "if_statement", "end_statement"]);
+    }
+
+    #[test]
+    fn a_one_line_if_is_a_statement() {
+        // No `THEN`, no `END IF`: the statement after the condition is the body.
+        let src = b"      PROGRAM P\n      IF( N.EQ.0 ) RETURN\n      END\n";
+        let result = harness::parse(&FORTRAN, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src));
+        assert_eq!(result.top, ["program_statement", "if_statement", "end_statement"]);
     }
 
     #[test]
