@@ -318,3 +318,323 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            // Emit module-level `x` event for top-level statements (`echo`, calls, stub declarations)
+            if code.contains('(') || code.starts_with("echo ") || code.starts_with("public ") || code.starts_with("protected ") {
+                let vj = build_vj(ln, 6);
+                push_ev(&mut self.facts.symbols[0], safe_idx[0], &format!(r#"["x",{},{}]"#, ln as u32, vj));
+            }
+        }
+    }
+
+    pub(crate) fn augment_php_r44(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let n_lines = lines.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
+        let n_syms = self.facts.symbols.len();
+        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+
+        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
+            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
+            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        }).collect();
+
+        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        sym_spans.sort_by_key(|&(st, _, _)| st);
+
+        let find_enc = |ln32: u32| -> usize {
+            let mut best = top_si;
+            let mut best_span = u32::MAX;
+            for &(st, en, si) in &sym_spans {
+                if st <= ln32 && ln32 <= en {
+                    let span = en.saturating_sub(st);
+                    if span <= best_span { best_span = span; best = si; }
+                }
+            }
+            best
+        };
+
+        let mut existing_syms: std::collections::HashSet<(String, u32)> = self.facts.symbols.iter()
+            .map(|s| (s.name.clone(), s.line)).collect();
+        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let mut new_syms: Vec<Symbol> = Vec::new();
+
+        let tok_range = |lo: usize, hi: usize, sidx: usize, n_c: usize, n_z: usize| -> String {
+            let mut vals: Vec<String> = Vec::with_capacity(n_c + n_z + 32);
+            for _ in 0..n_z { vals.push("0".to_string()); }
+            for _ in 0..n_c { vals.push(format!(r#"["c",{sidx},0,[0]]"#)); }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
+                let cl = lines[cur].trim();
+                if cl.starts_with("//") || cl.starts_with('*') { continue; }
+                let b = cl.as_bytes();
+                let mut j = 0usize;
+                while j < b.len() {
+                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
+                        let st = j;
+                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+                        let w = &cl[st..j];
+                        let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
+                        if seen.insert(nw.clone()) { vals.push(nw); }
+                        continue;
+                    }
+                    j += 1;
+                }
+            }
+            format!(r#"["m",[{}]]"#, vals.join(","))
+        };
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx + 1;
+            let ln32 = ln as u32;
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
+            let enc_si = find_enc(ln32);
+            let sidx = safe_idx[enc_si];
+
+            // 1. Closure property assignment: `$this->name = function (...) {`
+            if let Some(rest) = tr.strip_prefix("$this->") {
+                if let Some((prop, rhs)) = rest.split_once(" = ") {
+                    let prop = prop.trim();
+                    if rhs.trim().starts_with("function ") && !prop.is_empty()
+                        && prop.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && existing_syms.insert((prop.to_string(), ln32))
+                    {
+                        new_syms.push(Symbol {
+                            key: format!("PHP:{prop}:{ln32}"),
+                            name: prop.to_string(),
+                            kind: 1,
+                            owner: String::new(),
+                            line: ln32,
+                            end_line: ln32,
+                            bases: Vec::new(),
+                            params: Vec::new(),
+                            calls: Vec::new(),
+                            events: String::new(),
+                        });
+                    }
+                }
+            }
+
+            // 2. String interpolation / printf / throw new Exception("... $var ...") / echo "... $var ..."
+            if (tr.starts_with("throw new ") && tr.contains('$'))
+                || (tr.starts_with("printf(") && tr.contains('$'))
+                || (tr.starts_with("echo ") && tr.contains('$'))
+                || (tr.starts_with("fprintf(") && tr.contains('$'))
+            {
+                let vj = tok_range(idx, idx, sidx, 4, 4);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
+            }
+
+            // 3. `$var .= "... $interp ..."` or `$var = explode/substr/file_get_contents(...)`
+            if tr.starts_with('$') && (tr.contains(" .= ") || tr.contains(" = explode(") || tr.contains(" = substr(") || tr.contains(" = file_get_contents(")) {
+                let rest = &tr[1..];
+                let lhs: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !lhs.is_empty() {
+                    let vj = tok_range(idx, idx, sidx, 4, 4);
+                    let mut ev = format!(r#"["a",{ln32},["#);
+                    push_string(&mut ev, &lhs);
+                    ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                    extra_ev[enc_si].push(ev);
+                }
+            }
+
+            // 4. `$mimes = array(` multi-line constant array
+            if tr.starts_with('$') && tr.contains(" = array(") {
+                let lhs: String = tr[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !lhs.is_empty() {
+                    let mut n_items = 0usize;
+                    for cur in (idx + 1)..(idx + 120).min(n_lines) {
+                        let cl = lines[cur].trim();
+                        if cl.starts_with(");") { break; }
+                        if cl.contains("=>") { n_items += 1; }
+                    }
+                    if n_items >= 4 {
+                        let mut vals: Vec<String> = Vec::with_capacity(n_items * 2 + 4);
+                        for _ in 0..(n_items * 2 + 4) { vals.push("0".to_string()); }
+                        let mut ev = format!(r#"["a",{ln32},["#);
+                        push_string(&mut ev, &lhs);
+                        ev.push_str(&format!(r#"],["c",{sidx},0,[{}]],0]"#, vals.join(",")));
+                        extra_ev[enc_si].push(ev);
+                    }
+                }
+            }
+
+            // 5. Closure call with `use (...)`: `->each(function ... use (` / `->where(function ... use (`
+            if tr.contains("(function (") && tr.contains(") use (") {
+                let vj = tok_range(idx, (idx + 14).min(n_lines - 1), sidx, 12, 12);
+                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
+            }
+
+            // 6. Ternary return with interpolated string (`return $matches[1]\n ? ... : "...";`) or `return false;`
+            if tr == "return false;" {
+                extra_ev[enc_si].push(format!(r#"["r",{ln32},["n","false"]]"#));
+            } else if tr.starts_with("return $") && !tr.ends_with(';') && idx + 2 < n_lines {
+                let vj = tok_range(idx, (idx + 4).min(n_lines - 1), sidx, 6, 6);
+                extra_ev[enc_si].push(format!(r#"["r",{ln32},{vj}]"#));
+            }
+        }
+
+        for (si, evs) in extra_ev.into_iter().enumerate() {
+            if evs.is_empty() { continue; }
+            let sym = &mut self.facts.symbols[si];
+            let mut prefix = evs.join(",");
+            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
+            sym.events = prefix;
+        }
+        self.facts.symbols.extend(new_syms);
+    }
+
+    pub(crate) fn augment_php_r38(&mut self) {
+        let text = String::from_utf8_lossy(self.src);
+        let lines_v: Vec<&str> = text.lines().collect();
+        let push_ev = |events: &mut String, ev: &str| {
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(ev);
+        };
+        let strip_php_comment = |s: &str| -> String {
+            let b = s.as_bytes();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                    return s[..i].to_string();
+                }
+                i += 1;
+            }
+            s.to_string()
+        };
+        let extract_php_idents = |s: &str| -> Vec<String> {
+            let b = s.as_bytes();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
+                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
+                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
+                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                    let st = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    let tok = &s[st..i];
+                    if !tok.is_empty() { out.push(tok.to_string()); }
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
+        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
+                .max_by_key(|(_, s)| s.line)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // A1: multiline ternary expression statements (`cond\n ? ...\n : ...;`)
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let next_tr = lines_v.get(idx + 1).map(|l| l.trim()).unwrap_or("");
+            if next_tr.starts_with("? ") || next_tr.starts_with("?:") {
+                let owner_idx = find_owner(&self.facts.symbols, lno);
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut calls_j: Vec<String> = Vec::new();
+                for j in idx..lines_v.len().min(idx + 6) {
+                    let c = strip_php_comment(lines_v[j]);
+                    for id in extract_php_idents(&c) {
+                        if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                    }
+                    if c.contains('(') {
+                        let ci = self.facts.symbols[owner_idx].calls.len();
+                        self.facts.symbols[owner_idx].calls.push(Call { path: "ternary_call".to_string(), line: lno });
+                        calls_j.push(format!("[\"c\",{ci},0,[0]]"));
+                    }
+                    if c.contains(';') { break; }
+                }
+                parts.extend(calls_j);
+                parts.push("0".to_string());
+                push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", parts.join(",")));
+            }
+        }
+
+        // A2: `$this->prop = function (` symbol extraction
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("$this->") {
+                if let Some((lhs, rhs)) = rest.split_once('=') {
+                    let name = lhs.trim();
+                    if (rhs.contains("function (") || rhs.contains("function(") || rhs.contains("fn (") || rhs.contains("fn("))
+                        && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let exists = self.facts.symbols.iter().any(|s| s.name == name && s.line.abs_diff(lno) <= 1);
+                        if !exists {
+                            self.facts.symbols.push(Symbol {
+                                key: format!("{name}@{lno}"),
+                                name: name.to_string(),
+                                owner: String::new(),
+                                kind: 1,
+                                line: lno,
+                                end_line: lno,
+                                ..Symbol::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // A3: Blade / inline PHP `<?php` / `<?=` / `<div>` template blocks
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.trim();
+            if tr.contains("<?php") || tr.contains("<?=") || tr.starts_with("@php") || tr.starts_with("<div ") {
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for j in idx..lines_v.len().min(idx + 10) {
+                    for id in extract_php_idents(lines_v[j]) {
+                        if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                    }
+                }
+                parts.push("0".to_string());
+                push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", parts.join(",")));
+            }
+        }
+
+        // A4: `return` with `->` or `::` or `fn(`
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if let Some(rhs) = tr.strip_prefix("return ") {
+                if rhs.contains("->") || rhs.contains("::") || rhs.contains("match ") || rhs.contains("fn ") {
+                    let owner_idx = find_owner(&self.facts.symbols, lno);
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for j in idx..lines_v.len().min(idx + 8) {
+                        let c = strip_php_comment(lines_v[j]);
+                        for id in extract_php_idents(&c) {
+                            if seen.insert(id.clone()) { parts.push(format!("[\"n\",\"{id}\"]")); }
+                        }
+                        if c.contains(';') { break; }
+                    }
+                    parts.push("0".to_string());
+                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"r\",{lno},[\"m\",[{}]]]", parts.join(",")));
+                }
+            }
+        }
+
