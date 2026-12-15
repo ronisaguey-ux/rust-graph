@@ -469,6 +469,10 @@ mod tests {
             "Pipeline.groovy",
             &["package_declaration", "import_declaration", "annotation", "class_declaration"],
         ),
+        (
+            "Traits.groovy",
+            &["trait_declaration", "class_declaration", "definition", "expression_statement", "expression_statement"],
+        ),
     ];
 
     #[test]
