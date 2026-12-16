@@ -4020,16 +4020,17 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
         let nameless_scope = matches!(tag, "HS" | "TCL")
             && scoped.iter().all(|atom| !atom.starts_with("n:") && !atom.starts_with("k:"));
         if !scoped.is_empty() && !nameless_scope {
-            // PowerShell right-nests a command and its arguments into one
-            // lexer call, so a `param(...)` block is one call spanning many
-            // CST statements, and the CST files each statement's names as
-            // siblings of its calls rather than inside them. When the whole
-            // statement pool holds every name the call wants, it answers
-            // the same question the scoped pool answers; keep it. Every
-            // other language keeps the scoped pool.
-            let ps_statement_covers = tag == "PS1"
+            // PowerShell and Ruby right-nest a command and its arguments
+            // into one lexer call, so a `param(...)` block or a command with a
+            // block is one call spanning many CST statements, and the CST
+            // files each statement's names as siblings of its calls rather
+            // than inside them. When the whole statement pool holds every
+            // name the call wants, it answers the same question the scoped
+            // pool answers; keep it. Every other language keeps the scoped
+            // pool.
+            let statement_pool_covers = matches!(tag, "PS1" | "RB")
                 && wanted.iter().all(|want| want == "call" || want == "0" || found.iter().any(|atom| atom == want));
-            if !ps_statement_covers {
+            if !statement_pool_covers {
                 found = scoped;
             }
         }
