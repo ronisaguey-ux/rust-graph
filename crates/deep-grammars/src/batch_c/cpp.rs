@@ -188,15 +188,20 @@ rust_graph_deep::grammar! { CPP {
         | namespace_definition
         | template_declaration
         | using_declaration
+        // A leading standard attribute: `[[nodiscard]] int f();`. The next item
+        // is parsed normally, so the attribute never has to be understood.
+        | attributed_item
+        // `TEST(Vector, PushesBack) { … }`: a test macro opens a block, so the
+        // call is not a statement that wants its `;` - nothing in C++ reads
+        // the two together otherwise, so the shape is guarded by the block.
+        // Before `declaration_statement`, because a braced initializer makes
+        // `TEST(x) { … }` look like a declaration with one.
+        | &(IDENT arguments "{") macro_block
         | declaration_statement
         | static_assert_statement
         | asm_statement
         | ";"
-        | &(IDENT arguments ";") macro_call_statement
-        // `TEST(Vector, PushesBack) { … }`: a test macro opens a block, so the
-        // call is not a statement that wants its `;` - nothing in C++ reads
-        // the two together otherwise, so the shape is guarded by the block.
-        | &(IDENT arguments "{") macro_block,
+        | &(IDENT arguments ";") macro_call_statement,
 
     /// `extern "C" { ... }`: a linkage block.
     linkage_specification: "extern" string ("{" _top_item* "}" | _top_item),
@@ -267,7 +272,7 @@ rust_graph_deep::grammar! { CPP {
     constructor_declaration: user_type_name IDENT arguments ("," _init_declarator)* ";",
     _scoped_qualified_declaration: declaration_specifiers scoped_type_name (_init_declarator % ",") ";",
     _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
-    _init_declarator: _declarator attribute* [_function_tail] [":" _expression@assign] ["=" ("default" | "delete" | _initializer)],
+    _init_declarator: _declarator (attribute | standard_attribute)* [_function_tail] [":" _expression@assign] ["=" ("default" | "delete" | _initializer)] [initializer_list],
     _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign | initializer_list,
     initializer_list: "{" (_initializer %? ",") "}",
     designated_field: "." IDENT "=" _initializer,
@@ -296,6 +301,15 @@ rust_graph_deep::grammar! { CPP {
         | "__extension__"
         | attribute
         | type_specifier,
+    /// `[[nodiscard]]`, `[[gnu::always_inline]]`, `[[deprecated("...")]]`: two
+    /// bracket groups, the outer one pairing with the last `]`.
+    standard_attribute: "[" standard_attribute_body "]",
+    standard_attribute_body: "[" _attribute_content* "]",
+    _attribute_content:
+        IDENT | "::" | "," | "..." | STR | NUMBER
+        | arguments | template_arguments
+        | "=" | "||" | "&&" | "!" | "?" | ":" | "==" | "!=" | ">" | "<=" | ">="
+        | "|" | "&" | "+" | "-" | "*" | "/" | "%",
     /// `__attribute__((packed, aligned(4)))` and `__declspec(dllexport)`.
     attribute: ("__attribute__" | "__declspec") attribute_arguments,
     attribute_arguments: "(" attribute_body ")",
@@ -315,7 +329,7 @@ rust_graph_deep::grammar! { CPP {
 
     enum_specifier: "enum" ["class" | "struct"] [IDENT] [":" _type_id] [enum_body],
     enum_body: "{" (_enumerator %? ",") "}",
-    _enumerator: IDENT ["=" _expression@assign],
+    _enumerator: IDENT ["=" _expression@assign] standard_attribute*,
 
     // ---- namespaces, using, templates ----
 
@@ -344,7 +358,8 @@ rust_graph_deep::grammar! { CPP {
     /// (`make_void<Ts...>`). The type reading is tried first, so `Foo<Bar>`
     /// keeps naming a type; the others only take what a type cannot be.
     template_arguments: "<" (_template_argument_pack % ",") _gt,
-    _template_argument: _type_id | &(_expression) _expression@add,
+    _template_argument: &(declaration_specifiers parameter_list) function_type | _type_id | &(_expression) _expression@add,
+    function_type: declaration_specifiers parameter_list,
     _template_argument_pack: _template_argument ["..."],
     _gt: ">" | GT_JOINED,
 
@@ -366,11 +381,15 @@ rust_graph_deep::grammar! { CPP {
         // `JSON_PRIVATE_UNLESS_TESTED:`: a macro standing where `private:` would.
         | &(IDENT ":") macro_access_specifier
         | &(IDENT+ _macro_line_tail) macro_line
+        | attributed_member
         | template_declaration
         | declaration_statement
         | ";",
     access_specifier: ("public" | "private" | "protected") ":",
     macro_access_specifier: IDENT ":",
+    /// `[[nodiscard]] class X {}`: the attribute decorates the item after it.
+    attributed_item: standard_attribute+ _top_item,
+    attributed_member: standard_attribute+ _class_member,
     constructor_definition: IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
     destructor_definition: "~" IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
     destructor_declaration: "~" IDENT parameter_list [noexcept_spec] ";",
@@ -471,7 +490,7 @@ rust_graph_deep::grammar! { CPP {
     _for_declaration: declaration_specifiers (_init_declarator % ","),
     _for_user_declaration: user_type_name (_init_declarator % ","),
     parenthesized_expression: "(" _expression ")",
-    return_statement: "return" [_expression] ";",
+    return_statement: "return" [_expression | initializer_list] ";",
     break_statement: "break" ";",
     continue_statement: "continue" ";",
     goto_statement: "goto" (IDENT | "*" _expression) ";",
