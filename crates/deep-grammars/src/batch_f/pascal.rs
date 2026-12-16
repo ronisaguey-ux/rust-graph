@@ -322,7 +322,7 @@ rust_graph_deep::grammar! { PASCAL {
         postfix "^" => dereference,
     },
 
-    _argument: _expression | _name ":" _expression,
+    _argument: &(_name ":") _name ":" _expression | _expression,
     array_type: "array" [array_indices] "of" (_type | "const"),
     array_indices: "[" _expression (".." _expression)? ("," _expression (".." _expression)?)* "]",
     enumeration_type: "(" _name ["=" _expression] ("," _name ["=" _expression])* ")",
@@ -340,7 +340,9 @@ rust_graph_deep::grammar! { PASCAL {
     _name: IDENT,
     set_constructor: "[" [set_element %? ","] "]",
     set_element: _expression [".." _expression],
-    parenthesized_expression: "(" _expression ("," _expression)* ")",
+    parenthesized_expression: "(" [paren_item (paren_separator paren_item)* [paren_separator]] ")",
+    paren_separator: "," | ";",
+    paren_item: _argument,
 } }
 
 pub fn lex_pascal(c: &mut Cursor) -> Kind {
