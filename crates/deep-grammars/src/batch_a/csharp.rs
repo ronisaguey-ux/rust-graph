@@ -235,7 +235,13 @@ rust_graph_deep::grammar! { CSHARP {
     _top:
         using_directive
         | &([attributes] [modifiers] "namespace") namespace_declaration
-        | _type_declaration
+        // The predicate names the declaration keyword so a standalone attribute
+        // section below can be told apart from a declaration's own attributes.
+        | &([attributes] [modifiers] ("class" | "struct" | "interface" | "enum" | "record" | "delegate")) _type_declaration
+        // `[assembly: CLSCompliant(true)]`: a global attribute stands alone, and the
+        // only attribute-led alternative was a type declaration, so a file of
+        // them was recovered as ERRORs at the top (AssemblyAttributes.cs).
+        | attributes
         | ";",
 
     using_directive: ["global"] "using" (using_static | _alias_directive | &(using_group) using_group | using_plain),
@@ -726,7 +732,11 @@ rust_graph_deep::grammar! { CSHARP {
     anonymous_body: "{" (_anonymous_member %? ",") "}",
     _anonymous_member: _name "=" _expression,
     object_initializer: "{" (_initializer_item %? ",") "}",
-    _initializer_item: &(_name "=") _name "=" _expression | _expression,
+    // `int[,] table = { { 00, 02 }, { 06, 01 } }`: a multidimensional initialiser
+    // nests its rows, and an item could only be an expression - a brace is
+    // not one - so every row was an ERROR of its own (the four Lunisolar
+    // calendars: 1,562 error nodes in KoreanLunisolarCalendar.cs alone).
+    _initializer_item: &(_name "=") _name "=" _expression | array_initializer | _expression,
     array_initializer: "{" (_initializer_item %? ",") "}",
     subscript: "[" _expression ("," _expression)* "]",
     throw_expression: "throw" _expression,
@@ -762,7 +772,7 @@ rust_graph_deep::grammar! { CSHARP {
     _plain_name:
         IDENT | "async" | "record" | "partial" | "where" | "get" | "set" | "init" | "add"
         | "remove" | "value" | "when" | "required" | "global" | "dynamic" | "scoped"
-        | "yield" | "alias" | "not",
+        | "yield" | "alias" | "not" | "file",
     _type_name: _name | KW_VAR,
 } }
 
