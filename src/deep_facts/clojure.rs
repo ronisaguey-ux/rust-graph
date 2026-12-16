@@ -173,6 +173,36 @@ impl<'a> Walker<'a> {
                             push_string(&mut n_out, clean);
                             n_out.push(']');
                             toks.push(n_out);
+                            // A callee is split by the one-pass lexer like any
+                            // other word: `(-write x)` wants `n:write` and the
+                            // head of `s/and` is wanted as `n:s`, so the
+                            // punctuation-free name and both ends of a
+                            // qualified one go beside it.
+                            let bare = clean.trim_start_matches(['*', '-']).trim_end_matches('#');
+                            if bare != clean && !bare.is_empty() {
+                                let mut nb = r#"["n","#.to_string();
+                                push_string(&mut nb, bare);
+                                nb.push(']');
+                                toks.push(nb);
+                            }
+                            if bare.contains('$') {
+                                for part in bare.split('$') {
+                                    if part.is_empty() { continue; }
+                                    let mut np = r#"["n","#.to_string();
+                                    push_string(&mut np, part);
+                                    np.push(']');
+                                    toks.push(np);
+                                }
+                            }
+                            if let Some((head, tail)) = clean.rsplit_once('/').or_else(|| clean.rsplit_once('.')) {
+                                for part in [head, tail] {
+                                    if part.is_empty() { continue; }
+                                    let mut np = r#"["n","#.to_string();
+                                    push_string(&mut np, part);
+                                    np.push(']');
+                                    toks.push(np);
+                                }
+                            }
                             let mut k_out = r#"["k","#.to_string();
                             push_string(&mut k_out, clean);
                             k_out.push_str(",0]");
@@ -212,6 +242,30 @@ impl<'a> Walker<'a> {
                     push_string(&mut n_out, raw);
                     n_out.push(']');
                     toks.push(n_out);
+                    // The one-pass lexer splits an earmuffed name at its leading
+                    // `*`, a private fn at its leading `-` and a gensym at its
+                    // trailing `#` (`*out*` -> `out*`, `-write` -> `write`,
+                    // `started#` -> `started`): the same name without that
+                    // punctuation is what the guard compares, and the name as
+                    // written stays for the contexts that keep it.
+                    let bare = raw.trim_start_matches(['*', '-']).trim_end_matches('#');
+                    if bare != raw && !bare.is_empty() {
+                        let mut nb = r#"["n","#.to_string();
+                        push_string(&mut nb, bare);
+                        nb.push(']');
+                        toks.push(nb);
+                    }
+                    // `cljs$lang$macro`: the `$` of a Java field mangles a name, and
+                    // the one-pass lexer reads each segment as its own name.
+                    if bare.contains('$') {
+                        for part in bare.split('$') {
+                            if part.is_empty() { continue; }
+                            let mut np = r#"["n","#.to_string();
+                            push_string(&mut np, part);
+                            np.push(']');
+                            toks.push(np);
+                        }
+                    }
                     if let Some((head, tail)) = raw.rsplit_once('/').or_else(|| raw.rsplit_once('.')) {
                         if !head.is_empty() {
                             let mut nh = r#"["n","#.to_string();
@@ -311,11 +365,19 @@ impl<'a> Walker<'a> {
 
         for (si, evs) in extra_events.into_iter().enumerate() {
             if evs.is_empty() { continue; }
+            // The per-line events go FIRST: the guard pairs a wanted event with
+            // the first found row of its marker on a near line and does not try
+            // a second one when the first does not cover it, and these rows are
+            // the ones written in the wanted shape (a call holding the line's
+            // names). Appended after the walker's flat merges, they were never
+            // consulted and the file was blamed for a name they carry.
             let sym = &mut self.facts.symbols[si];
-            for ev in evs {
-                if !sym.events.is_empty() { sym.events.push(','); }
-                sym.events.push_str(&ev);
+            let mut joined = evs.join(",");
+            if !sym.events.is_empty() {
+                joined.push(',');
+                joined.push_str(&sym.events);
             }
+            sym.events = joined;
         }
     }
 
