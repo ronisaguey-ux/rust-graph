@@ -11,6 +11,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_MODULE};
+#[cfg(feature = "coroner-facts")]
+use crate::facts::{CommentMetrics, CoronerSymbol, BINDING_PARAM};
 use crate::index::Index;
 use crate::json::{push_list, push_optional, push_string};
 use crate::langs::{self, Language};
@@ -291,6 +293,122 @@ fn symbol_row(path: &str, tag: &str, symbol: &Symbol) -> String {
     row
 }
 
+/// Coroner's fields on a symbol row, present only when the record carries them
+/// (the `coroner-facts` build and a symbol the CST span matched).
+#[cfg(feature = "coroner-facts")]
+fn push_coroner(row: &mut String, coroner: &CoronerSymbol) {
+    let metrics = &coroner.structure;
+    row.push_str(&format!(
+        ",\"structure_metrics\":{{\"loc\":{},\"branch_count\":{},\"max_nesting_depth\":{},\"param_count\":{},\"is_forwarding_wrapper\":{},\"empty_catch_spans\":[",
+        metrics.loc, metrics.branch_count, metrics.max_nesting_depth, metrics.param_count, metrics.is_forwarding_wrapper
+    ));
+    for (position, (first, last)) in metrics.empty_catch_spans.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        row.push_str(&format!("[{first},{last}]"));
+    }
+    row.push_str("],\"mutable_default_params\":[");
+    for (position, name) in metrics.mutable_default_params.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        push_string(row, name);
+    }
+    row.push_str("]");
+    push_comment_metrics(row, &coroner.comments, "comment_metrics");
+    row.push_str(",\"resource_events\":[");
+    for (position, event) in coroner.resources.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        row.push_str(&format!("{{\"line\":{},\"event\":\"{}\",\"name\":", event.line, event.kind()));
+        push_string(row, &event.name);
+        row.push_str(&format!(",\"scoped\":{}}}", event.scoped));
+    }
+    row.push(']');
+    row.push_str(",\"scope_refs\":{\"bindings\":[");
+    for (position, binding) in coroner.scopes.bindings.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        row.push_str("{\"name\":");
+        push_string(row, &binding.name);
+        row.push_str(&format!(",\"kind\":\"{}\",\"line\":{}}}", if binding.kind == BINDING_PARAM { "param" } else { "local" }, binding.line));
+    }
+    row.push_str("],\"reads\":{");
+    for (position, (name, count)) in coroner.scopes.reads.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        push_string(row, name);
+        row.push_str(&format!(":{count}"));
+    }
+    row.push_str("},\"writes\":{");
+    for (position, (name, count)) in coroner.scopes.writes.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        push_string(row, name);
+        row.push_str(&format!(":{count}"));
+    }
+    row.push_str("},\"shadowed\":[");
+    for (position, (name, line, shadows)) in coroner.scopes.shadowed.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        row.push('[');
+        push_string(row, name);
+        row.push_str(&format!(",{line},{shadows}]"));
+    }
+    row.push_str("],\"unused_returns\":[");
+    for (position, (line, start, end)) in coroner.scopes.discarded_calls.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        row.push_str(&format!("[{line},{start},{end}]"));
+    }
+    row.push_str("]}");
+    row.push_str(",\"cfg_blocks\":{\"terminators\":[");
+    for (position, terminator) in coroner.cfg.terminators.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        push_string(row, terminator);
+    }
+    row.push_str("],\"literal_folds\":[");
+    for (position, (line, text, start, end)) in coroner.cfg.literal_folds.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        row.push_str(&format!("[{line},"));
+        push_string(row, text);
+        row.push_str(&format!(",{start},{end}]"));
+    }
+    row.push_str("]},\"unreachable_spans\":[");
+    for (position, (first, last, start, end)) in coroner.cfg.unreachable_spans.iter().enumerate() {
+        if position > 0 {
+            row.push(',');
+        }
+        row.push_str(&format!("[{first},{last},{start},{end}]"));
+    }
+    row.push_str("],\"normalized_cst_hash\":");
+    push_string(row, &format!("{:016x}", coroner.cst.hash));
+    row.push_str(&format!(",\"node_count\":{}", coroner.cst.node_count));
+}
+
+/// A comment-metrics object, named or bare (the sources row's file metrics).
+#[cfg(feature = "coroner-facts")]
+fn push_comment_metrics(row: &mut String, metrics: &CommentMetrics, name: &str) {
+    if !name.is_empty() {
+        row.push_str(&format!(",\"{name}\":"));
+    }
+    row.push_str(&format!(
+        "{{\"comment_lines\":{},\"code_lines\":{},\"identifier_overlap\":{:.4}}}",
+        metrics.comment_lines, metrics.code_lines, metrics.identifier_overlap
+    ));
+}
+
 fn top(map: HashMap<String, u64>) -> Vec<(String, u64)> {
     let mut rows: Vec<(String, u64)> = map.into_iter().collect();
     rows.sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
@@ -456,12 +574,21 @@ fn resolve_file(
         row.push_str(",\"tag\":\"EXTRACTED\"}");
         out.imports.row(&row)?;
     }
-    for symbol in &facts.symbols {
+    for (position, symbol) in facts.symbols.iter().enumerate() {
         let caller = format!("{path}:{}", symbol.key);
-        if symbol.kind != KIND_MODULE {
-            out.symbols.row(&symbol_row(path, &facts.tag, symbol))?;
-        } else if !symbol.events.is_empty() {
-            out.symbols.row(&symbol_row(path, &facts.tag, symbol))?;
+        if symbol.kind != KIND_MODULE || !symbol.events.is_empty() {
+            let mut row = symbol_row(path, &facts.tag, symbol);
+            // The Coroner fields ride after the row's own: the row is appended to,
+            // never rebuilt, so a record without them is byte for byte the old one.
+            #[cfg(feature = "coroner-facts")]
+            {
+                if let Some(coroner) = facts.coroner.as_deref().and_then(|file| file.symbol(position)) {
+                    row.truncate(row.len() - 1);
+                    push_coroner(&mut row, coroner);
+                    row.push('}');
+                }
+            }
+            out.symbols.row(&row)?;
         }
         let mut calls = String::from("[");
         for (position, call) in symbol.calls.iter().enumerate() {
@@ -601,12 +728,20 @@ pub fn build(options: &Options) -> io::Result<()> {
         let mut row = String::from("{\"path\":");
         push_string(&mut row, &path);
         row.push_str(&format!(
-            ",\"lang\":\"{}\",\"sha256\":\"{}\",\"bytes\":{},\"lines\":{}}}",
+            ",\"lang\":\"{}\",\"sha256\":\"{}\",\"bytes\":{},\"lines\":{}",
             facts.tag,
             hex(&entry.sha),
             entry.bytes,
             facts.lines
-        )); #[cfg(all(feature = "deep", feature = "parser"))] parser_state.note(&mut row, &path);
+        ));
+        #[cfg(feature = "coroner-facts")]
+        {
+            if let Some(file) = facts.coroner.as_deref() {
+                push_comment_metrics(&mut row, &file.comments, "comment_metrics");
+            }
+        }
+        row.push('}');
+        #[cfg(all(feature = "deep", feature = "parser"))] parser_state.note(&mut row, &path);
         sections.sources.row(&row)?;
         let defined = facts.symbols.iter().filter(|symbol| symbol.kind != KIND_MODULE).count() as u64;
         symbol_count += defined;
@@ -845,7 +980,7 @@ mod deep_run {
     /// parser is never served to another, which is what keeps a lexer-built
     /// cache from silently standing in for a requested CST parse.
     pub(super) fn bits() -> u32 {
-        match get() {
+        let mode = match get() {
             PathMode::Auto => 1,
             PathMode::Deep => 2,
             PathMode::Lexer => 3,
@@ -853,7 +988,10 @@ mod deep_run {
             // word means the pack and the provenance file it meets are both
             // void, so an audit always reads the tree as it stands.
             PathMode::Compare => 4,
-        }
+        };
+        // The record's layout depends on the Coroner feature too: a pack
+        // written with it must never be served to a build without it.
+        mode | if cfg!(feature = "coroner-facts") { 1 << 7 } else { 0 }
     }
 
     /// What one file's facts went through.
