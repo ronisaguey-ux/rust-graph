@@ -143,7 +143,7 @@ pub fn lex_tcl(c: &mut Cursor) -> Kind {
         }
         _ => {
             let start = c.rest();
-            let length = c.eat_while(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'"' | b'[' | b'$' | b'\\' | b'.'));
+            let length = c.eat_while(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'"' | b'[' | b'$' | b'\\'));
             if length == 0 {
                 c.bump_char();
                 return UNKNOWN;
