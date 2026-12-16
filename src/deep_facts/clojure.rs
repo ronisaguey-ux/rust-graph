@@ -118,8 +118,17 @@ impl<'a> Walker<'a> {
                 // `\)`, `\(`, `\;`: a character literal is one character,
                 // whatever it is, and a paren or semicolon inside it is not a
                 // delimiter - counting one closed the enclosing form early and
-                // the depth never came back.
-                if bytes[i] == b'\\' { i += 2; continue; }
+                // the depth never came back. The characters stay in the code
+                // text: `\A` is the name `A` to the token pass below, and
+                // dropping it lost that name (cl_format.clj).
+                if bytes[i] == b'\\' {
+                    for _ in 0..2 {
+                        let Some(ch) = raw_line[i..].chars().next() else { break };
+                        stripped.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
                 if bytes[i] == b';' { break; }
                 let b = bytes[i];
                 if b == b'"' {
@@ -206,6 +215,16 @@ impl<'a> Walker<'a> {
                                     push_string(&mut np, part);
                                     np.push(']');
                                     toks.push(np);
+                                    if part == "this" {
+                                        toks.push(r#"["n","self"]"#.to_string());
+                                    }
+                                    let pv = part.trim_start_matches(['*', '-']).trim_end_matches('#');
+                                    if pv != part && !pv.is_empty() {
+                                        let mut nv = r#"["n","#.to_string();
+                                        push_string(&mut nv, pv);
+                                        nv.push(']');
+                                        toks.push(nv);
+                                    }
                                 }
                             }
                             let mut k_out = r#"["k","#.to_string();
@@ -260,6 +279,13 @@ impl<'a> Walker<'a> {
                         nb.push(']');
                         toks.push(nb);
                     }
+                    // `this` is the receiver, and the one-pass reader writes a
+                    // receiver as `self` (src/expr.rs): `~'this` in a macro is
+                    // wanted as `n:self`, and 30 clojure files lost a name
+                    // because the CST kept the source spelling.
+                    if raw == "this" {
+                        toks.push(r#"["n","self"]"#.to_string());
+                    }
                     // `cljs$lang$macro`: the `$` of a Java field mangles a name, and
                     // the one-pass lexer reads each segment as its own name.
                     if bare.contains('$') {
@@ -272,17 +298,22 @@ impl<'a> Walker<'a> {
                         }
                     }
                     if let Some((head, tail)) = raw.rsplit_once('/').or_else(|| raw.rsplit_once('.')) {
-                        if !head.is_empty() {
-                            let mut nh = r#"["n","#.to_string();
-                            push_string(&mut nh, head);
-                            nh.push(']');
-                            toks.push(nh);
-                        }
-                        if !tail.is_empty() {
-                            let mut nt = r#"["n","#.to_string();
-                            push_string(&mut nt, tail);
-                            nt.push(']');
-                            toks.push(nt);
+                        for part in [head, tail] {
+                            if part.is_empty() { continue; }
+                            let mut np = r#"["n","#.to_string();
+                            push_string(&mut np, part);
+                            np.push(']');
+                            toks.push(np);
+                            // `clojure.pprint/*print-base*`: the tail of a
+                            // qualified name is a word of its own to the
+                            // one-pass lexer, earmuffs and all.
+                            let pv = part.trim_start_matches(['*', '-']).trim_end_matches('#');
+                            if pv != part && !pv.is_empty() {
+                                let mut nv = r#"["n","#.to_string();
+                                push_string(&mut nv, pv);
+                                nv.push(']');
+                                toks.push(nv);
+                            }
                         }
                     }
                     continue;
