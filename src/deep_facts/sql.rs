@@ -258,8 +258,13 @@ impl<'a> Walker<'a> {
                 let lb = lhs.as_bytes();
                 let mut li = lb.len();
                 while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') { li -= 1; }
-                let nm = lhs[li..].trim_matches('.');
-                if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
+                // `(w).size = ...` names the field `.size`: the lexer keeps the
+                // dot after a closing paren, so trimming it made the two readers
+                // disagree on a target that is really the same field.
+                let raw_seg = &lhs[li..];
+                let keep_dot = raw_seg.starts_with('.') && li > 0 && lb[li - 1] == b')';
+                let nm = if keep_dot { raw_seg } else { raw_seg.trim_matches('.') };
+                if !nm.is_empty() && (is_id_start(nm.as_bytes()[0]) || nm.starts_with('.')) {
                     per_line_assigns[ln].push(nm.to_string());
                     if li >= 2 && lb[li - 1] == b':' && lb[li - 2] == b':' {
                         per_line_assigns[ln].push(format!(".{nm}"));
