@@ -294,6 +294,8 @@ rust_graph_deep::grammar! { SQL {
         KW_INHERITS = "INHERITS",
         KW_PARALLEL = "PARALLEL",
         KW_RETURN = "RETURN",
+        KW_REFRESH = "REFRESH",
+        KW_CONVERSION = "CONVERSION",
         KW_PUBLICATION = "PUBLICATION",
         KW_SUBSCRIPTION = "SUBSCRIPTION",
         KW_COLLATION = "COLLATION",
@@ -341,6 +343,7 @@ rust_graph_deep::grammar! { SQL {
             | vacuum_statement
             | analyze_statement
             | cluster_statement
+            | refresh_statement
             | checkpoint_statement
             | listen_statement
             | notify_statement
@@ -368,9 +371,11 @@ rust_graph_deep::grammar! { SQL {
             | create_statistics_statement
             | create_text_search_statement
             | create_foreign_table_statement
+            | create_foreign_data_statement
             | create_publication_statement
             | create_subscription_statement
             | create_collation_statement
+            | create_conversion_statement
             | create_server_statement
             | create_database_statement
             | create_user_statement
@@ -409,7 +414,7 @@ rust_graph_deep::grammar! { SQL {
     select_item: "*" | qualified_star | _expression ["AS"] [alias],
     into_clause: "INTO" ["TEMP" | "TEMPORARY" | "UNLOGGED"] ["TABLE"] _entity,
     qualified_star: _entity "." "*",
-    alias: _entity,
+    alias: _entity | "TRUE" | "FALSE" | "CONSTRAINT",
     set_operator: "UNION" ["ALL"] | "INTERSECT" | "EXCEPT",
 
     from_clause: "FROM" (table_reference % ","),
@@ -423,7 +428,7 @@ rust_graph_deep::grammar! { SQL {
     tablesample_args: "(" _expression ")",
     table_name:
         ["ONLY"] ["LATERAL"]
-        (_entity [call_arguments] | paren_expression) ["WITH" "ORDINALITY"],
+        (qualified_entity [call_arguments] | paren_expression) ["WITH" "ORDINALITY"],
     join_clause:
         ["NATURAL"] [("INNER" | "LEFT" | "RIGHT" | "FULL") ["OUTER"] | "CROSS"] "JOIN" table_name [["AS"] alias] [join_condition],
     join_condition: "ON" _expression | "USING" column_list,
@@ -472,7 +477,8 @@ rust_graph_deep::grammar! { SQL {
     conflict_action: "NOTHING" | "UPDATE" "SET" (assignment % ",") ["WHERE" _expression],
 
     update_statement: "UPDATE" table_reference "SET" (assignment % ",") [from_clause] [where_clause] [returning_clause],
-    assignment: (_column | column_list) "=" _expression,
+    assignment: (column_ref | column_list) "=" _expression,
+    column_ref: _column (subscript_body | "." _column)*,
     delete_statement: "DELETE" "FROM" table_reference [using_clause] [where_clause] [returning_clause],
     using_clause: "USING" (table_reference % ","),
     returning_clause: "RETURNING" (returning_item % ","),
@@ -528,7 +534,7 @@ rust_graph_deep::grammar! { SQL {
         | "CHECK" check_body
         | "COLLATE" _entity
         | "GENERATED" ("ALWAYS" | "BY" "DEFAULT") "AS"
-          ("IDENTITY" [identity_options] | generated_expr "STORED")
+          ("IDENTITY" [identity_options] | generated_expr _entity)
         | "CONSTRAINT" _entity
         | "DEFERRABLE" ["INITIALLY" _entity]
         | "NOT" "DEFERRABLE" ["INITIALLY" _entity],
@@ -607,7 +613,7 @@ rust_graph_deep::grammar! { SQL {
     /// the optional action list and this tail never compete for one token.
     alter_post_action_tail: (alter_word_after_action)*,
     alter_word_after_action:
-        _entity | NUMBER | STRING | "," | alter_parens | "=" | COLON2
+        _entity | NUMBER | STRING | "," | alter_parens | "=" | COLON2 | "."
         | "TABLE" | "TO" | "USING" | "VALUES" | "IN" | "ON" | "PARTITION"
         | "NO" | "NOT" | "IF" | "EXISTS" | "DEFAULT" | "BY" | "WITH" | "FROM"
         | "CASCADE" | "RESTRICT" | "CONCURRENTLY" | "DEFERRABLE" | "INITIALLY"
@@ -617,7 +623,7 @@ rust_graph_deep::grammar! { SQL {
     alter_loose_tail: (alter_word)*,
     alter_parens: "(" (alter_word)* ")",
     alter_word:
-        _entity | NUMBER | STRING | "," | alter_parens | "=" | COLON2
+        _entity | NUMBER | STRING | "," | alter_parens | "=" | COLON2 | "."
         | "TABLE" | "SET" | "ADD" | "DROP" | "ALTER" | "RENAME" | "TO"
         | "USING" | "VALUES" | "IN" | "ON" | "PARTITION"
         | "NO" | "NOT" | "IF" | "EXISTS" | "DEFAULT" | "BY" | "WITH" | "FROM"
@@ -649,12 +655,9 @@ rust_graph_deep::grammar! { SQL {
         "DROP" (drop_head)* ["IF" "EXISTS"] ((_entity [call_arguments]) % ",")
         ["CASCADE" | "RESTRICT"] (drop_tail)*,
     drop_head:
-        "TABLE" | "VIEW" | "INDEX" | "SCHEMA" | "SEQUENCE" | "TYPE" | "FUNCTION"
-        | "TRIGGER" | "POLICY" | "DOMAIN" | "AGGREGATE" | "OPERATOR" | "CAST"
-        | "EXTENSION" | "ROLE" | "STATISTICS" | "LANGUAGE" | "TABLESPACE"
-        | "TEXT" | "FOREIGN" | "GROUP" | "PROCEDURE" | "CONCURRENTLY" | "MATERIALIZED"
-        | "PUBLICATION" | "SUBSCRIPTION" | "COLLATION" | "SERVER" | "DATABASE" | "USER"
-        | "EVENT" | "RULE" | "OWNED" | "BY",
+        _entity
+        | "TABLE" | "FUNCTION" | "TRIGGER" | "POLICY" | "DOMAIN" | "AGGREGATE" | "OPERATOR"
+        | "CAST" | "FOREIGN" | "GROUP" | "PROCEDURE" | "CONCURRENTLY",
     drop_tail: "ON" table_name | "USING" _entity | "FROM" _entity | drop_cast_target,
     drop_cast_target: "(" data_type "AS" data_type ")",
     cast_targets: "(" data_type "AS" data_type ")",
@@ -677,9 +680,9 @@ rust_graph_deep::grammar! { SQL {
             | "ROLE" _entity
             | "SESSION" "AUTHORIZATION" _entity
             | ("SESSION" | "LOCAL") _column "=" (_expression % ",")
-            | _column "=" (_expression % ",")
+            | _column "=" (set_value % ",")
             | column_list "=" _expression
-            | _column "TO" (_expression % ",")
+            | _column "TO" (set_value % ",")
             | _column "FROM" "CURRENT"
             | "TRANSACTION" (_entity | STRING)*
             | "SESSION" _entity "AS" "TRANSACTION" (_entity | STRING)*
@@ -697,6 +700,9 @@ rust_graph_deep::grammar! { SQL {
     /// transaction header, kept loose: they are identifiers, and their exact
     /// spelling is a runtime concern, not a parse one.
     transaction_modes: _entity+ ("," _entity+)*,
+    /// A SET value is an expression or the bare switch word: `ON` is a keyword,
+    /// not a name, so it needs its own alternative (`SET enable_seqscan ON`).
+    set_value: _expression | "ON",
 
     explain_statement: "EXPLAIN" explain_option* _statement_body,
     explain_option:
@@ -727,6 +733,9 @@ rust_graph_deep::grammar! { SQL {
     analyze_statement: "ANALYZE" [storage_params] [maintenance_table_list],
     maintenance_table_list: (table_reference [column_list]) % ",",
 
+    refresh_statement:
+        "REFRESH" "MATERIALIZED" "VIEW" ["CONCURRENTLY"] table_name [["WITH"] ["NO"] _entity],
+
     cluster_statement:
         "CLUSTER" [storage_params] [["VERBOSE"] _entity ["USING" _entity]],
     checkpoint_statement: "CHECKPOINT",
@@ -746,7 +755,7 @@ rust_graph_deep::grammar! { SQL {
         "COPY" copy_source [column_list] ("FROM" | "TO") copy_target [copy_options] [where_clause],
     copy_source: _entity | copy_query,
     copy_query: "(" _statement_body ")",
-    copy_target: STRING | _entity [STRING],
+    copy_target: STRING | PLACEHOLDER | _entity [STRING],
     copy_options: ["WITH"] ["USING"] [copy_option_list] (copy_option)*,
     copy_option_list: "(" (copy_option % ",") ")",
     copy_option: (_entity | "NULL") [_explain_option_value],
@@ -756,7 +765,7 @@ rust_graph_deep::grammar! { SQL {
     grant_privilege: grant_privilege_word [column_list | _entity],
     grant_privilege_word:
         _entity | "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "REFERENCES"
-        | "TRIGGER" | "EXECUTE" | "ALL",
+        | "TRIGGER" | "EXECUTE" | "ALL" | "CREATE",
     grant_objects: (grant_object_word)*,
     grant_object_word:
         _entity | NUMBER | "," | "TABLE" | "FUNCTION" | "ALL" | "IN" | "FOREIGN",
@@ -771,7 +780,7 @@ rust_graph_deep::grammar! { SQL {
         ["CASCADE" | "RESTRICT"],
 
     declare_statement:
-        "DECLARE" _entity ("NO" | _entity)* "CURSOR" [("WITH" | _entity) _entity] "FOR" declare_body,
+        "DECLARE" _entity ("NO" | _entity)* "CURSOR" [("WITH" | "WITHOUT") _entity] "FOR" declare_body,
     declare_body:
         select_statement | values_statement | with_statement | insert_statement | update_statement
         | delete_statement | table_statement,
@@ -798,6 +807,7 @@ rust_graph_deep::grammar! { SQL {
         "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "OR" | "ON" | "TABLE"
         | "AS" | "USING" | "SET" | "WITH" | "BY" | "FROM" | "IN" | "NOT" | "NULL"
         | "DEFAULT" | "ADD" | "DROP" | "WHERE" | "THEN" | "AND" | "IS" | "TRUE" | "FALSE" | "WHEN"
+        | "OPERATOR" | "FUNCTION" | "PROCEDURE" | "JOIN"
         | "," | NUMBER | STRING
         | trigger_when
         | _entity,
@@ -817,8 +827,8 @@ rust_graph_deep::grammar! { SQL {
         ("CHECK" check_body | "NOT" "NULL" | "NULL" | "DEFAULT" _expression | "COLLATE" _entity),
 
     create_aggregate_statement:
-        "CREATE" [OR_REPLACE] "AGGREGATE" _entity [call_arguments] aggregate_options,
-    aggregate_option: _entity "=" _expression,
+        "CREATE" [OR_REPLACE] "AGGREGATE" _entity aggregate_options [aggregate_options],
+    aggregate_option: (_entity | "FUNCTION" | "PROCEDURE") ["=" _expression],
     aggregate_options: "(" (aggregate_option % ",") ")",
 
     create_operator_statement:
@@ -840,6 +850,8 @@ rust_graph_deep::grammar! { SQL {
 
     create_foreign_table_statement:
         "CREATE" "FOREIGN" "TABLE" ["IF" "NOT" "EXISTS"] _entity (foreign_table_word)*,
+    create_foreign_data_statement:
+        "CREATE" "FOREIGN" _entity _entity _entity create_tail,
     foreign_table_word:
         _entity | STRING | NUMBER | "," | table_body
         | "PARTITION" | "VALUES" | "IN" | "DEFAULT"
@@ -857,6 +869,7 @@ rust_graph_deep::grammar! { SQL {
     create_publication_statement: "CREATE" "PUBLICATION" _entity create_tail,
     create_subscription_statement: "CREATE" "SUBSCRIPTION" _entity create_tail,
     create_collation_statement: "CREATE" "COLLATION" _entity create_tail,
+    create_conversion_statement: "CREATE" ["DEFAULT"] "CONVERSION" _entity create_tail,
     create_server_statement: "CREATE" "SERVER" _entity create_tail,
     create_database_statement: "CREATE" "DATABASE" _entity create_tail,
     create_user_statement: "CREATE" "USER" _entity create_tail,
@@ -909,8 +922,6 @@ rust_graph_deep::grammar! { SQL {
         multiplication: left "*" | "/" | "%" => arithmetic,
         negation: prefix "-" | "+" | "NOT" => unary,
         complement: prefix OP => unary,
-        array_literal: prefix "ARRAY" array_body => array_expression,
-        array_query_literal: prefix "ARRAY" array_query => array_expression,
         json_access: left "->" | "->>" => member,
         cast: postfix "::" data_type => cast_expression,
         collate: postfix "COLLATE" _entity => collate_expression,
@@ -938,6 +949,7 @@ rust_graph_deep::grammar! { SQL {
 
     _primary:
         literal
+        | array_expression
         | _entity
         | paren_expression
         | case_expression
@@ -950,13 +962,15 @@ rust_graph_deep::grammar! { SQL {
     literal: NUMBER | STRING | "NULL" | "TRUE" | "FALSE" | "DEFAULT" | PLACEHOLDER,
     /// The operand of `AT TIME ZONE`: a string, an interval, a column.
     _at_zone: _primary,
-    array_body: "[" [_array_element ("," _array_element)*] "]",
+    array_expression: "ARRAY" array_body,
+    array_body: array_brackets | array_query,
+    array_brackets: "[" [_array_element ("," _array_element)*] "]",
     array_query: "(" select_statement ")",
-    _array_element: _expression | array_body,
+    _array_element: _expression | array_brackets,
 
     paren_expression:
         "(" (select_statement | values_statement | table_statement | _expression ("," _expression)*) ")",
-    column_list: "(" (_column % ",") ")",
+    column_list: "(" (column_ref % ",") ")",
     case_expression: "CASE" [ _expression] (case_when)+ ["ELSE" _expression] "END",
     case_when: "WHEN" _expression "THEN" _expression,
     cast_expression_call: "CAST" cast_body,
@@ -993,6 +1007,7 @@ rust_graph_deep::grammar! { SQL {
         | "TEMP" | "TEMPORARY"
         | "ROLE" | "ONLY" | "OF" | "FOR" | "WITHOUT"
         | "INHERITS" | "PARALLEL" | "RETURN" | "PUBLICATION" | "SUBSCRIPTION" | "COLLATION" | "WORK"
+        | "CONVERSION"
         | "SERVER" | "DATABASE" | "USER" | "EVENT",
 } }
 
@@ -1119,6 +1134,10 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
             c.bump();
             DOT
         }
+        b'*' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            OP
+        }
         b'*' => {
             c.bump();
             STAR
@@ -1164,6 +1183,10 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
             c.bump();
             GT
         }
+        b'+' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            OP
+        }
         b'+' => {
             c.bump();
             PLUS
@@ -1176,13 +1199,25 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
             c.bump_n(2);
             ARROW
         }
+        b'-' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            OP
+        }
         b'-' => {
             c.bump();
             MINUS
         }
+        b'/' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            OP
+        }
         b'/' => {
             c.bump();
             SLASH
+        }
+        b'%' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            OP
         }
         b'%' => {
             c.bump();
@@ -1387,7 +1422,8 @@ fn keyword(upper: &[u8]) -> Kind {
         b"WITHIN" => KW_WITHIN, b"DEFERRABLE" => KW_DEFERRABLE, b"INITIALLY" => KW_INITIALLY,
         b"EXCLUDE" => KW_EXCLUDE, b"CLUSTER" => KW_CLUSTER, b"CHECKPOINT" => KW_CHECKPOINT,
         b"ABORT" => KW_ABORT, b"INHERITS" => KW_INHERITS, b"PARALLEL" => KW_PARALLEL,
-        b"RETURN" => KW_RETURN, b"PUBLICATION" => KW_PUBLICATION,
+        b"RETURN" => KW_RETURN, b"REFRESH" => KW_REFRESH, b"CONVERSION" => KW_CONVERSION,
+        b"PUBLICATION" => KW_PUBLICATION,
         b"SUBSCRIPTION" => KW_SUBSCRIPTION, b"COLLATION" => KW_COLLATION,
         b"SERVER" => KW_SERVER, b"DATABASE" => KW_DATABASE, b"USER" => KW_USER,
         b"EVENT" => KW_EVENT, b"RULE" => KW_RULE, b"PREPARED" => KW_PREPARED,
