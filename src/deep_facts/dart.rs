@@ -653,7 +653,10 @@ impl<'a> Walker<'a> {
                                 args_text.push(' ');
                                 args_text.push_str(text);
                                 d += dart_paren_delta(text);
-                                if d <= 0 || text.trim_end().ends_with(';') { break; }
+                                // A ';' ends the call only at its own argument
+                                // level: inside a closure body (d >= 2) it ends a
+                                // statement, not the call.
+                                if d <= 0 || (d == 1 && text.trim_end().ends_with(';')) { break; }
                             }
                         }
                         let args_s = if args_text.trim().is_empty() {
@@ -848,10 +851,13 @@ impl<'a> Walker<'a> {
                 let max_cur = extra_end.unwrap_or(start_ln + max_span).max(start_ln + max_span).min(n_lines);
                 while cur <= max_cur {
                     let prev_c = per_line_code[cur - 1].as_str();
-                    if pdepth <= 0 && (prev_c.ends_with(';') || prev_c.ends_with('}') || (extra_end.is_some() && prev_c.ends_with('{'))) {
+                    // A cascade section (`..name(...)`) belongs to the receiver
+                    // above it: keep gathering while the chain continues.
+                    let cascade = per_line_code[cur].starts_with("..");
+                    if pdepth <= 0 && !cascade && (prev_c.ends_with(';') || prev_c.ends_with('}') || (extra_end.is_some() && prev_c.ends_with('{'))) {
                         break;
                     }
-                    if pdepth <= 0 && extra_end.map_or(cur > start_ln + 4, |end_ln| cur > end_ln) {
+                    if pdepth <= 0 && !cascade && extra_end.map_or(cur > start_ln + 4, |end_ln| cur > end_ln) {
                         break;
                     }
                     for t in &per_line_tokens[cur] {
@@ -1598,6 +1604,86 @@ fn dart_value_shape(text: &str) -> String {
             let norm = raw.replace("?.", ".").replace("this.", "self.");
             let norm = if norm == "this" { "self".to_string() } else { norm };
             if !norm.is_empty() {
+                // A name followed by `(` is a call: shape it as one, with its
+                // receiver (the part before the last dot) and its arguments,
+                // so a call the lexer read inside a long argument list finds
+                // its own call in the CST's value instead of a loose name.
+                let mut kc = at;
+                while kc < bytes.len() && matches!(bytes[kc], b' ' | b'\t') { kc += 1; }
+                // Type arguments before a call: their names are names the
+                // lexer read (it does not know a generic call), so they are
+                // kept as arguments and the callee names the receiver.
+                let mut generic_args: Option<String> = None;
+                if kc < bytes.len() && bytes[kc] == b'<' {
+                    let mut d = 1i32;
+                    let mut g = kc + 1;
+                    while g < bytes.len() && d > 0 {
+                        match bytes[g] {
+                            b'<' => d += 1,
+                            b'>' => d -= 1,
+                            b';' | b'{' | b'}' => { d = -1; break; }
+                            _ => {}
+                        }
+                        g += 1;
+                    }
+                    if d == 0 {
+                        generic_args = Some(dart_value_shape(&text[kc + 1..g - 1]));
+                        kc = g;
+                        while kc < bytes.len() && matches!(bytes[kc], b' ' | b'\t') { kc += 1; }
+                    }
+                }
+                let mut close: Option<usize> = None;
+                if kc < bytes.len() && bytes[kc] == b'(' {
+                    let mut depth = 0i32;
+                    let mut quote: u8 = 0;
+                    let mut g = kc;
+                    while g < bytes.len() {
+                        let b = bytes[g];
+                        if quote != 0 {
+                            if b == b'\\' { g += 2; continue; }
+                            if b == quote { quote = 0; }
+                        } else {
+                            match b {
+                                b'\'' | b'"' => quote = b,
+                                b'(' | b'[' | b'{' => depth += 1,
+                                b')' | b']' | b'}' => {
+                                    depth -= 1;
+                                    if depth == 0 { close = Some(g); break; }
+                                }
+                                _ => {}
+                            }
+                        }
+                        g += 1;
+                    }
+                }
+                if let Some(end) = close {
+                    // The callee name is a fact on its own: the lexer reads a
+                    // generic call's type arguments as names, not as a call, so
+                    // keeping the name here covers both readings.
+                    let mut named = r#"["n","#.to_string();
+                    push_string(&mut named, &norm);
+                    named.push(']');
+                    atoms.push(named);
+                    let recv = match norm.rsplit_once('.') {
+                        Some((head, _)) => {
+                            let mut r = r#"["n","#.to_string();
+                            push_string(&mut r, head);
+                            r.push(']');
+                            r
+                        }
+                        None => "0".to_string(),
+                    };
+                    let mut args = dart_argument_list(&text[kc + 1..end]);
+                    if let Some(g) = generic_args {
+                        if g != "0" {
+                            if !args.is_empty() { args.push(','); }
+                            args.push_str(&g);
+                        }
+                    }
+                    atoms.push(format!(r#"["c",0,{recv},[{args}]]"#));
+                    at = end + 1;
+                    continue;
+                }
                 let mut name = r#"["n","#.to_string();
                 push_string(&mut name, &norm);
                 name.push(']');
