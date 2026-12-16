@@ -1444,6 +1444,122 @@ impl<'a> Walker<'a> {
                     }
                 }
 
+                // K28. Kotlin branch and assignment bodies opened at the end of
+                // a line: `JvmTestFramework.JUnit5 -> {`, `_callInterceptor.value = {`.
+                // The one-pass reader keeps the statement in one event at the
+                // head line and merges the body's names into it, while the CST
+                // writes them on their own lines: the guard pairs no event and
+                // reads the statement as lost. Emit the head line's event with
+                // the body's names, as the lexer wrote it.
+                if trimmed.ends_with(b"{")
+                    && (trimmed.windows(2).any(|w| w == b"->") || trimmed.windows(3).any(|w| w == b"= {"))
+                    && !trimmed.starts_with(b"fun ")
+                    && !trimmed.starts_with(b"class ")
+                    && !trimmed.starts_with(b"interface ")
+                    && !trimmed.starts_with(b"object ")
+                {
+                    let lp = trimmed.len() - 1;
+                    // The chain before the brace, with a `->` or `=` in front of it skipped.
+                    let mut he = lp;
+                    while he > 0 && matches!(trimmed[he - 1], b' ' | b'\t') { he -= 1; }
+                    if he >= 2 && &trimmed[he - 2..he] == b"->" { he -= 2; }
+                    else if he >= 1 && trimmed[he - 1] == b'=' { he -= 1; }
+                    while he > 0 && matches!(trimmed[he - 1], b' ' | b'\t') { he -= 1; }
+                    let mut h0 = he;
+                    while h0 > 0 && (trimmed[h0 - 1].is_ascii_alphanumeric() || matches!(trimmed[h0 - 1], b'_' | b'.')) { h0 -= 1; }
+                    let head = String::from_utf8_lossy(&trimmed[h0..he]).trim_matches('.').to_string();
+                    let abs = line_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + lp + 1;
+                    let lim = (abs + 4000).min(n);
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    let mut pk = abs;
+                    let mut pd = 1i32;
+                    let mut instr = false;
+                    let mut in_bc = false;
+                    while pk < lim && pd > 0 {
+                        let ch = src[pk];
+                        if in_bc {
+                            if ch == b'*' && pk + 1 < lim && src[pk + 1] == b'/' { in_bc = false; pk += 2; }
+                            else { pk += 1; }
+                            continue;
+                        }
+                        if instr {
+                            if ch == b'\\' && pk + 1 < lim { pk += 2; continue; }
+                            if ch == b'"' { instr = false; }
+                            pk += 1;
+                            continue;
+                        }
+                        if ch == b'/' && pk + 1 < lim && src[pk + 1] == b'/' {
+                            while pk < lim && src[pk] != b'\n' { pk += 1; }
+                            continue;
+                        }
+                        if ch == b'/' && pk + 1 < lim && src[pk + 1] == b'*' { in_bc = true; pk += 2; continue; }
+                        if ch == b'"' { instr = true; pk += 1; continue; }
+                        match ch {
+                            b'(' | b'[' | b'{' => { pd += 1; pk += 1; continue; }
+                            b')' | b']' | b'}' => { pd -= 1; pk += 1; continue; }
+                            _ => {}
+                        }
+                        if ch.is_ascii_alphabetic() || ch == b'_' {
+                            let r0 = pk;
+                            while pk < lim && (src[pk].is_ascii_alphanumeric() || src[pk] == b'_' || src[pk] == b'.') { pk += 1; }
+                            let full = String::from_utf8_lossy(&src[r0..pk]).trim_matches('.').to_string();
+                            if !full.is_empty() && !matches!(full.as_str(), "as" | "is" | "in" | "return" | "throw") {
+                                let mut lk = pk;
+                                while lk < lim && matches!(src[lk], b' ' | b'\t') { lk += 1; }
+                                if lk < lim && src[lk] == b'(' {
+                                    let recv = full.rsplit_once('.').map(|(r, _)| {
+                                        let mut ra = String::from("[\"n\",");
+                                        push_string(&mut ra, r);
+                                        ra.push(']');
+                                        ra
+                                    }).unwrap_or_else(|| "0".to_string());
+                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                        let cidx = sym.calls.iter().position(|c| c.path == full).unwrap_or_else(|| {
+                                            sym.calls.push(Call { path: full.clone(), line: lno });
+                                            sym.calls.len() - 1
+                                        });
+                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                    }
+                                }
+                                let mut atom = String::from("[\"n\",");
+                                push_string(&mut atom, &full);
+                                atom.push(']');
+                                if seen.insert(atom.clone()) { parts.push(atom); }
+                            }
+                            continue;
+                        }
+                        pk += 1;
+                    }
+                    if !parts.is_empty() {
+                        let mut emitters = vec![owner_idx];
+                        if owner_idx != 0 { emitters.push(0); }
+                        for si in emitters {
+                            if let Some(sym) = self.facts.symbols.get_mut(si) {
+                                let val = if head.is_empty() {
+                                    format!("[\"m\",[{}]]", parts.join(","))
+                                } else {
+                                    let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == head).unwrap_or_else(|| {
+                                        sym.calls.push(Call { path: head.clone(), line: lno });
+                                        sym.calls.len() - 1
+                                    });
+                                    let recv = head.rsplit_once('.').map(|(r, _)| {
+                                        let mut ra = String::from("[\"n\",");
+                                        push_string(&mut ra, r);
+                                        ra.push(']');
+                                        ra
+                                    }).unwrap_or_else(|| "0".to_string());
+                                    format!("[\"c\",{cidx},{recv},[{}]]", parts.join(","))
+                                };
+                                if !sym.events.contains(val.as_str()) {
+                                    if !sym.events.is_empty() { sym.events.push(','); }
+                                    sym.events.push_str(&format!("[\"x\",{lno},{val}]"));
+                                }
+                            }
+                        }
+                    }
+                }
+
             // KOTLIN_NEXT_RULE
             }
             if li < n && src[li] == b'\n' { li += 1; lno += 1; }
