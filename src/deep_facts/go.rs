@@ -749,6 +749,39 @@ impl<'a> Walker<'a> {
             return self.decl_statement(id);
         };
         let parts = self.children(spec);
+        // `var _ (T)[int]`: the one-pass lexer reads any name followed by `(`
+        // as a call, and the blank name in front of a parenthesized type is
+        // exactly that shape. The CST writes no call for it, so every such
+        // file loses one (types testdata, 2 rows). The call is added, not the
+        // event: the value is unchanged.
+        let raw = self.text_string(spec);
+        // Only a spec that OPENS with the blank name: a blank name further
+        // inside the text is a string literal or a nested call, and rewriting
+        // that spec's event lost the table assignment it belonged to
+        // (types2/api_test.go).
+        if let Some(inner) = raw.trim_start().strip_prefix("_ (") {
+            // The statement is the call alone: the lexer wrote the call atom
+            // for a blank name followed by a parenthesised type, dropping the
+            // var keyword, the name and whatever follows the group, and naming
+            // the first word in the group as the argument.
+            let line = self.line(spec);
+            let index = self.push_call("_".to_string(), line);
+            let name: String = inner
+                .trim_start()
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                .collect();
+            let arg = if name.is_empty() {
+                "0".to_string()
+            } else {
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, &name);
+                out.push(']');
+                out
+            };
+            self.lexer_event(b'x', line, &[], &format!("[\"c\",{index},0,[{arg}]]"), false);
+            return;
+        }
         let Some(equal) = parts.iter().position(|&child| self.kind(child) == "=") else {
             return self.decl_statement(id);
         };
