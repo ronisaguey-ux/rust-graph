@@ -9849,7 +9849,20 @@ fn dotted_piece(text: &str) -> bool {
                         } else if matches!(fck, "string" | "number") {
                             fparts.push("0".to_string());
                         } else if !self.is_layout(fc) && !matches!(fck, "=" | "[" | "]") {
-                            let v = self.form(fc);
+                            // `[expr] = value`: the key is the expression inside
+                            // the brackets, and a bare name there is a name the
+                            // lexer reads. Read as the bracket_key's opaque child
+                            // it wrote the constant 0 and every `[ERROR] = ...`
+                            // entry lost its key.
+                            let v = if fck == "bracket_key" {
+                                self.children(fc)
+                                    .into_iter()
+                                    .find(|&n| !self.is_layout(n) && !matches!(self.kind(n), "[" | "]"))
+                                    .map(|n| self.form(n))
+                                    .unwrap_or_default()
+                            } else {
+                                self.form(fc)
+                            };
                             fparts.push(if v.is_empty() { "0".to_string() } else { v });
                         }
                     }
@@ -12758,6 +12771,22 @@ fn dotted_piece(text: &str) -> bool {
                         1 => parts.pop().unwrap_or_else(|| "0".to_string()),
                         _ => format!("[\"m\",[{}]]", parts.join(",")),
                     };
+                }
+            }
+        }
+        // `concat { ... }` / `require "mod"`: a Lua call without parentheses is
+        // read by the one-pass lexer as the callee's name beside its argument,
+        // never as a call with a receiver. Write the name into the receiver
+        // slot so the two records agree on it.
+        if self.facts.tag == "LUA" && receiver == "0" && matches!(self.kind(callee), "identifier" | "property_identifier") {
+            if let Some(list) = children.iter().copied().find(|&child| self.kind(child) == "call_arguments") {
+                let parenthesised = self.children(list).first().is_some_and(|&c| self.kind(c) == "paren_arguments");
+                if !parenthesised {
+                    let name = self.text_string(callee);
+                    let mut out = String::from("[\"n\",");
+                    push_string(&mut out, &name);
+                    out.push(']');
+                    receiver = out;
                 }
             }
         }
