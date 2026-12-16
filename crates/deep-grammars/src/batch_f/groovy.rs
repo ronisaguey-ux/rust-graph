@@ -60,6 +60,10 @@ rust_graph_deep::grammar! { GROOVY {
         SLASH_ASSIGN = "/=",
         EQ = "==",
         NE = "!=",
+        /// `x =~ /re/`, `x ==~ /re/`: Groovy's regex match operators, one token
+        /// so the slashy string after them can be read as a string.
+        FIND_OP = "=~",
+        MATCH_OP = "==~",
         LE = "<=",
         GE = ">=",
         LT = "<",
@@ -201,7 +205,7 @@ rust_graph_deep::grammar! { GROOVY {
         | empty_statement,
     /// `def f(...)`, `def x = 1`, `String name = 'x'` and `int size()` all have
     /// the shape `[def] type? name` and are told apart by their tail.
-    definition: ["def"] modifier* [type_parameters] _declaration_type [_declaration_type] [_definition_tail],
+    definition: (modifier | "def")* [type_parameters] _declaration_type [_declaration_type] [_definition_tail],
     /// A field, a method or a constructor: `type? name` then a parameter list,
     /// an initializer, or neither. The head is shared because a constructor
     /// (`Foo(`) and a typed field (`String name =`) differ only after the name.
@@ -222,16 +226,10 @@ rust_graph_deep::grammar! { GROOVY {
     /// follows the first token: a second word, a `<`, a `...` or a `[`.
     parameter_body:
         &("def" IDENT) def_parameter
-        | &(IDENT "...") typed_parameter
-        | &(IDENT "<") typed_parameter
-        | &(IDENT array_suffix) typed_parameter
-        | &(IDENT IDENT) typed_parameter
-        | &("String" IDENT) typed_parameter
-        | &("int" IDENT) typed_parameter
-        | &("long" IDENT) typed_parameter
-        | &("double" IDENT) typed_parameter
-        | &("boolean" IDENT) typed_parameter
-        | &("void" IDENT) typed_parameter
+        | &(_head_type "...") typed_parameter
+        | &(_head_type "<") typed_parameter
+        | &(_head_type array_suffix) typed_parameter
+        | &(_head_type IDENT) typed_parameter
         | plain_parameter,
     typed_parameter: _type ["..."] _name ["=" _expression],
     def_parameter: "def" _name ["=" _expression],
@@ -250,7 +248,10 @@ rust_graph_deep::grammar! { GROOVY {
     java_for_body: _type _name ":" _expression,
     classic_for_body: [for_init] ";" [_expression] ";" [_expression_list],
     for_in_body: ["def"] _name "in" _expression,
-    for_init: ("def" | "final") _name ["=" _expression] | _expression,
+    for_init: &(_head_type _name "=") _for_typed_init | ("def" | "final") _name ["=" _expression] | _expression,
+    /// `for (int i = 0; …)`: a typed loop variable, which the header had no
+    /// rule for.
+    _for_typed_init: _head_type _name "=" _expression,
     while_statement: "while" paren_expression _statement,
     do_statement: "do" _statement "while" paren_expression,
     switch_statement: "switch" paren_expression switch_body,
@@ -306,9 +307,12 @@ rust_graph_deep::grammar! { GROOVY {
         left "|" => bitwise_or,
         left "^" => bitwise_xor,
         left "&" => bitwise_and,
-        left "==" | "!=" => equality,
-        left "instanceof" _type => instanceof_test,
-        left "as" _type => as_cast,
+        left "==" | "!=" | "=~" | "==~" => equality,
+        // `x instanceof T`, `x as T`: the type is the operator's whole right
+        // side, so these are postfix rows - a left row would expect one more
+        // operand after the type and write an ERROR for it.
+        postfix "instanceof" _type => instanceof_test,
+        postfix "as" _type => as_cast,
         left "<" | ">" | "<=" | ">=" | "in" => comparison,
         left "<<" | GT_JOINED ">" => shift,
         left "+" | "-" => additive,
@@ -417,7 +421,9 @@ pub fn lex_groovy(c: &mut Cursor) -> Kind {
         b'-' if c.peek_at(1) == b'=' => { c.bump_n(2); MINUS_ASSIGN }
         b'-' if c.peek_at(1) == b'-' => { c.bump_n(2); DECR }
         b'-' => { c.bump(); MINUS }
+        b'=' if c.peek_at(1) == b'=' && c.peek_at(2) == b'~' => { c.bump_n(3); MATCH_OP }
         b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
+        b'=' if c.peek_at(1) == b'~' => { c.bump_n(2); FIND_OP }
         b'=' => { c.bump(); ASSIGN }
         b'!' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
         b'!' => { c.bump(); BANG }
@@ -436,6 +442,9 @@ pub fn lex_groovy(c: &mut Cursor) -> Kind {
         b'*' if c.peek_at(1) == b'*' => { c.bump_n(2); STARSTAR }
         b'*' => { c.bump(); STAR }
         b'/' if c.peek_at(1) == b'=' => { c.bump_n(2); SLASH_ASSIGN }
+        // `x =~ /re/`: where a value is expected a slash opens a slashy
+        // string, the same rule the one-pass reader uses for regexes.
+        b'/' if regex_position(c) => slashy_string(c),
         b'/' => { c.bump(); SLASH }
         b'%' => { c.bump(); PERCENT }
         b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); AND }
@@ -449,6 +458,68 @@ pub fn lex_groovy(c: &mut Cursor) -> Kind {
         b'?' => { c.bump(); QUESTION }
         b'@' => { c.bump(); AT }
         _ => UNKNOWN,
+    }
+}
+
+/// Whether a `/` here opens a value: the byte before it (skipping layout)
+/// is an operator or an opener, never a name, a number or a closer. That is
+/// the one-pass reader's rule too, so both readers agree on `a / b` and
+/// `x =~ /re/`.
+fn regex_position(c: &Cursor) -> bool {
+    let mut back = 1;
+    loop {
+        let byte = c.behind(back);
+        if byte == 0 {
+            return true;
+        }
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            back += 1;
+            continue;
+        }
+        return matches!(
+            byte,
+            b'(' | b'[' | b'{' | b',' | b';' | b'=' | b':' | b'?' | b'!' | b'&' | b'|'
+                | b'+' | b'-' | b'*' | b'%' | b'<' | b'>' | b'~' | b'^'
+        );
+    }
+}
+
+/// `/pattern/` with optional trailing flags: one string token, like the
+/// one-pass reader's regex. A newline before the closer ends it as bad.
+fn slashy_string(c: &mut Cursor) -> Kind {
+    c.bump();
+    let mut in_class = false;
+    loop {
+        if c.at_end() {
+            return BAD_STRING;
+        }
+        match c.peek() {
+            b'\n' => return BAD_STRING,
+            b'\\' => {
+                c.bump();
+                if c.peek() != b'\n' {
+                    c.bump_char();
+                }
+            }
+            b'[' => {
+                in_class = true;
+                c.bump();
+            }
+            b']' => {
+                in_class = false;
+                c.bump();
+            }
+            b'/' if !in_class => {
+                c.bump();
+                while c.peek().is_ascii_alphabetic() {
+                    c.bump();
+                }
+                return STRING;
+            }
+            _ => {
+                c.bump_char();
+            }
+        }
     }
 }
 
