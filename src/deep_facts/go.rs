@@ -1906,6 +1906,52 @@ impl<'a> Walker<'a> {
                 _ => format!("[\"m\",[{}]]", parts.join(",")),
             };
         }
+        // `Unsafe.NullRef<T>()`: a C# callee may carry type arguments, and the
+        // one-pass reader keeps them as names beside the receiver
+        // (`m:[n:Unsafe.NullRef,n:T]`). Read from the callee's path alone the
+        // receiver was `n:Unsafe` and every type argument was lost
+        // (Memory.cs, ReadOnlyMemory.cs: `n:T` missing on each line).
+        if self.language.name == "csharp" {
+            let mut type_args: Vec<u32> = Vec::new();
+            let mut stack = vec![callee];
+            while let Some(node) = stack.pop() {
+                for child in self.children(node) {
+                    if self.kind(child) == "type_arguments" {
+                        type_args.push(child);
+                    } else {
+                        stack.push(child);
+                    }
+                }
+            }
+            if !type_args.is_empty() {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some((head, _)) = self.decl_path(callee).rsplit_once('.') {
+                    if !head.is_empty() {
+                        let mut out = "[\"n\",".to_string();
+                        push_string(&mut out, head);
+                        out.push(']');
+                        parts.push(out);
+                    }
+                }
+                for args in type_args {
+                    for child in self.children(args) {
+                        if self.is_layout(child) {
+                            continue;
+                        }
+                        let value = self.form(child);
+                        if !value.is_empty() && value != "0" {
+                            parts.push(value);
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    return match parts.len() {
+                        1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+                        _ => format!("[\"m\",[{}]]", parts.join(",")),
+                    };
+                }
+            }
+        }
         let path = self.decl_path(callee);
         match path.rsplit_once('.') {
             Some((head, _)) if !head.is_empty() => {
@@ -8347,6 +8393,22 @@ fn dotted_piece(text: &str) -> bool {
                 return out;
             }
         }
+        // `unchecked((uint)-1)`: a predefined type in expression position is a
+        // name to the one-pass reader (`n:uint`), and the keyword leaf formed as
+        // the constant 0, so the cast type was lost (NamedMutex.Unix.cs, and the
+        // `(uint)char.ConvertToUtf32(..)` casts of the encoding tests).
+        if self.language.name == "csharp"
+            && matches!(
+                kind,
+                "bool" | "byte" | "sbyte" | "short" | "ushort" | "int" | "uint" | "long" | "ulong"
+                    | "char" | "float" | "double" | "decimal" | "object" | "string" | "void"
+            )
+        {
+            let mut out = "[\"n\",".to_string();
+            push_string(&mut out, kind);
+            out.push(']');
+            return out;
+        }
         if let Some(name) = self.soft_name(id) {
             let mut out = "[\"n\",".to_string();
             push_string(&mut out, &name);
@@ -12049,6 +12111,34 @@ fn dotted_piece(text: &str) -> bool {
             }
         }
         let (path, mut receiver) = self.call_target(callee, receiver_call);
+        // `Unsafe.NullRef<T>()`: the type arguments sit beside the callee in the
+        // call, not inside it, and the one-pass reader keeps them as names
+        // beside the receiver (`m:[n:Unsafe.NullRef,n:T]`). The receiver named
+        // only the base, so every type argument was lost (Memory.cs,
+        // ReadOnlyMemory.cs: `n:T` missing on each line).
+        if self.language.name == "csharp" {
+            if let Some(type_args) = children.iter().copied().find(|&c| self.kind(c) == "type_arguments") {
+                let mut parts: Vec<String> = Vec::new();
+                if receiver != "0" {
+                    parts.push(receiver.clone());
+                }
+                for child in self.children(type_args) {
+                    if self.is_layout(child) {
+                        continue;
+                    }
+                    let value = self.form(child);
+                    if !value.is_empty() && value != "0" {
+                        parts.push(value);
+                    }
+                }
+                if !parts.is_empty() {
+                    receiver = match parts.len() {
+                        1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+                        _ => format!("[\"m\",[{}]]", parts.join(",")),
+                    };
+                }
+            }
+        }
         // A function literal is not a name: `go func() { … }()` has no callee to
         // record, and writing a call with an empty path invented an entry the
         // lexer never had — the literal's own invocation is not an edge.
@@ -12341,23 +12431,24 @@ fn dotted_piece(text: &str) -> bool {
                 // Vector* files; `n:T` missing on each line).
                 let mut type_arg_names: Vec<String> = Vec::new();
                 if self.language.name == "csharp" {
-                    if let Some(object) = object {
-                        let mut stack = vec![object];
-                        while let Some(node) = stack.pop() {
-                            for child in self.children(node) {
-                                if self.kind(child) == "type_arguments" {
-                                    for arg in self.children(child) {
-                                        if self.is_layout(arg) {
-                                            continue;
-                                        }
-                                        let arg_name = self.path_of(arg);
-                                        if !arg_name.is_empty() && !type_arg_names.iter().any(|n| n == &arg_name) {
-                                            type_arg_names.push(arg_name);
-                                        }
+                    // The whole callee, not only its head: `Unsafe.NullRef<T>()` keeps
+                    // the type arguments on the last segment (`NullRef<T>`), and
+                    // `Scalar<T>.Convert` on the first.
+                    let mut stack = vec![callee];
+                    while let Some(node) = stack.pop() {
+                        for child in self.children(node) {
+                            if self.kind(child) == "type_arguments" {
+                                for arg in self.children(child) {
+                                    if self.is_layout(arg) {
+                                        continue;
                                     }
-                                } else {
-                                    stack.push(child);
+                                    let arg_name = self.path_of(arg);
+                                    if !arg_name.is_empty() && !type_arg_names.iter().any(|n| n == &arg_name) {
+                                        type_arg_names.push(arg_name);
+                                    }
                                 }
+                            } else {
+                                stack.push(child);
                             }
                         }
                     }

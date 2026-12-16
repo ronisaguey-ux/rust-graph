@@ -701,7 +701,12 @@ rust_graph_deep::grammar! { CSHARP {
     // here the pair was an invocation of a parenthesised name: the cast type was
     // lost and the lexer's return value never paired. `(T)(object)v` is a cast
     // of a cast, and `(object)` is a type, not a parenthesised expression.
-    _cast_operand: _literal | _name | "this" | "base" | "new" | "typeof" | "sizeof" | "!" | "~" | &(cast_type) cast_type | parenthesized_expression,
+    // `(uint)char.ConvertToUtf32(a, b)`: a predefined type may lead a static call,
+    // and no _cast_operand form started there, so the cast became a parenthesised
+    // expression plus an ERROR and the call inside it was lost
+    // (CustomEncoderReplacementFallback.cs).
+    _cast_operand: _literal | _name | "this" | "base" | "new" | "typeof" | "sizeof" | "!" | "~" | &(cast_type) cast_type | parenthesized_expression
+        | _predefined_type "." _name [arguments],
     // `ref x` is an expression that may only stand where a value is stored or
     // returned: `ref int a = ref b;`, `return ref x;`, `=> ref x`. Written as a
     // prefix operator of the expression table it collided with an argument's
