@@ -748,3 +748,397 @@ impl<'a> Tree<'a> {
         let statements: Vec<u32> = self.children(body).into_iter().filter(|&child| !self.is_layout(child) && !self.is_comment(child)).collect();
         let [statement] = statements.as_slice() else { return false };
         let mut value = *statement;
+        let kind = self.kind(value);
+        if kind.contains("return") {
+            let expressions: Vec<u32> = self.children(value).into_iter().filter(|&child| !self.is_layout(child)).collect();
+            let [expression] = expressions.as_slice() else { return false };
+            value = *expression;
+        }
+        if !is_call(self.kind(value)) {
+            return false;
+        }
+        let Some(arguments) = self.children(value).into_iter().find(|&child| is_argument_list(self.kind(child))) else {
+            return false;
+        };
+        let args: Vec<u32> = self.children(arguments).into_iter().filter(|&child| !self.is_layout(child)).collect();
+        if args.len() != params.len() {
+            return false;
+        }
+        args.iter().zip(&params).all(|(&arg, param)| {
+            self.is_leaf(arg) && self.text(arg) == *param
+        })
+    }
+
+    fn first_identifier(&self, id: u32) -> Option<&'a [u8]> {
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            if self.is_leaf(node) && is_identifier_kind(self.kind(node)) {
+                return Some(self.text(node));
+            }
+            let mut child = self.node(node).first_child;
+            let mut children = Vec::new();
+            while child != NONE {
+                children.push(child);
+                child = self.node(child).next_sibling;
+            }
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Parameters whose default is a mutable literal: `x=[]`, `x={}`,
+    /// `x=list()`, `List<X> x = new ArrayList<>()`.
+    fn mutable_default_params(&self, id: u32) -> Vec<String> {
+        let Some(list) = self.children(id).into_iter().find(|&child| is_parameter_list(self.kind(child))) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for parameter in self.children(list) {
+            if self.is_layout(parameter) {
+                continue;
+            }
+            let text = self.text(parameter);
+            let Some(eq) = top_level_equal(text) else { continue };
+            let default = text[eq + 1..].iter().copied().skip_while(|byte| byte.is_ascii_whitespace()).collect::<Vec<u8>>();
+            if is_mutable_literal(&default) {
+                if let Some(name) = self.parameter_name(parameter, eq as u32) {
+                    out.push(String::from_utf8_lossy(name).into_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// The identifier a parameter binds: the last one before its `=`, so
+    /// `List<String> xs = ...` names `xs` and not `List`.
+    fn parameter_name(&self, parameter: u32, eq: u32) -> Option<&'a [u8]> {
+        let start = self.node(parameter).start;
+        let mut best: Option<(u32, &'a [u8])> = None;
+        let mut stack = vec![parameter];
+        while let Some(id) = stack.pop() {
+            let offset = self.node(id).start - start;
+            if offset > eq {
+                continue;
+            }
+            if self.is_leaf(id) && is_identifier_kind(self.kind(id)) {
+                if best.map_or(true, |(best_offset, _)| offset > best_offset) {
+                    best = Some((offset, self.text(id)));
+                }
+            }
+            let mut child = self.node(id).first_child;
+            while child != NONE {
+                stack.push(child);
+                child = self.node(child).next_sibling;
+            }
+        }
+        best.map(|(_, name)| name)
+    }
+}
+
+/// The lexer's row for a tag: comment syntax and quotes live there, not in
+/// the CST.
+fn lexer_language(tag: &str) -> Option<&'static langs::Language> {
+    langs::LANGUAGES.iter().find(|language| language.tag == tag)
+}
+
+/// The byte after a string that starts at `at`: one quote pair, three when the
+/// language has triple quotes and the source opens with three.
+fn skip_string(src: &[u8], at: usize, language: &langs::Language) -> usize {
+    let quote = src[at];
+    if language.triple_quotes && src[at..].starts_with(&[quote, quote, quote]) {
+        let mut position = at + 3;
+        while position < src.len() {
+            if src[position] == b'\\' {
+                position += 2;
+            } else if src[position..].starts_with(&[quote, quote, quote]) {
+                return position + 3;
+            } else {
+                position += 1;
+            }
+        }
+        return src.len();
+    }
+    let mut position = at + 1;
+    while position < src.len() {
+        match src[position] {
+            b'\\' => position += 2,
+            byte if byte == quote => return position + 1,
+            _ => position += 1,
+        }
+    }
+    src.len()
+}
+
+/// The byte after a block comment whose body starts at `from`, counting
+/// nesting when the language nests them.
+fn block_end(src: &[u8], from: usize, open: &[u8], close: &[u8], nested: bool) -> usize {
+    let mut depth = 1usize;
+    let mut at = from;
+    while at < src.len() {
+        if src[at..].starts_with(close) {
+            depth -= 1;
+            at += close.len();
+            if depth == 0 {
+                return at;
+            }
+        } else if nested && src[at..].starts_with(open) {
+            depth += 1;
+            at += open.len();
+        } else {
+            at += 1;
+        }
+    }
+    src.len()
+}
+
+/// A statement that always leaves its block, by node kind.
+fn terminator_name(kind: &str) -> Option<&'static str> {
+    match kind {
+        "return_statement" | "return_expression" => Some("return"),
+        "throw_statement" | "raise_statement" | "throw_expression" => Some("throw"),
+        "break_statement" => Some("break"),
+        "continue_statement" => Some("continue"),
+        "goto_statement" => Some("goto"),
+        "exit_statement" => Some("exit"),
+        _ => None,
+    }
+}
+
+/// Calls that never come back.
+fn is_exit_name(name: &str) -> bool {
+    matches!(name, "exit" | "panic" | "abort" | "unreachable" | "todo" | "unimplemented")
+}
+
+fn is_condition_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "if_statement" | "elif_clause" | "elseif_statement" | "while_statement" | "conditional_expression" | "ternary_expression" | "guard_statement"
+    )
+}
+
+/// A condition that is false whatever the program does.
+fn is_false_literal(text: &[u8]) -> bool {
+    matches!(
+        text,
+        b"false" | b"False" | b"FALSE" | b"0" | b"0.0" | b"None" | b"nil" | b"null" | b"NULL" | b"nullptr" | b"!true" | b"!True" | b"not True" | b"not true"
+    )
+}
+
+/// Delimiters and separators: the structure is in the node kinds, not them.
+fn is_structural(text: &[u8]) -> bool {
+    text.len() == 1 && matches!(text[0], b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b':')
+}
+
+/// FNV-1a, 64-bit: a stable structural fingerprint, not a cryptographic hash.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// What opens, closes, locks and unlocks, by callee name. One shared table;
+/// a language adds its own names on top (see [`language_resources`]).
+struct ResourceNames {
+    open: &'static [&'static str],
+    close: &'static [&'static str],
+    lock: &'static [&'static str],
+    unlock: &'static [&'static str],
+}
+
+const RESOURCES: ResourceNames = ResourceNames {
+    open: &[
+        "open", "fopen", "freopen", "openat", "opendir", "popen", "socket", "connect", "accept", "pipe", "dup", "dup2", "creat",
+        "malloc", "calloc", "realloc", "alloc", "subscribe", "add_listener", "addEventListener", "setTimeout", "setInterval",
+    ],
+    close: &[
+        "close", "fclose", "closedir", "pclose", "shutdown", "disconnect", "free", "dealloc", "destroy", "dispose", "unsubscribe",
+        "remove_listener", "removeEventListener", "clearTimeout", "clearInterval",
+    ],
+    lock: &["lock", "acquire", "try_lock", "read_lock", "write_lock", "rlock", "spin_lock", "mutex_lock", "wait", "sem_wait"],
+    unlock: &["unlock", "release", "try_unlock", "read_unlock", "write_unlock", "runlock", "spin_unlock", "mutex_unlock", "signal", "sem_post"],
+};
+
+/// The names a language adds to the shared table. Go and Java capitalize their
+/// methods, so the comparison is case-insensitive and the table spells the
+/// canonical lowercase form once.
+fn language_resources(tag: &str) -> Option<ResourceNames> {
+    match tag {
+        "PY" => Some(ResourceNames { open: &["__enter__"], close: &["__exit__"], lock: &[], unlock: &[] }),
+        "JS" | "TS" | "TSX" => Some(ResourceNames {
+            open: &["createReadStream", "createWriteStream", "createServer", "new"],
+            close: &["end", "abort"],
+            lock: &[],
+            unlock: &[],
+        }),
+        "RS" => Some(ResourceNames { open: &["from_file", "File::open"], close: &["drop", "into_inner"], lock: &[], unlock: &[] }),
+        "GO" => Some(ResourceNames { open: &["openFile", "dial", "listen"], close: &["Close"], lock: &[], unlock: &[] }),
+        "C" | "CPP" => Some(ResourceNames { open: &["fopen_s", "new"], close: &["delete", "fclose_s"], lock: &["pthread_mutex_lock"], unlock: &["pthread_mutex_unlock"] }),
+        "JAVA" | "CS" | "KT" | "SC" | "SW" => Some(ResourceNames {
+            open: &["openConnection", "newInputStream", "newOutputStream"],
+            close: &["closeQuietly"],
+            lock: &["synchronized"],
+            unlock: &[],
+        }),
+        "PHP" => Some(ResourceNames { open: &["curl_init"], close: &["curl_close"], lock: &[], unlock: &[] }),
+        _ => None,
+    }
+}
+
+fn classify(table: &ResourceNames, name: &str) -> Option<u8> {
+    let has = |names: &'static [&'static str]| names.iter().any(|candidate| candidate.eq_ignore_ascii_case(name));
+    if has(table.unlock) {
+        Some(RESOURCE_UNLOCK)
+    } else if has(table.lock) {
+        Some(RESOURCE_LOCK)
+    } else if has(table.close) {
+        Some(RESOURCE_CLOSE)
+    } else if has(table.open) {
+        Some(RESOURCE_OPEN)
+    } else {
+        None
+    }
+}
+
+fn resource_kind(tag: &str, name: &str) -> Option<u8> {
+    if let Some(extra) = language_resources(tag) {
+        if let Some(event) = classify(&extra, name) {
+            return Some(event);
+        }
+    }
+    classify(&RESOURCES, name)
+}
+
+/// A scoped construct that owns a resource from its line to its last.
+fn guard_name(kind: &str) -> Option<&'static str> {
+    match kind {
+        "with_statement" => Some("with"),
+        "using_statement" => Some("using"),
+        "try_with_resources_statement" => Some("try"),
+        "lock_statement" => Some("synchronized"),
+        _ => None,
+    }
+}
+
+/// The comment covering `position`, if any.
+fn comment_at(comments: &[(u32, u32)], position: u32) -> Option<(u32, u32)> {
+    let index = comments.partition_point(|interval| interval.1 <= position);
+    comments.get(index).copied().filter(|interval| interval.0 <= position)
+}
+
+/// Identifier-shaped words of a comment or code slice: what a reader would
+/// call a name. One-letter words and pure numbers are left out.
+fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$'))
+        .filter(|word| word.len() >= 2 && (word[0].is_ascii_alphabetic() || word[0] == b'_'))
+}
+
+fn is_block(kind: &str) -> bool {
+    kind == "block" || kind == "suite" || kind == "compound_statement" || kind.ends_with("_block") || kind == "do_block" || kind == "body"
+}
+
+fn is_branch(kind: &str) -> bool {
+    matches!(
+        kind,
+        "if_statement"
+            | "elif_clause"
+            | "elseif_statement"
+            | "else_if_clause"
+            | "for_statement"
+            | "for_in_statement"
+            | "foreach_statement"
+            | "for_range_loop"
+            | "while_statement"
+            | "do_statement"
+            | "repeat_statement"
+            | "match_arm"
+            | "switch_case"
+            | "switch_arm"
+            | "case_clause"
+            | "case_statement"
+            | "when_entry"
+            | "when_clause"
+            | "catch_clause"
+            | "except_clause"
+            | "rescue_clause"
+            | "conditional_expression"
+            | "ternary_expression"
+            | "guard_statement"
+    ) || kind.ends_with("_case")
+}
+
+fn is_assignment(kind: &str) -> bool {
+    kind.contains("assignment")
+}
+
+fn is_member(kind: &str) -> bool {
+    kind.contains("member") || kind.contains("field") || kind.contains("attribute") || kind == "selector_expression" || kind == "property_access"
+}
+
+fn is_for(kind: &str) -> bool {
+    matches!(kind, "for_statement" | "for_in_statement" | "foreach_statement" | "for_expression" | "enhanced_for_statement")
+}
+
+fn is_pattern(kind: &str) -> bool {
+    kind.contains("pattern") || kind == "tuple" || kind == "list"
+}
+
+fn is_statement_parent(kind: &str) -> bool {
+    kind == "expression_statement" || kind == "call_statement" || kind == "statement"
+}
+
+fn is_catch(kind: &str) -> bool {
+    kind == "catch_clause" || kind == "except_clause" || kind == "rescue_clause" || kind == "rescue" || kind == "catch"
+}
+
+fn is_call(kind: &str) -> bool {
+    kind == "call" || kind == "call_expression" || kind == "invocation_expression" || kind == "method_invocation" || kind == "function_call" || kind == "object_creation_expression" || kind == "new_expression"
+}
+
+fn is_argument_list(kind: &str) -> bool {
+    kind == "arguments" || kind == "argument_list" || kind == "call_arguments" || kind == "value_arguments"
+}
+
+fn is_parameter_list(kind: &str) -> bool {
+    kind == "parameters" || kind == "formal_parameters" || kind == "parameter_list" || kind == "argument_list" || kind == "function_parameters" || kind == "parameter_clause"
+}
+
+fn is_identifier_kind(kind: &str) -> bool {
+    kind == "identifier" || kind.ends_with("_identifier") || kind == "name" || kind == "variable_name" || kind == "simple_identifier"
+}
+
+/// The first `=` outside brackets, `==` and arrows.
+fn top_level_equal(text: &[u8]) -> Option<usize> {
+    let mut depth = 0i32;
+    for (position, &byte) in text.iter().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth -= 1,
+            b'=' if depth == 0 => {
+                let before = position.checked_sub(1).map(|p| text[p]);
+                let after = text.get(position + 1).copied();
+                if before == Some(b'=') || after == Some(b'=') || after == Some(b'>') || before == Some(b'!') || before == Some(b'<') || before == Some(b'>') {
+                    continue;
+                }
+                return Some(position);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_mutable_literal(default: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(default);
+    let text = text.trim_start();
+    let head = text.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    head.starts_with('[')
+        || head.starts_with('{')
+        || ["list(", "dict(", "set(", "defaultdict(", "array(", "new ", "make(", "vec!", "Vec::new", "HashMap::new", "HashSet::new", "ArrayList", "HashMap", "Array("]
+            .iter()
+            .any(|prefix| head.starts_with(prefix))
+}

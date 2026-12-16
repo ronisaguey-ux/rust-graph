@@ -78,6 +78,8 @@ mod zig;
 mod go;
 mod java;
 mod rust;
+#[cfg(feature = "coroner-facts")]
+mod coroner;
 
 use crate::deep::syntax::Language;
 use crate::deep_integration::{Cst, Lang, Node, NONE};
@@ -1162,6 +1164,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Groovy {
         walker.augment_groovy_annotations();
     }
+    #[cfg(feature = "coroner-facts")]
+    coroner::annotate(&mut walker.facts, walker.src, tree, lang);
     walker.facts
 
 
