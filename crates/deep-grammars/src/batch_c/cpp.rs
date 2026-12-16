@@ -272,7 +272,7 @@ rust_graph_deep::grammar! { CPP {
     constructor_declaration: user_type_name IDENT arguments ("," _init_declarator)* ";",
     _scoped_qualified_declaration: declaration_specifiers scoped_type_name (_init_declarator % ",") ";",
     _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
-    _init_declarator: _declarator (attribute | standard_attribute)* [_function_tail] [":" _expression@assign] ["=" ("default" | "delete" | _initializer)] [initializer_list],
+    _init_declarator: _declarator (attribute | standard_attribute)* [_function_tail] [":" _expression@assign] ["=" ("default" | &("delete" ";") "delete" | _initializer)] [initializer_list],
     _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign | initializer_list,
     initializer_list: "{" (_initializer %? ",") "}",
     designated_field: "." IDENT "=" _initializer,
@@ -377,6 +377,9 @@ rust_graph_deep::grammar! { CPP {
         | &(declaration_specifiers _declarator _function_tail "{") function_definition
         | &(scoped_type_name _declarator _function_tail "{") scoped_user_function
         | &(plain_type_name _declarator _function_tail "{") plain_user_function
+        // `explicit FieldHelper(int a) : field_(a) {}`: a constructor whose
+        // specifier (explicit, constexpr) comes first.
+        | &(declaration_specifiers IDENT parameter_list [noexcept_spec] ":" ) specified_constructor_definition
         | access_specifier
         // `JSON_PRIVATE_UNLESS_TESTED:`: a macro standing where `private:` would.
         | &(IDENT ":") macro_access_specifier
@@ -412,6 +415,7 @@ rust_graph_deep::grammar! { CPP {
     /// the declarator's own parameter list.
     _operator_conversion_type: declaration_specifiers [pointer] | user_type_name [pointer],
     constructor_definition: IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
+    specified_constructor_definition: declaration_specifiers IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
     destructor_definition: "~" IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
     destructor_declaration: "~" IDENT parameter_list [noexcept_spec] ";",
     /// `Foo();`, `Foo() = default;`, `Foo(const Foo&) = delete;`.
@@ -426,7 +430,10 @@ rust_graph_deep::grammar! { CPP {
     pointer: ("*" | "&" | "&&") _pointer_qualifier*,
     _pointer_qualifier: "const" | "volatile",
     direct_declarator: _direct_base _declarator_suffix*,
-    _direct_base: IDENT | parenthesized_declarator | operator_name,
+    _direct_base: IDENT | parenthesized_declarator | operator_name | destructor_name,
+    /// `virtual ~Interface() = default;`: a destructor name where a declarator
+    /// stands, so the ordinary declaration paths can read it.
+    destructor_name: "~" IDENT,
     parenthesized_declarator: "(" _declarator ")",
     _declarator_suffix: array_suffix | parameter_list,
     array_suffix: "[" [_expression] "]",
