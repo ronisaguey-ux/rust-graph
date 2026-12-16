@@ -308,6 +308,16 @@ impl Facts {
                 put_u32(&mut out, call.line);
             }
         }
+        #[cfg(feature = "coroner-facts")]
+        {
+            match &self.coroner {
+                None => out.push(0),
+                Some(coroner) => {
+                    out.push(1);
+                    coroner.encode(&mut out);
+                }
+            }
+        }
         out
     }
 
@@ -343,7 +353,281 @@ impl Facts {
             }
             facts.symbols.push(Symbol { key, name, owner, kind, line, end_line, params, bases, events, calls });
         }
+        #[cfg(feature = "coroner-facts")]
+        {
+            facts.coroner = match *reader.bytes.get(reader.pos)? {
+                0 => {
+                    reader.pos += 1;
+                    None
+                }
+                _ => {
+                    reader.pos += 1;
+                    Some(Box::new(CoronerFile::decode(&mut reader)?))
+                }
+            };
+        }
         Some(facts)
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl StructureMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_u32(out, self.loc);
+        put_u32(out, self.branch_count);
+        put_u32(out, self.max_nesting_depth);
+        put_u32(out, self.param_count);
+        out.push(u8::from(self.is_forwarding_wrapper));
+        put_u32(out, self.empty_catch_spans.len() as u32);
+        for (first, last) in &self.empty_catch_spans {
+            put_u32(out, *first);
+            put_u32(out, *last);
+        }
+        put_u32(out, self.mutable_default_params.len() as u32);
+        for param in &self.mutable_default_params {
+            put_str(out, param);
+        }
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        let loc = reader.u32()?;
+        let branch_count = reader.u32()?;
+        let max_nesting_depth = reader.u32()?;
+        let param_count = reader.u32()?;
+        let is_forwarding_wrapper = *reader.bytes.get(reader.pos)? != 0;
+        reader.pos += 1;
+        let mut metrics = StructureMetrics {
+            loc,
+            branch_count,
+            max_nesting_depth,
+            param_count,
+            is_forwarding_wrapper,
+            ..StructureMetrics::default()
+        };
+        for _ in 0..reader.u32()? {
+            metrics.empty_catch_spans.push((reader.u32()?, reader.u32()?));
+        }
+        for _ in 0..reader.u32()? {
+            metrics.mutable_default_params.push(reader.string()?);
+        }
+        Some(metrics)
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl CommentMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_u32(out, self.comment_lines);
+        put_u32(out, self.code_lines);
+        out.extend_from_slice(&self.identifier_overlap.to_bits().to_le_bytes());
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        Some(CommentMetrics {
+            comment_lines: reader.u32()?,
+            code_lines: reader.u32()?,
+            identifier_overlap: f32::from_bits(reader.u32()?),
+        })
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl ResourceEvent {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_u32(out, self.line);
+        out.push(self.event);
+        put_str(out, &self.name);
+        out.push(u8::from(self.scoped));
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        let line = reader.u32()?;
+        let event = *reader.bytes.get(reader.pos)?;
+        reader.pos += 1;
+        let name = reader.string()?;
+        let scoped = *reader.bytes.get(reader.pos)? != 0;
+        reader.pos += 1;
+        Some(ResourceEvent { line, event, name, scoped })
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl CoronerSymbol {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.structure.encode(out);
+        self.comments.encode(out);
+        put_u32(out, self.resources.len() as u32);
+        for event in &self.resources {
+            event.encode(out);
+        }
+        self.scopes.encode(out);
+        self.cfg.encode(out);
+        self.cst.encode(out);
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        let structure = StructureMetrics::decode(reader)?;
+        let comments = CommentMetrics::decode(reader)?;
+        let mut resources = Vec::new();
+        for _ in 0..reader.u32()? {
+            resources.push(ResourceEvent::decode(reader)?);
+        }
+        let scopes = ScopeRefs::decode(reader)?;
+        Some(CoronerSymbol { structure, comments, resources, scopes, cfg: CfgFacts::decode(reader)?, cst: NormalizedCst::decode(reader)? })
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl CfgFacts {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_u32(out, self.terminators.len() as u32);
+        for terminator in &self.terminators {
+            put_str(out, terminator);
+        }
+        put_u32(out, self.unreachable_spans.len() as u32);
+        for (first, last, start, end) in &self.unreachable_spans {
+            for value in [first, last, start, end] {
+                put_u32(out, *value);
+            }
+        }
+        put_u32(out, self.literal_folds.len() as u32);
+        for (line, text, start, end) in &self.literal_folds {
+            put_u32(out, *line);
+            put_str(out, text);
+            put_u32(out, *start);
+            put_u32(out, *end);
+        }
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        let mut cfg = CfgFacts::default();
+        for _ in 0..reader.u32()? {
+            cfg.terminators.push(reader.string()?);
+        }
+        for _ in 0..reader.u32()? {
+            cfg.unreachable_spans.push((reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?));
+        }
+        for _ in 0..reader.u32()? {
+            cfg.literal_folds.push((reader.u32()?, reader.string()?, reader.u32()?, reader.u32()?));
+        }
+        Some(cfg)
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl NormalizedCst {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.hash.to_le_bytes());
+        put_u32(out, self.node_count);
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        let mut bytes = [0u8; 8];
+        for (position, byte) in bytes.iter_mut().enumerate() {
+            *byte = *reader.bytes.get(reader.pos + position)?;
+        }
+        reader.pos += 8;
+        Some(NormalizedCst { hash: u64::from_le_bytes(bytes), node_count: reader.u32()? })
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl Binding {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_str(out, &self.name);
+        out.push(self.kind);
+        put_u32(out, self.line);
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        let name = reader.string()?;
+        let kind = *reader.bytes.get(reader.pos)?;
+        reader.pos += 1;
+        Some(Binding { name, kind, line: reader.u32()? })
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl ScopeRefs {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_u32(out, self.bindings.len() as u32);
+        for binding in &self.bindings {
+            binding.encode(out);
+        }
+        for counts in [&self.reads, &self.writes] {
+            put_u32(out, counts.len() as u32);
+            for (name, count) in counts {
+                put_str(out, name);
+                put_u32(out, *count);
+            }
+        }
+        put_u32(out, self.shadowed.len() as u32);
+        for (name, line, shadowed) in &self.shadowed {
+            put_str(out, name);
+            put_u32(out, *line);
+            put_u32(out, *shadowed);
+        }
+        put_u32(out, self.discarded_calls.len() as u32);
+        for (line, start, end) in &self.discarded_calls {
+            put_u32(out, *line);
+            put_u32(out, *start);
+            put_u32(out, *end);
+        }
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        let mut refs = ScopeRefs::default();
+        for _ in 0..reader.u32()? {
+            refs.bindings.push(Binding::decode(reader)?);
+        }
+        for _ in 0..reader.u32()? {
+            refs.reads.push((reader.string()?, reader.u32()?));
+        }
+        for _ in 0..reader.u32()? {
+            refs.writes.push((reader.string()?, reader.u32()?));
+        }
+        for _ in 0..reader.u32()? {
+            refs.shadowed.push((reader.string()?, reader.u32()?, reader.u32()?));
+        }
+        for _ in 0..reader.u32()? {
+            refs.discarded_calls.push((reader.u32()?, reader.u32()?, reader.u32()?));
+        }
+        Some(refs)
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+impl CoronerFile {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.comments.encode(out);
+        put_u32(out, self.symbols.len() as u32);
+        for entry in &self.symbols {
+            match entry {
+                None => out.push(0),
+                Some(symbol) => {
+                    out.push(1);
+                    symbol.encode(out);
+                }
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader) -> Option<Self> {
+        let comments = CommentMetrics::decode(reader)?;
+        let mut symbols = Vec::new();
+        for _ in 0..reader.u32()? {
+            match *reader.bytes.get(reader.pos)? {
+                0 => {
+                    reader.pos += 1;
+                    symbols.push(None);
+                }
+                _ => {
+                    reader.pos += 1;
+                    symbols.push(Some(CoronerSymbol::decode(reader)?));
+                }
+            }
+        }
+        Some(CoronerFile { comments, symbols })
     }
 }
 
@@ -369,7 +653,9 @@ mod tests {
                 bases: vec!["B".into()],
                 events: "[\"x\",1,0]".into(),
                 calls: vec![Call { path: "os.system".into(), line: 3 }],
+                ..Symbol::default()
             }],
+            ..Facts::default()
         };
         let back = Facts::decode(&facts.encode()).unwrap();
         assert_eq!(format!("{facts:?}"), format!("{back:?}"));
