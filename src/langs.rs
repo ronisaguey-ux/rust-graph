@@ -540,6 +540,11 @@ pub const LANGUAGES: &[Language] = &[
         tag: "GROOVY",
         extensions: &["groovy", "gradle"],
         interp: Interp::Dollar,
+        // Groovy's multi-line strings are triple-quoted (`"""` and `'''`), and
+        // without this flag the one-pass reader closed them at the first two
+        // quotes: everything after was read as code, so it recorded symbols
+        // and calls from inside a string the CST keeps as one token.
+        triple_quotes: true,
         semicolons: false,
         defs: &["def"],
         imports: Imports::Path,
