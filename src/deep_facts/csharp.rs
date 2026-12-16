@@ -495,6 +495,10 @@ impl<'a> Walker<'a> {
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
         let mut per_line_tokens: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
+        // `span = memory.Span;`: the one-pass reader substitutes a local's dotted
+        // value into the call arguments that name it - `ClampStart(span, …)` is
+        // wanted as `n:memory.Span` - so the line scan keeps the same bindings.
+        let mut bindings: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut in_bc2 = false;
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln = idx + 1;
@@ -554,6 +558,28 @@ impl<'a> Walker<'a> {
             }
             per_line_code[ln] = code.to_string();
             per_line_pdelta[ln] = pdelta;
+            // A plain assignment of a dotted value to a local, recorded before
+            // the line's own call arguments are read: the declaration and the
+            // uses that follow it are what the one-pass reader ties together.
+            if let Some(eq) = code.find('=') {
+                let eb = code.as_bytes();
+                let prev = if eq > 0 { eb[eq - 1] } else { 0 };
+                let next = if eq + 1 < eb.len() { eb[eq + 1] } else { 0 };
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'?')
+                    && !matches!(next, b'=' | b'>')
+                {
+                    let lhs = code[..eq].trim_end();
+                    let name: String = lhs.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+                    let rhs = code[eq + 1..].trim_start();
+                    let dotted: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_')).collect();
+                    if !name.is_empty()
+                        && dotted.contains('.')
+                        && dotted.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    {
+                        bindings.insert(name, dotted);
+                    }
+                }
+            }
 
             let cb = code.as_bytes();
             let mut toks: Vec<String> = Vec::new();
@@ -627,7 +653,63 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let args_s = if kc + 1 < cb.len() && cb[kc + 1] == b')' { "[]" } else { "[0]" };
+                        // The arguments the one-pass reader names, not a
+                        // placeholder: the names inside a call are what the
+                        // guard's scoped pool asks of a merge
+                        // (MemoryExtensions.Trim.cs wanted `n:memory.Span` and
+                        // the placeholder carried none of it).
+                        let mut args: Vec<String> = Vec::new();
+                        let mut item: Vec<String> = Vec::new();
+                        let mut depth = 0i32;
+                        let mut a = kc;
+                        while a < cb.len() {
+                            match cb[a] {
+                                b'(' | b'[' | b'{' => { depth += 1; a += 1; }
+                                b')' | b']' | b'}' => {
+                                    depth -= 1;
+                                    a += 1;
+                                    if depth == 0 { break; }
+                                }
+                                b',' if depth == 1 => {
+                                    args.push(if item.is_empty() { "0".to_string() } else { item.join(",") });
+                                    item.clear();
+                                    a += 1;
+                                }
+                                b'\'' | b'"' => {
+                                    let q = cb[a];
+                                    a += 1;
+                                    while a < cb.len() && cb[a] != q {
+                                        if cb[a] == b'\\' { a += 1; }
+                                        a += 1;
+                                    }
+                                    a += 1;
+                                }
+                                b if is_id_start(b) => {
+                                    let st = a;
+                                    a += 1;
+                                    while a < cb.len()
+                                        && (is_id_cont(cb[a])
+                                            || (cb[a] == b'.' && a + 1 < cb.len() && is_id_start(cb[a + 1])))
+                                    {
+                                        a += 1;
+                                    }
+                                    let raw = &code[st..a];
+                                    let norm = raw.replace("?.", ".").replace('@', "").replace("this.", "self.");
+                                    let norm = bindings.get(&norm).cloned().unwrap_or(norm);
+                                    if !norm.is_empty() {
+                                        let mut n = r#"["n","#.to_string();
+                                        push_string(&mut n, &norm);
+                                        n.push(']');
+                                        item.push(n);
+                                    }
+                                }
+                                _ => { a += 1; }
+                            }
+                        }
+                        if !item.is_empty() || !args.is_empty() {
+                            args.push(if item.is_empty() { "0".to_string() } else { item.join(",") });
+                        }
+                        let args_s = format!("[{}]", args.join(","));
                         toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
                     }
                     let mut n_out = r#"["n","#.to_string();
