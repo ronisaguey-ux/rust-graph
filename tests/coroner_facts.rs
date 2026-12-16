@@ -98,6 +98,19 @@ fn structure_metrics_read_a_javascript_function() {
 }
 
 #[test]
+fn a_one_line_file_never_indexes_a_missing_parent() {
+    // Every construct shares the span (1, 1), so matching by span alone once
+    // handed a call node to a function symbol and the scope walk read the
+    // parent of the root. The matcher prefers definitions; the walk never
+    // indexes a sentinel.
+    let source = "(function () { return 1; })(); function b() { return 2; }\n";
+    let facts = extract(source, Lang::JavaScript);
+    let b = coroner(&facts, "b");
+    assert!(b.structure.loc > 0);
+    assert!(b.cst.node_count > 0);
+}
+
+#[test]
 fn comment_metrics_count_lines_and_overlap() {
     let source = "def f():\n    # add total to the accumulator\n    total = 0  # start\n    return total\n";
     let facts = extract(source, Lang::Python);

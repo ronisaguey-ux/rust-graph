@@ -54,27 +54,37 @@ pub(crate) fn annotate(facts: &mut Facts, src: &[u8], tree: &Cst, lang: Lang) {
         }
     }
     if !wanted.is_empty() {
+        // Every node whose span a symbol claims, in preorder.
+        let mut candidates: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
         let mut stack = vec![tree.root];
         while let Some(id) = stack.pop() {
-            if let Some(indices) = wanted.get_mut(&(tree.line(id), tree.end_line(id))) {
-                if !indices.is_empty() {
-                    let index = indices.remove(0);
-                    let symbol = &facts.symbols[index];
-                    let (first, last, params) = (symbol.line, symbol.end_line, symbol.params.len() as u32);
-                    coroner.symbols[index] = Some(CoronerSymbol {
-                        structure: tree.structure_metrics(id, params),
-                        comments: tree.comment_metrics(first, last, &comments),
-                        resources: tree.resource_events(id, &tag),
-                        scopes: tree.scope_refs(id, &symbol.params),
-                        cfg: tree.cfg_facts(id),
-                        cst: tree.normalized_cst(id),
-                    });
-                }
+            let span = (tree.line(id), tree.end_line(id));
+            if wanted.contains_key(&span) {
+                candidates.entry(span).or_default().push(id);
             }
             let mut child = tree.node(id).first_child;
             while child != NONE {
                 stack.push(child);
                 child = tree.node(child).next_sibling;
+            }
+        }
+        for (span, mut nodes) in candidates {
+            let indices = wanted.remove(&span).unwrap_or_default();
+            // A one-line file gives every construct the same span, so prefer
+            // the node that is a definition over the wrappers around it; the
+            // order among equals stays preorder, matching the walk's symbols.
+            nodes.sort_by_key(|&node| (u32::from(!is_definition_like(tree.kind(node))), node));
+            for (index, node) in indices.into_iter().zip(nodes) {
+                let symbol = &facts.symbols[index];
+                let (first, last, params) = (symbol.line, symbol.end_line, symbol.params.len() as u32);
+                coroner.symbols[index] = Some(CoronerSymbol {
+                    structure: tree.structure_metrics(node, params),
+                    comments: tree.comment_metrics(first, last, &comments),
+                    resources: tree.resource_events(node, &tag),
+                    scopes: tree.scope_refs(node, &symbol.params),
+                    cfg: tree.cfg_facts(node),
+                    cst: tree.normalized_cst(node),
+                });
             }
         }
     }
@@ -345,7 +355,7 @@ impl<'a> Tree<'a> {
                     }
                 }
             }
-            if is_call(kind) && (is_statement_parent(self.kind(parent)) || is_block(self.kind(parent))) {
+            if is_call(kind) && parent != NONE && (is_statement_parent(self.kind(parent)) || is_block(self.kind(parent))) {
                 let span = self.node(node);
                 refs.discarded_calls.push((self.line(node), span.start, span.end));
             }
@@ -1035,6 +1045,15 @@ fn comment_at(comments: &[(u32, u32)], position: u32) -> Option<(u32, u32)> {
 fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$'))
         .filter(|word| word.len() >= 2 && (word[0].is_ascii_alphabetic() || word[0] == b'_'))
+}
+
+/// A node kind that names a function-like definition, used to pick the real
+/// definition when several nodes share a span (a minified one-line file).
+fn is_definition_like(kind: &str) -> bool {
+    let kind = kind.to_ascii_lowercase();
+    ["function", "method", "lambda", "constructor", "arrow", "proc", "routine", "closure", "subroutine", "fun"]
+        .iter()
+        .any(|needle| kind.contains(needle))
 }
 
 fn is_block(kind: &str) -> bool {
