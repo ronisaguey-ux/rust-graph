@@ -457,6 +457,10 @@ impl<'a> Walker<'a> {
                         while m < cb.len() && (cb[m] == b' ' || cb[m] == b'\t') { m += 1; }
                         if m < cb.len() && cb[m] == b'(' {
                             indexed_call = true;
+                            // The arguments start at the paren after the index;
+                            // reading them from the `[` kept the key as the
+                            // argument list and wrote the call as `c(0;[0])`.
+                            k = m;
                         }
                     }
                     let is_func_decl_name = !started_in_long && start >= 9 && code[..start].trim_end().ends_with("function");
@@ -1379,6 +1383,10 @@ impl<'a> Walker<'a> {
                         while m < cb.len() && (cb[m] == b' ' || cb[m] == b'\t') { m += 1; }
                         if m < cb.len() && cb[m] == b'(' {
                             indexed_call = true;
+                            // The arguments start at the paren after the index;
+                            // reading them from the `[` kept the key as the
+                            // argument list and wrote the call as `c(0;[0])`.
+                            k = m;
                         }
                     }
                     let is_func_decl_name = !started_in_long && start >= 9 && code[..start].trim_end().ends_with("function");
@@ -3674,6 +3682,11 @@ fn lua_call_args(code: &str, k: usize) -> String {
                     i += 1;
                 }
                 i += 1;
+                // A string is a constant in the argument's value: the lexer
+                // writes one beside the names of `"prefix" .. name`, so
+                // skipping it left the merge one constant short.
+                vals.push("0".to_string());
+                any = true;
                 continue;
             }
             if pb[i].is_ascii_alphabetic() || pb[i] == b'_' {
