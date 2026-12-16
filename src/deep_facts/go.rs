@@ -1161,6 +1161,16 @@ impl<'a> Walker<'a> {
     /// name (`sync.Mutex`, `this.index`) is written as the path the lexer
     /// builds from it.
     pub(crate) fn decl_value(&mut self, id: u32) -> String {
+        if self.reader_depth.get() >= Self::MAX_READ_DEPTH {
+            return "0".to_string();
+        }
+        self.reader_depth.set(self.reader_depth.get() + 1);
+        let out = self.decl_value_inner(id);
+        self.reader_depth.set(self.reader_depth.get() - 1);
+        out
+    }
+
+    fn decl_value_inner(&mut self, id: u32) -> String {
         let node = self.node(id);
         if node.first_child == NONE {
             if node.start == node.end {
@@ -8664,24 +8674,24 @@ fn dotted_piece(text: &str) -> bool {
         }
     }
 
-    /// How many `form` frames may nest before the value is truncated.
+    /// How many reader frames may nest before the value is truncated.
     ///
-    /// The reader recurses through a call's callee and receiver, and every
-    /// nested delimiter adds a level: 500 nested parentheses were enough to
-    /// overflow an 8 MB stack (about 19 KB of stack per level), and a test
-    /// thread gets 2 MB, so the bound is the depth that fits the smaller
-    /// stack with room to spare.
-    const MAX_FORM_DEPTH: u32 = 64;
+    /// The readers recurse through a call's callee and receiver, a path's
+    /// subscripts and a literal's elements: 500 nested parentheses (about
+    /// 19 KB of stack per level) overflowed an 8 MB stack, and a test thread
+    /// gets 2 MB, so the bound is the depth that fits the smaller stack with
+    /// room to spare.
+    const MAX_READ_DEPTH: u32 = 64;
 
     pub(crate) fn form(&mut self, id: u32) -> String {
-        if self.form_depth >= Self::MAX_FORM_DEPTH {
+        if self.reader_depth.get() >= Self::MAX_READ_DEPTH {
             // The value is cut, not the process: the deep tail of a
             // pathological expression reads as the constant 0.
             return "0".to_string();
         }
-        self.form_depth += 1;
+        self.reader_depth.set(self.reader_depth.get() + 1);
         let out = self.form_inner(id);
-        self.form_depth -= 1;
+        self.reader_depth.set(self.reader_depth.get() - 1);
         out
     }
 
@@ -13427,6 +13437,16 @@ fn dotted_piece(text: &str) -> bool {
     }
 
     pub(crate) fn path_of(&self, id: u32) -> String {
+        if self.reader_depth.get() >= Self::MAX_READ_DEPTH {
+            return String::new();
+        }
+        self.reader_depth.set(self.reader_depth.get() + 1);
+        let out = self.path_of_inner(id);
+        self.reader_depth.set(self.reader_depth.get() - 1);
+        out
+    }
+
+    fn path_of_inner(&self, id: u32) -> String {
         if let Some(name) = self.soft_name(id) {
             return name;
         }
