@@ -10,17 +10,19 @@
 //!
 //! - **A GString is one token.** `"Hello ${name}"` never exposes `name` as an
 //!   expression; interpolation is opaque.
-//! - **A map literal `[:]` / `[a: 1]` is not modelled.** It starts with the same
-//!   bracket a list literal does and telling them apart needs the token after
-//!   the first key, which the DSL cannot look at. `[1, 2]` is a list.
+//! - **A map literal is told from a list by a predicate.** `[a: 1]` and `[:]`
+//!   are checked for the `:` after the first key before the list rule runs;
+//!   `[1, 2]` is still a list.
 //! - **`def` heads one rule for both a method and a variable.** `def f(a) {}`
 //!   and `def x = 1` differ only in the token after the name, so the shared
 //!   `definition` node has a `parameter_list` (a callable) or an initializer (a
 //!   variable) inside it instead of two kinds.
-//! - **Command syntax** (`println "hi"`, no parentheses) is not modelled; a
-//!   call is `name(args)`.
-//! - **Annotations and traits** are lexed as `@` and a name and are accepted as
-//!   a statement of their own, not attached to the declaration that follows.
+//! - **Command syntax** (`println "hi"`, no parentheses) is one statement,
+//!   `name arg, arg`, entered only when the token after the name starts an
+//!   argument; a trailing closure is part of the command.
+//! - **Annotations** are lexed as `@` and a name and accepted as a statement
+//!   or a class member of their own, not attached to the declaration that
+//!   follows.
 
 use super::super::batch_d::lex;
 use crate::deep::lexer::Cursor;
@@ -42,6 +44,14 @@ rust_graph_deep::grammar! { GROOVY {
         COLON = ":",
         DOT = ".",
         ARROW = "->",
+        ELLIPSIS = "...",
+        /// `?.` and `?:` are single tokens, so safe navigation and Elvis are
+        /// one operator each and `x ? a : b` keeps its plain `?`.
+        SAFE_DOT = "?.",
+        ELVIS = "?:",
+        /// A `>` directly before another: the first of a template closer pair,
+        /// so `Map<String, List<X>>` closes two lists and `a >> b` shifts.
+        GT_JOINED = ">joined",
         QUESTION = "?",
         ASSIGN = "=",
         PLUS_ASSIGN = "+=",
@@ -123,6 +133,9 @@ rust_graph_deep::grammar! { GROOVY {
         KW_DOUBLE = "double",
         KW_BOOLEAN = "boolean",
         KW_STRING = "String",
+        KW_ASSERT = "assert",
+        KW_THROWS = "throws",
+        KW_INSTANCEOF = "instanceof",
     }
 
     program: _statement*,
@@ -130,27 +143,38 @@ rust_graph_deep::grammar! { GROOVY {
     _statement:
         package_declaration
         | import_declaration
+        | &(modifier+ ("class" | "interface" | "trait" | "enum")) modified_type_declaration
         | class_declaration
         | interface_declaration
         | trait_declaration
         | enum_declaration
+        | &("@" "interface") annotation_type_declaration
         | annotation
-        | &("def" (IDENT | STRING)) definition
+        | &(modifier* "def" (IDENT | STRING)) definition
+        | &("final" _name) definition
+        | &(_name ":") labeled_statement
+        | &(_name _command_start) command_statement
+        | assert_statement
         | if_statement
         | for_statement
         | while_statement
+        | do_statement
         | switch_statement
         | try_statement
         | return_statement
         | throw_statement
         | break_statement
         | continue_statement
+        | empty_statement
         | expression_statement,
 
     package_declaration: "package" dotted_name,
     import_declaration: "import" ["static"] dotted_name ["." "*"] ["as" _name],
     dotted_name: _name ("." _name)*,
-    annotation: "@" _name ["." _name] [argument_list],
+    annotation: "@" _name ("." _name)* [argument_list],
+    /// `@interface Foo { ... }`: an annotation declaration, told from the
+    /// annotation use above by the `interface` keyword.
+    annotation_type_declaration: "@" "interface" _name class_body,
 
     class_declaration: "class" _name [type_parameters] [class_heritage] class_body,
     interface_declaration: "interface" _name [type_parameters] [class_heritage] class_body,
@@ -158,27 +182,50 @@ rust_graph_deep::grammar! { GROOVY {
     enum_declaration: "enum" _name ["implements" _type ("," _type)*] enum_body,
     class_heritage: _heritage_clause*,
     _heritage_clause: "extends" _type | "implements" _type ("," _type)*,
+    /// `abstract class A`, `static class Inner`: a modifier in front of a
+    /// type declaration, which the bare declaration rules do not take.
+    modified_type_declaration: modifier+ (class_declaration | interface_declaration | trait_declaration | enum_declaration),
     class_body: "{" _member* "}",
     enum_body: "{" [enum_item ("," enum_item)*] "}",
     enum_item: _name [argument_list],
 
-    _member: &("def" (IDENT | STRING)) definition | field_or_method,
+    /// What may follow a dot: a name, or a keyword Groovy allows there
+    /// (`String.class`). Not `_member`: that is a class-body member, and a
+    /// `(` after `a.b` must be a call's arguments, not a method's parameters.
+    _member_name: _name | "class",
+    _member:
+        annotation
+        | &(modifier+ ("class" | "interface" | "trait" | "enum")) modified_type_declaration
+        | &(modifier* "def" (IDENT | STRING)) definition
+        | field_or_method
+        | empty_statement,
     /// `def f(...)`, `def x = 1`, `String name = 'x'` and `int size()` all have
     /// the shape `[def] type? name` and are told apart by their tail.
-    definition: ["def"] modifier* _head_type [_head_type] [_definition_tail],
+    definition: ["def"] modifier* [type_parameters] _declaration_type [_declaration_type] [_definition_tail],
     /// A field, a method or a constructor: `type? name` then a parameter list,
     /// an initializer, or neither. The head is shared because a constructor
     /// (`Foo(`) and a typed field (`String name =`) differ only after the name.
-    field_or_method: modifier* _head_type [_head_type] [_definition_tail],
+    field_or_method: modifier* [type_parameters] _declaration_type [_declaration_type] [_definition_tail],
     modifier: "static" | "final" | "private" | "public" | "protected" | "abstract",
+    /// A type where a declaration names one: a keyword or a name, generic
+    /// arguments and array suffixes after it. The second one of a pair is the
+    /// declared name, so `List<File> included` is one optional each.
+    _declaration_type: _head_type [type_arguments] array_suffix*,
     _head_type: IDENT | STRING | "void" | "int" | "long" | "double" | "boolean" | "String",
-    _definition_tail: parameter_list block | initializer,
+    _definition_tail: parameter_list [throws_clause] [block] | initializer,
+    throws_clause: "throws" _type ("," _type)*,
     initializer: "=" _expression,
 
     parameter_list: "(" [_parameter %? ","] ")",
     _parameter: ["final"] parameter_body,
+    /// A parameter is a type and a name, told apart from a bare name by what
+    /// follows the first token: a second word, a `<`, a `...` or a `[`.
     parameter_body:
-        &(IDENT IDENT) typed_parameter
+        &("def" IDENT) def_parameter
+        | &(IDENT "...") typed_parameter
+        | &(IDENT "<") typed_parameter
+        | &(IDENT array_suffix) typed_parameter
+        | &(IDENT IDENT) typed_parameter
         | &("String" IDENT) typed_parameter
         | &("int" IDENT) typed_parameter
         | &("long" IDENT) typed_parameter
@@ -186,19 +233,26 @@ rust_graph_deep::grammar! { GROOVY {
         | &("boolean" IDENT) typed_parameter
         | &("void" IDENT) typed_parameter
         | plain_parameter,
-    typed_parameter: _type _name ["=" _expression],
+    typed_parameter: _type ["..."] _name ["=" _expression],
+    def_parameter: "def" _name ["=" _expression],
     plain_parameter: _name ["=" _expression],
 
     block: "{" _statement* "}",
-    if_statement: "if" paren_expression block [else_clause],
-    else_clause: "else" (block | if_statement),
-    for_statement: "for" for_header block,
+    /// A body is one statement, and a block is a statement too (a closure
+    /// expression): `if (x) return`, `if (x) { … }`, `for (…) x++`.
+    if_statement: "if" paren_expression _statement [else_clause],
+    else_clause: "else" _statement,
+    for_statement: "for" for_header _statement,
     for_header: "(" for_body ")",
-    for_body: &(IDENT "in") for_in_body | &("def" IDENT "in") for_in_body | classic_for_body,
+    for_body: &(IDENT "in") for_in_body | &("def" IDENT "in") for_in_body | &(_type IDENT ":") java_for_body | classic_for_body,
+    /// `for (String arg : arguments)`: the Java form, told from the classic
+    /// header by the `:` after a type and a name.
+    java_for_body: _type _name ":" _expression,
     classic_for_body: [for_init] ";" [_expression] ";" [_expression_list],
     for_in_body: ["def"] _name "in" _expression,
     for_init: ("def" | "final") _name ["=" _expression] | _expression,
-    while_statement: "while" paren_expression block,
+    while_statement: "while" paren_expression _statement,
+    do_statement: "do" _statement "while" paren_expression,
     switch_statement: "switch" paren_expression switch_body,
     switch_body: "{" switch_clause* "}",
     switch_clause: ("case" _expression | "default") ":" _statement*,
@@ -210,34 +264,63 @@ rust_graph_deep::grammar! { GROOVY {
     throw_statement: "throw" _expression,
     break_statement: "break",
     continue_statement: "continue",
+    empty_statement: ";",
+    /// `when:`, `then:`: a label is a name and a colon, with the statements
+    /// after it parsed as ordinary statements (a label needs no body: Spock
+    /// writes `when:` with nothing under it).
+    labeled_statement: _name ":" _statement?,
+    /// `run "help", "-q"`, `implementation project(":x")`: a call without
+    /// parentheses. The predicate only enters when the token after the name can
+    /// start an argument, so `x = 1`, `x + y` and `x[0]` stay expressions.
+    command_statement: _name _command_argument ("," _command_argument)* [closure],
+    _command_argument: _argument,
+    /// A brace is not here: `dependencies { … }` is a call through the
+    /// closure postfix operator, so a command's first argument never has to
+    /// start with one.
+    _command_start:
+        IDENT | STRING | NUMBER | "new" | "true" | "false" | "null" | "this" | "super",
+    assert_statement: "assert" _expression [":" _expression],
     expression_statement: _expression,
     paren_expression: "(" _expression ")",
 
-    type_parameters: "<" _name ("," _name)* ">",
-    _type: _head_type ["<" _type ("," _type)* ">"] array_suffix*,
+    type_parameters: "<" (type_parameter %? ",") _type_gt,
+    type_parameter: _name ["extends" _type ("&" _type)*],
+    type_arguments: "<" (_type_argument %? ",") _type_gt,
+    _type_argument: &("?") wildcard | _type,
+    wildcard: "?" [("extends" | "super") _type],
+    /// A template may close against another one: `>>` is two closers, so the
+    /// lexer emits the first `>` alone (GT_JOINED) and this takes either.
+    _type_gt: ">" | GT_JOINED,
+    _type: _head_path [type_arguments] array_suffix*,
+    _head_path: _head_type ("." _head_type)*,
     array_suffix: "[" "]",
     _name: IDENT,
     _expression_list: _expression ("," _expression)*,
 
     _expression: precedence _primary {
-        right "=" | "+=" | "-=" | "*=" | "/=" => assignment,
+        right "=" | "+=" | "-=" | "*=" | "/=" | GT_JOINED ">=" => assignment,
         cond: right "?" _expression ":" => conditional,
+        left "?:" => elvis_expression,
         left "||" => logical_or,
         left "&&" => logical_and,
         left "|" => bitwise_or,
         left "^" => bitwise_xor,
         left "&" => bitwise_and,
         left "==" | "!=" => equality,
+        left "instanceof" _type => instanceof_test,
+        left "as" _type => as_cast,
         left "<" | ">" | "<=" | ">=" | "in" => comparison,
-        left "<<" | ">>" => shift,
+        left "<<" | GT_JOINED ">" => shift,
         left "+" | "-" => additive,
         left "*" | "/" | "%" => multiplicative,
         right "**" => power,
-        prefix "!" | "-" | "+" | "~" => unary,
+        unary: prefix "!" | "-" | "+" | "~" => unary,
         postfix "++" | "--" => update,
         prefix "++" | "--" => update,
         postfix argument_list => call,
-        postfix "." _name => member_access,
+        postfix closure => call,
+        postfix "." _member_name => member_access,
+        postfix "?." _member_name => member_access,
         postfix index_expression => index,
         prefix "new" => constructor_call,
     },
@@ -247,7 +330,9 @@ rust_graph_deep::grammar! { GROOVY {
     named_argument: _name ":" _expression,
 
     _primary:
-        _name
+        &(map_literal) map_literal
+        | &(cast_type _cast_operand) cast_expression
+        | _name
         | NUMBER
         | STRING
         | "true"
@@ -255,16 +340,41 @@ rust_graph_deep::grammar! { GROOVY {
         | "null"
         | "this"
         | "super"
+        // `String.class`, `int.class`: a type keyword is an operand when a
+        // member follows it, and a class literal is the only reading there.
+        | "String"
+        | "int"
+        | "long"
+        | "double"
+        | "boolean"
+        | "void"
         | parenthesized_expression
         | list_literal
         | closure,
 
     parenthesized_expression: "(" _expression ")",
     index_expression: "[" _expression "]",
+    /// `[a: 1, b: 2]` and `[:]`: a map literal is told from a list by the
+    /// `:` after its first key, which the predicate checks before entering.
+    map_literal: "[" (":" | _map_entry ("," _map_entry)*) "]",
+    _map_entry: _map_key ":" _expression,
+    _map_key: _name | STRING | NUMBER,
     list_literal: "[" [_expression %? ","] "]",
-    closure: "{" [closure_parameters] _statement* "}",
+    /// `(String) w`, `(int) 5`: a cast is taken only when what follows the
+    /// `)` starts an operand and is not a binary operator, so `(a) * b` stays
+    /// a multiplication.
+    cast_expression: cast_type _expression@unary,
+    cast_type: "(" _type ")",
+    _cast_operand:
+        IDENT | NUMBER | STRING | "new" | "!" | "~" | "true" | "false" | "null" | "this",
+    /// `{ it * 2 }`: the parameter list is tried by a predicate first, because
+    /// the optional form committed to `it` and then failed on the missing
+    /// `->`, so every closure whose body starts with a name was an error.
+    closure: "{" [closure_body] "}",
+    closure_body: &(closure_parameters) closure_parameters _statement* | _statement+,
     closure_parameters: closure_parameter ("," closure_parameter)* "->",
-    closure_parameter: _name ["=" _expression],
+    closure_parameter: &(_type IDENT) typed_closure_parameter | _name ["=" _expression],
+    typed_closure_parameter: _type _name,
 } }
 
 pub fn lex_groovy(c: &mut Cursor) -> Kind {
@@ -299,6 +409,7 @@ pub fn lex_groovy(c: &mut Cursor) -> Kind {
         b',' => { c.bump(); COMMA }
         b';' => { c.bump(); SEMI }
         b':' => { c.bump(); COLON }
+        b'.' if c.peek_at(1) == b'.' && c.peek_at(2) == b'.' => { c.bump_n(3); ELLIPSIS }
         b'.' if c.peek_at(1) == b'.' && c.peek_at(2) == b'<' => { c.bump_n(3); SPREAD_DOT }
         b'.' if c.peek_at(1) == b'.' => { c.bump_n(2); SPREAD }
         b'.' => { c.bump(); DOT }
@@ -314,7 +425,9 @@ pub fn lex_groovy(c: &mut Cursor) -> Kind {
         b'<' if c.peek_at(1) == b'<' => { c.bump_n(2); SHL }
         b'<' => { c.bump(); LT }
         b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
-        b'>' if c.peek_at(1) == b'>' => { c.bump_n(2); SHR }
+        // One `>` of a `>>`: the next step takes the second, so a template
+        // closer and a shift can both use the pair.
+        b'>' if c.peek_at(1) == b'>' => { c.bump(); GT_JOINED }
         b'>' => { c.bump(); GT }
         b'+' if c.peek_at(1) == b'=' => { c.bump_n(2); PLUS_ASSIGN }
         b'+' if c.peek_at(1) == b'+' => { c.bump_n(2); INCR }
@@ -331,6 +444,8 @@ pub fn lex_groovy(c: &mut Cursor) -> Kind {
         b'|' => { c.bump(); PIPE }
         b'^' => { c.bump(); CARET }
         b'~' => { c.bump(); TILDE }
+        b'?' if c.peek_at(1) == b'.' => { c.bump_n(2); SAFE_DOT }
+        b'?' if c.peek_at(1) == b':' => { c.bump_n(2); ELVIS }
         b'?' => { c.bump(); QUESTION }
         b'@' => { c.bump(); AT }
         _ => UNKNOWN,
@@ -383,6 +498,9 @@ fn keyword(text: &[u8]) -> Kind {
         b"double" => KW_DOUBLE,
         b"boolean" => KW_BOOLEAN,
         b"String" => KW_STRING,
+        b"assert" => KW_ASSERT,
+        b"throws" => KW_THROWS,
+        b"instanceof" => KW_INSTANCEOF,
         _ => IDENT,
     }
 }
@@ -446,7 +564,6 @@ mod tests {
                 "definition",
                 "expression_statement",
                 "definition",
-                "expression_statement",
                 "if_statement",
             ],
         ),
@@ -461,8 +578,7 @@ mod tests {
                 "for_statement",
                 "for_statement",
                 "while_statement",
-                "expression_statement",
-                "expression_statement",
+                "command_statement",
             ],
         ),
         (
@@ -471,7 +587,7 @@ mod tests {
         ),
         (
             "Traits.groovy",
-            &["trait_declaration", "class_declaration", "definition", "expression_statement", "expression_statement"],
+            &["trait_declaration", "class_declaration", "definition", "command_statement"],
         ),
     ];
 
