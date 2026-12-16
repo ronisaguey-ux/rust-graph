@@ -4669,9 +4669,15 @@ impl<'a> Walker<'a> {
         // Pass 2a: Calls (`ident(`, `a.b.c(`, `@builtin(`, `enum(`)
         for idx in 0..n_lines {
             let line = (idx + 1) as u32;
-            let code_tr = code_lines[idx].trim();
+            let mut code_tr = code_lines[idx].trim();
             if code_tr.is_empty() {
-                continue;
+                // A Zig multiline string line carries no code, but the
+                // one-pass lexer reads its text like code: the calls it names
+                // are facts of the file all the same.
+                match raw_lines[idx].trim_start().strip_prefix('\\').and_then(|rest| rest.strip_prefix('\\')) {
+                    Some(rest) => code_tr = rest,
+                    None => continue,
+                }
             }
             let targets_syms = enclosing_syms(line);
             let bytes = code_tr.as_bytes();
