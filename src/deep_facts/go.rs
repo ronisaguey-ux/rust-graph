@@ -5008,7 +5008,13 @@ impl<'a> Walker<'a> {
                             .chars()
                             .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.'))
                             .collect();
+                        // `for (0..n) |_|`: the lexer's target is the range's
+                        // upper name, written with its dots.
                         let iter_tok = iter_tok.trim_matches('.').to_string();
+                        let iter_tok = match iter_tok.rsplit_once("..") {
+                            Some((_, tail)) => tail.to_string(),
+                            None => iter_tok,
+                        };
                         if !iter_tok.is_empty() && iter_tok.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
                             a_targets.push(vec![iter_tok]);
                         }
@@ -5057,6 +5063,49 @@ impl<'a> Walker<'a> {
                         if !a_targets.contains(&cand) {
                             a_targets.push(cand);
                         }
+                    }
+                    // `const a, const b = ...`: the lexer's target list is
+                    // every name the statement binds, one per part.
+                    if lhs_no_ty.contains(',') {
+                        let mut all: Vec<String> = Vec::new();
+                        for part in lhs_no_ty.split(',') {
+                            let w = part
+                                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                                .filter(|w| !w.is_empty())
+                                .last()
+                                .unwrap_or("")
+                                .trim_matches('.');
+                            if !w.is_empty() && !all.iter().any(|x| x == w) {
+                                all.push(w.to_string());
+                            }
+                        }
+                        if all.len() > 1 {
+                            a_targets.push(all);
+                        }
+                    }
+                } else {
+                    // `return Value{ .field = v }`: the `=` sits inside the
+                    // literal, and the lexer names the field as a target.
+                    let sb = code_tr.as_bytes();
+                    let mut k = 0usize;
+                    while k + 1 < sb.len() {
+                        if sb[k] == b'.' && (sb[k + 1].is_ascii_alphabetic() || sb[k + 1] == b'_') {
+                            let st = k + 1;
+                            let mut e = st;
+                            while e < sb.len() && (sb[e].is_ascii_alphanumeric() || sb[e] == b'_') {
+                                e += 1;
+                            }
+                            let mut f = e;
+                            while f < sb.len() && sb[f] == b' ' {
+                                f += 1;
+                            }
+                            if f < sb.len() && sb[f] == b'=' && sb.get(f + 1) != Some(&b'=') {
+                                a_targets.push(vec![code_tr[st..e].to_string()]);
+                            }
+                            k = e;
+                            continue;
+                        }
+                        k += 1;
                     }
                 }
             }
