@@ -153,48 +153,48 @@ sweep ran and its rows were not counted separately.
 
 | Language | Extensions | Files with fallback | Loss rows | Deep facts |
 |:--|:--|--:|--:|:--|
-| C | `.c` `.h` | 16 | — |  |
-| C++ | `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` `.ipp` | 7 | — |  |
+| C | `.c` `.h` | 0 | 0 |  |
+| C++ | `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` `.ipp` | 111 | 2 |  |
 | C# | `.cs` | 529 | 869 |  |
 | Clojure | `.clj` `.cljc` `.cljs` | 106 | — |  |
 | COBOL | `.cbl` `.cob` `.cpy` | 70 | — |  |
-| Crystal | `.cr` | 118 | — |  |
-| D | `.d` | 28 | — |  |
-| Dart | `.dart` | 668 | 1,081 |  |
+| Crystal | `.cr` | 1,496 | 69 |  |
+| D | `.d` | 412 | 159 |  |
+| Dart | `.dart` | 3,816 | 499 |  |
 | Elixir | `.ex` `.exs` | 63 | — |  |
 | Elm | `.elm` | 0 | — |  |
-| Erlang | `.erl` `.hrl` | 741 | 893 |  |
+| Erlang | `.erl` `.hrl` | 381 | 118 |  |
 | F# | `.fs` `.fsx` | 114 | — |  |
-| Fortran | `.f` `.f03` `.f08` `.f90` `.f95` `.for` | 45 | — |  |
-| Go | `.go` | 432 | 514 | `--deep` |
+| Fortran | `.f` `.f03` `.f08` `.f90` `.f95` `.for` | 236 | 2,186 |  |
+| Go | `.go` | 74 | 43 | `--deep` |
 | Groovy | `.gradle` `.groovy` | 80 | — |  |
-| Haskell | `.hs` `.lhs` | 507 | 508 |  |
-| Java | `.java` | 93 | — | `--deep` |
-| JavaScript | `.js` `.jsx` `.mjs` `.cjs` | 23 | — | `--deep` |
+| Haskell | `.hs` `.lhs` | 155 | 4 |  |
+| Java | `.java` | 50 | 33 | `--deep` |
+| JavaScript | `.js` `.jsx` `.mjs` `.cjs` | 0 | 0 | `--deep` |
 | Julia | `.jl` | 7 | — |  |
-| Kotlin | `.kt` `.kts` | 84 | — |  |
-| Lua | `.lua` | 551 | 795 |  |
+| Kotlin | `.kt` `.kts` | 601 | 108 |  |
+| Lua | `.lua` | 10 | 8 |  |
 | MATLAB | `.m` (by content) | 0 | — |  |
-| Nim | `.nim` | 112 | — |  |
-| Objective-C | `.mm` `.m` (by content) | 246 | 358 |  |
+| Nim | `.nim` | 290 | 71 |  |
+| Objective-C | `.mm` `.m` (by content) | 16 | 0 |  |
 | OCaml | `.ml` `.mli` | 20 | — |  |
-| Pascal | `.pas` `.pp` `.dpr` | 525 | 2,860 |  |
+| Pascal | `.pas` `.pp` `.dpr` | 2,715 | 824 |  |
 | Perl | `.pl` `.pm` | 9 | — |  |
 | PHP | `.php` `.phtml` | 675 | 1,330 |  |
-| PowerShell | `.ps1` `.psm1` | 262 | 263 |  |
-| Python | `.py` `.pyi` | 23 | — | `--deep` |
-| R | `.r` `.rmd` | 622 | 7,194 |  |
-| Ruby | `.rb` `.rake` `.gemspec` | 1,143 | 1,485 |  |
+| PowerShell | `.ps1` `.psm1` | 23 | 1 |  |
+| Python | `.py` `.pyi` | 16 | 8 | `--deep` |
+| R | `.r` `.rmd` | 826 | 6,625 |  |
+| Ruby | `.rb` `.rake` `.gemspec` | 948 | 2,034 |  |
 | Rust | `.rs` | 26 | — | `--deep` |
 | Scala | `.sc` `.scala` | 82 | — |  |
 | Shell | `.sh` `.bash` `.zsh` `.ksh` | 436 | 468 |  |
 | Solidity | `.sol` | 139 | 184 |  |
-| SQL | `.sql` `.ddl` | 40 | — |  |
+| SQL | `.sql` `.ddl` | 209 | 6 |  |
 | Swift | `.swift` | 68 | — |  |
-| Tcl | `.tcl` | 684 | 684 |  |
+| Tcl | `.tcl` | 522 | 3 |  |
 | TypeScript | `.ts` `.tsx` `.mts` `.cts` | 28 | — | `--deep` |
-| Visual Basic | `.vb` `.bas` `.cls` `.vbs` | 1 | — |  |
-| Zig | `.zig` | 198 | 9,159 |  |
+| Visual Basic | `.vb` `.bas` `.cls` `.vbs` | 73 | 0 |  |
+| Zig | `.zig` | 3,622 | 1,828 |  |
 | AWK | `.awk` | 284 | 883 |  |
 
 Adding a language means adding rows to one table (`src/langs.rs`) — extension,
@@ -246,9 +246,7 @@ Four corpora, 2026-11-17, release binary, `tools/phase4_gate.py`:
 | Python | 568 | 0 |
 | Rust | 1,816 | 3 |
 
-The per-language numbers in the table above come from the last full sweep of
-the 45-language tuning corpus (`corpus45`), 2026-11-24, 91,953 files, release
-binary with `RG_LOSSES=1 RG_AUDIT=1`.
+The per-language numbers in the table above come from a full sweep of corpus45 on 2026-12-16 with one fast-release (non-LTO) binary built from main 7f96df9a, RG_LOSSES=1 RG_AUDIT=1 per language directory; runtimes are upper bounds and the C# row is pending (its audit died twice on a full box disk). Rows carried over from the 2026-11-24 sweep are the languages without a corpus45 directory. The raw table is docs/corpus45-table.md
 The gates decide whether a language is done, not the raw count: files only fall
 when a file loses its *last* loss, so the row count is the honest progress bar,
 and a change that raises rows is a regression even when files fall.
