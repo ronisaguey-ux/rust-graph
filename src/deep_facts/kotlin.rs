@@ -1267,11 +1267,12 @@ impl<'a> Walker<'a> {
                         let mut c0 = lp;
                         while c0 > 0 && (trimmed[c0 - 1].is_ascii_alphanumeric() || matches!(trimmed[c0 - 1], b'_' | b'.')) { c0 -= 1; }
                         let callee = String::from_utf8_lossy(&trimmed[c0..lp]).trim_matches('.').to_string();
-                        if !callee.is_empty() && !matches!(callee.as_str(), "if" | "when" | "while" | "for" | "catch" | "fun" | "class" | "constructor") {
+                        {
                             let mut args: Vec<String> = Vec::new();
                             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                             let mut rk = lp + 1;
                             let mut depth = 1usize;
+                            let mut first_name = String::new();
                             while rk < trimmed.len() && depth > 0 {
                                 match trimmed[rk] {
                                     b'(' | b'[' | b'{' => { depth += 1; rk += 1; }
@@ -1280,6 +1281,7 @@ impl<'a> Walker<'a> {
                                         let r0 = rk;
                                         while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
                                         let name = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
+                                        if first_name.is_empty() { first_name = name.clone(); }
                                         if !name.is_empty() && !matches!(name.as_str(), "as" | "is" | "in") {
                                             let mut atom = String::from("[\"n\",");
                                             push_string(&mut atom, &name);
@@ -1290,6 +1292,10 @@ impl<'a> Walker<'a> {
                                     _ => rk += 1,
                                 }
                             }
+                            // `(findProperty("x") as T?)`: the first parenthesis is the
+                            // grouping one, so the call the cast belongs to is the first
+                            // name inside it.
+                            let callee = if callee.is_empty() { first_name } else { callee };
                             let recv = callee.rsplit_once('.').map(|(r, _)| {
                                 let mut ra = String::from("[\"n\",");
                                 push_string(&mut ra, r);
@@ -1298,6 +1304,9 @@ impl<'a> Walker<'a> {
                             }).unwrap_or_else(|| "0".to_string());
                             let mut emitters = vec![owner_idx];
                             if owner_idx != 0 { emitters.push(0); }
+                            if callee.is_empty() || matches!(callee.as_str(), "if" | "when" | "while" | "for" | "catch" | "fun" | "class" | "constructor") {
+                                emitters.clear();
+                            }
                             for si in emitters {
                                 if let Some(sym) = self.facts.symbols.get_mut(si) {
                                     let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == callee).unwrap_or_else(|| {
@@ -1308,6 +1317,24 @@ impl<'a> Walker<'a> {
                                     if !sym.events.contains(&ev) {
                                         if !sym.events.is_empty() { sym.events.push(','); }
                                         sym.events.push_str(&ev);
+                                    }
+                                    // `version = findProperty("…") as String? ?: …`: the
+                                    // walk files the assignment without the cast's type
+                                    // name, so the lexer's `a` event carries a name the
+                                    // CST's lacks. Emit the assignment with the names.
+                                    let mut ap = 0usize;
+                                    while ap < trimmed.len() && (trimmed[ap].is_ascii_alphanumeric() || trimmed[ap] == b'_') { ap += 1; }
+                                    let mut ae = ap;
+                                    while ae < trimmed.len() && matches!(trimmed[ae], b' ' | b'\t') { ae += 1; }
+                                    if ap > 0 && ae < trimmed.len() && trimmed[ae] == b'=' && (ae + 1 >= trimmed.len() || !matches!(trimmed[ae + 1], b'=' | b'>')) {
+                                        let target = String::from_utf8_lossy(&trimmed[..ap]).to_string();
+                                        let mut aargs = args.clone();
+                                        aargs.push("0".to_string());
+                                        let aev = format!("[\"a\",{lno},[\"{target}\"],[\"c\",{cidx},{recv},[{}]],0]", aargs.join(","));
+                                        if !sym.events.contains(&aev) {
+                                            if !sym.events.is_empty() { sym.events.push(','); }
+                                            sym.events.push_str(&aev);
+                                        }
                                     }
                                 }
                             }
@@ -1451,14 +1478,15 @@ impl<'a> Walker<'a> {
                 // writes them on their own lines: the guard pairs no event and
                 // reads the statement as lost. Emit the head line's event with
                 // the body's names, as the lexer wrote it.
-                if trimmed.ends_with(b"{")
-                    && (trimmed.windows(2).any(|w| w == b"->") || trimmed.windows(3).any(|w| w == b"= {"))
+                if ((trimmed.ends_with(b"{")
+                    && (trimmed.windows(2).any(|w| w == b"->") || trimmed.windows(3).any(|w| w == b"= {")))
+                    || (trimmed.ends_with(b"->") && trimmed.contains(&b'{')))
                     && !trimmed.starts_with(b"fun ")
                     && !trimmed.starts_with(b"class ")
                     && !trimmed.starts_with(b"interface ")
                     && !trimmed.starts_with(b"object ")
                 {
-                    let lp = trimmed.len() - 1;
+                    let lp = trimmed.iter().rposition(|&b| b == b'{').unwrap_or(trimmed.len() - 1);
                     // The chain before the brace, with a `->` or `=` in front of it skipped.
                     let mut he = lp;
                     while he > 0 && matches!(trimmed[he - 1], b' ' | b'\t') { he -= 1; }
