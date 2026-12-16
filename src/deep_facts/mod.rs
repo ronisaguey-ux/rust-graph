@@ -5017,6 +5017,23 @@ impl<'a> Walker<'a> {
                     self.lexer_event(b'x', self.line(id), &[], &val, false);
                 }
             }
+            // `[a(), b()]`, `[k: a(), j: b()]`: a list or map literal holds
+            // every element, but only one call under it was formed, so all
+            // but the first were fallbacks.
+            "list_literal" | "map_literal" if self.facts.tag == "GROOVY" => {
+                let mut stack: Vec<u32> = self.children(id);
+                stack.reverse();
+                while let Some(child) = stack.pop() {
+                    if matches!(self.kind(child), "call" | "constructor_call") {
+                        let _ = self.form(child);
+                        continue;
+                    }
+                    let kids = self.children(child);
+                    for kid in kids.into_iter().rev() {
+                        stack.push(kid);
+                    }
+                }
+            }
             // Groovy's `println x.y()`, `includeBuild(x)`: a command is a call
             // without parentheses, and the one-pass reader records the calls
             // of its arguments (`x.y`), not the command name. Nothing formed
