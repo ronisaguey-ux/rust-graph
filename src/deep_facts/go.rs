@@ -2167,6 +2167,25 @@ impl<'a> Walker<'a> {
                 .expression_child(id)
                 .map(|child| self.decl_path_seg(child, root))
                 .unwrap_or_default(),
+            // tok1.(StartElement): the one-pass reader writes the value and the
+            // asserted type as one dotted path (tok1.StartElement), so the
+            // assertion is a named segment of the receiver, not a call.
+            "type_assertion_expression" => {
+                let base = self
+                    .children(id)
+                    .first()
+                    .map(|&child| self.decl_path_seg(child, root))
+                    .unwrap_or_default();
+                let ty = self
+                    .child_of_kind(id, "asserted_type")
+                    .and_then(|at| self.last_name(at))
+                    .unwrap_or_default();
+                match (base.is_empty(), ty.is_empty()) {
+                    (true, _) => ty,
+                    (false, true) => base,
+                    (false, false) => format!("{base}.{ty}"),
+                }
+            }
             // `((InheritMe) from).privateInherited = "foo"`: the one-pass reader
             // spells a cast as its type and its value with nothing between them
             // (`InheritMefrom.privateInherited`). Read through the leaf fallback
@@ -2243,13 +2262,25 @@ impl<'a> Walker<'a> {
                         | "invocation_expression"
                         | "object_creation_expression"
                         | "object_creation"
-                ) || (self.language.name == "go"
-                    && matches!(
-                        self.kind(base),
-                        "type_assertion_expression"
-                    )) =>
+                ) =>
             {
                 String::new()
+            }
+            // tok1.(StartElement).Attr: when the asserted type is a plain
+            // name the one-pass reader writes it into the path
+            // (tok1.StartElement.Attr). When it is a pointer type
+            // (spec.(*ast.ImportSpec).Path) the assertion names nothing and
+            // the path keeps the leading dot (.Path.ValuePos), which the
+            // anonymous-call head above matches.
+            Some(base) if self.language.name == "go" && self.kind(base) == "type_assertion_expression" => {
+                let pointer = self
+                    .child_of_kind(base, "asserted_type")
+                    .is_some_and(|at| self.children(at).into_iter().any(|child| self.kind(child) == "pointer_type"));
+                if pointer {
+                    String::new()
+                } else {
+                    self.decl_path(base)
+                }
             }
             Some(base) if matches!(self.kind(base), "selector_expression" | "field_access" | "member_access") && self.go_chain_has_call(base) => {
                 self.go_call_tail(base)
