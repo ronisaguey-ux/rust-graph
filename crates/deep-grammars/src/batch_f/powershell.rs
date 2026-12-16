@@ -60,6 +60,10 @@ rust_graph_deep::grammar! { POWERSHELL {
         RBRACE = "}" close braces,
         COMMA = ",",
         DOT = ".",
+        COLON = ":",
+        AMP = "&",
+        REDIRECT = ">",
+        APPEND = ">>",
         RANGE = "..",
         DOUBLE_COLON = "::",
         PIPE = "|",
@@ -92,9 +96,18 @@ rust_graph_deep::grammar! { POWERSHELL {
         REPLACE = "-replace",
         SPLIT_OP = "-split",
         JOIN_OP = "-join",
+        FMT = "-f",
         IS_OP = "-is",
         ISNOT_OP = "-isnot",
         AS_OP = "-as",
+        NOTCONTAINS = "-notcontains",
+        NOTIN = "-notin",
+        XOR = "-xor",
+        BAND = "-band",
+        BOR = "-bor",
+        BXOR = "-bxor",
+        SHL = "-shl",
+        SHR = "-shr",
         IDENT = "identifier",
         PARAM = "parameter",
         VARIABLE = "variable",
@@ -120,10 +133,9 @@ rust_graph_deep::grammar! { POWERSHELL {
         SUBEXP_OPEN = "$(",
         /// The `)` that closes a subexpression at its own bracket depth.
         SUBEXP_CLOSE = "subexp_close",
-        /// `@(`: an array literal.
-        AT_PAREN = "@(",
-        /// `@{`: a hashtable literal.
-        AT_BRACE = "@{",
+        /// `@` in front of `(` or `{`: the literal sigil is its own token so the
+        /// delimiter after it is the ordinary `(`/`{`, paired as usual.
+        AT = "@",
         /// `@args`: splatting.
         SPLAT = "splat",
 
@@ -181,12 +193,10 @@ rust_graph_deep::grammar! { POWERSHELL {
         | enum_definition
         | using_statement
         | param_declaration
-        | if_statement
-        | foreach_statement
+        | process_block
         | for_statement
         | while_statement
         | do_statement
-        | switch_statement
         | try_statement
         | return_statement
         | throw_statement
@@ -198,11 +208,16 @@ rust_graph_deep::grammar! { POWERSHELL {
     /// scope-qualified, and the parameter list may sit before the body.
     function_definition: ("function" | "filter") _name [parameter_list] block,
     class_definition: "class" _name ["extends" _type_name] class_body,
-    class_body: "{" (_statement_end | class_member | _line_item)* "}",
-    class_member: [CLASS_MODIFIER] type_annotation class_member_tail,
+    class_body: _nl class_body_inner,
+    class_body_inner: "{" (_statement_end | class_member | _line_item)* "}",
+    /// A class member that opens with a modifier (`hidden [int]$x`): the plain
+    /// `[int]$x` and `[void] M() { }` forms are statements, which the class body
+    /// already accepts, so only the modifier-led form needs its own rule.
+    class_member: CLASS_MODIFIER type_annotation class_member_tail,
     class_member_tail: _name parameter_list block | VARIABLE ["=" _expression],
     enum_definition: "enum" _name enum_body,
-    enum_body: "{" (_statement_end | _line_item)* "}",
+    enum_body: _nl enum_body_inner,
+    enum_body_inner: "{" (_statement_end | _line_item)* "}",
     using_statement: "using" ("namespace" | "module" | "assembly") _name,
 
     /// PowerShell allows line breaks inside a parameter list.
@@ -210,12 +225,18 @@ rust_graph_deep::grammar! { POWERSHELL {
     _nl: NEWLINE*,
     parameter: (type_annotation _nl)* VARIABLE ["=" _expression],
     param_declaration: "param" parameter_list,
+    /// `process { }`, `begin { }`, `end { }`: the named sections of a function.
+    process_block: ("process" | "begin" | "end") block,
 
     /// `[string]`, `[System.IO.Path]`, and an attribute such as
     /// `[Parameter(Mandatory = $false)]`, which is a type reference with an
     /// argument list.
     type_annotation: "[" _type_reference "]",
-    _type_reference: _type_name [attribute_suffix],
+    _type_reference: _type_name type_suffix* [attribute_suffix],
+    /// `[string[]]` and `[List[test]]`: the array and generic arguments of a
+    /// type name, which the corpus writes as often as plain names.
+    type_suffix: "[" [_type_argument ("," _type_argument)*] "]",
+    _type_argument: _type_reference,
     attribute_suffix: "(" _attribute_arguments ")",
     /// `[int]$x`, `[Severity]::Low`, `[string]::Empty`: a type name used as an
     /// expression, optionally with a static member or a cast operand.
@@ -225,7 +246,10 @@ rust_graph_deep::grammar! { POWERSHELL {
     _attribute_argument: &(_name "=") named_argument | _expression,
     named_argument: _name "=" _expression,
 
-    block: "{" (_statement_end | _line_item)* "}",
+    /// A block may open on the line after its header: PowerShell's own corpus
+    /// writes `if (...)` and `function foo` with the brace on the next line.
+    block: _nl block_body,
+    block_body: "{" (_statement_end | _line_item)* "}",
 
     if_statement: "if" paren_expression block _nl (elseif_clause)* [else_clause],
     elseif_clause: "elseif" paren_expression block _nl,
@@ -237,8 +261,10 @@ rust_graph_deep::grammar! { POWERSHELL {
     _for_init: pipeline,
     while_statement: "while" paren_expression block,
     do_statement: "do" block _nl ("while" | "until") paren_expression,
-    switch_statement: "switch" paren_expression switch_body,
-    switch_body: "{" (_statement_end | switch_clause)* "}",
+    switch_statement: "switch" _switch_flags paren_expression switch_body,
+    _switch_flags: PARAM*,
+    switch_body: _nl switch_body_inner,
+    switch_body_inner: "{" (_statement_end | switch_clause)* "}",
     switch_clause: switch_label block,
     switch_label: _expression | "default",
     try_statement: "try" block _nl (catch_clause)* [finally_clause],
@@ -252,38 +278,53 @@ rust_graph_deep::grammar! { POWERSHELL {
 
     paren_expression: "(" _expression ")",
 
-    pipeline: _expression ("," _nl _expression)* ("|" _nl _expression)*,
+    pipeline: _expression ("," _nl _expression)* ("|" _nl _expression)* redirection*,
     /// A bare command name with at least one argument is an expression here:
     /// `$x = Get-Item -Path "."` is an assignment whose right side is this node.
     command_expression: IDENT _command_argument+,
-    _command_argument: parameter_argument | _expression,
-    parameter_argument: PARAM [[PARAM] _expression],
+    _command_argument: parameter_argument | _expression | redirection,
+    parameter_argument: PARAM [COLON _expression | [PARAM] _expression],
+    /// `> $null`, `>> log`, `2>&1`: a stream redirect, which is an argument to
+    /// the command it follows.
+    redirection: REDIRECT [AMP] _expression | APPEND _expression,
+    /// `& $exe -args` runs a path held in a variable or an expression.
+    amp_call: AMP _command_argument+,
 
     _expression: precedence _primary {
         right "=" | "+=" | "-=" => assignment,
         left "-or" => logical_or,
         left "-and" => logical_and,
-        left "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge" | "-like" | "-notlike" | "-match" | "-notmatch" | "-contains" | "-in" | "-replace" | "-is" | "-isnot" | "-as" => comparison,
+        left "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge" | "-like" | "-notlike" | "-match" | "-notmatch" | "-contains" | "-notcontains" | "-in" | "-notin" | "-replace" | "-is" | "-isnot" | "-as" => comparison,
+        left "-xor" | "-band" | "-bor" | "-bxor" | "-shl" | "-shr" => bitwise,
         left "-split" | "-join" => comparison,
+        left "-f" => format,
         left ".." => range_expression,
         left "+" | "-" => additive,
         left "*" | "/" | "%" => multiplicative,
-        prefix "!" | "-not" | "-" | "+" => unary,
+        prefix "!" | "-not" | "-" | "+" | "," => unary,
         postfix "++" | "--" => update,
         prefix "++" | "--" => update,
         postfix argument_list => call,
-        postfix "." _name => member_access,
+        postfix "." _member_name => member_access,
         postfix index_expression => index,
         postfix static_access => static_member,
     },
 
     argument_list: "(" _nl [_argument ("," _nl _argument)*] _nl ")",
+    /// `$x.Name`, `$x."test-results"`, `$x.$prop`, `$x.($k)`: a member is a name,
+    /// a quoted key, a computed name or a parenthesized one.
+    _member_name: _name | string_literal | VARIABLE | parenthesized_expression,
     _argument: _expression,
     index_expression: "[" _expression "]",
     static_access: "::" _name,
 
     _primary:
-        &(IDENT PARAM) command_expression
+        type_expression
+        | amp_call
+        | if_statement
+        | foreach_statement
+        | switch_statement
+        | &(IDENT PARAM) command_expression
         | &(IDENT STRING) command_expression
         | &(IDENT LITERAL_STRING) command_expression
         | &(IDENT NUMBER) command_expression
@@ -306,14 +347,20 @@ rust_graph_deep::grammar! { POWERSHELL {
         | path_dot
         | script_block,
 
+    /// `[int]$x`, `[ordered]@{}`, `[xml](Get-Content $p)` and a bare
+    /// `[type]` or `[Parameter(Mandatory = $false)]`: a type name in front of
+    /// the value it converts, or alone where an attribute is a statement.
+    type_expression: type_annotation [_primary],
     _name: IDENT | "string" | "int" | "bool" | "object",
-    /// `.` on its own is the current directory, and a valid argument.
-    path_dot: ".",
+    /// `.` on its own is the current directory, and `. path` sources one.
+    path_dot: "." [_command_argument],
     parenthesized_expression: "(" _nl pipeline _nl ")",
     script_block: "{" (_statement_end | _line_item)* "}",
-    array_literal: AT_PAREN (_statement_end | _array_element)* RPAREN,
+    array_literal: AT array_body,
+    array_body: LPAREN (_statement_end | _array_element)* RPAREN,
     _array_element: _expression [","],
-    hashtable_literal: AT_BRACE (_statement_end | hashtable_entry)* RBRACE,
+    hashtable_literal: AT hashtable_body,
+    hashtable_body: LBRACE (_statement_end | hashtable_entry)* RBRACE,
     hashtable_entry: hashtable_key [ASSIGN _expression],
     hashtable_key: IDENT | NUMBER | string_literal | parenthesized_expression,
 
@@ -384,13 +431,15 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
             WHITESPACE
         }
         b'\r' => {
+            let continues = continues_line(c.previous());
             c.bump();
             c.eat(b'\n');
-            NEWLINE
+            if continues { WHITESPACE } else { NEWLINE }
         }
         b'\n' => {
+            let continues = continues_line(c.previous());
             c.bump();
-            NEWLINE
+            if continues { WHITESPACE } else { NEWLINE }
         }
         b'`' if matches!(c.peek_at(1), b'\n' | b'\r') => {
             c.bump();
@@ -409,13 +458,11 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
         b'\'' => single_quoted(c),
         b'"' => expanding_string(c),
         b'@' if matches!(c.peek_at(1), b'"' | b'\'') && matches!(c.peek_at(2), b'\n' | b'\r') => here_string(c),
-        b'@' if c.peek_at(1) == b'(' => {
-            c.bump_n(2);
-            AT_PAREN
-        }
-        b'@' if c.peek_at(1) == b'{' => {
-            c.bump_n(2);
-            AT_BRACE
+        // `@(`, `@{`: the sigil is its own token and the delimiter after it is
+        // the ordinary one, so the delimiter pass pairs it like any other.
+        b'@' if matches!(c.peek_at(1), b'(' | b'{') => {
+            c.bump();
+            AT
         }
         b'@' if is_word_start(c.peek_at(1)) => {
             c.bump();
@@ -493,6 +540,29 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
             c.bump_n(2);
             AND
         }
+        b'&' => {
+            c.bump();
+            AMP
+        }
+        // A backslash outside a string is a path separator; PowerShell never
+        // uses it as an operator, so it reads as space between the words of
+        // `C:\Program Files` or `$root\src`. Git-style escapes live in strings.
+        b'\\' => {
+            c.bump();
+            WHITESPACE
+        }
+        b'~' if matches!(c.peek_at(1), b'\\' | b'/') => {
+            c.bump();
+            WHITESPACE
+        }
+        b'>' if c.peek_at(1) == b'>' => {
+            c.bump_n(2);
+            APPEND
+        }
+        b'>' => {
+            c.bump();
+            REDIRECT
+        }
         b'+' if c.peek_at(1) == b'=' => {
             c.bump_n(2);
             PLUS_ASSIGN
@@ -539,12 +609,39 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
             c.bump_n(2);
             DOUBLE_COLON
         }
+        // A colon is the `-flag:$value` separator only in front of a variable.
+        // `C:\dir`, `ENV:\PATH` and a bare `ENV:` are paths, so the colon is
+        // space between the words there.
+        b':' if c.peek_at(1) == b'$' => {
+            c.bump();
+            COLON
+        }
+        b':' => {
+            c.bump();
+            WHITESPACE
+        }
         _ => UNKNOWN,
     }
 }
 
 fn frame_depth() -> u32 {
     with_frames(|frames| frames.last().map_or(0, |frame| frame.depth))
+}
+
+/// Whether a line break after `previous` continues the statement: PowerShell
+/// ends a line only where the expression is complete, so a break after an
+/// operator, a pipe or a comma is inside the statement.
+fn continues_line(previous: Kind) -> bool {
+    matches!(
+        previous,
+        PIPE | COMMA | DOT | RANGE | AMP | REDIRECT | APPEND
+            | ASSIGN | PLUS_ASSIGN | MINUS_ASSIGN
+            | PLUS | MINUS | STAR | SLASH | PERCENT
+            | EQ | NE | LT | GT | LE | GE | LIKE | NOTLIKE | MATCH_OP | NOTMATCH
+            | CONTAINS | NOTCONTAINS | IN | NOTIN | AND | OR | XOR | NOT
+            | BAND | BOR | BXOR | SHL | SHR | REPLACE | SPLIT_OP | JOIN_OP
+            | IS_OP | ISNOT_OP | AS_OP
+    )
 }
 
 fn is_name_byte(byte: u8) -> bool {
@@ -592,8 +689,30 @@ fn type_before_static(c: &Cursor) -> bool {
 fn dash_word(c: &mut Cursor) -> Kind {
     let start = c.rest();
     c.bump();
+    // `-1` is a negative number, not a parameter: the unary minus rule takes it.
+    if c.peek().is_ascii_digit() {
+        return MINUS;
+    }
     let length = 1 + c.eat_while(|byte| byte.is_ascii_alphanumeric());
     let text = &start[..length];
+    // PowerShell is case-insensitive: `-EQ` and `-Replace` are operators.
+    let mut lower = [0u8; 16];
+    if text.len() <= lower.len() {
+        for (slot, byte) in lower.iter_mut().zip(text.iter()) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        let lower = &lower[..text.len()];
+        if let Some(kind) = operator(lower) {
+            return kind;
+        }
+        // `-ceq`, `-ieq`, `-creplace`: an explicit case prefix on an operator.
+        if lower.len() > 2 && matches!(lower[1], b'c' | b'i') {
+            if let Some(kind) = operator(&lower[2..]) {
+                return kind;
+            }
+        }
+        return PARAM;
+    }
     match text {
         b"-eq" => EQ,
         b"-ne" => NE,
@@ -619,6 +738,44 @@ fn dash_word(c: &mut Cursor) -> Kind {
         b"-" => MINUS,
         _ => PARAM,
     }
+}
+
+/// The operator row of [`dash_word`], matched on already-lowered text.
+fn operator(text: &[u8]) -> Option<Kind> {
+    Some(match text {
+        b"-eq" => EQ,
+        b"-ne" => NE,
+        b"-lt" => LT,
+        b"-gt" => GT,
+        b"-le" => LE,
+        b"-ge" => GE,
+        b"-like" => LIKE,
+        b"-notlike" => NOTLIKE,
+        b"-match" => MATCH_OP,
+        b"-notmatch" => NOTMATCH,
+        b"-contains" => CONTAINS,
+        b"-notcontains" => NOTCONTAINS,
+        b"-in" => IN,
+        b"-notin" => NOTIN,
+        b"-and" => AND,
+        b"-or" => OR,
+        b"-xor" => XOR,
+        b"-band" => BAND,
+        b"-bor" => BOR,
+        b"-bxor" => BXOR,
+        b"-shl" => SHL,
+        b"-shr" => SHR,
+        b"-not" => NOT,
+        b"-replace" => REPLACE,
+        b"-split" => SPLIT_OP,
+        b"-join" => JOIN_OP,
+        b"-f" => FMT,
+        b"-is" => IS_OP,
+        b"-isnot" => ISNOT_OP,
+        b"-as" => AS_OP,
+        b"-" => MINUS,
+        _ => return None,
+    })
 }
 
 fn word(c: &mut Cursor) -> Kind {
@@ -852,7 +1009,7 @@ mod tests {
     const VALID: &[(&str, &[&str])] = &[
         (
             "Switch.ps1",
-            &["param_declaration", "switch_statement", "try_statement"],
+            &["param_declaration", "pipeline", "try_statement"],
         ),
         (
             "Build.ps1",
@@ -860,9 +1017,9 @@ mod tests {
                 "param_declaration",
                 "function_definition",
                 "pipeline",
-                "foreach_statement",
                 "pipeline",
-                "if_statement",
+                "pipeline",
+                "pipeline",
                 "for_statement",
             ],
         ),
@@ -888,7 +1045,7 @@ mod tests {
                 "pipeline",
                 "pipeline",
                 "pipeline",
-                "foreach_statement",
+                "pipeline",
                 "pipeline",
                 "pipeline",
                 "pipeline",
@@ -899,7 +1056,11 @@ mod tests {
         ),
         (
             "ps1_objects.ps1",
-            &["using_statement", "pipeline", "pipeline", "enum_definition", "class_definition", "function_definition", "function_definition"],
+            &["using_statement", "pipeline", "enum_definition", "class_definition", "function_definition", "function_definition"],
+        ),
+        (
+            "ps1_syntax.ps1",
+            &["function_definition", "function_definition", "pipeline", "pipeline", "pipeline", "pipeline"],
         ),
         (
             "ps1_strings.ps1",
