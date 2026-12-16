@@ -97,6 +97,13 @@ rust_graph_deep::grammar! { OBJC {
         AT_THROW = "@throw",
         AT_AUTORELEASEPOOL = "@autoreleasepool",
         AT_SYNCHRONIZED = "@synchronized",
+        /// `@public`, `@protected`, `@private`, `@package`: an ivar block's
+        /// visibility markers. They stood as error nodes in every class that
+        /// declares its own storage, and took the rest of the interface with them.
+        AT_PUBLIC = "@public",
+        AT_PROTECTED = "@protected",
+        AT_PRIVATE = "@private",
+        AT_PACKAGE = "@package",
         AT_IMPORT = "@import",
         /// `if (@available(iOS 13.0, *))`: the platform check, an expression
         /// only where a condition is expected.
@@ -127,8 +134,10 @@ rust_graph_deep::grammar! { OBJC {
         KW_BRIDGE_TRANSFER = "__bridge_transfer",
         KW_BRIDGE_RETAINED = "__bridge_retained",
         KW_IBINSPECTABLE = "IBInspectable",
-        AT_LBRACE = "@{",
-        AT_LBRACKET = "@[",
+        /// `@` of `@{ … }` and `@[ … ]`: the literal's bracket is the ordinary
+        /// one, so it pairs with its closer inside a message the literal is an
+        /// argument of - a combined token is invisible to the pairing stack.
+        AT = "@",
         AT_NUMBER = "@number",
 
         COMMA = ",",
@@ -216,7 +225,7 @@ rust_graph_deep::grammar! { OBJC {
     /// `FOUNDATION_EXPORT double VersionNumber;`: an export or visibility
     /// macro in front of a declaration. The macro is a name to the one-pass
     /// reader and the declaration follows it on the same line.
-    export_macro_declaration: IDENT (declaration_specifiers | plain_type_name) ["const" | "volatile"] (_init_declarator % ",") ";",
+    export_macro_declaration: IDENT (declaration_specifiers | plain_type_name) ["const" | "volatile"] (_init_declarator % ",") macro_attribute* ";",
     /// `NS_ASSUME_NONNULL_BEGIN` on a line of its own: a bare macro with no
     /// arguments and no semicolon, which every modern Apple header opens and
     /// closes with. Nothing else at file scope is a single name, so the guard
@@ -231,9 +240,10 @@ rust_graph_deep::grammar! { OBJC {
     /// open a private helper with - was two error nodes.
     static_user_function: declaration_specifiers plain_type_name _declarator compound_statement,
 
-    declaration_statement: _user_type_declaration | &(declaration_specifiers plain_type_name _declarator) _qualified_user_declaration | _default_declaration,
-    _qualified_user_declaration: declaration_specifiers plain_type_name (_init_declarator % ",") ";",
-    _user_type_declaration: plain_type_name [_type_arguments] (_init_declarator % ",") ";",
+    declaration_statement: _user_type_declaration | &(_qualified_user_head _declarator) _qualified_user_declaration | _default_declaration,
+    _qualified_user_head: declaration_specifiers plain_type_name [_type_arguments] ["const" | "volatile"],
+    _qualified_user_declaration: _qualified_user_head (_init_declarator % ",") ";",
+    _user_type_declaration: plain_type_name [_type_arguments] ["const" | "volatile"] (_init_declarator % ",") ";",
     _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
     _init_declarator: _declarator ["=" _initializer],
     _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign | initializer_list,
@@ -246,7 +256,7 @@ rust_graph_deep::grammar! { OBJC {
     _declaration_specifier:
         "typedef" | "extern" | "static" | "auto" | "register" | "inline" | "const" | "volatile"
         | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF
-        | KW_UNUSED
+        | KW_UNUSED | nullability
         | type_specifier,
     type_specifier:
         "void" | "char" | "short" | "int" | "long" | "float" | "double"
@@ -258,7 +268,7 @@ rust_graph_deep::grammar! { OBJC {
 
     struct_or_union_specifier: ("struct" | "union") [IDENT] [struct_body],
     struct_body: "{" _struct_declaration* "}",
-    _struct_declaration: declaration_specifiers (_struct_declarator % ",") ";",
+    _struct_declaration: (declaration_specifiers | plain_type_name) (_struct_declarator % ",") ";",
     _struct_declarator: _declarator [":" _expression@assign],
 
     /// `typedef NS_ENUM(NSUInteger, YYTextGrabberDirection) { kStart = 1, … };`
@@ -275,7 +285,9 @@ rust_graph_deep::grammar! { OBJC {
 
     _declarator: pointer* direct_declarator,
     pointer: "*" _pointer_qualifier*,
-    _pointer_qualifier: "const" | "volatile",
+    _pointer_qualifier:
+        "const" | "volatile" | nullability
+        | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_UNUSED,
     direct_declarator: _direct_base _declarator_suffix*,
     _direct_base: block_direct_declarator | IDENT | parenthesized_declarator,
     /// `@property (copy) id (^handler)(id);`: the property holds a block, so
@@ -283,15 +295,19 @@ rust_graph_deep::grammar! { OBJC {
     /// follows as an ordinary declarator suffix.
     block_direct_declarator: "(" "^" [IDENT] ")",
     parenthesized_declarator: "(" _declarator ")",
-    _declarator_suffix: array_suffix | parameter_list,
+    _declarator_suffix: array_suffix | parameter_list | attribute_macro,
     array_suffix: "[" [_expression] "]",
     parameter_list: "(" (_parameter % ",") ")",
-    _parameter: _user_type_parameter | _default_parameter | "...",
+    /// `API_AVAILABLE(macos(10.12))` before a declaration is one item to the
+    /// one-pass reader, and the parenthesised body reads as a declarator: a
+    /// number is the only piece of a macro body `_parameter` cannot hold.
+    _parameter: _user_type_parameter | &(plain_type_name numeric_arguments) plain_type_name parameter_list | _default_parameter | parenthesized_expression | NUMBER | "...",
+    numeric_arguments: "(" (NUMBER %? ",") ")",
     _user_type_parameter: plain_type_name _declarator,
     _default_parameter: declaration_specifiers [_declarator],
 
     _abstract_declarator: pointer+ abstract_suffix*,
-    abstract_suffix: array_suffix | parameter_list,
+    abstract_suffix: array_suffix | parameter_list | attribute_macro,
     type_name: _type_prefixed | _user_type_name,
     _type_prefixed: declaration_specifiers [_abstract_declarator],
     _user_type_name: plain_type_name [_type_arguments] [_abstract_declarator],
@@ -335,7 +351,8 @@ rust_graph_deep::grammar! { OBJC {
     for_statement: &("for" for_in_header) for_in_statement | classic_for_statement,
     classic_for_statement: "for" for_header _statement,
     for_header: "(" [_for_init] ";" [_expression] ";" [_expression] ")",
-    _for_init: &(declaration_specifiers) _for_declaration | _expression,
+    _for_init: &(declaration_specifiers) _for_declaration | &(plain_type_name _declarator) _qualified_for_declaration | _expression,
+    _qualified_for_declaration: plain_type_name (_init_declarator % ","),
     _for_declaration: declaration_specifiers (_init_declarator % ","),
     for_in_statement: "for" for_in_header _statement,
     for_in_header: "(" (declaration_specifiers [_declarator] | plain_type_name _declarator) "in" _expression ")",
@@ -366,8 +383,8 @@ rust_graph_deep::grammar! { OBJC {
     protocol_name: IDENT,
     _gt: ">" | GT_JOINED,
     ivar_block: "{" _ivar_item* "}",
-    _ivar_item: &(IDENT arguments) macro_call_statement | ivar_declaration | ";",
-    ivar_declaration: (declaration_specifiers | plain_type_name) (_declarator % ",") ";",
+    _ivar_item: declaration_statement | ivar_visibility | ";",
+    ivar_visibility: "@public" | "@protected" | "@private" | "@package",
     _interface_item: objc_method_declaration | objc_property_declaration | declaration_statement | ";",
 
     objc_implementation: "@implementation" IDENT [":" IDENT] [category] _implementation_item* "@end",
@@ -378,7 +395,21 @@ rust_graph_deep::grammar! { OBJC {
     /// required `;` straight after the selector made every one of those an
     /// ERROR - which took the whole interface with it.
     objc_method_declaration: ("-" | "+") [method_type] method_selector macro_attribute* ";",
-    macro_attribute: IDENT,
+    macro_attribute: IDENT [macro_attribute_arguments],
+    /// `NS_SWIFT_NAME(f(_:))`, `API_AVAILABLE(macos(10.10))`,
+    /// `__attribute__((deprecated("x")))`: an attribute macro's body is not an
+    /// argument list - a Swift name is a selector spelled inside the
+    /// parentheses - so it is read permissively: an expression, a nested group,
+    /// or a bare punctuation token.
+    macro_attribute_arguments: "(" _macro_attribute_item* ")",
+    _macro_attribute_item:
+        macro_attribute_group
+        | _message_name | KW_CLASS | NUMBER | STR | CHAR_LITERAL
+        | ":" | "," | "=" | "." | "*" | "<" | ">" | "&" | "-" | "+" | "!" | "~",
+    macro_attribute_group: "(" _macro_attribute_item* ")",
+    /// `NSNotification * __attribute__((unused))`: the same name-and-body shape
+    /// written after a pointer or a declarator instead of after a method.
+    attribute_macro: IDENT [macro_attribute_arguments],
     /// `- (void)run:(void (^)(void))done;` and `+ (instancetype)f:(id (^)(id))b;`:
     /// a block-typed parameter. The type is a type, a caret in parentheses and
     /// the block's own parameter list; the grammar had no such type, so every
@@ -386,7 +417,8 @@ rust_graph_deep::grammar! { OBJC {
     /// `(nullable NSDate *)date`, `(nonnull NSString *)name`: a nullability
     /// qualifier in front of a parameter's type is written on every modern
     /// header, and the type rule had no room for the word.
-    method_type: "(" [nullability] (&(block_type_name block_caret_group) block_pointer_type | type_name) ")",
+    method_type: "(" _method_qualifier* (&(block_type_name block_caret_group) block_pointer_type | type_name) ")",
+    _method_qualifier: nullability | KW_UNUSED | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF,
     nullability: KW_NULLABLE | KW_NONNULL | KW_NULL_UNSPECIFIED | KW_NULL_RESETTABLE,
     block_pointer_type: block_type_name block_pointer_parameters,
     /// `(RACDisposable * (^)(id s))`: a block's return type may be a class
@@ -396,7 +428,9 @@ rust_graph_deep::grammar! { OBJC {
     block_pointer_parameters: block_caret_group parameter_list,
     block_caret_group: "(" "^" [declaration_specifiers] ")",
     method_selector: IDENT | _selector_keyword+,
-    _selector_keyword: IDENT ":" [method_type] [IDENT],
+    /// `format:(NSString *)format, ...`: a variadic method's last parameter is
+    /// followed by a comma and an ellipsis.
+    _selector_keyword: IDENT ":" [method_type] [IDENT] ["," "..."],
 
     objc_protocol: "@protocol" IDENT [protocol_list] _protocol_item* "@end",
     _protocol_item: objc_method_declaration | objc_property_declaration | optional_marker | required_marker | declaration_statement | ";",
@@ -412,7 +446,7 @@ rust_graph_deep::grammar! { OBJC {
     /// `@property (nonatomic, weak, readonly, nullable) id target;`: the
     /// nullability words are attributes here, and making them tokens for the
     /// parameter rule turned every such property into an error node.
-    _property_attribute: _property_attribute_name ["=" IDENT],
+    _property_attribute: _property_attribute_name ["=" selector_name],
     _property_attribute_name:
         IDENT | KW_NULLABLE | KW_NONNULL | KW_NULL_UNSPECIFIED | KW_NULL_RESETTABLE,
 
@@ -425,7 +459,7 @@ rust_graph_deep::grammar! { OBJC {
 
     _expression: precedence _primary {
         assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | GT_JOINED ">=" => assignment_expression,
-        cond: postfix "?" _expression@assign ":" _expression@assign => conditional_expression,
+        cond: postfix "?" ":" _expression@assign | "?" _expression@assign ":" _expression@assign => conditional_expression,
         lor: left "||" => binary_expression,
         land: left "&&" => binary_expression,
         bor: left "|" => binary_expression,
@@ -436,7 +470,7 @@ rust_graph_deep::grammar! { OBJC {
         shift: left "<<" | GT_JOINED ">" => binary_expression,
         add: left "+" | "-" => binary_expression,
         mul: left "*" | "/" | "%" => binary_expression,
-        unary: prefix "!" | "~" | "-" | "+" | "*" | "&" => unary_expression,
+        unary: prefix "!" | "~" | "-" | "+" | "*" | "&" | "++" | "--" => unary_expression,
         postfix "++" | "--" => update_expression,
         postfix arguments => call_expression,
         postfix message => message_expression,
@@ -446,6 +480,7 @@ rust_graph_deep::grammar! { OBJC {
 
     _primary:
         &(cast_type) cast_expression
+        | &(user_cast_head _cast_operand) user_cast_expression
         | sizeof_expression
         | selector_expression
         | protocol_expression
@@ -486,7 +521,20 @@ rust_graph_deep::grammar! { OBJC {
     /// cast names the ownership transfer and then the type, and the rule had no
     /// room for the word - every bridged cast in AFNetworking and YYKit was two
     /// ERRORs inside its statement.
-    cast_type: "(" [bridge_qualifier] (_type_prefixed | _user_type_name) ")",
+    cast_type: "(" [bridge_qualifier] (_type_prefixed | _user_cast_type) ")",
+    /// `(NSInteger)value`, `(NSString *)string`: a cast to a class name. It is
+    /// read as a cast only when an operand follows, so `(DDLogFlagError),` in an
+    /// enum body and `(y);` stay parenthesised expressions.
+    user_cast_expression: user_cast_head _expression@unary,
+    user_cast_head: "(" plain_type_name [_type_arguments] ")",
+    _user_cast_type: plain_type_name [_type_arguments] _nonempty_abstract_declarator,
+    _nonempty_abstract_declarator: pointer+ abstract_suffix*,
+    /// What may follow a class-name cast: a token that starts an expression and
+    /// is never a binary operator, so `(a) * b` stays a product and `(a) - b`
+    /// a subtraction.
+    _cast_operand:
+        IDENT | NUMBER | STR | CHAR_LITERAL | AT_NUMBER
+        | "self" | "super" | "nil" | "YES" | "NO" | "sizeof" | "!" | "~",
     bridge_qualifier: KW_BRIDGE | KW_BRIDGE_TRANSFER | KW_BRIDGE_RETAINED,
     sizeof_expression: "sizeof" sizeof_operand,
     sizeof_operand: &(cast_type) cast_type | _expression@unary,
@@ -511,10 +559,17 @@ rust_graph_deep::grammar! { OBJC {
     _availability_version: NUMBER ("." NUMBER)*,
     /// `@{ @"key": @1 }` and `@[ @1, @2 ]`: the literal forms every modern
     /// Objective-C file writes instead of dictionaryWithObjectsAndKeys.
-    dictionary_literal: AT_LBRACE (dictionary_entry %? ",") "}",
+    dictionary_literal: "@" dictionary_group,
+    dictionary_group: "{" (dictionary_entry %? ",") "}",
     dictionary_entry: _expression ":" _expression,
-    array_literal: AT_LBRACKET (_expression %? ",") "]",
-    selector_arguments: "(" method_selector ")",
+    array_literal: "@" array_group,
+    array_group: "[" (_expression %? ",") "]",
+    /// `@selector(getRed:green:blue:alpha:)`: the selector's spelling, with
+    /// no parameter names between the pieces - the declaration rule would eat
+    /// `green` as a name and then have nowhere to put the next colon.
+    selector_arguments: "(" selector_name ")",
+    selector_name: IDENT | _selector_piece+,
+    _selector_piece: IDENT ":",
     encode_expression: "@encode" encode_arguments,
     encode_arguments: "(" type_name ")",
     arguments: "(" (_argument %? ",") ")",
@@ -573,11 +628,11 @@ fn at_word(c: &mut Cursor) -> Kind {
     }
     // `@{ @"k": @1 }` and `@[ @1, @2 ]`: the collection literals take their
     // bracket with the `@`, so the rule that opens the literal sees one token.
+    // `@{ … }` and `@[ … ]`: only the `@` is a token here; the bracket stays a
+    // bracket so it pairs inside an enclosing message.
     if matches!(c.peek_at(1), b'{' | b'[') {
-        let kind = if c.peek_at(1) == b'{' { AT_LBRACE } else { AT_LBRACKET };
         c.bump();
-        c.bump();
-        return kind;
+        return AT;
     }
     // `@1`, `@3.5`: a boxed number, which is how every modern file writes an
     // NSNumber in a collection literal.
@@ -611,6 +666,10 @@ fn at_word(c: &mut Cursor) -> Kind {
         b"import" => AT_IMPORT,
         b"available" => AT_AVAILABLE,
         b"defs" => AT_DEFS,
+        b"public" => AT_PUBLIC,
+        b"protected" => AT_PROTECTED,
+        b"private" => AT_PRIVATE,
+        b"package" => AT_PACKAGE,
         // `@weakify(self)`, `@keypath(self.enabled)`, `@onExit { … }`: an
         // `@word` the grammar has no keyword for is a libextobjc macro. Reading
         // it as unknown bytes made every file that uses one an error node.
@@ -663,9 +722,9 @@ fn keyword(text: &[u8]) -> Kind {
         b"__autoreleasing" => KW_AUTORELEASING,
         b"__kindof" => KW_KINDOF,
         b"__unused" => KW_UNUSED,
-        b"nullable" => KW_NULLABLE,
-        b"nonnull" => KW_NONNULL,
-        b"null_unspecified" => KW_NULL_UNSPECIFIED,
+        b"nullable" | b"_Nullable" | b"__nullable" => KW_NULLABLE,
+        b"nonnull" | b"_Nonnull" | b"__nonnull" => KW_NONNULL,
+        b"null_unspecified" | b"_Null_unspecified" | b"__null_unspecified" => KW_NULL_UNSPECIFIED,
         b"null_resettable" => KW_NULL_RESETTABLE,
         b"__bridge" => KW_BRIDGE,
         b"__bridge_transfer" => KW_BRIDGE_TRANSFER,
