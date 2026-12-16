@@ -652,8 +652,10 @@ fn the_guard_decides_from_two_records_and_no_grammar() {
             bases: Vec::new(),
             events: String::new(),
             calls: Vec::new(),
+            ..facts::Symbol::default()
         }],
         vars: Vec::new(),
+        ..facts::Facts::default()
     };
     let deep = lexer.clone();
 
