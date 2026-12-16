@@ -914,19 +914,7 @@ struct PasTok {
                     i = j;
                 }
                 PasKind::Op => match tok.text.as_str() {
-                    // A bracketed list is a tuple even when it holds one
-                    // value: the one-pass reader writes [x] as t:[n:x].
-                    "[" => match pas_close(toks, i) {
-                        Some(close) => {
-                            let mut parts = String::from("[\"t\",[");
-                            parts.push_str(&pas_expr_items(&toks[i + 1..close]).join(","));
-                            parts.push_str("]]");
-                            items.push(parts);
-                            i = close + 1;
-                        }
-                        None => i += 1,
-                    },
-                    "(" => match pas_close(toks, i) {
+                    "(" | "[" => match pas_close(toks, i) {
                         Some(close) => {
                             items.push(pas_tuple(pas_expr_items(&toks[i + 1..close])));
                             i = close + 1;
@@ -1092,12 +1080,6 @@ fn pas_lex_tokens(src: &[u8]) -> Vec<PasTok> {
 fn pas_split_statements(tokens: &[PasTok]) -> Vec<&[PasTok]> {
     let (mut stmts, mut start, mut depth) = (Vec::new(), 0usize, 0i32);
     for (i, tok) in tokens.iter().enumerate() {
-        // An unclosed ( or [ before an end is a parse error, not a statement
-        // that continues past the block: reset there so one bad line does not
-        // swallow the rest of the file into one statement.
-        if depth > 0 && tok.kind == PasKind::Ident && matches!(tok.text.as_str(), "end" | "until") {
-            depth = 0;
-        }
         if tok.kind == PasKind::Op {
             match tok.text.as_str() {
                 "(" | "[" => depth += 1,
