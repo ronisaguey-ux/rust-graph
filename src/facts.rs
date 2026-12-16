@@ -419,7 +419,9 @@ impl CommentMetrics {
     fn encode(&self, out: &mut Vec<u8>) {
         put_u32(out, self.comment_lines);
         put_u32(out, self.code_lines);
-        out.extend_from_slice(&self.identifier_overlap.to_bits().to_le_bytes());
+        // The bits go through the same varint the reader uses: raw LE bytes
+        // desynced the stream whenever a byte had its continuation bit set.
+        put_u32(out, self.identifier_overlap.to_bits());
     }
 
     fn decode(reader: &mut Reader) -> Option<Self> {
@@ -658,6 +660,44 @@ mod tests {
             ..Facts::default()
         };
         let back = Facts::decode(&facts.encode()).unwrap();
+        assert_eq!(format!("{facts:?}"), format!("{back:?}"));
+    }
+
+    #[cfg(feature = "coroner-facts")]
+    #[test]
+    fn the_coroner_record_survives_the_round_trip() {
+        let mut facts = Facts { tag: "PY".into(), lines: 9, ..Facts::default() };
+        facts.symbols.push(Symbol { key: "f".into(), name: "f".into(), kind: KIND_FUNCTION, line: 1, end_line: 9, params: vec!["x".into()], ..Symbol::default() });
+        facts.coroner = Some(Box::new(CoronerFile {
+            comments: CommentMetrics { comment_lines: 3, code_lines: 6, identifier_overlap: 0.5 },
+            symbols: vec![Some(CoronerSymbol {
+                structure: StructureMetrics {
+                    loc: 9,
+                    branch_count: 4,
+                    max_nesting_depth: 3,
+                    param_count: 1,
+                    is_forwarding_wrapper: true,
+                    empty_catch_spans: vec![(4, 5)],
+                    mutable_default_params: vec!["opts".into()],
+                },
+                comments: CommentMetrics { comment_lines: 1, code_lines: 8, identifier_overlap: 0.25 },
+                resources: vec![ResourceEvent { line: 2, event: RESOURCE_OPEN, name: "open".into(), scoped: false }],
+                scopes: ScopeRefs {
+                    bindings: vec![Binding { name: "x".into(), kind: BINDING_PARAM, line: 1 }],
+                    reads: vec![("x".into(), 2)],
+                    writes: vec![("x".into(), 1)],
+                    shadowed: vec![("x".into(), 5, 1)],
+                    discarded_calls: vec![(6, 10, 20)],
+                },
+                cfg: CfgFacts {
+                    terminators: vec!["return".into()],
+                    unreachable_spans: vec![(7, 7, 30, 40)],
+                    literal_folds: vec![(8, "false".into(), 50, 55)],
+                },
+                cst: NormalizedCst { hash: 0x0123_4567_89ab_cdef, node_count: 42 },
+            })],
+        }));
+        let back = Facts::decode(&facts.encode()).expect("the record decodes");
         assert_eq!(format!("{facts:?}"), format!("{back:?}"));
     }
 
