@@ -49,6 +49,9 @@ pub struct Lexer<'a> {
     at_line_start: bool,
     heredocs: Vec<Vec<u8>>,
     in_html: bool,
+    /// How many interpolated strings are open: `"#{"#{…}"}"` nests the
+    /// scanner once per level, so it is bounded.
+    interp_depth: usize,
 }
 
 fn is_ident_start(byte: u8) -> bool {
@@ -67,6 +70,7 @@ impl<'a> Lexer<'a> {
             at_line_start: true,
             heredocs: Vec::new(),
             in_html: lang.tag == "PHP",
+            interp_depth: 0,
         };
         if src.starts_with(b"#!") {
             lexer.skip_to_newline();
@@ -908,6 +912,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// How many interpolated strings may nest before the body is read flat.
+    const MAX_INTERP_DEPTH: usize = 32;
+
     fn string(&mut self, start: usize, line: u32, col: u32, formatted: bool) -> Token {
         let quote = self.peek(0);
         // The prefix runs from `start` to the quote: `rf"…"` is raw, and a raw
@@ -953,8 +960,26 @@ impl<'a> Lexer<'a> {
             }
             self.pos = (self.pos + 1).min(self.src.len());
             Vec::new()
+        } else if self.interp_depth >= Self::MAX_INTERP_DEPTH {
+            // Past the bound the body is plain text: a flat scan to the closer.
+            // A pathological nesting then costs one string token, not the
+            // stack - the scanner recurses through `next()` once per level.
+            while self.pos < self.src.len() && !self.src[self.pos..].starts_with(close) {
+                if self.src[self.pos] == b'\\' {
+                    self.pos = (self.pos + 2).min(self.src.len());
+                } else if self.src[self.pos] == b'\n' {
+                    self.newline();
+                } else {
+                    self.pos += 1;
+                }
+            }
+            self.pos = (self.pos + close.len()).min(self.src.len());
+            Vec::new()
         } else {
-            self.scan_interpolated(close, interp, multi_line, named_escapes)
+            self.interp_depth += 1;
+            let parts = self.scan_interpolated(close, interp, multi_line, named_escapes);
+            self.interp_depth -= 1;
+            parts
         };
         if self.lang.tag == "CS"
             && close == b"\""
