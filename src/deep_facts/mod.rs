@@ -823,6 +823,11 @@ struct Walker<'a> {
     /// a scan of every symbol answered, without the O(symbols) scan per add.
     keys: std::collections::HashSet<String>,
     keys_upto: usize,
+    /// How deep the reader is inside [`form`](go.rs's `form`): the value of a
+    /// call recurses through its callee and receiver, and a nested expression
+    /// `((((…))))` nests once per delimiter. Bounded so a pathological input
+    /// costs a truncated value, not the process stack.
+    form_depth: u32,
 }
 
 /// The deep language for a lexer tag (`langs::Language::tag`), or `None` when
@@ -1198,6 +1203,7 @@ impl<'a> Walker<'a> {
             go_literal_frames: std::collections::HashMap::new(),
             keys: std::collections::HashSet::new(),
             keys_upto: 0,
+            form_depth: 0,
         }
     }
 

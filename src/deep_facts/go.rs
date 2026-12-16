@@ -8664,7 +8664,28 @@ fn dotted_piece(text: &str) -> bool {
         }
     }
 
+    /// How many `form` frames may nest before the value is truncated.
+    ///
+    /// The reader recurses through a call's callee and receiver, and every
+    /// nested delimiter adds a level: 500 nested parentheses were enough to
+    /// overflow an 8 MB stack (about 19 KB of stack per level), and a test
+    /// thread gets 2 MB, so the bound is the depth that fits the smaller
+    /// stack with room to spare.
+    const MAX_FORM_DEPTH: u32 = 64;
+
     pub(crate) fn form(&mut self, id: u32) -> String {
+        if self.form_depth >= Self::MAX_FORM_DEPTH {
+            // The value is cut, not the process: the deep tail of a
+            // pathological expression reads as the constant 0.
+            return "0".to_string();
+        }
+        self.form_depth += 1;
+        let out = self.form_inner(id);
+        self.form_depth -= 1;
+        out
+    }
+
+    fn form_inner(&mut self, id: u32) -> String {
         let kind = self.kind(id);
 
         if self.is_rust() {
