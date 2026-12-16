@@ -8041,6 +8041,15 @@ fn dotted_piece(text: &str) -> bool {
                 continue;
             }
             if self.java_numeric_operand(child) {
+                // A parenthesised numeric operand is still a value to the
+                // one-pass reader: it writes the constant 0 for it, so
+                // `(1) << K` is `m:[0,n:K]` and `(2) * (3)` is `m:[0,0]`.
+                // Dropped whole, the CST wrote just the other operand
+                // (`n:K`) and every parenthesised constant in a binary
+                // expression was a loss (5 rows, 3 files).
+                if kind == "parenthesized_expression" {
+                    items.push("0".to_string());
+                }
                 continue;
             }
             let value = self.decl_value(child);
