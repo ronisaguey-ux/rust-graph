@@ -7142,6 +7142,13 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        if specs.is_empty() {
+            // import (): the one-pass lexer reads the empty group as a call of
+            // the keyword and writes the statement as that call alone, with no
+            // argument (importdecl0a.go).
+            let index = self.push_call("import".to_string(), line);
+            self.lexer_event(b'x', line, &[], &format!("[\"c\",{index},0,[]]"), false);
+        }
         for spec in specs {
             let children = self.children(spec);
             let Some(string) = children
