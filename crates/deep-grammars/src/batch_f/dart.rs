@@ -45,6 +45,9 @@ rust_graph_deep::grammar! { DART {
         SEMI = ";",
         COLON = ":",
         DOT = ".",
+        DOTDOT = "..",
+        SPREAD = "...",
+        SPREAD_QM = "...?",
         QUESTION_DOT = "?.",
         QUESTION = "?",
         ARROW = "=>",
@@ -89,6 +92,9 @@ rust_graph_deep::grammar! { DART {
         KW_PART = "part",
         KW_CLASS = "class",
         KW_ABSTRACT = "abstract",
+        KW_SEALED = "sealed",
+        KW_FUNCTION = "Function",
+        KW_DEFERRED = "deferred",
         KW_INTERFACE = "interface",
         KW_MIXIN = "mixin",
         KW_ENUM = "enum",
@@ -166,6 +172,8 @@ rust_graph_deep::grammar! { DART {
         | &("interface" "class") class_declaration
         | &("mixin" "class") class_declaration
         | &("class") class_declaration
+        | &("sealed" "class") class_declaration
+        | &(_head_token "get" IDENT) getter_declaration
         | mixin_declaration
         | enum_declaration
         | extension_declaration
@@ -180,16 +188,17 @@ rust_graph_deep::grammar! { DART {
         | metadata
         | _statement,
 
-    import_directive: "import" STRING [import_tail] ";",
-    import_tail: ["as" IDENT] [("show" | "hide") IDENT ("," IDENT)*],
-    export_directive: "export" STRING ("," STRING)* ["show" IDENT ("," IDENT)*] ";",
+    import_directive: "import" STRING import_if* [import_tail] ";",
+    import_if: "if" paren_expression STRING,
+    import_tail: ["deferred"] ["as" IDENT] [("show" | "hide") IDENT ("," IDENT)*],
+    export_directive: "export" STRING import_if* ("," STRING)* ["show" IDENT ("," IDENT)*] ";",
     /// `library;` names nothing, and `part of` may name a URI or a library.
     library_directive: "library" [IDENT ("." IDENT)*] ";",
     part_directive: "part" (STRING | "of" (IDENT ("." IDENT)* | STRING)) ";",
 
     metadata: "@" _name ["." _name] [argument_list],
 
-    class_declaration: ["abstract"] ["interface" | "final" | "mixin"] "class" IDENT [type_parameters] [class_heritage] class_body,
+    class_declaration: ["abstract"] ["interface" | "final" | "mixin" | "sealed"] "class" IDENT [type_parameters] [class_heritage] class_body,
     mixin_declaration: "mixin" IDENT [type_parameters] [mixin_heritage] class_body,
     enum_declaration: "enum" IDENT [class_heritage] enum_body,
     extension_declaration: "extension" IDENT [type_parameters] ["on" _type] class_body,
@@ -202,9 +211,12 @@ rust_graph_deep::grammar! { DART {
     type_parameters: "<" type_parameter ("," type_parameter)* ">",
     type_parameter: IDENT ["extends" _type],
     /// The `?` attaches to every base type, not just a named one: `double?`.
-    _type: _type_base ["?"],
-    _type_base: _name [type_arguments] | "void" | "dynamic" | "int" | "double" | "num" | "bool",
+    _type: _type_base ["?"] [function_tail],
+    _type_base: _name [type_arguments] | "Function" | "void" | "dynamic" | "int" | "double" | "num" | "bool",
     type_arguments: "<" _type ("," _type)* ">",
+    function_tail: "Function" function_parameters,
+    function_parameters: "(" [_function_type_parameter %? ","] ")",
+    _function_type_parameter: _type [IDENT],
 
     class_body: "{" _class_member* "}",
     enum_body: "{" [_enum_item ("," _enum_item)*] [","] [enum_members] "}",
@@ -221,16 +233,18 @@ rust_graph_deep::grammar! { DART {
     member_head: _type [accessor_word] [IDENT] [operator_tail] | accessor_word IDENT,
     accessor_word: "get" | "set",
     operator_tail: "operator" _operator_token,
-    _operator_token:
-        "==" | "!=" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "~/" | "&" | "|" | "^"
-        | "<<" | ">>" | "!" | "~",
     member_modifier: "static" | "final" | "const" | "late" | "abstract" | "factory" | "external",
     _member_rest:
-        parameter_list [method_effect] [initializer_list] (block | ";" | "=>" _expression ";")
+        [type_parameters] ["." IDENT] parameter_list [method_effect] [initializer_list] (block | ";" | "=>" _expression ";")
         // A getter or expression-bodied field has no parameter list.
         | "=>" _expression ";"
         | _field_rest ";",
     _field_rest: ["=" _expression] ("," IDENT ["=" _expression])*,
+    operator_index_group: "[" ["="] "]",
+    _operator_token:
+        "==" | "!=" | "<=" | ">=" | "<<" | ">>" | "~/"
+        | operator_index_group
+        | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "~" | "!" | "<" | ">",
     initializer_list: ":" _expression ("," _expression)*,
     method_effect: "async" | "async*" | "sync*",
     parameter_list: "(" [_parameter %? ","] [named_parameters] [optional_parameters] ")",
@@ -279,7 +293,9 @@ rust_graph_deep::grammar! { DART {
 
     _statement:
         block
+        | &(_head_token "get" IDENT) getter_declaration
         | if_statement
+        | &("await" "for") await_for_statement
         | for_statement
         | while_statement
         | do_statement
@@ -297,13 +313,26 @@ rust_graph_deep::grammar! { DART {
         | &(variable_declaration) variable_declaration
         | &(IDENT IDENT "=") local_declaration
         | &(IDENT IDENT ";") local_declaration
+        | &(_head_token IDENT) function_declaration
+        | &(IDENT "<" _head_token) function_declaration
         | expression_statement
         | ";",
 
+    _head_token: IDENT | "void" | "dynamic" | "int" | "double" | "num" | "bool",
+    getter_declaration: _type "get" IDENT (block | "=>" _expression ";" | ";"),
     block: "{" _statement* "}",
     if_statement: "if" paren_expression _statement ["else" _statement],
+    await_for_statement: "await" for_statement,
     for_statement: "for" for_header _statement,
-    for_header: "(" [for_init] ";" [_expression] ";" [_expression_list] ")",
+    for_header: "(" for_body ")",
+    for_body:
+        &(IDENT "in") for_in
+        | &("var" IDENT "in") for_in
+        | &("final" IDENT "in") for_in
+        | &("late" IDENT "in") for_in
+        | for_c_style,
+    for_in: [("var" | "final" | "const" | "late")] _name "in" _expression,
+    for_c_style: [for_init] ";" [_expression] ";" [_expression_list],
     /// The declaration forms are tried as a whole: `x ? y : z` opens like a
     /// nullable type `x?` but is not a declaration, and the trial sees the
     /// closing `;`.
@@ -315,9 +344,9 @@ rust_graph_deep::grammar! { DART {
     switch_body: "{" switch_clause* "}",
     switch_clause: ("case" _expression | "default") ":" _statement*,
     try_statement: "try" block catch_clause* [finally_clause],
-    catch_clause: "on" _type [catch_parameters] block,
+    catch_clause: "on" _type [catch_parameters] block | "catch" exception_parameter block,
     catch_parameters: "catch" exception_parameter,
-    exception_parameter: "(" IDENT ")",
+    exception_parameter: "(" IDENT ["," IDENT] ")",
     finally_clause: "finally" block,
     return_statement: "return" [_expression] ";",
     break_statement: "break" ";",
@@ -351,6 +380,7 @@ rust_graph_deep::grammar! { DART {
         postfix &(generic_call) generic_call => call,
         postfix argument_list => call,
         postfix "." _member_name => member_access,
+        postfix ".." _member_name => member_access,
         postfix "?." _member_name => null_aware_member,
         postfix index_expression => index,
         postfix "!" => null_assertion,
@@ -367,6 +397,7 @@ rust_graph_deep::grammar! { DART {
 
     _primary:
         IDENT
+        | "Function"
         | NUMBER
         | string_literal
         | "true"
@@ -394,14 +425,15 @@ rust_graph_deep::grammar! { DART {
         | _expression,
     closure_tail: [method_effect] (block | "=>" _expression),
     paren_expression: "(" _expression ")",
-    list_literal: "[" [_expression %? ","] "]",
+    list_literal: "[" [_list_item %? ","] "]",
+    _list_item: ("..." | "...?") _expression | _expression,
     /// `<Widget>[...]`, `<String, int>{...}`: a collection literal with its
     /// element type.
     typed_literal: "<" _type ("," _type)* ">" (list_literal | map_expression),
     /// A map literal where the grammar knows one is meant: after a type.
     map_expression: "{" [(map_entry %? ",")] "}",
     map_entry: _expression [":" _expression],
-    /// `.expand`, `.cover`: Dart 3's shorthand for a known enum member.
+    /// `.expand`, `.cover`: Dart 3'''s shorthand for a known enum member.
     dot_shorthand: "." IDENT,
     const_object_expression: "const" (list_literal | typed_literal | IDENT ("." _member_name)* [type_arguments] argument_list),
 } }
@@ -432,6 +464,9 @@ pub fn lex_dart(c: &mut Cursor) -> Kind {
         }
         b'0'..=b'9' => { number(c); NUMBER }
         b'.' if c.peek_at(1).is_ascii_digit() => { number(c); NUMBER }
+        b'.' if c.peek_at(1) == b'.' && c.peek_at(2) == b'.' && c.peek_at(3) == b'?' => { c.bump_n(4); SPREAD_QM }
+        b'.' if c.peek_at(1) == b'.' && c.peek_at(2) == b'.' => { c.bump_n(3); SPREAD }
+        b'.' if c.peek_at(1) == b'.' => { c.bump_n(2); DOTDOT }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => word(c),
         b'(' => { c.bump(); LPAREN }
         b')' => { c.bump(); RPAREN }
@@ -505,6 +540,9 @@ fn keyword(text: &[u8]) -> Kind {
         b"part" => KW_PART,
         b"class" => KW_CLASS,
         b"abstract" => KW_ABSTRACT,
+        b"sealed" => KW_SEALED,
+        b"Function" => KW_FUNCTION,
+        b"deferred" => KW_DEFERRED,
         b"interface" => KW_INTERFACE,
         b"mixin" => KW_MIXIN,
         b"enum" => KW_ENUM,
