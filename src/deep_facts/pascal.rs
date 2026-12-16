@@ -462,6 +462,54 @@ impl<'a> Walker<'a> {
                 sym.events.push_str(&ev);
             }
         }
+
+        // 4. Type declarations whose value is a parent call: the one-pass
+        // reader writes `TName = class(TParent)` as an assignment of a call and
+        // the CST wrote the constant 0, so every declaration in stub.web.pas
+        // was a lost event (166 in that file alone). The covering event carries
+        // the same targets and the parent list as the call's arguments.
+        for ln in 1..=n_lines {
+            let code = per_line_code[ln].as_str();
+            let Some(eq) = code.find('=') else { continue };
+            let lhs = code[..eq].trim();
+            if lhs.is_empty() || !lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { continue; }
+            let after = code[eq + 1..].trim_start();
+            let head = after.strip_prefix("packed").map(str::trim_start).unwrap_or(after);
+            if !(head.starts_with("class") || head.starts_with("interface")) { continue; }
+            let (Some(open), Some(close)) = (after.find('('), after.rfind(')')) else { continue };
+            if close < open { continue; }
+            let mut args: Vec<String> = Vec::new();
+            let mut ok = true;
+            for seg in after[open + 1..close].split(',') {
+                let seg = seg.trim();
+                if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                    ok = false;
+                    break;
+                }
+                let mut arg = String::from("[\"n\",");
+                push_string(&mut arg, &seg.to_ascii_lowercase());
+                arg.push(']');
+                args.push(arg);
+            }
+            if !ok || args.is_empty() { continue; }
+            let ln32 = ln as u32;
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln];
+            let mut target_syms: Vec<usize> = vec![0];
+            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
+            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
+            if let Some(last_si) = last_open {
+                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+            }
+            let mut target = String::from("[");
+            push_string(&mut target, lhs);
+            target.push(']');
+            let ev = format!("[\"a\",{ln32},{target},[\"c\",0,0,[{}]],0]", args.join(","));
+            for &tsi in &target_syms {
+                let sym = &mut self.facts.symbols[tsi];
+                if !sym.events.is_empty() { sym.events.push(','); }
+                sym.events.push_str(&ev);
+            }
+        }
     }
 
     pub(crate) fn augment_pascal_r43(&mut self) {
