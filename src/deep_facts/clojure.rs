@@ -199,14 +199,16 @@ impl<'a> Walker<'a> {
                                 nb.push(']');
                                 toks.push(nb);
                             }
-                            if bare.contains('$') {
-                                for part in bare.split('$') {
-                                    if part.is_empty() { continue; }
-                                    let mut np = r#"["n","#.to_string();
-                                    push_string(&mut np, part);
-                                    np.push(']');
-                                    toks.push(np);
-                                }
+                            // The one-pass lexer splits a word at every
+                            // punctuation character (`->sym` is `sym`,
+                            // `rep+impl` is `rep` and `impl`): each
+                            // word-size segment goes beside the whole.
+                            for part in clean.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
+                                if part.len() < 2 || part == clean { continue; }
+                                let mut np = r#"["n","#.to_string();
+                                push_string(&mut np, part);
+                                np.push(']');
+                                toks.push(np);
                             }
                             if let Some((head, tail)) = clean.rsplit_once('/').or_else(|| clean.rsplit_once('.')) {
                                 for part in [head, tail] {
@@ -286,16 +288,15 @@ impl<'a> Walker<'a> {
                     if raw == "this" {
                         toks.push(r#"["n","self"]"#.to_string());
                     }
-                    // `cljs$lang$macro`: the `$` of a Java field mangles a name, and
-                    // the one-pass lexer reads each segment as its own name.
-                    if bare.contains('$') {
-                        for part in bare.split('$') {
-                            if part.is_empty() { continue; }
-                            let mut np = r#"["n","#.to_string();
-                            push_string(&mut np, part);
-                            np.push(']');
-                            toks.push(np);
-                        }
+                    // The one-pass lexer splits a word at every punctuation
+                    // character (`cljs$lang$macro` is `cljs`, `lang` and
+                    // `macro`): each word-size segment goes beside the whole.
+                    for part in raw.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
+                        if part.len() < 2 || part == raw { continue; }
+                        let mut np = r#"["n","#.to_string();
+                        push_string(&mut np, part);
+                        np.push(']');
+                        toks.push(np);
                     }
                     if let Some((head, tail)) = raw.rsplit_once('/').or_else(|| raw.rsplit_once('.')) {
                         for part in [head, tail] {
