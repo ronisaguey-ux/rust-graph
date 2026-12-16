@@ -14,10 +14,8 @@
 //!   `If x = 1 Then` contains an `assignment` node in this tree. The line is
 //!   parsed the way VB's own grammar would parse it; only the node's name is
 //!   misleading.
-//! - **Generics (`List(Of String)`)** are not modelled: `Of` is a keyword but
-//!   the bracketed type argument list is not a rule.
-//! - **`Handles`/`WithEvents` clauses** are not modelled, and the `End` keyword
-//!   is not checked against the procedure's head.
+//! - **`WithEvents`** is not modelled, and the `End` keyword is not checked
+//!   against the procedure's head.
 //! - **A `#date#` literal** is one token, so its separators are not checked.
 
 use super::super::batch_d::lex;
@@ -132,6 +130,42 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         KW_WHEN = "When",
         KW_ME = "Me",
         KW_TYPEOF = "TypeOf",
+        KW_ISNOT = "IsNot",
+        KW_OPTION = "Option",
+        KW_STRICT = "Strict",
+        KW_EXPLICIT = "Explicit",
+        KW_COMPARE = "Compare",
+        KW_INFER = "Infer",
+        KW_ON = "On",
+        KW_OFF = "Off",
+        KW_TEXT = "Text",
+        KW_BINARY = "Binary",
+        KW_GOTO = "GoTo",
+        KW_REDIM = "ReDim",
+        KW_PRESERVE = "Preserve",
+        KW_SYNCLOCK = "SyncLock",
+        KW_INHERITS = "Inherits",
+        KW_IMPLEMENTS = "Implements",
+        KW_MYBASE = "MyBase",
+        KW_MYCLASS = "MyClass",
+        KW_CALL = "Call",
+        KW_OVERLOADS = "Overloads",
+        KW_SHADOWS = "Shadows",
+        KW_OVERRIDABLE = "Overridable",
+        KW_NOTOVERRIDABLE = "NotOverridable",
+        KW_MUSTOVERRIDE = "MustOverride",
+        KW_NOTINHERITABLE = "NotInheritable",
+        KW_PARTIAL = "Partial",
+        KW_DEFAULT = "Default",
+        KW_WIDENING = "Widening",
+        KW_NARROWING = "Narrowing",
+        KW_ITERATOR = "Iterator",
+        KW_WRITEONLY = "WriteOnly",
+        KW_PARAMARRAY = "ParamArray",
+        KW_EVENT = "Event",
+        KW_DELEGATE = "Delegate",
+        KW_OPERATOR = "Operator",
+        KW_ADDRESSOF = "AddressOf",
     }
 
     source: _line*,
@@ -140,8 +174,15 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
 
     _statement:
         attribute_statement
+        | option_statement
         | import_statement
         | namespace_block
+        | inherits_statement
+        | implements_statement
+        | goto_statement
+        | &(IDENT ":") label_statement
+        | redim_statement
+        | synclock_block
         | unmodified_declaration
         | declaration
         | enum_block
@@ -160,10 +201,12 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         | throw_statement
         | exit_statement
         | continue_statement
+        | call_keyword_statement
         | &(IDENT "=") assignment_statement
         | call_statement,
 
     import_statement: "Imports" dotted_name NEWLINE,
+    option_statement: "Option" ("Strict" | "Explicit" | "Compare" | "Infer") ("On" | "Off" | "Text" | "Binary") NEWLINE,
 
     /// An attribute line: `<Serializable()>`, `<Attr(x, Name:=y)>`, the
     /// multi-line form (the lexer joins it, see `continues_line`) and the
@@ -176,17 +219,21 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     _attribute:
         &(IDENT ":") attribute_target _attribute_name [attribute_arguments]
         | _attribute_name [attribute_arguments],
-    attribute_target: (IDENT | "Module") ":",
+    attribute_target: IDENT ":",
     _attribute_name: _name ("." _name)*,
     attribute_arguments: "(" [_attribute_argument %? ","] ")",
-    _attribute_argument: &(_name ":" "=") named_attribute_argument | _expression,
+    _attribute_argument: &(IDENT ":" "=") named_attribute_argument | _expression,
     named_attribute_argument: _name ":" "=" _expression,
     dotted_name: _name ("." _name)*,
     namespace_block: "Namespace" dotted_name NEWLINE _line* "End" "Namespace" NEWLINE,
 
     type_keyword: "Class" | "Module" | "Structure" | "Interface",
-    enum_block: "Enum" _name NEWLINE enum_member* "End" "Enum" NEWLINE,
-    enum_member: _name ["=" _expression] NEWLINE,
+    enum_block: "Enum" _name ["As" _type] NEWLINE _enum_line* "End" "Enum" NEWLINE,
+    _enum_line: NEWLINE | "," | enum_member,
+    /// The trailing comma is separate: implicit continuation joins a member
+    /// ended by `,` with the next one, so the member may end at a comma.
+    enum_member: _name ["=" _expression] [","] NEWLINE?,
+
 
     _modifier:
         "Public"
@@ -195,8 +242,20 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         | "Friend"
         | "Shared"
         | "ReadOnly"
+        | "WriteOnly"
         | "Overrides"
-        | "MustInherit",
+        | "Overridable"
+        | "NotOverridable"
+        | "MustOverride"
+        | "MustInherit"
+        | "NotInheritable"
+        | "Overloads"
+        | "Shadows"
+        | "Partial"
+        | "Default"
+        | "Widening"
+        | "Narrowing"
+        | "Iterator",
 
     /// A class, module, `Sub`/`Function`/`Property` or field. All four may open
     /// with the same modifier (`Public Class`, `Public Sub`, `Public Title As
@@ -204,11 +263,36 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     /// form was read. Splitting them would need a predicate naming a modifier,
     /// and a predicate may not.
     declaration: _modifier+ declaration_kind,
-    unmodified_declaration: type_block_body | routine_definition,
-    declaration_kind: type_block_body | routine_definition | field_declaration,
-    type_block_body: type_keyword _name NEWLINE _line* "End" type_keyword NEWLINE,
+    unmodified_declaration:
+        type_block_body
+        | routine_definition
+        | accessor_block
+        | event_declaration
+        | delegate_declaration
+        | operator_declaration,
+    declaration_kind:
+        type_block_body
+        | routine_definition
+        | field_declaration
+        | const_declaration
+        | enum_block
+        | accessor_block
+        | event_declaration
+        | delegate_declaration
+        | operator_declaration,
+    type_block_body: type_keyword _name [type_arguments] NEWLINE _line* "End" type_keyword NEWLINE,
     routine_definition: routine_head NEWLINE _line* "End" routine_end NEWLINE,
+    routine_end: "Sub" | "Function" | "Property",
     field_declaration: declarator ("," declarator)* NEWLINE,
+    const_declaration: constant_statement,
+    accessor_block:
+        "Get" NEWLINE _line* "End" "Get" NEWLINE
+        | "Set" [parameter_list] NEWLINE _line* "End" "Set" NEWLINE,
+    event_declaration: "Event" _name [parameter_list] ["As" _type] NEWLINE,
+    delegate_declaration: "Delegate" ("Sub" | "Function") _name [routine_generics] ["As" _type] NEWLINE,
+    operator_declaration: "Operator" operator_token parameter_list ["As" _type] NEWLINE _line* "End" "Operator" NEWLINE,
+    operator_token:
+        "=" | "+" | "-" | "*" | "/" | "\\" | "^" | "&" | "Like" | "Mod" | "And" | "Or" | "Xor" | "Not" | "<" "<" | ">" ">" | IDENT,
 
     /// `Sub`, `Function` and `Property` share one head rule: they differ only in
     /// the keyword, and a separate rule each would have the same first set as
@@ -216,20 +300,34 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     /// against the head, so `End Function` may close a `Sub` here.
     routine_head:
         "Sub" "New" [parameter_list]
-        | "Sub" _name [parameter_list]
-        | "Function" _name [parameter_list] ["As" _type]
-        | "Property" _name [parameter_list] ["As" _type],
-    routine_end: "Sub" | "Function" | "Property",
+        | "Sub" _name [routine_generics] [routine_clauses]
+        | "Function" _name [routine_generics] ["As" _type] [routine_clauses]
+        | "Property" _name [parameter_list] ["As" _type] [routine_clauses],
+    /// The type-parameter list of a generic routine and its parameters, in one
+    /// rule: both start with `(`, so the `Of` predicate decides.
+    routine_generics: &(type_arguments) type_arguments [parameter_list] | parameter_list,
+    routine_clauses: ["Handles" _handles_targets] ["Implements" _implements_targets],
+    _handles_targets: _name ("." _name)* ("," _name ("." _name)*)*,
+    _implements_targets: _type ("," _type)*,
 
     parameter_list: "(" [_parameter %? ","] ")",
-    _parameter: attribute_section* ["Optional"] ["ByVal" | "ByRef"] _name ["As" _type] ["=" _expression],
+    _parameter:
+        attribute_section* ["Optional"] ["ByVal" | "ByRef"] ["ParamArray"] _name [array_bounds] ["As" _type] ["=" _expression],
 
-    _type: _name ["." _name],
+    _type: dotted_name [_type_suffix],
+    /// `As List(Of String)()`: generic arguments and an array rank, in either
+    /// order; the `Of` predicate tells the two `(` forms apart.
+    _type_suffix: &(type_arguments) type_arguments [array_bounds] | array_bounds,
+    type_arguments: "(" "Of" _type ("," _type)* ")",
+    /// `(10)`, `()`, `(1, 2)` or `(,)`: index bounds or an array rank.
+    array_bounds: "(" [_expression] ("," [_expression])* ")",
 
     variable_statement: ("Dim" | "Static") declarator ("," declarator)* NEWLINE,
-    constant_statement: "Const" _name ["As" _type] "=" _expression NEWLINE,
-    declarator: _name ["As" _type] ["=" _expression],
-    object_creation: "New" _name [argument_list] [array_literal],
+    constant_statement: "Const" _name [array_bounds] ["As" _type] "=" _expression NEWLINE,
+    declarator: _name [array_bounds] [as_clause] ["=" _expression],
+    as_clause: "As" (object_creation | _type),
+    object_creation: "New" dotted_name [_new_suffix] [array_literal],
+    _new_suffix: &(type_arguments) type_arguments [argument_list] | argument_list,
     /// An array or collection initializer: `{1, 2}`, `New Integer(max) {}` and the
     /// multi-line form, one element per line, that the runtime sources lean on.
     array_literal: "{" NEWLINE* _array_item* NEWLINE* "}",
@@ -252,7 +350,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         "Select" ["Case"] _expression NEWLINE case_clause* "End" "Select" NEWLINE,
     case_clause: "Case" (case_values | "Else") NEWLINE _line*,
     case_values: _case_value ("," _case_value)*,
-    _case_value: "Is" comparison_operator _expression | _expression,
+    _case_value: "Is" comparison_operator _expression | _expression ["To" _expression],
     comparison_operator: "=" | "<>" | "<" | ">" | "<=" | ">=",
 
     try_statement: "Try" NEWLINE _line* catch_clause* [finally_clause] "End" "Try" NEWLINE,
@@ -260,14 +358,28 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     finally_clause: "Finally" NEWLINE _line*,
 
     with_statement: "With" _expression NEWLINE _line* "End" "With" NEWLINE,
-    using_statement: "Using" (_name ["As" _type] "=")? _expression NEWLINE _line* "End" "Using" NEWLINE,
+    using_statement: "Using" using_body NEWLINE _line* "End" "Using" NEWLINE,
+    using_body:
+        &(IDENT "As") _name "As" (object_creation | _type) ["=" _expression]
+        | &(IDENT "=") _name "=" _expression
+        | _expression,
+    synclock_block: "SyncLock" _expression NEWLINE _line* "End" "SyncLock" NEWLINE,
+    inherits_statement: "Inherits" _type NEWLINE,
+    implements_statement: "Implements" _type ("," _type)* NEWLINE,
+    goto_statement: "GoTo" (IDENT | NUMBER) NEWLINE,
+    /// `name:` on its own or with the statement it labels on the same line.
+    /// The `:` predicate that tells a label from an expression lives in
+    /// `_statement`, where it starts an alternative.
+    label_statement: IDENT ":" [NEWLINE | _statement],
+    redim_statement: "ReDim" ["Preserve"] _name array_bounds ("," _name array_bounds)* NEWLINE,
 
     return_statement: "Return" [_expression] NEWLINE,
     throw_statement: "Throw" [_expression] NEWLINE,
-    exit_statement: "Exit" ("Sub" | "Function" | "For" | "Do" | "While" | "Try" | "Select") NEWLINE,
+    exit_statement: "Exit" ("Sub" | "Function" | "For" | "Do" | "While" | "Try" | "Select" | "Property") NEWLINE,
     continue_statement: "Continue" ("For" | "Do" | "While") NEWLINE,
 
     assignment_statement: _name "=" _expression NEWLINE,
+    call_keyword_statement: "Call" _expression NEWLINE,
     call_statement: _expression NEWLINE,
 
     argument_list: "(" [_argument %? ","] ")",
@@ -277,7 +389,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         right "=" => assignment,
         left "OrElse" | "Or" | "Xor" => logical_or,
         left "AndAlso" | "And" => logical_and,
-        left "<>" | "<" | ">" | "<=" | ">=" | "Is" | "Like" => comparison,
+        left "<>" | "<" | ">" | "<=" | ">=" | "Is" | "IsNot" | "Like" => comparison,
         left "&" => concatenation,
         left "+" | "-" => additive,
         left "Mod" => modulo,
@@ -285,6 +397,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         left "\\" => integer_division,
         right "^" => power,
         prefix "Not" | "-" | "+" => unary,
+        postfix &(type_arguments) type_arguments => generic,
         postfix argument_list => call,
         postfix "." _name => member_access,
     },
@@ -295,6 +408,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
 
     _primary:
         type_of_expression
+        | address_of_expression
         | _name
         | NUMBER
         | STRING
@@ -306,7 +420,28 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         | object_creation
         | array_literal,
 
-    _name: IDENT | "Me",
+    /// Names plus the words VB only reserves in context (`System.Text`,
+    /// `Option Compare Text`, `ReDim Preserve`): a member access may use them.
+    _name:
+        IDENT
+        | "Me"
+        | "MyBase"
+        | "MyClass"
+        | "Text"
+        | "On"
+        | "Off"
+        | "Binary"
+        | "Compare"
+        | "Default"
+        | "Preserve"
+        | "Iterator"
+        | "Partial"
+        | "Overloads"
+        | "Shadows"
+        | "Widening"
+        | "Narrowing"
+        | "WriteOnly",
+    address_of_expression: "AddressOf" _name,
     parenthesized_expression: "(" _expression ")",
 } }
 
@@ -339,19 +474,28 @@ pub fn lex_vb(c: &mut Cursor) -> Kind {
         b'"' => {
             c.bump();
             if c.quoted(b'"', true) {
+                // `"a"c` is a character literal: the `c` belongs to the token.
+                if matches!(c.peek(), b'c' | b'C') && !lex::is_word_byte(c.peek_at(1)) {
+                    c.bump();
+                }
                 STRING
             } else {
                 BAD_STRING
             }
         }
         b'#' => {
+            // `#If`, `#Region`, `#Const`: a preprocessor line, not a date.
+            if directive(c.rest()) {
+                lex::line_comment(c);
+                return COMMENT;
+            }
             c.bump();
             c.eat_while(|byte| byte != b'#' && byte != b'\n' && byte != b'\r');
             c.eat(b'#');
             DATE
         }
-        b'0'..=b'9' => { lex::number(c); NUMBER }
-        b'.' if c.peek_at(1).is_ascii_digit() => { c.bump(); lex::number(c); NUMBER }
+        b'0'..=b'9' => { lex::number(c); number_suffix(c); NUMBER }
+        b'.' if c.peek_at(1).is_ascii_digit() => { c.bump(); lex::number(c); number_suffix(c); NUMBER }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'[' => {
             if byte == b'[' {
                 // `[If]` escapes a keyword as a name.
@@ -389,10 +533,44 @@ pub fn lex_vb(c: &mut Cursor) -> Kind {
         b'/' => { c.bump(); SLASH }
         b'\\' => { c.bump(); BACKSLASH }
         b'^' => { c.bump(); CARET }
+        b'&' if matches!(c.peek_at(1), b'H' | b'h' | b'O' | b'o' | b'B' | b'b') && c.peek_at(2).is_ascii_alphanumeric() => {
+            // `&HFF`, `&O17`, `&B101` with an optional type suffix: one number.
+            c.bump_n(2);
+            c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            NUMBER
+        }
         b'&' => { c.bump(); AMP }
         b'?' => { c.bump(); QUESTION }
         _ => UNKNOWN,
     }
+}
+
+/// The VB type suffixes the shared number scanner does not know: `S` (Short)
+/// and `R` (Double). Only eaten at a word boundary, so `1Step` stays a number
+/// and a name.
+fn number_suffix(c: &mut Cursor) {
+    if matches!(c.peek(), b's' | b'S' | b'r' | b'R') && !lex::is_word_byte(c.peek_at(1)) {
+        c.bump();
+    }
+}
+
+/// `#If`, `#Region`, `#Const`, … are preprocessor lines. The lexer reads them
+/// as comments: both branches of a `#If` stay in the token stream, so the code
+/// in each still parses, and the directive itself is not a statement.
+fn directive(text: &[u8]) -> bool {
+    const WORDS: &[&[u8]] = &[
+        b"IF", b"ELSE", b"ELSEIF", b"END", b"REGION", b"CONST", b"DISABLE", b"ENABLE", b"EXTERNALSOURCE", b"LINE",
+    ];
+    let mut rest = text;
+    if rest.first() == Some(&b'#') {
+        rest = &rest[1..];
+    }
+    while matches!(rest.first(), Some(b' ' | b'\t')) {
+        rest = &rest[1..];
+    }
+    let length = rest.iter().take_while(|byte| byte.is_ascii_alphabetic()).count();
+    let word = &rest[..length];
+    WORDS.iter().any(|known| known.eq_ignore_ascii_case(word))
 }
 
 /// VB continues a statement on the next line when the line ends with an
@@ -400,11 +578,26 @@ pub fn lex_vb(c: &mut Cursor) -> Kind {
 /// joins the two lines by returning whitespace for the line break, exactly as
 /// it does for an explicit `_` continuation, so the grammar sees one line.
 fn continues_line(kind: Kind) -> bool {
-    matches!(
-        kind,
-        COMMA | LPAREN | LBRACE | LBRACKET | ASSIGN | AMP | PLUS | MINUS | STAR | SLASH | BACKSLASH | CARET | DOT
-            | KW_AND | KW_OR | KW_XOR | KW_MOD | KW_LIKE | KW_ANDALSO | KW_ORELSE
-    )
+    kind == COMMA
+        || kind == LPAREN
+        || kind == LBRACE
+        || kind == LBRACKET
+        || kind == ASSIGN
+        || kind == AMP
+        || kind == PLUS
+        || kind == MINUS
+        || kind == STAR
+        || kind == SLASH
+        || kind == BACKSLASH
+        || kind == CARET
+        || kind == DOT
+        || kind == KW_AND
+        || kind == KW_OR
+        || kind == KW_XOR
+        || kind == KW_MOD
+        || kind == KW_LIKE
+        || kind == KW_ANDALSO
+        || kind == KW_ORELSE
 }
 
 fn keyword(text: &[u8]) -> Kind {
@@ -480,6 +673,42 @@ fn keyword(text: &[u8]) -> Kind {
         b"WHEN" => KW_WHEN,
         b"ME" => KW_ME,
         b"TYPEOF" => KW_TYPEOF,
+        b"ISNOT" => KW_ISNOT,
+        b"OPTION" => KW_OPTION,
+        b"STRICT" => KW_STRICT,
+        b"EXPLICIT" => KW_EXPLICIT,
+        b"COMPARE" => KW_COMPARE,
+        b"INFER" => KW_INFER,
+        b"ON" => KW_ON,
+        b"OFF" => KW_OFF,
+        b"TEXT" => KW_TEXT,
+        b"BINARY" => KW_BINARY,
+        b"GOTO" => KW_GOTO,
+        b"REDIM" => KW_REDIM,
+        b"PRESERVE" => KW_PRESERVE,
+        b"SYNCLOCK" => KW_SYNCLOCK,
+        b"INHERITS" => KW_INHERITS,
+        b"IMPLEMENTS" => KW_IMPLEMENTS,
+        b"MYBASE" => KW_MYBASE,
+        b"MYCLASS" => KW_MYCLASS,
+        b"CALL" => KW_CALL,
+        b"OVERLOADS" => KW_OVERLOADS,
+        b"SHADOWS" => KW_SHADOWS,
+        b"OVERRIDABLE" => KW_OVERRIDABLE,
+        b"NOTOVERRIDABLE" => KW_NOTOVERRIDABLE,
+        b"MUSTOVERRIDE" => KW_MUSTOVERRIDE,
+        b"NOTINHERITABLE" => KW_NOTINHERITABLE,
+        b"PARTIAL" => KW_PARTIAL,
+        b"DEFAULT" => KW_DEFAULT,
+        b"WIDENING" => KW_WIDENING,
+        b"NARROWING" => KW_NARROWING,
+        b"ITERATOR" => KW_ITERATOR,
+        b"WRITEONLY" => KW_WRITEONLY,
+        b"PARAMARRAY" => KW_PARAMARRAY,
+        b"EVENT" => KW_EVENT,
+        b"DELEGATE" => KW_DELEGATE,
+        b"OPERATOR" => KW_OPERATOR,
+        b"ADDRESSOF" => KW_ADDRESSOF,
         _ => IDENT,
     }
 }
@@ -492,6 +721,7 @@ mod tests {
     const VALID: &[(&str, &[&str])] = &[
         ("ArrayInitializer.vb", &["unmodified_declaration"]),
         ("Attributes.vb", &["import_statement", "attribute_statement", "namespace_block"]),
+        ("RoundTwo.vb", &["import_statement", "import_statement", "option_statement", "namespace_block"]),
         (
             "Structures.vb",
             &[
