@@ -1381,7 +1381,7 @@ impl<'a> Walker<'a> {
                             let mut c0 = lp;
                             while c0 > 0 && (trimmed[c0 - 1].is_ascii_alphanumeric() || matches!(trimmed[c0 - 1], b'_' | b'.')) { c0 -= 1; }
                             let head = String::from_utf8_lossy(&trimmed[c0..lp]).trim_matches('.').to_string();
-                            if !head.is_empty() && !matches!(head.as_str(), "if" | "when" | "while" | "for" | "catch" | "synchronized") {
+                            {
                                 let abs = line_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + lp + 1;
                                 let lim = (abs + 4000).min(n);
                                 let mut parts: Vec<String> = Vec::new();
@@ -1418,9 +1418,7 @@ impl<'a> Walker<'a> {
                                         let r0 = pk;
                                         while pk < lim && (src[pk].is_ascii_alphanumeric() || src[pk] == b'_' || src[pk] == b'.') { pk += 1; }
                                         let full = String::from_utf8_lossy(&src[r0..pk]).trim_matches('.').to_string();
-                                        if !full.is_empty()
-                                            && !matches!(full.as_str(), "as" | "is" | "in" | "return" | "throw" | "try" | "catch" | "else" | "when" | "while" | "for")
-                                        {
+                                        if !full.is_empty() {
                                             let mut lk = pk;
                                             while lk < lim && matches!(src[lk], b' ' | b'\t') { lk += 1; }
                                             if lk < lim && src[lk] == b'(' {
@@ -1458,17 +1456,22 @@ impl<'a> Walker<'a> {
                                 if owner_idx != 0 { emitters.push(0); }
                                 for si in emitters {
                                     if let Some(sym) = self.facts.symbols.get_mut(si) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == head).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: head.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        let recv = head.rsplit_once('.').map(|(r, _)| {
-                                            let mut ra = String::from("[\"n\",");
-                                            push_string(&mut ra, r);
-                                            ra.push(']');
-                                            ra
-                                        }).unwrap_or_else(|| "0".to_string());
-                                        let ev = format!("[\"x\",{lno},[\"c\",{cidx},{recv},[{}]]]", parts.join(","));
+                                        let val = if head.is_empty() {
+                                            format!("[\"m\",[{}]]", parts.join(","))
+                                        } else {
+                                            let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == head).unwrap_or_else(|| {
+                                                sym.calls.push(Call { path: head.clone(), line: lno });
+                                                sym.calls.len() - 1
+                                            });
+                                            let recv = head.rsplit_once('.').map(|(r, _)| {
+                                                let mut ra = String::from("[\"n\",");
+                                                push_string(&mut ra, r);
+                                                ra.push(']');
+                                                ra
+                                            }).unwrap_or_else(|| "0".to_string());
+                                            format!("[\"c\",{cidx},{recv},[{}]]", parts.join(","))
+                                        };
+                                        let ev = format!("[\"x\",{lno},{val}]");
                                         if !sym.events.contains(ev.as_str()) {
                                             if !sym.events.is_empty() { sym.events.push(','); }
                                             sym.events.push_str(&ev);
