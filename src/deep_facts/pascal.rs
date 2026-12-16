@@ -543,30 +543,22 @@ impl<'a> Walker<'a> {
                         _ => {}
                     }
                 }
-                // The event line is the one the statement's own tokens start
-                // on, not the line a preceding unterminated try or begin sits
-                // on: the one-pass reader stamps the assignment where it is.
-                let mut line = stmt[0].line;
                 let (target, value) = match assign {
                     Some(at) => {
-                        let named = stmt[..at].iter().rev().find(|t| t.kind == PasKind::Ident);
-                        if let Some(tok) = named {
-                            line = tok.line;
-                        }
-                        let name = named.map(|t| t.text.clone()).unwrap_or_default();
+                        let name = stmt[..at]
+                            .iter()
+                            .rev()
+                            .find(|t| t.kind == PasKind::Ident)
+                            .map(|t| t.text.clone())
+                            .unwrap_or_default();
                         (name, pas_expr_value(&stmt[at + 1..]))
                     }
-                    None => {
-                        if let Some(tok) = stmt.windows(2).find(|w| w[0].kind == PasKind::Ident && pas_is_op(&w[1], "(")) {
-                            line = tok[0].line;
-                        }
-                        (String::new(), pas_expr_value(stmt))
-                    }
+                    None => (String::new(), pas_expr_value(stmt)),
                 };
                 if value == "0" || !value.contains("[\"c\",") {
                     continue;
                 }
-                let ln32 = line;
+                let ln32 = stmt[0].line;
                 if ln32 == 0 || ln32 as usize > n_lines {
                     continue;
                 }
@@ -895,6 +887,15 @@ struct PasTok {
                             };
                             items.push(format!("[\"c\",0,{recv},[{args}]]"));
                             i = close + 1;
+                            // textrec(f).handle is the call's value to the one-pass
+                            // reader: the member adds no name of its own.
+                            while i + 1 < toks.len()
+                                && pas_is_op(&toks[i], ".")
+                                && toks[i + 1].kind == PasKind::Ident
+                                && !(i + 2 < toks.len() && pas_is_op(&toks[i + 2], "("))
+                            {
+                                i += 2;
+                            }
                             continue;
                         }
                     }
@@ -913,20 +914,7 @@ struct PasTok {
                     i = j;
                 }
                 PasKind::Op => match tok.text.as_str() {
-                    // A bracketed list is a tuple even when it holds one
-                    // value: the one-pass reader writes [x] as t:[n:x].
-                    "[" => match pas_close(toks, i) {
-                        Some(close) => {
-                            let inner = pas_expr_items(&toks[i + 1..close]);
-                            let mut parts = String::from("[\"t\",[");
-                            parts.push_str(&inner.join(","));
-                            parts.push_str("]]");
-                            items.push(parts);
-                            i = close + 1;
-                        }
-                        None => i += 1,
-                    },
-                    "(" => match pas_close(toks, i) {
+                    "(" | "[" => match pas_close(toks, i) {
                         Some(close) => {
                             items.push(pas_tuple(pas_expr_items(&toks[i + 1..close])));
                             i = close + 1;
