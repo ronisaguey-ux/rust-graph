@@ -27,6 +27,162 @@ pub struct Call {
     pub line: u32,
 }
 
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// Coroner's structural metrics for one symbol (Coroner PRD section 3).
+pub struct StructureMetrics {
+    /// Lines the definition spans, end inclusive.
+    pub loc: u32,
+    /// Decision points: cyclomatic complexity is this plus one.
+    pub branch_count: u32,
+    /// Deepest block nesting inside the definition; its own body is 1.
+    pub max_nesting_depth: u32,
+    pub param_count: u32,
+    /// The body is a single call handing the parameters through unchanged.
+    pub is_forwarding_wrapper: bool,
+    /// `(first line, last line)` of every catch/except/rescue with an empty body.
+    pub empty_catch_spans: Vec<(u32, u32)>,
+    /// Parameters whose default value is a mutable literal (`x=[]`, `x={}`).
+    pub mutable_default_params: Vec<String>,
+}
+
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// Lines with a comment and nothing else, lines with code, and how much of a
+/// comment's vocabulary the code beside it uses.
+pub struct CommentMetrics {
+    /// Lines whose only content is a comment.
+    pub comment_lines: u32,
+    /// Lines with code (a trailing comment does not make a line a comment).
+    pub code_lines: u32,
+    /// Comment identifiers also written in code within three lines, 0..=1.
+    pub identifier_overlap: f32,
+}
+
+#[cfg(feature = "coroner-facts")]
+pub const RESOURCE_OPEN: u8 = 0;
+#[cfg(feature = "coroner-facts")]
+pub const RESOURCE_CLOSE: u8 = 1;
+#[cfg(feature = "coroner-facts")]
+pub const RESOURCE_LOCK: u8 = 2;
+#[cfg(feature = "coroner-facts")]
+pub const RESOURCE_UNLOCK: u8 = 3;
+
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// One resource event, in source order. The language table decides which
+/// callee names are which; the fact is the event, never the pairing.
+pub struct ResourceEvent {
+    pub line: u32,
+    /// `RESOURCE_OPEN`, `RESOURCE_CLOSE`, `RESOURCE_LOCK` or `RESOURCE_UNLOCK`.
+    pub event: u8,
+    /// The callee as written, last segment only: `open`, `Close`, `lock`.
+    pub name: String,
+    /// The close is the end of a scope (`with`/`using`), not a call.
+    pub scoped: bool,
+}
+
+#[cfg(feature = "coroner-facts")]
+impl ResourceEvent {
+    pub fn kind(&self) -> &'static str {
+        match self.event {
+            RESOURCE_OPEN => "open",
+            RESOURCE_CLOSE => "close",
+            RESOURCE_LOCK => "lock",
+            _ => "unlock",
+        }
+    }
+}
+
+#[cfg(feature = "coroner-facts")]
+pub const BINDING_PARAM: u8 = 0;
+#[cfg(feature = "coroner-facts")]
+pub const BINDING_LOCAL: u8 = 1;
+
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// One local binding: a parameter, an assignment target, a catch variable.
+pub struct Binding {
+    pub name: String,
+    /// `BINDING_PARAM` or `BINDING_LOCAL`.
+    pub kind: u8,
+    pub line: u32,
+}
+
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// What one function's names do: where they bind, how often they are read and
+/// written, which binding shadows which, and the calls whose value is dropped.
+pub struct ScopeRefs {
+    /// Every binding, in source order.
+    pub bindings: Vec<Binding>,
+    /// Reads per name, sorted by name.
+    pub reads: Vec<(String, u32)>,
+    /// Writes per name, sorted by name.
+    pub writes: Vec<(String, u32)>,
+    /// `(name, line, line of the binding it shadows)`.
+    pub shadowed: Vec<(String, u32, u32)>,
+    /// Calls in statement position, so their return value is discarded:
+    /// `(line, start byte, end byte)`.
+    pub discarded_calls: Vec<(u32, u32, u32)>,
+}
+
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// What one function's control flow says: where it can stop, what that makes
+/// unreachable, and which conditions are constant.
+pub struct CfgFacts {
+    /// Terminator kinds in source order: `return`, `throw`, `break`,
+    /// `continue`, `exit`, `goto`.
+    pub terminators: Vec<String>,
+    /// `(first line, last line, start byte, end byte)` of statements that
+    /// follow a terminator in the same block.
+    pub unreachable_spans: Vec<(u32, u32, u32, u32)>,
+    /// Constant-false conditions: `(line, text, start byte, end byte)`.
+    pub literal_folds: Vec<(u32, String, u32, u32)>,
+}
+
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// A canonical shape for one function: the tree with comments and whitespace
+/// gone, identifiers replaced by first-occurrence placeholders and literals by
+/// their type, hashed. Two functions with the same hash have the same shape.
+pub struct NormalizedCst {
+    /// FNV-1a over the canonical stream.
+    pub hash: u64,
+    /// Non-trivial nodes: grammar nodes and meaningful leaves, no layout.
+    pub node_count: u32,
+}
+
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// Everything Coroner reads from one symbol. One field per fact extension, so
+/// a later one is additive to the record and to the JSON row.
+pub struct CoronerSymbol {
+    pub structure: StructureMetrics,
+    pub comments: CommentMetrics,
+    pub resources: Vec<ResourceEvent>,
+    pub scopes: ScopeRefs,
+    pub cfg: CfgFacts,
+    pub cst: NormalizedCst,
+}
+
+#[cfg(feature = "coroner-facts")]
+#[derive(Default, Debug, Clone, PartialEq)]
+/// Everything Coroner reads from one file: the per-file metrics and one entry
+/// per `Facts::symbols` index (`None` where the symbol had no CST span).
+pub struct CoronerFile {
+    pub comments: CommentMetrics,
+    pub symbols: Vec<Option<CoronerSymbol>>,
+}
+
+#[cfg(feature = "coroner-facts")]
+impl CoronerFile {
+    pub fn symbol(&self, index: usize) -> Option<&CoronerSymbol> {
+        self.symbols.get(index).and_then(|entry| entry.as_ref())
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Symbol {
     /// Unique within the file; the id is `file:key`.
@@ -51,6 +207,10 @@ pub struct Facts {
     pub symbols: Vec<Symbol>,
     /// Variables with a known class: `repo = new Repo()`.
     pub vars: Vec<(String, String)>,
+    /// Coroner's additive facts. Present only in a `coroner-facts` build, and
+    /// only on a record the CST path wrote: a lexer record has none.
+    #[cfg(feature = "coroner-facts")]
+    pub coroner: Option<Box<CoronerFile>>,
 }
 
 fn put_u32(out: &mut Vec<u8>, mut value: u32) {
