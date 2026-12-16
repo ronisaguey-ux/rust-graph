@@ -18,6 +18,8 @@
 mod facts;
 #[path = "../src/json.rs"]
 mod json;
+#[path = "../src/langs.rs"]
+mod langs;
 #[path = "../src/deep/mod.rs"]
 mod deep;
 #[path = "../src/deep_integration.rs"]
