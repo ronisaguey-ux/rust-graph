@@ -115,6 +115,11 @@ impl<'a> Walker<'a> {
                     i += ch.len_utf8();
                     continue;
                 }
+                // `\)`, `\(`, `\;`: a character literal is one character,
+                // whatever it is, and a paren or semicolon inside it is not a
+                // delimiter - counting one closed the enclosing form early and
+                // the depth never came back.
+                if bytes[i] == b'\\' { i += 2; continue; }
                 if bytes[i] == b';' { break; }
                 let b = bytes[i];
                 if b == b'"' {
@@ -308,6 +313,15 @@ impl<'a> Walker<'a> {
             .collect();
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
 
+        // The paren depth each line starts at. Only a top-level form's opening
+        // line is scanned to its end (below): that is where the lexer files a
+        // form's whole name list, and bounding the extension there keeps the
+        // work and the event text proportional to the file.
+        let mut depth: Vec<i32> = vec![0; n_lines + 2];
+        for ln in 1..=n_lines {
+            depth[ln + 1] = (depth[ln] + per_line_pdelta[ln]).max(0);
+        }
+
         for ln in 1..=n_lines {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
@@ -331,7 +345,14 @@ impl<'a> Walker<'a> {
                 else if seen.insert(t.clone()) { vals.push(t.clone()); }
             }
             let mut cur = ln + 1;
-            let max_cur = (ln + 35).min(n_lines);
+            // A top-level form's opening line scans to the form's end, not to
+            // a fixed window: a deftype body is a hundred lines long and the
+            // 35-line window left every name after it out of the event the
+            // guard compares (45 rows in cljs/core.cljs alone). The loop below
+            // still stops at the closing line, so the work is the form's own
+            // length; the larger cap only bounds a form the deltas never close.
+            let long = depth[ln] == 0 && per_line_pdelta[ln] > 0;
+            let max_cur = (ln + if long { 1000 } else { 35 }).min(n_lines);
             while cur <= max_cur {
                 if pdepth <= 0 && cur > ln + 2 { break; }
                 for t in &per_line_tokens[cur] {
