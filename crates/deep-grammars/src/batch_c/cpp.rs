@@ -543,6 +543,7 @@ rust_graph_deep::grammar! { CPP {
         postfix arguments => call_expression,
         postfix &(template_arguments arguments) template_arguments arguments => call_expression,
         postfix &(template_arguments ("::" | ")" | "," | ";" | "}" | "{")) template_arguments => template_id_expression,
+        postfix initializer_list => braced_init_expression,
         postfix "..." => pack_expansion,
         postfix subscript => subscript_expression,
         postfix "." _member => field_expression,
@@ -598,7 +599,7 @@ rust_graph_deep::grammar! { CPP {
     lambda_capture: "[" (_capture_item %? ",") "]",
     _capture_item: "=" IDENT | "&" IDENT | "=" | "&" | "this" | IDENT,
     arguments: "(" (_argument %? ",") ")",
-    _argument: _expression@assign,
+    _argument: _expression@assign | initializer_list,
     subscript: "[" _expression "]",
 } }
 
