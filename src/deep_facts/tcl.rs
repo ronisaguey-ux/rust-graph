@@ -229,7 +229,7 @@ impl<'a> Walker<'a> {
         };
 
         let tcl_cont = |s: &str| -> bool {
-            s.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '='])
+            s.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '=', ','])
         };
         let has_unclosed_dq = |s: &str| -> bool {
             let mut cnt = 0usize;
@@ -754,6 +754,6 @@ impl<'a> Walker<'a> {
     /// A line whose last byte is an operator leaves the one-pass statement
     /// open, so the next line continues it.
     fn tcl_line_continues(line: &str) -> bool {
-        line.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '='])
+        line.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '=', ','])
     }
 }
