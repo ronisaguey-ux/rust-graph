@@ -354,3 +354,397 @@ impl<'a> Tree<'a> {
                 stack.push((child, node));
                 child = self.node(child).next_sibling;
             }
+        }
+        let mut reads: HashMap<String, u32> = HashMap::new();
+        let mut writes_count: HashMap<String, u32> = HashMap::new();
+        let mut stack = vec![(id, NONE)];
+        while let Some((node, parent)) = stack.pop() {
+            if self.is_leaf(node) && is_identifier_kind(self.kind(node)) && !self.is_layout(node) {
+                let text = String::from_utf8_lossy(self.text(node)).into_owned();
+                if writes.contains(&node) {
+                    *writes_count.entry(text).or_default() += 1;
+                } else if !self.is_field_name(node, parent) && !self.is_callee(node, parent) {
+                    *reads.entry(text).or_default() += 1;
+                }
+            }
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                stack.push((child, node));
+                child = self.node(child).next_sibling;
+            }
+        }
+        refs.reads = reads.into_iter().collect();
+        refs.reads.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        refs.writes = writes_count.into_iter().collect();
+        refs.writes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let bindings = refs.bindings.clone();
+        self.shadowing(id, &bindings, &mut refs.shadowed);
+        refs.discarded_calls.sort_unstable_by_key(|(_, start, _)| *start);
+        refs
+    }
+
+    /// A binding shadows an outer one when an enclosing block already bound the
+    /// same spelling. A re-binding in the same block is a redeclaration, not a
+    /// shadow, so only the blocks outside the innermost one are consulted.
+    fn shadowing(&self, id: u32, bindings: &[Binding], out: &mut Vec<(String, u32, u32)>) {
+        let mut blocks = vec![(self.line(id), self.end_line(id))];
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            if node != id && is_block(self.kind(node)) {
+                blocks.push((self.line(node), self.end_line(node)));
+            }
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                stack.push(child);
+                child = self.node(child).next_sibling;
+            }
+        }
+        let mut scopes: HashMap<(String, (u32, u32)), u32> = HashMap::new();
+        for binding in bindings {
+            let mut enclosing: Vec<(u32, u32)> = blocks
+                .iter()
+                .filter(|(start, end)| *start <= binding.line && binding.line <= *end)
+                .copied()
+                .collect();
+            enclosing.sort_unstable_by_key(|(start, end)| end - start);
+            let Some(innermost) = enclosing.first().copied() else { continue };
+            for block in enclosing.iter().skip(1) {
+                if let Some(&line) = scopes.get(&(binding.name.clone(), *block)) {
+                    out.push((binding.name.clone(), binding.line, line));
+                    break;
+                }
+            }
+            scopes.entry((binding.name.clone(), innermost)).or_insert(binding.line);
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// Identifiers a pattern binds: leaves of a name kind, minus field names
+    /// (`a.b`) and mapping keys (`{key: value}`).
+    fn pattern_names(&self, pattern: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack = vec![(pattern, NONE)];
+        while let Some((node, parent)) = stack.pop() {
+            if self.is_leaf(node) && is_identifier_kind(self.kind(node)) {
+                if !self.is_field_name(node, parent) && !self.is_key_name(node, parent) {
+                    out.push(node);
+                }
+            }
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                stack.push((child, node));
+                child = self.node(child).next_sibling;
+            }
+        }
+        out
+    }
+
+    /// The identifier is a member name: the sibling before it is `.`, `->` or `::`.
+    fn is_field_name(&self, node: u32, parent: u32) -> bool {
+        if parent == NONE {
+            return false;
+        }
+        matches!(self.previous_sibling(parent, node).map(|previous| self.text(previous)), Some(b"." | b"->" | b"::"))
+    }
+
+    /// The identifier is a mapping key: the sibling after it is `:`.
+    fn is_key_name(&self, node: u32, parent: u32) -> bool {
+        if parent == NONE {
+            return false;
+        }
+        self.next_sibling(parent, node).map(|next| self.text(next)) == Some(b":")
+    }
+
+    /// The identifier is a call's callee: the call's first meaningful child.
+    fn is_callee(&self, node: u32, parent: u32) -> bool {
+        parent != NONE && is_call(self.kind(parent)) && self.children(parent).into_iter().find(|&child| !self.is_layout(child)) == Some(node)
+    }
+
+    fn previous_sibling(&self, parent: u32, node: u32) -> Option<u32> {
+        let mut previous = None;
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            if child == node {
+                return previous;
+            }
+            if !self.is_layout(child) {
+                previous = Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
+    }
+
+    fn next_sibling(&self, parent: u32, node: u32) -> Option<u32> {
+        let mut found = false;
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            if found && !self.is_layout(child) {
+                return Some(child);
+            }
+            if child == node {
+                found = true;
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
+    }
+
+    /// Terminators in source order, statements they strand, and constant-false
+    /// conditions with the body they make unreachable.
+    fn cfg_facts(&self, id: u32) -> CfgFacts {
+        let mut cfg = CfgFacts::default();
+        let mut terminators: Vec<(u32, String)> = Vec::new();
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            let kind = self.kind(node);
+            if let Some(name) = terminator_name(kind) {
+                terminators.push((self.node(node).start, name.to_string()));
+            }
+            if is_call(kind) {
+                if let Some(name) = self.callee_name(node) {
+                    if is_exit_name(&name) {
+                        terminators.push((self.node(node).start, "exit".to_string()));
+                    }
+                }
+            }
+            if is_condition_node(kind) {
+                if let Some(condition) = self.condition(node) {
+                    let text: Vec<u8> = self.text(condition).iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect();
+                    if is_false_literal(&text) {
+                        let span = self.node(condition);
+                        cfg.literal_folds.push((self.line(condition), String::from_utf8_lossy(&text).into_owned(), span.start, span.end));
+                        if let Some(body) = self.body(node) {
+                            let body = self.node(body);
+                            cfg.unreachable_spans.push((self.line_of(body.start), self.line_of(body.end.saturating_sub(1)), body.start, body.end));
+                        }
+                    }
+                }
+            }
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                stack.push(child);
+                child = self.node(child).next_sibling;
+            }
+        }
+        cfg.terminators = {
+            terminators.sort_by_key(|(start, _)| *start);
+            terminators.into_iter().map(|(_, name)| name).collect()
+        };
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            if is_block(self.kind(node)) {
+                let mut terminated = false;
+                for statement in self.children(node) {
+                    if self.is_layout(statement) || self.is_comment(statement) {
+                        continue;
+                    }
+                    if terminated {
+                        let span = self.node(statement);
+                        cfg.unreachable_spans.push((self.line(statement), self.end_line(statement), span.start, span.end));
+                    } else if self.terminates(statement) {
+                        terminated = true;
+                    }
+                }
+            }
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                stack.push(child);
+                child = self.node(child).next_sibling;
+            }
+        }
+        cfg.unreachable_spans.sort_unstable();
+        cfg.unreachable_spans.dedup();
+        cfg.literal_folds.sort_unstable();
+        cfg
+    }
+
+    /// A statement ends its block: a terminator, or a call that never returns.
+    fn terminates(&self, id: u32) -> bool {
+        if terminator_name(self.kind(id)).is_some() {
+            return true;
+        }
+        is_call(self.kind(id)) && self.callee_name(id).is_some_and(|name| is_exit_name(&name))
+    }
+
+    /// The condition of a branch: the named condition when the grammar has
+    /// one, else the first expression before the body.
+    fn condition(&self, node: u32) -> Option<u32> {
+        let children: Vec<u32> = self.children(node).into_iter().filter(|&child| !self.is_layout(child)).collect();
+        if let Some(condition) = children.iter().copied().find(|&child| self.kind(child).contains("condition")) {
+            return Some(condition);
+        }
+        children.into_iter().find(|&child| !is_block(self.kind(child)) && !self.is_comment(child))
+    }
+
+    /// The canonical shape of a function: comments and layout gone, names as
+    /// first-occurrence placeholders, literals by type, structure by kind.
+    fn normalized_cst(&self, id: u32) -> NormalizedCst {
+        let mut names: HashMap<&[u8], u32> = HashMap::new();
+        let mut stream: Vec<u8> = Vec::new();
+        let mut node_count = 0u32;
+        let mut stack = vec![(id, false)];
+        while let Some((node, leaving)) = stack.pop() {
+            if leaving {
+                stream.push(b')');
+                continue;
+            }
+            if self.is_comment(node) {
+                continue;
+            }
+            let kind = self.kind(node);
+            if self.is_leaf(node) {
+                let text = self.text(node);
+                if text.iter().all(|byte| byte.is_ascii_whitespace()) || is_structural(text) {
+                    continue;
+                }
+                node_count += 1;
+                stream.extend_from_slice(kind.as_bytes());
+                stream.push(b':');
+                if is_identifier_kind(kind) {
+                    let index = match names.get(text) {
+                        Some(&index) => index,
+                        None => {
+                            let index = names.len() as u32;
+                            names.insert(text, index);
+                            index
+                        }
+                    };
+                    stream.extend_from_slice(format!("$v{index}").as_bytes());
+                } else {
+                    stream.extend_from_slice(self.normalized_literal(node).as_bytes());
+                }
+                stream.push(b';');
+            } else {
+                node_count += 1;
+                stream.extend_from_slice(kind.as_bytes());
+                stream.push(b'(');
+                stack.push((node, true));
+                let mut children = Vec::new();
+                let mut child = self.node(node).first_child;
+                while child != NONE {
+                    children.push(child);
+                    child = self.node(child).next_sibling;
+                }
+                for child in children.into_iter().rev() {
+                    stack.push((child, false));
+                }
+            }
+        }
+        NormalizedCst { hash: fnv1a(&stream), node_count }
+    }
+
+    /// A literal by its type, so two functions differing only in the value
+    /// hash alike; anything else keeps its text.
+    fn normalized_literal(&self, node: u32) -> String {
+        let kind = self.kind(node);
+        let text = self.text(node);
+        if kind.contains("string") {
+            "$STR".to_string()
+        } else if kind.contains("number") || kind.contains("integer") || kind.contains("float") || kind.contains("numeric") {
+            "$NUM".to_string()
+        } else if matches!(text, b"true" | b"false" | b"True" | b"False" | b"TRUE" | b"FALSE") {
+            "$BOOL".to_string()
+        } else if matches!(text, b"null" | b"nil" | b"None" | b"NULL" | b"undefined") {
+            "$NULL".to_string()
+        } else if kind.contains("char") {
+            "$CHAR".to_string()
+        } else {
+            String::from_utf8_lossy(text).into_owned()
+        }
+    }
+
+    /// Ordered resource events: calls the language's table names, plus the
+    /// scoped guards (`with`, `using`, `synchronized`) as an open at the
+    /// guard's line and a close at its last.
+    fn resource_events(&self, id: u32, tag: &str) -> Vec<ResourceEvent> {
+        let mut events: Vec<(u32, ResourceEvent)> = Vec::new();
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            let kind = self.kind(node);
+            let start = self.node(node).start;
+            if let Some(name) = guard_name(kind) {
+                let event = if kind == "lock_statement" { RESOURCE_LOCK } else { RESOURCE_OPEN };
+                events.push((start, ResourceEvent { line: self.line(node), event, name: name.to_string(), scoped: true }));
+                let event = if kind == "lock_statement" { RESOURCE_UNLOCK } else { RESOURCE_CLOSE };
+                events.push((self.node(node).end, ResourceEvent { line: self.end_line(node), event, name: name.to_string(), scoped: true }));
+            }
+            if is_call(kind) {
+                if let Some(name) = self.callee_name(node) {
+                    if let Some(event) = resource_kind(tag, &name) {
+                        events.push((start, ResourceEvent { line: self.line(node), event, name, scoped: false }));
+                    }
+                }
+            }
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                stack.push(child);
+                child = self.node(child).next_sibling;
+            }
+        }
+        events.sort_by_key(|(start, _)| *start);
+        events.into_iter().map(|(_, event)| event).collect()
+    }
+
+    /// The last name in a call's callee: `a.b.close` is `close`.
+    fn callee_name(&self, call: u32) -> Option<String> {
+        let callee = self.children(call).into_iter().find(|&child| !self.is_layout(child))?;
+        let mut best: Option<(u32, String)> = None;
+        let mut stack = vec![callee];
+        while let Some(node) = stack.pop() {
+            if self.is_leaf(node) && is_identifier_kind(self.kind(node)) {
+                let start = self.node(node).start;
+                if best.as_ref().map_or(true, |(offset, _)| start > *offset) {
+                    best = Some((start, String::from_utf8_lossy(self.text(node)).into_owned()));
+                }
+            }
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                stack.push(child);
+                child = self.node(child).next_sibling;
+            }
+        }
+        best.map(|(_, name)| name)
+    }
+
+    /// `&&`, `||`, `and`, `or`, `??` as leaves: each is one more path.
+    fn is_branch_operator(&self, id: u32) -> bool {
+        if !self.is_leaf(id) {
+            return false;
+        }
+        let kind = self.kind(id);
+        if kind.contains("string") || kind.contains("comment") {
+            return false;
+        }
+        matches!(self.text(id), b"&&" | b"||" | b"and" | b"or" | b"??")
+    }
+
+    /// The body of a definition: the first block-ish child, or the expression
+    /// body of an arrow function.
+    fn body(&self, id: u32) -> Option<u32> {
+        self.children(id).into_iter().find(|&child| is_block(self.kind(child)))
+    }
+
+    /// `def f(a, b): return g(a, b)`: one call in the body whose arguments are
+    /// exactly the parameters, in order, each passed untouched.
+    fn is_forwarding_wrapper(&self, id: u32) -> bool {
+        let Some(body) = self.body(id) else { return false };
+        let params: Vec<&[u8]> = self
+            .children(id)
+            .into_iter()
+            .find(|&child| is_parameter_list(self.kind(child)))
+            .map(|list| {
+                self.children(list)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child))
+                    .filter_map(|child| self.first_identifier(child))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if params.is_empty() {
+            return false;
+        }
+        let statements: Vec<u32> = self.children(body).into_iter().filter(|&child| !self.is_layout(child) && !self.is_comment(child)).collect();
+        let [statement] = statements.as_slice() else { return false };
+        let mut value = *statement;
