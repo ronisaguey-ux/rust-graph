@@ -77,7 +77,9 @@ rust_graph_deep::grammar! { DART {
         PIPE = "|",
         CARET = "^",
         SHL = "<<",
-        SHR = ">>",
+        GT_JOINED = ">joined",
+        QQ = "??",
+        QQ_ASSIGN = "??=",
         INCR = "++",
         DECR = "--",
         AT = "@",
@@ -208,12 +210,15 @@ rust_graph_deep::grammar! { DART {
     _heritage_clause: "extends" _type | "implements" _type ("," _type)* | "with" _type ("," _type)*,
     mixin_heritage: _heritage_clause*,
 
-    type_parameters: "<" type_parameter ("," type_parameter)* ">",
+    type_parameters: "<" type_parameter ("," type_parameter)* _gt,
     type_parameter: IDENT ["extends" _type],
-    /// The `?` attaches to every base type, not just a named one: `double?`.
+    /// The '?' attaches to every base type, not just a named one: double?.
     _type: _type_base ["?"] [function_tail],
     _type_base: _name [type_arguments] | "Function" | "void" | "dynamic" | "int" | "double" | "num" | "bool",
-    type_arguments: "<" _type ("," _type)* ">",
+    type_arguments: "<" _type ("," _type)* _gt,
+    /// A list's close: a lone '>', or the first half of a '>>' that the next
+    /// list closes with its own '>'.
+    _gt: ">" | GT_JOINED,
     function_tail: "Function" function_parameters,
     function_parameters: "(" [_function_type_parameter %? ","] ")",
     _function_type_parameter: _type [IDENT],
@@ -242,15 +247,15 @@ rust_graph_deep::grammar! { DART {
     _field_rest: ["=" _expression] ("," IDENT ["=" _expression])*,
     operator_index_group: "[" ["="] "]",
     _operator_token:
-        "==" | "!=" | "<=" | ">=" | "<<" | ">>" | "~/"
+        "==" | "!=" | "<=" | ">=" | "<<" | GT_JOINED ">" | "~/"
         | operator_index_group
         | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "~" | "!" | "<" | ">",
     initializer_list: ":" _expression ("," _expression)*,
     method_effect: "async" | "async*" | "sync*",
     parameter_list: "(" [_parameter %? ","] [named_parameters] [optional_parameters] ")",
-    /// `({super.key})` and `([int x])`: the named and optional groups.
-    named_parameters: "{" _parameter %? "," "}",
-    optional_parameters: "[" _parameter %? "," "]",
+    /// The named and optional parameter groups.
+    named_parameters: "{" [_parameter %? ","] "}",
+    optional_parameters: "[" [_parameter %? ","] "]",
     _parameter: ["required"] _parameter_kind,
     _parameter_kind:
         &("this" ".") this_parameter
@@ -357,16 +362,19 @@ rust_graph_deep::grammar! { DART {
     _expression_list: _expression ("," _expression)*,
 
     _expression: precedence _primary {
-        right "=" | "+=" | "-=" | "*=" | "/=" | "%=" => assignment,
+        right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "??=" => assignment,
         cond: right "?" _expression ":" => conditional,
+        left "??" => logical_or,
         left "||" => logical_or,
         left "&&" => logical_and,
         left "==" | "!=" => equality,
-        left "<" | ">" | "<=" | ">=" | "is" ["!"] | "as" => relational,
+        left "<" | ">" | "<=" | ">=" => relational,
+        left "is" ["!"] _type => is_expression,
+        left "as" _type => as_expression,
         left "|" => bitwise_or,
         left "^" => bitwise_xor,
         left "&" => bitwise_and,
-        left "<<" | ">>" => shift,
+        left "<<" | GT_JOINED ">" => shift,
         left "+" | "-" => additive,
         left "*" | "/" | "%" | "~/" => multiplicative,
         prefix "!" | "-" | "~" => unary,
@@ -427,13 +435,13 @@ rust_graph_deep::grammar! { DART {
     paren_expression: "(" _expression ")",
     list_literal: "[" [_list_item %? ","] "]",
     _list_item: ("..." | "...?") _expression | _expression,
-    /// `<Widget>[...]`, `<String, int>{...}`: a collection literal with its
+    /// <Widget>[...], <String, int>{...}: a collection literal with its
     /// element type.
     typed_literal: "<" _type ("," _type)* ">" (list_literal | map_expression),
     /// A map literal where the grammar knows one is meant: after a type.
     map_expression: "{" [(map_entry %? ",")] "}",
-    map_entry: _expression [":" _expression],
-    /// `.expand`, `.cover`: Dart 3'''s shorthand for a known enum member.
+    map_entry: ("..." | "...?") _expression | _expression [":" _expression],
+    /// .expand, .cover: Dart 3's shorthand for a known enum member.
     dot_shorthand: "." IDENT,
     const_object_expression: "const" (list_literal | typed_literal | IDENT ("." _member_name)* [type_arguments] argument_list),
 } }
@@ -479,6 +487,8 @@ pub fn lex_dart(c: &mut Cursor) -> Kind {
         b':' => { c.bump(); COLON }
         b'.' => { c.bump(); DOT }
         b'?' if c.peek_at(1) == b'.' => { c.bump_n(2); QUESTION_DOT }
+        b'?' if c.peek_at(1) == b'?' && c.peek_at(2) == b'=' => { c.bump_n(3); QQ_ASSIGN }
+        b'?' if c.peek_at(1) == b'?' => { c.bump_n(2); QQ }
         b'?' => { c.bump(); QUESTION }
         b'=' if c.peek_at(1) == b'>' => { c.bump_n(2); ARROW }
         b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
@@ -489,7 +499,10 @@ pub fn lex_dart(c: &mut Cursor) -> Kind {
         b'<' if c.peek_at(1) == b'<' => { c.bump_n(2); SHL }
         b'<' => { c.bump(); LT }
         b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
-        b'>' if c.peek_at(1) == b'>' => { c.bump_n(2); SHR }
+        // A '>' right before another '>' is one half of a joined pair: the
+        // first closes a type argument list, the second closes the next one
+        // (or finishes a shift). Consuming both would lose the outer close.
+        b'>' if c.peek_at(1) == b'>' => { c.bump(); GT_JOINED }
         b'>' => { c.bump(); GT }
         b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); AND }
         b'&' => { c.bump(); AMP }
