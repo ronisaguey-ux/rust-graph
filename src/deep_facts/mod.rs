@@ -2624,6 +2624,52 @@ impl<'a> Walker<'a> {
         calls.len() - 1
     }
 
+    /// `Type name = Value(...)`: the one-pass reader opens `name` as a var
+    /// bound to the call's name and writes an `a` event for the assignment.
+    /// Shared by an expression statement and by the argument of a command
+    /// (`CacheBuilder cacheBuilder = Mock()` is one command to the CST).
+    pub(crate) fn groovy_assignment(&mut self, assign: u32) -> bool {
+        let line = self.line(assign);
+        let children = self.children(assign);
+        let Some(eq_pos) = children.iter().position(|&c| self.kind(c) == "=") else {
+            return false;
+        };
+        let lhs = children[..eq_pos].iter().copied().find(|&c| !self.is_layout(c));
+        let rhs = children[eq_pos + 1..].iter().copied().find(|&c| !self.is_layout(c));
+        let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
+            return false;
+        };
+        let target = self.text_string(lhs);
+        let ctor = if self.kind(rhs) == "constructor_call" {
+            Some(rhs)
+        } else if self.kind(rhs) == "call" {
+            self.children(rhs).first().copied().filter(|&c| self.kind(c) == "constructor_call")
+        } else {
+            None
+        };
+        if let Some(ctor) = ctor {
+            if let Some(t) = self.children(ctor).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "new") {
+                let cname = if self.kind(t) == "call" {
+                    self.children(t).first().copied().and_then(|c| self.leaf_name(c))
+                } else {
+                    self.leaf_name(t)
+                };
+                if let Some(cname) = cname {
+                    self.facts.vars.push((target.clone(), cname));
+                }
+            }
+        } else if self.kind(rhs) == "call" {
+            if let Some(callee) = self.children(rhs).first().copied().and_then(|c| self.leaf_name(c)) {
+                if callee.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+                    self.facts.vars.push((target.clone(), callee));
+                }
+            }
+        }
+        let val = self.form(rhs);
+        self.lexer_event(b'a', line, &[target], &val, false);
+        true
+    }
+
     /// `new T { Name = value, ... }`: the one-pass reader writes one `a` event for
     /// the initialiser, on its first member's line, targeting that member. The
     /// other members are folded into its value as names, so a later member is
@@ -4958,42 +5004,8 @@ impl<'a> Walker<'a> {
             }
             "expression_statement" if self.facts.tag == "GROOVY" => {
                 if let Some(assign) = self.child_of_kind(id, "assignment") {
-                    let line = self.line(assign);
-                    let children = self.children(assign);
-                    if let Some(eq_pos) = children.iter().position(|&c| self.kind(c) == "=") {
-                        let lhs = children[..eq_pos].iter().copied().find(|&c| !self.is_layout(c));
-                        let rhs = children[eq_pos + 1..].iter().copied().find(|&c| !self.is_layout(c));
-                        if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
-                            let target = self.text_string(lhs);
-                            let ctor = if self.kind(rhs) == "constructor_call" {
-                                Some(rhs)
-                            } else if self.kind(rhs) == "call" {
-                                self.children(rhs).first().copied().filter(|&c| self.kind(c) == "constructor_call")
-                            } else {
-                                None
-                            };
-                            if let Some(ctor) = ctor {
-                                if let Some(t) = self.children(ctor).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "new") {
-                                    let cname = if self.kind(t) == "call" {
-                                        self.children(t).first().copied().and_then(|c| self.leaf_name(c))
-                                    } else {
-                                        self.leaf_name(t)
-                                    };
-                                    if let Some(cname) = cname {
-                                        self.facts.vars.push((target.clone(), cname));
-                                    }
-                                }
-                            } else if self.kind(rhs) == "call" {
-                                if let Some(callee) = self.children(rhs).first().copied().and_then(|c| self.leaf_name(c)) {
-                                    if callee.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
-                                        self.facts.vars.push((target.clone(), callee));
-                                    }
-                                }
-                            }
-                            let val = self.form(rhs);
-                            self.lexer_event(b'a', line, &[target], &val, false);
-                            return;
-                        }
+                    if self.groovy_assignment(assign) {
+                        return;
                     }
                 }
                 self.expression_statement(id);
@@ -5003,6 +5015,33 @@ impl<'a> Walker<'a> {
                 let val = self.form(id);
                 if !val.is_empty() && val != "0" {
                     self.lexer_event(b'x', self.line(id), &[], &val, false);
+                }
+            }
+            // Groovy's `println x.y()`, `includeBuild(x)`: a command is a call
+            // without parentheses, and the one-pass reader records the calls
+            // of its arguments (`x.y`), not the command name. Nothing formed
+            // them here, so every such call was a fallback.
+            "command_statement" if self.facts.tag == "GROOVY" => {
+                let mut stack: Vec<u32> = self.children(id);
+                stack.reverse();
+                while let Some(child) = stack.pop() {
+                    match self.kind(child) {
+                        "call" => {
+                            let _ = self.form(child);
+                            continue;
+                        }
+                        // `CacheBuilder cacheBuilder = Mock()`: the argument is
+                        // an assignment the one-pass reader binds as a var.
+                        "assignment" => {
+                            let _ = self.groovy_assignment(child);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let kids = self.children(child);
+                    for kid in kids.into_iter().rev() {
+                        stack.push(kid);
+                    }
                 }
             }
             "when_statement" | "elif_clause" | "of_clause" if self.facts.tag == "NIM" => {
