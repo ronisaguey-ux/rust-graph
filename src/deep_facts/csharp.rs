@@ -630,6 +630,11 @@ impl<'a> Walker<'a> {
                         toks.push(k_out);
                     }
                     let mut kc = kf;
+                    // The type arguments of a generic call name are names the
+                    // one-pass reader keeps inside the call
+                    // (`Unsafe.NullRef<T>()` is wanted as `n:T`), so they are
+                    // read here and put in the argument list below.
+                    let mut generic_names: Vec<String> = Vec::new();
                     if kc < cb.len() && cb[kc] == b'<' {
                         let mut d = 1i32;
                         let mut g = kc + 1;
@@ -640,6 +645,12 @@ impl<'a> Walker<'a> {
                             g += 1;
                         }
                         if d == 0 {
+                            for part in code[kc + 1..g - 1].split(',') {
+                                let raw = part.trim();
+                                if !raw.is_empty() {
+                                    generic_names.push(raw.replace("?.", ".").replace('@', "").replace("this.", "self."));
+                                }
+                            }
                             kc = g;
                             while kc < cb.len() && (cb[kc] == b' ' || cb[kc] == b'\t') { kc += 1; }
                         }
@@ -658,7 +669,15 @@ impl<'a> Walker<'a> {
                         // guard's scoped pool asks of a merge
                         // (MemoryExtensions.Trim.cs wanted `n:memory.Span` and
                         // the placeholder carried none of it).
-                        let mut args: Vec<String> = Vec::new();
+                        let mut args: Vec<String> = generic_names
+                            .iter()
+                            .map(|name| {
+                                let mut n = r#"["n","#.to_string();
+                                push_string(&mut n, name);
+                                n.push(']');
+                                n
+                            })
+                            .collect();
                         let mut item: Vec<String> = Vec::new();
                         let mut depth = 0i32;
                         let mut a = kc;
