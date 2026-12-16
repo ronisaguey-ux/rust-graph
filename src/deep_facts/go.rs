@@ -187,6 +187,40 @@ impl<'a> Walker<'a> {
                     body = rest.to_vec();
                     break;
                 }
+                // L2: L3: L4: fallthrough stays one statement: the lexer ends
+                // a statement at a line break or a brace, not at a label's
+                // colon, so a simple statement on the label's line is part of
+                // the same value (stmt0.go).
+                let merged = match body[..] {
+                    [one]
+                        if self.line(one) == line
+                            && !matches!(
+                                self.kind(one),
+                                "block"
+                                    | "if_statement"
+                                    | "for_statement"
+                                    | "switch_statement"
+                                    | "select_statement"
+                                    | "expression_switch_statement"
+                                    | "type_switch_statement"
+                                    | "labeled_statement"
+                                    | "function_declaration"
+                                    | "method_declaration"
+                                    | "var_declaration"
+                                    | "const_declaration"
+                                    | "type_declaration"
+                            ) =>
+                    {
+                        let value = self.decl_value(one);
+                        if !value.is_empty() {
+                            labels.push(value);
+                            Some(one)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
                 let value = match labels.len() {
                     0 => String::new(),
                     1 => labels.pop().unwrap_or_default(),
@@ -196,6 +230,9 @@ impl<'a> Walker<'a> {
                     self.lexer_event(b'x', line, &[], &value, false);
                 }
                 for child in body {
+                    if Some(child) == merged {
+                        continue;
+                    }
                     if !self.go_statement(child) {
                         self.go_expression_statement(child);
                     }
@@ -2300,6 +2337,20 @@ impl<'a> Walker<'a> {
             "selector_expression" | "field_access" if self.go_chain_has_call(id) => {
                 let path = self.go_call_tail(id);
                 (!path.is_empty()).then_some(path)
+            }
+            // S {}.x = 0: the one-pass lexer reads the brace after a name as a
+            // block in a statement, so the member after it is the whole target
+            // and it is written with its dot (.x). The CST names the literal's
+            // type instead (S.x, or x when the literal has no name), which no
+            // lexer record pairs with (stmt0.go).
+            "selector_expression" | "field_access"
+                if self
+                    .children(id)
+                    .first()
+                    .is_some_and(|&base| self.decl_path_seg(base, true).is_empty()) =>
+            {
+                let path = self.decl_path(id);
+                (!path.is_empty()).then_some(format!(".{path}"))
             }
             "identifier" | "field_identifier" | "this" | "selector_expression" | "field_access" => {
                 let path = self.decl_path(id);
