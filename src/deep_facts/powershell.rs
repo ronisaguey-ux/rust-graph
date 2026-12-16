@@ -98,21 +98,24 @@ impl<'a> Walker<'a> {
             }
         }
 
-        let mut sym_meta: Vec<(usize, u32, u8)> = self
+        let mut sym_meta: Vec<(usize, u32, u32, u8)> = self
             .facts
             .symbols
             .iter()
             .enumerate()
             .skip(1)
-            .map(|(i, s)| (i, s.line, s.kind))
+            .map(|(i, s)| (i, s.line, s.end_line.max(s.line), s.kind))
             .collect();
-        sym_meta.sort_by_key(|&(_, sl, _)| sl);
+        sym_meta.sort_by_key(|&(_, sl, _, _)| sl);
 
         let enclosing_syms = |line: u32| -> Vec<usize> {
             let mut out: Vec<usize> = vec![0];
             let mut fns: Vec<usize> = Vec::new();
-            for &(si, sl, sk) in &sym_meta {
-                if sl <= line && sk == 1 {
+            // A function encloses a line only inside its span: the nested
+            // functions that start earlier but end before the line used to be
+            // taken for its enclosing ones, and the row went to them.
+            for &(si, sl, el, sk) in &sym_meta {
+                if sl <= line && line <= el && sk == 1 {
                     fns.push(si);
                 }
             }
@@ -664,9 +667,12 @@ impl<'a> Walker<'a> {
             if tr.starts_with('$') {
                 if let Some((lhs_r, _)) = tr.split_once(" = ") {
                     if lhs_r.contains(',') {
+                        // `$null` (and `$_`) in a destructuring list is a
+                        // discard, not a binder: the one-pass lexer does not
+                        // name it as a target, so neither does the row.
                         let targets: Vec<String> = lhs_r.split(',')
                             .map(|s| s.trim().trim_start_matches('$').to_ascii_lowercase())
-                            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                            .filter(|s| !s.is_empty() && s != "null" && s != "_" && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                             .collect();
                         if targets.len() >= 2 && targets.len() <= 6 {
                             // The row belongs to the symbol the line is in, not
