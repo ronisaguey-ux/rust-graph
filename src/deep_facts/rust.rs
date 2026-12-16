@@ -2699,7 +2699,14 @@ impl<'a> Walker<'a> {
                                                 sym.calls.push(Call { path: call_path.clone(), line: lno });
                                                 sym.calls.len() - 1
                                             });
-                                            let ev = format!("[\"x\",{lno},[\"c\",{cidx},[\"n\",\"{recv}\"],[[\"m\",[{}]]]]]", arg_parts.join(","));
+                                            // `recv` is source text, not a name the grammar
+                                            // vouched for (`x == "a" || y` before the dot of a
+                                            // call on a later line): it goes through the JSON
+                                            // string writer, never into the event raw.
+                                            let mut recv_atom = String::from("[\"n\",");
+                                            push_string(&mut recv_atom, &recv);
+                                            recv_atom.push(']');
+                                            let ev = format!("[\"x\",{lno},[\"c\",{cidx},{recv_atom},[[\"m\",[{}]]]]]", arg_parts.join(","));
                                             if !sym.events.is_empty() { sym.events.push(','); }
                                             sym.events.push_str(&ev);
                                         }

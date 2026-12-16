@@ -276,6 +276,132 @@ impl S {
 }
 "#;
 
+// A multi-line tail expression `x == "a" || y.z("b") || y.z("c")` once wrote
+// the text before the call's dot as a name atom raw: `["n","x == "a" || y"]`
+// made the graph JSON unparseable. The atom is escaped now; this is the check.
+const MULTILINE_TAIL: &str = "fn f() -> bool {\n    x == \"a\" || y.z(\"b\") || y.z(\"c\")\n}\n";
+
+#[test]
+fn rust_a_multiline_tail_expression_keeps_its_events_json() {
+    // The validator itself rejects the atom the bug wrote.
+    assert!(!is_json(r#"["n","x == "a" || y"]"#), "the unescaped atom must not pass");
+    let facts = extract(MULTILINE_TAIL, Lang::Rust);
+    for symbol in &facts.symbols {
+        let fragment = format!("[{}]", symbol.events);
+        assert!(is_json(&fragment), "{}: events are not JSON: {}", symbol.key, symbol.events);
+    }
+}
+
+/// The crate has no JSON parser, so the test carries the smallest one that can
+/// say "this fragment is not JSON": arrays, objects, strings with escapes,
+/// numbers, true/false/null.
+fn is_json(text: &str) -> bool {
+    fn skip(bytes: &[u8], at: &mut usize) {
+        while bytes.get(*at).is_some_and(|byte| byte.is_ascii_whitespace()) {
+            *at += 1;
+        }
+    }
+    fn string(bytes: &[u8], at: &mut usize) -> bool {
+        if bytes.get(*at) != Some(&b'"') {
+            return false;
+        }
+        *at += 1;
+        while let Some(&byte) = bytes.get(*at) {
+            match byte {
+                b'"' => {
+                    *at += 1;
+                    return true;
+                }
+                b'\\' => *at += 2,
+                byte if byte < 0x20 => return false,
+                _ => *at += 1,
+            }
+        }
+        false
+    }
+    fn value(bytes: &[u8], at: &mut usize) -> bool {
+        skip(bytes, at);
+        match bytes.get(*at) {
+            Some(b'"') => string(bytes, at),
+            Some(b'[') => {
+                *at += 1;
+                skip(bytes, at);
+                if bytes.get(*at) == Some(&b']') {
+                    *at += 1;
+                    return true;
+                }
+                loop {
+                    if !value(bytes, at) {
+                        return false;
+                    }
+                    skip(bytes, at);
+                    match bytes.get(*at) {
+                        Some(b',') => *at += 1,
+                        Some(b']') => {
+                            *at += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b'{') => {
+                *at += 1;
+                skip(bytes, at);
+                if bytes.get(*at) == Some(&b'}') {
+                    *at += 1;
+                    return true;
+                }
+                loop {
+                    if !string(bytes, at) {
+                        return false;
+                    }
+                    skip(bytes, at);
+                    if bytes.get(*at) != Some(&b':') {
+                        return false;
+                    }
+                    *at += 1;
+                    if !value(bytes, at) {
+                        return false;
+                    }
+                    skip(bytes, at);
+                    match bytes.get(*at) {
+                        Some(b',') => *at += 1,
+                        Some(b'}') => {
+                            *at += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(byte) if *byte == b'-' || byte.is_ascii_digit() => {
+                while bytes.get(*at).is_some_and(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')) {
+                    *at += 1;
+                }
+                true
+            }
+            Some(_) => {
+                for word in ["true", "false", "null"] {
+                    if bytes[*at..].starts_with(word.as_bytes()) {
+                        *at += word.len();
+                        return true;
+                    }
+                }
+                false
+            }
+            None => false,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    if !value(bytes, &mut at) {
+        return false;
+    }
+    skip(bytes, &mut at);
+    at == bytes.len()
+}
+
 #[test]
 fn rust_a_weak_keyword_names_its_function() {
     let facts = extract(WEAK_KEYWORD_NAMES, Lang::Rust);
