@@ -167,7 +167,17 @@ impl<'a> Walker<'a> {
                             let mut depth = 0i32;
                             let mut k = kf;
                             let mut quote: Option<u8> = None;
-                            let mut names: Vec<&str> = Vec::new();
+                            // The lexer writes a string or number argument as the
+                            // constant `0` and keeps the names around it in order:
+                            // `format('%s', x)` is `[0,n:x]`, not `[n:x]`. Dropping
+                            // the constants lost every call whose arguments mix
+                            // literals and names.
+                            let mut parts: Vec<String> = Vec::new();
+                            let push_zero = |parts: &mut Vec<String>| {
+                                if parts.last().map(String::as_str) != Some("0") {
+                                    parts.push("0".to_string());
+                                }
+                            };
                             while k < cb.len() {
                                 let b = cb[k];
                                 if let Some(q) = quote {
@@ -177,34 +187,38 @@ impl<'a> Walker<'a> {
                                     continue;
                                 }
                                 match b {
-                                    b'\'' | b'"' => quote = Some(b),
+                                    b'\'' | b'"' => { quote = Some(b); push_zero(&mut parts); }
                                     b'(' | b'[' | b'{' => depth += 1,
                                     b')' | b']' | b'}' => {
                                         depth -= 1;
                                         if depth == 0 { break; }
+                                    }
+                                    _ if depth > 0 && b.is_ascii_digit() => {
+                                        k += 1;
+                                        while k < cb.len() && (cb[k].is_ascii_alphanumeric() || cb[k] == b'.') { k += 1; }
+                                        push_zero(&mut parts);
+                                        continue;
                                     }
                                     _ if depth > 0 && is_id_start(b) => {
                                         let s2 = k;
                                         k += 1;
                                         while k < cb.len() && (is_id_cont(cb[k]) || (cb[k] == b'.' && k + 1 < cb.len() && is_id_start(cb[k + 1]))) { k += 1; }
                                         let n2 = &code[s2..k];
-                                        if !names.contains(&n2) { names.push(n2); }
+                                        let mut rendered = String::from(r#"["n","#);
+                                        push_string(&mut rendered, n2);
+                                        rendered.push(']');
+                                        if !parts.contains(&rendered) { parts.push(rendered); }
                                         continue;
                                     }
                                     _ => {}
                                 }
                                 k += 1;
                             }
-                            if names.is_empty() {
+                            if parts.is_empty() {
                                 if kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]".to_string() } else { "[0]".to_string() }
                             } else {
                                 let mut out = String::from("[");
-                                for (ni, n2) in names.iter().enumerate() {
-                                    if ni > 0 { out.push(','); }
-                                    out.push_str(r#"["n","#);
-                                    push_string(&mut out, n2);
-                                    out.push(']');
-                                }
+                                out.push_str(&parts.join(","));
                                 out.push(']');
                                 out
                             }
