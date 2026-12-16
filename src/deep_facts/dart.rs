@@ -889,7 +889,8 @@ impl<'a> Walker<'a> {
                 }
             }
             if let Some(ep) = eq_pos {
-                let lhs_part = code[..ep].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~')).trim_end();
+                // `a[j] = ...` binds `a`: the index is read, the base is the target.
+                let lhs_part = dart_assignment_base(code[..ep].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~')).trim_end());
                 let lb = lhs_part.as_bytes();
                 let mut li = lb.len();
                 while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') {
@@ -897,7 +898,7 @@ impl<'a> Walker<'a> {
                 }
                 let lhs_nm = lhs_part[li..].trim_matches('.');
                 if !lhs_nm.is_empty() && is_id_start(lhs_nm.as_bytes()[0]) {
-                    let mut cand_targets: Vec<Vec<String>> = vec![vec![lhs_nm.to_string()]];
+                    let mut cand_targets: Vec<Vec<String>> = vec![vec![lhs_nm.replace("this.", "self.")]];
                     // a006_dart: lexer treats `$` as a separator in Dart identifiers (e.g. `_$foo` -> `foo`)
                     if let Some((_, after_dollar)) = lhs_nm.rsplit_once('$') {
                         if !after_dollar.is_empty() && is_id_start(after_dollar.as_bytes()[0]) {
@@ -1638,4 +1639,30 @@ fn dart_paren_delta(line: &str) -> i32 {
         at += 1;
     }
     depth
+}
+
+/// The base name of an assignment target: \`a[j][k]\` binds \`a\`, so the index
+/// groups are stripped before the name is read.
+fn dart_assignment_base(lhs: &str) -> &str {
+    let mut end = lhs.len();
+    loop {
+        let bytes = lhs[..end].as_bytes();
+        if bytes.last() != Some(&b']') { break; }
+        let mut depth = 0i32;
+        let mut open = None;
+        for i in (0..bytes.len()).rev() {
+            match bytes[i] {
+                b']' => depth += 1,
+                b'[' => {
+                    depth -= 1;
+                    if depth == 0 { open = Some(i); break; }
+                }
+                _ => {}
+            }
+        }
+        let Some(i) = open else { break };
+        end = i;
+        while end > 0 && matches!(lhs.as_bytes()[end - 1], b' ' | b'\t') { end -= 1; }
+    }
+    &lhs[..end]
 }
