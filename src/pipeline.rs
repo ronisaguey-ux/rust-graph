@@ -4020,7 +4020,18 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
         let nameless_scope = matches!(tag, "HS" | "TCL")
             && scoped.iter().all(|atom| !atom.starts_with("n:") && !atom.starts_with("k:"));
         if !scoped.is_empty() && !nameless_scope {
-            found = scoped;
+            // PowerShell right-nests a command and its arguments into one
+            // lexer call, so a `param(...)` block is one call spanning many
+            // CST statements, and the CST files each statement's names as
+            // siblings of its calls rather than inside them. When the whole
+            // statement pool holds every name the call wants, it answers
+            // the same question the scoped pool answers; keep it. Every
+            // other language keeps the scoped pool.
+            let ps_statement_covers = tag == "PS1"
+                && wanted.iter().all(|want| want == "call" || want == "0" || found.iter().any(|atom| atom == want));
+            if !ps_statement_covers {
+                found = scoped;
+            }
         }
     }
     let mut missing: Vec<&String> = Vec::new();
