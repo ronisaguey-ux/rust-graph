@@ -199,7 +199,7 @@ rust_graph_deep::grammar! { PYTHON {
         | _compound_statement
         | _simple_statements,
 
-    _simple_statements: _simple_statement [";" (_simple_statement %? ";")] NEWLINE,
+    _simple_statements: _simple_statement [";" (_simple_statement %? ";")] string* NEWLINE,
     _suite: _simple_statements | NEWLINE block,
     block: INDENT _statement* DEDENT,
 
