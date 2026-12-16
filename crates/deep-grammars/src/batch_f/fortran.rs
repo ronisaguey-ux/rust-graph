@@ -3,11 +3,11 @@
 //! A fixed-form line is five fields: columns 1-5 are a statement label,
 //! column 6 is the continuation mark, columns 7-72 are the statement, and
 //! anything after column 72 is a comment to the interpreter. This lexer
-//! consumes columns 1-6 at every line start: column 1 holding `C`, `c`, `*` or
-//! `!` makes the line a comment, a non-blank non-zero column 6 makes the line a
-//! continuation of the statement before it (so no `NEWLINE` is produced), and
-//! otherwise the prefix is skipped and a `NEWLINE` token ends the previous
-//! statement.
+//! consumes columns 1-6 at every line start: column 1 holding `C`, `c`, `*`,
+//! `!` or `#` (a preprocessor directive) makes the line a comment, a non-blank
+//! non-zero column 6 makes the line a continuation of the statement before it
+//! (so no `NEWLINE` is produced), and otherwise the prefix is skipped and a
+//! `NEWLINE` token ends the previous statement.
 //!
 //! Keywords are matched after folding to upper case; Fortran itself is
 //! case-insensitive and the tree keeps the tokens as written.
@@ -125,6 +125,13 @@ rust_graph_deep::grammar! { FORTRAN {
         KW_DEALLOCATE = "deallocate",
         KW_TRUE = ".true.",
         KW_FALSE = ".false.",
+        ENDIF = "endif",
+        ENDDO = "enddo",
+        KW_DATA = "data",
+        KW_PROCEDURE = "procedure",
+        KW_PURE = "pure",
+        KW_RECURSIVE = "recursive",
+        KW_ELEMENTAL = "elemental",
     }
 
     program: _item*,
@@ -137,7 +144,9 @@ rust_graph_deep::grammar! { FORTRAN {
     _statement: _statement_kind [NEWLINE] | end_statement [NEWLINE],
     /// The items of a `then`/`else`/`do` body: an `END` there closes the block,
     /// so it is not one of them.
-    _body_item: NEWLINE | _body_statement,
+    /// `ENDDO` closes a loop without owning it: a bare end token is a body
+    /// item so a loop nested in a block cannot leave it to the block's end.
+    _body_item: NEWLINE | "enddo" | _body_statement,
     _body_statement: _statement_kind [NEWLINE],
 
     _statement_kind:
@@ -155,18 +164,39 @@ rust_graph_deep::grammar! { FORTRAN {
         | return_statement
         | stop_statement
         | continue_statement
+        | cycle_statement
+        | exit_statement
         | external_statement
         | intrinsic_statement
         | parameter_statement
         | go_statement
         | contains_statement
+        | data_statement
+        | save_statement
         | assignment_statement,
 
     program_statement: "program" _name,
     module_statement: "module" _name,
-    subroutine_statement: "subroutine" _name [parameter_list],
-    function_statement: "function" _name [parameter_list] ["result" paren_name],
-    end_statement: "end" [end_kind],
+    /// `PURE`, `RECURSIVE` and `ELEMENTAL` prefix a procedure statement.
+    /// One prefix: a run of them is what the next token could not tell from a
+    /// second `_prefix` in the alternative beside it.
+    _prefix: ("pure" | "recursive" | "elemental")?,
+    subroutine_statement: _prefix "subroutine" _name [parameter_list],
+    /// A function may carry a type before `FUNCTION`: `DOUBLE PRECISION
+    /// FUNCTION ZLANSP( ... )` defines a double precision function, and the
+    /// type is part of the definition, not a declaration in front of it. The
+    /// type here is the bare one: `INTEGER(KIND=4)` or `REAL*8` before
+    /// `FUNCTION` is indistinguishable from a declaration for three tokens,
+    /// and the declaration form is the one the corpus writes.
+    function_statement:
+        _prefix "function" _name [parameter_list] ["result" paren_name]
+        | _prefix function_type "function" _name [parameter_list] ["result" paren_name],
+    function_type:
+        "integer" | "real" | "character" | "logical" | "complex" | "double" "precision",
+    /// `END`, `END IF`, `ENDIF`, `END SUBROUTINE NAME`: the kind and the
+    /// name after it are optional and the single-word forms are their own
+    /// tokens.
+    end_statement: "end" [end_kind] [_name] | "endif" | "enddo",
     end_kind:
         "program" | "module" | "subroutine" | "function" | "do" | "if" | "select" | "type" | "while",
 
@@ -181,7 +211,9 @@ rust_graph_deep::grammar! { FORTRAN {
         ("integer" | "real" | "character" | "logical" | "complex")
             [type_length] [paren_expression]
         | "double" "precision" [type_length]
-        | "type" paren_name,
+        | "type" paren_name
+        // `PROCEDURE(NAME) :: P`: a procedure pointer or dummy procedure.
+        | "procedure" paren_name,
     /// `COMPLEX*16`, `REAL*8`, `CHARACTER*(*)`: the byte length after the type.
     type_length: "*" (NUMBER | paren_expression),
     attribute:
@@ -212,8 +244,10 @@ rust_graph_deep::grammar! { FORTRAN {
     /// After the condition: a block `THEN ... END IF`, or the one-line form
     /// (`IF (x) RETURN`) that has no `THEN` and no `END IF` of its own.
     if_rest:
-        "then" NEWLINE _body_item* else_clause* "end" "if"
+        "then" NEWLINE _body_item* else_clause* _if_end
         | _statement_kind [NEWLINE],
+    /// `END IF` and the one-word `ENDIF` close the same block.
+    _if_end: "end" "if" | "endif",
     /// `ELSE`, `ELSE IF (...)` and `ELSEIF (...)`: all three continue the same
     /// `END IF`, so each is one clause of the open if, not a nested if.
     else_clause: ("else" [if_then] | "elseif" paren_expression "then") NEWLINE _body_item*,
@@ -222,12 +256,19 @@ rust_graph_deep::grammar! { FORTRAN {
     /// A labeled loop (`DO 10 I = 1, N`) ends at its label's `CONTINUE`, not at
     /// `END DO`, so the terminator is optional: the body stops at the first
     /// `END` that is not `END DO` and the enclosing statement resumes there.
+    /// Only `END DO` here, and no choice: an optional rule is entered on a
+    /// guard that reads one token of a choice but the whole of a sequence, and
+    /// `END` alone would then commit to a missing `DO` instead of declining.
     end_do: "end" "do",
-    do_header: [NUMBER] _name "=" _expression "," _expression ["," _expression] | "while" paren_expression,
+    /// The label of a labeled loop may be followed by a comma (`DO 40, J = 1, N`).
+    do_header: [NUMBER [","]] _name "=" _expression "," _expression ["," _expression] | "while" paren_expression,
 
     return_statement: "return",
     stop_statement: "stop",
     continue_statement: "continue",
+    cycle_statement: "cycle" [_loop_name],
+    exit_statement: "exit" [_loop_name],
+    _loop_name: _name,
     /// `EXTERNAL`/`INTRINSIC` name procedures the linker resolves; they are
     /// specification statements with no type spec in front of them.
     external_statement: "external" _name ("," _name)*,
@@ -247,6 +288,21 @@ rust_graph_deep::grammar! { FORTRAN {
     label_group: "(" label_ref ("," label_ref)* ")",
     label_ref: NUMBER | _name,
     contains_statement: "contains",
+    /// `DATA nlist / clist / [[,] nlist / clist /]...`: names (with implied-do
+    /// lists) and constant values between slashes. The slash is the delimiter,
+    /// and neither list may eat it.
+    data_statement: "data" _data_group (","? _data_group)*,
+    _data_group: _data_names "/" _data_values "/",
+    _data_names: _data_target ("," _data_target)*,
+    _data_target: _name [paren_expression] | paren_expression,
+    _data_values: _data_value ("," _data_value)*,
+    /// A value is a constant, not an expression: a sign, an optional repeat
+    /// count, and no slash that the closing delimiter could be mistaken for.
+    _data_value: [MINUS | PLUS] _data_atom ["*" _data_atom],
+    _data_atom: NUMBER | STRING | ".true." | ".false." | parenthesized_expression,
+    save_statement: "save" [_save_list],
+    _save_list: _save_item ("," _save_item)*,
+    _save_item: "/" _name "/" | _name,
 
     assignment_statement: _expression,
 
@@ -280,9 +336,10 @@ rust_graph_deep::grammar! { FORTRAN {
         | "*"
         | parenthesized_expression,
 
-    /// `RESULT` is a keyword only in `function f(...) result(r)`; a program is
-    /// free to call a variable `result`.
-    _name: IDENT | "result",
+    /// `RESULT` is a keyword only in `function f(...) result(r)`, `SELECT` only
+    /// in a `select case`, and `IN` only in `intent(in)`: a program is free to
+    /// call a variable any of them, and the corpus does.
+    _name: IDENT | "result" | "select" | "in",
     /// A parenthesised list: `A( LDA, M )` is one dimension list, and an
     /// attribute like `DIMENSION(3,3)` or a type like `INTEGER(KIND=4)` reads
     /// the same way.
@@ -299,13 +356,19 @@ fn at_line_start(c: &Cursor) -> bool {
 }
 
 /// Column 1 of a line: `C`, `c`, `*` or `!` makes it a comment line.
+/// `#` is a preprocessor directive, which is not Fortran either: it is a
+/// whole line and is kept as a comment.
 fn comment_line(c: &Cursor) -> bool {
-    matches!(c.peek(), b'c' | b'C' | b'*' | b'!')
+    matches!(c.peek(), b'c' | b'C' | b'*' | b'!' | b'#')
 }
 
 pub fn lex_fortran(c: &mut Cursor) -> Kind {
     if at_line_start(c) {
-        return line_prefix(c);
+        // `None` is a free-form line: it has no fixed-form prefix, so its code
+        // starts where it likes and the ordinary steps read it from column 1.
+        if let Some(kind) = line_prefix(c) {
+            return kind;
+        }
     }
     let byte = c.peek();
     match byte {
@@ -379,17 +442,46 @@ pub fn lex_fortran(c: &mut Cursor) -> Kind {
         b'+' => { c.bump(); PLUS }
         b'-' => { c.bump(); MINUS }
         b'%' => { c.bump(); PERCENT }
-        b'&' => { c.bump(); AMP }
+        b'&' => {
+            // In free form `&` continues a line: leading or trailing, it is
+            // not a token. Between two operands it stays one.
+            let continuation = only_blanks_before(c) || only_blanks_after(c);
+            c.bump();
+            if continuation { WHITESPACE } else { AMP }
+        }
         _ => UNKNOWN,
     }
 }
 
 /// The fixed-form prefix at a line start: a comment, a continuation, or a
 /// `NEWLINE` for the statement the previous line held.
-fn line_prefix(c: &mut Cursor) -> Kind {
+fn line_prefix(c: &mut Cursor) -> Option<Kind> {
     if comment_line(c) {
         c.eat_while(|byte| byte != b'\n');
-        return COMMENT;
+        return Some(COMMENT);
+    }
+    // A free-form line continues the one before when that line ended with `&`:
+    // the indentation, and an optional leading `&`, are whitespace rather than
+    // a prefix.
+    if previous_line_continues(c) {
+        let mut width = 0;
+        while matches!(c.peek_at(width), b' ' | b'\t') {
+            width += 1;
+        }
+        if c.peek_at(width) == b'&' {
+            width += 1;
+        }
+        if width > 0 {
+            c.bump_n(width);
+            return Some(WHITESPACE);
+        }
+    }
+    // Columns 1-5 are the label field: digits and blanks. A letter there is
+    // free-form code in column 1, which has no prefix to skip.
+    for column in 0..5 {
+        if !matches!(c.peek_at(column), b' ' | b'0'..=b'9') {
+            return None;
+        }
     }
     // Columns 1-6, stopping at a line that ends inside the prefix.
     let mut column = 0;
@@ -401,7 +493,7 @@ fn line_prefix(c: &mut Cursor) -> Kind {
             b'\n' | b'\r' => {
                 c.bump();
                 c.eat(b'\n');
-                return NEWLINE;
+                return Some(NEWLINE);
             }
             byte => {
                 if column == 5 {
@@ -414,10 +506,60 @@ fn line_prefix(c: &mut Cursor) -> Kind {
     }
     if continuation {
         // The statement goes on: no `NEWLINE` and the prefix is whitespace.
-        WHITESPACE
+        Some(WHITESPACE)
     } else {
-        NEWLINE
+        Some(NEWLINE)
     }
+}
+
+/// True when the line before the cursor ends with `&`, the free-form
+/// continuation mark. A comment line ending in `&` is prose, not a
+/// continuation.
+fn previous_line_continues(c: &Cursor) -> bool {
+    let mut back = 1;
+    if c.behind(back) == b'\r' {
+        back += 1;
+    }
+    if c.behind(back) != b'\n' {
+        return false;
+    }
+    // Walk back to the line before this one: its first byte is one past the
+    // newline that opened it.
+    let mut at = back + 1;
+    while !matches!(c.behind(at), b'\n' | 0) {
+        at += 1;
+    }
+    if matches!(c.behind(at - 1), b'c' | b'C' | b'*' | b'!' | b'#') {
+        return false;
+    }
+    let mut end = back + 1;
+    while matches!(c.behind(end), b' ' | b'\t') {
+        end += 1;
+    }
+    c.behind(end) == b'&'
+}
+
+/// True when only blanks separate the cursor from the start of its line.
+fn only_blanks_before(c: &Cursor) -> bool {
+    let mut back = 1;
+    loop {
+        match c.behind(back) {
+            b' ' | b'\t' => back += 1,
+            b'\n' => return true,
+            0 if back > c.pos() => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// True when only blanks (or a comment) follow the cursor on its line.
+fn only_blanks_after(c: &Cursor) -> bool {
+    let rest = c.rest();
+    let mut at = 1;
+    while matches!(rest.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    matches!(rest.get(at), None | Some(b'\n' | b'\r' | b'!'))
 }
 
 /// `.and.`, `.true.` and the rest: a dot, letters, a dot.
@@ -499,6 +641,13 @@ fn keyword(text: &[u8]) -> Kind {
         b"EXIT" => KW_EXIT,
         b"ALLOCATE" => KW_ALLOCATE,
         b"DEALLOCATE" => KW_DEALLOCATE,
+        b"ENDIF" => ENDIF,
+        b"ENDDO" => ENDDO,
+        b"DATA" => KW_DATA,
+        b"PROCEDURE" => KW_PROCEDURE,
+        b"PURE" => KW_PURE,
+        b"RECURSIVE" => KW_RECURSIVE,
+        b"ELEMENTAL" => KW_ELEMENTAL,
         _ => IDENT,
     }
 }
@@ -646,8 +795,9 @@ mod tests {
                 "assignment_statement",
                 "do_statement",
                 "io_statement",
+                // `END PROGRAM COUNTER`: the name is part of the end statement
+                // now, not a bare expression after it.
                 "end_statement",
-                "assignment_statement",
             ],
         ),
         (
@@ -658,8 +808,8 @@ mod tests {
                 "declaration",
                 "assignment_statement",
                 "do_statement",
+                // `END PROGRAM ...`: its name no longer leaks as a statement.
                 "end_statement",
-                "assignment_statement",
             ],
         ),
     ];
@@ -708,6 +858,40 @@ mod tests {
         let result = harness::parse(&FORTRAN, src);
         assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src));
         assert_eq!(result.top, ["program_statement", "if_statement", "end_statement"]);
+    }
+
+    #[test]
+    fn a_word_end_closes_the_block() {
+        // `ENDIF` and `ENDDO` are the same block ends as `END IF` and `END DO`.
+        let src = b"      PROGRAM P\n      IF( X.GT.0 ) THEN\n         Y = 1\n      ENDIF\n      END\n";
+        let result = harness::parse(&FORTRAN, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src));
+        assert_eq!(result.top, ["program_statement", "if_statement", "end_statement"]);
+        let src = b"      PROGRAM P\n      DO I = 1, 3\n         J = I\n      ENDDO\n      END\n";
+        let result = harness::parse(&FORTRAN, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src));
+        assert_eq!(result.top, ["program_statement", "do_statement", "end_statement"]);
+    }
+
+    #[test]
+    fn a_typed_function_is_a_function_statement() {
+        // `DOUBLE PRECISION FUNCTION` defines a function; it is not a
+        // declaration of something called `FUNCTION`.
+        let src = b"      PROGRAM P\n      DOUBLE PRECISION FUNCTION F( X )\n      DOUBLE PRECISION X\n      F = X\n      END\n      END\n";
+        let result = harness::parse(&FORTRAN, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src));
+        assert_eq!(
+            result.top,
+            ["program_statement", "function_statement", "declaration", "assignment_statement", "end_statement", "end_statement"]
+        );
+    }
+
+    #[test]
+    fn a_data_statement_reads_its_slashes() {
+        let src = b"      PROGRAM P\n      INTEGER A( 2 )\n      DATA A / 1, 2 /\n      END\n";
+        let result = harness::parse(&FORTRAN, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src));
+        assert_eq!(result.top, ["program_statement", "declaration", "data_statement", "end_statement"]);
     }
 
     #[test]
