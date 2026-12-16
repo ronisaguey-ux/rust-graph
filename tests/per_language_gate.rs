@@ -57,6 +57,7 @@ const LANGS: &[(&str, Lang)] = &[
     ("lua", Lang::Lua),
     ("perl", Lang::Perl),
     ("r", Lang::R),
+    ("ruby", Lang::Ruby),
     ("shell", Lang::Shell),
     ("solidity", Lang::Solidity),
     ("sql", Lang::Sql),
@@ -240,4 +241,24 @@ fn language_readers_do_not_reach_into_each_other() {
         "language readers reach into each other:\n{}",
         violations.join("\n")
     );
+}
+/// A pathologically nested expression is cut, not fatal.
+///
+/// The reader's recursion is bounded; before the bound a 500-deep
+/// parenthesized value overflowed an 8 MB stack and took the process with it
+/// (the ruby corpus segfaulted on one). The thread is given the stack the
+/// product's main thread has, so the test measures the bound rather than the
+/// harness's 2 MB default.
+#[test]
+fn a_deeply_nested_expression_is_bounded_not_fatal() {
+    let src = format!("$x = {}1{}\n", "(".repeat(500), ")".repeat(500));
+    let worker = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let cst = deep_integration::parse_file(src.as_bytes(), Lang::Ruby).expect("a tree");
+            let record = deep_facts::extract(src.as_bytes(), &cst, Lang::Ruby);
+            assert!(!record.symbols.is_empty());
+        })
+        .expect("a thread");
+    worker.join().expect("the reader must not overflow the stack");
 }
