@@ -114,6 +114,11 @@ rust_graph_deep::grammar! { SOLIDITY {
         KW_RECEIVE = "receive",
         KW_FALLBACK = "fallback",
         KW_UNCHECKED = "unchecked",
+        KW_ASSEMBLY = "assembly",
+        KW_LET = "let",
+        KW_SWITCH = "switch",
+        KW_TRY = "try",
+        KW_CATCH = "catch",
         INC = "++",
         DEC = "--",
         KW_TRUE = "true",
@@ -166,14 +171,15 @@ rust_graph_deep::grammar! { SOLIDITY {
     modifier_invocation: IDENT [call_arguments],
 
     parameter_list: "(" [(parameter %? ",")] ")",
-    parameter: type_expression ["indexed"] [storage_location] [IDENT],
+    parameter: state_type ["indexed"] [storage_location] [IDENT],
     storage_location: "memory" | "storage" | "calldata",
 
-    type_expression: ident_path [bracket_size] [type_expression_suffix],
+    type_expression: function_type | ident_path [type_expression_suffix] array_suffix*,
+    function_type: "function" parameter_list _function_type_attribute*,
+    _function_type_attribute: "internal" | "external" | "pure" | "view" | "payable" | returns_clause,
     state_type: mapping_type | type_expression,
-    bracket_size: "[" [NUMBER] "]",
-    type_expression_suffix: "payable" | empty_brackets,
-    empty_brackets: "[" "]",
+    type_expression_suffix: "payable",
+    array_suffix: "[" [_expression] "]",
     mapping_type: "mapping" mapping_body,
     mapping_body: "(" type_expression [IDENT] "=>" mapping_value [IDENT] ")",
     mapping_value: mapping_type | type_expression,
@@ -196,9 +202,40 @@ rust_graph_deep::grammar! { SOLIDITY {
     block: "{" _statement* "}",
     unchecked_block: "unchecked" block,
 
+    // Inline assembly is Yul, a different language with its own statements and
+    // no semicolons: a statement ends where its expression does. The subset
+    // here is what a contract's assembly blocks use; an unmodelled Yul shape
+    // still recovers inside the block.
+    assembly_statement: "assembly" [assembly_flags] yul_block,
+    assembly_flags: "(" STRING ")",
+    yul_block: "{" _yul_item* "}",
+    _yul_item:
+        yul_block
+        | yul_if
+        | yul_for
+        | yul_switch
+        | yul_function_definition
+        | yul_let
+        | yul_expression
+        | "break"
+        | "continue",
+    yul_if: "if" _expression yul_block,
+    yul_for: "for" yul_block _expression yul_block yul_block,
+    yul_switch: "switch" _expression (yul_case)* [yul_default],
+    yul_case: IDENT _expression yul_block,
+    yul_default: IDENT yul_block,
+    yul_function_definition: "function" IDENT yul_parameters ["->" (IDENT %? ",")] yul_block,
+    yul_parameters: "(" [(IDENT %? ",")] ")",
+    yul_let: "let" (IDENT %? ",") [":" "=" _expression],
+    yul_expression: _expression [yul_assignment_tail],
+    yul_assignment_tail: ("," yul_target)* ":" "=" _expression,
+    yul_target: IDENT ("." IDENT)*,
+
     _statement:
         block
         | unchecked_block
+        | assembly_statement
+        | try_statement
         | if_statement
         | for_statement
         | while_statement
@@ -207,20 +244,29 @@ rust_graph_deep::grammar! { SOLIDITY {
         | break_statement
         | continue_statement
         | emit_statement
-        | variable_declaration
+        | &(tuple_lhs "=") tuple_assignment
+        | &(local_type [storage_location] IDENT) variable_declaration
         | expression_statement,
 
+    try_statement: "try" _expression [returns_clause] block (catch_clause)+,
+    catch_clause: "catch" [catch_parameters] block,
+    catch_parameters: [IDENT] parameter_list,
     if_statement: "if" paren_expression _statement ["else" _statement],
     for_statement: "for" for_header _statement,
-    for_header: "(" [variable_declaration | expression_statement] ";" [_expression] ";" [_expression] ")",
+    for_header: "(" [for_init] ";" [_expression] ";" [_expression] ")",
+    for_init: &(local_type [storage_location] IDENT) variable_declaration | expression_statement,
     while_statement: "while" paren_expression _statement,
     do_statement: "do" _statement "while" paren_expression [";"],
     return_statement: "return" [_expression] ";",
     break_statement: "break" ";",
     continue_statement: "continue" ";",
     emit_statement: "emit" _expression ";",
+    tuple_assignment: tuple_lhs "=" _expression ";",
+    tuple_lhs: "(" [tuple_element] (tuple_rest)* ")",
+    tuple_rest: "," [tuple_element],
+    tuple_element: [local_type] [storage_location] [IDENT],
     variable_declaration: local_type [storage_location] IDENT ["=" _expression] ";",
-    local_type: mapping_type | IDENT,
+    local_type: mapping_type | type_expression,
 
     expression_statement: _expression ";",
     paren_expression: "(" [(argument %? ",")] ")",
@@ -248,7 +294,7 @@ rust_graph_deep::grammar! { SOLIDITY {
     named_arguments: "{" (named_argument %? ",") "}",
     named_argument: IDENT ":" argument,
     argument: _expression,
-    index_arguments: "[" [_expression] "]",
+    index_arguments: "[" [_expression] [":" [_expression]] "]",
     member_expression: "." IDENT,
 
     _primary:
@@ -392,6 +438,11 @@ fn keyword(text: &[u8]) -> Kind {
         b"receive" => KW_RECEIVE,
         b"fallback" => KW_FALLBACK,
         b"unchecked" => KW_UNCHECKED,
+        b"assembly" => KW_ASSEMBLY,
+        b"let" => KW_LET,
+        b"switch" => KW_SWITCH,
+        b"try" => KW_TRY,
+        b"catch" => KW_CATCH,
         b"true" => KW_TRUE,
         b"false" => KW_FALSE,
         _ => IDENT,
