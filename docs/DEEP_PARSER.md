@@ -150,8 +150,10 @@ uses the driver, one without uses descent.
 ### 2.5 Budget
 
 `Budget { steps_per_token, base_steps, max_depth, time }`, default
-`64`, `4096`, `4096`, `Some(10 s)`. `Meter` counts parser steps and reads the
-clock every `CLOCK_EVERY` (1024) steps. Running out never panics:
+`64`, `4096`, `4096`, `None`: the step budget already caps the work, and a
+wall clock would make the tree depend on the machine's load. `Meter` counts
+parser steps and, when a clock is set, reads it every `CLOCK_EVERY` (1024)
+steps. Running out never panics:
 
 - steps or time: the tokens left become one `ERROR` leaf (`Event::Span`);
 - depth past `max_depth`: a group becomes one `SKIPPED` leaf, in O(1);

@@ -1,5 +1,8 @@
-//! One budget per file: parser steps, nesting depth and wall clock. Running out of
-//! any of them degrades the file and never panics.
+//! One budget per file: parser steps and nesting depth. Running out of either
+//! degrades the file and never panics. A wall clock is available for callers
+//! that ask for one (the fuzzer's hang limit), but the default budget has
+//! none: the same input must always yield the same tree, however loaded the
+//! machine is, and the step budget already bounds the work.
 
 use std::time::{Duration, Instant};
 
@@ -12,6 +15,8 @@ pub struct Budget {
     /// Nesting depth. A group opened past this is jumped whole as one `SKIPPED` leaf.
     pub max_depth: u32,
     /// Wall clock for the parse, checked every [`CLOCK_EVERY`] steps.
+    /// `None` in the default budget: a clock makes the tree depend on the
+    /// machine's load, and the step budget already caps the work.
     pub time: Option<Duration>,
 }
 
@@ -25,7 +30,7 @@ pub const DEFAULT_MAX_DEPTH: u32 = 4096;
 
 impl Default for Budget {
     fn default() -> Self {
-        Budget { steps_per_token: 64, base_steps: 4096, max_depth: DEFAULT_MAX_DEPTH, time: Some(Duration::from_secs(10)) }
+        Budget { steps_per_token: 64, base_steps: 4096, max_depth: DEFAULT_MAX_DEPTH, time: None }
     }
 }
 
@@ -101,5 +106,36 @@ impl Meter {
 
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The default budget must not hold a clock: a wall-clock limit turns a
+    /// loaded machine into a different tree for the same input.
+    #[test]
+    fn the_default_budget_is_deterministic() {
+        assert_eq!(Budget::default().time, None);
+    }
+
+    /// A step budget alone still stops a runaway parse, and says so.
+    #[test]
+    fn steps_exhaust_without_a_clock() {
+        let budget = Budget { steps_per_token: 0, base_steps: 3, ..Budget::default() };
+        let mut meter = Meter::new(&budget, 0);
+        assert!(meter.step() && meter.step() && meter.step());
+        assert!(!meter.step());
+        assert_eq!(meter.exhausted, Some(Exhausted::Steps));
+    }
+
+    /// The clock is opt-in, and a zero clock still reports time exhaustion.
+    #[test]
+    fn a_requested_clock_still_exhausts() {
+        let budget = Budget { time: Some(Duration::ZERO), ..Budget::default() };
+        let mut meter = Meter::new(&budget, 0);
+        assert!(!meter.step());
+        assert_eq!(meter.exhausted, Some(Exhausted::Time));
     }
 }
