@@ -62,8 +62,16 @@ rust_graph_deep::grammar! { SQL {
         PERCENT = "%",
         CONCAT = "||",
         COLON2 = "::",
+        /// `:=`, the named-argument spelling beside `=>`.
+        COLON_EQ = ":=",
+        /// `:` in an array slice: `a[1:2]`.
+        COLON = ":",
         ARROW = "->",
         ARROW2 = "->>",
+        /// Any operator word the fixed tokens above do not name: `@>`, `&&`,
+        /// `#>`, `<<`, `~*`, `^`, `!`, ... One token, so the grammar needs one
+        /// generic infix rule instead of one per operator.
+        OP = "operator",
         IDENT = "identifier",
         NUMBER = "number",
         STRING = "string",
@@ -74,6 +82,9 @@ rust_graph_deep::grammar! { SQL {
         QUOTED_IDENT = "quoted_identifier",
         /// `[]` after a type name.
         ARRAY_SUFFIX = "[]",
+        /// `[` and `]` of an array subscript: `a[1]`, `a[1:2]`.
+        LBRACKET = "[",
+        RBRACKET = "]",
 
         KW_SELECT = "SELECT",
         KW_DISTINCT = "DISTINCT",
@@ -233,6 +244,67 @@ rust_graph_deep::grammar! { SQL {
         KW_TABLESPACE = "TABLESPACE",
         KW_AUTHORIZATION = "AUTHORIZATION",
         KW_MATERIALIZED = "MATERIALIZED",
+        KW_EXPLAIN = "EXPLAIN",
+        KW_RESET = "RESET",
+        KW_SHOW = "SHOW",
+        KW_SAVEPOINT = "SAVEPOINT",
+        KW_RELEASE = "RELEASE",
+        KW_REINDEX = "REINDEX",
+        KW_VACUUM = "VACUUM",
+        KW_ANALYZE = "ANALYZE",
+        KW_LISTEN = "LISTEN",
+        KW_NOTIFY = "NOTIFY",
+        KW_UNLISTEN = "UNLISTEN",
+        KW_AT = "AT",
+        KW_SIMILAR = "SIMILAR",
+        KW_ARRAY = "ARRAY",
+        KW_ROLE = "ROLE",
+        KW_VERBOSE = "VERBOSE",
+        KW_ONLY = "ONLY",
+        KW_COPY = "COPY",
+        KW_GRANT = "GRANT",
+        KW_REVOKE = "REVOKE",
+        KW_DECLARE = "DECLARE",
+        KW_CURSOR = "CURSOR",
+        KW_FETCH = "FETCH",
+        KW_MOVE = "MOVE",
+        KW_CLOSE = "CLOSE",
+        KW_PREPARE = "PREPARE",
+        KW_EXECUTE = "EXECUTE",
+        KW_DEALLOCATE = "DEALLOCATE",
+        KW_MERGE = "MERGE",
+        KW_TRIGGER = "TRIGGER",
+        KW_POLICY = "POLICY",
+        KW_DOMAIN = "DOMAIN",
+        KW_AGGREGATE = "AGGREGATE",
+        KW_OPERATOR = "OPERATOR",
+        KW_ORDINALITY = "ORDINALITY",
+        KW_ROLLUP = "ROLLUP",
+        KW_CUBE = "CUBE",
+        KW_OVERRIDING = "OVERRIDING",
+        KW_OF = "OF",
+        KW_FOR = "FOR",
+        KW_WITHIN = "WITHIN",
+        KW_DEFERRABLE = "DEFERRABLE",
+        KW_INITIALLY = "INITIALLY",
+        KW_EXCLUDE = "EXCLUDE",
+        KW_CLUSTER = "CLUSTER",
+        KW_CHECKPOINT = "CHECKPOINT",
+        KW_ABORT = "ABORT",
+        KW_INHERITS = "INHERITS",
+        KW_PARALLEL = "PARALLEL",
+        KW_RETURN = "RETURN",
+        KW_PUBLICATION = "PUBLICATION",
+        KW_SUBSCRIPTION = "SUBSCRIPTION",
+        KW_COLLATION = "COLLATION",
+        KW_SERVER = "SERVER",
+        KW_DATABASE = "DATABASE",
+        KW_USER = "USER",
+        KW_EVENT = "EVENT",
+        KW_RULE = "RULE",
+        KW_PREPARED = "PREPARED",
+        KW_WORK = "WORK",
+        KW_WITHOUT = "WITHOUT",
     }
 
     program: _statement*,
@@ -429,7 +501,12 @@ rust_graph_deep::grammar! { SQL {
         or: left "OR" => logical_expression,
         and: left "AND" => logical_expression,
         comparison: left "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" => comparison,
-        is_null: postfix "IS" ["NOT"] ["NULL"] => is_null,
+        generic_operator: left OP => binary_expression,
+        qualified_operator: left "OPERATOR" qualified_op_body => binary_expression,
+        json_question: left PLACEHOLDER => binary_expression,
+        similar_to: left "SIMILAR" "TO" => comparison,
+        distinct_from: postfix "IS" ["NOT"] "DISTINCT" "FROM" => comparison,
+        is_null: postfix "IS" ["NOT"] ("NULL" | "TRUE" | "FALSE" | _entity) => is_null,
         pattern: left "LIKE" | "ILIKE" => comparison,
         negated_pattern: left "NOT" "LIKE" | "NOT" "ILIKE" => comparison,
         membership: left "IN" => comparison,
@@ -440,9 +517,16 @@ rust_graph_deep::grammar! { SQL {
         addition: left "+" | "-" => arithmetic,
         multiplication: left "*" | "/" | "%" => arithmetic,
         negation: prefix "-" | "+" | "NOT" => unary,
+        complement: prefix OP => unary,
+        array_literal: prefix "ARRAY" array_body => array_expression,
+        array_query_literal: prefix "ARRAY" array_query => array_expression,
         json_access: left "->" | "->>" => member,
         cast: postfix "::" data_type => cast_expression,
+        collate: postfix "COLLATE" _entity => collate_expression,
+        subscript: postfix subscript_body => member,
+        at_time_zone: postfix "AT" "TIME" "ZONE" _at_zone => at_time_zone_expression,
         filter: postfix filter_clause => filter_expression,
+        within_group: postfix "WITHIN" "GROUP" within_group_body => within_group_expression,
         window: postfix over_clause => window_expression,
         call: postfix call_arguments => call,
         member: postfix member_expression => member,
@@ -451,8 +535,15 @@ rust_graph_deep::grammar! { SQL {
     filter_clause: "FILTER" filter_body,
     filter_body: "(" "WHERE" _expression ")",
     over_clause: "OVER" (window_specification | window_name),
+    within_group_body: "(" "ORDER" "BY" (_expression % ",") ")",
 
     member_expression: "." _column,
+    qualified_op_body: "(" _entity "." operator_name ")",
+    /// One operator word or a run of them: `+`, `@>`, `===` (three `=` tokens).
+    operator_name:
+        (OP | EQ | LT | GT | PLUS | MINUS | STAR | SLASH | PERCENT | CONCAT | NE | NE2 | LE | GE
+            | ARROW | ARROW2)+,
+    subscript_body: "[" [_expression] [":" [_expression]] "]",
 
     _primary:
         literal
@@ -465,23 +556,37 @@ rust_graph_deep::grammar! { SQL {
         | any_expression
         | extract_expression,
 
-    literal: NUMBER | STRING | "NULL" | "TRUE" | "FALSE" | PLACEHOLDER,
+    literal: NUMBER | STRING | "NULL" | "TRUE" | "FALSE" | "DEFAULT" | PLACEHOLDER,
+    /// The operand of `AT TIME ZONE`: a string, an interval, a column.
+    _at_zone: _primary,
+    array_body: "[" [_array_element ("," _array_element)*] "]",
+    array_query: "(" select_statement ")",
+    _array_element: _expression | array_body,
+
     paren_expression: "(" (select_statement | _expression ("," _expression)*) ")",
     column_list: "(" (_column % ",") ")",
     case_expression: "CASE" [ _expression] (case_when)+ ["ELSE" _expression] "END",
     case_when: "WHEN" _expression "THEN" _expression,
     cast_expression_call: "CAST" cast_body,
     cast_body: "(" _expression "AS" data_type ")",
-    interval_expression: "INTERVAL" (STRING | NUMBER) _interval_unit,
+    interval_expression: "INTERVAL" (STRING | NUMBER) [_interval_unit],
     _interval_unit: IDENT,
     any_expression: ("ANY" | "SOME" | "ALL") paren_expression,
     extract_expression: "EXTRACT" extract_body,
     extract_body: "(" _interval_unit "FROM" _expression ")",
 
     call_arguments: "(" ["DISTINCT"] [(_call_item) ("," _call_item)*] ")",
-    _call_item: "*" | _expression,
+    _call_item: "*" | order_clause | call_argument,
+    /// One call argument: an expression, then the postgres tails that ride on
+    /// it - an aggregate ORDER BY, the `FROM`/`FOR` of `substring(x FROM y FOR
+    /// z)` and `trim(...)`, and named notation `f(mean => 1)` / `f(a := 2)`.
+    call_argument:
+        _expression [order_clause]
+        ["FROM" _expression ["FOR" _expression]]
+        [("=" ">" | COLON_EQ) _expression],
 
     _entity: IDENT | QUOTED_IDENT | soft_keyword,
+    qualified_entity: _entity ("." _entity)*,
     _column: IDENT | QUOTED_IDENT | soft_keyword,
     /// A keyword that is also a common column name (`type`, `language`,
     /// `key`, ...). It is a keyword only where a statement or a clause starts
@@ -493,7 +598,10 @@ rust_graph_deep::grammar! { SQL {
         | "IMMUTABLE" | "MATERIALIZED" | "AUTHORIZATION" | "STATISTICS" | "TABLESPACE"
         | "ZEROFILL" | "LOCAL" | "SESSION" | "LOGGED" | "UNLOGGED" | "VARYING" | "PRECISION"
         | "UNSIGNED" | "SIGNED" | "ENUM" | "EXTENSION" | "SEQUENCE" | "SCHEMA" | "VIEW" | "INDEX"
-        | "TEMP" | "TEMPORARY",
+        | "TEMP" | "TEMPORARY"
+        | "ROLE" | "ONLY" | "OF" | "FOR" | "WITHOUT"
+        | "INHERITS" | "PARALLEL" | "RETURN" | "PUBLICATION" | "SUBSCRIPTION" | "COLLATION" | "WORK"
+        | "SERVER" | "DATABASE" | "USER" | "EVENT",
 } }
 
 pub fn lex_sql(c: &mut Cursor) -> Kind {
@@ -528,11 +636,22 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
             c.bump_n(2);
             ARRAY_SUFFIX
         }
+        // `a[1]`, `a[1:2]`, `arr[i]`: an index follows an operand, so the byte
+        // before `[` decides - not the byte after, which is also a letter in
+        // the T-SQL `[identifier]` form.
+        b'[' if opens_subscript(c) => {
+            c.bump();
+            LBRACKET
+        }
         b'[' => {
             c.bump();
             c.eat_while(|byte| byte != b']' && byte != b'\n');
             c.eat(b']');
             QUOTED_IDENT
+        }
+        b']' => {
+            c.bump();
+            RBRACKET
         }
         b'$' if sql_dollar_tag(c) => {
             if sql_dollar_string(c) {
@@ -546,6 +665,10 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
             c.eat_while(|byte| byte.is_ascii_digit());
             PLACEHOLDER
         }
+        b'?' if matches!(c.peek_at(1), b'|' | b'&') => {
+            c.bump_n(2);
+            OP
+        }
         b'?' => {
             c.bump();
             PLACEHOLDER
@@ -558,6 +681,21 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
         b':' if c.peek_at(1) == b':' => {
             c.bump_n(2);
             COLON2
+        }
+        b':' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            COLON_EQ
+        }
+        b':' => {
+            c.bump();
+            COLON
+        }
+        // A psql variable inside a statement: `:'regresslib'`, `:dlsuffix`.
+        // The interpolation is text substitution, so the quoted form is a
+        // string and the bare form a placeholder.
+        b':' if c.peek_at(1) == b'\'' => {
+            c.bump();
+            if sql_string(c) { STRING } else { BAD_STRING }
         }
         b'0'..=b'9' => {
             lex::number(c);
@@ -578,6 +716,12 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
         b';' => {
             c.bump();
             SEMI
+        }
+        // `.5`: a number that starts at the dot, as postgres writes it.
+        b'.' if c.peek_at(1).is_ascii_digit() => {
+            c.bump();
+            lex::number(c);
+            NUMBER
         }
         b'.' => {
             c.bump();
@@ -603,6 +747,15 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
             c.bump_n(2);
             NE2
         }
+        // Multi-character operators that begin with `<`: `<<`, `<@`, `<->`.
+        b'<' if matches!(c.peek_at(1), b'<' | b'@') => {
+            c.bump_n(2);
+            OP
+        }
+        b'<' if c.peek_at(1) == b'-' && c.peek_at(2) == b'>' => {
+            c.bump_n(3);
+            OP
+        }
         b'<' => {
             c.bump();
             LT
@@ -610,6 +763,10 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
         b'>' if c.peek_at(1) == b'=' => {
             c.bump_n(2);
             GE
+        }
+        b'>' if c.peek_at(1) == b'>' => {
+            c.bump_n(2);
+            OP
         }
         b'>' => {
             c.bump();
@@ -642,6 +799,25 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
         b'|' if c.peek_at(1) == b'|' => {
             c.bump_n(2);
             CONCAT
+        }
+        // The operators the fixed tokens above do not name: `@>`, `&&`, `#>`, `~*`,
+        // `^`, `!`, `|`, ... One run of operator bytes is one OP token, so the
+        // grammar reads them with a single generic infix row.
+        b'|' | b'@' | b'&' | b'~' | b'^' | b'#' => {
+            operator_run(c);
+            OP
+        }
+        b'!' => {
+            operator_run(c);
+            OP
+        }
+        // A psql meta-command is not SQL: `\set`, `\d`, `\gset`, `\.` ... run to
+        // the end of the line and end the statement there, as psql does. They
+        // appear both
+        // as whole lines and after a statement (`SELECT ... \gset`).
+        b'\\' => {
+            c.eat_while(|byte| byte != b'\n');
+            SEMI
         }
         b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
             let start = c.rest();
@@ -684,6 +860,27 @@ fn sql_string(c: &mut Cursor) -> bool {
         }
     }
     false
+}
+
+/// Consume one run of operator bytes for the OP token: `@>`, `!~*`, `&&`,
+/// `#>>`, `|/`. The fixed operators (`->`, `||`, `::`, `<=`, ...) are matched
+/// before this and keep their own tokens.
+/// Whether a `[` at the cursor opens an array subscript (`a[i]`) rather than
+/// the T-SQL bracket-identifier form (`[users]`): a subscript follows an
+/// operand, so the previous byte is a name character, a closing paren or
+/// bracket, or another `[` (a nested array literal).
+fn opens_subscript(c: &Cursor) -> bool {
+    if c.pos() == 0 {
+        return false;
+    }
+    let prev = c.behind(1);
+    prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b')' | b']' | b'[')
+}
+
+fn operator_run(c: &mut Cursor) {
+    c.eat_while(|byte| {
+        matches!(byte, b'@' | b'#' | b'&' | b'~' | b'^' | b'!' | b'|' | b'?' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'=')
+    });
 }
 
 /// Whether a `$tag$` opener is at the cursor: `$$` or `$name$`.
@@ -781,6 +978,28 @@ fn keyword(upper: &[u8]) -> Kind {
         b"CYCLE" => KW_CYCLE, b"INCREMENT" => KW_INCREMENT, b"ZEROFILL" => KW_ZEROFILL, b"ACTION" => KW_ACTION, b"STATISTICS" => KW_STATISTICS,
         b"TABLESPACE" => KW_TABLESPACE,
         b"AUTHORIZATION" => KW_AUTHORIZATION, b"MATERIALIZED" => KW_MATERIALIZED,
+        b"EXPLAIN" => KW_EXPLAIN, b"RESET" => KW_RESET, b"SHOW" => KW_SHOW,
+        b"SAVEPOINT" => KW_SAVEPOINT, b"RELEASE" => KW_RELEASE, b"REINDEX" => KW_REINDEX,
+        b"VACUUM" => KW_VACUUM, b"ANALYZE" => KW_ANALYZE, b"LISTEN" => KW_LISTEN,
+        b"NOTIFY" => KW_NOTIFY, b"UNLISTEN" => KW_UNLISTEN, b"AT" => KW_AT,
+        b"SIMILAR" => KW_SIMILAR, b"ARRAY" => KW_ARRAY, b"ROLE" => KW_ROLE,
+        b"VERBOSE" => KW_VERBOSE, b"ONLY" => KW_ONLY,
+        b"COPY" => KW_COPY, b"GRANT" => KW_GRANT, b"REVOKE" => KW_REVOKE,
+        b"DECLARE" => KW_DECLARE, b"CURSOR" => KW_CURSOR, b"FETCH" => KW_FETCH,
+        b"MOVE" => KW_MOVE, b"CLOSE" => KW_CLOSE, b"PREPARE" => KW_PREPARE,
+        b"EXECUTE" => KW_EXECUTE, b"DEALLOCATE" => KW_DEALLOCATE, b"MERGE" => KW_MERGE,
+        b"TRIGGER" => KW_TRIGGER, b"POLICY" => KW_POLICY, b"DOMAIN" => KW_DOMAIN,
+        b"AGGREGATE" => KW_AGGREGATE, b"OPERATOR" => KW_OPERATOR,
+        b"ORDINALITY" => KW_ORDINALITY, b"ROLLUP" => KW_ROLLUP, b"CUBE" => KW_CUBE,
+        b"OVERRIDING" => KW_OVERRIDING, b"OF" => KW_OF, b"FOR" => KW_FOR,
+        b"WITHIN" => KW_WITHIN, b"DEFERRABLE" => KW_DEFERRABLE, b"INITIALLY" => KW_INITIALLY,
+        b"EXCLUDE" => KW_EXCLUDE, b"CLUSTER" => KW_CLUSTER, b"CHECKPOINT" => KW_CHECKPOINT,
+        b"ABORT" => KW_ABORT, b"INHERITS" => KW_INHERITS, b"PARALLEL" => KW_PARALLEL,
+        b"RETURN" => KW_RETURN, b"PUBLICATION" => KW_PUBLICATION,
+        b"SUBSCRIPTION" => KW_SUBSCRIPTION, b"COLLATION" => KW_COLLATION,
+        b"SERVER" => KW_SERVER, b"DATABASE" => KW_DATABASE, b"USER" => KW_USER,
+        b"EVENT" => KW_EVENT, b"RULE" => KW_RULE, b"PREPARED" => KW_PREPARED,
+        b"WORK" => KW_WORK, b"WITHOUT" => KW_WITHOUT,
         _ => IDENT,
     }
 }
@@ -799,7 +1018,14 @@ mod tests {
 
     impl Parsed {
         fn fixture(name: &str) -> Parsed {
-            let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/longtail/sql").join(name);
+            Self::at("fixtures/longtail/sql", name)
+        }
+
+        /// A fixture outside the longtail registry (a corpus-shaped file):
+        /// `tests/fixtures.rs` and `tests/longtail.rs` enumerate their own
+        /// directories, so a new folder here is read by the test that wants it.
+        fn at(folder: &str, name: &str) -> Parsed {
+            let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join(folder).join(name);
             let src = std::fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
             let mut workspace = Workspace::default();
             workspace.parse(&src, &super::SQL, &Budget::default()).unwrap();
@@ -891,6 +1117,12 @@ mod tests {
         assert_eq!(names, ["CONSTRAINT", "FOREIGN", "CHECK", "CONSTRAINT"]);
         let actions = parsed.of_kind("referential_action");
         assert_eq!(actions.len(), 3, "two ON DELETE/ON UPDATE clauses plus the named foreign key's");
+    }
+
+    #[test]
+    fn the_corpus_shapes_parse_cleanly() {
+        let parsed = Parsed::at("fixtures/sql", "sql_corpus_shapes.sql");
+        assert_eq!(parsed.errors(), 0, "every shape the postgres corpus uses must parse without recovery");
     }
 
     #[test]
