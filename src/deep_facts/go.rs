@@ -5144,6 +5144,100 @@ impl<'a> Walker<'a> {
                     }).collect();
                     push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped}]", tj.join(",")));
                 }
+                // The one-pass lexer reads `name: Type,` as a declaration list
+                // that stays open: the type before each comma is chained as
+                // the next declared name, and a following `const X = ...`
+                // closes the list with X. The rows above name one target
+                // each, so the chain is written as one more row.
+                if code_tr.ends_with(',') && !code_tr.contains("=>") {
+                    let mut chain: Vec<String> = Vec::new();
+                    let mut j = idx;
+                    let mut limit = 0usize;
+                    while j < n_lines && limit < 200 {
+                        let t = code_lines[j].trim();
+                        if t.is_empty() || t.starts_with("//") {
+                            j += 1;
+                            limit += 1;
+                            continue;
+                        }
+                        let b = t.as_bytes();
+                        let mut pd = 0i32;
+                        let mut eq = None;
+                        let mut k = 0usize;
+                        while k < b.len() {
+                            match b[k] {
+                                b'(' | b'[' | b'{' => pd += 1,
+                                b')' | b']' | b'}' => pd -= 1,
+                                b'=' if pd == 0
+                                    && !(k + 1 < b.len() && matches!(b[k + 1], b'=' | b'>'))
+                                    && !(k > 0 && matches!(b[k - 1], b'=' | b'!' | b'<' | b'>')) =>
+                                {
+                                    eq = Some(k);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        let head = match eq {
+                            Some(e) => &t[..e],
+                            None => t,
+                        };
+                        // The name the list takes from a line is the one
+                        // before its last comma, and for a call the first
+                        // argument: `x: Auto(Key, V),` chains Key.
+                        let mut last = head
+                            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                            .filter(|w| !w.is_empty())
+                            .last()
+                            .unwrap_or("")
+                            .trim_matches('.');
+                        if let Some(open) = head.find('(') {
+                            if let Some(first) = head[open + 1..]
+                                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                                .find(|w| !w.is_empty())
+                            {
+                                last = first.trim_matches('.');
+                            }
+                        }
+                        let mut push = |name: &str, chain: &mut Vec<String>| {
+                            if !chain.iter().any(|x| x == name) {
+                                chain.push(name.to_string());
+                            }
+                        };
+                        if j == idx {
+                            if eq.is_some() || !t.contains(':') || last.is_empty() {
+                                break;
+                            }
+                            push(last, &mut chain);
+                        } else if eq.is_some() {
+                            if !last.is_empty() {
+                                push(last, &mut chain);
+                            }
+                            break;
+                        } else if t.ends_with(',') && t.contains(':') {
+                            if last.is_empty() {
+                                break;
+                            }
+                            push(last, &mut chain);
+                        } else {
+                            break;
+                        }
+                        j += 1;
+                        limit += 1;
+                    }
+                    if chain.len() > 1 {
+                        let tj: Vec<String> = chain
+                            .iter()
+                            .map(|t| {
+                                let mut ts = String::new();
+                                push_string(&mut ts, t);
+                                ts
+                            })
+                            .collect();
+                        push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped}]", tj.join(",")));
+                    }
+                }
             }
         }
     }
