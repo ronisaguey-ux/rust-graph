@@ -315,7 +315,7 @@ fn push_coroner(row: &mut String, coroner: &CoronerSymbol) {
         }
         push_string(row, name);
     }
-    row.push_str("]");
+    row.push_str("]}");
     push_comment_metrics(row, &coroner.comments, "comment_metrics");
     row.push_str(",\"resource_events\":[");
     for (position, event) in coroner.resources.iter().enumerate() {
