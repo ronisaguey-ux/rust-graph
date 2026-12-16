@@ -3361,7 +3361,10 @@ impl Emit<'_> {
                 // it named `key.new` and `key.key` where the source has a
                 // parameter and a body.
                 || (self.is_op(0, b"->") && !matches!(self.lang.tag, "KT" | "JAVA" | "SH"))
-                || (self.is_op(0, b"::") && self.lang.tag != "SH")
+                // Lua has no `::` scope operator: `::name::` is a goto label,
+                // and chaining through it glued the next statement's call onto
+                // the label's name (`err::post_rpc_event(...)`).
+                || (self.is_op(0, b"::") && !matches!(self.lang.tag, "SH" | "LUA"))
                 || self.is_op(0, b"?.")
                 || (self.is_op(0, b":") && self.op_byte(2) == b'(' && self.lang.tag == "LUA");
             if separator {
