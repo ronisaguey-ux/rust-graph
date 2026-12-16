@@ -469,7 +469,14 @@ rust_graph_deep::grammar! { CSHARP {
 
     block: "{" _statement* "}",
     _statement:
-        &(_local_modifiers _type _name ["="]) local_variable_declaration
+        // `static Span<char> TrimFallback(Span<char> span) { ... }`: a local
+        // function is a member inside a block, and the local declaration shape
+        // matched it first (`Span<char> TrimFallback`), so the `(` was an ERROR
+        // and the whole enclosing member fell back (MemoryExtensions.Trim.cs).
+        // The predicate asks for the parameter list, which no local declaration
+        // can have, so the two never stand in the same place.
+        &([attributes] _local_modifiers _type _name [type_parameters] formal_parameters) local_function
+        | &(_local_modifiers _type _name ["="]) local_variable_declaration
         | &("using" _local_modifiers _type _name "=") using_declaration
         | &([attributes] [modifiers] "class" _name) class_declaration
         | &([attributes] [modifiers] "struct" _name) struct_declaration
@@ -500,6 +507,7 @@ rust_graph_deep::grammar! { CSHARP {
         | expression_statement,
 
     local_variable_declaration: _local_modifiers _type _variable_declarator ("," _variable_declarator)* ";",
+    local_function: [attributes] _local_modifiers _type _name [type_parameters] formal_parameters [type_parameter_constraints] (block | "=>" _expression ";"),
     using_declaration: "using" _local_modifiers _type _name "=" _expression ";",
     labeled_statement: _name ":" _statement,
     switch_default_label: "default" ":",
@@ -608,7 +616,10 @@ rust_graph_deep::grammar! { CSHARP {
         shift: left "<<" | GT_JOINED ">" | GT_JOINED GT_JOINED ">" => binary_expression,
         add: left "+" | "-" => binary_expression,
         mul: left "*" | "/" | "%" => binary_expression,
-        unary: prefix "+" | "-" | "!" | "~" | "++" | "--" | "await" | "&" | "*" => unary_expression,
+        // `span[^1]`, `arr[^i]`: C# 8's index-from-end is a prefix `^`, and the
+        // table only knew it as xor, so every `[^n]` was an ERROR inside its
+        // subscript and took the statement with it (MemoryExtensions.Trim.cs).
+        unary: prefix "+" | "-" | "!" | "~" | "++" | "--" | "await" | "&" | "*" | "^" => unary_expression,
         postfix "++" | "--" => postfix_expression,
         postfix arguments => invocation_expression,
         postfix "?." _name => conditional_member_access,
