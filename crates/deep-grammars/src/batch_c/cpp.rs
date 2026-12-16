@@ -382,6 +382,7 @@ rust_graph_deep::grammar! { CPP {
         | &(IDENT ":") macro_access_specifier
         | &(IDENT+ _macro_line_tail) macro_line
         | attributed_member
+        | operator_member
         | template_declaration
         | declaration_statement
         | ";",
@@ -390,6 +391,26 @@ rust_graph_deep::grammar! { CPP {
     /// `[[nodiscard]] class X {}`: the attribute decorates the item after it.
     attributed_item: standard_attribute+ _top_item,
     attributed_member: standard_attribute+ _class_member,
+    /// `operator bool() const;`, `X& operator=(const X&) { ... }`: an operator
+    /// member whose return type is absent or already read.
+    operator_member: operator_name parameter_list _function_tail ["=" ("default" | "delete" | NUMBER)] (";" | compound_statement),
+    /// `operator+`, `operator()`, `operator new[]`, `operator bool`: the name a
+    /// declarator can be built on.
+    operator_name: "operator" _operator_suffix,
+    _operator_suffix:
+        "+" | "-" | "*" | "/" | "%" | "^" | "&" | "|" | "~" | "!" | "=" | "<" | ">"
+        | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "++" | "--" | "," | "->" ["*"]
+        | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" | "<<" | "<<="
+        | GT_JOINED ">" | GT_JOINED ">="
+        | "new" [operator_index_suffix] | "delete" [operator_index_suffix]
+        | operator_call_suffix | operator_index_suffix
+        | _operator_conversion_type,
+    operator_call_suffix: "(" ")",
+    operator_index_suffix: "[" "]",
+    /// `operator bool`, `operator const char*`, `operator std::string& >: the
+    /// type a conversion operator converts to. The pointer is kept apart from
+    /// the declarator's own parameter list.
+    _operator_conversion_type: declaration_specifiers [pointer] | user_type_name [pointer],
     constructor_definition: IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
     destructor_definition: "~" IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
     destructor_declaration: "~" IDENT parameter_list [noexcept_spec] ";",
@@ -405,7 +426,7 @@ rust_graph_deep::grammar! { CPP {
     pointer: ("*" | "&" | "&&") _pointer_qualifier*,
     _pointer_qualifier: "const" | "volatile",
     direct_declarator: _direct_base _declarator_suffix*,
-    _direct_base: IDENT | parenthesized_declarator,
+    _direct_base: IDENT | parenthesized_declarator | operator_name,
     parenthesized_declarator: "(" _declarator ")",
     _declarator_suffix: array_suffix | parameter_list,
     array_suffix: "[" [_expression] "]",
@@ -549,7 +570,7 @@ rust_graph_deep::grammar! { CPP {
         | CHAR_LITERAL,
 
     _name: IDENT,
-    _member: IDENT,
+    _member: IDENT | operator_name,
     string: STR+,
     cast_expression: cast_type _expression@unary,
     /// `(PyCFunction) f`: a cast to a typedef name. It is read as a cast only
