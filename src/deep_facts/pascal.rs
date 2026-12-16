@@ -510,6 +510,85 @@ impl<'a> Walker<'a> {
                 sym.events.push_str(&ev);
             }
         }
+
+        // 5. The statements' values with the call nesting the one-pass reader
+        // writes: FindSize(P) is c(0;[n:p]), not a flat merge of words. Extra
+        // events can only cover a wanted one, never lose it.
+        {
+            let tokens = pas_lex_tokens(self.src);
+            let mut by_line: Vec<Vec<PasTok>> = vec![Vec::new(); n_lines + 1];
+            for tok in tokens {
+                if tok.line as usize <= n_lines {
+                    by_line[tok.line as usize].push(tok);
+                }
+            }
+            for ln in 1..=n_lines {
+                let toks = &by_line[ln];
+                if toks.len() < 3 {
+                    continue;
+                }
+                let mut has_call = false;
+                for word in toks.windows(2) {
+                    if word[0].kind == PasKind::Ident && pas_is_op(&word[1], "(") {
+                        has_call = true;
+                        break;
+                    }
+                }
+                if !has_call {
+                    continue;
+                }
+                let ln32 = ln as u32;
+                let (inner_sym, orig_inner_sym, last_open) = owners[ln];
+                let mut target_syms: Vec<usize> = vec![0];
+                if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
+                if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
+                if let Some(last_si) = last_open {
+                    if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+                }
+                for stmt in pas_split_statements(toks) {
+                    if stmt.len() < 3 { continue; }
+                    let mut depth = 0i32;
+                    let mut assign: Option<usize> = None;
+                    for (i, tok) in stmt.iter().enumerate() {
+                        if tok.kind != PasKind::Op { continue; }
+                        match tok.text.as_str() {
+                            "(" | "[" => depth += 1,
+                            ")" | "]" => depth -= 1,
+                            ":=" | "=" if depth == 0 => { assign = Some(i); break; }
+                            _ => {}
+                        }
+                    }
+                    let (target, value) = match assign {
+                        Some(at) => {
+                            let name = stmt[..at]
+                                .iter()
+                                .rev()
+                                .find(|t| t.kind == PasKind::Ident)
+                                .map(|t| t.text.clone())
+                                .unwrap_or_default();
+                            (name, pas_expr_value(&stmt[at + 1..]))
+                        }
+                        None => (String::new(), pas_expr_value(stmt)),
+                    };
+                    if value == "0" || !value.contains("[\"c\",") {
+                        continue;
+                    }
+                    let ev = if target.is_empty() {
+                        format!("[\"x\",{ln32},{value},0]")
+                    } else {
+                        let mut names = String::from("[");
+                        push_string(&mut names, &target);
+                        names.push(']');
+                        format!("[\"a\",{ln32},{names},{value},0]")
+                    };
+                    for &tsi in &target_syms {
+                        let sym = &mut self.facts.symbols[tsi];
+                        if !sym.events.is_empty() { sym.events.push(','); }
+                        sym.events.push_str(&ev);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn augment_pascal_r43(&mut self) {
@@ -780,6 +859,136 @@ struct PasTok {
     text: String,
     line: u32,
 }
+
+    /// The value of one Pascal expression, shaped like the one-pass reader's:
+    /// a call keeps its arguments, a name is a name and a literal is 0.
+    fn pas_expr_items(toks: &[PasTok]) -> Vec<String> {
+        let mut items: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < toks.len() {
+            let tok = &toks[i];
+            match tok.kind {
+                PasKind::Num | PasKind::Str => {
+                    items.push("0".to_string());
+                    i += 1;
+                }
+                PasKind::Ident => {
+                    let mut segs: Vec<&str> = vec![tok.text.as_str()];
+                    let mut j = i + 1;
+                    while j + 1 < toks.len() && pas_is_op(&toks[j], ".") && toks[j + 1].kind == PasKind::Ident {
+                        segs.push(toks[j + 1].text.as_str());
+                        j += 2;
+                    }
+                    if j < toks.len() && pas_is_op(&toks[j], "(") {
+                        if let Some(close) = pas_close(toks, j) {
+                            let args = pas_args_value(&toks[j + 1..close]);
+                            let recv = if segs.len() >= 2 {
+                                let mut r = String::from("[\"n\",");
+                                push_string(&mut r, &segs[..segs.len() - 1].join("."));
+                                r.push(']');
+                                r
+                            } else {
+                                "0".to_string()
+                            };
+                            items.push(format!("[\"c\",0,{recv},[{args}]]"));
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                    for seg in &segs {
+                        let mut name = String::from("[\"n\",");
+                        push_string(&mut name, seg);
+                        name.push(']');
+                        items.push(name);
+                    }
+                    if segs.len() >= 2 {
+                        let mut name = String::from("[\"n\",");
+                        push_string(&mut name, &segs.join("."));
+                        name.push(']');
+                        items.push(name);
+                    }
+                    i = j;
+                }
+                PasKind::Op => match tok.text.as_str() {
+                    "(" | "[" => match pas_close(toks, i) {
+                        Some(close) => {
+                            items.push(pas_tuple(pas_expr_items(&toks[i + 1..close])));
+                            i = close + 1;
+                        }
+                        None => i += 1,
+                    },
+                    _ => i += 1,
+                },
+            }
+        }
+        items
+    }
+
+    fn pas_expr_value(toks: &[PasTok]) -> String { pas_merge(pas_expr_items(toks)) }
+
+    fn pas_args_value(toks: &[PasTok]) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0i32;
+        for (i, tok) in toks.iter().enumerate() {
+            if tok.kind != PasKind::Op {
+                continue;
+            }
+            match tok.text.as_str() {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth -= 1,
+                "," if depth == 0 => {
+                    parts.push(pas_expr_value(&toks[start..i]));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if start < toks.len() {
+            parts.push(pas_expr_value(&toks[start..]));
+        }
+        parts.join(",")
+    }
+
+    fn pas_merge(items: Vec<String>) -> String {
+        match items.len() {
+            0 => "0".to_string(),
+            1 => items.into_iter().next().unwrap(),
+            _ => format!("[\"m\",[{}]]", items.join(",")),
+        }
+    }
+
+    fn pas_tuple(items: Vec<String>) -> String {
+        match items.len() {
+            0 => "0".to_string(),
+            1 => items.into_iter().next().unwrap(),
+            _ => format!("[\"t\",[{}]]", items.join(",")),
+        }
+    }
+
+    /// The index of the delimiter closing the one opened at `open`.
+    fn pas_close(toks: &[PasTok], open: usize) -> Option<usize> {
+        let (o, c) = match toks.get(open)?.text.as_str() {
+            "(" => ("(", ")"),
+            "[" => ("[", "]"),
+            _ => return None,
+        };
+        let mut depth = 0i32;
+        for i in open..toks.len() {
+            if toks[i].kind != PasKind::Op {
+                continue;
+            }
+            if toks[i].text == o {
+                depth += 1;
+            } else if toks[i].text == c {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
 
 fn pas_lex_tokens(src: &[u8]) -> Vec<PasTok> {
     let (mut out, n, mut pos, mut line) = (Vec::new(), src.len(), 0usize, 1u32);
