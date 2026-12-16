@@ -358,6 +358,27 @@ rust_graph_deep::grammar! { SQL {
             | execute_statement
             | deallocate_statement
             | merge_statement
+            | create_trigger_statement
+            | create_policy_statement
+            | create_domain_statement
+            | create_aggregate_statement
+            | create_operator_statement
+            | create_cast_statement
+            | create_materialized_view_statement
+            | create_statistics_statement
+            | create_text_search_statement
+            | create_foreign_table_statement
+            | create_publication_statement
+            | create_subscription_statement
+            | create_collation_statement
+            | create_server_statement
+            | create_database_statement
+            | create_user_statement
+            | create_role_statement
+            | create_rule_statement
+            | create_event_trigger_statement
+            | create_tablespace_statement
+            | create_language_statement
         ),
 
     // ---- statements ----
@@ -636,6 +657,7 @@ rust_graph_deep::grammar! { SQL {
         | "EVENT" | "RULE" | "OWNED" | "BY",
     drop_tail: "ON" table_name | "USING" _entity | "FROM" _entity | drop_cast_target,
     drop_cast_target: "(" data_type "AS" data_type ")",
+    cast_targets: "(" data_type "AS" data_type ")",
     truncate_statement:
         "TRUNCATE" ["TABLE"] (table_name % ",") [_entity "IDENTITY"] ["CASCADE" | "RESTRICT"],
     comment_statement: "COMMENT" "ON" comment_object "IS" (STRING | "NULL"),
@@ -720,7 +742,17 @@ rust_graph_deep::grammar! { SQL {
 
     table_statement: "TABLE" ["ONLY"] table_name,
 
+    copy_statement:
+        "COPY" copy_source [column_list] ("FROM" | "TO") copy_target [copy_options] [where_clause],
+    copy_source: _entity | copy_query,
+    copy_query: "(" _statement_body ")",
+    copy_target: STRING | _entity [STRING],
+    copy_options: ["WITH"] ["USING"] [copy_option_list] (copy_option)*,
+    copy_option_list: "(" (copy_option % ",") ")",
+    copy_option: (_entity | "NULL") [_explain_option_value],
 
+    grant_statement:
+        "GRANT" (grant_privilege % ",") ["ON" grant_objects] "TO" role_list [grant_options],
     grant_privilege: grant_privilege_word [column_list | _entity],
     grant_privilege_word:
         _entity | "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "REFERENCES"
@@ -734,7 +766,18 @@ rust_graph_deep::grammar! { SQL {
     grant_options: ["WITH" (grant_option % ",")],
     grant_option: ("GRANT" | _entity) [_entity],
 
+    revoke_statement:
+        "REVOKE" ["GRANT" _entity "FOR"] (grant_privilege % ",") ["ON" grant_objects] "FROM" role_list
+        ["CASCADE" | "RESTRICT"],
 
+    declare_statement:
+        "DECLARE" _entity ("NO" | _entity)* "CURSOR" [("WITH" | _entity) _entity] "FOR" declare_body,
+    declare_body:
+        select_statement | values_statement | with_statement | insert_statement | update_statement
+        | delete_statement | table_statement,
+    fetch_statement: ("FETCH" | "MOVE") fetch_direction ["FROM" | "IN"] _entity,
+    fetch_direction: ("ALL" | _entity)* [MINUS] [NUMBER],
+    close_statement: "CLOSE" (_entity | "ALL"),
 
     prepare_statement: "PREPARE" _entity [call_arguments] "AS" _statement_body,
     execute_statement: "EXECUTE" _entity [call_arguments],
@@ -749,19 +792,101 @@ rust_graph_deep::grammar! { SQL {
         | "INSERT" [column_list] ["OVERRIDING" _entity _entity] _insert_body
         | "DO" "NOTHING",
 
+    create_trigger_statement:
+        "CREATE" [OR_REPLACE] ["CONSTRAINT"] "TRIGGER" _entity trigger_word* "EXECUTE" ("FUNCTION" | "PROCEDURE") _entity call_arguments,
+    trigger_word:
+        "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "OR" | "ON" | "TABLE"
+        | "AS" | "USING" | "SET" | "WITH" | "BY" | "FROM" | "IN" | "NOT" | "NULL"
+        | "DEFAULT" | "ADD" | "DROP" | "WHERE" | "THEN" | "AND" | "IS" | "TRUE" | "FALSE" | "WHEN"
+        | "," | NUMBER | STRING
+        | trigger_when
+        | _entity,
+    trigger_when: "(" _expression ")",
 
+    create_policy_statement: "CREATE" "POLICY" _entity "ON" table_name policy_word*,
+    policy_word:
+        policy_check | "," | "AS" | "TO" | "USING" | "WITH" | "CHECK" | "ALL"
+        | "SELECT" | "INSERT" | "UPDATE" | "DELETE"
+        | _entity,
+    policy_check: "(" _expression ")",
 
+    create_domain_statement:
+        "CREATE" "DOMAIN" _entity ["AS"] data_type (domain_constraint)*,
+    domain_constraint:
+        ["CONSTRAINT" _entity]
+        ("CHECK" check_body | "NOT" "NULL" | "NULL" | "DEFAULT" _expression | "COLLATE" _entity),
 
+    create_aggregate_statement:
+        "CREATE" [OR_REPLACE] "AGGREGATE" _entity [call_arguments] aggregate_options,
+    aggregate_option: _entity "=" _expression,
+    aggregate_options: "(" (aggregate_option % ",") ")",
 
+    create_operator_statement:
+        "CREATE" "OPERATOR" operator_name aggregate_options
+        | "CREATE" "OPERATOR" _entity _entity (trigger_word)*,
+    create_cast_statement:
+        "CREATE" "CAST" cast_targets
+        [("WITH" ("FUNCTION" _entity [call_arguments] | _entity) | _entity "FUNCTION")]
+        ["AS" _entity],
 
+    create_materialized_view_statement:
+        "CREATE" "MATERIALIZED" "VIEW" ["IF" "NOT" "EXISTS"] _entity [column_list]
+        ["USING" _entity] ["WITH" storage_params]
+        "AS" (select_statement | with_statement | values_statement) ["WITH" ["NO"] _entity],
 
+    create_statistics_statement:
+        "CREATE" "STATISTICS" ["IF" "NOT" "EXISTS"] _entity [storage_params]
+        "ON" (_expression % ",") "FROM" table_reference,
 
+    create_foreign_table_statement:
+        "CREATE" "FOREIGN" "TABLE" ["IF" "NOT" "EXISTS"] _entity (foreign_table_word)*,
+    foreign_table_word:
+        _entity | STRING | NUMBER | "," | table_body
+        | "PARTITION" | "VALUES" | "IN" | "DEFAULT"
+        | "WITH" | "NOT" | "NULL" | "ON" | "COMMIT" | "DROP",
 
+    create_text_search_statement:
+        "CREATE" "TEXT" _entity _entity _entity text_search_body,
+    text_search_body: "(" (text_search_item*) ")",
+    text_search_item: _entity | STRING | NUMBER | "," | "=" | "." | text_search_body,
 
     /// The long tail of a CREATE the specific rules do not model: one object
     /// kind word, then everything up to the statement's `;` read loosely, so a
     /// statement shape the grammar has no rule for is still a tree with the
     /// right words in it instead of one recovery node.
+    create_publication_statement: "CREATE" "PUBLICATION" _entity create_tail,
+    create_subscription_statement: "CREATE" "SUBSCRIPTION" _entity create_tail,
+    create_collation_statement: "CREATE" "COLLATION" _entity create_tail,
+    create_server_statement: "CREATE" "SERVER" _entity create_tail,
+    create_database_statement: "CREATE" "DATABASE" _entity create_tail,
+    create_user_statement: "CREATE" "USER" _entity create_tail,
+    create_role_statement: "CREATE" "ROLE" _entity create_tail,
+    create_rule_statement: "CREATE" [OR_REPLACE] "RULE" _entity create_tail,
+    create_event_trigger_statement: "CREATE" "EVENT" "TRIGGER" _entity create_tail,
+    create_tablespace_statement: "CREATE" "TABLESPACE" _entity create_tail,
+    create_language_statement: "CREATE" [OR_REPLACE] "LANGUAGE" _entity create_tail,
+    create_tail_parens: "(" (create_tail_word)* ")",
+    create_tail: (create_tail_word)*,
+    create_tail_word:
+        _entity | NUMBER | STRING | "," | "." | "=" | create_tail_parens
+        | "TABLE" | "FUNCTION" | "TRIGGER" | "DOMAIN" | "AGGREGATE"
+        | "OPERATOR" | "CAST" | "SET" | "AS"
+        | "ON" | "TO" | "BY" | "WITH" | "IN" | "FROM" | "WHERE" | "NOT" | "NULL"
+        | "DEFAULT" | "IF" | "EXISTS" | "OR" | "AND" | "VALUES" | "RETURNS" | "UNIQUE"
+        | "PRIMARY" | "REFERENCES" | "CHECK" | "CONSTRAINT" | "CASCADE" | "RESTRICT"
+        | "EXECUTE" | "USING" | "ASC" | "DESC"
+        | "UNION" | "ALL" | "DISTINCT" | "CASE" | "WHEN" | "THEN" | "ELSE" | "END" | "SELECT"
+        | "INSERT" | "UPDATE" | "DELETE" | "LIMIT" | "OFFSET" | "ORDER" | "GROUP" | "HAVING"
+        | "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "OUTER" | "CROSS" | "NATURAL" | "LATERAL"
+        | "BEGIN" | "COMMIT" | "ROLLBACK" | "GRANT" | "REVOKE" | "ALTER" | "DROP"
+        | "COPY" | "VACUUM" | "ANALYZE" | "REINDEX" | "CLUSTER" | "SAVEPOINT" | "RELEASE"
+        | "LISTEN" | "NOTIFY" | "UNLISTEN" | "DO" | "EXPLAIN" | "RESET" | "SHOW" | "PREPARE"
+        | "DEALLOCATE" | "DECLARE" | "FETCH" | "MOVE" | "CLOSE" | "MERGE" | "INTO"
+        | "RETURNING" | "CONFLICT" | "PARTITION" | "LIKE"
+        | "COLLATE" | "AT" | "ZONE" | "INTERVAL" | "SIMILAR" | "VERBOSE"
+        | "PROCEDURE",
+
+    // ---- expressions ----
 
     _expression: precedence _primary {
         or: left "OR" => logical_expression,
