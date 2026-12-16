@@ -10,8 +10,6 @@
 //! - **A single-line `If x Then y = 1` is not modelled.** A statement body is a
 //!   run of lines that ends at `End If`, so the one-line form has nowhere to go
 //!   and is reported as an error rather than silently accepted.
-//! - **Attributes (`<Serializable>`)** are not modelled; `<` lexes as an
-//!   operator and the line is an error.
 //! - **`=` is one operator.** VB uses it for assignment and for equality, so
 //!   `If x = 1 Then` contains an `assignment` node in this tree. The line is
 //!   parsed the way VB's own grammar would parse it; only the node's name is
@@ -141,7 +139,8 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     _line: NEWLINE | _statement,
 
     _statement:
-        import_statement
+        attribute_statement
+        | import_statement
         | namespace_block
         | unmodified_declaration
         | declaration
@@ -165,6 +164,23 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         | call_statement,
 
     import_statement: "Imports" dotted_name NEWLINE,
+
+    /// An attribute line: `<Serializable()>`, `<Attr(x, Name:=y)>`, the
+    /// multi-line form (the lexer joins it, see `continues_line`) and the
+    /// inline form `<Attr()> Public Sub`. The line break after `>` is
+    /// optional, so an attribute written on the same line as the declaration
+    /// it decorates is read as two statements and not as an error. Attribute
+    /// contents are metadata: the rule names them and reads nothing from them.
+    attribute_statement: attribute_section NEWLINE?,
+    attribute_section: "<" _attribute ("," _attribute)* ">",
+    _attribute:
+        &(IDENT ":") attribute_target _attribute_name [attribute_arguments]
+        | _attribute_name [attribute_arguments],
+    attribute_target: (IDENT | "Module") ":",
+    _attribute_name: _name ("." _name)*,
+    attribute_arguments: "(" [_attribute_argument %? ","] ")",
+    _attribute_argument: &(_name ":" "=") named_attribute_argument | _expression,
+    named_attribute_argument: _name ":" "=" _expression,
     dotted_name: _name ("." _name)*,
     namespace_block: "Namespace" dotted_name NEWLINE _line* "End" "Namespace" NEWLINE,
 
@@ -206,7 +222,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     routine_end: "Sub" | "Function" | "Property",
 
     parameter_list: "(" [_parameter %? ","] ")",
-    _parameter: ["Optional"] ["ByVal" | "ByRef"] _name ["As" _type] ["=" _expression],
+    _parameter: attribute_section* ["Optional"] ["ByVal" | "ByRef"] _name ["As" _type] ["=" _expression],
 
     _type: _name ["." _name],
 
@@ -301,11 +317,14 @@ pub fn lex_vb(c: &mut Cursor) -> Kind {
             c.eat_while(|byte| matches!(byte, b' ' | b'\t' | b'\x0c'));
             WHITESPACE
         }
-        b'\n' => { c.bump(); NEWLINE }
+        b'\n' => {
+            c.bump();
+            if continues_line(c.previous()) { WHITESPACE } else { NEWLINE }
+        }
         b'\r' => {
             c.bump();
             c.eat(b'\n');
-            NEWLINE
+            if continues_line(c.previous()) { WHITESPACE } else { NEWLINE }
         }
         b'_' if matches!(c.peek_at(1), b'\n' | b'\r') => {
             c.bump();
@@ -374,6 +393,18 @@ pub fn lex_vb(c: &mut Cursor) -> Kind {
         b'?' => { c.bump(); QUESTION }
         _ => UNKNOWN,
     }
+}
+
+/// VB continues a statement on the next line when the line ends with an
+/// operator, a comma or an opener (implicit line continuation). The lexer
+/// joins the two lines by returning whitespace for the line break, exactly as
+/// it does for an explicit `_` continuation, so the grammar sees one line.
+fn continues_line(kind: Kind) -> bool {
+    matches!(
+        kind,
+        COMMA | LPAREN | LBRACE | LBRACKET | ASSIGN | AMP | PLUS | MINUS | STAR | SLASH | BACKSLASH | CARET | DOT
+            | KW_AND | KW_OR | KW_XOR | KW_MOD | KW_LIKE | KW_ANDALSO | KW_ORELSE
+    )
 }
 
 fn keyword(text: &[u8]) -> Kind {
@@ -460,6 +491,7 @@ mod tests {
 
     const VALID: &[(&str, &[&str])] = &[
         ("ArrayInitializer.vb", &["unmodified_declaration"]),
+        ("Attributes.vb", &["import_statement", "attribute_statement", "namespace_block"]),
         (
             "Structures.vb",
             &[
