@@ -15,8 +15,6 @@
 //! - **`if`/`while`/`for` bodies** have the same shape: their braces are words,
 //!   so the control flow is a command, not a block node.
 //! - **Variable substitution** `$x`, `$x(idx)` is one `variable` token.
-//! - **A missing final newline** is an error: every command needs its
-//!   terminator.
 
 use super::lex;
 use crate::deep::lexer::Cursor;
@@ -47,11 +45,12 @@ rust_graph_deep::grammar! { TCL {
 
     _command: proc_command | call_command,
 
-    proc_command: "proc" WORD _word* command_end,
-    call_command: _word+ command_end,
+    proc_command: "proc" _word+ command_end?,
+    call_command: _head _word* command_end?,
 
     command_end: NEWLINE | ";",
-    _word: WORD | BRACED | QUOTED | BRACKET | VARIABLE,
+    _head: WORD | BRACED | QUOTED | BRACKET | VARIABLE,
+    _word: _head | KW_PROC,
 } }
 
 pub fn lex_tcl(c: &mut Cursor) -> Kind {

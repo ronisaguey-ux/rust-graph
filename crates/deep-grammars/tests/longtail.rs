@@ -271,7 +271,7 @@ const MALFORMED: &[(&str, &str, &str)] = &[
     ("solidity_broken.sol", "solidity", "pragma_directive contract_definition"),
     ("sql_broken_insert.sql", "sql", "select_statement insert_statement"),
     ("sql_malformed.sql", "sql", "select_statement insert_statement create_table_statement"),
-    ("tcl_broken.tcl", "tcl", "proc_command"),
+    ("tcl_broken.tcl", "tcl", "proc_command ERROR"),
     ("yaml_broken.yaml", "yaml", "key_entry"),
     ("zig_broken.zig", "zig", "var_declaration fn_declaration"),
 ];
