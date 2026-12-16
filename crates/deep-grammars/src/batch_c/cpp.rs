@@ -241,7 +241,11 @@ rust_graph_deep::grammar! { CPP {
     function_definition: declaration_specifiers _declarator _function_tail compound_statement,
     scoped_user_function: scoped_type_name _declarator _function_tail compound_statement,
     plain_user_function: plain_type_name _declarator _function_tail compound_statement,
-    _function_tail: _cv_qualifier* ["noexcept"] ["override"] ["final"] ["->" _type_id],
+    _function_tail: _cv_qualifier* ["&" | "&&"] [noexcept_spec] ["override"] ["final"] ["->" _type_id],
+    /// `noexcept` and `noexcept(expr)`: the second form asks whether the
+    /// expression can throw, the first promises it cannot.
+    noexcept_spec: "noexcept" [noexcept_arguments],
+    noexcept_arguments: "(" _expression ")",
     _cv_qualifier: "const" | "volatile",
 
     // ---- declarations ----
@@ -263,7 +267,7 @@ rust_graph_deep::grammar! { CPP {
     constructor_declaration: user_type_name IDENT arguments ("," _init_declarator)* ";",
     _scoped_qualified_declaration: declaration_specifiers scoped_type_name (_init_declarator % ",") ";",
     _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
-    _init_declarator: _declarator attribute* ["=" _initializer],
+    _init_declarator: _declarator attribute* [_function_tail] [":" _expression@assign] ["=" ("default" | "delete" | _initializer)],
     _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign | initializer_list,
     initializer_list: "{" (_initializer %? ",") "}",
     designated_field: "." IDENT "=" _initializer,
@@ -351,9 +355,10 @@ rust_graph_deep::grammar! { CPP {
     _base_specifier: ["virtual"] [("public" | "private" | "protected")] _type_id,
     class_body: "{" _class_member* "}",
     _class_member:
-        &(IDENT parameter_list ("{" | ":")) constructor_definition
-        | &("~" IDENT parameter_list ("{" | ":")) destructor_definition
-        | &("~" IDENT parameter_list ";") destructor_declaration
+        &(IDENT parameter_list [noexcept_spec] ("{" | ":")) constructor_definition
+        | &(IDENT parameter_list [noexcept_spec] (";" | "=")) special_member_declaration
+        | &("~" IDENT parameter_list [noexcept_spec] ("{" | ":")) destructor_definition
+        | &("~" IDENT parameter_list [noexcept_spec] ";") destructor_declaration
         | &(declaration_specifiers _declarator _function_tail "{") function_definition
         | &(scoped_type_name _declarator _function_tail "{") scoped_user_function
         | &(plain_type_name _declarator _function_tail "{") plain_user_function
@@ -366,9 +371,11 @@ rust_graph_deep::grammar! { CPP {
         | ";",
     access_specifier: ("public" | "private" | "protected") ":",
     macro_access_specifier: IDENT ":",
-    constructor_definition: IDENT parameter_list [member_initializer_list] compound_statement,
-    destructor_definition: "~" IDENT parameter_list [member_initializer_list] compound_statement,
-    destructor_declaration: "~" IDENT parameter_list ";",
+    constructor_definition: IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
+    destructor_definition: "~" IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
+    destructor_declaration: "~" IDENT parameter_list [noexcept_spec] ";",
+    /// `Foo();`, `Foo() = default;`, `Foo(const Foo&) = delete;`.
+    special_member_declaration: IDENT parameter_list [noexcept_spec] ["=" ("default" | "delete" | NUMBER)] ";",
     member_initializer_list: ":" (_member_initializer % ","),
     _member_initializer: user_type_name member_initializer_args,
     member_initializer_args: arguments | initializer_list,
@@ -384,13 +391,13 @@ rust_graph_deep::grammar! { CPP {
     _declarator_suffix: array_suffix | parameter_list,
     array_suffix: "[" [_expression] "]",
     parameter_list: "(" (_parameter % ",") ")",
-    _parameter:
+    _parameter: _parameter_shape ["=" _expression@assign] | "...",
+    _parameter_shape:
         &(scoped_type_name) _scoped_user_parameter
         | _user_type_parameter
         | &(declaration_specifiers scoped_type_name) _scoped_parameter
         | &(declaration_specifiers user_type_name) _specified_user_parameter
-        | _default_parameter
-        | "...",
+        | _default_parameter,
     _scoped_user_parameter: scoped_type_name _declarator,
     _user_type_parameter: plain_type_name _declarator_or_abstract,
     _scoped_parameter: declaration_specifiers scoped_type_name [_declarator_or_abstract],
@@ -547,7 +554,7 @@ rust_graph_deep::grammar! { CPP {
     new_placement: "(" (_argument %? ",") ")",
     delete_expression: "delete" [empty_brackets] _expression@unary,
     empty_brackets: "[" "]",
-    lambda_expression: lambda_capture [parameter_list] compound_statement,
+    lambda_expression: lambda_capture [parameter_list] ["mutable"] [noexcept_spec] ["->" _type_id] compound_statement,
     lambda_capture: "[" (_capture_item %? ",") "]",
     _capture_item: "=" IDENT | "&" IDENT | "=" | "&" | "this" | IDENT,
     arguments: "(" (_argument %? ",") ")",
