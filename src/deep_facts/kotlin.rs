@@ -492,7 +492,16 @@ impl<'a> Walker<'a> {
                                         parts.push(format!("[\"c\",{cidx},{recv},[{}]]", args.join(",")));
                                     }
                                 }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
+                                // `this` is the receiver the record calls `self` everywhere
+                                // else: `this.foo.bar` and `foo.bar` name the same member.
+                                let shown = if full == "this" {
+                                    "self".to_string()
+                                } else if let Some(rest) = full.strip_prefix("this.") {
+                                    format!("self.{rest}")
+                                } else {
+                                    full.clone()
+                                };
+                                parts.push(format!("[\"n\",\"{shown}\"]"));
                             }
                             continue;
                         }
