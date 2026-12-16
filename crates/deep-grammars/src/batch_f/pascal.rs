@@ -29,6 +29,14 @@ rust_graph_deep::grammar! { PASCAL {
     name = "pascal";
     lex = lex_pascal;
 
+    /// An asm ... end block is assembly, not Pascal: the lexer hands the
+    /// parser one run of bytes at a time until the terminating end.
+    modes {
+        ASM = lex_pascal_asm,
+    }
+    switch KW_ASM => push ASM;
+    switch ASM_END => pop;
+
     tokens {
         LPAREN = "(" open parens,
         RPAREN = ")" close parens,
@@ -112,6 +120,30 @@ rust_graph_deep::grammar! { PASCAL {
         KW_OPERATOR = "operator",
         KW_CONSTRUCTOR = "constructor",
         KW_DESTRUCTOR = "destructor",
+        KW_TRY = "try",
+        KW_EXCEPT = "except",
+        KW_FINALLY = "finally",
+        KW_RAISE = "raise",
+        KW_INHERITED = "inherited",
+        KW_ON = "on",
+        KW_IS = "is",
+        KW_AS = "as",
+        KW_XOR = "xor",
+        KW_THREADVAR = "threadvar",
+        KW_PACKED = "packed",
+        KW_ABSOLUTE = "absolute",
+        KW_LABEL = "label",
+        KW_GOTO = "goto",
+        KW_ASM = "asm",
+        KW_GENERIC = "generic",
+        KW_SPECIALIZE = "specialize",
+        KW_REFERENCE = "reference",
+
+        /// The bytes of an asm ... end block: assembly text, not Pascal.
+        ASM_TEXT = "asm_text",
+        /// The end that closes an asm block, kept apart from the block
+        /// keyword so it cannot close the enclosing begin by mistake.
+        ASM_END = "asm_end",
     }
 
     file: _item*,
@@ -129,6 +161,7 @@ rust_graph_deep::grammar! { PASCAL {
         | const_section
         | type_section
         | var_section
+        | label_section
         | routine_declaration,
 
     program_header: "program" _name [program_parameters] ";",
@@ -136,39 +169,49 @@ rust_graph_deep::grammar! { PASCAL {
     unit_header: "unit" dotted_name ";",
     section_marker: ("interface" | "implementation"),
     init_section: ("initialization" | "finalization") _statements,
-    uses_clause: "uses" dotted_name ("," dotted_name)* ";",
+    uses_clause: "uses" dotted_name ["in" STRING] ("," dotted_name ["in" STRING])* ";",
+    label_section: "label" label_name ("," label_name)* ";",
+    label_name: _name | NUMBER,
     dotted_name: _name ("." _name)*,
     identifier_list: _name ("," _name)*,
 
     const_section: ("const" | "resourcestring") const_declaration+,
-    const_declaration: _name [":" _type] ["=" _expression] ";",
+    const_declaration: identifier_list [":" _type] ["=" _expression] ";",
     type_section: "type" type_declaration+,
-    type_declaration: _name "=" _type ";",
-    var_section: "var" variable_declaration+,
-    variable_declaration: identifier_list ":" _type ["=" _expression] ";",
+    type_declaration: ["generic"] _name [generic_parameters] "=" _type ";",
+    generic_parameters: "<" _name ("," _name)* ">",
+    generic_arguments: "<" _type ("," _type)* ">",
+    var_section: ("var" | "threadvar") variable_declaration+,
+    variable_declaration: identifier_list ":" _type ["=" _expression] ["absolute" _expression] ";",
 
     _type:
-        "record" field_list "end"
+        "packed" _type
+        | "record" field_list "end"
         | class_type
         | interface_type
         | array_type
         | enumeration_type
         | "set" "of" _type
         | "^" _type
-        | _name,
+        | procedural_type
+        | "specialize" _type [generic_arguments]
+        | _name [shortstring_index] [generic_arguments],
+    shortstring_index: "[" _expression "]",
 
     // Object Pascal class types: a declaration with a member body, a class
     // reference (class of T) or a forward class. The body is optional so a
     // forward declaration does not leave a MISSING end behind.
-    class_type:
-        "class" "of" _type
-        | "class" [class_parents] [class_body "end"],
-    interface_type: "interface" [class_parents] [class_body "end"],
-    class_parents: "(" _name ("," _name)* ")",
+    class_type: "class" [class_of] [class_parents] [class_body] ["end"],
+    class_of: "of" _type,
+    interface_type: "interface" [class_parents] [interface_guid] [class_body "end"],
+    interface_guid: "[" STRING "]",
+    class_parents: "(" class_parent ("," class_parent)* ")",
+    class_parent: _name [generic_arguments],
     class_body: class_member*,
     class_member:
         class_visibility
         | class_operator
+        | class_prefixed
         | routine_declaration
         | property_declaration
         | const_section
@@ -177,27 +220,48 @@ rust_graph_deep::grammar! { PASCAL {
         | class_field
         | class_directive,
     class_visibility: ["strict"] ("private" | "protected" | "public" | "published" | "automated"),
-    class_operator: "class" ("operator" | "procedure" | "function") _name [parameters] [":" _type] ";",
-    class_field: identifier_list ":" _type ["=" _expression] ";",
+    class_operator: "class" ("operator" | "procedure" | "function" | "constructor" | "destructor") operator_name [parameters] [":" _type] ";",
+    class_prefixed: "class" (var_section | const_section | type_section | property_declaration | class_field),
+    class_field: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [";"],
     property_declaration: "property" _name [":" _type] property_specifier* ";",
     property_specifier: _name [_expression] | property_parameters,
     property_parameters: "[" [_parameter %? ";"] "]",
     // virtual;, override;, overload;, cdecl; and the other method directives.
     class_directive: _name ";",
 
-    field_list: (identifier_list ":" _type ";")*,
+    field_list: (record_field | variant_case | record_member)*,
+    record_field: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [";"],
+    record_member:
+        class_visibility
+        | class_operator
+        | class_prefixed
+        | routine_declaration
+        | property_declaration
+        | const_section
+        | type_section
+        | var_section
+        | class_directive,
+    variant_case: "case" [_name ":"] _type "of" variant_part* ["else" variant_fields ";"],
+    variant_fields: "(" field_list ")",
+    variant_part: case_label ("," case_label)* ":" variant_fields [";"],
     parameters: "(" [_parameter %? ";"] ")",
-    _parameter: [("const" | "var" | "out")] identifier_list ":" _type,
+    procedural_type: ["reference" "to"] ("procedure" | "function") [parameters] [":" _type] ["of" _name],
+    _parameter: [("const" | "var" | "out")] identifier_list ":" _type ["=" _expression],
     routine_declaration:
-        ("procedure" | "function" | "constructor" | "destructor")
+        ("procedure" | "function" | "constructor" | "destructor") _routine_name [generic_parameters] [parameters] [":" _type] ";" (routine_directive | _declaration)* [body]
+        | "operator" operator_name [parameters] [":" _type] ";" (routine_directive | _declaration)* [body],
+    /// TChild.Run: the method's class is a node of its own so the method stays
+    /// the first identifier the record readers see.
+    _routine_name: &(_name ".") receiver _name | _name,
+    receiver: _name ".",
+    operator_name:
         _name
-        [parameters]
-        [":" _type]
-        ";"
-        _declaration*
-        [body],
+        | "+" | "-" | "*" | "/" | "=" | "<" | ">" | "<=" | ">=" | "<>" | ":="
+        | "in" | "not" | "and" | "or" | "xor" | "div" | "mod" | "shl" | "shr",
+    routine_directive: _name (_name | STRING | NUMBER | ",")* ";",
 
-    body: "begin" _statements "end" ";" | "forward" ";",
+    body: "begin" _statements "end" ";" | asm_body ";" | "forward" ";",
+    asm_body: "asm" ASM_TEXT* "asm_end",
     unit_end: "end" ".",
 
     block: "begin" _statements "end",
@@ -213,23 +277,42 @@ rust_graph_deep::grammar! { PASCAL {
         | repeat_statement
         | case_statement
         | with_statement
+        | try_statement
+        | raise_statement
+        | inherited_statement
+        | asm_statement
+        | goto_statement
+        | labeled_statement
         | expression_statement,
 
     if_statement: "if" _expression "then" _statement ["else" _statement],
     while_statement: "while" _expression "do" _statement,
-    for_statement: "for" _name ":=" _expression ("to" | "downto") _expression "do" _statement,
+    for_statement:
+        "for" _name ":=" _expression ("to" | "downto") _expression "do" _statement
+        | "for" _name "in" _expression "do" _statement,
     repeat_statement: "repeat" _statements "until" _expression,
     case_statement: "case" _expression "of" case_branch* ["else" _statements] "end",
-    case_branch: case_label ("," case_label)* ":" _statement ";",
-    case_label: _expression,
+    case_branch: case_label ("," case_label)* ":" _statement [";"],
+    case_label: _expression [".." _expression],
     with_statement: "with" _expression ("," _expression)* "do" _statement,
+    try_statement: "try" _statements try_tail,
+    try_tail:
+        "finally" _statements "end"
+        | "except" except_handlers "end",
+    except_handlers: (exception_handler | _statement ";")* ["else" _statements],
+    exception_handler: "on" _name [":" _type] "do" [_statement] [";"],
+    raise_statement: "raise" [_expression],
+    inherited_statement: "inherited" [_expression],
+    asm_statement: "asm" ASM_TEXT* "asm_end",
+    goto_statement: "goto" _expression,
+    labeled_statement: (NUMBER | _name) ":" _statement,
     expression_statement: _expression,
 
     _expression: precedence _primary {
         right ":=" => assignment,
-        left "=" | "<>" | "<" | ">" | "<=" | ">=" | "in" => comparison,
+        left "=" | "<>" | "<" | ">" | "<=" | ">=" | "in" | "is" | "as" => comparison,
         left "or" => logical,
-        left "and" => logical,
+        left "and" | "xor" => logical,
         left "+" | "-" => additive,
         left "*" | "/" | "div" | "mod" | "shl" | "shr" => multiplicative,
         prefix "not" | "-" | "+" | "@" => unary,
@@ -240,9 +323,9 @@ rust_graph_deep::grammar! { PASCAL {
     },
 
     _argument: _expression | _name ":" _expression,
-    array_type: "array" [array_indices] "of" _type,
+    array_type: "array" [array_indices] "of" (_type | "const"),
     array_indices: "[" _expression (".." _expression)? ("," _expression (".." _expression)?)* "]",
-    enumeration_type: "(" _name ("," _name)* ")",
+    enumeration_type: "(" _name ["=" _expression] ("," _name ["=" _expression])* ")",
     index_expression: "[" _expression ("," _expression)* "]",
     call_arguments: "(" [_argument %? ","] ")",
     _primary:
@@ -252,12 +335,21 @@ rust_graph_deep::grammar! { PASCAL {
         | "nil"
         | "true"
         | "false"
+        | set_constructor
         | parenthesized_expression,
     _name: IDENT,
+    set_constructor: "[" [set_element %? ","] "]",
+    set_element: _expression [".." _expression],
     parenthesized_expression: "(" _expression ("," _expression)* ")",
 } }
 
 pub fn lex_pascal(c: &mut Cursor) -> Kind {
+    // A UTF-8 BOM opens seven files of the corpus; the one-pass lexer skips it
+    // and an UNKNOWN token here would put an error before the program header.
+    if c.pos() == 0 && c.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        c.bump_n(3);
+        return WHITESPACE;
+    }
     let byte = c.peek();
     match byte {
         b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' => {
@@ -355,6 +447,95 @@ pub fn lex_pascal(c: &mut Cursor) -> Kind {
     }
 }
 
+/// The step lexer for the inside of an asm ... end block.
+///
+/// Assembly is not Pascal: the bytes between the two words are opaque. This
+/// mode returns them as ASM_TEXT runs and the one word end, outside a
+/// string or comment, as ASM_END so the block closes on its own token.
+/// Trivia is skipped exactly as in code so a directive or comment inside the
+/// block cannot hide the terminator.
+pub fn lex_pascal_asm(c: &mut Cursor) -> Kind {
+    loop {
+        if c.at_end() {
+            return ASM_END;
+        }
+        match c.peek() {
+            b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' => {
+                c.eat_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c'));
+            }
+            b'{' => {
+                c.eat_while(|byte| byte != b'}');
+                c.eat(b'}');
+            }
+            b'(' if c.peek_at(1) == b'*' => {
+                lex::block_comment(c, b"(*", b"*)", false);
+            }
+            b'/' if c.peek_at(1) == b'/' => {
+                lex::line_comment(c);
+            }
+            _ => break,
+        }
+    }
+    if c.at_end() {
+        return ASM_END;
+    }
+    if c.peek() == b'\'' {
+        c.bump();
+        loop {
+            if c.at_end() {
+                return ASM_TEXT;
+            }
+            if c.peek() == b'\'' {
+                c.bump();
+                if c.peek() == b'\'' {
+                    c.bump();
+                    continue;
+                }
+                return ASM_TEXT;
+            }
+            c.bump_char();
+        }
+    }
+    if asm_end_word(c) {
+        c.bump_n(3);
+        return ASM_END;
+    }
+    let mut previous = 0u8;
+    let mut consumed = 0usize;
+    loop {
+        if c.at_end() {
+            break;
+        }
+        let byte = c.peek();
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'\'') {
+            break;
+        }
+        if byte == b'{' || (byte == b'(' && c.peek_at(1) == b'*') || (byte == b'/' && c.peek_at(1) == b'/') {
+            break;
+        }
+        if consumed > 0
+            && asm_end_word(c)
+            && !previous.is_ascii_alphanumeric()
+            && previous != b'_'
+        {
+            break;
+        }
+        previous = byte;
+        c.bump_char();
+        consumed += 1;
+    }
+    ASM_TEXT
+}
+
+/// Whether the cursor sits on the word end with a word boundary after it.
+fn asm_end_word(c: &mut Cursor) -> bool {
+    matches!(c.peek(), b'e' | b'E')
+        && matches!(c.peek_at(1), b'n' | b'N')
+        && matches!(c.peek_at(2), b'd' | b'D')
+        && !c.peek_at(3).is_ascii_alphanumeric()
+        && c.peek_at(3) != b'_'
+}
+
 fn keyword(text: &[u8]) -> Kind {
     match text {
         b"PROGRAM" => KW_PROGRAM,
@@ -389,6 +570,8 @@ fn keyword(text: &[u8]) -> Kind {
         b"FUNCTION" => KW_FUNCTION,
         b"FORWARD" => KW_FORWARD,
         b"IN" => KW_IN,
+        b"OUT" => KW_OUT,
+        b"SET" => KW_SET,
         b"NIL" => KW_NIL,
         b"AND" => KW_AND,
         b"OR" => KW_OR,
@@ -410,6 +593,24 @@ fn keyword(text: &[u8]) -> Kind {
         b"OPERATOR" => KW_OPERATOR,
         b"CONSTRUCTOR" => KW_CONSTRUCTOR,
         b"DESTRUCTOR" => KW_DESTRUCTOR,
+        b"TRY" => KW_TRY,
+        b"EXCEPT" => KW_EXCEPT,
+        b"FINALLY" => KW_FINALLY,
+        b"RAISE" => KW_RAISE,
+        b"INHERITED" => KW_INHERITED,
+        b"ON" => KW_ON,
+        b"IS" => KW_IS,
+        b"AS" => KW_AS,
+        b"XOR" => KW_XOR,
+        b"THREADVAR" => KW_THREADVAR,
+        b"PACKED" => KW_PACKED,
+        b"ABSOLUTE" => KW_ABSOLUTE,
+        b"LABEL" => KW_LABEL,
+        b"GOTO" => KW_GOTO,
+        b"ASM" => KW_ASM,
+        b"GENERIC" => KW_GENERIC,
+        b"SPECIALIZE" => KW_SPECIALIZE,
+        b"REFERENCE" => KW_REFERENCE,
         _ => IDENT,
     }
 }
@@ -514,6 +715,65 @@ mod tests {
     #[test]
     fn class_and_interface_type_bodies_parse() {
         let src = b"type\n  IFoo = interface\n    procedure Bar;\n  end;\n  TFoo = class(TObject)\n  private\n    FX: Integer;\n  public\n    procedure Bar; virtual;\n    property X: Integer read FX write FX;\n    constructor Create;\n  end;\n  TForward = class;\n  TRef = class of TFoo;";
+        let result = harness::parse(&PASCAL, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
+    }
+
+    /// The Free Pascal statements and declarations the corpus is made of: an
+    /// exception block with an on-handler, inherited and raise inside it, an
+    /// asm block whose bytes are not Pascal, and the routine directives
+    /// (cdecl, external) that follow a header.
+    #[test]
+    fn try_inherited_raise_asm_and_directives_parse() {
+        let src = br#"function Ext: Integer; cdecl; external 'libc' name 'ext';
+
+procedure TChild.Run;
+var
+  P: Pointer absolute 0;
+begin
+  try
+    inherited Run;
+    raise Exception.Create('x');
+  except
+    on E: Exception do
+      WriteLn(E.Message);
+  end;
+  try
+    asm
+      mov eax, [P]
+      mov [P], eax
+    end;
+  finally
+    WriteLn('done');
+  end;
+end;"#;
+        let result = harness::parse(&PASCAL, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
+    }
+
+    /// Records with a variant part, packed layout, enumeration values, a set
+    /// constructor and the is/as operators.
+    #[test]
+    fn variants_sets_and_operators_parse() {
+        let src = br#"type
+  TKind = (kA = 1, kB, kC);
+  TRec = packed record
+    A: Integer;
+    case Kind: Integer of
+      0: (B: Byte);
+      1: (C: Char);
+  end;
+
+var
+  R: TRec;
+  S: set of Byte;
+  O: TObject;
+begin
+  S := [1, 2..3];
+  S := [];
+  if O is TRec then O := O as TRec;
+  for I in S do WriteLn(I);
+end."#;
         let result = harness::parse(&PASCAL, src);
         assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
     }
