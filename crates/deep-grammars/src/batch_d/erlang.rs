@@ -231,9 +231,13 @@ rust_graph_deep::grammar! { ERLANG {
     catch_item: _expression [":" _expression] [":" _expression] [guard] "->" body,
     map_literal: "#" map_body,
     map_update: "#" map_body,
-    record_ref: "#" record_name [record_body],
-    record_suffix: "#" record_name [record_body],
+    /// A record expression is a body or a field access, never a bare name:
+    /// `#rec.method_type` has no body, and leaving the dot optional let the
+    /// form terminator take it (`.method_type, Ms` became a new form).
+    record_ref: "#" record_name (record_body | "." record_field_name),
+    record_suffix: "#" record_name (record_body | "." record_field_name),
     record_name: ATOM | VARIABLE | QUOTED_ATOM,
+    record_field_name: ATOM | VARIABLE | QUOTED_ATOM,
     record_body: "{" [(record_field %? ",")] "}",
     record_field: _expression,
     map_body: "{" [(map_field %? ",")] "}",
