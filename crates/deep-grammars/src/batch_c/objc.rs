@@ -225,7 +225,11 @@ rust_graph_deep::grammar! { OBJC {
     /// `FOUNDATION_EXPORT double VersionNumber;`: an export or visibility
     /// macro in front of a declaration. The macro is a name to the one-pass
     /// reader and the declaration follows it on the same line.
-    export_macro_declaration: IDENT (declaration_specifiers | plain_type_name) ["const" | "volatile"] (_init_declarator % ",") macro_attribute* ";",
+    export_macro_declaration: IDENT (_export_specifier+ | plain_type_name) ["const" | "volatile"] (_init_declarator % ",") macro_attribute* ";",
+    /// Every specifier an export declaration opens with, `typedef` excepted: a
+    /// bare macro in front of a typedef (`NS_ASSUME_NONNULL_BEGIN` over
+    /// `typedef NSString *Name;`) is a macro item, not an export of a type.
+    _export_specifier: "extern" | "static" | "auto" | "register" | "inline" | "const" | "volatile" | type_specifier,
     /// `NS_ASSUME_NONNULL_BEGIN` on a line of its own: a bare macro with no
     /// arguments and no semicolon, which every modern Apple header opens and
     /// closes with. Nothing else at file scope is a single name, so the guard
