@@ -99,9 +99,55 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn go_statements(&mut self, block: u32) {
+        // A block's children are statements, but a bare expression is one too
+        // (`x != x`, `m[s]`, `nil` as a statement) and the grammar has no
+        // node for the wrapper: the expression itself is the child. The
+        // top-level entries of a source file are declarations, which the walk
+        // reads through `go_enter`, so the fallback is the block's alone.
+        let statement_block = self.kind(block) == "block";
         for child in self.children(block) {
-            self.go_statement(child);
+            if self.go_statement(child) {
+                continue;
+            }
+            if statement_block {
+                self.go_expression_statement(child);
+            }
         }
+    }
+
+    /// A bare expression where Go allows only a statement: `c1`, `x != x`,
+    /// `m[s]`, `nil`. `go_statement` has no arm for it (nothing names or
+    /// binds), but the one-pass lexer writes one `x` event for the line, so
+    /// the value is the event. Only expression kinds: a `block`, an `if` or a
+    /// type declaration is a statement the walk handles elsewhere, and writing
+    /// a value for one here would double its events.
+    fn go_expression_statement(&mut self, id: u32) {
+        if !matches!(
+            self.kind(id),
+            "identifier"
+                | "int_literal"
+                | "float_literal"
+                | "imaginary_literal"
+                | "rune_literal"
+                | "interpreted_string_literal"
+                | "raw_string_literal"
+                | "func_literal"
+                | "parenthesized_expression"
+                | "index_expression"
+                | "selector_expression"
+                | "type_assertion_expression"
+                | "composite_literal"
+                | "unary_expression"
+                | "binary_expression"
+        ) {
+            return;
+        }
+        let value = self.decl_value(id);
+        if value.is_empty() {
+            return;
+        }
+        let line = self.line(id);
+        self.lexer_event(b'x', line, &[], &value, false);
     }
 
 
@@ -118,13 +164,40 @@ impl<'a> Walker<'a> {
             // label as a statement of its own, and the statement it labels is
             // a statement too. Dropped whole, the statement was a lost event.
             "labeled_statement" => {
-                let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != ":").collect();
-                if let Some((&label, body)) = parts.split_first() {
-                    let value = self.decl_value(label);
-                    let line = self.line(label);
+                // `L7a: L7b:` on one line is one statement to the one-pass
+                // lexer, which ends a statement at a line break and not at the
+                // label's `:`: it wrote `m:[n:L7a,n:L7b]` where two events
+                // here paired with neither. Labels on different lines stay
+                // separate statements, exactly as the lexer reads them.
+                let line = self.line(id);
+                let mut labels: Vec<String> = Vec::new();
+                let mut at = id;
+                let mut body: Vec<u32> = Vec::new();
+                loop {
+                    let parts: Vec<u32> = self.children(at).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != ":").collect();
+                    let Some((&label, rest)) = parts.split_first() else { break };
+                    labels.push(self.decl_value(label));
+                    if let [next] = rest {
+                        let next = *next;
+                        if self.kind(next) == "labeled_statement" && self.line(next) == line {
+                            at = next;
+                            continue;
+                        }
+                    }
+                    body = rest.to_vec();
+                    break;
+                }
+                let value = match labels.len() {
+                    0 => String::new(),
+                    1 => labels.pop().unwrap_or_default(),
+                    _ => format!("[\"m\",[{}]]", labels.join(",")),
+                };
+                if !value.is_empty() {
                     self.lexer_event(b'x', line, &[], &value, false);
-                    for &child in body {
-                        self.go_statement(child);
+                }
+                for child in body {
+                    if !self.go_statement(child) {
+                        self.go_expression_statement(child);
                     }
                 }
             }
