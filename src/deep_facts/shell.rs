@@ -82,7 +82,15 @@ impl<'a> Walker<'a> {
                     let clean = raw_tok.trim_matches(|c| c == '"' || c == '\'');
                     if !clean.is_empty() {
                         let norm_dot = clean.replace('/', ".").replace("${", "").replace('}', "").replace('$', "");
-                        let norm_dot = norm_dot.trim_matches('.').to_string();
+                        // An absolute path normalises to a leading dot
+                        // (`/usr/...` -> `.usr...`), and the one-pass lexer
+                        // keeps it; trimming it wrote a module the lexer never
+                        // has (chruby.plugin.zsh).
+                        let norm_dot = if norm_dot.starts_with('.') {
+                            norm_dot.trim_end_matches('.').to_string()
+                        } else {
+                            norm_dot.trim_matches('.').to_string()
+                        };
                         let base = clean.rsplit('/').next().unwrap_or(clean).to_string();
                         for mod_cand in [clean.to_string(), base.clone(), norm_dot.clone()] {
                             if mod_cand.is_empty() { continue; }
@@ -422,6 +430,31 @@ impl<'a> Walker<'a> {
                 if !sym.events.is_empty() { sym.events.push(','); }
                 sym.events.push_str(&ev);
             }
+        }
+
+        // 4. The one-pass lexer names a namespaced function by its last `::`
+        // segment (`function kube::util::foo` is `foo`, key `util.foo`),
+        // while the CST keeps the whole word as the name. Rename to the leaf so
+        // the guard pairs the definition; a leaf already taken keeps the full
+        // name so two symbols never share a key.
+        let mut taken: std::collections::HashSet<String> =
+            self.facts.symbols.iter().map(|sym| sym.key.clone()).collect();
+        for sym in &mut self.facts.symbols {
+            if sym.kind != KIND_FUNCTION || !sym.name.contains("::") {
+                continue;
+            }
+            let leaf = sym.name.rsplit("::").next().unwrap_or("").to_string();
+            if leaf.is_empty() || leaf == sym.name {
+                continue;
+            }
+            taken.remove(&sym.key);
+            if taken.contains(&leaf) {
+                taken.insert(sym.key.clone());
+                continue;
+            }
+            sym.name = leaf.clone();
+            sym.key = leaf.clone();
+            taken.insert(leaf);
         }
     }
 
