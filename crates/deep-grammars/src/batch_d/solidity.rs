@@ -244,6 +244,7 @@ rust_graph_deep::grammar! { SOLIDITY {
         | break_statement
         | continue_statement
         | emit_statement
+        | &(IDENT error_call ";") revert_statement
         | &(tuple_lhs "=") tuple_assignment
         | &(local_type [storage_location] IDENT) variable_declaration
         | expression_statement,
@@ -261,6 +262,8 @@ rust_graph_deep::grammar! { SOLIDITY {
     break_statement: "break" ";",
     continue_statement: "continue" ";",
     emit_statement: "emit" _expression ";",
+    revert_statement: IDENT error_call ";",
+    error_call: ident_path call_arguments,
     tuple_assignment: tuple_lhs "=" _expression ";",
     tuple_lhs: "(" [tuple_element] (tuple_rest)* ")",
     tuple_rest: "," [tuple_element],
@@ -341,7 +344,10 @@ pub fn lex_solidity(c: &mut Cursor) -> Kind {
         b'0'..=b'9' => { lex::number(c); NUMBER }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => {
             let start = c.rest();
-            let length = c.eat_while(lex::is_word_byte);
+            // Dollar starts an identifier but is not a word byte, so the first
+            // byte is consumed here: a zero-length token makes no progress.
+            c.bump();
+            let length = 1 + c.eat_while(|byte| lex::is_word_byte(byte) || byte == b'$');
             keyword(&start[..length])
         }
         b'(' => { c.bump(); LPAREN }
