@@ -321,9 +321,13 @@ rust_graph_deep::grammar! { DART {
         | &(_head_token IDENT) function_declaration
         | &(IDENT "<" _head_token) function_declaration
         | expression_statement
+        // After the expression reading, so `a ? b : c;` stays a conditional:
+        // only then is `T? name` a declaration and not a ternary.
+        | &(_head_token "?" IDENT) nullable_local_declaration
         | ";",
 
     _head_token: IDENT | "void" | "dynamic" | "int" | "double" | "num" | "bool",
+    nullable_local_declaration: _type IDENT ["=" _expression] ("," IDENT ["=" _expression])* ";",
     getter_declaration: _type "get" IDENT (block | "=>" _expression ";" | ";"),
     block: "{" _statement* "}",
     if_statement: "if" paren_expression _statement ["else" _statement],
@@ -381,9 +385,9 @@ rust_graph_deep::grammar! { DART {
         prefix "await" | "new" => await_expression,
         postfix "++" | "--" => update,
         prefix "++" | "--" => update,
-        // `AlwaysStoppedAnimation<Color?>(x)` and `Future<void>.value()`: type
+        // AlwaysStoppedAnimation<Color?>(x) and Future<void>.value(): type
         // arguments then a call or a member. The trials tell them from
-        // `a < b > c`, which is a comparison.
+        // a < b > c, which is a comparison.
         postfix &(generic_member) generic_member => member,
         postfix &(generic_call) generic_call => call,
         postfix argument_list => call,
