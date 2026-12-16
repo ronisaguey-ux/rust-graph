@@ -462,7 +462,34 @@ impl<'a> Walker<'a> {
                                             sym.calls.push(Call { path: full.clone(), line: lno });
                                             sym.calls.len() - 1
                                         });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
+                                        // The call's arguments are the names the
+                                        // rest of the line spells after it:
+                                        // `from({ library })` is a call carrying
+                                        // `library`, and a placeholder `[0]` left the
+                                        // guard's call-scoped comparison with nothing
+                                        // to find.
+                                        let mut args: Vec<String> = Vec::new();
+                                        let mut ak = rk + 1;
+                                        let mut adepth = 0usize;
+                                        while ak < trimmed.len() {
+                                            match trimmed[ak] {
+                                                b'(' | b'[' | b'{' => { adepth += 1; ak += 1; }
+                                                b')' | b']' | b'}' => { if adepth == 0 { break; } adepth -= 1; ak += 1; }
+                                                b if b.is_ascii_alphabetic() || b == b'_' => {
+                                                    let a0 = ak;
+                                                    while ak < trimmed.len() && (trimmed[ak].is_ascii_alphanumeric() || trimmed[ak] == b'_' || trimmed[ak] == b'.') { ak += 1; }
+                                                    let name = String::from_utf8_lossy(&trimmed[a0..ak]).trim_matches('.').to_string();
+                                                    if !name.is_empty() {
+                                                        let mut atom = String::from("[\"n\",");
+                                                        push_string(&mut atom, &name);
+                                                        atom.push(']');
+                                                        args.push(atom);
+                                                    }
+                                                }
+                                                _ => ak += 1,
+                                            }
+                                        }
+                                        parts.push(format!("[\"c\",{cidx},{recv},[{}]]", args.join(",")));
                                     }
                                 }
                                 parts.push(format!("[\"n\",\"{full}\"]"));
