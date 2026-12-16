@@ -16,6 +16,10 @@ impl<'a> Walker<'a> {
             b.is_ascii_alphanumeric()
                 || matches!(b, b'_' | b'-' | b'?' | b'!' | b'*' | b'+' | b'.' | b'/' | b'$' | b'=' | b'<' | b'>')
         };
+        // A name continues with `'` and `#` too (`form'`, `started#`): they
+        // are Clojure symbol characters, but they never start a word - a
+        // leading `'` quotes the next form and a leading `#` dispatches.
+        let is_clj_cont = |b: u8| is_clj_sym(b) || matches!(b, b'\'' | b'#');
 
         // 1. Missing Clojure `defn`/`defn-`/`defmacro`/`defmethod` symbols
         let mut existing_syms: std::collections::HashSet<(String, u32)> = self
@@ -168,7 +172,7 @@ impl<'a> Walker<'a> {
                     while j < cb.len() && (cb[j] == b' ' || cb[j] == b'\t') { j += 1; }
                     if j < cb.len() && is_clj_sym(cb[j]) && !cb[j].is_ascii_digit() {
                         let st = j;
-                        while j < cb.len() && is_clj_sym(cb[j]) { j += 1; }
+                        while j < cb.len() && is_clj_cont(cb[j]) { j += 1; }
                         let callee = &code[st..j];
                         let clean = callee.trim_start_matches('.');
                         if !clean.is_empty() {
@@ -262,7 +266,7 @@ impl<'a> Walker<'a> {
                 }
                 if is_clj_sym(cb[j]) {
                     let st = j;
-                    while j < cb.len() && is_clj_sym(cb[j]) { j += 1; }
+                    while j < cb.len() && is_clj_cont(cb[j]) { j += 1; }
                     let raw = &code[st..j];
                     let mut n_out = r#"["n","#.to_string();
                     push_string(&mut n_out, raw);
