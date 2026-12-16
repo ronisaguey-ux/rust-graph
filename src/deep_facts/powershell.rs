@@ -570,9 +570,7 @@ impl<'a> Walker<'a> {
         let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
 
         let tok_range_ps = |lo: usize, hi: usize, sidx: usize, n_c: usize| -> String {
-            let mut vals: Vec<String> = Vec::with_capacity(64);
-            for _ in 0..8 { vals.push("0".to_string()); }
-            for _ in 0..n_c { vals.push(format!(r#"["c",{sidx},0,[0]]"#)); }
+            let mut named: Vec<String> = Vec::new();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
                 let cl = lines[cur].trim();
@@ -598,11 +596,11 @@ impl<'a> Walker<'a> {
                             };
                             for w in [&low, &norm] {
                                 let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
-                                if seen.insert(nw.clone()) { vals.push(nw); }
+                                if seen.insert(nw.clone()) { named.push(nw); }
                             }
                             if let Some((head, _)) = norm.split_once('.') {
                                 let mut nw = r#"["n","#.to_string(); push_string(&mut nw, head); nw.push(']');
-                                if seen.insert(nw.clone()) { vals.push(nw); }
+                                if seen.insert(nw.clone()) { named.push(nw); }
                             }
                         }
                         continue;
@@ -610,6 +608,19 @@ impl<'a> Walker<'a> {
                     j += 1;
                 }
             }
+            // The names go inside the first call atom: the guard scopes a lexer
+            // call to the CST call atoms, and a name loose in the merge is not
+            // in that pool.
+            let mut vals: Vec<String> = Vec::with_capacity(64);
+            for _ in 0..8 { vals.push("0".to_string()); }
+            for index in 0..n_c {
+                if index == 0 && !named.is_empty() {
+                    vals.push(format!(r#"["c",{sidx},0,[{}]]"#, named.join(",")));
+                } else {
+                    vals.push(format!(r#"["c",{sidx},0,[0]]"#));
+                }
+            }
+            for name in &named { vals.push(name.clone()); }
             format!(r#"["m",[{}]]"#, vals.join(","))
         };
 
@@ -658,14 +669,21 @@ impl<'a> Walker<'a> {
                             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                             .collect();
                         if targets.len() >= 2 && targets.len() <= 6 {
-                            let vj = tok_range_ps(idx, (idx + 4).min(n_lines.saturating_sub(1)), sidx_top, 4);
-                            let mut ev = format!(r#"["a",{ln32},["#);
-                            for (ti, t) in targets.iter().enumerate() {
-                                if ti > 0 { ev.push(','); }
-                                push_string(&mut ev, t);
+                            // The row belongs to the symbol the line is in, not
+                            // only to the module: a target list read on one
+                            // symbol cannot pair an event written on another.
+                            let mut sites = vec![(top_si, sidx_top)];
+                            if enc_si != top_si { sites.push((enc_si, sidx)); }
+                            for (si, call) in sites {
+                                let vj = tok_range_ps(idx, (idx + 4).min(n_lines.saturating_sub(1)), call, 4);
+                                let mut ev = format!(r#"["a",{ln32},["#);
+                                for (ti, t) in targets.iter().enumerate() {
+                                    if ti > 0 { ev.push(','); }
+                                    push_string(&mut ev, t);
+                                }
+                                ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
+                                extra_ev[si].push(ev);
                             }
-                            ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
-                            extra_ev[top_si].push(ev);
                         }
                     }
                 }
