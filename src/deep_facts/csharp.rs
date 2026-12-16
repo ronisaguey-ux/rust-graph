@@ -781,6 +781,15 @@ impl<'a> Walker<'a> {
                         }
                     }
                     if let (Some(lt), Some(gt)) = (lhs_part.find('<'), lhs_part.rfind('>')) {
+                        // `MemberClass<T>.t_status = 1`: the one-pass reader cannot
+                        // name a generic base, so it writes the member with a leading
+                        // dot (`.t_status`) - the same convention the Java reader
+                        // follows in `decl_call`. Without this candidate the target
+                        // lists never matched and every such assignment fell back
+                        // (Conformance.dynamic.context.indexer.genclass.cs).
+                        if lt < gt && gt + 1 < lhs_part.len() && lhs_part.as_bytes()[gt + 1] == b'.' {
+                            cand_targets.push(vec![format!(".{lhs_nm}")]);
+                        }
                         if lt < gt && lhs_part[lt..gt].contains(',') {
                             let inner_g = &lhs_part[lt + 1..gt];
                             let mut g_targets: Vec<String> = Vec::new();

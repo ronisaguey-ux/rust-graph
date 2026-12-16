@@ -1543,12 +1543,16 @@ impl<'a> Walker<'a> {
                         .find(|&row| self.kind(row) != ":" && !self.is_layout(row) && Some(row) != inner.first().copied())
                         .map(|row| self.form(row))
                         .unwrap_or_else(|| "0".to_string());
-                    let mut keyed = "[\"k\",".to_string();
-                    push_string(&mut keyed, &name);
-                    keyed.push(',');
-                    keyed.push_str(&value);
-                    keyed.push(']');
-                    keyed
+                    // The one-pass reader writes a named attribute argument
+                    // as the merge of the name and the value
+                    // (`m:[n:DiagnosticId,n:Obsoletions.LegacyFormatterDiagId]`),
+                    // never as a call's keyed argument, so the keyed form it
+                    // wrote here drifted on every attributed enum member
+                    // (TypeAttributes.cs, IStream.cs, ITypeInfo.cs).
+                    let mut head = "[\"n\",".to_string();
+                    push_string(&mut head, &name);
+                    head.push(']');
+                    format!("[\"m\",[{head},{value}]]")
                 } else {
                     self.form(node)
                 };
@@ -1719,11 +1723,30 @@ impl<'a> Walker<'a> {
                 _ => format!("[\"m\",[{}]]", items.join(",")),
             }
         };
+        // The invocation is a call, and the one-pass reader writes a `c(...)`
+        // atom for the parentheses even when it splits the generic name into a
+        // merge. The merge alone carried no call at all, and a lexer value that
+        // is a call is compared against the calls of the merge: with none, the
+        // whole value was a loss (BinaryPrimitives.ReverseEndianness.cs wanted
+        // `call` inside the merge and the merge had none). The atom repeats
+        // the merge's names inside a call, so the scoped pool still carries
+        // them.
+        let call_atom = {
+            let mut items: Vec<String> = Vec::new();
+            if let Some(callee) = &callee_form {
+                items.push(callee.clone());
+            }
+            items.extend(type_args.iter().cloned());
+            if let Some(args) = &args_form {
+                items.push(args.clone());
+            }
+            format!("[\"c\",0,0,[{}]]", items.join(","))
+        };
         // With two or more type arguments (`Foo<A, B>(x)`), the one-pass reader
         // splits on `,` outside parentheses into a tuple: `m:[Foo, A]` then
         // `m:[B, x]`.
         if type_args.len() >= 2 {
-            let mut tuple = Vec::with_capacity(type_args.len());
+            let mut tuple = Vec::with_capacity(type_args.len() + 1);
             let last_idx = type_args.len() - 1;
             for (i, targ) in type_args.into_iter().enumerate() {
                 let mut elem = Vec::new();
@@ -1740,6 +1763,7 @@ impl<'a> Walker<'a> {
                 }
                 tuple.push(merge_vec(elem));
             }
+            tuple.push(call_atom.to_string());
             return format!("[\"t\",[{}]]", tuple.join(","));
         }
         let mut parts = Vec::new();
@@ -1752,6 +1776,7 @@ impl<'a> Walker<'a> {
         let a = args_form.unwrap_or_else(|| "0".to_string());
         parts.push(a);
         parts.extend(trailing);
+        parts.push(call_atom.to_string());
         merge_vec(parts)
     }
 
@@ -12309,11 +12334,50 @@ fn dotted_piece(text: &str) -> bool {
                 } else {
                     format!("{receiver_path}.{name}")
                 };
+                // `Scalar<T>.Convert(i)`: a C# receiver may carry type arguments,
+                // and the one-pass reader keeps them as names beside the receiver
+                // (`m:[n:Scalar,n:T,c(...)]`). The receiver slot named only the
+                // base, so every type argument was lost (Vector_1.cs, the four
+                // Vector* files; `n:T` missing on each line).
+                let mut type_arg_names: Vec<String> = Vec::new();
+                if self.language.name == "csharp" {
+                    if let Some(object) = object {
+                        let mut stack = vec![object];
+                        while let Some(node) = stack.pop() {
+                            for child in self.children(node) {
+                                if self.kind(child) == "type_arguments" {
+                                    for arg in self.children(child) {
+                                        if self.is_layout(arg) {
+                                            continue;
+                                        }
+                                        let arg_name = self.path_of(arg);
+                                        if !arg_name.is_empty() && !type_arg_names.iter().any(|n| n == &arg_name) {
+                                            type_arg_names.push(arg_name);
+                                        }
+                                    }
+                                } else {
+                                    stack.push(child);
+                                }
+                            }
+                        }
+                    }
+                }
                 let receiver = if !receiver_path.is_empty() && !receiver_path.starts_with('.') {
                     let mut out = "[\"n\",".to_string();
                     push_string(&mut out, &receiver_path);
                     out.push(']');
-                    out
+                    if type_arg_names.is_empty() {
+                        out
+                    } else {
+                        let mut items = vec![out];
+                        for name in &type_arg_names {
+                            let mut n = "[\"n\",".to_string();
+                            push_string(&mut n, name);
+                            n.push(']');
+                            items.push(n);
+                        }
+                        format!("[\"m\",[{}]]", items.join(","))
+                    }
                 } else {
                     receiver_call.unwrap_or_else(|| "0".to_string())
                 };
@@ -12770,6 +12834,11 @@ fn dotted_piece(text: &str) -> bool {
             | "navigation_expression"
             | "optional_chaining_expression"
             | "qualified_type"
+            // `global::System.Data.StrongTypingException`: a C# alias qualifier is
+            // a name separator, and read through the default arm the head was
+            // empty and the path came out `.Data.StrongTypingException` - a name
+            // that starts with a dot names nothing (newtonsoft CustomerDataSet).
+            | "alias_qualified_type"
             | "field_expression" if self.kind(id) != "field_expression" || self.facts.tag == "NIM" => {
                 let children = self.children(id);
                 let mut name = self.member_name(id);
