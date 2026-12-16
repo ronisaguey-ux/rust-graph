@@ -238,27 +238,33 @@ impl<'a> Walker<'a> {
             let targets_syms = enclosing_syms(line);
 
             let mut base_parts: Vec<String> = Vec::new();
+            let mut base_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut comma_count: usize = 0;
             let mut lparen_count: usize = 0;
-            let add_ps_tokens = |parts: &mut Vec<String>, s: &str, cc: &mut usize, lc: &mut usize| {
+            // The de-duplication is a set beside the vector: `parts` reaches
+            // 600 entries and a linear `contains` per token made the lookahead
+            // below quadratic in the line's length (13 ms per line on
+            // powershell/build.psm1). The set makes it O(1) and the vector keeps
+            // the order.
+            let add_ps_tokens = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, s: &str, cc: &mut usize, lc: &mut usize| {
                 for &b in s.as_bytes() {
                     if b == b',' { *cc += 1; }
                     else if b == b'(' { *lc += 1; }
                 }
-                let push_n = |parts: &mut Vec<String>, nm: &str| {
+                let push_n = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, nm: &str| {
                     if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_' || ch >= 0x80) { return; }
                     let mut n = String::from("[\"n\",");
                     push_string(&mut n, nm);
                     n.push(']');
-                    if !parts.contains(&n) { parts.push(n); }
+                    if !seen.contains(&n) { seen.insert(n.clone()); parts.push(n); }
                 };
-                let push_k = |parts: &mut Vec<String>, nm: &str| {
+                let push_k = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, nm: &str| {
                     if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_') { return; }
                     for cand in [nm.to_string(), nm.to_ascii_lowercase()] {
                         let mut k = String::from("[\"k\",");
                         push_string(&mut k, &cand);
                         k.push_str(",0]");
-                        if !parts.contains(&k) { parts.push(k); }
+                        if !seen.contains(&k) { seen.insert(k.clone()); parts.push(k); }
                     }
                 };
                 let sb = s.as_bytes();
@@ -272,7 +278,7 @@ impl<'a> Walker<'a> {
                             while end > 0 && (sb[end - 1] == b' ' || sb[end - 1] == b'\t') { end -= 1; }
                             let mut st = end;
                             while st > 0 && (sb[st - 1].is_ascii_alphanumeric() || sb[st - 1] == b'_') { st -= 1; }
-                            if st < end { push_k(parts, &s[st..end]); }
+                            if st < end { push_k(parts, seen, &s[st..end]); }
                         }
                     }
                     j += 1;
@@ -281,27 +287,27 @@ impl<'a> Walker<'a> {
                 for raw_tok in norm.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-')) {
                     let tok = raw_tok.trim_matches(|c| c == '.' || c == '-');
                     if tok.is_empty() { continue; }
-                    push_n(parts, tok);
+                    push_n(parts, seen, tok);
                     let low = tok.to_ascii_lowercase();
-                    if low != tok { push_n(parts, &low); }
-                    if low == "this" { push_n(parts, "self"); }
+                    if low != tok { push_n(parts, seen, &low); }
+                    if low == "this" { push_n(parts, seen, "self"); }
                     if tok.contains('.') {
                         let segs: Vec<&str> = tok.split('.').collect();
                         for seg in &segs {
-                            push_n(parts, seg);
+                            push_n(parts, seen, seg);
                             let sl = seg.to_ascii_lowercase();
-                            if sl != *seg { push_n(parts, &sl); }
+                            if sl != *seg { push_n(parts, seen, &sl); }
                         }
                         if segs.len() >= 3 {
                             for w in segs.windows(2) {
-                                push_n(parts, &format!("{}.{}", w[0], w[1]));
+                                push_n(parts, seen, &format!("{}.{}", w[0], w[1]));
                             }
                         }
                     }
                 }
             };
 
-            add_ps_tokens(&mut base_parts, trimmed, &mut comma_count, &mut lparen_count);
+            add_ps_tokens(&mut base_parts, &mut base_seen, trimmed, &mut comma_count, &mut lparen_count);
             let has_unclosed_dq = |s: &str| -> bool {
                 let mut cnt = 0usize;
                 let sb = s.as_bytes();
@@ -335,7 +341,7 @@ impl<'a> Walker<'a> {
                     break;
                 }
                 if depth > 0 || prev_cont || here_end.is_some() || in_dq || extra_after_here > 0 {
-                    add_ps_tokens(&mut base_parts, ntr, &mut comma_count, &mut lparen_count);
+                    add_ps_tokens(&mut base_parts, &mut base_seen, ntr, &mut comma_count, &mut lparen_count);
                     lines_scanned += 1;
                     if let Some(he) = here_end {
                         if ntr.starts_with(he) {
@@ -483,11 +489,12 @@ impl<'a> Walker<'a> {
                     }
                     if let Some(a_s) = arg_s {
                         let mut names: Vec<String> = Vec::new();
+                        let mut names_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                         let mut cc = 0usize;
                         let mut lc = 0usize;
-                        add_ps_tokens(&mut names, a_s, &mut cc, &mut lc);
+                        add_ps_tokens(&mut names, &mut names_seen, a_s, &mut cc, &mut lc);
                         if let Some((head, _)) = nm.split_once('.') {
-                            add_ps_tokens(&mut names, head, &mut cc, &mut lc);
+                            add_ps_tokens(&mut names, &mut names_seen, head, &mut cc, &mut lc);
                         }
                         for n in names {
                             if !stmt_args.contains(&n) { stmt_args.push(n); }
