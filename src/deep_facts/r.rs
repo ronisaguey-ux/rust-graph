@@ -164,9 +164,14 @@ impl<'a> Walker<'a> {
                     let mut kf = j;
                     while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
                     if kf < cb.len() && cb[kf] == b'=' && (kf + 1 >= cb.len() || cb[kf + 1] != b'=') {
-                        let mut k_out = r#"["k","#.to_string();
+                        // The named argument the assignment header reads is an
+                        // argument, so it stays inside a call: written bare, the
+                        // merge carried `k(name):0` beside the calls, and the
+                        // guard compares a lexer call against a merge's calls
+                        // only - every named argument was then a lost name.
+                        let mut k_out = r#"["c",0,["k","#.to_string();
                         push_string(&mut k_out, &norm);
-                        k_out.push_str(",0]");
+                        k_out.push_str(",0]]");
                         toks.push(k_out);
                     }
                     if kf < cb.len() && cb[kf] == b'(' {
