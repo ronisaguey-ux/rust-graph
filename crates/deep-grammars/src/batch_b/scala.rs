@@ -240,9 +240,13 @@ rust_graph_deep::grammar! { SCALA {
     // ---- definitions ----
 
     definition_modifiers: (annotation | modifier)+,
+    /// `private` and `protected` take an optional qualifier: `private[akka]`
+    /// scopes the member to a package, `private[this]` to the instance.
     modifier:
-        "private" | "protected" | "override" | "final" | "sealed" | "abstract" | "lazy"
+        "private" [access_qualifier] | "protected" [access_qualifier]
+        | "override" | "final" | "sealed" | "abstract" | "lazy"
         | "implicit" | "case" | "open" | "inline" | "transparent" | "infix",
+    access_qualifier: "[" (_name | "this") "]",
     annotation: "@" _qualified_name [annotation_arguments],
     annotation_arguments: "(" (_expression %? ",") ")",
 
