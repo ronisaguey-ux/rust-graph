@@ -95,6 +95,9 @@ rust_graph_deep::grammar! { CSHARP {
         KW_EVENT = "event",
         KW_EXPLICIT = "explicit",
         KW_EXTERN = "extern",
+        // Only where an extension block can start (see the lexer): C# keeps
+        // `extension` contextual, and it is a common identifier elsewhere.
+        KW_EXTENSION = "extension",
         KW_FALSE = "false",
         KW_FINALLY = "finally",
         KW_FIXED = "fixed",
@@ -235,6 +238,7 @@ rust_graph_deep::grammar! { CSHARP {
     _top:
         using_directive
         | &([attributes] [modifiers] "namespace") namespace_declaration
+        | &("extension") extension_declaration
         // The predicate names the declaration keyword so a standalone attribute
         // section below can be told apart from a declaration's own attributes.
         | &([attributes] [modifiers] ("class" | "struct" | "interface" | "enum" | "record" | "delegate")) _type_declaration
@@ -329,7 +333,10 @@ rust_graph_deep::grammar! { CSHARP {
     // The receiver list is a parameter list whose name is optional
     // (extension(ReadOnlyTensorSpan<T> span), extension(ref TensorSpan<T> t)),
     // and the body is an ordinary class body.
-    extension_declaration: _name [type_parameters] extension_receiver [type_parameter_constraints] class_body,
+    // The receiver list is a parameter list whose name is optional
+    // (extension(int), extension(BitArray bitArray)), and the body is an
+    // ordinary class body.
+    extension_declaration: "extension" [type_parameters] extension_receiver [type_parameter_constraints] class_body,
     extension_receiver: "(" (_extension_parameter %? ",") ")",
     _extension_parameter: [attributes] _parameter_modifier* _type ["?"] [_name],
 
@@ -355,13 +362,11 @@ rust_graph_deep::grammar! { CSHARP {
     class_body: "{" _class_member* "}",
     _class_member:
         &([attributes] [modifiers] "~" _name) destructor_declaration
-        // extension<T>(ReadOnlyTensorSpan<T> span) { ... }: C# 14's extension
-        // block. A member that starts with a name and its own type parameters
-        // before a parameter list can be nothing else (a method writes its
-        // return type first, a constructor has no type parameters), so the
-        // predicate is enough to keep constructors where they were. The
-        // non-generic extension(int) form is a separate shape, not read yet.
-        | &(_name type_parameters extension_receiver) extension_declaration
+        // extension(BitArray bitArray) { ... }, extension<T>(List<T> list) { ... }:
+        // C# 14's extension block is a member of a static class. The lexer mints
+        // the keyword only where a receiver list can start, so no constructor or
+        // field can be confused with one.
+        | &("extension") extension_declaration
         | &([attributes] [modifiers] _name formal_parameters) constructor_declaration
         | &([attributes] [modifiers] "static" _name formal_parameters) constructor_declaration
         | &([attributes] [modifiers] "class") class_declaration
@@ -866,7 +871,7 @@ rust_graph_deep::grammar! { CSHARP {
     _plain_name:
         IDENT | "async" | "record" | "partial" | "where" | "get" | "set" | "init" | "add"
         | "remove" | "value" | "when" | "required" | "global" | "dynamic" | "scoped"
-        | "yield" | "alias" | "not" | "file",
+        | "yield" | "alias" | "not" | "file" | "extension",
     _type_name: _name | KW_VAR,
 } }
 
@@ -946,7 +951,11 @@ pub fn lex(c: &mut Cursor) -> Kind {
         byte if is_word_start(byte) => {
             let start = c.pos();
             c.eat_while(is_word_byte);
-            keyword(c.since(start))
+            let word = c.since(start);
+            // extension(T t) and extension<T>(T t) open a C# 14 extension block.
+            // Anywhere else `extension` stays an ordinary name, so the keyword
+            // is minted only when the receiver list follows the word.
+            if word == b"extension" && extension_block_start(c) { KW_EXTENSION } else { keyword(word) }
         }
         _ => operator(c),
     }
@@ -1092,6 +1101,15 @@ fn utf8_string_suffix(c: &mut Cursor) {
     if matches!(c.peek(), b'u' | b'U') && c.peek_at(1) == b'8' && !is_word_byte(c.peek_at(2)) {
         c.bump_n(2);
     }
+}
+
+/// Whether the word just read is followed by an extension receiver list.
+fn extension_block_start(c: &Cursor) -> bool {
+    let mut ahead = 0;
+    while matches!(c.peek_at(ahead), b' ' | b'\t') {
+        ahead += 1;
+    }
+    matches!(c.peek_at(ahead), b'(' | b'<')
 }
 
 fn keyword(text: &[u8]) -> Kind {
@@ -1403,6 +1421,18 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_non_generic_extension_blocks_parse() {
+        // extension(BitArray bitArray) { ... }: the named receiver form.
+        assert!(fixtures::clean(&CSHARP, "static class E { extension(BitArray bitArray) { public int Count => bitArray.Count; } }"));
+        assert!(fixtures::clean(&CSHARP, "static class E { extension(int) { public static int Zero => 0; } }"));
+        // ... and the generic form still parses.
+        assert!(fixtures::clean(&CSHARP, "static class E { extension<T>(List<T> list) { public void Add(T item) { } } }"));
+        // extension is still an ordinary name away from a receiver list.
+        assert!(fixtures::clean(&CSHARP, "class C { int extension; int M() { extension = 1; return extension; } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { extension(1); } void extension(int x) { } }"));
     }
 
     #[test]
