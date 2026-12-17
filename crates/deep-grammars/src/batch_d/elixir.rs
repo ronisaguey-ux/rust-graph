@@ -125,6 +125,23 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_AFTER = "after",
         KW_FOR = "for",
         KW_RECEIVE = "receive",
+        KW_DEFPROTOCOL = "defprotocol",
+        KW_DEFIMPL = "defimpl",
+        KW_DEFGUARD = "defguard",
+        KW_DEFGUARDP = "defguardp",
+        KW_DEFDELEGATE = "defdelegate",
+        KW_TEST = "test",
+        KW_DESCRIBE = "describe",
+        KW_SETUP = "setup",
+        KW_SETUP_ALL = "setup_all",
+        KW_QUOTE = "quote",
+        KW_CONFIG = "config",
+        KW_DEFSTRUCT = "defstruct",
+        KW_DEFEXCEPTION = "defexception",
+        KW_RAISE = "raise",
+        KW_ASSERT = "assert",
+        KW_REFUTE = "refute",
+        KW_USING = "using",
     }
 
     program: _statement*,
@@ -132,21 +149,51 @@ rust_graph_deep::grammar! { ELIXIR {
     _statement:
         module_definition
         | definition
+        | defguard_definition
+        | defdelegate_definition
+        | &(macro_keyword _macro_first) macro_statement
         | import_statement
         | expression_statement,
+    // `defguard foo(x) when is_integer(x)` has a guard and no block.
+    defguard_definition: ("defguard" | "defguardp") call_head "when" _expression,
+    // `defdelegate foo(x), to: Bar, as: :baz` is a head and a keyword list.
+    defdelegate_definition: "defdelegate" call_head "," keyword_argument ("," keyword_argument)*,
+    /// A macro written in command form, with or without a `do` block:
+    /// `test "x" do ... end`, `setup context do ... end`, `quote do ... end`,
+    /// `raise ArgumentError, "x"`, `config :app, key: 1`, `defstruct a: 1`.
+    /// The names stay usable as plain identifiers (`config = ...`): the
+    /// predicate that enters this rule only accepts a name followed by
+    /// something an argument or a `do` can start with.
+    macro_statement: macro_keyword [_macro_arguments] [do_body],
+    macro_keyword:
+        "test" | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
+        | "raise" | "assert" | "refute" | "using",
+    /// The first token of an expression, plus `do`: what may follow a macro
+    /// name for it to be a command. Kept one token deep so the predicate in
+    /// `_statement` is a lookahead, not a second parse.
+    _macro_first: "do" | _primary | "&" | "^" | "!" | "-" | "+" | "not",
+    _macro_arguments: _macro_argument ("," _macro_argument)*,
+    _macro_argument: keyword_argument | _expression,
 
     body: _statement*,
     do_body: "do" body "end",
 
     // `@spec f(t) :: t` is an expression; `@doc since: "1.0"` is a keyword list.
-    attribute: "@" NAME [((_expression | keyword_argument) % ",")],
-    module_definition: "defmodule" module_name "do" body "end",
-    module_name: _alias ("." _alias)*,
+    // A typespec may end with `when` constraints: `@spec f(t) :: t when a: b`.
+    attribute: "@" (NAME | macro_keyword) [((_expression | keyword_argument) % ",")] ["when" keyword_argument ("," keyword_argument)*],
+    module_definition: ("defmodule" | "defprotocol" | "defimpl") module_name ["," "for" ":" _expression] "do" body "end",
+    module_name: _alias module_segment*,
+    /// A dotted step, which may be a whole `{...}` group:
+    /// `alias Phoenix.Socket.{Broadcast, Message, Reply}` imports them all.
+    module_segment: "." (_alias | module_group),
+    module_group: "{" _alias % "," "}",
     _alias: NAME | VARIABLE,
 
-    definition: definition_head call_head [guard_clause] (do_body | "," KEYWORD_KEY _expression),
+    /// The body is optional: a head with defaults (`def f(x \\\\ []) `) is written
+    /// alone, then the clauses that use it follow.
+    definition: definition_head call_head [guard_clause] [(do_body | "," KEYWORD_KEY _expression)],
     definition_head: "def" | "defp" | "defmacro" | "defmacrop",
-    call_head: NAME [parameters],
+    call_head: (NAME | macro_keyword) [parameters],
     parameters: "(" [parameter ("," parameter)*] ")",
     parameter: _expression ["\\\\" _expression],
     guard_clause: "when" _expression,
@@ -163,7 +210,9 @@ rust_graph_deep::grammar! { ELIXIR {
     case_clause: _expression@match ("," _expression@match)* ["when" _expression@match] "->" _expression,
 
     import_statement: ("import" | "use" | "alias" | "require") module_name [import_options],
-    import_options: "," (NAME ":" _expression)*,
+    /// `use ExUnit.Case, async: true`, `import Kernel, except: [...]`: the keys
+    /// lex as one `name:` token, so the option is a keyword argument.
+    import_options: "," (keyword_argument | _expression)*,
 
     expression_statement: _expression,
 
@@ -199,18 +248,22 @@ rust_graph_deep::grammar! { ELIXIR {
         left "*" | "/" => arithmetic,
         prefix "!" | "not" | "-" | "+" => unary,
         postfix call_arguments => call,
+        // `fun.(x)`: calling an anonymous function is a dot and an argument list.
+        postfix "." call_arguments => dot_call,
         // `Calendar.ISO`, `Date.Range.t()`: a member is a function (`map`) or
         // an alias segment (`Enum`), and Elixir spells both after the dot.
-        postfix "." (NAME | VARIABLE) => member,
+        postfix "." _member_name => member,
     },
 
     call_arguments: "(" [(argument %? ",")] ")",
     argument: keyword_argument | _expression,
     keyword_argument: KEYWORD_KEY _expression,
+    _member_name: NAME | VARIABLE | macro_keyword,
 
     _primary:
         NAME
         | VARIABLE
+        | macro_keyword
         | ATOM
         | NUMBER
         | STRING
@@ -397,6 +450,28 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'&' => { c.bump(); AMP }
         b'^' => { c.bump(); CARET }
         b'%' => { c.bump(); PERCENT }
+        b'?' if !matches!(c.peek_at(1), b' ' | b'\t' | b'\r' | b'\n' | 0) => {
+            // `?a`, `?\n`, `?\x41`: a character literal is one number.
+            c.bump();
+            if c.peek() == b'\\' {
+                c.bump();
+                let escape = c.peek();
+                c.bump_char();
+                if matches!(escape, b'x' | b'u') {
+                    if c.peek() == b'{' {
+                        while !c.at_end() && c.peek() != b'}' {
+                            c.bump_char();
+                        }
+                        c.eat(b'}');
+                    } else {
+                        c.eat_while(|byte| byte.is_ascii_hexdigit());
+                    }
+                }
+            } else {
+                c.bump_char();
+            }
+            NUMBER
+        }
         b'?' => { c.bump(); QUESTION }
         b'@' => { c.bump(); AT }
         _ => UNKNOWN,
@@ -437,6 +512,23 @@ fn keyword(text: &[u8]) -> Kind {
         b"after" => KW_AFTER,
         b"for" => KW_FOR,
         b"receive" => KW_RECEIVE,
+        b"defprotocol" => KW_DEFPROTOCOL,
+        b"defimpl" => KW_DEFIMPL,
+        b"defguard" => KW_DEFGUARD,
+        b"defguardp" => KW_DEFGUARDP,
+        b"defdelegate" => KW_DEFDELEGATE,
+        b"test" => KW_TEST,
+        b"describe" => KW_DESCRIBE,
+        b"setup" => KW_SETUP,
+        b"setup_all" => KW_SETUP_ALL,
+        b"quote" => KW_QUOTE,
+        b"config" => KW_CONFIG,
+        b"defstruct" => KW_DEFSTRUCT,
+        b"defexception" => KW_DEFEXCEPTION,
+        b"raise" => KW_RAISE,
+        b"assert" => KW_ASSERT,
+        b"refute" => KW_REFUTE,
+        b"using" => KW_USING,
         _ => NAME,
     }
 }

@@ -1,5 +1,16 @@
 defmodule Scanner.Rules do
+  use Some.Mod, async: true
+  alias Scanner.{Rules, Helpers}
+
   defstruct(name: :size, max: 1_000_000)
+  @letter ?a
+
+  @spec applies?(struct, String.t()) :: boolean when struct: struct()
+  def maybe(x) when is_integer(x)
+
+  test "rules" do
+    assert applies?(%__MODULE__{name: :size, max: 1}, "a")
+  end
 
   def build(name, max) do
     %__MODULE__{name: name, max: max}
