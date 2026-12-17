@@ -350,6 +350,12 @@ rust_graph_deep::grammar! { CSHARP {
         | &([attributes] [modifiers] "interface") interface_declaration
         | &([attributes] [modifiers] "enum") enum_declaration
         | &([attributes] [modifiers] "record" ["class" | "struct"] _name) record_declaration
+        // public delegate void F(int x): a nested delegate is a type declaration,
+        // and the member list had no alternative for one, so the type parsed as
+        // a function pointer that was missing its star and the declaration was
+        // an ERROR (23 files). The predicate asks for a return type after
+        // delegate, so delegate*<...> stays a function pointer field.
+        | &([attributes] [modifiers] "delegate" _type _name [type_parameters] formal_parameters) delegate_declaration
         | &([attributes] [modifiers] ["implicit" | "explicit"] "operator" _type formal_parameters) conversion_operator_declaration
         | &([attributes] [modifiers] _type "operator") operator_declaration
         // `public static implicit operator T(Source s)`: a conversion writes no
@@ -1329,6 +1335,17 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_nested_delegate_declarations_parse() {
+        // A delegate nested in a type was read as a function pointer missing
+        // its star, so the declaration was an ERROR.
+        assert!(fixtures::clean(&CSHARP, "class C { public delegate void F(int x); }"));
+        assert!(fixtures::clean(&CSHARP, "class C { public delegate TResult F<TResult>(TResult x); }"));
+        assert!(fixtures::clean(&CSHARP, "class C { [Obsolete] internal delegate int G(ref int x); }"));
+        // ... and a function pointer field is still a type, not a declaration.
+        assert!(fixtures::clean(&CSHARP, "class C { unsafe delegate*<int, void> cb; }"));
     }
 
     #[test]
