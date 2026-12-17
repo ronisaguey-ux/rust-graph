@@ -294,7 +294,11 @@ rust_graph_deep::grammar! { CSHARP {
         // the modifier list had no `ref`, so every such type failed and took
         // everything inside it (60 files on `Debug.Assert` alone).
         | "ref",
-    _local_modifiers: (attribute_section | "const" | "ref" | "readonly" | "scoped" | "static" | "unsafe" | "extern")*,
+    // `async` is a local-function modifier (`static async ValueTask<T> Impl()`),
+    // and without it the declaration shape matched a local variable: the type
+    // was `ValueTask`, the `<` an ERROR, and the whole enclosing member fell
+    // back (52 files, all of System.Linq.AsyncEnumerable).
+    _local_modifiers: (attribute_section | "const" | "ref" | "readonly" | "scoped" | "static" | "unsafe" | "extern" | "async")*,
 
     // ---- type declarations ----
 
@@ -1314,6 +1318,16 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_async_local_functions_are_declarations() {
+        // `async` was missing from the local modifier list, so the declaration
+        // matched a local variable: the generic return type's `<` was an ERROR
+        // and the enclosing member fell back.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { static async ValueTask<int> Impl() { return 1; } } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { async Task<int> Impl() => 1; } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { static async IAsyncEnumerable<KeyValuePair<T, U>> Impl() { yield break; } } }"));
     }
 
     #[test]
