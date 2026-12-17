@@ -181,8 +181,9 @@ rust_graph_deep::grammar! { DART {
     import_directive: "import" STRING [import_tail] ";",
     import_tail: ["as" IDENT] [("show" | "hide") IDENT ("," IDENT)*],
     export_directive: "export" STRING ("," STRING)* ["show" IDENT ("," IDENT)*] ";",
-    library_directive: "library" IDENT ("." IDENT)* ";",
-    part_directive: "part" (STRING | "of" IDENT ("." IDENT)*) ";",
+    /// `library;` names nothing, and `part of` may name a URI or a library.
+    library_directive: "library" [IDENT ("." IDENT)*] ";",
+    part_directive: "part" (STRING | "of" (IDENT ("." IDENT)* | STRING)) ";",
 
     metadata: "@" _name ["." _name] [argument_list],
 
