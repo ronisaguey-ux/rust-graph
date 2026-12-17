@@ -142,6 +142,7 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_ASSERT = "assert",
         KW_REFUTE = "refute",
         KW_USING = "using",
+        KW_RERAISE = "reraise",
         /// Bitwise operators, which are three-character runs the shorter
         /// operator tokens would otherwise split.
         BIT_AND = "&&&",
@@ -205,7 +206,7 @@ rust_graph_deep::grammar! { ELIXIR {
     macro_statement: macro_keyword [_macro_arguments] ["when" _expression] [do_body],
     macro_keyword:
         "test" | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
-        | "raise" | "assert" | "refute" | "using"
+        | "raise" | "assert" | "refute" | "using" | "reraise"
         | "field" | "timestamps" | "belongs_to" | "has_many" | "has_one" | "many_to_many" | "schema"
         | "embedded_schema" | "table" | "primary_key" | "add" | "index" | "create" | "alter" | "execute"
         | "defoverridable" | "doctest" | "on_exit" | "assert_format" | "check" | "property"
@@ -256,8 +257,10 @@ rust_graph_deep::grammar! { ELIXIR {
     parameter: _expression ["\\\\" _expression],
     guard_clause: "when" _expression,
 
-    if_expression: "if" _expression (_do_block | "," keyword_argument ("," keyword_argument)*),
-    unless_expression: "unless" _expression (_do_block | "," keyword_argument ("," keyword_argument)*),
+    /// The tail is optional so the parenthesised call form `if(x, do: y)`
+    /// parses: the group is the condition and nothing follows it.
+    if_expression: "if" _expression [(_do_block | "," keyword_argument ("," keyword_argument)*)],
+    unless_expression: "unless" _expression [(_do_block | "," keyword_argument ("," keyword_argument)*)],
     _do_block: "do" body [else_clause] "end",
     else_clause: "else" body,
     case_expression: "case" [_expression] "do" case_clause* "end",
@@ -279,7 +282,7 @@ rust_graph_deep::grammar! { ELIXIR {
     /// is whitespace, so the line-separated form reads too). Each is entered at
     /// the match level: `->` is a looser operator, so a following clause head
     /// ends the run instead of being absorbed into a function type.
-    _clause_body: _clause_statement+,
+    _clause_body: _clause_statement ([";"] _clause_statement)*,
     _clause_statement: &(macro_keyword _macro_first) macro_statement | _expression@match,
 
     import_statement: ("import" | "use" | "alias" | "require") module_name [import_options],
@@ -343,7 +346,11 @@ rust_graph_deep::grammar! { ELIXIR {
     /// cons whose right side is one), so `argument` is just an expression.
     argument: _expression,
     keyword_argument: KEYWORD_KEY _expression,
-    _member_name: NAME | VARIABLE | keyword_name,
+    /// Members include operator functions: `Kernel.++(a, b)`, `Enum.into(list, %{})`.
+    _member_name:
+        NAME | VARIABLE | keyword_name
+        | "++" | "--" | "+" | "-" | "*" | "/" | "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" | "<>" | "|>"
+        | "||" | "&&" | "!" | "^" | "&" | "=~" | "<-" | "->" | "::" | "//" | "<<<" | ">>>" | "~~~" | "|" | "=",
 
     _primary:
         NAME
@@ -387,7 +394,15 @@ rust_graph_deep::grammar! { ELIXIR {
     map_body: "{" [(argument %? ",")] "}",
     fn_literal: "fn" fn_clause+ "end",
     /// `try do ... rescue e -> ... after ... end`: the clause bodies read as statements.
-    try_expression: "try" "do" body ("rescue" body | "catch" body | "after" body | "else" body)* "end",
+    try_expression: "try" "do" body try_tail* "end",
+    /// `rescue` and `catch` hold clauses like `case`, not plain statements:
+    /// `rescue e in RuntimeError -> ...`, `catch kind, reason -> ...`.
+    try_tail: "rescue" rescue_clause* | "catch" case_clause* | "after" body | "else" body,
+    rescue_clause:
+        &("->") "->" _clause_body
+        | &("when") "when" _expression@match "->" _clause_body
+        | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body
+        | _expression@match ("," _expression@match)* ["in" _expression] ("when" _expression@match)* "->" _clause_body,
     /// `for x <- xs, into: %{}, do: x`: generators and keyword options, then an optional block.
     for_expression: "for" _expression ("," _expression)* ["do" body "end"],
     receive_expression: "receive" "do" case_clause* ("after" case_clause+ "end" | "end"),
@@ -488,7 +503,8 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
                 }
                 return ATOM;
             }
-            let named = c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'!'));
+            // Non-ASCII bytes too: `:olá` is one atom.
+            let named = c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte >= 0x80 || matches!(byte, b'_' | b'@' | b'?' | b'!'));
             if named == 0 {
                 // `:==`, `:{}`, `:%{}`: an atom named by punctuation or a
                 // balanced bracket group is one token.
@@ -750,6 +766,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"assert" => KW_ASSERT,
         b"refute" => KW_REFUTE,
         b"using" => KW_USING,
+        b"reraise" => KW_RERAISE,
         _ => NAME,
     }
 }
