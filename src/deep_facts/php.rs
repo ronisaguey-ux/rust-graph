@@ -237,7 +237,14 @@ impl<'a> Walker<'a> {
                             let recv = if let Some((h, _)) = nm.rsplit_once('.') {
                                 let mut r = r#"["n","#.to_string(); push_string(&mut r, h); r.push(']'); r
                             } else { "0".to_string() };
-                            let args_s = if j + 1 < cb.len() && cb[j + 1] == b')' { "[]" } else { "[0]" };
+                            // The arguments are part of the call's value to the
+                            // one-pass reader: `mysqli_errno($link)` is
+                            // `c(0;[n:link])`, not `c(0;[0])`. Read them from the
+                            // text between the balanced parens.
+                            let args_s = match php_paren_end(code, j) {
+                                Some(close) => format!("[{}]", php_arg_atoms(&code[j + 1..close]).join(",")),
+                                None => "[0]".to_string(),
+                            };
                             toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
                             if !nm.contains('.') && !matches!(nm, "if"|"elseif"|"for"|"foreach"|"while"|"switch"|"catch"|"match"|"function"|"fn"|"array"|"list"|"isset"|"empty"|"unset"|"return"|"echo"|"print"|"throw") {
                                 add_call(nm.to_string());
@@ -1591,5 +1598,120 @@ impl<'a> Walker<'a> {
                 .map(|child| self.form(child)),
             _ => None,
         }
+    }
+}
+
+/// The `)` matching the `(` at `open`, skipping quoted text.
+fn php_paren_end(text: &str, open: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut depth = 0i32;
+    let (mut in_sq, mut in_dq) = (false, false);
+    let mut at = open;
+    while at < b.len() {
+        match b[at] {
+            b'\\' if in_sq || in_dq => {
+                at += 2;
+                continue;
+            }
+            b'\'' if !in_dq => in_sq = !in_sq,
+            b'"' if !in_sq => in_dq = !in_dq,
+            b'(' if !in_sq && !in_dq => depth += 1,
+            b')' if !in_sq && !in_dq => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The atoms of one call's argument text, as the one-pass reader encodes them:
+/// a name is `["n","x"]`, a nested call `["c",0,recv,[args]]`, and a literal
+/// (string or number) is `0`.
+fn php_arg_atoms(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let (mut in_sq, mut in_dq) = (false, false);
+    let mut start = 0usize;
+    let mut at = 0usize;
+    while at <= b.len() {
+        let split = at == b.len() || (depth == 0 && !in_sq && !in_dq && b[at] == b',');
+        if split {
+            let seg = text[start..at].trim();
+            if !seg.is_empty() {
+                out.push(php_seg_atom(seg));
+            }
+            start = at + 1;
+            at += 1;
+            continue;
+        }
+        match b[at] {
+            b'\\' if in_sq || in_dq => {
+                at += 2;
+                continue;
+            }
+            b'\'' if !in_dq => in_sq = !in_sq,
+            b'"' if !in_sq => in_dq = !in_dq,
+            b'(' | b'[' | b'{' if !in_sq && !in_dq => depth += 1,
+            b')' | b']' | b'}' if !in_sq && !in_dq => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    out
+}
+
+/// One argument: its names and nested calls, merged.
+fn php_seg_atom(seg: &str) -> String {
+    let b = seg.as_bytes();
+    let mut parts: Vec<String> = Vec::new();
+    let mut at = 0usize;
+    while at < b.len() {
+        if b[at] == b'$' || b[at].is_ascii_alphabetic() || b[at] == b'_' {
+            let start = at;
+            if b[at] == b'$' {
+                at += 1;
+            }
+            while at < b.len() && (b[at].is_ascii_alphanumeric() || b[at] == b'_') {
+                at += 1;
+            }
+            let raw = &seg[start..at];
+            let nm = raw.replace("$this->", "self.").replace("->", ".").replace("::", ".").replace('$', "");
+            let nm = nm.trim_matches('.');
+            if nm.is_empty() {
+                continue;
+            }
+            if at < b.len() && b[at] == b'(' {
+                let close = php_paren_end(seg, at).unwrap_or(b.len());
+                let args = php_arg_atoms(&seg[at + 1..close.min(seg.len())]);
+                let recv = if let Some((head, _)) = nm.rsplit_once('.') {
+                    let mut r = String::from(r#"["n","#);
+                    push_string(&mut r, head);
+                    r.push(']');
+                    r
+                } else {
+                    "0".to_string()
+                };
+                parts.push(format!(r#"["c",0,{recv},[{}]]"#, args.join(",")));
+                at = close + 1;
+                continue;
+            }
+            let mut node = String::from(r#"["n","#);
+            push_string(&mut node, nm);
+            node.push(']');
+            parts.push(node);
+            continue;
+        }
+        at += 1;
+    }
+    match parts.len() {
+        0 => "0".to_string(),
+        1 => parts.pop().unwrap_or_else(|| "0".to_string()),
+        _ => format!(r#"["m",[{}]]"#, parts.join(",")),
     }
 }
