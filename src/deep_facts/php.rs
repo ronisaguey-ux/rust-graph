@@ -19,8 +19,13 @@ impl<'a> Walker<'a> {
                 "print_expression" => "print",
                 _ => continue,
             };
+            // `echo (int) $x`: a cast opens with `(` too, so the one-pass
+            // reader takes it for echo's argument list and records a call.
             let parenthesised = self.children(id).into_iter().any(|c| {
-                matches!(self.kind(c), "parenthesized_expression" | "arguments" | "argument_list")
+                matches!(
+                    self.kind(c),
+                    "parenthesized_expression" | "arguments" | "argument_list" | "cast_expression"
+                )
             });
             if parenthesised {
                 rows.push((self.line(id), name));

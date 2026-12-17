@@ -4340,6 +4340,11 @@ impl<'a> Walker<'a> {
                     if self.is_layout(c) && !matches!(ck, "string" | "encapsed_string" | "integer" | "float") {
                         continue;
                     }
+                    // `echo $a = f(), "x"`: an assignment in echo's arguments is
+                    // still a binding, and the shared reader never reached it.
+                    if matches!(ck, "assignment" | "assignment_expression") {
+                        self.assignment(c, false);
+                    }
                     let f = self.form(c);
                     parts.push(if f.is_empty() { "0".to_string() } else { f });
                 }
