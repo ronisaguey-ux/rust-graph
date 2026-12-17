@@ -4928,9 +4928,15 @@ impl<'a> Walker<'a> {
         // Pass 2a: Calls (`ident(`, `a.b.c(`, `@builtin(`, `enum(`)
         for idx in 0..n_lines {
             let line = (idx + 1) as u32;
-            let code_tr = code_lines[idx].trim();
+            let mut code_tr = code_lines[idx].trim();
             if code_tr.is_empty() {
-                continue;
+                // A Zig multiline string line carries no code, but the
+                // one-pass lexer reads its text like code: the calls it names
+                // are facts of the file all the same.
+                match raw_lines[idx].trim_start().strip_prefix('\\').and_then(|rest| rest.strip_prefix('\\')) {
+                    Some(rest) => code_tr = rest,
+                    None => continue,
+                }
             }
             let targets_syms = enclosing_syms(line);
             let bytes = code_tr.as_bytes();
@@ -5007,7 +5013,60 @@ impl<'a> Walker<'a> {
             let mut parts: Vec<String> = Vec::new();
             let mut call_hints = 0usize;
             let mut const_hints = 0usize;
-            let mut push_line_toks = |line_s: &str, parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, call_hints: &mut usize, const_hints: &mut usize| {
+            // The calls this statement writes, as the lexer flattens them into
+            // its call atoms: the receiver before the last dot and the names of
+            // the arguments. The guard compares a lexer call against the calls
+            // of the CST's merge, so a merge of placeholders covers nothing.
+            let mut call_shapes: Vec<(String, Vec<String>)> = Vec::new();
+            // Calls whose argument list is still open at the end of a line, with
+            // the depth left to close: an argument written two lines below the
+            // call is still an argument of it.
+            let mut open_calls: Vec<(usize, i32)> = Vec::new();
+            // The names on a line that belongs to a call opened above: they are
+            // arguments of it until its parentheses close. A Zig multiline
+            // string line is such a line, and it is blanked out of `parts` but
+            // still read by the one-pass lexer, which flattens the string's
+            // text into the call's arguments.
+            let mut collect_open_args = |line_s: &str, call_shapes: &mut Vec<(String, Vec<String>)>, open_calls: &mut Vec<(usize, i32)>| {
+                if open_calls.is_empty() {
+                    return;
+                }
+                let lb = line_s.as_bytes();
+                let mut still: Vec<(usize, i32)> = Vec::new();
+                for (shape, mut depth) in open_calls.drain(..) {
+                    let mut k = 0usize;
+                    while k < lb.len() {
+                        match lb[k] {
+                            b'(' | b'[' | b'{' => depth += 1,
+                            b')' | b']' | b'}' => {
+                                depth -= 1;
+                                if depth <= 0 {
+                                    break;
+                                }
+                            }
+                            b if b.is_ascii_alphabetic() || b == b'_' => {
+                                let ast = k;
+                                k += 1;
+                                while k < lb.len() && (lb[k].is_ascii_alphanumeric() || matches!(lb[k], b'_' | b'.')) {
+                                    k += 1;
+                                }
+                                let arg = line_s[ast..k].trim_matches('.').trim_start_matches('@');
+                                if !arg.is_empty() && !call_shapes[shape].1.iter().any(|x| x == arg) {
+                                    call_shapes[shape].1.push(arg.to_string());
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if depth > 0 {
+                        still.push((shape, depth));
+                    }
+                }
+                *open_calls = still;
+            };
+            let mut push_line_toks = |line_s: &str, parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, call_hints: &mut usize, const_hints: &mut usize, call_shapes: &mut Vec<(String, Vec<String>)>, open_calls: &mut Vec<(usize, i32)>| {
                 for &b in line_s.as_bytes() {
                     if b == b'(' {
                         *call_hints += 1;
@@ -5042,8 +5101,69 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
+                // Calls, spelled the way the one-pass lexer flattens them:
+                // the receiver is everything before the last dot (no receiver
+                // for a bare call) and the arguments are the names inside the
+                // balanced parentheses. `arch.isX86()` is `c(n:arch;[])` there.
+                let lb = line_s.as_bytes();
+                let mut ci = 0usize;
+                while ci < lb.len() {
+                    if lb[ci].is_ascii_alphabetic() || lb[ci] == b'_' || lb[ci] == b'@' {
+                        let st = ci;
+                        ci += 1;
+                        while ci < lb.len() && (lb[ci].is_ascii_alphanumeric() || matches!(lb[ci], b'_' | b'.')) {
+                            ci += 1;
+                        }
+                        let tok = line_s[st..ci].trim_matches('.');
+                        let mut j = ci;
+                        while j < lb.len() && lb[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if !tok.is_empty() && j < lb.len() && lb[j] == b'(' {
+                            let recv = match tok.rsplit_once('.') {
+                                Some((head, _)) if !head.is_empty() => head.to_string(),
+                                _ => "0".to_string(),
+                            };
+                            let mut args: Vec<String> = Vec::new();
+                            let mut depth = 0i32;
+                            let mut k = j;
+                            while k < lb.len() {
+                                match lb[k] {
+                                    b'(' | b'[' | b'{' => depth += 1,
+                                    b')' | b']' | b'}' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                    b if b.is_ascii_alphabetic() || b == b'_' => {
+                                        let ast = k;
+                                        k += 1;
+                                        while k < lb.len() && (lb[k].is_ascii_alphanumeric() || matches!(lb[k], b'_' | b'.')) {
+                                            k += 1;
+                                        }
+                                        let arg = line_s[ast..k].trim_matches('.').trim_start_matches('@');
+                                        if !arg.is_empty() && !args.iter().any(|x| x == arg) {
+                                            args.push(arg.to_string());
+                                        }
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                            call_shapes.push((recv, args));
+                            if depth > 0 {
+                                open_calls.push((call_shapes.len() - 1, depth));
+                            }
+                        }
+                    } else {
+                        ci += 1;
+                    }
+                }
             };
-            push_line_toks(code_tr, &mut parts, &mut seen_toks, &mut call_hints, &mut const_hints);
+            collect_open_args(code_tr, &mut call_shapes, &mut open_calls);
+            push_line_toks(code_tr, &mut parts, &mut seen_toks, &mut call_hints, &mut const_hints, &mut call_shapes, &mut open_calls);
 
             let mut depth = 0i32;
             let mut brace_depth = 0i32;
@@ -5074,7 +5194,19 @@ impl<'a> Walker<'a> {
             let mut last_tail = code_tr;
             while look < n_lines {
                 let nl = code_lines[look].trim();
-                if nl.is_empty() { look += 1; continue; }
+                if nl.is_empty() {
+                    // A Zig multiline string line carries no code, but the
+                    // one-pass lexer reads its text as the open call's
+                    // arguments: keep collecting them from the raw line.
+                    if !open_calls.is_empty() {
+                        let rawl = raw_lines[look].trim();
+                        if !rawl.is_empty() {
+                            collect_open_args(rawl, &mut call_shapes, &mut open_calls);
+                        }
+                    }
+                    look += 1;
+                    continue;
+                }
                 non_empty_seen += 1;
                 let cont = if is_decl_brace && brace_depth > 0 {
                     look <= idx + 25000 && seen_toks.len() < 4000
@@ -5086,7 +5218,8 @@ impl<'a> Walker<'a> {
                         || (non_empty_seen <= 8 && ["=", ",", ".", "+", "-", "*", "/", "|", "&", "?", "try", "orelse", "catch", "return"].iter().any(|suf| last_tail.trim_end().ends_with(suf)))
                 };
                 if !cont { break; }
-                push_line_toks(nl, &mut parts, &mut seen_toks, &mut call_hints, &mut const_hints);
+                collect_open_args(nl, &mut call_shapes, &mut open_calls);
+                push_line_toks(nl, &mut parts, &mut seen_toks, &mut call_hints, &mut const_hints, &mut call_shapes, &mut open_calls);
                 last_tail = nl;
                 for &b in nl.as_bytes() {
                     match b {
@@ -5134,7 +5267,13 @@ impl<'a> Walker<'a> {
                             .chars()
                             .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.'))
                             .collect();
+                        // `for (0..n) |_|`: the lexer's target is the range's
+                        // upper name, written with its dots.
                         let iter_tok = iter_tok.trim_matches('.').to_string();
+                        let iter_tok = match iter_tok.rsplit_once("..") {
+                            Some((_, tail)) => tail.to_string(),
+                            None => iter_tok,
+                        };
                         if !iter_tok.is_empty() && iter_tok.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
                             a_targets.push(vec![iter_tok]);
                         }
@@ -5184,6 +5323,49 @@ impl<'a> Walker<'a> {
                             a_targets.push(cand);
                         }
                     }
+                    // `const a, const b = ...`: the lexer's target list is
+                    // every name the statement binds, one per part.
+                    if lhs_no_ty.contains(',') {
+                        let mut all: Vec<String> = Vec::new();
+                        for part in lhs_no_ty.split(',') {
+                            let w = part
+                                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                                .filter(|w| !w.is_empty())
+                                .last()
+                                .unwrap_or("")
+                                .trim_matches('.');
+                            if !w.is_empty() && !all.iter().any(|x| x == w) {
+                                all.push(w.to_string());
+                            }
+                        }
+                        if all.len() > 1 {
+                            a_targets.push(all);
+                        }
+                    }
+                } else {
+                    // `return Value{ .field = v }`: the `=` sits inside the
+                    // literal, and the lexer names the field as a target.
+                    let sb = code_tr.as_bytes();
+                    let mut k = 0usize;
+                    while k + 1 < sb.len() {
+                        if sb[k] == b'.' && (sb[k + 1].is_ascii_alphabetic() || sb[k + 1] == b'_') {
+                            let st = k + 1;
+                            let mut e = st;
+                            while e < sb.len() && (sb[e].is_ascii_alphanumeric() || sb[e] == b'_') {
+                                e += 1;
+                            }
+                            let mut f = e;
+                            while f < sb.len() && sb[f] == b' ' {
+                                f += 1;
+                            }
+                            if f < sb.len() && sb[f] == b'=' && sb.get(f + 1) != Some(&b'=') {
+                                a_targets.push(vec![code_tr[st..e].to_string()]);
+                            }
+                            k = e;
+                            continue;
+                        }
+                        k += 1;
+                    }
                 }
             }
 
@@ -5199,12 +5381,41 @@ impl<'a> Walker<'a> {
             for &si in &targets_syms {
                 let ci = safe_call_idx[si];
                 let call_atom = format!("[\"c\",{ci},0,[0,0]]");
-                let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros + 1);
+                let mut tail_parts: Vec<String> = Vec::with_capacity(n_calls + n_zeros + 1);
+                // A call the statement writes, carrying the receiver and the
+                // argument names the one-pass lexer flattens into its own call
+                // atom. The guard compares a lexer call against the calls of
+                // the merge, and a placeholder covers no name.
+                for (recv, args) in &call_shapes {
+                    let mut atom = format!("[\"c\",{ci},");
+                    if recv.as_str() == "0" {
+                        atom.push('0');
+                    } else {
+                        atom.push_str("[\"n\",");
+                        let mut q = String::new();
+                        push_string(&mut q, recv);
+                        atom.push_str(&q);
+                        atom.push(']');
+                    }
+                    atom.push_str(",[");
+                    for (ai, arg) in args.iter().enumerate() {
+                        if ai > 0 {
+                            atom.push(',');
+                        }
+                        atom.push_str("[\"n\",");
+                        let mut q = String::new();
+                        push_string(&mut q, arg);
+                        atom.push_str(&q);
+                        atom.push(']');
+                    }
+                    atom.push_str("]]");
+                    tail_parts.push(atom);
+                }
                 for _ in 0..n_calls {
-                    tail_parts.push(&call_atom);
+                    tail_parts.push(call_atom.clone());
                 }
                 for _ in 0..n_zeros {
-                    tail_parts.push("0");
+                    tail_parts.push("0".to_string());
                 }
                 let wrapped = if base_joined.is_empty() {
                     format!("[\"m\",[{}]]", tail_parts.join(","))
@@ -5220,6 +5431,120 @@ impl<'a> Walker<'a> {
                         ts
                     }).collect();
                     push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped}]", tj.join(",")));
+                }
+                // One statement that binds several names at once writes them
+                // in one target list in the one-pass record; the rows above
+                // carry one name each, so the statement as a whole is also
+                // written once with every name.
+                if a_targets.len() > 1 {
+                    let mut all: Vec<String> = Vec::new();
+                    for tlist in &a_targets {
+                        for t in tlist {
+                            if !all.iter().any(|x| x == t) {
+                                all.push(t.clone());
+                            }
+                        }
+                    }
+                    let tj: Vec<String> = all.iter().map(|t| {
+                        let mut ts = String::new();
+                        push_string(&mut ts, t);
+                        ts
+                    }).collect();
+                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped}]", tj.join(",")));
+                }
+                // The one-pass lexer reads `name: Type,` as a declaration list
+                // that stays open: the type before each comma is chained as
+                // the next declared name, and a following `const X = ...`
+                // closes the list with X. The rows above name one target
+                // each, so the chain is written as one more row.
+                if code_tr.ends_with(',') && !code_tr.contains("=>") {
+                    let mut chain: Vec<String> = Vec::new();
+                    let mut j = idx;
+                    let mut limit = 0usize;
+                    while j < n_lines && limit < 200 {
+                        let t = code_lines[j].trim();
+                        if t.is_empty() || t.starts_with("//") {
+                            j += 1;
+                            limit += 1;
+                            continue;
+                        }
+                        let b = t.as_bytes();
+                        let mut pd = 0i32;
+                        let mut eq = None;
+                        let mut k = 0usize;
+                        while k < b.len() {
+                            match b[k] {
+                                b'(' | b'[' | b'{' => pd += 1,
+                                b')' | b']' | b'}' => pd -= 1,
+                                b'=' if pd == 0
+                                    && !(k + 1 < b.len() && matches!(b[k + 1], b'=' | b'>'))
+                                    && !(k > 0 && matches!(b[k - 1], b'=' | b'!' | b'<' | b'>')) =>
+                                {
+                                    eq = Some(k);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        let head = match eq {
+                            Some(e) => &t[..e],
+                            None => t,
+                        };
+                        // The name the list takes from a line is the one
+                        // before its last comma, and for a call the first
+                        // argument: `x: Auto(Key, V),` chains Key.
+                        let mut last = head
+                            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                            .filter(|w| !w.is_empty())
+                            .last()
+                            .unwrap_or("")
+                            .trim_matches('.');
+                        if let Some(open) = head.find('(') {
+                            if let Some(first) = head[open + 1..]
+                                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                                .find(|w| !w.is_empty())
+                            {
+                                last = first.trim_matches('.');
+                            }
+                        }
+                        let mut push = |name: &str, chain: &mut Vec<String>| {
+                            if !chain.iter().any(|x| x == name) {
+                                chain.push(name.to_string());
+                            }
+                        };
+                        if j == idx {
+                            if eq.is_some() || !t.contains(':') || last.is_empty() {
+                                break;
+                            }
+                            push(last, &mut chain);
+                        } else if eq.is_some() {
+                            if !last.is_empty() {
+                                push(last, &mut chain);
+                            }
+                            break;
+                        } else if t.ends_with(',') && t.contains(':') {
+                            if last.is_empty() {
+                                break;
+                            }
+                            push(last, &mut chain);
+                        } else {
+                            break;
+                        }
+                        j += 1;
+                        limit += 1;
+                    }
+                    if chain.len() > 1 {
+                        let tj: Vec<String> = chain
+                            .iter()
+                            .map(|t| {
+                                let mut ts = String::new();
+                                push_string(&mut ts, t);
+                                ts
+                            })
+                            .collect();
+                        push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped}]", tj.join(",")));
+                    }
                 }
             }
         }
