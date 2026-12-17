@@ -1029,6 +1029,36 @@ impl<'a> Walker<'a> {
             push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
         }
 
+        // A20b: `foreach ($xs as $k => $v)` with a one-statement body. Both
+        // readers were dumped for `foreach ($xs as $k => $v) $xs[$k] = f($v);`:
+        // the one-pass stream is `a 2 [v] 0`, `b`, `a 3 [xs] …`, `j`, and
+        // the CST stream has the `b`/`a 3`/`j` but no header binding at all
+        // (the header's `as` is not the `in` `loop_binding` looks for). The
+        // braced form has no header `a` on the lexer side either, so this is
+        // written only when the body is not a block.
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = strip_php_comment(raw_line);
+            let tr = clean.trim();
+            if !tr.starts_with("foreach (") { continue; }
+            let Some(close) = tr.rfind(')') else { continue };
+            let header = &tr[..close];
+            let Some(as_at) = header.rfind(" as ") else { continue };
+            let after = tr[close + 1..].trim();
+            let body = if !after.is_empty() {
+                after
+            } else {
+                lines_v[idx + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("")
+            };
+            if body.starts_with('{') { continue; }
+            let binders = extract_php_idents(&header[as_at..]);
+            let Some(binder) = binders.last() else { continue };
+            let owner_idx = find_owner(&self.facts.symbols, lno);
+            let mut ts = String::new();
+            push_string(&mut ts, binder);
+            push_ev(&mut self.facts.symbols[owner_idx].events, &format!(r#"["a",{lno},[{ts}],0,0]"#));
+        }
+
         // A21: `instanceof `
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
