@@ -173,6 +173,10 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_PROPERTY = "property",
         KW_ASSERT_RAISE = "assert_raise",
         KW_ASSERT_SAME = "assert_same",
+        KW_ASSERT_RECEIVED = "assert_received",
+        KW_ASSERT_RECEIVE = "assert_receive",
+        KW_REFUTE_RECEIVED = "refute_received",
+        KW_REFUTE_RECEIVE = "refute_receive",
         RANGE_STEP = "//",
     }
 
@@ -204,7 +208,8 @@ rust_graph_deep::grammar! { ELIXIR {
         | "field" | "timestamps" | "belongs_to" | "has_many" | "has_one" | "many_to_many" | "schema"
         | "embedded_schema" | "table" | "primary_key" | "add" | "index" | "create" | "alter" | "execute"
         | "defoverridable" | "doctest" | "on_exit" | "assert_format" | "check" | "property"
-        | "assert_raise" | "assert_same",
+        | "assert_raise" | "assert_same"
+        | "assert_received" | "assert_receive" | "refute_received" | "refute_receive",
     /// The first token of an expression, plus `do`: what may follow a macro
     /// name for it to be a command. Kept one token deep so the predicate in
     /// `_statement` is a lookahead, not a second parse.
@@ -254,7 +259,7 @@ rust_graph_deep::grammar! { ELIXIR {
     unless_expression: "unless" _expression (_do_block | "," keyword_argument ("," keyword_argument)*),
     _do_block: "do" body [else_clause] "end",
     else_clause: "else" body,
-    case_expression: "case" _expression "do" case_clause* "end",
+    case_expression: "case" [_expression] "do" case_clause* "end",
     /// `with pat <- expr, ... do ... [else pat -> expr ...] end`.
     with_expression: "with" (_expression % ",") "do" body ["else" with_else_clause*] "end",
     with_else_clause: _expression@match "->" _expression,
@@ -378,7 +383,7 @@ rust_graph_deep::grammar! { ELIXIR {
     // function type), so the optional head would swallow it.
     fn_clause:
         &("->") "->" _clause_body
-        | _expression@match ("," _expression@match)* "->" _clause_body,
+        | _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body,
 
 } }
 
@@ -413,7 +418,10 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
                 c.bump();
                 return UNKNOWN;
             }
-            c.bump_n(2);
+            // A sigil name is every letter after the `~` (`~r`, `~MAT`), then
+            // the delimiter.
+            c.bump();
+            c.eat_while(|byte| byte.is_ascii_alphabetic());
             let heredoc: Option<&[u8]> = if c.starts_with(b"\"\"\"") {
                 Some(b"\"\"\"")
             } else if c.starts_with(b"'''") {
@@ -487,7 +495,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
                         b'{' => { close = b'}'; depth = 1; c.bump(); }
                         b'[' => { close = b']'; depth = 1; c.bump(); }
                         b'(' => { close = b')'; depth = 1; c.bump(); }
-                        b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'!' | b'~' | b'^' | b'%' | b'?' | b'@' => c.bump(),
+                        b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'!' | b'~' | b'^' | b'%' | b'?' | b'@' | b'.' => c.bump(),
                         _ => break,
                     }
                 }
@@ -504,16 +512,18 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
                 length += 1;
             }
             let text = &start[..length];
-            if text.first().is_some_and(u8::is_ascii_uppercase) {
-                return VARIABLE;
-            }
             // `name:` is one key token, which is what a keyword list and a map
             // hold. It comes before the reserved-word table because `do:`,
             // `else:` and `after:` are keys too: `def f(x), do: x` is a
             // definition, not a `do` block, and `quote(do: x)` is an argument.
+            // It also comes before the upper-case check: `[Foo: 1]` is a
+            // keyword with the atom key `:Foo`.
             if c.peek() == b':' && c.peek_at(1) != b':' {
                 c.bump();
                 return KEYWORD_KEY;
+            }
+            if text.first().is_some_and(u8::is_ascii_uppercase) {
+                return VARIABLE;
             }
             let kind = keyword(text);
             if kind != NAME {
@@ -708,6 +718,10 @@ fn keyword(text: &[u8]) -> Kind {
         b"property" => KW_PROPERTY,
         b"assert_raise" => KW_ASSERT_RAISE,
         b"assert_same" => KW_ASSERT_SAME,
+        b"assert_received" => KW_ASSERT_RECEIVED,
+        b"assert_receive" => KW_ASSERT_RECEIVE,
+        b"refute_received" => KW_REFUTE_RECEIVED,
+        b"refute_receive" => KW_REFUTE_RECEIVE,
         b"test" => KW_TEST,
         b"describe" => KW_DESCRIBE,
         b"setup" => KW_SETUP,
