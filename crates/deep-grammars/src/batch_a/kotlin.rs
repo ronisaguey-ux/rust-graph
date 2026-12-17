@@ -407,7 +407,13 @@ rust_graph_deep::grammar! { KOTLIN {
     /// segment — receiver and name alike — because the name is the last one and
     /// a parser that cannot backtrack cannot tell where the receiver ends. The
     /// walk names the symbol after the last segment.
-    receiver_head: _type_head [type_arguments] ((["?"] "." | "?.") _name [type_arguments])+,
+    receiver_head:
+        // `fun <T> (suspend () -> T).invoke(...)`: a parenthesised function
+        // type can be the receiver, and it starts like a function type, so a
+        // predicate checks the closing `).` before this alternative is taken.
+        &(parenthesized_type ".") parenthesized_type [type_arguments] ((["?"] "." | "?.") _name [type_arguments])+
+        | _type_head [type_arguments] ((["?"] "." | "?.") _name [type_arguments])+,
+    parenthesized_type: "(" _type ")",
     parameter_list: "(" (parameter %? ",") ")",
     parameter: [parameter_modifiers] _name ":" _type ["=" _expression],
     parameter_modifiers: (annotation | "public" | "private" | "protected" | "internal" | "final" | "open" | "vararg" | "noinline" | "crossinline" | "out" | "override")+,
