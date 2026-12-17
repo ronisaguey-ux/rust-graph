@@ -142,12 +142,42 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_ASSERT = "assert",
         KW_REFUTE = "refute",
         KW_USING = "using",
+        /// Bitwise operators, which are three-character runs the shorter
+        /// operator tokens would otherwise split.
+        BIT_AND = "&&&",
+        BIT_OR = "|||",
+        BIT_XOR = "^^^",
+        BIT_LSHIFT = "<<<",
+        BIT_RSHIFT = ">>>",
+        BIT_NOT = "~~~",
+        KW_FIELD = "field",
+        KW_TIMESTAMPS = "timestamps",
+        KW_BELONGS_TO = "belongs_to",
+        KW_HAS_MANY = "has_many",
+        KW_HAS_ONE = "has_one",
+        KW_MANY_TO_MANY = "many_to_many",
+        KW_SCHEMA = "schema",
+        KW_EMBEDDED_SCHEMA = "embedded_schema",
+        KW_TABLE = "table",
+        KW_PRIMARY_KEY = "primary_key",
+        KW_ADD = "add",
+        KW_INDEX = "index",
+        KW_CREATE = "create",
+        KW_ALTER = "alter",
+        KW_EXECUTE = "execute",
+        KW_DEFOVERRIDABLE = "defoverridable",
+        KW_DOCTEST = "doctest",
+        KW_ON_EXIT = "on_exit",
+        KW_ASSERT_FORMAT = "assert_format",
+        KW_CHECK = "check",
+        KW_PROPERTY = "property",
     }
 
     program: _statement*,
 
     _statement:
         module_definition
+        | pipe_continuation
         | definition
         | defguard_definition
         | defdelegate_definition
@@ -167,16 +197,22 @@ rust_graph_deep::grammar! { ELIXIR {
     macro_statement: macro_keyword [_macro_arguments] [do_body],
     macro_keyword:
         "test" | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
-        | "raise" | "assert" | "refute" | "using",
+        | "raise" | "assert" | "refute" | "using"
+        | "field" | "timestamps" | "belongs_to" | "has_many" | "has_one" | "many_to_many" | "schema"
+        | "embedded_schema" | "table" | "primary_key" | "add" | "index" | "create" | "alter" | "execute"
+        | "defoverridable" | "doctest" | "on_exit" | "assert_format" | "check" | "property",
     /// The first token of an expression, plus `do`: what may follow a macro
     /// name for it to be a command. Kept one token deep so the predicate in
     /// `_statement` is a lookahead, not a second parse.
-    _macro_first: "do" | _primary | "&" | "^" | "!" | "-" | "+" | "not",
+    _macro_first: "do" | _primary | KEYWORD_KEY | "&" | "^" | "!" | "-" | "+" | "not",
     _macro_arguments: _macro_argument ("," _macro_argument)*,
     _macro_argument: keyword_argument | _expression,
 
     body: _statement*,
     do_body: "do" body "end",
+    /// A pipeline stage written at the start of its line, under the expression
+    /// it continues: `|> Enum.map(...)`.
+    pipe_continuation: "|>" _expression,
 
     // `@spec f(t) :: t` is an expression; `@doc since: "1.0"` is a keyword list.
     // A typespec may end with `when` constraints: `@spec f(t) :: t when a: b`.
@@ -246,6 +282,11 @@ rust_graph_deep::grammar! { ELIXIR {
         right "|" => cons,
         left "+" | "-" => arithmetic,
         left "*" | "/" => arithmetic,
+        left "|||" => bitwise_or,
+        left "&&&" => bitwise_and,
+        left "^^^" => bitwise_xor,
+        left "<<<" | ">>>" => bitwise_shift,
+        prefix "~~~" => bitwise_not,
         prefix "!" | "not" | "-" | "+" => unary,
         postfix call_arguments => call,
         // `fun.(x)`: calling an anonymous function is a dot and an argument list.
@@ -329,6 +370,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             if lex::quoted(c, b'"') { STRING } else { BAD_STRING }
         }
         b'\'' => if lex::quoted(c, b'\'') { STRING } else { BAD_STRING },
+        b'~' if c.starts_with(b"~~~") => { c.bump_n(3); BIT_NOT }
         b'~' => {
             // `~r/.../iu`, `~w[a b]a`, `~S"""..."""`: the sigil letter opens a
             // literal whose body is opaque. A paired delimiter nests, any other
@@ -431,9 +473,11 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'<' if c.peek_at(1) == b'-' => { c.bump_n(2); ARROW_LEFT }
         b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
         b'<' if c.peek_at(1) == b'>' => { c.bump_n(2); CONCAT }
+        b'<' if c.starts_with(b"<<<") => { c.bump_n(3); BIT_LSHIFT }
         b'<' if c.peek_at(1) == b'<' && c.peek_at(2) != b'<' => { c.bump_n(2); LSHIFT }
         b'<' => { c.bump(); LT }
         b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
+        b'>' if c.starts_with(b">>>") => { c.bump_n(3); BIT_RSHIFT }
         b'>' if c.peek_at(1) == b'>' && c.peek_at(2) != b'>' => { c.bump_n(2); RSHIFT }
         b'>' => { c.bump(); GT }
         b'+' if c.peek_at(1) == b'+' => { c.bump_n(2); LIST_CONCAT }
@@ -444,10 +488,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'*' => { c.bump(); STAR }
         b'/' => { c.bump(); SLASH }
         b'|' if c.peek_at(1) == b'>' => { c.bump_n(2); PIPE }
+        b'|' if c.starts_with(b"|||") => { c.bump_n(3); BIT_OR }
         b'|' if c.peek_at(1) == b'|' => { c.bump_n(2); OR }
         b'|' => { c.bump(); PIPE_SEP }
+        b'&' if c.starts_with(b"&&&") => { c.bump_n(3); BIT_AND }
         b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); AND }
         b'&' => { c.bump(); AMP }
+        b'^' if c.peek_at(1) == b'^' && c.peek_at(2) == b'^' => { c.bump_n(3); BIT_XOR }
         b'^' => { c.bump(); CARET }
         b'%' => { c.bump(); PERCENT }
         b'?' if !matches!(c.peek_at(1), b' ' | b'\t' | b'\r' | b'\n' | 0) => {
@@ -517,6 +564,27 @@ fn keyword(text: &[u8]) -> Kind {
         b"defguard" => KW_DEFGUARD,
         b"defguardp" => KW_DEFGUARDP,
         b"defdelegate" => KW_DEFDELEGATE,
+        b"field" => KW_FIELD,
+        b"timestamps" => KW_TIMESTAMPS,
+        b"belongs_to" => KW_BELONGS_TO,
+        b"has_many" => KW_HAS_MANY,
+        b"has_one" => KW_HAS_ONE,
+        b"many_to_many" => KW_MANY_TO_MANY,
+        b"schema" => KW_SCHEMA,
+        b"embedded_schema" => KW_EMBEDDED_SCHEMA,
+        b"table" => KW_TABLE,
+        b"primary_key" => KW_PRIMARY_KEY,
+        b"add" => KW_ADD,
+        b"index" => KW_INDEX,
+        b"create" => KW_CREATE,
+        b"alter" => KW_ALTER,
+        b"execute" => KW_EXECUTE,
+        b"defoverridable" => KW_DEFOVERRIDABLE,
+        b"doctest" => KW_DOCTEST,
+        b"on_exit" => KW_ON_EXIT,
+        b"assert_format" => KW_ASSERT_FORMAT,
+        b"check" => KW_CHECK,
+        b"property" => KW_PROPERTY,
         b"test" => KW_TEST,
         b"describe" => KW_DESCRIBE,
         b"setup" => KW_SETUP,
