@@ -1215,6 +1215,19 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            // `$return = call(...)`: the variable named `return` is a return
+            // statement to the one-pass reader, which writes an `r` event for
+            // the call; the CST reads an assignment, so add the event it wrote.
+            if let Some(after) = tr.strip_prefix("$return") {
+                if matches!(after.chars().next(), Some(' ' | '=' | '\t')) && tr.contains('(') {
+                    let rhs = tr.split_once('=').map(|(_, rest)| rest).unwrap_or("");
+                    for &si in &targets {
+                        let val = extract_php_val(rhs, None, slot_idx[si]);
+                        let ev = format!(r#"["r",{lno},{val}]"#);
+                        prepend_or_push(&mut self.facts.symbols[si].events, &ev);
+                    }
+                }
+            }
             if tr.starts_with('$') {
                 if let Some(eq_p) = tr.find('=') {
                     let prev_ok = eq_p > 1 && !matches!(tr.as_bytes()[eq_p - 1], b'=' | b'!' | b'<' | b'>');
