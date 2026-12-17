@@ -45,6 +45,7 @@ rust_graph_deep::grammar! { ELIXIR {
         SEMI = ";",
         DOT = ".",
         COLON = ":",
+        COLONCOLON = "::",
         ASSIGN = "=",
         EQ = "==",
         NE = "!=",
@@ -58,6 +59,12 @@ rust_graph_deep::grammar! { ELIXIR {
         STAR = "*",
         SLASH = "/",
         CONCAT = "<>",
+        /// `<<` and `>>`: a bitstring's delimiters, distinct from `<` and `>` so
+        /// the closing pair is not read as two comparison operators.
+        LSHIFT = "<<",
+        RSHIFT = ">>",
+        FATARROW = "=>",
+        MATCH_OP = "=~",
         LIST_CONCAT = "++",
         LIST_SUB = "--",
         ARROW = "->",
@@ -71,6 +78,7 @@ rust_graph_deep::grammar! { ELIXIR {
         QUESTION = "?",
         AT = "@",
         AMP = "&",
+        CARET = "^",
         PERCENT = "%",
         BACKSLASH = "\\\\",
         ATOM = "atom",
@@ -111,76 +119,218 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_OR = "or",
         KW_NOT = "not",
         KW_IN = "in",
+        KW_TRY = "try",
+        KW_RESCUE = "rescue",
+        KW_CATCH = "catch",
+        KW_AFTER = "after",
+        KW_FOR = "for",
+        KW_RECEIVE = "receive",
+        KW_DEFPROTOCOL = "defprotocol",
+        KW_DEFIMPL = "defimpl",
+        KW_DEFGUARD = "defguard",
+        KW_DEFGUARDP = "defguardp",
+        KW_DEFDELEGATE = "defdelegate",
+        KW_TEST = "test",
+        KW_DESCRIBE = "describe",
+        KW_SETUP = "setup",
+        KW_SETUP_ALL = "setup_all",
+        KW_QUOTE = "quote",
+        KW_CONFIG = "config",
+        KW_DEFSTRUCT = "defstruct",
+        KW_DEFEXCEPTION = "defexception",
+        KW_RAISE = "raise",
+        KW_ASSERT = "assert",
+        KW_REFUTE = "refute",
+        KW_USING = "using",
+        /// Bitwise operators, which are three-character runs the shorter
+        /// operator tokens would otherwise split.
+        BIT_AND = "&&&",
+        BIT_OR = "|||",
+        BIT_XOR = "^^^",
+        BIT_LSHIFT = "<<<",
+        BIT_RSHIFT = ">>>",
+        BIT_NOT = "~~~",
+        KW_FIELD = "field",
+        KW_TIMESTAMPS = "timestamps",
+        KW_BELONGS_TO = "belongs_to",
+        KW_HAS_MANY = "has_many",
+        KW_HAS_ONE = "has_one",
+        KW_MANY_TO_MANY = "many_to_many",
+        KW_SCHEMA = "schema",
+        KW_EMBEDDED_SCHEMA = "embedded_schema",
+        KW_TABLE = "table",
+        KW_PRIMARY_KEY = "primary_key",
+        KW_ADD = "add",
+        KW_INDEX = "index",
+        KW_CREATE = "create",
+        KW_ALTER = "alter",
+        KW_EXECUTE = "execute",
+        KW_DEFOVERRIDABLE = "defoverridable",
+        KW_DOCTEST = "doctest",
+        KW_ON_EXIT = "on_exit",
+        KW_ASSERT_FORMAT = "assert_format",
+        KW_CHECK = "check",
+        KW_PROPERTY = "property",
+        KW_ASSERT_RAISE = "assert_raise",
+        KW_ASSERT_SAME = "assert_same",
+        RANGE_STEP = "//",
     }
 
     program: _statement*,
 
     _statement:
         module_definition
+        | pipe_continuation
         | definition
-        | if_expression
-        | unless_expression
-        | case_expression
-        | cond_expression
+        | defguard_definition
+        | defdelegate_definition
+        | &(macro_keyword _macro_first) macro_statement
         | import_statement
         | expression_statement,
+    // `defguard foo(x) when is_integer(x)` has a guard and no block.
+    defguard_definition: ("defguard" | "defguardp") call_head "when" _expression,
+    // `defdelegate foo(x), to: Bar, as: :baz` is a head and a keyword list.
+    defdelegate_definition: "defdelegate" call_head "," keyword_argument ("," keyword_argument)*,
+    /// A macro written in command form, with or without a `do` block:
+    /// `test "x" do ... end`, `setup context do ... end`, `quote do ... end`,
+    /// `raise ArgumentError, "x"`, `config :app, key: 1`, `defstruct a: 1`.
+    /// The names stay usable as plain identifiers (`config = ...`): the
+    /// predicate that enters this rule only accepts a name followed by
+    /// something an argument or a `do` can start with.
+    macro_statement: macro_keyword [_macro_arguments] [do_body],
+    macro_keyword:
+        "test" | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
+        | "raise" | "assert" | "refute" | "using"
+        | "field" | "timestamps" | "belongs_to" | "has_many" | "has_one" | "many_to_many" | "schema"
+        | "embedded_schema" | "table" | "primary_key" | "add" | "index" | "create" | "alter" | "execute"
+        | "defoverridable" | "doctest" | "on_exit" | "assert_format" | "check" | "property"
+        | "assert_raise" | "assert_same",
+    /// The first token of an expression, plus `do`: what may follow a macro
+    /// name for it to be a command. Kept one token deep so the predicate in
+    /// `_statement` is a lookahead, not a second parse.
+    _macro_first: "do" | _primary | KEYWORD_KEY | "&" | "^" | "!" | "-" | "+" | "not",
+    _macro_arguments: _macro_argument ("," _macro_argument)*,
+    _macro_argument: keyword_argument | _expression,
 
     body: _statement*,
     do_body: "do" body "end",
+    /// A pipeline stage written at the start of its line, under the expression
+    /// it continues: `|> Enum.map(...)`.
+    pipe_continuation: "|>" _expression,
 
-    attribute: "@" NAME [_expression],
-    module_definition: "defmodule" module_name "do" body "end",
-    module_name: _alias ("." _alias)*,
-    _alias: NAME | VARIABLE,
+    // `@spec f(t) :: t` is an expression; `@doc since: "1.0"` is a keyword list.
+    // A typespec may end with `when` constraints: `@spec f(t) :: t when a: b`.
+    attribute: "@" (NAME | macro_keyword) [((_expression | keyword_argument) % ",")] ["when" keyword_argument ("," keyword_argument)*],
+    module_definition: ("defmodule" | "defprotocol" | "defimpl") module_name ["," keyword_argument] "do" body "end",
+    module_name: _alias module_segment*,
+    /// A dotted step, which may be a whole `{...}` group:
+    /// `alias Phoenix.Socket.{Broadcast, Message, Reply}` imports them all.
+    module_segment: "." (_alias | module_group),
+    module_group: "{" _alias % "," "}",
+    _alias: NAME | VARIABLE | keyword_name,
+    /// Every reserved word, as a name: after a dot (`MixTest.Case`,
+    /// `Kernel.require`) and in module paths, Elixir reads them as identifiers.
+    keyword_name:
+        "defmodule" | "def" | "defp" | "defmacro" | "defmacrop" | "with" | "do" | "end" | "if" | "unless"
+        | "else" | "case" | "cond" | "when" | "fn" | "import" | "use" | "alias" | "require" | "true"
+        | "false" | "nil" | "and" | "or" | "not" | "in" | "try" | "rescue" | "catch" | "after" | "for"
+        | "receive" | "defprotocol" | "defimpl" | "defguard" | "defguardp" | "defdelegate" | "test"
+        | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
+        | "raise" | "assert" | "refute" | "using" | "field" | "timestamps" | "belongs_to" | "has_many"
+        | "has_one" | "many_to_many" | "schema" | "embedded_schema" | "table" | "primary_key" | "add"
+        | "index" | "create" | "alter" | "execute" | "defoverridable" | "doctest" | "on_exit"
+        | "assert_format" | "check" | "property" | "assert_raise" | "assert_same",
 
-    definition: definition_head call_head [guard_clause] (do_body | "," "do" ":" _expression),
+    /// The body is optional: a head with defaults (`def f(x \\\\ []) `) is written
+    /// alone, then the clauses that use it follow.
+    definition: definition_head call_head [guard_clause] [(do_body | "," KEYWORD_KEY _expression)],
     definition_head: "def" | "defp" | "defmacro" | "defmacrop",
-    call_head: NAME [parameters],
+    call_head: (NAME | keyword_name) [parameters],
     parameters: "(" [parameter ("," parameter)*] ")",
     parameter: _expression ["\\\\" _expression],
     guard_clause: "when" _expression,
 
-    if_expression: "if" _expression "do" body [else_clause] "end",
-    unless_expression: "unless" _expression "do" body [else_clause] "end",
+    if_expression: "if" _expression (_do_block | "," keyword_argument ("," keyword_argument)*),
+    unless_expression: "unless" _expression (_do_block | "," keyword_argument ("," keyword_argument)*),
+    _do_block: "do" body [else_clause] "end",
     else_clause: "else" body,
     case_expression: "case" _expression "do" case_clause* "end",
     /// `with pat <- expr, ... do ... [else pat -> expr ...] end`.
     with_expression: "with" (_expression % ",") "do" body ["else" with_else_clause*] "end",
-    with_else_clause: _expression "->" _expression,
+    with_else_clause: _expression@match "->" _expression,
     cond_expression: "cond" "do" case_clause* "end",
-    case_clause: _expression ("," _expression)* ["when" _expression] "->" _expression,
+    case_clause: _expression@match ("," _expression@match)* ["when" _expression@match] "->" _clause_body,
+    /// A clause body: a command statement or an expression; `;` separates several.
+    _clause_body: _clause_statement (";" _clause_statement)*,
+    _clause_statement: &(macro_keyword _macro_first) macro_statement | _expression,
 
     import_statement: ("import" | "use" | "alias" | "require") module_name [import_options],
-    import_options: "," (NAME ":" _expression)*,
+    /// `use ExUnit.Case, async: true`, `import Kernel, except: [...]`: the keys
+    /// lex as one `name:` token, so the option is a keyword argument. Only
+    /// keyword options: a bare expression after the comma is the next
+    /// statement, since a line break is whitespace here.
+    import_options: "," keyword_argument ("," keyword_argument)*,
 
     expression_statement: _expression,
 
     _expression: precedence _primary {
-        right "=" => match,
+        // `%{key => value}`: the pair of a map with a non-atom key.
+        assoc: left "=>" => assoc_pair,
+        // Typespecs: `@spec f(t) :: t` and `(a, b -> c)`, the weakest
+        // operators in the language. A clause head enters at `match` so the
+        // `->` that ends the head is still the clause's.
+        ts: left "::" => type_spec,
+        arrow: right "->" => function_type,
+        // `(-> any)`: a typespec arrow with no left side.
+        arrow_prefix: prefix "->" => function_type,
+        // `&foo/1`, `& &1.app`: a capture binds loosely. `^app`: a pin.
+        prefix "&" => capture,
+        prefix "^" => pin,
+        match: right "=" => match,
         left "<-" => generator,
         left "||" | "or" => logical_expression,
+        // `x in [1, 2]`, `e in RuntimeError`: membership is an operator.
+        left "in" => in_expression,
+        left "not" "in" => in_expression,
         left "&&" | "and" => logical_expression,
-        left "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" => comparison,
+        // `unix_start..unix_end`: a range is two dots, and the expression
+        // rule had no row for them, so every range in the corpus recovered.
+        left "." "." => range_expression,
+        // `0..4//2`: a range with a step.
+        left "//" => stepped_range,
+        left "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" | "=~" => comparison,
         left "|>" => pipe_expression,
         left "<>" => concatenation,
         left "++" | "--" => list_operator,
         right "|" => cons,
         left "+" | "-" => arithmetic,
         left "*" | "/" => arithmetic,
+        left "|||" => bitwise_or,
+        left "&&&" => bitwise_and,
+        left "^^^" => bitwise_xor,
+        left "<<<" | ">>>" => bitwise_shift,
+        prefix "~~~" => bitwise_not,
         prefix "!" | "not" | "-" | "+" => unary,
+        // `opts[:cache]`, `list[i]`: access by subscript.
+        postfix access_arguments => access,
         postfix call_arguments => call,
+        // `fun.(x)`: calling an anonymous function is a dot and an argument list.
+        postfix "." call_arguments => dot_call,
         // `Calendar.ISO`, `Date.Range.t()`: a member is a function (`map`) or
         // an alias segment (`Enum`), and Elixir spells both after the dot.
-        postfix "." (NAME | VARIABLE) => member,
+        postfix "." _member_name => member,
     },
 
     call_arguments: "(" [(argument %? ",")] ")",
+    access_arguments: "[" [(argument %? ",")] "]",
     argument: keyword_argument | _expression,
     keyword_argument: KEYWORD_KEY _expression,
+    _member_name: NAME | VARIABLE | keyword_name,
 
     _primary:
         NAME
         | VARIABLE
+        | macro_keyword
         | ATOM
         | NUMBER
         | STRING
@@ -193,6 +343,16 @@ rust_graph_deep::grammar! { ELIXIR {
         | tuple_literal
         | map_literal
         | with_expression
+        // `x = if c do a end`, `foo(case x do ... end)`: in Elixir these are
+        // macros, so they are expressions like any other, not statements.
+        | if_expression
+        | unless_expression
+        | case_expression
+        | cond_expression
+        | try_expression
+        | for_expression
+        | receive_expression
+        | bitstring_literal
         | fn_literal
         | attribute,
 
@@ -200,10 +360,22 @@ rust_graph_deep::grammar! { ELIXIR {
     list_literal: "[" [(argument %? ",")] "]",
     tuple_literal: "{" [(argument %? ",")] "}",
     map_literal: "%" [map_name] map_body,
-    map_name: VARIABLE | NAME | ATOM,
+    // `%Ecto.Query{}`, `%Mix.NoTaskError{}`: a struct is named by an alias path.
+    map_name: ATOM | module_name,
     map_body: "{" [(argument %? ",")] "}",
     fn_literal: "fn" fn_clause+ "end",
-    fn_clause: _expression ("," _expression)* "->" _expression,
+    /// `try do ... rescue e -> ... after ... end`: the clause bodies read as statements.
+    try_expression: "try" "do" body ("rescue" body | "catch" body | "after" body | "else" body)* "end",
+    /// `for x <- xs, into: %{}, do: x`: generators and keyword options, then an optional block.
+    for_expression: "for" _expression ("," (_expression | keyword_argument))* ["do" body "end"],
+    receive_expression: "receive" "do" case_clause* ("after" case_clause+ "end" | "end"),
+    bitstring_literal: "<<" [(argument % ",")] ">>",
+    // `fn -> x end`: a clause may have no head at all. The bare arrow is its
+    // own alternative because `->` can also start an expression (a typespec
+    // function type), so the optional head would swallow it.
+    fn_clause:
+        &("->") "->" _clause_body
+        | _expression@match ("," _expression@match)* "->" _clause_body,
 
 } }
 
@@ -228,6 +400,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             if lex::quoted(c, b'"') { STRING } else { BAD_STRING }
         }
         b'\'' => if lex::quoted(c, b'\'') { STRING } else { BAD_STRING },
+        b'~' if c.starts_with(b"~~~") => { c.bump_n(3); BIT_NOT }
         b'~' => {
             // `~r/.../iu`, `~w[a b]a`, `~S"""..."""`: the sigil letter opens a
             // literal whose body is opaque. A paired delimiter nests, any other
@@ -273,8 +446,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             SIGIL
         }
         b':' => {
+            if c.peek_at(1) == b':' { c.bump_n(2); return COLONCOLON; }
             c.bump();
-            c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'!'));
+            let named = c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'!'));
+            if named == 0 {
+                // `:|`, `:==`, `:&&`: an atom named by punctuation is one token.
+                c.eat_while(|byte| matches!(byte, b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'!' | b'~' | b'^'));
+            }
             ATOM
         }
         b'0'..=b'9' => { lex::number(c); NUMBER }
@@ -290,16 +468,17 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             if text.first().is_some_and(u8::is_ascii_uppercase) {
                 return VARIABLE;
             }
-            // A reserved word stays a reserved word even before `:`; other
-            // names are one key token, `name:`, which is what a keyword list
-            // and a map hold.
-            let kind = keyword(text);
-            if kind != NAME {
-                return kind;
-            }
+            // `name:` is one key token, which is what a keyword list and a map
+            // hold. It comes before the reserved-word table because `do:`,
+            // `else:` and `after:` are keys too: `def f(x), do: x` is a
+            // definition, not a `do` block, and `quote(do: x)` is an argument.
             if c.peek() == b':' && c.peek_at(1) != b':' {
                 c.bump();
                 return KEYWORD_KEY;
+            }
+            let kind = keyword(text);
+            if kind != NAME {
+                return kind;
             }
             NAME
         }
@@ -315,6 +494,8 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'\\' => { c.bump(); BACKSLASH }
         b'.' => { c.bump(); DOT }
         b'=' if c.peek_at(1) == b'=' && c.peek_at(2) == b'=' => { c.bump_n(3); IDENTICAL }
+        b'=' if c.peek_at(1) == b'~' => { c.bump_n(2); MATCH_OP }
+        b'=' if c.peek_at(1) == b'>' => { c.bump_n(2); FATARROW }
         b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
         b'=' => { c.bump(); ASSIGN }
         b'!' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
@@ -322,8 +503,12 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'<' if c.peek_at(1) == b'-' => { c.bump_n(2); ARROW_LEFT }
         b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
         b'<' if c.peek_at(1) == b'>' => { c.bump_n(2); CONCAT }
+        b'<' if c.starts_with(b"<<<") => { c.bump_n(3); BIT_LSHIFT }
+        b'<' if c.peek_at(1) == b'<' && c.peek_at(2) != b'<' => { c.bump_n(2); LSHIFT }
         b'<' => { c.bump(); LT }
         b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
+        b'>' if c.starts_with(b">>>") => { c.bump_n(3); BIT_RSHIFT }
+        b'>' if c.peek_at(1) == b'>' && c.peek_at(2) != b'>' => { c.bump_n(2); RSHIFT }
         b'>' => { c.bump(); GT }
         b'+' if c.peek_at(1) == b'+' => { c.bump_n(2); LIST_CONCAT }
         b'+' => { c.bump(); PLUS }
@@ -331,13 +516,40 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'-' if c.peek_at(1) == b'-' => { c.bump_n(2); LIST_SUB }
         b'-' => { c.bump(); MINUS }
         b'*' => { c.bump(); STAR }
+        b'/' if c.peek_at(1) == b'/' => { c.bump_n(2); RANGE_STEP }
         b'/' => { c.bump(); SLASH }
         b'|' if c.peek_at(1) == b'>' => { c.bump_n(2); PIPE }
+        b'|' if c.starts_with(b"|||") => { c.bump_n(3); BIT_OR }
         b'|' if c.peek_at(1) == b'|' => { c.bump_n(2); OR }
         b'|' => { c.bump(); PIPE_SEP }
+        b'&' if c.starts_with(b"&&&") => { c.bump_n(3); BIT_AND }
         b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); AND }
         b'&' => { c.bump(); AMP }
+        b'^' if c.peek_at(1) == b'^' && c.peek_at(2) == b'^' => { c.bump_n(3); BIT_XOR }
+        b'^' => { c.bump(); CARET }
         b'%' => { c.bump(); PERCENT }
+        b'?' if !matches!(c.peek_at(1), b' ' | b'\t' | b'\r' | b'\n' | 0) => {
+            // `?a`, `?\n`, `?\x41`: a character literal is one number.
+            c.bump();
+            if c.peek() == b'\\' {
+                c.bump();
+                let escape = c.peek();
+                c.bump_char();
+                if matches!(escape, b'x' | b'u') {
+                    if c.peek() == b'{' {
+                        while !c.at_end() && c.peek() != b'}' {
+                            c.bump_char();
+                        }
+                        c.eat(b'}');
+                    } else {
+                        c.eat_while(|byte| byte.is_ascii_hexdigit());
+                    }
+                }
+            } else {
+                c.bump_char();
+            }
+            NUMBER
+        }
         b'?' => { c.bump(); QUESTION }
         b'@' => { c.bump(); AT }
         _ => UNKNOWN,
@@ -372,6 +584,52 @@ fn keyword(text: &[u8]) -> Kind {
         b"or" => KW_OR,
         b"not" => KW_NOT,
         b"in" => KW_IN,
+        b"try" => KW_TRY,
+        b"rescue" => KW_RESCUE,
+        b"catch" => KW_CATCH,
+        b"after" => KW_AFTER,
+        b"for" => KW_FOR,
+        b"receive" => KW_RECEIVE,
+        b"defprotocol" => KW_DEFPROTOCOL,
+        b"defimpl" => KW_DEFIMPL,
+        b"defguard" => KW_DEFGUARD,
+        b"defguardp" => KW_DEFGUARDP,
+        b"defdelegate" => KW_DEFDELEGATE,
+        b"field" => KW_FIELD,
+        b"timestamps" => KW_TIMESTAMPS,
+        b"belongs_to" => KW_BELONGS_TO,
+        b"has_many" => KW_HAS_MANY,
+        b"has_one" => KW_HAS_ONE,
+        b"many_to_many" => KW_MANY_TO_MANY,
+        b"schema" => KW_SCHEMA,
+        b"embedded_schema" => KW_EMBEDDED_SCHEMA,
+        b"table" => KW_TABLE,
+        b"primary_key" => KW_PRIMARY_KEY,
+        b"add" => KW_ADD,
+        b"index" => KW_INDEX,
+        b"create" => KW_CREATE,
+        b"alter" => KW_ALTER,
+        b"execute" => KW_EXECUTE,
+        b"defoverridable" => KW_DEFOVERRIDABLE,
+        b"doctest" => KW_DOCTEST,
+        b"on_exit" => KW_ON_EXIT,
+        b"assert_format" => KW_ASSERT_FORMAT,
+        b"check" => KW_CHECK,
+        b"property" => KW_PROPERTY,
+        b"assert_raise" => KW_ASSERT_RAISE,
+        b"assert_same" => KW_ASSERT_SAME,
+        b"test" => KW_TEST,
+        b"describe" => KW_DESCRIBE,
+        b"setup" => KW_SETUP,
+        b"setup_all" => KW_SETUP_ALL,
+        b"quote" => KW_QUOTE,
+        b"config" => KW_CONFIG,
+        b"defstruct" => KW_DEFSTRUCT,
+        b"defexception" => KW_DEFEXCEPTION,
+        b"raise" => KW_RAISE,
+        b"assert" => KW_ASSERT,
+        b"refute" => KW_REFUTE,
+        b"using" => KW_USING,
         _ => NAME,
     }
 }
