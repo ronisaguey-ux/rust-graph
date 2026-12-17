@@ -621,7 +621,15 @@ rust_graph_deep::grammar! { KOTLIN {
         postfix &("?." function_parameters "->") "?." function_parameters "->" _type => receiver_function_type,
         postfix "." _name => qualified_type,
     },
-    _type_head: _name | function_type | suspend_function_type,
+    /// A parenthesised type starts exactly like a function type, so what
+    /// follows the closing `)` decides: `(A) -> B` is a function type, while
+    /// `((T) -> S)?` and `(A)` are the type in brackets.
+    _type_head:
+        &(parenthesized_type _after_parenthesized_type) parenthesized_type
+        | function_type
+        | suspend_function_type
+        | _name,
+    _after_parenthesized_type: "?" | "." | "," | ":" | "=",
     /// `suspend () -> Unit` and `suspend Config.() -> Unit`: the modifier is
     /// part of the type, so it is a head of its own rather than a modifier of
     /// whatever declares it — `block: suspend () -> Unit` has no function
