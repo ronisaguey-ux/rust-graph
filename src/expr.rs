@@ -2448,7 +2448,13 @@ impl Emit<'_> {
             // `var` is read through its members like any other receiver.
             (NOISE.contains(&word.as_str())
                 && !(self.lang.tag == "JAVA" && KT_NAMES.contains(&word.as_str()))
-                && !(self.lang.tag == "JAVA" && word == "var" && self.op_byte(1) == b'.'))
+                && !(self.lang.tag == "JAVA" && word == "var" && self.op_byte(1) == b'.')
+                // `in` and `ref` are ordinary Java identifiers: the shared list
+                // carries them for JS/Python/Rust (`for (k in o)`, `x in y`,
+                // `&ref x`). Dropped as noise, `in.length` read as `length` and
+                // `ref.discovered` as `discovered`, so a file that used either
+                // as a variable lost its receiver (11 rows, 7 files).
+                && !(self.lang.tag == "JAVA" && matches!(word.as_str(), "in" | "ref")))
                 || (self.lang.tag == "SWIFT" && word == "try")
                 || (self.lang.tag == "CS" && matches!(word.as_str(), "checked" | "unchecked"))
                 // `public static X operator !(X b) { … }`: `operator` is the keyword
