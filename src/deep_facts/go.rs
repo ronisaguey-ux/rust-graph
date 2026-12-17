@@ -12929,7 +12929,11 @@ fn dotted_piece(text: &str) -> bool {
             // a name separator, and read through the default arm the head was
             // empty and the path came out `.Data.StrongTypingException` - a name
             // that starts with a dot names nothing (newtonsoft CustomerDataSet).
+            // The expression form is the same separator: `global::System.Text.Json.JsonEncodedText.Encode(...)`
+            // kept only `Text.Json.JsonEncodedText` as its receiver when the
+            // alias-qualified head was dropped.
             | "alias_qualified_type"
+            | "alias_qualified_expression"
             | "field_expression" if self.kind(id) != "field_expression" || self.facts.tag == "NIM" => {
                 let children = self.children(id);
                 let mut name = self.member_name(id);
