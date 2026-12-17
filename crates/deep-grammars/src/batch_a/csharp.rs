@@ -553,7 +553,9 @@ rust_graph_deep::grammar! { CSHARP {
     // target `index`.
     collection_expression: "[" [collection_items] "]",
     collection_items: _collection_item ("," _collection_item)* [","],
-    _collection_item: spread_element | _expression,
+    // A range element starts with `..` too (`[1..2]`), and a spread is what
+    // `[..a]` means, so the spread is taken only when its token is there.
+    _collection_item: &(SPREAD) spread_element | _expression,
     pattern_object: "{" [pattern_members] "}",
     pattern_members: _pattern_member ("," _pattern_member)*,
     _pattern_member: _name ":" _pattern,
@@ -597,7 +599,12 @@ rust_graph_deep::grammar! { CSHARP {
     // `return (src, hexMap);`, `var pair = (a, b);`, `(a, b) = (b, a);`: C#'s
     // tuple expression is the only parenthesised form with commas, and the
     // one-expression rule made every tuple literal in a body an ERROR.
-    parenthesized_expression: "(" _expression ("," _expression)* ")",
+    parenthesized_expression: "(" _tuple_item ("," _tuple_item)* ")",
+    // `(Hash: h, Seed: s)`: a tuple element may carry a name, and the name is
+    // part of the tuple's shape (`(x: 1)` is a one-element named tuple). The
+    // predicate keeps `(a ? b : c)` an expression: only `name :` is a name.
+    _tuple_item: &(_name ":") named_tuple_element | _expression,
+    named_tuple_element: _name ":" _expression,
 
     // ---- expressions ----
 
@@ -605,6 +612,10 @@ rust_graph_deep::grammar! { CSHARP {
         postfix "=>" _lambda_body => lambda_expression,
         assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | GT_JOINED ">=" | GT_JOINED GT_JOINED ">=" | "??=" => assignment_expression,
         cond: postfix "?" _expression ":" _expression@cond => conditional_expression,
+        // `arr[1..^1]`, `Take(0..5)`, `[..]`: C# 8's range operator, with an
+        // omitted operand on either side. `..` was only a spread inside a
+        // collection or a list pattern, so a range anywhere else was an ERROR.
+        range: left ".." => range_expression,
         nullish: left "??" => binary_expression,
         left "||" => binary_expression,
         left "&&" => binary_expression,
@@ -636,6 +647,10 @@ rust_graph_deep::grammar! { CSHARP {
         postfix "?." _name => conditional_member_access,
         postfix "?." arguments => conditional_invocation,
         postfix "." _name => member_access,
+        // `p->field`: a pointer member access. `->` was a token with no rule,
+        // so every unsafe pointer body was an ERROR; the one-pass reader
+        // already joins it like a dot.
+        postfix ARROW2 _name => member_access,
         // `global::System.Math.Max(1, 2)`: the alias qualifier is a name
         // separator in expressions too, not only in types and attributes.
         postfix "::" _name => alias_qualified_expression,
@@ -657,6 +672,10 @@ rust_graph_deep::grammar! { CSHARP {
         | &(cast_type _cast_operand) cast_expression
         | parenthesized_expression
         | collection_expression
+        // `a[..5]`, `a[..]`: a range that starts the expression. Read here and
+        // not in the precedence table so it does not compete with the spread of
+        // a collection or a list pattern, which start with the same token.
+        | range_prefix
         | _literal
         | _name
         | "this"
@@ -744,6 +763,7 @@ rust_graph_deep::grammar! { CSHARP {
     _initializer_item: &(_name "=") _name "=" _expression | array_initializer | _expression,
     array_initializer: "{" (_initializer_item %? ",") "}",
     subscript: "[" _expression ("," _expression)* "]",
+    range_prefix: SPREAD [_expression@assign],
     throw_expression: "throw" _expression,
     typeof_expression: "typeof" parenthesized_type,
     sizeof_expression: "sizeof" parenthesized_type,
@@ -1111,7 +1131,9 @@ fn number(c: &mut Cursor) -> Kind {
         }
     };
     digits(c);
-    if c.peek() == b'.' && !is_word_start(c.peek_at(1)) {
+    // `1..2` is a range, not the float `1.` and the number `.2`: a dot that
+    // starts the range operator is not a decimal point.
+    if c.peek() == b'.' && c.peek_at(1) != b'.' && !is_word_start(c.peek_at(1)) {
         kind = FLOAT;
         c.bump();
         digits(c);
@@ -1235,6 +1257,19 @@ mod tests {
         assert!(fixtures::clean(&CSHARP, "class C { object IEnumerator.Current { get { throw null; } } }"));
         assert!(fixtures::clean(&CSHARP, "class C { void IDisposable.Dispose() { } }"));
         assert!(fixtures::clean(&CSHARP, "class C { [Obsolete(\"x\")] int P { get => 1; } }"));
+    }
+
+    #[test]
+    fn csharp_pointer_member_range_and_named_tuple_are_expressions() {
+        // `p->field`: the `->` token had no rule, so an unsafe block was an ERROR.
+        assert!(fixtures::clean(&CSHARP, "class C { unsafe int F(S* p) { return p->x; } }"));
+        // `a[1..^1]`, `a[..5]`, `a[..]`: the range operator with an operand on
+        // either side or neither.
+        assert!(fixtures::clean(&CSHARP, "class C { int[] F(int[] a) { return a[1..^1]; } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { int[] F(int[] a) { return a[..5]; } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { int[] F(int[] a) { return a[..]; } }"));
+        // `(Hash: h, Seed: s)`: a tuple element may carry a name.
+        assert!(fixtures::clean(&CSHARP, "class C { object F() { var t = (Hash: 1, Seed: \"x\"); return t; } }"));
     }
 
     #[test]
