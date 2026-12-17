@@ -161,7 +161,7 @@ sweep ran and its rows were not counted separately.
 | Crystal | `.cr` | 1,496 | 69 |  |
 | D | `.d` | 412 | 159 |  |
 | Dart | `.dart` | 3,816 | 499 |  |
-| Elixir | `.ex` `.exs` | 63 | — |  |
+| Elixir | `.ex` `.exs` | 479 | 3,507 |  |
 | Elm | `.elm` | 0 | — |  |
 | Erlang | `.erl` `.hrl` | 381 | 118 |  |
 | F# | `.fs` `.fsx` | 114 | — |  |
