@@ -418,8 +418,14 @@ rust_graph_deep::grammar! { KOTLIN {
     parameter: [parameter_modifiers] _name ":" _type ["=" _expression],
     parameter_modifiers: (annotation | "public" | "private" | "protected" | "internal" | "final" | "open" | "vararg" | "noinline" | "crossinline" | "out" | "override")+,
     property_declaration:
-        [modifiers] ("val" | "var") [type_parameters] property_head [":" _type]
+        // `val (project, dsl) = …`: a destructuring declaration, told from a
+        // parenthesised receiver by the `=` after the closing `)`.
+        &([modifiers] ("val" | "var") destructuring_parameters "=")
+            [modifiers] ("val" | "var") destructuring_parameters "=" _expression
+        | [modifiers] ("val" | "var") [type_parameters] property_head [":" _type]
         (["by" _expression | "=" _expression])? [accessor],
+    destructuring_parameters: "(" (destructuring_entry %? ",") ")",
+    destructuring_entry: annotation* _name [":" _type],
     /// `val ApplicationRequest.uri: String`: the head is the receiver"s
     /// segments and then the name, and a parser that cannot backtrack cannot
     /// tell where the receiver ends, so it is one rule and the walk reads the
