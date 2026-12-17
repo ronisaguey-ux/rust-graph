@@ -407,7 +407,10 @@ rust_graph_deep::grammar! { CSHARP {
     event_declaration: [attributes] [modifiers] "event" _type _member_name event_tail,
     event_tail: event_accessors | ";" | "=" _expression ";",
     event_accessors: "{" accessor_declaration* "}",
-    operator_declaration: [attributes] [modifiers] ["implicit" | "explicit"] _type "operator" _operator_token formal_parameters (block | "=>" _expression ";"),
+    // static abstract T operator +(T left, T right);: an interface operator
+    // has no body, and only the block and arrow forms were in the rule, so the
+    // missing body was an ERROR (12 files, all System.Numerics interfaces).
+    operator_declaration: [attributes] [modifiers] ["implicit" | "explicit"] _type "operator" _operator_token formal_parameters (block | "=>" _expression ";" | ";"),
     // `public static explicit operator System.Reflection.Metadata.AssemblyDefinitionHandle
     // (System.Reflection.Metadata.EntityHandle handle)`: a conversion operator names
     // its target type AFTER `operator`, so the type the arm expected in front of
@@ -1341,6 +1344,17 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_interface_operators_may_have_no_body() {
+        // static abstract T operator +(T left, T right); - an interface operator
+        // has no body, and the rule required one.
+        assert!(fixtures::clean(&CSHARP, "interface I<T> { static abstract T operator +(T left, T right); }"));
+        assert!(fixtures::clean(&CSHARP, "interface I<T> { static abstract IAdditionOperators<T, T, T> operator +(T left, T right); }"));
+        assert!(fixtures::clean(&CSHARP, "interface I<T> { static abstract bool operator ==(T left, T right); }"));
+        // ... and the bodies still parse.
+        assert!(fixtures::clean(&CSHARP, "class C { public static C operator +(C a, C b) => a; public static C operator -(C a, C b) { return a; } }"));
     }
 
     #[test]
