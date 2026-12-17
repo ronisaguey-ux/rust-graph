@@ -478,7 +478,12 @@ rust_graph_deep::grammar! { CSHARP {
     // a switch section), so the parameter rule names `default_expression`
     // itself. Without it every signature with a defaulted parameter was one
     // ERROR and the whole file fell back to the lexer (180 rows in the corpus).
-    parameter: [attributes] _parameter_modifier* _type ["?"] _name ["=" _expression@assign],
+    // Native unmanaged: unmanaged is a contextual keyword (a constraint, a
+    // function-pointer convention) and a legal parameter name. It cannot join
+    // _name, where it would stand in the same place as the constraint, so the
+    // parameter names it locally (12 files, all interop marshallers).
+    parameter: [attributes] _parameter_modifier* _type ["?"] _parameter_name ["=" _expression@assign],
+    _parameter_name: _name | "unmanaged",
     _parameter_modifier: "this" | "ref" | "out" | "in" | "params" | "scoped" | "readonly",
     arguments: "(" (_argument %? ",") ")",
     // `f(timeout: 5, default)` and `new Foo(reader, path: null)`: a named
@@ -1350,6 +1355,16 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_unmanaged_is_also_an_identifier() {
+        // Native unmanaged: unmanaged is a contextual keyword and a legal
+        // parameter name, and _name lacked it.
+        assert!(fixtures::clean(&CSHARP, "class C { static int F(Native unmanaged) => 0; }"));
+        // ... and it is still a constraint and a function-pointer convention.
+        assert!(fixtures::clean(&CSHARP, "class C<T> where T : unmanaged { }"));
+        assert!(fixtures::clean(&CSHARP, "class C { unsafe delegate* unmanaged<int, void> f; }"));
     }
 
     #[test]
