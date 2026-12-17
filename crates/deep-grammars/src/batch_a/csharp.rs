@@ -776,7 +776,13 @@ rust_graph_deep::grammar! { CSHARP {
     // puts a lambda where the value goes, and the lambda postfix sits above that
     // tier, so every lambda initialiser was an error.
     _declared_value: ["ref"] _expression,
-    lambda_parameters: "(" (lambda_parameter %? ",") ")",
+    // static () => 1, async x => await f(x): a lambda may carry the static and
+    // async modifiers, and the parameter list had no place for them, so the
+    // whole argument was an ERROR (10 files).
+    lambda_parameters: _lambda_modifier* lambda_parameter_clause,
+    lambda_parameter_clause: lambda_parameter_list | _name,
+    lambda_parameter_list: "(" (lambda_parameter %? ",") ")",
+    _lambda_modifier: "static" | "async",
     lambda_parameter: [attributes] [_local_modifiers] _type _name | _name,
     cast_type: "(" _type ")",
     cast_expression: cast_type _expression@unary,
@@ -1368,6 +1374,18 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_static_and_async_lambdas_parse() {
+        // static () => 1, async x => await f(x): the lambda parameter list had
+        // no place for the static and async modifiers.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { F(static () => 1); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { F(static x => x); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { F(async () => await G()); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { F(static async x => await G(x)); } }"));
+        // ... and a plain lambda is unchanged.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { F(x => x); F((int x) => x); } }"));
     }
 
     #[test]
