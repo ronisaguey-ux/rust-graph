@@ -505,6 +505,9 @@ rust_graph_deep::grammar! { CSHARP {
         // can have, so the two never stand in the same place.
         &([attributes] _local_modifiers _type _name [type_parameters] formal_parameters) local_function
         | &(_local_modifiers _type _name ["="]) local_variable_declaration
+        // await using var e = ...: the declaration form takes the same await
+        // prefix as the block form, and only the block form was a statement.
+        | &("await" "using" _local_modifiers _type _name "=") await_using_declaration
         | &("using" _local_modifiers _type _name "=") using_declaration
         | &([attributes] [modifiers] "class" _name) class_declaration
         | &([attributes] [modifiers] "struct" _name) struct_declaration
@@ -537,6 +540,7 @@ rust_graph_deep::grammar! { CSHARP {
     local_variable_declaration: _local_modifiers _type _variable_declarator ("," _variable_declarator)* ";",
     local_function: [attributes] _local_modifiers _type _name [type_parameters] formal_parameters [type_parameter_constraints] (block | "=>" _expression ";"),
     using_declaration: "using" _local_modifiers _type _name "=" _expression ";",
+    await_using_declaration: "await" using_declaration,
     labeled_statement: _name ":" _statement,
     switch_default_label: "default" ":",
     if_statement: "if" parenthesized_expression _statement ["else" _statement],
@@ -547,7 +551,8 @@ rust_graph_deep::grammar! { CSHARP {
     _for_init:
         &(_local_modifiers _type _name "=") _local_modifiers _type _variable_declarator ("," _variable_declarator)*
         | _expression ("," _expression)*,
-    foreach_statement: "foreach" foreach_header _statement,
+    // await foreach (var x in source): the async form writes await in front.
+    foreach_statement: ["await"] "foreach" foreach_header _statement,
     foreach_header: "(" _local_modifiers _type _name "in" _expression ")",
     switch_statement: "switch" parenthesized_expression switch_body,
     switch_body: "{" switch_section* "}",
@@ -599,7 +604,8 @@ rust_graph_deep::grammar! { CSHARP {
     // whole try block into an ERROR on the clause.
     catch_declaration: "(" [_local_modifiers] _type [_name] ")",
     finally_clause: "finally" block,
-    using_statement: "using" using_header _statement,
+    // await using (resource): the async form writes await in front.
+    using_statement: ["await"] "using" using_header _statement,
     // `using (n)`, `using (data)`: the header's resource is an expression, and
     // only a declared one writes a type and a name first. Requiring the
     // declaration made every plain `using (expr)` - and the chained
@@ -1344,6 +1350,17 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_await_using_and_await_foreach_parse() {
+        // await using (resource), await using var x = ..., await foreach: the
+        // async forms write await in front, and no statement rule took it.
+        assert!(fixtures::clean(&CSHARP, "class C { async Task M() { await using (var s = Open()) { } } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { async Task M() { await using var s = Open(); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { async Task M() { await foreach (var x in Seq()) { } } }"));
+        // ... and the plain forms are unchanged.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { using (var s = Open()) { } foreach (var x in Seq()) { } } }"));
     }
 
     #[test]
