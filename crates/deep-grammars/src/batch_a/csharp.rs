@@ -334,7 +334,13 @@ rust_graph_deep::grammar! { CSHARP {
     // declaration (138 corpus files write two).
     type_parameter_constraints: type_parameter_constraint+,
     type_parameter_constraint: "where" _name ":" _constraint_item ("," _constraint_item)*,
-    _constraint_item: "class" | "struct" | KW_NOTNULL | KW_UNMANAGED | new_constraint | _type,
+    // where T : allows ref struct: C# 13's anti-constraint says a type argument
+    // may be a ref struct. It starts with an identifier, so _type took "allows"
+    // and left ref struct as an ERROR (21 files).
+    _constraint_item: "class" | "struct" | KW_NOTNULL | KW_UNMANAGED | new_constraint | allows_constraint | _type,
+    // "allows" is a contextual keyword, so the lexer gives it IDENT and the DSL
+    // has no literal for that text: _name matches it, then the two keywords.
+    allows_constraint: _name "ref" "struct",
     new_constraint: "new" empty_arguments,
     empty_arguments: "(" ")",
     type_parameters: "<" (type_parameter %? ",") _gt,
@@ -1335,6 +1341,15 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_allows_ref_struct_constraint_parses() {
+        // C# 13's anti-constraint: the identifier "allows" was read as the
+        // constrained type and ref struct was left as an ERROR.
+        assert!(fixtures::clean(&CSHARP, "interface I<T> where T : allows ref struct { }"));
+        assert!(fixtures::clean(&CSHARP, "class C<T> where T : class, allows ref struct { }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M<T>() where T : allows ref struct { } }"));
     }
 
     #[test]
