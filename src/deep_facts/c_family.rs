@@ -317,11 +317,15 @@ impl<'a> Walker<'a> {
                                 Some(at) => {
                                     // `getter=isWindow` is a keyed argument:
                                     // `["k","getter",["n","isWindow"]]`, the
-                                    // shape the lexer writes for `a = b`.
+                                    // shape the lexer writes for `a = b`. A
+                                    // setter's selector ends in a colon, which the
+                                    // lexer keeps as punctuation, not a name.
+                                    let value = item[at + 1..].trim();
+                                    let value = value.strip_suffix(':').unwrap_or(value);
                                     let mut form = String::from("[\"k\",");
                                     push_string(&mut form, item[..at].trim());
                                     form.push_str(",[\"n\",");
-                                    push_string(&mut form, item[at + 1..].trim());
+                                    push_string(&mut form, value);
                                     form.push_str("]]");
                                     attributes.push(form);
                                 }
