@@ -900,7 +900,12 @@ pub fn lex(c: &mut Cursor) -> Kind {
         }
         b'@' if c.peek_at(1) == b'"' => {
             c.bump_n(2);
-            if verbatim_string(c) { VERBATIM_STRING } else { BAD_LITERAL }
+            if verbatim_string(c) {
+                utf8_string_suffix(c);
+                VERBATIM_STRING
+            } else {
+                BAD_LITERAL
+            }
         }
         b'@' if c.peek_at(1) == b'$' && c.peek_at(2) == b'"' => {
             c.bump_n(3);
@@ -925,7 +930,12 @@ pub fn lex(c: &mut Cursor) -> Kind {
         }
         b'"' => {
             c.bump();
-            if c.quoted(b'"', true) { STRING } else { BAD_LITERAL }
+            if c.quoted(b'"', true) {
+                utf8_string_suffix(c);
+                STRING
+            } else {
+                BAD_LITERAL
+            }
         }
         b'\'' => {
             c.bump();
@@ -1071,6 +1081,16 @@ fn raw_string(c: &mut Cursor) -> bool {
         } else {
             c.bump();
         }
+    }
+}
+
+/// The UTF-8 suffix of a string literal: "text"u8 is a ReadOnlySpan<byte>, and
+/// the one-pass reader already joins the suffix to its string. Without it the
+/// deep lexer ended the string before u8 and the two tokens were an ERROR
+/// (Crc32ParameterSetTests.cs).
+fn utf8_string_suffix(c: &mut Cursor) {
+    if matches!(c.peek(), b'u' | b'U') && c.peek_at(1) == b'8' && !is_word_byte(c.peek_at(2)) {
+        c.bump_n(2);
     }
 }
 
@@ -1383,6 +1403,16 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_utf8_string_suffix_parses() {
+        // "text"u8 is a ReadOnlySpan<byte>: the suffix belongs to the literal.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var s = \"123456789\"u8; } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var s = @\"x\"u8; } }"));
+        // ... and u8 is still an ordinary name elsewhere.
+        assert!(fixtures::clean(&CSHARP, "class C { int u8; int M() { return u8; } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var s = \"plain\"; } }"));
     }
 
     #[test]
