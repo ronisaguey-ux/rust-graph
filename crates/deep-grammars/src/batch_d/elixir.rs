@@ -210,7 +210,7 @@ rust_graph_deep::grammar! { ELIXIR {
     /// `_statement` is a lookahead, not a second parse.
     _macro_first: "do" | _primary | KEYWORD_KEY | "&" | "^" | "!" | "-" | "+" | "not",
     _macro_arguments: _macro_argument ("," _macro_argument)*,
-    _macro_argument: keyword_argument | _expression,
+    _macro_argument: _expression,
 
     body: _statement*,
     do_body: "do" body "end",
@@ -220,7 +220,7 @@ rust_graph_deep::grammar! { ELIXIR {
 
     // `@spec f(t) :: t` is an expression; `@doc since: "1.0"` is a keyword list.
     // A typespec may end with `when` constraints: `@spec f(t) :: t when a: b`.
-    attribute: "@" (NAME | macro_keyword) [((_expression | keyword_argument) % ",")] ["when" keyword_argument ("," keyword_argument)*],
+    attribute: "@" (NAME | macro_keyword) [(_expression % ",")] ["when" keyword_argument ("," keyword_argument)*],
     module_definition: ("defmodule" | "defprotocol" | "defimpl") module_name ["," keyword_argument] "do" body "end",
     module_name: _alias module_segment*,
     /// A dotted step, which may be a whole `{...}` group:
@@ -243,7 +243,7 @@ rust_graph_deep::grammar! { ELIXIR {
 
     /// The body is optional: a head with defaults (`def f(x \\\\ []) `) is written
     /// alone, then the clauses that use it follow.
-    definition: definition_head call_head [guard_clause] [(do_body | "," (_expression | keyword_argument))],
+    definition: definition_head call_head [guard_clause] [(do_body | "," _expression)],
     definition_head: "def" | "defp" | "defmacro" | "defmacrop",
     call_head: (NAME | keyword_name) [parameters],
     parameters: "(" [parameter ("," parameter)*] ")",
@@ -323,7 +323,9 @@ rust_graph_deep::grammar! { ELIXIR {
 
     call_arguments: "(" [(argument %? ",")] ")",
     access_arguments: "[" [(argument %? ",")] "]",
-    argument: keyword_argument | _expression,
+    /// `key: value` is also a plain expression (`%{map | key: value}` is a
+    /// cons whose right side is one), so `argument` is just an expression.
+    argument: _expression,
     keyword_argument: KEYWORD_KEY _expression,
     _member_name: NAME | VARIABLE | keyword_name,
 
@@ -331,6 +333,7 @@ rust_graph_deep::grammar! { ELIXIR {
         NAME
         | VARIABLE
         | macro_keyword
+        | keyword_argument
         | ATOM
         | NUMBER
         | STRING
@@ -367,7 +370,7 @@ rust_graph_deep::grammar! { ELIXIR {
     /// `try do ... rescue e -> ... after ... end`: the clause bodies read as statements.
     try_expression: "try" "do" body ("rescue" body | "catch" body | "after" body | "else" body)* "end",
     /// `for x <- xs, into: %{}, do: x`: generators and keyword options, then an optional block.
-    for_expression: "for" _expression ("," (_expression | keyword_argument))* ["do" body "end"],
+    for_expression: "for" _expression ("," _expression)* ["do" body "end"],
     receive_expression: "receive" "do" case_clause* ("after" case_clause+ "end" | "end"),
     bitstring_literal: "<<" [(argument % ",")] ">>",
     // `fn -> x end`: a clause may have no head at all. The bare arrow is its
