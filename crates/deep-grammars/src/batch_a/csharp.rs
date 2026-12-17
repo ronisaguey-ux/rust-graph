@@ -576,7 +576,12 @@ rust_graph_deep::grammar! { CSHARP {
     catch_declaration: "(" [_local_modifiers] _type [_name] ")",
     finally_clause: "finally" block,
     using_statement: "using" using_header _statement,
-    using_header: "(" [_local_modifiers] _type _name "=" _expression ")",
+    // `using (n)`, `using (data)`: the header's resource is an expression, and
+    // only a declared one writes a type and a name first. Requiring the
+    // declaration made every plain `using (expr)` - and the chained
+    // `using (a)\nusing (b)\n{ ... }` that the interop files are written in - an
+    // ERROR after the header (104 C# files with a chained header).
+    using_header: "(" [_local_modifiers _type _name "="] _expression ")",
     lock_statement: "lock" parenthesized_expression _statement,
     checked_statement: ("checked" | "unchecked") block,
     unsafe_statement: "unsafe" block,
