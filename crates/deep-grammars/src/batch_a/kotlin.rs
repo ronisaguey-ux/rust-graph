@@ -628,7 +628,11 @@ rust_graph_deep::grammar! { KOTLIN {
         &(parenthesized_type _after_parenthesized_type) parenthesized_type
         | function_type
         | suspend_function_type
+        // `(): @kotlin.internal.NoInfer T`: an annotation may sit on the type
+        // it decorates, in a return type or a parameter type.
+        | annotated_type
         | _name,
+    annotated_type: annotation+ _type,
     _after_parenthesized_type: "?" | "." | "," | ":" | "=",
     /// `suspend () -> Unit` and `suspend Config.() -> Unit`: the modifier is
     /// part of the type, so it is a head of its own rather than a modifier of
