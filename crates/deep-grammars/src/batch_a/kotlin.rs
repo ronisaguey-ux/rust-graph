@@ -418,8 +418,14 @@ rust_graph_deep::grammar! { KOTLIN {
     parameter: [parameter_modifiers] _name ":" _type ["=" _expression],
     parameter_modifiers: (annotation | "public" | "private" | "protected" | "internal" | "final" | "open" | "vararg" | "noinline" | "crossinline" | "out" | "override")+,
     property_declaration:
-        [modifiers] ("val" | "var") [type_parameters] property_head [":" _type]
+        // `val (project, dsl) = …`: a destructuring declaration, told from a
+        // parenthesised receiver by the `=` after the closing `)`.
+        &([modifiers] ("val" | "var") destructuring_parameters "=")
+            [modifiers] ("val" | "var") destructuring_parameters "=" _expression
+        | [modifiers] ("val" | "var") [type_parameters] property_head [":" _type]
         (["by" _expression | "=" _expression])? [accessor],
+    destructuring_parameters: "(" (destructuring_entry %? ",") ")",
+    destructuring_entry: annotation* _name [":" _type],
     /// `val ApplicationRequest.uri: String`: the head is the receiver"s
     /// segments and then the name, and a parser that cannot backtrack cannot
     /// tell where the receiver ends, so it is one rule and the walk reads the
@@ -628,7 +634,11 @@ rust_graph_deep::grammar! { KOTLIN {
         &(parenthesized_type _after_parenthesized_type) parenthesized_type
         | function_type
         | suspend_function_type
+        // `(): @kotlin.internal.NoInfer T`: an annotation may sit on the type
+        // it decorates, in a return type or a parameter type.
+        | annotated_type
         | _name,
+    annotated_type: annotation+ _type,
     _after_parenthesized_type: "?" | "." | "," | ":" | "=",
     /// `suspend () -> Unit` and `suspend Config.() -> Unit`: the modifier is
     /// part of the type, so it is a head of its own rather than a modifier of
