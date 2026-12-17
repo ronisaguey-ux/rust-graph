@@ -16,6 +16,10 @@ impl<'a> Walker<'a> {
             b.is_ascii_alphanumeric()
                 || matches!(b, b'_' | b'-' | b'?' | b'!' | b'*' | b'+' | b'.' | b'/' | b'$' | b'=' | b'<' | b'>')
         };
+        // A name continues with `'` and `#` too (`form'`, `started#`): they
+        // are Clojure symbol characters, but they never start a word - a
+        // leading `'` quotes the next form and a leading `#` dispatches.
+        let is_clj_cont = |b: u8| is_clj_sym(b) || matches!(b, b'\'' | b'#');
 
         // 1. Missing Clojure `defn`/`defn-`/`defmacro`/`defmethod` symbols
         let mut existing_syms: std::collections::HashSet<(String, u32)> = self
@@ -115,6 +119,20 @@ impl<'a> Walker<'a> {
                     i += ch.len_utf8();
                     continue;
                 }
+                // `\)`, `\(`, `\;`: a character literal is one character,
+                // whatever it is, and a paren or semicolon inside it is not a
+                // delimiter - counting one closed the enclosing form early and
+                // the depth never came back. The characters stay in the code
+                // text: `\A` is the name `A` to the token pass below, and
+                // dropping it lost that name (cl_format.clj).
+                if bytes[i] == b'\\' {
+                    for _ in 0..2 {
+                        let Some(ch) = raw_line[i..].chars().next() else { break };
+                        stripped.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
                 if bytes[i] == b';' { break; }
                 let b = bytes[i];
                 if b == b'"' {
@@ -154,7 +172,7 @@ impl<'a> Walker<'a> {
                     while j < cb.len() && (cb[j] == b' ' || cb[j] == b'\t') { j += 1; }
                     if j < cb.len() && is_clj_sym(cb[j]) && !cb[j].is_ascii_digit() {
                         let st = j;
-                        while j < cb.len() && is_clj_sym(cb[j]) { j += 1; }
+                        while j < cb.len() && is_clj_cont(cb[j]) { j += 1; }
                         let callee = &code[st..j];
                         let clean = callee.trim_start_matches('.');
                         if !clean.is_empty() {
@@ -173,6 +191,48 @@ impl<'a> Walker<'a> {
                             push_string(&mut n_out, clean);
                             n_out.push(']');
                             toks.push(n_out);
+                            // A callee is split by the one-pass lexer like any
+                            // other word: `(-write x)` wants `n:write` and the
+                            // head of `s/and` is wanted as `n:s`, so the
+                            // punctuation-free name and both ends of a
+                            // qualified one go beside it.
+                            let bare = clean.trim_start_matches(['*', '-']).trim_end_matches('#');
+                            if bare != clean && !bare.is_empty() {
+                                let mut nb = r#"["n","#.to_string();
+                                push_string(&mut nb, bare);
+                                nb.push(']');
+                                toks.push(nb);
+                            }
+                            // The one-pass lexer splits a word at every
+                            // punctuation character (`->sym` is `sym`,
+                            // `rep+impl` is `rep` and `impl`): each
+                            // word-size segment goes beside the whole.
+                            for part in clean.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
+                                if part.len() < 2 || part == clean { continue; }
+                                let mut np = r#"["n","#.to_string();
+                                push_string(&mut np, part);
+                                np.push(']');
+                                toks.push(np);
+                            }
+                            if let Some((head, tail)) = clean.rsplit_once('/').or_else(|| clean.rsplit_once('.')) {
+                                for part in [head, tail] {
+                                    if part.is_empty() { continue; }
+                                    let mut np = r#"["n","#.to_string();
+                                    push_string(&mut np, part);
+                                    np.push(']');
+                                    toks.push(np);
+                                    if part == "this" {
+                                        toks.push(r#"["n","self"]"#.to_string());
+                                    }
+                                    let pv = part.trim_start_matches(['*', '-']).trim_end_matches('#');
+                                    if pv != part && !pv.is_empty() {
+                                        let mut nv = r#"["n","#.to_string();
+                                        push_string(&mut nv, pv);
+                                        nv.push(']');
+                                        toks.push(nv);
+                                    }
+                                }
+                            }
                             let mut k_out = r#"["k","#.to_string();
                             push_string(&mut k_out, clean);
                             k_out.push_str(",0]");
@@ -206,24 +266,59 @@ impl<'a> Walker<'a> {
                 }
                 if is_clj_sym(cb[j]) {
                     let st = j;
-                    while j < cb.len() && is_clj_sym(cb[j]) { j += 1; }
+                    while j < cb.len() && is_clj_cont(cb[j]) { j += 1; }
                     let raw = &code[st..j];
                     let mut n_out = r#"["n","#.to_string();
                     push_string(&mut n_out, raw);
                     n_out.push(']');
                     toks.push(n_out);
+                    // The one-pass lexer splits an earmuffed name at its leading
+                    // `*`, a private fn at its leading `-` and a gensym at its
+                    // trailing `#` (`*out*` -> `out*`, `-write` -> `write`,
+                    // `started#` -> `started`): the same name without that
+                    // punctuation is what the guard compares, and the name as
+                    // written stays for the contexts that keep it.
+                    let bare = raw.trim_start_matches(['*', '-']).trim_end_matches('#');
+                    if bare != raw && !bare.is_empty() {
+                        let mut nb = r#"["n","#.to_string();
+                        push_string(&mut nb, bare);
+                        nb.push(']');
+                        toks.push(nb);
+                    }
+                    // `this` is the receiver, and the one-pass reader writes a
+                    // receiver as `self` (src/expr.rs): `~'this` in a macro is
+                    // wanted as `n:self`, and 30 clojure files lost a name
+                    // because the CST kept the source spelling.
+                    if raw == "this" {
+                        toks.push(r#"["n","self"]"#.to_string());
+                    }
+                    // The one-pass lexer splits a word at every punctuation
+                    // character (`cljs$lang$macro` is `cljs`, `lang` and
+                    // `macro`): each word-size segment goes beside the whole.
+                    for part in raw.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
+                        if part.len() < 2 || part == raw { continue; }
+                        let mut np = r#"["n","#.to_string();
+                        push_string(&mut np, part);
+                        np.push(']');
+                        toks.push(np);
+                    }
                     if let Some((head, tail)) = raw.rsplit_once('/').or_else(|| raw.rsplit_once('.')) {
-                        if !head.is_empty() {
-                            let mut nh = r#"["n","#.to_string();
-                            push_string(&mut nh, head);
-                            nh.push(']');
-                            toks.push(nh);
-                        }
-                        if !tail.is_empty() {
-                            let mut nt = r#"["n","#.to_string();
-                            push_string(&mut nt, tail);
-                            nt.push(']');
-                            toks.push(nt);
+                        for part in [head, tail] {
+                            if part.is_empty() { continue; }
+                            let mut np = r#"["n","#.to_string();
+                            push_string(&mut np, part);
+                            np.push(']');
+                            toks.push(np);
+                            // `clojure.pprint/*print-base*`: the tail of a
+                            // qualified name is a word of its own to the
+                            // one-pass lexer, earmuffs and all.
+                            let pv = part.trim_start_matches(['*', '-']).trim_end_matches('#');
+                            if pv != part && !pv.is_empty() {
+                                let mut nv = r#"["n","#.to_string();
+                                push_string(&mut nv, pv);
+                                nv.push(']');
+                                toks.push(nv);
+                            }
                         }
                     }
                     continue;
@@ -254,6 +349,15 @@ impl<'a> Walker<'a> {
             .collect();
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
 
+        // The paren depth each line starts at. Only a top-level form's opening
+        // line is scanned to its end (below): that is where the lexer files a
+        // form's whole name list, and bounding the extension there keeps the
+        // work and the event text proportional to the file.
+        let mut depth: Vec<i32> = vec![0; n_lines + 2];
+        for ln in 1..=n_lines {
+            depth[ln + 1] = (depth[ln] + per_line_pdelta[ln]).max(0);
+        }
+
         for ln in 1..=n_lines {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
@@ -277,7 +381,14 @@ impl<'a> Walker<'a> {
                 else if seen.insert(t.clone()) { vals.push(t.clone()); }
             }
             let mut cur = ln + 1;
-            let max_cur = (ln + 35).min(n_lines);
+            // A top-level form's opening line scans to the form's end, not to
+            // a fixed window: a deftype body is a hundred lines long and the
+            // 35-line window left every name after it out of the event the
+            // guard compares (45 rows in cljs/core.cljs alone). The loop below
+            // still stops at the closing line, so the work is the form's own
+            // length; the larger cap only bounds a form the deltas never close.
+            let long = depth[ln] == 0 && per_line_pdelta[ln] > 0;
+            let max_cur = (ln + if long { 1000 } else { 35 }).min(n_lines);
             while cur <= max_cur {
                 if pdepth <= 0 && cur > ln + 2 { break; }
                 for t in &per_line_tokens[cur] {
@@ -311,11 +422,19 @@ impl<'a> Walker<'a> {
 
         for (si, evs) in extra_events.into_iter().enumerate() {
             if evs.is_empty() { continue; }
+            // The per-line events go FIRST: the guard pairs a wanted event with
+            // the first found row of its marker on a near line and does not try
+            // a second one when the first does not cover it, and these rows are
+            // the ones written in the wanted shape (a call holding the line's
+            // names). Appended after the walker's flat merges, they were never
+            // consulted and the file was blamed for a name they carry.
             let sym = &mut self.facts.symbols[si];
-            for ev in evs {
-                if !sym.events.is_empty() { sym.events.push(','); }
-                sym.events.push_str(&ev);
+            let mut joined = evs.join(",");
+            if !sym.events.is_empty() {
+                joined.push(',');
+                joined.push_str(&sym.events);
             }
+            sym.events = joined;
         }
     }
 
