@@ -376,6 +376,12 @@ rust_graph_deep::grammar! { CSHARP {
         // delegate, so delegate*<...> stays a function pointer field.
         | &([attributes] [modifiers] "delegate" _type _name [type_parameters] formal_parameters) delegate_declaration
         | &([attributes] [modifiers] ["implicit" | "explicit"] "operator" _type formal_parameters) conversion_operator_declaration
+        // static byte IAdditionOperators<byte, byte, byte>.operator +(byte, byte):
+        // an explicit interface implementation names the interface before
+        // operator. The interface is read as a name and its type arguments,
+        // never through _type, which would take the "." for a qualified type.
+        | &([attributes] [modifiers] _type_head _type_name "." "operator") operator_declaration
+        | &([attributes] [modifiers] _type_head _type_name type_arguments "." "operator") operator_declaration
         | &([attributes] [modifiers] _type "operator") operator_declaration
         // `public static implicit operator T(Source s)`: a conversion writes no
         // return type and puts the target type after `operator`, so the
@@ -423,7 +429,10 @@ rust_graph_deep::grammar! { CSHARP {
     // static abstract T operator +(T left, T right);: an interface operator
     // has no body, and only the block and arrow forms were in the rule, so the
     // missing body was an ERROR (12 files, all System.Numerics interfaces).
-    operator_declaration: [attributes] [modifiers] ["implicit" | "explicit"] _type "operator" _operator_token formal_parameters (block | "=>" _expression ";" | ";"),
+    // checked operators write checked between operator and its token.
+    operator_declaration: [attributes] [modifiers] ["implicit" | "explicit"] _type _operator_name formal_parameters (block | "=>" _expression ";" | ";"),
+    _operator_name: _explicit_operator_name | "operator" ["checked"] _operator_token,
+    _explicit_operator_name: _type_name [type_arguments] "." "operator" ["checked"] _operator_token,
     // `public static explicit operator System.Reflection.Metadata.AssemblyDefinitionHandle
     // (System.Reflection.Metadata.EntityHandle handle)`: a conversion operator names
     // its target type AFTER `operator`, so the type the arm expected in front of
@@ -1374,6 +1383,17 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_explicit_interface_operators_parse() {
+        // The interface qualifier before operator was not part of the member,
+        // so every explicit implementation was an ERROR.
+        assert!(fixtures::clean(&CSHARP, "class C { static byte IAdditionOperators<byte, byte, byte>.operator +(byte left, byte right) => 0; }"));
+        assert!(fixtures::clean(&CSHARP, "class C { static byte IAdditionOperators<byte, byte, byte>.operator checked +(byte left, byte right) => 0; }"));
+        assert!(fixtures::clean(&CSHARP, "class C { static C IFoo.operator -(C a, C b) => a; }"));
+        // ... and plain and checked operators are unchanged.
+        assert!(fixtures::clean(&CSHARP, "class C { public static C operator +(C a, C b) => a; public static C operator checked -(C a, C b) => a; }"));
     }
 
     #[test]
