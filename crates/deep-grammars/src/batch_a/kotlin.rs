@@ -260,7 +260,7 @@ rust_graph_deep::grammar! { KOTLIN {
     /// of the script statement, not of a declaration. The lookahead names the
     /// shape — an annotation with a parenthesised argument, a line break, then
     /// a head and a brace — so it cannot steal an annotated declaration.
-    annotated_script_statement: annotation+ [LINE_END] script_statement,
+    annotated_script_statement: annotation+ [LINE_END] (_declaration | script_statement),
     /// `@file:OptIn(...)` stands before the package header and annotates the
     /// file, not the declaration under it, so it is its own top-level item:
     /// without one, an annotated file has no alternative that starts with `@`
