@@ -171,6 +171,8 @@ rust_graph_deep::grammar! { DART {
         | extension_declaration
         | typedef_declaration
         | &(IDENT IDENT) function_declaration
+        // `Future<void> f()`: a generic return type.
+        | &(IDENT "<") function_declaration
         | &("void" IDENT) function_declaration
         | &("int" IDENT) function_declaration
         | &("bool" IDENT) function_declaration
@@ -199,7 +201,8 @@ rust_graph_deep::grammar! { DART {
 
     type_parameters: "<" type_parameter ("," type_parameter)* ">",
     type_parameter: IDENT ["extends" _type],
-    _type: _name | "void" | "dynamic" | "int" | "double" | "num" | "bool",
+    _type: _name [type_arguments] ["?"] | "void" | "dynamic" | "int" | "double" | "num" | "bool",
+    type_arguments: "<" _type ("," _type)* ">",
 
     class_body: "{" _class_member* "}",
     enum_body: "{" [_enum_item ("," _enum_item)*] [","] [enum_members] "}",
@@ -213,8 +216,7 @@ rust_graph_deep::grammar! { DART {
     /// because telling `int x = 1;` from `int f(` needs the token after the
     /// name, which is one past what a predicate may look at.
     member_declaration: member_modifier* member_head _member_rest,
-    member_head: _head_type [IDENT],
-    _head_type: IDENT | "void" | "dynamic" | "int" | "double" | "num" | "bool",
+    member_head: _type [IDENT],
     member_modifier: "static" | "final" | "const" | "late" | "abstract" | "factory" | "external",
     _member_rest:
         parameter_list [method_effect] [initializer_list] (block | ";" | "=>" _expression ";")
@@ -222,12 +224,18 @@ rust_graph_deep::grammar! { DART {
     _field_rest: ["=" _expression] ("," IDENT ["=" _expression])*,
     initializer_list: ":" _expression ("," _expression)*,
     method_effect: "async" | "async*" | "sync*",
-    parameter_list: "(" [_parameter %? ","] ")",
+    parameter_list: "(" [_parameter %? ","] [named_parameters] [optional_parameters] ")",
+    /// `({super.key})` and `([int x])`: the named and optional groups.
+    named_parameters: "{" _parameter %? "," "}",
+    optional_parameters: "[" _parameter %? "," "]",
     _parameter: ["required"] _parameter_kind,
     _parameter_kind:
         &("this" ".") this_parameter
         | &("super" ".") this_parameter
         | &(IDENT IDENT) typed_parameter
+        // `Foo? x`, `List<int> x`: the type suffix follows the name.
+        | &(IDENT "?") typed_parameter
+        | &(IDENT "<") typed_parameter
         | &("int" IDENT) typed_parameter
         | &("double" IDENT) typed_parameter
         | &("num" IDENT) typed_parameter
@@ -235,15 +243,21 @@ rust_graph_deep::grammar! { DART {
         | &("dynamic" IDENT) typed_parameter
         | &("void" IDENT) typed_parameter
         | plain_parameter,
-    this_parameter: ("this" | "super") "." _name,
+    this_parameter: ("this" | "super") "." _name ["=" _expression],
     typed_parameter: parameter_modifier* _type _name ["=" _expression],
     plain_parameter: _name ["=" _expression],
     parameter_modifier: "final" | "const" | "covariant" | "required",
 
-    variable_declaration: ("var" | "final" | "const" | "late") _declarators ";",
+    /// `final x = 1;` and `const int X = 1;`: a modifier run, then either
+    /// declarators or a type and declarators. The two forms share their first
+    /// token, and the second tells them apart (a name follows a type, `=` or
+    /// `,` follows a declarator), which the decision can see.
+    variable_declaration: variable_modifier+ (_typed_declarators | _declarators) ";",
+    variable_modifier: "var" | "final" | "const" | "late",
+    _typed_declarators: _type IDENT ["=" _expression] ("," IDENT ["=" _expression])*,
     _declarators: declarator ("," declarator)*,
     declarator: _name ["=" _expression],
-    variable_head: ("var" | "final" | "const" | "late") _declarators,
+    variable_head: variable_modifier+ (_typed_declarators | _declarators),
 
     function_declaration:
         ["external"]
@@ -269,7 +283,9 @@ rust_graph_deep::grammar! { DART {
         | &("const" IDENT argument_list) expression_statement
         | &("const" IDENT ".") expression_statement
         | &("const" list_literal) expression_statement
-        | variable_declaration
+        // `const AlwaysStoppedAnimation<Color?>(x)` opens like a typed
+        // declaration (`const Foo<int> x = ...`); the trial tells them apart.
+        | &(variable_declaration) variable_declaration
         | &(IDENT IDENT "=") local_declaration
         | &(IDENT IDENT ";") local_declaration
         | expression_statement
@@ -279,7 +295,10 @@ rust_graph_deep::grammar! { DART {
     if_statement: "if" paren_expression _statement ["else" _statement],
     for_statement: "for" for_header _statement,
     for_header: "(" [for_init] ";" [_expression] ";" [_expression_list] ")",
-    for_init: variable_head | local_declaration | _expression,
+    /// The declaration forms are tried as a whole: `x ? y : z` opens like a
+    /// nullable type `x?` but is not a declaration, and the trial sees the
+    /// closing `;`.
+    for_init: &(variable_head) variable_head | &(local_declaration) local_declaration | _expression,
     local_declaration: _type IDENT ["=" _expression] ("," IDENT ["=" _expression])* ";",
     while_statement: "while" paren_expression _statement,
     do_statement: "do" _statement "while" paren_expression ";",
@@ -316,6 +335,11 @@ rust_graph_deep::grammar! { DART {
         prefix "await" | "new" => await_expression,
         postfix "++" | "--" => update,
         prefix "++" | "--" => update,
+        // `AlwaysStoppedAnimation<Color?>(x)` and `Future<void>.value()`: type
+        // arguments then a call or a member. The trials tell them from
+        // `a < b > c`, which is a comparison.
+        postfix &(generic_member) generic_member => member,
+        postfix &(generic_call) generic_call => call,
         postfix argument_list => call,
         postfix "." _member_name => member_access,
         postfix "?." _member_name => null_aware_member,
@@ -324,6 +348,8 @@ rust_graph_deep::grammar! { DART {
     },
 
     argument_list: "(" [_argument %? ","] ")",
+    generic_call: "<" _type ("," _type)* ">" argument_list,
+    generic_member: "<" _type ("," _type)* ">" "." _member_name,
     index_expression: "[" _expression "]",
     _argument: &(IDENT ":") named_argument | _expression,
     named_argument: _name ":" _expression,
@@ -341,6 +367,8 @@ rust_graph_deep::grammar! { DART {
         | "super"
         | parenthesized_expression
         | list_literal
+        | typed_literal
+        | dot_shorthand
         | const_object_expression,
 
     string_literal: (STRING | BAD_STRING)+,
@@ -358,7 +386,15 @@ rust_graph_deep::grammar! { DART {
     closure_tail: [method_effect] (block | "=>" _expression),
     paren_expression: "(" _expression ")",
     list_literal: "[" [_expression %? ","] "]",
-    const_object_expression: "const" (list_literal | IDENT ("." _member_name)* argument_list),
+    /// `<Widget>[...]`, `<String, int>{...}`: a collection literal with its
+    /// element type.
+    typed_literal: "<" _type ("," _type)* ">" (list_literal | map_expression),
+    /// A map literal where the grammar knows one is meant: after a type.
+    map_expression: "{" [(map_entry %? ",")] "}",
+    map_entry: _expression [":" _expression],
+    /// `.expand`, `.cover`: Dart 3's shorthand for a known enum member.
+    dot_shorthand: "." IDENT,
+    const_object_expression: "const" (list_literal | typed_literal | IDENT ("." _member_name)* [type_arguments] argument_list),
 } }
 
 /// One token at the cursor.
