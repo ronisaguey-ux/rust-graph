@@ -201,7 +201,9 @@ rust_graph_deep::grammar! { DART {
 
     type_parameters: "<" type_parameter ("," type_parameter)* ">",
     type_parameter: IDENT ["extends" _type],
-    _type: _name [type_arguments] ["?"] | "void" | "dynamic" | "int" | "double" | "num" | "bool",
+    /// The `?` attaches to every base type, not just a named one: `double?`.
+    _type: _type_base ["?"],
+    _type_base: _name [type_arguments] | "void" | "dynamic" | "int" | "double" | "num" | "bool",
     type_arguments: "<" _type ("," _type)* ">",
 
     class_body: "{" _class_member* "}",
