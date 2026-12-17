@@ -1398,7 +1398,12 @@ impl<'a> Walker<'a> {
                             while p1 < trimmed.len() && (trimmed[p1].is_ascii_alphanumeric() || trimmed[p1] == b'_') { p1 += 1; }
                             if p1 > p0 && trimmed[p0].is_ascii_alphabetic() {
                                 let sname = String::from_utf8_lossy(&trimmed[p0..p1]).to_string();
-                                if !self.facts.symbols.iter().any(|sym| sym.name == sname && sym.line == lno) {
+                                // The CST's class symbol starts on the first
+                                // annotation line and covers the `class` line, so
+                                // a same-name symbol anywhere over this line is
+                                // already that class: adding it again nested it
+                                // under itself (`UserController.UserController`).
+                                if !self.facts.symbols.iter().any(|sym| sym.name == sname && sym.line <= lno && lno <= sym.end_line.max(sym.line)) {
                                     let owner = self.facts.symbols.get(owner_idx).map(|s| s.key.clone()).unwrap_or_default();
                                     let key = if owner.is_empty() { sname.clone() } else { format!("{owner}.{sname}") };
                                     self.facts.symbols.push(Symbol { key, name: sname, owner, kind: skind, line: lno, end_line: lno, ..Symbol::default() });
@@ -2420,18 +2425,6 @@ impl<'a> Walker<'a> {
             let clean = strip_java_comment(raw_line);
             let tr = clean.trim();
             if tr.starts_with("import static ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A14: annotations
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with('@') && tr.len() > 2 {
                 let owner = find_owner(&self.facts.symbols, lno);
                 let ids = extract_java_idents(tr);
                 emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);

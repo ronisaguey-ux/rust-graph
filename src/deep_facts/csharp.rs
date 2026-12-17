@@ -48,10 +48,20 @@ impl<'a> Walker<'a> {
             format!("[\"m\",[{}]]", parts.join(","))
         };
         // CS_A1: C# nullable/pattern-match/property-accessor lines mirrored as `event x` & `event a` at symbol 0 + owner.
+        let mut in_attribute = false;
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
             if tr.is_empty() || tr.starts_with("//") || tr.starts_with("/*") || tr.starts_with('*') || tr.starts_with('#') { continue; }
+            // `[Display(Name = "x")]`: an attribute section is an annotation, and
+            // its ` = ` is not an assignment. Skip it (and a section continued
+            // over several lines) like the statement scan below does.
+            let attribute = in_attribute
+                || (tr.starts_with('[') && tr[1..].trim_start().starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_'));
+            if attribute {
+                in_attribute = !tr.contains(']');
+                continue;
+            }
             let owner_idx = self.facts.symbols.iter().enumerate().skip(1)
                 .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
                 .max_by_key(|(_, s)| s.line)
@@ -347,6 +357,11 @@ impl<'a> Walker<'a> {
             .iter()
             .map(|s| (s.name.clone(), s.line))
             .collect();
+        // Symbols the CST itself wrote, before this scan adds any. Its class
+        // symbol starts on the first attribute line and covers the `class`
+        // keyword's line, so the (`name`, line) set alone let the scan add the
+        // same class a second time (`[ApiController]` then `public class X`).
+        let cst_len = self.facts.symbols.len();
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
             let tr = raw_line.trim();
@@ -361,7 +376,10 @@ impl<'a> Walker<'a> {
                     let rest = tr[pos + kw.len()..].trim_start();
                     let rest = rest.strip_prefix("class ").or_else(|| rest.strip_prefix("struct ")).unwrap_or(rest).trim_start();
                     let nm: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                    if !nm.is_empty() && nm.as_bytes()[0].is_ascii_alphabetic() && existing_syms.insert((nm.clone(), ln32)) {
+                    let already = self.facts.symbols[..cst_len]
+                        .iter()
+                        .any(|s| s.name == nm.as_str() && s.line <= ln32 && ln32 <= s.end_line.max(s.line));
+                    if !already && !nm.is_empty() && nm.as_bytes()[0].is_ascii_alphabetic() && existing_syms.insert((nm.clone(), ln32)) {
                         self.facts.symbols.push(Symbol {
                             key: nm.clone(), name: nm, owner: String::new(), kind: KIND_CLASS,
                             line: ln32, end_line: n_lines as u32, bases: Vec::new(), calls: Vec::new(),
@@ -776,9 +794,22 @@ impl<'a> Walker<'a> {
             .collect();
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
 
+        // An attribute section is layout: `[Obsolete]`, `[assembly: ...]`, and a
+        // section that opens on one line and closes on a later one. Its tokens
+        // are an annotation, not a statement, so no `x` event is written for it
+        // or for the lines it continues over; the guard already excuses the
+        // one-pass reader's events there (`is_csharp_attribute`).
+        let mut in_attribute = false;
         for ln in 1..=n_lines {
             let code = per_line_code[ln].as_str();
             if code.is_empty() {
+                continue;
+            }
+            let attribute = in_attribute
+                || (code.starts_with('[')
+                    && code[1..].trim_start().starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_'));
+            if attribute {
+                in_attribute = !code.contains(']');
                 continue;
             }
             let ln32 = ln as u32;
