@@ -243,7 +243,7 @@ rust_graph_deep::grammar! { ELIXIR {
 
     /// The body is optional: a head with defaults (`def f(x \\\\ []) `) is written
     /// alone, then the clauses that use it follow.
-    definition: definition_head call_head [guard_clause] [(do_body | "," KEYWORD_KEY _expression)],
+    definition: definition_head call_head [guard_clause] [(do_body | "," (_expression | keyword_argument))],
     definition_head: "def" | "defp" | "defmacro" | "defmacrop",
     call_head: (NAME | keyword_name) [parameters],
     parameters: "(" [parameter ("," parameter)*] ")",
@@ -259,7 +259,7 @@ rust_graph_deep::grammar! { ELIXIR {
     with_expression: "with" (_expression % ",") "do" body ["else" with_else_clause*] "end",
     with_else_clause: _expression@match "->" _expression,
     cond_expression: "cond" "do" case_clause* "end",
-    case_clause: _expression@match ("," _expression@match)* ["when" _expression@match] "->" _clause_body,
+    case_clause: _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body,
     /// A clause body: a command statement or an expression; `;` separates several.
     _clause_body: _clause_statement (";" _clause_statement)*,
     _clause_statement: &(macro_keyword _macro_first) macro_statement | _expression,
@@ -397,7 +397,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
                     c.bump_char();
                 }
             }
-            if lex::quoted(c, b'"') { STRING } else { BAD_STRING }
+            if quoted_interpolated(c) { STRING } else { BAD_STRING }
         }
         b'\'' => if lex::quoted(c, b'\'') { STRING } else { BAD_STRING },
         b'~' if c.starts_with(b"~~~") => { c.bump_n(3); BIT_NOT }
@@ -448,10 +448,46 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b':' => {
             if c.peek_at(1) == b':' { c.bump_n(2); return COLONCOLON; }
             c.bump();
+            // `:"a b"`, `:'a b'`: a quoted atom is one token.
+            if matches!(c.peek(), b'"' | b'\'') {
+                let quote = c.peek();
+                c.bump();
+                while !c.at_end() {
+                    match c.peek() {
+                        b'\\' => { c.bump(); c.bump_char(); }
+                        byte if byte == quote => { c.bump(); break; }
+                        _ => c.bump_char(),
+                    }
+                }
+                return ATOM;
+            }
             let named = c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'!'));
             if named == 0 {
-                // `:|`, `:==`, `:&&`: an atom named by punctuation is one token.
-                c.eat_while(|byte| matches!(byte, b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'!' | b'~' | b'^'));
+                // `:==`, `:{}`, `:%{}`: an atom named by punctuation or a
+                // balanced bracket group is one token.
+                let mut close = 0u8;
+                let mut depth = 0u32;
+                while !c.at_end() {
+                    let byte = c.peek();
+                    if depth > 0 {
+                        c.bump();
+                        if byte == b'\\' {
+                            c.bump_char();
+                        } else if byte == close {
+                            depth -= 1;
+                        } else if matches!(byte, b'{' | b'[' | b'(') {
+                            depth += 1;
+                        }
+                        continue;
+                    }
+                    match byte {
+                        b'{' => { close = b'}'; depth = 1; c.bump(); }
+                        b'[' => { close = b']'; depth = 1; c.bump(); }
+                        b'(' => { close = b')'; depth = 1; c.bump(); }
+                        b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'!' | b'~' | b'^' | b'%' | b'?' | b'@' => c.bump(),
+                        _ => break,
+                    }
+                }
             }
             ATOM
         }
@@ -553,6 +589,57 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'?' => { c.bump(); QUESTION }
         b'@' => { c.bump(); AT }
         _ => UNKNOWN,
+    }
+}
+
+/// A double-quoted literal, with `#{...}` interpolation read as part of it:
+/// the interpolated expression may hold strings of its own
+/// (`"#{foo("x")}"`), and a plain scan would end the literal at the first
+/// inner quote.
+fn quoted_interpolated(c: &mut Cursor) -> bool {
+    c.bump();
+    loop {
+        if c.at_end() {
+            return false;
+        }
+        match c.peek() {
+            b'\n' | b'\r' => return false,
+            b'\\' => {
+                c.bump();
+                c.bump_char();
+            }
+            b'"' => {
+                c.bump();
+                return true;
+            }
+            b'#' if c.peek_at(1) == b'{' => {
+                c.bump_n(2);
+                let mut depth = 1u32;
+                while !c.at_end() && depth > 0 {
+                    match c.peek() {
+                        b'{' => {
+                            depth += 1;
+                            c.bump();
+                        }
+                        b'}' => {
+                            depth -= 1;
+                            c.bump();
+                        }
+                        b'#' if c.peek_at(1) == b'{' => {
+                            depth += 1;
+                            c.bump_n(2);
+                        }
+                        b'"' => {
+                            if !quoted_interpolated(c) {
+                                return false;
+                            }
+                        }
+                        _ => c.bump_char(),
+                    }
+                }
+            }
+            _ => c.bump_char(),
+        }
     }
 }
 
