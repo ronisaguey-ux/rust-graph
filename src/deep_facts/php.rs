@@ -983,19 +983,38 @@ impl<'a> Walker<'a> {
             }
         }
 
-        // A20: `[$a, $b] = ...` destructuring
+        // A20: `[$a, $b] = ...` / `['k' => $v] = ...` destructuring. The one-pass
+        // reader writes an `a` event binding the left-hand variables to the
+        // right-hand call; the old `x` event had the wrong marker, so every
+        // destructuring stayed a fallback.
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let clean = strip_php_comment(raw_line);
             let tr = clean.trim();
-            if tr.starts_with("[$") && tr.contains("] = ") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let ids = extract_php_idents(tr);
-                if !ids.is_empty() {
-                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
+            let lhs_end = if tr.starts_with("[$") || tr.starts_with("['") { tr.find("] = ") } else { None };
+            let Some(at) = lhs_end else { continue };
+            let owner_idx = find_owner(&self.facts.symbols, lno);
+            let targets = extract_php_idents(&tr[..at]);
+            if targets.is_empty() { continue; }
+            let rhs = &tr[at + 4..];
+            let args: Vec<String> = match (rhs.find('('), rhs.rfind(')')) {
+                (Some(open), Some(close)) if close > open => extract_php_idents(&rhs[open + 1..close]),
+                _ => Vec::new(),
+            };
+            let mut ts = String::new();
+            for (n, target) in targets.iter().enumerate() {
+                if n > 0 { ts.push(','); }
+                push_string(&mut ts, target);
             }
+            let mut ar = String::new();
+            for (n, arg) in args.iter().enumerate() {
+                if n > 0 { ar.push(','); }
+                ar.push_str("[\"n\",");
+                push_string(&mut ar, arg);
+                ar.push(']');
+            }
+            let ev = format!(r#"["a",{lno},[{ts}],["c",0,0,[{ar}]]]"#);
+            push_ev(&mut self.facts.symbols[owner_idx].events, &ev);
         }
 
         // A21: `instanceof `
