@@ -180,18 +180,28 @@ rust_graph_deep::grammar! { CPP {
         | &(IDENT IDENT _qualified_tail) double_qualified_item
         | &(IDENT _qualified_tail) macro_qualified_item
         | &(declaration_specifiers IDENT _qualified_tail) specified_macro_item
+        // `NS_BEGIN` / `JSON_HEDLEY_ALWAYS_INLINE` / `NS_END` before a `}`:
+        // a bare macro line with no arguments. The guard names what may follow
+        // it, so `Foo x;` (a declaration of a user type) is never read as a
+        // macro plus a statement: an identifier after the run is not in the set.
+        | &(IDENT+ _macro_line_tail) macro_line
         | namespace_definition
         | template_declaration
         | using_declaration
+        // A leading standard attribute: `[[nodiscard]] int f();`. The next item
+        // is parsed normally, so the attribute never has to be understood.
+        | attributed_item
+        // `TEST(Vector, PushesBack) { … }`: a test macro opens a block, so the
+        // call is not a statement that wants its `;` - nothing in C++ reads
+        // the two together otherwise, so the shape is guarded by the block.
+        // Before `declaration_statement`, because a braced initializer makes
+        // `TEST(x) { … }` look like a declaration with one.
+        | &(IDENT arguments "{") macro_block
         | declaration_statement
         | static_assert_statement
         | asm_statement
         | ";"
-        | &(IDENT arguments ";") macro_call_statement
-        // `TEST(Vector, PushesBack) { … }`: a test macro opens a block, so the
-        // call is not a statement that wants its `;` - nothing in C++ reads
-        // the two together otherwise, so the shape is guarded by the block.
-        | &(IDENT arguments "{") macro_block,
+        | &(IDENT arguments ";") macro_call_statement,
 
     /// `extern "C" { ... }`: a linkage block.
     linkage_specification: "extern" string ("{" _top_item* "}" | _top_item),
@@ -205,6 +215,20 @@ rust_graph_deep::grammar! { CPP {
         | declaration_statement
         | static_assert_statement,
     macro_call_statement: IDENT arguments ";",
+    /// A macro invocation with no arguments, one item of its own:
+    /// `NLOHMANN_JSON_NAMESPACE_BEGIN`, `JSON_HEDLEY_ALWAYS_INLINE`, `Q_OBJECT`.
+    /// What it expands to is the next item, parsed normally.
+    macro_line: IDENT+,
+    /// What a bare macro line may stand in front of. Every token here starts an
+    /// item that an identifier cannot continue as a declarator; an identifier,
+    /// `(`, `*`, `&`, `<` or `::` is absent on purpose, so a declaration of a
+    /// user type keeps its reading.
+    _macro_line_tail:
+        "}" | "namespace" | "template" | "class" | "struct" | "union" | "enum"
+        | "static" | "inline" | "constexpr" | "extern" | "typedef" | "using" | "virtual"
+        | "explicit" | "friend" | "public" | "private" | "protected"
+        | "void" | "bool" | "char" | "short" | "int" | "long" | "float" | "double"
+        | "unsigned" | "signed",
     /// A macro invocation that is the header of a block: `TEST`, `TEST_F`,
     /// `MATCHER`, `ACTION` and every other googletest entry macro. The body is
     /// an ordinary compound statement; the semicolon some macros still write
@@ -222,7 +246,11 @@ rust_graph_deep::grammar! { CPP {
     function_definition: declaration_specifiers _declarator _function_tail compound_statement,
     scoped_user_function: scoped_type_name _declarator _function_tail compound_statement,
     plain_user_function: plain_type_name _declarator _function_tail compound_statement,
-    _function_tail: _cv_qualifier* ["noexcept"] ["override"] ["final"] ["->" _type_id],
+    _function_tail: _cv_qualifier* ["&" | "&&"] [noexcept_spec] ["override"] ["final"] ["->" _type_id],
+    /// `noexcept` and `noexcept(expr)`: the second form asks whether the
+    /// expression can throw, the first promises it cannot.
+    noexcept_spec: "noexcept" [noexcept_arguments],
+    noexcept_arguments: "(" _expression ")",
     _cv_qualifier: "const" | "volatile",
 
     // ---- declarations ----
@@ -244,7 +272,7 @@ rust_graph_deep::grammar! { CPP {
     constructor_declaration: user_type_name IDENT arguments ("," _init_declarator)* ";",
     _scoped_qualified_declaration: declaration_specifiers scoped_type_name (_init_declarator % ",") ";",
     _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
-    _init_declarator: _declarator attribute* ["=" _initializer],
+    _init_declarator: _declarator (attribute | standard_attribute)* [_function_tail] [":" _expression@assign] ["=" ("default" | &("delete" ";") "delete" | _initializer)] [initializer_list],
     _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign | initializer_list,
     initializer_list: "{" (_initializer %? ",") "}",
     designated_field: "." IDENT "=" _initializer,
@@ -273,6 +301,15 @@ rust_graph_deep::grammar! { CPP {
         | "__extension__"
         | attribute
         | type_specifier,
+    /// `[[nodiscard]]`, `[[gnu::always_inline]]`, `[[deprecated("...")]]`: two
+    /// bracket groups, the outer one pairing with the last `]`.
+    standard_attribute: "[" standard_attribute_body "]",
+    standard_attribute_body: "[" _attribute_content* "]",
+    _attribute_content:
+        IDENT | "::" | "," | "..." | STR | NUMBER
+        | arguments | template_arguments
+        | "=" | "||" | "&&" | "!" | "?" | ":" | "==" | "!=" | ">" | "<=" | ">="
+        | "|" | "&" | "+" | "-" | "*" | "/" | "%",
     /// `__attribute__((packed, aligned(4)))` and `__declspec(dllexport)`.
     attribute: ("__attribute__" | "__declspec") attribute_arguments,
     attribute_arguments: "(" attribute_body ")",
@@ -290,54 +327,99 @@ rust_graph_deep::grammar! { CPP {
         | enum_specifier,
     decltype_arguments: "(" _expression ")",
 
-    enum_specifier: "enum" ["class" | "struct"] [IDENT] [enum_body],
+    enum_specifier: "enum" ["class" | "struct"] [IDENT] [":" _type_id] [enum_body],
     enum_body: "{" (_enumerator %? ",") "}",
-    _enumerator: IDENT ["=" _expression@assign],
+    _enumerator: IDENT ["=" _expression@assign] standard_attribute*,
 
     // ---- namespaces, using, templates ----
 
-    namespace_definition: "namespace" [_namespace_name] namespace_body,
+    namespace_definition:
+        ["inline"] "namespace" ([_namespace_name] namespace_body | IDENT "=" _namespace_name ";"),
     _namespace_name: IDENT ("::" IDENT)*,
     namespace_body: "{" _top_item* "}",
 
     using_declaration:
         "using" "namespace" [_namespace_name] ";"
+        | "using" "::" _namespace_name ";"
         | "using" _namespace_name ";"
         | "using" IDENT "=" _type_id ";",
 
     template_declaration: "template" template_parameter_list _top_item,
     template_parameter_list: "<" (_template_parameter % ",") _gt,
     _template_parameter: type_parameter | non_type_parameter,
-    type_parameter: ("typename" | "class") [IDENT] ["=" _type_id],
-    non_type_parameter: _non_class_specifier+ [_declarator] ["=" _expression@assign],
+    type_parameter: ("typename" | "class") ["..."] [IDENT] ["..."] ["=" _type_id],
+    non_type_parameter: _non_class_specifier+ ["..."] [_declarator] ["=" _expression@assign],
     _non_class_specifier:
         "const" | "volatile" | "unsigned" | "signed" | "short" | "long" | "int" | "char"
         | "bool" | "auto" | enum_specifier | user_type_name,
 
-    template_arguments: "<" (_type_id % ",") _gt,
+    /// A template argument is a type, a function type (`bool(int)`), an
+    /// expression (`array<int, 4>`, `enable_if_t<n > 0>`) or a pack
+    /// (`make_void<Ts...>`). The type reading is tried first, so `Foo<Bar>`
+    /// keeps naming a type; the others only take what a type cannot be.
+    template_arguments: "<" (_template_argument_pack % ",") _gt,
+    _template_argument: &(declaration_specifiers parameter_list) function_type | _type_id | &(_expression) _expression@add,
+    function_type: declaration_specifiers parameter_list,
+    _template_argument_pack: _template_argument ["..."],
     _gt: ">" | GT_JOINED,
 
     // ---- classes ----
 
-    class_specifier: ("class" | "struct" | "union") [IDENT] [base_clause] [class_body],
+    class_specifier: ("class" | "struct" | "union") [IDENT] [template_arguments] ["final"] [base_clause] [class_body],
     base_clause: ":" (_base_specifier % ","),
     _base_specifier: ["virtual"] [("public" | "private" | "protected")] _type_id,
     class_body: "{" _class_member* "}",
     _class_member:
-        &(IDENT parameter_list ("{" | ":")) constructor_definition
-        | &("~" IDENT parameter_list ("{" | ":")) destructor_definition
-        | &("~" IDENT parameter_list ";") destructor_declaration
+        &(IDENT parameter_list [noexcept_spec] ("{" | ":")) constructor_definition
+        | &(IDENT parameter_list [noexcept_spec] (";" | "=")) special_member_declaration
+        | &("~" IDENT parameter_list [noexcept_spec] ("{" | ":")) destructor_definition
+        | &("~" IDENT parameter_list [noexcept_spec] ";") destructor_declaration
         | &(declaration_specifiers _declarator _function_tail "{") function_definition
         | &(scoped_type_name _declarator _function_tail "{") scoped_user_function
         | &(plain_type_name _declarator _function_tail "{") plain_user_function
+        // `explicit FieldHelper(int a) : field_(a) {}`: a constructor whose
+        // specifier (explicit, constexpr) comes first.
+        | &(declaration_specifiers IDENT parameter_list [noexcept_spec] ":" ) specified_constructor_definition
         | access_specifier
+        // `JSON_PRIVATE_UNLESS_TESTED:`: a macro standing where `private:` would.
+        | &(IDENT ":") macro_access_specifier
+        | &(IDENT+ _macro_line_tail) macro_line
+        | attributed_member
+        | operator_member
         | template_declaration
         | declaration_statement
         | ";",
     access_specifier: ("public" | "private" | "protected") ":",
-    constructor_definition: IDENT parameter_list [member_initializer_list] compound_statement,
-    destructor_definition: "~" IDENT parameter_list [member_initializer_list] compound_statement,
-    destructor_declaration: "~" IDENT parameter_list ";",
+    macro_access_specifier: IDENT ":",
+    /// `[[nodiscard]] class X {}`: the attribute decorates the item after it.
+    attributed_item: standard_attribute+ _top_item,
+    attributed_member: standard_attribute+ _class_member,
+    /// `operator bool() const;`, `X& operator=(const X&) { ... }`: an operator
+    /// member whose return type is absent or already read.
+    operator_member: operator_name parameter_list _function_tail ["=" ("default" | "delete" | NUMBER)] (";" | compound_statement),
+    /// `operator+`, `operator()`, `operator new[]`, `operator bool`: the name a
+    /// declarator can be built on.
+    operator_name: "operator" _operator_suffix,
+    _operator_suffix:
+        "+" | "-" | "*" | "/" | "%" | "^" | "&" | "|" | "~" | "!" | "=" | "<" | ">"
+        | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "++" | "--" | "," | "->" ["*"]
+        | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" | "<<" | "<<="
+        | GT_JOINED ">" | GT_JOINED ">="
+        | "new" [operator_index_suffix] | "delete" [operator_index_suffix]
+        | operator_call_suffix | operator_index_suffix
+        | _operator_conversion_type,
+    operator_call_suffix: "(" ")",
+    operator_index_suffix: "[" "]",
+    /// `operator bool`, `operator const char*`, `operator std::string& >: the
+    /// type a conversion operator converts to. The pointer is kept apart from
+    /// the declarator's own parameter list.
+    _operator_conversion_type: declaration_specifiers [pointer] | user_type_name [pointer],
+    constructor_definition: IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
+    specified_constructor_definition: declaration_specifiers IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
+    destructor_definition: "~" IDENT parameter_list [noexcept_spec] [member_initializer_list] compound_statement,
+    destructor_declaration: "~" IDENT parameter_list [noexcept_spec] ";",
+    /// `Foo();`, `Foo() = default;`, `Foo(const Foo&) = delete;`.
+    special_member_declaration: IDENT parameter_list [noexcept_spec] ["=" ("default" | "delete" | NUMBER)] ";",
     member_initializer_list: ":" (_member_initializer % ","),
     _member_initializer: user_type_name member_initializer_args,
     member_initializer_args: arguments | initializer_list,
@@ -348,25 +430,28 @@ rust_graph_deep::grammar! { CPP {
     pointer: ("*" | "&" | "&&") _pointer_qualifier*,
     _pointer_qualifier: "const" | "volatile",
     direct_declarator: _direct_base _declarator_suffix*,
-    _direct_base: IDENT | parenthesized_declarator,
+    _direct_base: IDENT | parenthesized_declarator | operator_name | destructor_name,
+    /// `virtual ~Interface() = default;`: a destructor name where a declarator
+    /// stands, so the ordinary declaration paths can read it.
+    destructor_name: "~" IDENT,
     parenthesized_declarator: "(" _declarator ")",
     _declarator_suffix: array_suffix | parameter_list,
     array_suffix: "[" [_expression] "]",
     parameter_list: "(" (_parameter % ",") ")",
-    _parameter:
+    _parameter: _parameter_shape ["=" _expression@assign] | "...",
+    _parameter_shape:
         &(scoped_type_name) _scoped_user_parameter
         | _user_type_parameter
         | &(declaration_specifiers scoped_type_name) _scoped_parameter
         | &(declaration_specifiers user_type_name) _specified_user_parameter
-        | _default_parameter
-        | "...",
+        | _default_parameter,
     _scoped_user_parameter: scoped_type_name _declarator,
     _user_type_parameter: plain_type_name _declarator_or_abstract,
     _scoped_parameter: declaration_specifiers scoped_type_name [_declarator_or_abstract],
     _specified_user_parameter: declaration_specifiers user_type_name [_declarator_or_abstract],
-    _default_parameter: declaration_specifiers [_declarator],
+    _default_parameter: declaration_specifiers [_declarator] ["..."],
 
-    _declarator_or_abstract: pointer* [direct_declarator] abstract_suffix*,
+    _declarator_or_abstract: pointer* ["..."] [direct_declarator] abstract_suffix*,
     /// It always starts with a `*`, so a `(` after a type id is an argument
     /// list and not an abstract declarator.
     _abstract_declarator: pointer+ [parenthesized_abstract] abstract_suffix*,
@@ -375,10 +460,10 @@ rust_graph_deep::grammar! { CPP {
 
     _type_id: _type_prefixed | &(scoped_type_name) _scoped_type_id | _user_type_id,
     _type_prefixed: declaration_specifiers [user_type_name] [_abstract_declarator],
-    user_type_name: _name_part ("::" _name_part)*,
+    user_type_name: ["::"] _name_part ("::" _name_part)*,
     _user_type_id: plain_type_name [_abstract_declarator],
     _scoped_type_id: scoped_type_name [_abstract_declarator],
-    scoped_type_name: _name_part ("::" _name_part)+,
+    scoped_type_name: ["::"] _name_part ("::" _name_part)+,
     plain_type_name: _name_part,
     _name_part: IDENT [template_arguments],
 
@@ -433,7 +518,7 @@ rust_graph_deep::grammar! { CPP {
     _for_declaration: declaration_specifiers (_init_declarator % ","),
     _for_user_declaration: user_type_name (_init_declarator % ","),
     parenthesized_expression: "(" _expression ")",
-    return_statement: "return" [_expression] ";",
+    return_statement: "return" [_expression | initializer_list] ";",
     break_statement: "break" ";",
     continue_statement: "continue" ";",
     goto_statement: "goto" (IDENT | "*" _expression) ";",
@@ -464,6 +549,9 @@ rust_graph_deep::grammar! { CPP {
         postfix "++" | "--" => update_expression,
         postfix arguments => call_expression,
         postfix &(template_arguments arguments) template_arguments arguments => call_expression,
+        postfix &(template_arguments ("::" | ")" | "," | ";" | "}" | "{")) template_arguments => template_id_expression,
+        postfix initializer_list => braced_init_expression,
+        postfix "..." => pack_expansion,
         postfix subscript => subscript_expression,
         postfix "." _member => field_expression,
         postfix "->" _member => field_expression,
@@ -484,12 +572,13 @@ rust_graph_deep::grammar! { CPP {
         | "true"
         | "false"
         | "nullptr"
+        | "::" _name_part
         | _name
         | NUMBER
         | CHAR_LITERAL,
 
     _name: IDENT,
-    _member: IDENT,
+    _member: IDENT | operator_name,
     string: STR+,
     cast_expression: cast_type _expression@unary,
     /// `(PyCFunction) f`: a cast to a typedef name. It is read as a cast only
@@ -506,18 +595,18 @@ rust_graph_deep::grammar! { CPP {
         pointer+ [parenthesized_abstract] abstract_suffix*
         | parenthesized_abstract abstract_suffix*,
     sizeof_expression: "sizeof" sizeof_operand,
-    sizeof_operand: &(cast_type) cast_type | _expression@unary,
+    sizeof_operand: &(cast_type) cast_type | "..." arguments | _expression@unary,
     named_cast: named_cast_head parenthesized_expression,
     named_cast_head: ("static_cast" | "dynamic_cast" | "reinterpret_cast" | "const_cast") "<" _type_id _gt,
     new_expression: "new" [new_placement] _type_id [arguments] [array_suffix],
     new_placement: "(" (_argument %? ",") ")",
     delete_expression: "delete" [empty_brackets] _expression@unary,
     empty_brackets: "[" "]",
-    lambda_expression: lambda_capture [parameter_list] compound_statement,
+    lambda_expression: lambda_capture [parameter_list] ["mutable"] [noexcept_spec] ["->" _type_id] compound_statement,
     lambda_capture: "[" (_capture_item %? ",") "]",
     _capture_item: "=" IDENT | "&" IDENT | "=" | "&" | "this" | IDENT,
     arguments: "(" (_argument %? ",") ")",
-    _argument: _expression@assign,
+    _argument: _expression@assign | initializer_list,
     subscript: "[" _expression "]",
 } }
 
