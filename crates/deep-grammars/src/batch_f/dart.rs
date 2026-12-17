@@ -216,10 +216,17 @@ rust_graph_deep::grammar! { DART {
     /// because telling `int x = 1;` from `int f(` needs the token after the
     /// name, which is one past what a predicate may look at.
     member_declaration: member_modifier* member_head _member_rest,
-    member_head: _type [IDENT],
+    member_head: _type [accessor_word] [IDENT] [operator_tail] | accessor_word IDENT,
+    accessor_word: "get" | "set",
+    operator_tail: "operator" _operator_token,
+    _operator_token:
+        "==" | "!=" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "~/" | "&" | "|" | "^"
+        | "<<" | ">>" | "!" | "~",
     member_modifier: "static" | "final" | "const" | "late" | "abstract" | "factory" | "external",
     _member_rest:
         parameter_list [method_effect] [initializer_list] (block | ";" | "=>" _expression ";")
+        // A getter or expression-bodied field has no parameter list.
+        | "=>" _expression ";"
         | _field_rest ";",
     _field_rest: ["=" _expression] ("," IDENT ["=" _expression])*,
     initializer_list: ":" _expression ("," _expression)*,
