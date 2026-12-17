@@ -369,14 +369,32 @@ rust_graph_deep::grammar! { PHP {
     class_body: "{" class_member* "}",
     /// Attributes and modifiers come first, the declaration keyword decides.
     class_member: ";" | attribute_group | [modifiers] member_declaration,
-    member_declaration: method_declaration | const_declaration | trait_use_declaration | property_declaration,
+    member_declaration:
+        method_declaration
+        | const_declaration
+        | trait_use_declaration
+        // `public $x { get => 1; }`: a hooked property, entered only when the
+        // brace after the variable really opens a hook list.
+        | &([_type] VARIABLE hook_list) hooked_property
+        | property_declaration,
 
     method_declaration: "function" ["&"] _name formal_parameters [":" _type] (block | ";"),
     function_declaration: "function" ["&"] _name formal_parameters [":" _type] (block | ";"),
     formal_parameters: "(" (formal_parameter %? ",") ")",
     formal_parameter: attribute_group* [modifiers] [_type] ["&"] ["..."] VARIABLE ["=" _expression],
     property_declaration: [_type] _property_item ("," _property_item)* ";",
+    hooked_property: [_type] VARIABLE hook_list,
     _property_item: VARIABLE ["=" _expression],
+    /// PHP 8.4 property hooks: `public $x { get => 1; set { … } }`, with the
+    /// abstract `get;` form and a `set (T $value)` parameter list. The hook
+    /// name is an IDENT (`get`/`set` are not reserved words), so a shape the
+    /// language never writes still parses and nothing is guessed from text.
+    hook_list: "{" hook+ "}",
+    hook: [modifiers] IDENT hook_tail,
+    hook_tail: ";" | "=>" _expression ";" | [hook_parameters] block,
+    /// `set (string $value) { … }`: a hook's parameter list, a rule of its own
+    /// because a delimiter may only open and close a whole rule.
+    hook_parameters: "(" (formal_parameter %? ",") ")",
     /// `const int KEY = 1;`: a class constant may carry a type (PHP 8.3). The
     /// name and its `=` are what tell the bare form from the typed one.
     const_declaration: "const" (&(_name "=") _const_item | _type _const_item) ("," _const_item)* ";",
