@@ -218,9 +218,14 @@ rust_graph_deep::grammar! { ELIXIR {
     _macro_first: "do" | _primary | KEYWORD_KEY | "&" | "^" | "!" | "-" | "+" | "not",
     _macro_arguments: _macro_argument ("," _macro_argument)*,
     _macro_argument: _expression,
+    /// `x = quote do ... end`: a quote with its block is an expression, not
+    /// only a statement. The predicate keeps it ahead of the bare name.
+    quote_expression: "quote" [_macro_arguments] [do_body],
 
     body: _statement*,
-    do_body: "do" body "end",
+    /// A do block, with the `rescue`/`catch`/`after`/`else` clauses a
+    /// definition body may carry directly (`def f do ... rescue ... end`).
+    do_body: "do" body try_tail* "end",
     /// A pipeline stage written at the start of its line, under the expression
     /// it continues: `|> Enum.map(...)`.
     pipe_continuation: "|>" _expression,
@@ -228,7 +233,10 @@ rust_graph_deep::grammar! { ELIXIR {
     // `@spec f(t) :: t` is an expression; `@doc since: "1.0"` is a keyword list.
     // A typespec may end with `when` constraints: `@spec f(t) :: t when a: b`.
     attribute: "@" (NAME | macro_keyword) [(_expression % ",")] ["when" keyword_argument ("," keyword_argument)*],
-    module_definition: ("defmodule" | "defprotocol" | "defimpl") module_name ["," keyword_argument] "do" body "end",
+    module_definition: ("defmodule" | "defprotocol" | "defimpl") module_head,
+    /// The block form, or the call form `defmodule(Name, do: nil)`.
+    module_head: &(module_call) module_call | module_name ["," keyword_argument] "do" body "end",
+    module_call: "(" module_name ["," keyword_argument ("," keyword_argument)*] ")",
     module_name: _alias module_segment*,
     /// A dotted step, which may be a whole `{...}` group:
     /// `alias Phoenix.Socket.{Broadcast, Message, Reply}` imports them all.
@@ -355,6 +363,7 @@ rust_graph_deep::grammar! { ELIXIR {
     _primary:
         NAME
         | VARIABLE
+        | &("quote") quote_expression
         | macro_keyword
         | keyword_argument
         | ATOM
@@ -432,6 +441,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
                 c.bump_n(3);
                 loop {
                     if c.at_end() { return BAD_STRING; }
+                    // An escaped quote does not close the heredoc: a script
+                    // inside one may end a line with `\"""`.
+                    if c.peek() == b'\\' {
+                        c.bump();
+                        c.bump_char();
+                        continue;
+                    }
                     if c.starts_with(b"\"\"\"") { c.bump_n(3); return STRING; }
                     c.bump_char();
                 }
@@ -464,6 +480,11 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
                 c.bump_n(3);
                 loop {
                     if c.at_end() { return BAD_STRING; }
+                    if c.peek() == b'\\' {
+                        c.bump();
+                        c.bump_char();
+                        continue;
+                    }
                     if c.starts_with(triple) { c.bump_n(3); break; }
                     c.bump_char();
                 }
