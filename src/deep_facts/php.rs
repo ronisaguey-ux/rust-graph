@@ -1262,6 +1262,20 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        // `$this` is `self` to the one-pass reader (a receiver is normalized
+        // in expr.rs), but some CST paths park the raw keyword in a value, so
+        // `var_dump($this)` was a name mismatch. Rewrite the atom once, after
+        // every PHP reader has written its events.
+        for symbol in &mut self.facts.symbols {
+            if symbol.events.contains(r#"["n","this"]"#) {
+                symbol.events = symbol.events.replace(r#"["n","this"]"#, r#"["n","self"]"#);
+            }
+            for call in &mut symbol.calls {
+                if let Some(rest) = call.path.strip_prefix("this.") {
+                    call.path = format!("self.{rest}");
+                }
+            }
+        }
     }
 
     pub(crate) fn augment_php_r51(&mut self) {
