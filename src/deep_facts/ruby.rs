@@ -2270,5 +2270,158 @@ impl<'a> Walker<'a> {
                 sym.events.push_str(&ev);
             }
         }
+
+        // `@match&.reference_key`: the one-pass reader names an instance
+        // variable `self.match` and merges it with the member it calls, while
+        // the CST path is one dotted atom `match.reference_key`. Rewrite the
+        // atom only on lines that spell the ivar, so a real local chain of the
+        // same name is left alone.
+        // Only the line the ivar is written on is rewritten: the same dotted
+        // atom can name a local chain on another line.
+        let text = String::from_utf8_lossy(self.src);
+        let mut chains: std::collections::HashMap<u32, Vec<(String, String)>> = std::collections::HashMap::new();
+        for (idx, line) in text.lines().enumerate() {
+            let bytes = line.as_bytes();
+            let mut at = 0usize;
+            while at < bytes.len() {
+                if bytes[at] != b'@' || at + 1 >= bytes.len() || !(bytes[at + 1].is_ascii_alphabetic() || bytes[at + 1] == b'_') {
+                    at += 1;
+                    continue;
+                }
+                let start = at + 1;
+                let mut end = start;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                let ivar = &line[start..end];
+                let mut dot = end;
+                if bytes.get(dot) == Some(&b'&') {
+                    dot += 1;
+                }
+                if bytes.get(dot) == Some(&b'.') {
+                    let mstart = dot + 1;
+                    let mut mend = mstart;
+                    while mend < bytes.len() && (bytes[mend].is_ascii_alphanumeric() || bytes[mend] == b'_') {
+                        mend += 1;
+                    }
+                    let member = &line[mstart..mend];
+                    if !ivar.is_empty() && !member.is_empty() {
+                        chains.entry(idx as u32 + 1).or_default().push((
+                            format!(r#"["n","{ivar}.{member}"]"#),
+                            format!(r#"["m",[["n","self.{ivar}"],["n","{member}"]]]"#),
+                        ));
+                    }
+                }
+                at = end;
+            }
+        }
+        if !chains.is_empty() {
+            // Only the symbol that owns a chain's line can carry its event:
+            // gathering the chains per owner keeps the pass off every other
+            // symbol's event string.
+            let mut by_symbol: std::collections::HashMap<usize, Vec<(u32, String, String)>> = std::collections::HashMap::new();
+            for (line, list) in chains {
+                let owner = self
+                    .facts
+                    .symbols
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, sym)| sym.line <= line && line <= sym.end_line)
+                    .max_by_key(|(_, sym)| sym.line)
+                    .map(|(index, _)| index)
+                    .unwrap_or(0);
+                let entry = by_symbol.entry(owner).or_default();
+                for (needle, replacement) in list {
+                    entry.push((line, needle, replacement));
+                }
+            }
+            for (index, list) in by_symbol {
+                let sym = &mut self.facts.symbols[index];
+                if sym.events.is_empty() {
+                    continue;
+                }
+                // Nothing to rewrite when no chain's atom is written here.
+                if !list.iter().any(|(_, needle, _)| sym.events.contains(needle.as_str())) {
+                    continue;
+                }
+                let events = std::mem::take(&mut sym.events);
+                let mut out = String::new();
+                for ev in split_events(&events) {
+                    let mut ev = ev.to_string();
+                    let line = event_line(&ev);
+                    for (at, needle, replacement) in &list {
+                        if *at == line && ev.contains(needle.as_str()) {
+                            ev = ev.replace(needle.as_str(), replacement);
+                        }
+                    }
+                    if !out.is_empty() {
+                        out.push(',');
+                    }
+                    out.push_str(&ev);
+                }
+                sym.events = out;
+            }
+        }
     }
+}
+
+/// The events of a record, split at the commas between them (each event is
+/// one bracketed JSON array).
+fn split_events(events: &str) -> Vec<&str> {
+    let bytes = events.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut start = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if in_str {
+            if byte == b'\\' {
+                at += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_str = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_str = true,
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    out.push(&events[start..at]);
+                    start = at + 1;
+                }
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    if start < events.len() {
+        out.push(&events[start..]);
+    }
+    out
+}
+
+/// The line an event carries: the number after its marker, 0 when it has none.
+fn event_line(event: &str) -> u32 {
+    let mut digits = String::new();
+    let mut seen_comma = false;
+    for ch in event.chars() {
+        if ch == ',' {
+            if seen_comma {
+                break;
+            }
+            seen_comma = true;
+            continue;
+        }
+        if seen_comma && ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if seen_comma {
+            break;
+        }
+    }
+    digits.parse().unwrap_or(0)
 }
