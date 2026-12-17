@@ -342,7 +342,16 @@ rust_graph_deep::grammar! { KOTLIN {
 
     primary_constructor: [modifiers] ["constructor"] class_parameters,
     class_parameters: "(" (class_parameter %? ",") ")",
-    class_parameter: [parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
+    /// `actual val name: String` is a constructor property, but `actual` is
+    /// also a legal parameter *name* (`actual: Any?`): the val/var after it is
+    /// what tells the two apart, so the modifier form is entered by a
+    /// predicate instead of adding `actual` to `parameter_modifiers`.
+    class_parameter:
+        &("actual" ("val" | "var")) actual_property_parameter
+        | &("expect" ("val" | "var")) expect_property_parameter
+        | [parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
+    actual_property_parameter: "actual" [parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
+    expect_property_parameter: "expect" [parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
     /// `constructor(x: Int) : this(x)` may end the class: the body is optional,
     /// and requiring it left an empty recovery in every constructor that
     /// delegates without one.
