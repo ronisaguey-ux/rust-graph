@@ -678,7 +678,10 @@ rust_graph_deep::grammar! { CSHARP {
 
     _expression: precedence _primary {
         postfix "=>" _lambda_body => lambda_expression,
-        assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | GT_JOINED ">=" | GT_JOINED GT_JOINED ">=" | "??=" => assignment_expression,
+        // x = ref y: the value of an assignment may be a ref expression
+        // (a ref local or a ref field in a constructor), and only the plain
+        // value was read, so every `= ref` was an ERROR (6 files).
+        assign: right "=" ["ref"] | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | GT_JOINED ">=" | GT_JOINED GT_JOINED ">=" | "??=" => assignment_expression,
         cond: postfix "?" _expression ":" _expression@cond => conditional_expression,
         // `arr[1..^1]`, `Take(0..5)`, `[..]`: C# 8's range operator, with an
         // omitted operand on either side. `..` was only a spread inside a
@@ -1421,6 +1424,15 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_ref_assignments_parse() {
+        // x = ref y: the right side of an assignment may be a ref expression.
+        assert!(fixtures::clean(&CSHARP, "class C { int[] a; int x; C() { x = ref a[0]; } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { int x; int M() { ref int r = ref x; r = ref x; return r; } }"));
+        // ... and a plain assignment is unchanged.
+        assert!(fixtures::clean(&CSHARP, "class C { int x; void M() { x = 1; x += 2; } }"));
     }
 
     #[test]
