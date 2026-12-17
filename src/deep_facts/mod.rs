@@ -486,7 +486,7 @@ const SOL_DEFS: &[Def] = &[
     Def { kind: "constructor_definition", name: &["constructor"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "modifier_definition", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
 ];
-const SOL_CALLS: &[&str] = &["call", "payable_call"];
+const SOL_CALLS: &[&str] = &["call", "payable_call", "error_call"];
 const SOL_IMPORTS: &[&str] = &["import_directive"];
 
 const RB_DEFS: &[Def] = &[
