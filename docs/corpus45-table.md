@@ -1,16 +1,17 @@
-# corpus45 sweep - 2026-12-16
+# corpus45 sweep - 2026-12-16 (C# row added 2026-12-17)
 
 One fast-release (non-LTO) binary built from main `7f96df9a`, run per language directory
 with `RG_AUDIT=1 RG_LOSSES=1 rust-graph build /root/corpus45/<lang> --no-cache`.
-Runtimes are upper bounds (non-LTO binary). C# is pending: its audit died twice on a full
-box disk (ENOSPC), not on a reader failure.
+Runtimes are upper bounds (non-LTO binary). The C# row was swept on 2026-12-17 from
+feature/csharp-1 (main 7f96df9a plus the C# reader fixes), the only row not from the
+main binary.
 
 ```
 lang	files	deep	lexer	fallbacks	rows	runtime_s	exit
 c	1849	1849	0	0	0	33	0
 cpp	514	403	111	111	2	37	0
 crystal	1793	297	1496	1496	69	587	0
-csharp	?	?	?	?	450	449	2
+csharp	22100	21334	766	764	214	315	0
 d	441	29	412	412	159	9	0
 dart	4830	1014	3816	3816	499	281	0
 erlang	4335	3951	384	381	118	113	0

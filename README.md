@@ -155,7 +155,7 @@ sweep ran and its rows were not counted separately.
 |:--|:--|--:|--:|:--|
 | C | `.c` `.h` | 0 | 0 |  |
 | C++ | `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` `.ipp` | 111 | 2 |  |
-| C# | `.cs` | 529 | 869 |  |
+| C# | `.cs` | 764 | 214 |  |
 | Clojure | `.clj` `.cljc` `.cljs` | 106 | — |  |
 | COBOL | `.cbl` `.cob` `.cpy` | 70 | — |  |
 | Crystal | `.cr` | 1,496 | 69 |  |
