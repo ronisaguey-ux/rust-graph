@@ -278,7 +278,13 @@ rust_graph_deep::grammar! { KOTLIN {
     _qualified_name: _name ("." (_name | "*"))*,
 
     modifiers: _modifier+,
-    _modifier: annotation [LINE_END] | _modifier_word,
+    _modifier: annotation [LINE_END] | _modifier_word | context_receivers [LINE_END],
+    /// `context(_: KaSession)` before a declaration: a modifier-shaped list
+    /// of receiver types (Kotlin 2.x). Guarded by the `(` after `context`, so
+    /// a call to a function named `context` is untouched.
+    context_receivers: "context" context_parameters,
+    context_parameters: "(" (context_parameter %? ",") ")",
+    context_parameter: [_name] ":" _type,
     _modifier_word:
         "public" | "private" | "protected" | "internal" | "abstract" | "final" | "open"
         | "sealed" | "data" | "value" | "inner" | "override" | "lateinit" | "const" | "suspend"
