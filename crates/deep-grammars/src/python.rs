@@ -199,7 +199,7 @@ rust_graph_deep::grammar! { PYTHON {
         | _compound_statement
         | _simple_statements,
 
-    _simple_statements: _simple_statement [";" (_simple_statement %? ";")] NEWLINE,
+    _simple_statements: _simple_statement [";" (_simple_statement %? ";")] string* NEWLINE,
     _suite: _simple_statements | NEWLINE block,
     block: INDENT _statement* DEDENT,
 
@@ -320,6 +320,7 @@ rust_graph_deep::grammar! { PYTHON {
     _primary:
         _name
         | NUMBER
+        | &(f_string _string_item) f_string_chain
         | string
         | f_string
         | "True"
@@ -333,7 +334,13 @@ rust_graph_deep::grammar! { PYTHON {
         | yield,
 
     _name: IDENT | "match" | "case" | "type",
-    string: (STR | BAD_STR)+,
+    /// Adjacent literals are one string (implicit concatenation). A plain
+    /// run keeps its shape; an f-string tail is taken in when it follows.
+    string: (STR | BAD_STR)+ [f_string _string_item*],
+    /// Implicit concatenation that starts with an f-string: `f"a" f"b"` at a
+    /// line break inside a call's parentheses is one expression to Python.
+    f_string_chain: f_string _string_item+,
+    _string_item: STR | BAD_STR | f_string,
     /// `f"a{x!r:>{w}}b"`: the opening quotes, the text between fields, one
     /// node per replacement field and the closing quotes.
     f_string: FSTRING_START (_fstring_part)* FSTRING_END,
