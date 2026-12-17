@@ -346,12 +346,14 @@ rust_graph_deep::grammar! { KOTLIN {
     /// also a legal parameter *name* (`actual: Any?`): the val/var after it is
     /// what tells the two apart, so the modifier form is entered by a
     /// predicate instead of adding `actual` to `parameter_modifiers`.
-    class_parameter:
-        &("actual" ("val" | "var")) actual_property_parameter
-        | &("expect" ("val" | "var")) expect_property_parameter
-        | [parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
-    actual_property_parameter: "actual" [parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
-    expect_property_parameter: "expect" [parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
+    class_parameter: [class_parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
+    /// A constructor property may be `actual`/`expect` (`public actual val
+    /// name: String`). The function-parameter list keeps its own modifiers:
+    /// there a parameter *named* actual is legal and adding the word would
+    /// swallow it.
+    class_parameter_modifiers:
+        (annotation | "public" | "private" | "protected" | "internal" | "final" | "open" | "vararg"
+            | "noinline" | "crossinline" | "out" | "override" | "actual" | "expect")+,
     /// `constructor(x: Int) : this(x)` may end the class: the body is optional,
     /// and requiring it left an empty recovery in every constructor that
     /// delegates without one.
