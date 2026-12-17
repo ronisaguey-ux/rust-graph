@@ -587,7 +587,15 @@ rust_graph_deep::grammar! { CSHARP {
     // declaration made every plain `using (expr)` - and the chained
     // `using (a)\nusing (b)\n{ ... }` that the interop files are written in - an
     // ERROR after the header (104 C# files with a chained header).
-    using_header: "(" [_local_modifiers _type _name "="] _expression ")",
+    // using (responder), using (writer.PushSequence()): the declaration prefix
+    // is optional, but an optional *sequence* does not backtrack here, so _type
+    // took the expression's name and the missing = was an ERROR (43 files). The
+    // predicate asks for the whole declaration shape first, the same way the
+    // statement rule tells a local function from a local variable.
+    using_header: "(" _using_header_tail ")",
+    _using_header_tail:
+        &(_local_modifiers _type _name "=") _local_modifiers _type _name "=" _expression
+        | _expression,
     lock_statement: "lock" parenthesized_expression _statement,
     checked_statement: ("checked" | "unchecked") block,
     unsafe_statement: "unsafe" block,
@@ -1318,6 +1326,18 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_using_statement_expressions_parse() {
+        // The optional declaration prefix swallowed the expression's name and
+        // left a MISSING = as an ERROR.
+        assert!(fixtures::clean(&CSHARP, "class C { void M(System.IDisposable responder) { using (responder) { } } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { using (GetWriter()) { } } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { using (a.b.C()) { } } }"));
+        // ... and the declaration forms stay declarations.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { using (var stream = Open()) { } } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { using (System.IO.Stream s = Open()) { } } }"));
     }
 
     #[test]
