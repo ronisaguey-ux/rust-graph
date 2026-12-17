@@ -449,7 +449,10 @@ rust_graph_deep::grammar! { CSHARP {
     // with it, which is what took the runtime's whole vector and Number code.
     _tuple_element: _type [_name],
     dimensions: "[" ("," | _expression)* "]",
-    type_arguments: "<" (_type %? ",") _gt,
+    // typeof(IDictionary<,>), DebuggerProxy<,,>: an unbound generic type leaves
+    // its arguments empty, and the list required a type in every slot, so each
+    // comma was an ERROR (24 files).
+    type_arguments: "<" _type? ("," _type?)* _gt,
     _gt: ">" | GT_JOINED,
     formal_parameters: "(" (parameter %? ",") ")",
     // `scoped ref int d`, `ref readonly int e`: a parameter writes two of these
@@ -1325,6 +1328,18 @@ mod tests {
         // with a MISSING right one. Only `Name<...>.` is a name; the predicate
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_unbound_generic_type_arguments_parse() {
+        // typeof(IDictionary<,>): an unbound generic leaves every argument
+        // empty, and the type-argument list required a type in each slot.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var t = typeof(IDictionary<,>); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var t = typeof(DebuggerProxy<,,>); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var t = typeof(Lazy<,>); } }"));
+        // ... and a bound list and a comparison chain are unchanged.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var t = typeof(Dictionary<int, string>); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
     }
 
