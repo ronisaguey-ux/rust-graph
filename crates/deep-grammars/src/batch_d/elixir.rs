@@ -171,6 +171,9 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_ASSERT_FORMAT = "assert_format",
         KW_CHECK = "check",
         KW_PROPERTY = "property",
+        KW_ASSERT_RAISE = "assert_raise",
+        KW_ASSERT_SAME = "assert_same",
+        RANGE_STEP = "//",
     }
 
     program: _statement*,
@@ -200,7 +203,8 @@ rust_graph_deep::grammar! { ELIXIR {
         | "raise" | "assert" | "refute" | "using"
         | "field" | "timestamps" | "belongs_to" | "has_many" | "has_one" | "many_to_many" | "schema"
         | "embedded_schema" | "table" | "primary_key" | "add" | "index" | "create" | "alter" | "execute"
-        | "defoverridable" | "doctest" | "on_exit" | "assert_format" | "check" | "property",
+        | "defoverridable" | "doctest" | "on_exit" | "assert_format" | "check" | "property"
+        | "assert_raise" | "assert_same",
     /// The first token of an expression, plus `do`: what may follow a macro
     /// name for it to be a command. Kept one token deep so the predicate in
     /// `_statement` is a lookahead, not a second parse.
@@ -217,19 +221,31 @@ rust_graph_deep::grammar! { ELIXIR {
     // `@spec f(t) :: t` is an expression; `@doc since: "1.0"` is a keyword list.
     // A typespec may end with `when` constraints: `@spec f(t) :: t when a: b`.
     attribute: "@" (NAME | macro_keyword) [((_expression | keyword_argument) % ",")] ["when" keyword_argument ("," keyword_argument)*],
-    module_definition: ("defmodule" | "defprotocol" | "defimpl") module_name ["," "for" ":" _expression] "do" body "end",
+    module_definition: ("defmodule" | "defprotocol" | "defimpl") module_name ["," keyword_argument] "do" body "end",
     module_name: _alias module_segment*,
     /// A dotted step, which may be a whole `{...}` group:
     /// `alias Phoenix.Socket.{Broadcast, Message, Reply}` imports them all.
     module_segment: "." (_alias | module_group),
     module_group: "{" _alias % "," "}",
-    _alias: NAME | VARIABLE,
+    _alias: NAME | VARIABLE | keyword_name,
+    /// Every reserved word, as a name: after a dot (`MixTest.Case`,
+    /// `Kernel.require`) and in module paths, Elixir reads them as identifiers.
+    keyword_name:
+        "defmodule" | "def" | "defp" | "defmacro" | "defmacrop" | "with" | "do" | "end" | "if" | "unless"
+        | "else" | "case" | "cond" | "when" | "fn" | "import" | "use" | "alias" | "require" | "true"
+        | "false" | "nil" | "and" | "or" | "not" | "in" | "try" | "rescue" | "catch" | "after" | "for"
+        | "receive" | "defprotocol" | "defimpl" | "defguard" | "defguardp" | "defdelegate" | "test"
+        | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
+        | "raise" | "assert" | "refute" | "using" | "field" | "timestamps" | "belongs_to" | "has_many"
+        | "has_one" | "many_to_many" | "schema" | "embedded_schema" | "table" | "primary_key" | "add"
+        | "index" | "create" | "alter" | "execute" | "defoverridable" | "doctest" | "on_exit"
+        | "assert_format" | "check" | "property" | "assert_raise" | "assert_same",
 
     /// The body is optional: a head with defaults (`def f(x \\\\ []) `) is written
     /// alone, then the clauses that use it follow.
     definition: definition_head call_head [guard_clause] [(do_body | "," KEYWORD_KEY _expression)],
     definition_head: "def" | "defp" | "defmacro" | "defmacrop",
-    call_head: (NAME | macro_keyword) [parameters],
+    call_head: (NAME | keyword_name) [parameters],
     parameters: "(" [parameter ("," parameter)*] ")",
     parameter: _expression ["\\\\" _expression],
     guard_clause: "when" _expression,
@@ -243,12 +259,17 @@ rust_graph_deep::grammar! { ELIXIR {
     with_expression: "with" (_expression % ",") "do" body ["else" with_else_clause*] "end",
     with_else_clause: _expression@match "->" _expression,
     cond_expression: "cond" "do" case_clause* "end",
-    case_clause: _expression@match ("," _expression@match)* ["when" _expression@match] "->" _expression,
+    case_clause: _expression@match ("," _expression@match)* ["when" _expression@match] "->" _clause_body,
+    /// A clause body: a command statement or an expression; `;` separates several.
+    _clause_body: _clause_statement (";" _clause_statement)*,
+    _clause_statement: &(macro_keyword _macro_first) macro_statement | _expression,
 
     import_statement: ("import" | "use" | "alias" | "require") module_name [import_options],
     /// `use ExUnit.Case, async: true`, `import Kernel, except: [...]`: the keys
-    /// lex as one `name:` token, so the option is a keyword argument.
-    import_options: "," (keyword_argument | _expression)*,
+    /// lex as one `name:` token, so the option is a keyword argument. Only
+    /// keyword options: a bare expression after the comma is the next
+    /// statement, since a line break is whitespace here.
+    import_options: "," keyword_argument ("," keyword_argument)*,
 
     expression_statement: _expression,
 
@@ -275,6 +296,8 @@ rust_graph_deep::grammar! { ELIXIR {
         // `unix_start..unix_end`: a range is two dots, and the expression
         // rule had no row for them, so every range in the corpus recovered.
         left "." "." => range_expression,
+        // `0..4//2`: a range with a step.
+        left "//" => stepped_range,
         left "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" | "=~" => comparison,
         left "|>" => pipe_expression,
         left "<>" => concatenation,
@@ -288,6 +311,8 @@ rust_graph_deep::grammar! { ELIXIR {
         left "<<<" | ">>>" => bitwise_shift,
         prefix "~~~" => bitwise_not,
         prefix "!" | "not" | "-" | "+" => unary,
+        // `opts[:cache]`, `list[i]`: access by subscript.
+        postfix access_arguments => access,
         postfix call_arguments => call,
         // `fun.(x)`: calling an anonymous function is a dot and an argument list.
         postfix "." call_arguments => dot_call,
@@ -297,9 +322,10 @@ rust_graph_deep::grammar! { ELIXIR {
     },
 
     call_arguments: "(" [(argument %? ",")] ")",
+    access_arguments: "[" [(argument %? ",")] "]",
     argument: keyword_argument | _expression,
     keyword_argument: KEYWORD_KEY _expression,
-    _member_name: NAME | VARIABLE | macro_keyword,
+    _member_name: NAME | VARIABLE | keyword_name,
 
     _primary:
         NAME
@@ -344,8 +370,12 @@ rust_graph_deep::grammar! { ELIXIR {
     for_expression: "for" _expression ("," (_expression | keyword_argument))* ["do" body "end"],
     receive_expression: "receive" "do" case_clause* ("after" case_clause+ "end" | "end"),
     bitstring_literal: "<<" [(argument % ",")] ">>",
-    // `fn -> x end`: a clause may have no head at all.
-    fn_clause: [_expression@match ("," _expression@match)*] "->" _expression,
+    // `fn -> x end`: a clause may have no head at all. The bare arrow is its
+    // own alternative because `->` can also start an expression (a typespec
+    // function type), so the optional head would swallow it.
+    fn_clause:
+        &("->") "->" _clause_body
+        | _expression@match ("," _expression@match)* "->" _clause_body,
 
 } }
 
@@ -486,6 +516,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'-' if c.peek_at(1) == b'-' => { c.bump_n(2); LIST_SUB }
         b'-' => { c.bump(); MINUS }
         b'*' => { c.bump(); STAR }
+        b'/' if c.peek_at(1) == b'/' => { c.bump_n(2); RANGE_STEP }
         b'/' => { c.bump(); SLASH }
         b'|' if c.peek_at(1) == b'>' => { c.bump_n(2); PIPE }
         b'|' if c.starts_with(b"|||") => { c.bump_n(3); BIT_OR }
@@ -585,6 +616,8 @@ fn keyword(text: &[u8]) -> Kind {
         b"assert_format" => KW_ASSERT_FORMAT,
         b"check" => KW_CHECK,
         b"property" => KW_PROPERTY,
+        b"assert_raise" => KW_ASSERT_RAISE,
+        b"assert_same" => KW_ASSERT_SAME,
         b"test" => KW_TEST,
         b"describe" => KW_DESCRIBE,
         b"setup" => KW_SETUP,
