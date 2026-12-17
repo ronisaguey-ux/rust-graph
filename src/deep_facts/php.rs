@@ -4,7 +4,49 @@ use super::*;
 
 
 impl<'a> Walker<'a> {
+    /// `echo("OK")` and `print("P")`: the one-pass reader records the
+    /// parenthesised form as a call to `echo` / `print`, while the CST reads
+    /// echo as a statement and print as a prefix operator, so the call was
+    /// missing on every parenthesised use. The unparenthesised form is not a
+    /// call to the lexer, so only this shape is added.
+    pub(crate) fn augment_php_construct_calls(&mut self) {
+        if self.facts.symbols.is_empty() { return; }
+        let mut rows: Vec<(u32, &'static str)> = Vec::new();
+        for id in 0..self.nodes.len() as u32 {
+            let kind = self.kind(id);
+            let name = match kind {
+                "echo_statement" => "echo",
+                "print_expression" => "print",
+                _ => continue,
+            };
+            let parenthesised = self.children(id).into_iter().any(|c| {
+                matches!(self.kind(c), "parenthesized_expression" | "arguments" | "argument_list")
+            });
+            if parenthesised {
+                rows.push((self.line(id), name));
+            }
+        }
+        for (line, name) in rows {
+            // The lexer owns the call to the symbol that holds the line; the
+            // module is the pool of last resort, and an extra call on an outer
+            // symbol is not a loss.
+            let holders: Vec<usize> = (0..self.facts.symbols.len())
+                .filter(|&si| {
+                    si == 0
+                        || (self.facts.symbols[si].line <= line && line <= self.facts.symbols[si].end_line)
+                })
+                .collect();
+            for si in holders {
+                let calls = &mut self.facts.symbols[si].calls;
+                if !calls.iter().any(|c| c.path == name && c.line == line) {
+                    calls.push(Call { path: name.to_string(), line });
+                }
+            }
+        }
+    }
+
     pub(crate) fn augment_php_host(&mut self) {
+        self.augment_php_construct_calls();
         let text = String::from_utf8_lossy(self.src);
         let lines: Vec<&str> = text.lines().collect();
         let n_lines = lines.len();
