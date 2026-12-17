@@ -99,9 +99,55 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn go_statements(&mut self, block: u32) {
+        // A block's children are statements, but a bare expression is one too
+        // (`x != x`, `m[s]`, `nil` as a statement) and the grammar has no
+        // node for the wrapper: the expression itself is the child. The
+        // top-level entries of a source file are declarations, which the walk
+        // reads through `go_enter`, so the fallback is the block's alone.
+        let statement_block = self.kind(block) == "block";
         for child in self.children(block) {
-            self.go_statement(child);
+            if self.go_statement(child) {
+                continue;
+            }
+            if statement_block {
+                self.go_expression_statement(child);
+            }
         }
+    }
+
+    /// A bare expression where Go allows only a statement: `c1`, `x != x`,
+    /// `m[s]`, `nil`. `go_statement` has no arm for it (nothing names or
+    /// binds), but the one-pass lexer writes one `x` event for the line, so
+    /// the value is the event. Only expression kinds: a `block`, an `if` or a
+    /// type declaration is a statement the walk handles elsewhere, and writing
+    /// a value for one here would double its events.
+    fn go_expression_statement(&mut self, id: u32) {
+        if !matches!(
+            self.kind(id),
+            "identifier"
+                | "int_literal"
+                | "float_literal"
+                | "imaginary_literal"
+                | "rune_literal"
+                | "interpreted_string_literal"
+                | "raw_string_literal"
+                | "func_literal"
+                | "parenthesized_expression"
+                | "index_expression"
+                | "selector_expression"
+                | "type_assertion_expression"
+                | "composite_literal"
+                | "unary_expression"
+                | "binary_expression"
+        ) {
+            return;
+        }
+        let value = self.decl_value(id);
+        if value.is_empty() {
+            return;
+        }
+        let line = self.line(id);
+        self.lexer_event(b'x', line, &[], &value, false);
     }
 
 
@@ -118,13 +164,77 @@ impl<'a> Walker<'a> {
             // label as a statement of its own, and the statement it labels is
             // a statement too. Dropped whole, the statement was a lost event.
             "labeled_statement" => {
-                let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != ":").collect();
-                if let Some((&label, body)) = parts.split_first() {
-                    let value = self.decl_value(label);
-                    let line = self.line(label);
+                // `L7a: L7b:` on one line is one statement to the one-pass
+                // lexer, which ends a statement at a line break and not at the
+                // label's `:`: it wrote `m:[n:L7a,n:L7b]` where two events
+                // here paired with neither. Labels on different lines stay
+                // separate statements, exactly as the lexer reads them.
+                let line = self.line(id);
+                let mut labels: Vec<String> = Vec::new();
+                let mut at = id;
+                let mut body: Vec<u32> = Vec::new();
+                loop {
+                    let parts: Vec<u32> = self.children(at).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != ":").collect();
+                    let Some((&label, rest)) = parts.split_first() else { break };
+                    labels.push(self.decl_value(label));
+                    if let [next] = rest {
+                        let next = *next;
+                        if self.kind(next) == "labeled_statement" && self.line(next) == line {
+                            at = next;
+                            continue;
+                        }
+                    }
+                    body = rest.to_vec();
+                    break;
+                }
+                // L2: L3: L4: fallthrough stays one statement: the lexer ends
+                // a statement at a line break or a brace, not at a label's
+                // colon, so a simple statement on the label's line is part of
+                // the same value (stmt0.go).
+                let merged = match body[..] {
+                    [one]
+                        if self.line(one) == line
+                            && !matches!(
+                                self.kind(one),
+                                "block"
+                                    | "if_statement"
+                                    | "for_statement"
+                                    | "switch_statement"
+                                    | "select_statement"
+                                    | "expression_switch_statement"
+                                    | "type_switch_statement"
+                                    | "labeled_statement"
+                                    | "function_declaration"
+                                    | "method_declaration"
+                                    | "var_declaration"
+                                    | "const_declaration"
+                                    | "type_declaration"
+                            ) =>
+                    {
+                        let value = self.decl_value(one);
+                        if !value.is_empty() {
+                            labels.push(value);
+                            Some(one)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let value = match labels.len() {
+                    0 => String::new(),
+                    1 => labels.pop().unwrap_or_default(),
+                    _ => format!("[\"m\",[{}]]", labels.join(",")),
+                };
+                if !value.is_empty() {
                     self.lexer_event(b'x', line, &[], &value, false);
-                    for &child in body {
-                        self.go_statement(child);
+                }
+                for child in body {
+                    if Some(child) == merged {
+                        continue;
+                    }
+                    if !self.go_statement(child) {
+                        self.go_expression_statement(child);
                     }
                 }
             }
@@ -676,6 +786,39 @@ impl<'a> Walker<'a> {
             return self.decl_statement(id);
         };
         let parts = self.children(spec);
+        // `var _ (T)[int]`: the one-pass lexer reads any name followed by `(`
+        // as a call, and the blank name in front of a parenthesized type is
+        // exactly that shape. The CST writes no call for it, so every such
+        // file loses one (types testdata, 2 rows). The call is added, not the
+        // event: the value is unchanged.
+        let raw = self.text_string(spec);
+        // Only a spec that OPENS with the blank name: a blank name further
+        // inside the text is a string literal or a nested call, and rewriting
+        // that spec's event lost the table assignment it belonged to
+        // (types2/api_test.go).
+        if let Some(inner) = raw.trim_start().strip_prefix("_ (") {
+            // The statement is the call alone: the lexer wrote the call atom
+            // for a blank name followed by a parenthesised type, dropping the
+            // var keyword, the name and whatever follows the group, and naming
+            // the first word in the group as the argument.
+            let line = self.line(spec);
+            let index = self.push_call("_".to_string(), line);
+            let name: String = inner
+                .trim_start()
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                .collect();
+            let arg = if name.is_empty() {
+                "0".to_string()
+            } else {
+                let mut out = "[\"n\",".to_string();
+                push_string(&mut out, &name);
+                out.push(']');
+                out
+            };
+            self.lexer_event(b'x', line, &[], &format!("[\"c\",{index},0,[{arg}]]"), false);
+            return;
+        }
         let Some(equal) = parts.iter().position(|&child| self.kind(child) == "=") else {
             return self.decl_statement(id);
         };
@@ -2132,6 +2275,25 @@ impl<'a> Walker<'a> {
                 .expression_child(id)
                 .map(|child| self.decl_path_seg(child, root))
                 .unwrap_or_default(),
+            // tok1.(StartElement): the one-pass reader writes the value and the
+            // asserted type as one dotted path (tok1.StartElement), so the
+            // assertion is a named segment of the receiver, not a call.
+            "type_assertion_expression" => {
+                let base = self
+                    .children(id)
+                    .first()
+                    .map(|&child| self.decl_path_seg(child, root))
+                    .unwrap_or_default();
+                let ty = self
+                    .child_of_kind(id, "asserted_type")
+                    .and_then(|at| self.last_name(at))
+                    .unwrap_or_default();
+                match (base.is_empty(), ty.is_empty()) {
+                    (true, _) => ty,
+                    (false, true) => base,
+                    (false, false) => format!("{base}.{ty}"),
+                }
+            }
             // `((InheritMe) from).privateInherited = "foo"`: the one-pass reader
             // spells a cast as its type and its value with nothing between them
             // (`InheritMefrom.privateInherited`). Read through the leaf fallback
@@ -2208,13 +2370,25 @@ impl<'a> Walker<'a> {
                         | "invocation_expression"
                         | "object_creation_expression"
                         | "object_creation"
-                ) || (self.language.name == "go"
-                    && matches!(
-                        self.kind(base),
-                        "type_assertion_expression"
-                    )) =>
+                ) =>
             {
                 String::new()
+            }
+            // tok1.(StartElement).Attr: when the asserted type is a plain
+            // name the one-pass reader writes it into the path
+            // (tok1.StartElement.Attr). When it is a pointer type
+            // (spec.(*ast.ImportSpec).Path) the assertion names nothing and
+            // the path keeps the leading dot (.Path.ValuePos), which the
+            // anonymous-call head above matches.
+            Some(base) if self.language.name == "go" && self.kind(base) == "type_assertion_expression" => {
+                let pointer = self
+                    .child_of_kind(base, "asserted_type")
+                    .is_some_and(|at| self.children(at).into_iter().any(|child| self.kind(child) == "pointer_type"));
+                if pointer {
+                    String::new()
+                } else {
+                    self.decl_path(base)
+                }
             }
             Some(base) if matches!(self.kind(base), "selector_expression" | "field_access" | "member_access") && self.go_chain_has_call(base) => {
                 self.go_call_tail(base)
@@ -2234,6 +2408,20 @@ impl<'a> Walker<'a> {
             "selector_expression" | "field_access" if self.go_chain_has_call(id) => {
                 let path = self.go_call_tail(id);
                 (!path.is_empty()).then_some(path)
+            }
+            // S {}.x = 0: the one-pass lexer reads the brace after a name as a
+            // block in a statement, so the member after it is the whole target
+            // and it is written with its dot (.x). The CST names the literal's
+            // type instead (S.x, or x when the literal has no name), which no
+            // lexer record pairs with (stmt0.go).
+            "selector_expression" | "field_access"
+                if self
+                    .children(id)
+                    .first()
+                    .is_some_and(|&base| self.decl_path_seg(base, true).is_empty()) =>
+            {
+                let path = self.decl_path(id);
+                (!path.is_empty()).then_some(format!(".{path}"))
             }
             "identifier" | "field_identifier" | "this" | "selector_expression" | "field_access" => {
                 let path = self.decl_path(id);
@@ -7075,6 +7263,13 @@ impl<'a> Walker<'a> {
                     walk.push(child);
                 }
             }
+        }
+        if specs.is_empty() {
+            // import (): the one-pass lexer reads the empty group as a call of
+            // the keyword and writes the statement as that call alone, with no
+            // argument (importdecl0a.go).
+            let index = self.push_call("import".to_string(), line);
+            self.lexer_event(b'x', line, &[], &format!("[\"c\",{index},0,[]]"), false);
         }
         for spec in specs {
             let children = self.children(spec);
