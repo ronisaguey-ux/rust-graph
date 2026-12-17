@@ -201,7 +201,8 @@ rust_graph_deep::grammar! { ELIXIR {
     /// The names stay usable as plain identifiers (`config = ...`): the
     /// predicate that enters this rule only accepts a name followed by
     /// something an argument or a `do` can start with.
-    macro_statement: macro_keyword [_macro_arguments] [do_body],
+    /// `when` after the arguments is the guard of `assert_received x when g`.
+    macro_statement: macro_keyword [_macro_arguments] ["when" _expression] [do_body],
     macro_keyword:
         "test" | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
         | "raise" | "assert" | "refute" | "using"
@@ -262,12 +263,24 @@ rust_graph_deep::grammar! { ELIXIR {
     case_expression: "case" [_expression] "do" case_clause* "end",
     /// `with pat <- expr, ... do ... [else pat -> expr ...] end`.
     with_expression: "with" (_expression % ",") "do" body ["else" with_else_clause*] "end",
-    with_else_clause: _expression@match "->" _expression,
+    with_else_clause:
+        &("->") "->" _clause_body
+        | &("when") "when" _expression@match "->" _clause_body
+        | _expression@match "->" _clause_body,
     cond_expression: "cond" "do" case_clause* "end",
-    case_clause: _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body,
-    /// A clause body: a command statement or an expression; `;` separates several.
-    _clause_body: _clause_statement (";" _clause_statement)*,
-    _clause_statement: &(macro_keyword _macro_first) macro_statement | _expression,
+    case_clause:
+        &("->") "->" _clause_body
+        | &("when") "when" _expression@match "->" _clause_body
+        // The tail of a multi-pattern head the previous body absorbed up to
+        // its comma: `:ok, _ ->` after a body that ended with `:ok`.
+        | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body
+        | _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body,
+    /// A clause body: a run of command statements and expressions (a newline
+    /// is whitespace, so the line-separated form reads too). Each is entered at
+    /// the match level: `->` is a looser operator, so a following clause head
+    /// ends the run instead of being absorbed into a function type.
+    _clause_body: _clause_statement+,
+    _clause_statement: &(macro_keyword _macro_first) macro_statement | _expression@match,
 
     import_statement: ("import" | "use" | "alias" | "require") module_name [import_options],
     /// `use ExUnit.Case, async: true`, `import Kernel, except: [...]`: the keys
@@ -286,8 +299,6 @@ rust_graph_deep::grammar! { ELIXIR {
         // `->` that ends the head is still the clause's.
         ts: left "::" => type_spec,
         arrow: right "->" => function_type,
-        // `(-> any)`: a typespec arrow with no left side.
-        arrow_prefix: prefix "->" => function_type,
         // `&foo/1`, `& &1.app`: a capture binds loosely. `^app`: a pin.
         prefix "&" => capture,
         prefix "^" => pin,
@@ -347,6 +358,7 @@ rust_graph_deep::grammar! { ELIXIR {
         | "false"
         | "nil"
         | paren_expression
+        | paren_arrow_type
         | list_literal
         | tuple_literal
         | map_literal
@@ -365,6 +377,8 @@ rust_graph_deep::grammar! { ELIXIR {
         | attribute,
 
     paren_expression: "(" [(argument %? ",")] ")",
+    /// `(-> any)`: a typespec function type with no arguments.
+    paren_arrow_type: "(" "->" _expression ")",
     list_literal: "[" [(argument %? ",")] "]",
     tuple_literal: "{" [(argument %? ",")] "}",
     map_literal: "%" [map_name] map_body,
@@ -383,6 +397,8 @@ rust_graph_deep::grammar! { ELIXIR {
     // function type), so the optional head would swallow it.
     fn_clause:
         &("->") "->" _clause_body
+        | &("when") "when" _expression@match "->" _clause_body
+        | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body
         | _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body,
 
 } }
