@@ -9072,6 +9072,12 @@ fn dotted_piece(text: &str) -> bool {
                 } else if self.facts.tag == "CR" && kind == "array" && matches!(ck, "number" | "string") {
                     items.push("0".to_string());
                 } else {
+                    // `[1, 2]` is `t:[0,0]` to the one-pass reader: a number or
+                    // a string is a zero inside the tuple, not a dropped item.
+                    if self.facts.tag == "RB" && matches!(ck, "number" | "string") {
+                        items.push("0".to_string());
+                        continue;
+                    }
                     let v = self.form(ch);
                     if !v.is_empty() && v != "0" {
                         items.push(v);
