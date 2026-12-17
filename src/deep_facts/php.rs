@@ -1581,6 +1581,14 @@ impl<'a> Walker<'a> {
     pub(super) fn php_form(&mut self, id: u32) -> Option<String> {
         match self.kind(id) {
             "true" | "false" | "null" => Some(format!("[\"n\",\"{}\"]", self.kind(id))),
+            // `$b->a = &$a`: a reference is the value it points at to the
+            // one-pass reader, and the shared arm wrote 0, so every assignment
+            // through `=& ` to a member target lost its value.
+            "reference_expression" => self
+                .children(id)
+                .into_iter()
+                .find(|&child| !self.is_layout(child))
+                .map(|child| self.form(child)),
             _ => None,
         }
     }
