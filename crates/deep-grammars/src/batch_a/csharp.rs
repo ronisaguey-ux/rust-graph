@@ -326,6 +326,12 @@ rust_graph_deep::grammar! { CSHARP {
     enum_body: "{" (enum_member %? ",") "}",
     enum_member: [attributes] _name ["=" _expression],
     delegate_declaration: [attributes] [modifiers] "delegate" _type _name [type_parameters] formal_parameters [type_parameter_constraints] ";",
+    // The receiver list is a parameter list whose name is optional
+    // (extension(ReadOnlyTensorSpan<T> span), extension(ref TensorSpan<T> t)),
+    // and the body is an ordinary class body.
+    extension_declaration: _name [type_parameters] extension_receiver [type_parameter_constraints] class_body,
+    extension_receiver: "(" (_extension_parameter %? ",") ")",
+    _extension_parameter: [attributes] _parameter_modifier* _type ["?"] [_name],
 
     base_list: ":" _type ("," _type)*,
     // `where T : class, new() where U : struct`: C# opens a fresh `where` for
@@ -349,6 +355,13 @@ rust_graph_deep::grammar! { CSHARP {
     class_body: "{" _class_member* "}",
     _class_member:
         &([attributes] [modifiers] "~" _name) destructor_declaration
+        // extension<T>(ReadOnlyTensorSpan<T> span) { ... }: C# 14's extension
+        // block. A member that starts with a name and its own type parameters
+        // before a parameter list can be nothing else (a method writes its
+        // return type first, a constructor has no type parameters), so the
+        // predicate is enough to keep constructors where they were. The
+        // non-generic extension(int) form is a separate shape, not read yet.
+        | &(_name type_parameters extension_receiver) extension_declaration
         | &([attributes] [modifiers] _name formal_parameters) constructor_declaration
         | &([attributes] [modifiers] "static" _name formal_parameters) constructor_declaration
         | &([attributes] [modifiers] "class") class_declaration
@@ -1355,6 +1368,15 @@ mod tests {
         // keeps `a < b > c` a comparison chain.
         assert!(fixtures::clean(&CSHARP, "class C { void M() { var x = Helper<int>.Value; var y = Foo<int, string>.Bar(); } }"));
         assert!(fixtures::clean(&CSHARP, "class C { bool F(int a, int b, int c) { return a < b > c; } }"));
+    }
+
+    #[test]
+    fn csharp_generic_extension_blocks_parse() {
+        // extension<T>(List<T> list) { ... }: a C# 14 extension block is a
+        // member of a static class, and the member list had no alternative.
+        assert!(fixtures::clean(&CSHARP, "static class E { extension<T>(List<T> list) { public void Add(T item) { } } }"));
+        assert!(fixtures::clean(&CSHARP, "static class E { extension<T>(ref TensorSpan<T> tensor) where T : struct { } }"));
+        assert!(fixtures::clean(&CSHARP, "static class E { extension<T>(Tensor<T> tensor) { public int Rank => tensor.Rank; } }"));
     }
 
     #[test]
