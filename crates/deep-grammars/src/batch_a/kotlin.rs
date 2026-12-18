@@ -275,7 +275,10 @@ rust_graph_deep::grammar! { KOTLIN {
 
     package_header: "package" _qualified_name,
     import_header: "import" _qualified_name ["as" _name],
-    _qualified_name: _name ("." (_name | "*"))*,
+    /// `package cases.suspend`: a package path may use a keyword as a segment
+    /// after the first, and `suspend` is lexed as a keyword everywhere.
+    _qualified_name: _name ("." (_name | "*" | _package_segment))*,
+    _package_segment: "suspend",
 
     modifiers: _modifier+,
     _modifier: annotation [LINE_END] | _modifier_word | context_receivers [LINE_END],
