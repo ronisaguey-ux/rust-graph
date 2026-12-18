@@ -395,6 +395,9 @@ rust_graph_deep::grammar! { KOTLIN {
         | &([modifiers] "enum" "class") enum_class_declaration
         | &([modifiers] "object") object_declaration
         | typealias_declaration
+        // `@Anno get`: an accessor may carry modifiers (annotations), and the
+        // predicate reads past them to the get/set that makes it an accessor.
+        | &([modifiers] ("get" | "set")) accessor
         | &(accessor) accessor
         | LINE_END
         | ";",
@@ -425,7 +428,7 @@ rust_graph_deep::grammar! { KOTLIN {
         &([modifiers] ("val" | "var") destructuring_parameters "=")
             [modifiers] ("val" | "var") destructuring_parameters "=" _expression
         | [modifiers] ("val" | "var") [type_parameters] property_head [":" _type]
-        (["by" _expression | "=" _expression])? [accessor],
+        (["by" _expression | "=" _expression])?,
     destructuring_parameters: "(" (destructuring_entry %? ",") ")",
     destructuring_entry: annotation* _name [":" _type],
     /// `val ApplicationRequest.uri: String`: the head is the receiver"s

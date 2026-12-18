@@ -5,6 +5,70 @@ use super::*;
 
 impl<'a> Walker<'a> {
     pub(crate) fn augment_kotlin(&mut self) {
+        // K0. Accessor modifiers: the one-pass reader names `private set` as
+        // `m:[n:private,n:set]`, and the accessor node's own form kept only
+        // the get/set word, so every annotated or visibility-modified
+        // accessor was a fallback.
+        let mut accessor_rows: Vec<(u32, String)> = Vec::new();
+        for id in 0..self.nodes.len() as u32 {
+            if self.kind(id) != "accessor" {
+                continue;
+            }
+            let mut atoms: Vec<String> = Vec::new();
+            for child in self.children(id) {
+                if self.is_layout(child) {
+                    continue;
+                }
+                if self.kind(child) == "modifiers" {
+                    for word in self.children(child) {
+                        if self.is_layout(word) {
+                            continue;
+                        }
+                        let text = self.text_string(word).trim_start_matches('@').to_string();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let mut atom = String::from(r#"["n","#);
+                        push_string(&mut atom, &text);
+                        atom.push(']');
+                        atoms.push(atom);
+                    }
+                } else if matches!(self.kind(child), "get" | "set") {
+                    // The word itself, by kind: forming it would push a call
+                    // and the frame stack is empty after the walk.
+                    let mut atom = String::from(r#"["n","#);
+                    push_string(&mut atom, self.kind(child));
+                    atom.push(']');
+                    atoms.push(atom);
+                }
+            }
+            if atoms.len() < 2 {
+                continue;
+            }
+            let line = self.line(id);
+            accessor_rows.push((line, format!(r#"["x",{line},["m",[{}]]]"#, atoms.join(","))));
+        }
+        for (line, ev) in accessor_rows {
+            let owner = self
+                .facts
+                .symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, sym)| sym.line <= line && line <= sym.end_line)
+                .max_by_key(|(_, sym)| sym.line)
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            let events = &mut self.facts.symbols[owner].events;
+            if !events.contains(&ev) {
+                // First, so the pairing meets the complete value before the
+                // accessor's own word-only one.
+                if events.is_empty() {
+                    events.push_str(&ev);
+                } else {
+                    *events = format!("{ev},{events}");
+                }
+            }
+        }
         let src = self.orig_src;
         let n = src.len();
         let mut li = 0usize;
