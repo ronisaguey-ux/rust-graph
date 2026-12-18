@@ -585,6 +585,9 @@ rust_graph_deep::grammar! { KOTLIN {
         | "super"
         | parenthesized_expression
         | lambda_literal
+        // `fun Unit.(s: IntArray?): String { … }`: an anonymous function has
+        // no name and may name a receiver type before its parameters.
+        | anonymous_function
         | &(_name "@" lambda_literal) labeled_lambda
         | &("@") annotated_expression
         | absolute_reference
@@ -601,6 +604,12 @@ rust_graph_deep::grammar! { KOTLIN {
     _string_part: STRING_TEXT | interpolation | SIMPLE_TEMPLATE,
     interpolation: TEMPLATE_OPEN _expression TEMPLATE_CLOSE,
     subscript: "[" _expression ("," _expression)* "]",
+    /// The receiver form is guarded: an optional `[_type "."]` would commit to
+    /// a type and then fail on `fun (x: Int)`, where the `(` is the parameter
+    /// list and also the start of a parenthesised type.
+    anonymous_function: &(receiver_anonymous_function) receiver_anonymous_function | plain_anonymous_function,
+    receiver_anonymous_function: "fun" [type_parameters] _type_head [type_arguments] "." parameter_list [":" _type] (block | "=" _expression),
+    plain_anonymous_function: "fun" [type_parameters] parameter_list [":" _type] (block | "=" _expression),
     /// `{}` is a lambda with no body - a no-op extension, an empty receiver
     /// block, and the parameter a default argument supplies most often
     /// (`onClick = {}`). Requiring one item made every empty lambda an ERROR
