@@ -944,6 +944,12 @@ pub fn lex_string_text(c: &mut Cursor) -> Kind {
     }
     if triple {
         if c.starts_with(b"\"\"\"") {
+            // Kotlin ends a raw string at the LAST three quotes of a run:
+            // `""""` is one quote of content and the closing triple, which is
+            // what `ReplaceWith(""""="""")` relies on.
+            while c.starts_with(b"\"\"\"\"") {
+                c.bump();
+            }
             c.bump_n(3);
             pop_string();
             return STRING_END;
