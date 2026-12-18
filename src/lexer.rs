@@ -484,7 +484,7 @@ impl<'a> Lexer<'a> {
                         self.pos += 2;
                     } else {
                         self.pos += 1;
-                        let (start, end) = self.balanced_py_field();
+                        let (start, end) = self.balanced_py_field(1);
                         self.py_format_parts(start, end, &mut parts);
                     }
                 }
@@ -496,7 +496,7 @@ impl<'a> Lexer<'a> {
 
     /// `named_escapes` is set for a Python f-string that is not raw: there
     /// `\N{NAME}` names a character and its braces open no field.
-    fn scan_interpolated(&mut self, close: &[u8], interp: Interp, multi_line: bool, named_escapes: bool) -> Vec<(u32, u32)> {
+    fn scan_interpolated(&mut self, close: &[u8], interp: Interp, multi_line: bool, named_escapes: bool, braces: usize) -> Vec<(u32, u32)> {
         let mut parts = Vec::new();
         while self.pos < self.src.len() {
             let rest = &self.src[self.pos..];
@@ -548,11 +548,27 @@ impl<'a> Lexer<'a> {
                     self.newline();
                 }
                 b'{' if interp == Interp::PyFormat => {
-                    if self.peek(1) == b'{' {
+                    // A raw interpolated string with n dollars opens a hole with
+                    // n braces: $$"""{{x}}""" has the hole x, and a single brace
+                    // is literal. With one dollar the Python-style escape ({{ is
+                    // a literal brace) is what C# writes too.
+                    if braces > 1 {
+                        let mut run = 0;
+                        while self.peek(run) == b'{' {
+                            run += 1;
+                        }
+                        if run >= braces {
+                            self.pos += braces;
+                            let (start, end) = self.balanced_py_field(braces);
+                            self.py_format_parts(start, end, &mut parts);
+                        } else {
+                            self.pos += run;
+                        }
+                    } else if self.peek(1) == b'{' {
                         self.pos += 2;
                     } else {
                         self.pos += 1;
-                        let (start, end) = self.balanced_py_field();
+                        let (start, end) = self.balanced_py_field(1);
                         self.py_format_parts(start, end, &mut parts);
                     }
                 }
@@ -772,9 +788,9 @@ impl<'a> Lexer<'a> {
     /// string inside the field read as text. Counting the string's braces,
     /// `f'{"{"}'` never closed its field and the part ran on into the next
     /// statement, whose code was then read again as a call.
-    fn balanced_py_field(&mut self) -> (u32, u32) {
+    fn balanced_py_field(&mut self, braces: usize) -> (u32, u32) {
         let start = self.pos;
-        let mut depth = 1usize;
+        let mut depth = braces;
         while self.pos < self.src.len() {
             let byte = self.src[self.pos];
             match byte {
@@ -813,7 +829,7 @@ impl<'a> Lexer<'a> {
                     depth -= 1;
                     if depth == 0 {
                         self.pos += 1;
-                        return (start as u32, (self.pos - 1) as u32);
+                        return (start as u32, (self.pos - braces) as u32);
                     }
                     self.pos += 1;
                 }
@@ -977,7 +993,13 @@ impl<'a> Lexer<'a> {
             Vec::new()
         } else {
             self.interp_depth += 1;
-            let parts = self.scan_interpolated(close, interp, multi_line, named_escapes);
+            // C# raw interpolated strings: the dollar count is the brace count
+            // of an interpolation hole ($$"""{{x}}"""). Only a triple-quoted
+            // string can carry more than one dollar, and for one dollar the
+            // Python-style escape already matches C#.
+            let dollars = self.src[start..self.pos].iter().filter(|byte| **byte == b'$').count();
+            let braces = if triple && dollars > 1 { dollars } else { 1 };
+            let parts = self.scan_interpolated(close, interp, multi_line, named_escapes, braces);
             self.interp_depth -= 1;
             parts
         };
@@ -1417,7 +1439,7 @@ impl<'a> Lexer<'a> {
         }
         if self.lang.tag == "M" && byte == b'\'' && !self.after_value {
             self.pos += 1;
-            self.scan_interpolated(b"'", Interp::None, false, false);
+            self.scan_interpolated(b"'", Interp::None, false, false, 1);
             return self.token(Kind::Str, start, line, col);
         }
         if byte == b'\'' {
@@ -1506,6 +1528,19 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
                 return self.token(Kind::Str, start, line, col);
+            }
+        }
+        // $$""" ... """: C# raw interpolated strings may carry more than one
+        // dollar, and only one was consumed before the quote, so the quote was
+        // read from the second dollar and the literal never opened.
+        if byte == b'$' && self.peek(1) == b'$' {
+            let mut ahead = 1;
+            while self.peek(ahead) == b'$' {
+                ahead += 1;
+            }
+            if self.lang.quotes.contains(&self.peek(ahead)) {
+                self.pos += ahead;
+                return self.string(start, line, col, true);
             }
         }
         if matches!(byte, b'$' | b'@') && self.lang.quotes.contains(&self.peek(1)) {
@@ -1634,6 +1669,24 @@ mod tests {
         let token = Lexer::new(body, lang).next();
         let parts = token.interp.unwrap();
         assert_eq!(&body[parts[0].0 as usize..parts[0].1 as usize], b"x");
+    }
+
+    #[test]
+    fn raw_interpolated_string_holes_use_the_dollar_count_braces() {
+        // $$"""a {{x}} b {y} """: with two dollars a hole opens with two braces,
+        // so x is a hole and the single-brace y is literal text.
+        let body = b"$$\"\"\"a {{x}} b {y} \"\"\"";
+        let lang = by_content("cs", body).unwrap();
+        let token = Lexer::new(body, lang).next();
+        let parts = token.interp.unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(&body[parts[0].0 as usize..parts[0].1 as usize], b"x");
+        // One dollar keeps the single-brace hole.
+        let one = b"$\"\"\"a {x} b \"\"\"";
+        let lang = by_content("cs", one).unwrap();
+        let token = Lexer::new(one, lang).next();
+        let parts = token.interp.unwrap();
+        assert_eq!(&one[parts[0].0 as usize..parts[0].1 as usize], b"x");
     }
 
     #[test]

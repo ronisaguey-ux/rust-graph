@@ -925,6 +925,17 @@ pub fn lex(c: &mut Cursor) -> Kind {
             c.eat_while(is_word_byte);
             IDENT
         }
+        // $""" ... """ and $$""" ... """: an interpolated raw string. The
+        // dollars are part of the literal; the holes inside use as many braces
+        // as there are dollars, and the one-pass lexer reads them (see
+        // src/lexer.rs). The CST keeps the literal whole, as it does for the
+        // plain raw string.
+        b'$' if raw_interpolated_start(c) => {
+            while c.peek() == b'$' {
+                c.bump();
+            }
+            if raw_string(c) { RAW_STRING } else { BAD_LITERAL }
+        }
         b'$' if c.peek_at(1) == b'"' => {
             c.bump_n(2);
             if interpolated_string(c, false) { INTERPOLATED_STRING } else { BAD_LITERAL }
@@ -1104,6 +1115,16 @@ fn utf8_string_suffix(c: &mut Cursor) {
     if matches!(c.peek(), b'u' | b'U') && c.peek_at(1) == b'8' && !is_word_byte(c.peek_at(2)) {
         c.bump_n(2);
     }
+}
+
+/// Whether a raw interpolated string starts here: one or more dollars and
+/// then a run of at least three quotes.
+fn raw_interpolated_start(c: &Cursor) -> bool {
+    let mut ahead = 0;
+    while c.peek_at(ahead) == b'$' {
+        ahead += 1;
+    }
+    ahead > 0 && c.peek_at(ahead) == b'"' && c.peek_at(ahead + 1) == b'"' && c.peek_at(ahead + 2) == b'"'
 }
 
 /// Whether the word just read is followed by an extension receiver list.
@@ -1445,6 +1466,15 @@ mod tests {
         // extension is still an ordinary name away from a receiver list.
         assert!(fixtures::clean(&CSHARP, "class C { int extension; int M() { extension = 1; return extension; } }"));
         assert!(fixtures::clean(&CSHARP, "class C { void M() { extension(1); } void extension(int x) { } }"));
+    }
+
+    #[test]
+    fn csharp_interpolated_raw_strings_parse() {
+        // $$"""...""" and $"""...""": the dollars belong to the raw literal.
+        assert!(fixtures::clean(&CSHARP, "class C { string s = $$\"\"\"a {{x}} b\"\"\"; }"));
+        assert!(fixtures::clean(&CSHARP, "class C { string s = $\"\"\"a {x} b\"\"\"; }"));
+        // ... and the plain raw string is unchanged.
+        assert!(fixtures::clean(&CSHARP, "class C { string s = \"\"\"a {x} b\"\"\"; }"));
     }
 
     #[test]
