@@ -276,8 +276,11 @@ rust_graph_deep::grammar! { CSHARP {
     // takes the targeted form: `assembly`, `module`, `field` and the rest are
     // plain identifiers, `return` is the keyword token the lexer produces.
     attribute_section: "[" (attribute %? ",") "]",
-    attribute: &((IDENT | "return") ":") _targeted_attribute | _qualified_name [attribute_arguments],
-    _targeted_attribute: (IDENT | "return") ":" _qualified_name [attribute_arguments],
+    // [Foo<int>], [JSMarshalAs<JSType.Array<JSType.Number>>]: a generic attribute
+    // names its type arguments after the attribute name, and the rule only knew
+    // a qualified name (40 files carry one).
+    attribute: &((IDENT | "return") ":") _targeted_attribute | _qualified_name [type_arguments] [attribute_arguments],
+    _targeted_attribute: (IDENT | "return") ":" _qualified_name [type_arguments] [attribute_arguments],
     attribute_arguments: "(" (_attribute_argument %? ",") ")",
     _attribute_argument: &(_name ":") named_attribute_argument | _expression,
     named_attribute_argument: _name ":" _expression,
@@ -1569,6 +1572,14 @@ mod tests {
         assert!(fixtures::clean(&CSHARP, "class C { [Obsolete] internal delegate int G(ref int x); }"));
         // ... and a function pointer field is still a type, not a declaration.
         assert!(fixtures::clean(&CSHARP, "class C { unsafe delegate*<int, void> cb; }"));
+    }
+
+    #[test]
+    fn csharp_generic_attributes_parse() {
+        // The attribute name could not carry type arguments.
+        assert!(fixtures::clean(&CSHARP, "class C { [Foo<int>] void M() { } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { [Foo<int>(1)] int P { get; } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { [Obsolete] void M() { } }"));
     }
 
     #[test]
