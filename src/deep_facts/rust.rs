@@ -5404,6 +5404,11 @@ impl<'a> Walker<'a> {
             // Also scan up to next non-blank non-comment line (function signature bleed)
             let mut j = idx + 1;
             let mut depth: i32 = trimmed.matches('{').count() as i32 - trimmed.matches('}').count() as i32;
+            // A macro whose brace group closes on its own line is a whole
+            // statement: the next line belongs to whatever follows it, not to
+            // the macro. Bleeding it in read `Rhs = Self` of the next trait
+            // header as part of the macro's value.
+            let open = depth > 0;
             while j < lines.len() && depth > 0 && j < idx + 60 {
                 let lj = lines[j].trim();
                 if !lj.starts_with("//") {
@@ -5413,7 +5418,7 @@ impl<'a> Walker<'a> {
                 j += 1;
             }
             let mut k = j;
-            while k < lines.len() && k < j + 15 {
+            while open && k < lines.len() && k < j + 15 {
                 let lk = lines[k].trim();
                 if lk.is_empty() || lk.starts_with("//") || lk.starts_with('#') {
                     k += 1;
