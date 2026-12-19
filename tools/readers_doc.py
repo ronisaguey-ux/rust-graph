@@ -48,7 +48,9 @@ PROSE = (
     ),
 )
 
-TUPLE_START = re.compile(r"^\s*\(\s*\"((?:[^\"\\]|\\.)*)\"", re.M)
+# Not anchored to the line: a table may write its first tuple as `&[(` with
+# the string on the next line, and an anchored match dropped that whole row.
+TUPLE_START = re.compile(r"\(\s*\"((?:[^\"\\]|\\.)*)\"")
 
 
 ESCAPE = re.compile(r"\\(u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|n|t|r|0|\\|\"|')")
@@ -78,10 +80,37 @@ def block(source: str, name: str) -> str | None:
     start = source.find(marker)
     if start < 0:
         return None
-    end = source.find("\n];", start)
-    if end < 0:
+    rest = source[start:]
+    open_index = rest.find("= &")
+    if open_index < 0:
         return None
-    return source[start:end]
+    open_index = rest.find("[", open_index)
+    if open_index < 0:
+        return None
+    # Bracket depth, not a search for `\n];`: a table may open its array on
+    # the same line as `&[(` and close as `)];`, and an empty table closes as
+    # `&[];`. A line-based search ran past both and dropped the whole table.
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(open_index, len(rest)):
+        ch = rest[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return rest[: index + 1]
+    return None
 
 
 def constructs(path: Path, name: str) -> list[str]:
