@@ -551,7 +551,9 @@ rust_graph_deep::grammar! { SQL {
 
     data_type: _type_name (_type_word | type_arguments)* [array_suffixes],
     _type_name: IDENT | QUOTED_IDENT | "TEXT",
-    _type_word: "WITH" "TIME" "ZONE" | _entity "TIME" "ZONE",
+    _type_word:
+        ("WITH" | "WITHOUT") "TIME" "ZONE"
+        | "PRECISION" | "VARYING" | "UNSIGNED" | "SIGNED" | "ZEROFILL",
     type_arguments: "(" (NUMBER % ",") ")",
     array_suffixes: ARRAY_SUFFIX [array_suffixes],
 
