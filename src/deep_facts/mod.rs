@@ -850,7 +850,7 @@ pub fn lang_for(tag: &str) -> Option<Lang> {
         return lang_for_forced(tag);
     }
     match tag {
-        "PY" | "JS" | "TS" | "RS" => lang_for_forced(tag),
+        "PY" | "JS" | "TS" | "RS" | "CLJ" => lang_for_forced(tag),
         _ => None,
     }
 }
