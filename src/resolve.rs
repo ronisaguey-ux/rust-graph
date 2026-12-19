@@ -210,7 +210,12 @@ fn returns_of(events: &str) -> Vec<Option<u32>> {
             Some(form::Value::Num(line)) => *line,
             _ => continue,
         };
-        let merged = matches!(parts.get(2), Some(form::Value::List(inner)) if matches!(inner.first(), Some(form::Value::Str(tag)) if tag == "m"));
+        // A macro event re-emits the tokens it expands (`["m", ...]`); it is
+        // not a `return` of its own, and counting it would make every return
+        // through a macro look like a second, undecidable one.
+        if matches!(parts.get(2), Some(form::Value::List(inner)) if matches!(inner.first(), Some(form::Value::Str(tag)) if tag == "m")) {
+            continue;
+        }
         let value = match parts.get(2) {
             Some(form::Value::List(inner)) => match (inner.first(), inner.get(1)) {
                 // A mirror of the line's tokens repeats the same return; it is
@@ -226,9 +231,6 @@ fn returns_of(events: &str) -> Vec<Option<u32>> {
             },
             _ => None,
         };
-        if merged && call_lines.contains(&line) {
-            continue;
-        }
         if value.is_some() {
             call_lines.insert(line);
         }
