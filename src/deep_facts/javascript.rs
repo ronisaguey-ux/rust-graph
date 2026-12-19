@@ -164,7 +164,10 @@ impl<'a> Walker<'a> {
                                 // two readers disagreed on every require the walk
                                 // left to this scan (6 of corpus45/javascript's
                                 // 12 fallback files, all node/lib).
-                                let kind = if emitted { 0 } else { crate::facts::IMPORT_STAR };
+                                // The lexer files every unbound require as a star
+                                // import, even when the same call also named an
+                                // alias on the line (`na||(na=require("fs"))`).
+                                let kind = crate::facts::IMPORT_STAR;
                                 self.facts.imports.push(Import {
                                     module: mod_name.to_string(), name: String::new(), alias: String::new(),
                                     kind, line: ln32,
