@@ -187,32 +187,29 @@ fn collect_receivers(value: &form::Value, out: &mut Vec<Option<u32>>) {
 
 /// The value of each `return`, as the call index it is, or `None` when the
 /// return is not a call at all (a bare `return`, a name, a literal).
+///
+/// A return can be recorded twice on one line: the walk writes the call it
+/// sees, and the line scan writes the combined value `["m",...]` of the same
+/// statement. The two are one return, so they are kept per line: a direct call
+/// wins over the combined form, and two different calls on one line leave it
+/// undecided.
 fn returns_of(events: &str) -> Vec<Option<u32>> {
-    let mut out = Vec::new();
+    let mut out: Vec<Option<u32>> = Vec::new();
+    let mut at: HashMap<u32, usize> = HashMap::new();
     if events.is_empty() {
         return out;
     }
     let Some(form::Value::List(items)) = form::parse(&format!("[{events}]")) else {
         return out;
     };
-    // Lines whose return the walk already wrote as a call. The Python
-    // augmenter appends a second `r` for every return line, holding the whole
-    // line as a merge (`["m",[0,["c",0,[]],["n","A"]]]`) instead of the one
-    // value the CST read. That merge is not a call on its own, so read as a
-    // value it turned every decidable return into an undecided one.
-    let mut call_lines: HashSet<u32> = HashSet::new();
     for item in &items {
         let form::Value::List(parts) = item else { continue };
         if !matches!(parts.first(), Some(form::Value::Str(tag)) if tag == "r") {
             continue;
         }
-        let line = match parts.get(1) {
-            Some(form::Value::Num(line)) => *line,
-            _ => continue,
-        };
+        let Some(form::Value::Num(line)) = parts.get(1) else { continue };
         // A macro event re-emits the tokens it expands (`["m", ...]`); it is
-        // not a `return` of its own, and counting it would make every return
-        // through a macro look like a second, undecidable one.
+        // not a `return` of its own.
         if matches!(parts.get(2), Some(form::Value::List(inner)) if matches!(inner.first(), Some(form::Value::Str(tag)) if tag == "m")) {
             continue;
         }
@@ -222,19 +219,21 @@ fn returns_of(events: &str) -> Vec<Option<u32>> {
                 // not a second value that leaves the class open.
                 (Some(form::Value::Str(tag)), _) if tag == "m" => continue,
                 (Some(form::Value::Str(tag)), Some(form::Value::Num(call))) if tag == "c" => Some(*call),
-                // The Python augmenter appends a second return event whose value
-                // is the whole line's token blob (`["m", ...]`); the walk's own
-                // event already names the returned call, so this one says
-                // nothing about the value and must not read as a bare return.
-                (Some(form::Value::Str(tag)), _) if tag == "m" => continue,
                 _ => None,
             },
             _ => None,
         };
-        if value.is_some() {
-            call_lines.insert(line);
+        match at.get(&(*line as u32)).copied() {
+            None => {
+                at.insert(*line as u32, out.len());
+                out.push(value);
+            }
+            Some(index) => match (out[index], value) {
+                (Some(left), Some(right)) if left != right => out[index] = None,
+                (None, Some(right)) => out[index] = Some(right),
+                _ => {}
+            },
         }
-        out.push(value);
     }
     out
 }
