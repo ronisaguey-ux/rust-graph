@@ -274,19 +274,26 @@ impl<'a> Walker<'a> {
                             }
                             k += 1;
                         }
-                        if let Some((lw, lpos)) = last_any_id {
-                            let call_ln = byte_to_line(open_pos);
-                            let l_ln = byte_to_line(lpos);
-                            for ln32 in [call_ln, l_ln] {
-                                let target_syms = targets_for_line(ln32);
-                                for &si in &target_syms {
-                                    if si < n_syms && existing_calls[si].insert((lw.to_string(), ln32)) {
-                                        self.facts.symbols[si].calls.push(Call { path: lw.to_string(), line: ln32 });
+                        let colon_parts: Vec<(&str, usize)> = top_ids.iter().filter(|x| x.1).map(|x| (x.0, x.2)).collect();
+                        // A keyword message's last bare name is its last argument
+                        // (`atIndex:1` leaves nothing, but `insertObject:x atIndex:1`
+                        // leaves `x`), not a selector: the lexer reads an argument as
+                        // a value, never as a call. Only a selector-less message has
+                        // its name in that slot.
+                        if colon_parts.is_empty() {
+                            if let Some((lw, lpos)) = last_any_id {
+                                let call_ln = byte_to_line(open_pos);
+                                let l_ln = byte_to_line(lpos);
+                                for ln32 in [call_ln, l_ln] {
+                                    let target_syms = targets_for_line(ln32);
+                                    for &si in &target_syms {
+                                        if si < n_syms && existing_calls[si].insert((lw.to_string(), ln32)) {
+                                            self.facts.symbols[si].calls.push(Call { path: lw.to_string(), line: ln32 });
+                                        }
                                     }
                                 }
                             }
                         }
-                        let colon_parts: Vec<(&str, usize)> = top_ids.iter().filter(|x| x.1).map(|x| (x.0, x.2)).collect();
                         if !colon_parts.is_empty() {
                             let mut full_sel = String::new();
                             for (w, _) in &colon_parts {
@@ -421,7 +428,15 @@ impl<'a> Walker<'a> {
                     let mut kf = j;
                     while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
                     if kf < cb.len() && cb[kf] == b'(' {
-                        if !matches!(raw_id, "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof" | "typeof" | "synchronized" | "autoreleasepool") {
+                        // `void f(id obj)` declares `f`: the lexer reads a
+                        // definition, not a call to itself, so the declarator's
+                        // parens are not a call.
+                        let declares = self
+                            .facts
+                            .symbols
+                            .iter()
+                            .any(|s| s.kind == KIND_FUNCTION && s.name == raw_id && s.line == ln32);
+                        if !declares && !matches!(raw_id, "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof" | "typeof" | "synchronized" | "autoreleasepool") {
                             let mut cands: Vec<&str> = vec![raw_id];
                             if let Some((_, tail)) = raw_id.rsplit_once('.') {
                                 if !tail.is_empty() { cands.push(tail); }
@@ -551,6 +566,16 @@ impl<'a> Walker<'a> {
             }
             val_json.push_str("]]");
 
+            // A line the CST already read has its event: the lexer writes one
+            // event per statement, so a second one from this scanner would be
+            // a duplicate the lexer never has. The symbol's own declaration
+            // line and a bare closing brace carry no value at all.
+            let line_written = |sym: &Symbol, ln: u32| -> bool {
+                let r = format!("[\"r\",{ln},");
+                let x = format!("[\"x\",{ln},");
+                let a = format!("[\"a\",{ln},");
+                sym.events.contains(&r) || sym.events.contains(&x) || sym.events.contains(&a)
+            };
             // Assignment events (`=`), including comma-separated targets (`a, b = ...`) and next-line `=`
             let tb = tr.as_bytes();
             let mut emitted_a: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -567,6 +592,7 @@ impl<'a> Walker<'a> {
                 ev_a.push_str(&val_json);
                 ev_a.push_str(",0]");
                 for &tsi in &target_syms {
+                    if ln32 == self.facts.symbols[tsi].line || line_written(&self.facts.symbols[tsi], ln32) { continue; }
                     let sidx = safe_call_idx[tsi];
                     let ev_f = if sidx == 0 { ev_a.clone() } else { ev_a.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) };
                     extra_events[tsi].push(ev_f);
@@ -620,6 +646,7 @@ impl<'a> Walker<'a> {
             let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
             let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
             for &tsi in &target_syms {
+                if tr == "}" || ln32 == self.facts.symbols[tsi].line || line_written(&self.facts.symbols[tsi], ln32) { continue; }
                 let sidx = safe_call_idx[tsi];
                 if sidx == 0 {
                     extra_events[tsi].push(ev_r.clone());
