@@ -195,11 +195,22 @@ fn returns_of(events: &str) -> Vec<Option<u32>> {
     let Some(form::Value::List(items)) = form::parse(&format!("[{events}]")) else {
         return out;
     };
+    // Lines whose return the walk already wrote as a call. The Python
+    // augmenter appends a second `r` for every return line, holding the whole
+    // line as a merge (`["m",[0,["c",0,[]],["n","A"]]]`) instead of the one
+    // value the CST read. That merge is not a call on its own, so read as a
+    // value it turned every decidable return into an undecided one.
+    let mut call_lines: HashSet<u32> = HashSet::new();
     for item in &items {
         let form::Value::List(parts) = item else { continue };
         if !matches!(parts.first(), Some(form::Value::Str(tag)) if tag == "r") {
             continue;
         }
+        let line = match parts.get(1) {
+            Some(form::Value::Num(line)) => *line,
+            _ => continue,
+        };
+        let merged = matches!(parts.get(2), Some(form::Value::List(inner)) if matches!(inner.first(), Some(form::Value::Str(tag)) if tag == "m"));
         let value = match parts.get(2) {
             Some(form::Value::List(inner)) => match (inner.first(), inner.get(1)) {
                 // A mirror of the line's tokens repeats the same return; it is
@@ -210,6 +221,12 @@ fn returns_of(events: &str) -> Vec<Option<u32>> {
             },
             _ => None,
         };
+        if merged && call_lines.contains(&line) {
+            continue;
+        }
+        if value.is_some() {
+            call_lines.insert(line);
+        }
         out.push(value);
     }
     out
