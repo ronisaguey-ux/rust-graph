@@ -7274,15 +7274,49 @@ impl<'a> Parser<'a> {
     /// Read as a block, its members became statements and the lexer wrote three
     /// events on the continuation line that the CST never writes.
     fn conditional_type_head(&self, stmt: &[Token]) -> bool {
+        let mut depth = 0i32;
         let mut seen_typeof = false;
-        for at in 0..stmt.len() {
-            match self.word_at(stmt, at).as_deref() {
-                Some("typeof") => seen_typeof = true,
-                Some("extends") if seen_typeof => return true,
+        // Where the first `extends` was seen, and at what depth a `?` followed
+        // it. A conditional type's `? { … }` is a type branch, but a ternary
+        // whose condition merely mentions a generic constraint
+        // (`f<T extends U>(c) ? { … }`) must stay a value.
+        let mut extends_depth: Option<i32> = None;
+        let mut question_depth: Option<i32> = None;
+        for token in stmt {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" | b"{" | b"<" => depth += 1,
+                    b")" | b"]" | b"}" | b">" => depth -= 1,
+                    b">>" => depth -= 2,
+                    b">>>" => depth -= 3,
+                    b"?" if extends_depth.is_some() => question_depth = Some(depth),
+                    _ => {}
+                }
+                continue;
+            }
+            if token.kind != Kind::Ident {
+                continue;
+            }
+            match self.raw(token) {
+                b"typeof" => seen_typeof = true,
+                b"extends" => {
+                    if seen_typeof {
+                        return true;
+                    }
+                    extends_depth.get_or_insert(depth);
+                }
                 _ => {}
             }
         }
-        false
+        // `[Arg] extends [ReadonlyArray<Config<any>>] ? {`: the `?` ends a
+        // conditional type's head. `extends` at the statement's own depth (a
+        // type alias) or a `?` inside an open type-argument list (a return
+        // type written `): Config<`) is type syntax; `f<T extends U>(c) ?` is
+        // a ternary and is not.
+        match (extends_depth, question_depth) {
+            (Some(extends), Some(question)) => extends == 0 || question > 0,
+            _ => false,
+        }
     }
 
     /// Where a class member's type annotation starts, if it has one: the first

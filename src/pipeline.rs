@@ -3059,6 +3059,32 @@ fn is_type_continuation_line(tag: &str, src: &Lines<'_>, line: u32) -> bool {
     if text.starts_with("| ") || text.starts_with("& ") || text.starts_with("extends ") || text.starts_with("implements ") {
         return true;
     }
+    if matches!(tag, "TS" | "TSX") {
+        // A conditional type's branches carry words no statement has:
+        // `extends` is not an expression operator, and a mapped type's member
+        // is a bracket holding ` in ` and closed by `]:` or `] ?`. The head of
+        // each is a bracket, a modifier or a type name, so the punctuation rule
+        // above misses them.
+        if text.contains(" extends ") {
+            return true;
+        }
+        let rest = text
+            .strip_prefix("-readonly ")
+            .or_else(|| text.strip_prefix("+readonly "))
+            .or_else(|| text.strip_prefix("readonly "))
+            .unwrap_or(text);
+        // `[K in keyof Arg]: …` is a mapped-type member; a runtime array
+        // literal `[x in y]` is not followed by a colon or a question mark.
+        if rest.starts_with('[')
+            && rest.contains(" in ")
+            && rest.split_once(']').is_some_and(|(_, tail)| {
+                let tail = tail.trim_start();
+                tail.starts_with(':') || tail.starts_with('?')
+            })
+        {
+            return true;
+        }
+    }
     // A type wrapped over several lines continues with punctuation no statement
     // starts with: the arrow of a function-typed property (`) => Effect<…>`), the
     // close of a type argument list (`>`), a conditional's branch (`? infer _ :
