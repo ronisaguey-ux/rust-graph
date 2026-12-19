@@ -152,6 +152,21 @@ impl<'a> Walker<'a> {
                             }
                             if let Some(&si) = target_syms.last() {
                                 for cand in cands {
+                                    // The CST names a call as a path, never as a glued
+                                    // receiver: `A().run` is the constructor `A` and the
+                                    // method `.run` linked by the receiver slot.
+                                    if cand.contains('(') {
+                                        continue;
+                                    }
+                                    // A bare method is already the tail of a path the
+                                    // walk recorded (`.run`, `x.run`): the line scan
+                                    // fills gaps, it does not add a second spelling.
+                                    let covered = existing_calls[si]
+                                        .iter()
+                                        .any(|(path, line)| *line == ln32 && path.ends_with(&format!(".{cand}")));
+                                    if covered {
+                                        continue;
+                                    }
                                     if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
                                         self.facts.symbols[si].calls.push(Call { path: cand, line: ln32 });
                                     }
