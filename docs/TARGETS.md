@@ -11,8 +11,8 @@ file percentage and nothing like the same to a reader.
 |---|---|---|
 | **LOC-weighted fallback per language** | **≤ 2%** | the real measure of how much code a CST reader cannot record |
 | file-weighted fallback per language | ≤ 5% | kept as a floor, not the goal — it flatters an empty file |
-| corpus-wide LOC lost | ≤ 0.5% | stops a few huge languages hiding behind the small ones |
-| largest single FRCE class | ≤ 20% of remaining losses | keeps the work targeted instead of sprawling |
+| corpus-wide LOC lost | ≤ 1% | stops a few huge languages hiding behind the small ones (owner loosened from 0.5%, 2026-12-19) |
+| largest single FRCE class | ≤ 30% of remaining losses | keeps the work targeted instead of sprawling (owner loosened from 20%, 2026-12-19) |
 | FRCE unclassified | < 3% | a fallback whose reason nobody can name is not a lead |
 
 Every attempt reports both weightings, on both corpora (normal + 700+ LOC), before
