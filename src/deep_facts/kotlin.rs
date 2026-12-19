@@ -405,8 +405,11 @@ impl<'a> Walker<'a> {
                 }
 
                 // K4. Kotlin trailing-lambda/DSL block expressions (`buildPacket {`, `onMessage {`, `when (x) {`).
+                // A line that opens with `}` closes a block and continues the
+                // expression above it (`} builder {` after a lambda): it starts
+                // no statement, and the lexer files no value for it.
                 let opens_with_unary = matches!(trimmed.first(), Some(b'-' | b'+' | b'!'));
-                if trimmed.contains(&b'{') && enum_depth == 0 && !(prev_continues && opens_with_unary) && !trimmed.starts_with(b"class ") && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"interface ") && !trimmed.starts_with(b"object ") {
+                if trimmed.contains(&b'{') && !trimmed.starts_with(b"}") && enum_depth == 0 && !(prev_continues && opens_with_unary) && !trimmed.starts_with(b"class ") && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"interface ") && !trimmed.starts_with(b"object ") {
                     let mut parts: Vec<String> = Vec::new();
                     let mut rk = 0usize;
                     let mut instr = false;
