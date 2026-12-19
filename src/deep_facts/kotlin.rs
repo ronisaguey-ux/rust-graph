@@ -143,7 +143,12 @@ impl<'a> Walker<'a> {
                     .unwrap_or(0);
 
                 // K1. Kotlin expression-line call scanning (dotted, unqualified, generic `<T>(...)`, inside lambdas/branches).
-                if trimmed.contains(&b'(') && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"class ")
+                // A file annotation is layout to the one-pass reader: a line
+                // that is only `@file:...` states no value and files no call.
+                // With an `=` inside, the annotation is not alone and the lexer
+                // does read the calls in it, so those lines keep scanning.
+                let file_annotation = trimmed.starts_with(b"@file:") && !trimmed.contains(&b'=');
+                if trimmed.contains(&b'(') && !file_annotation && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"class ")
                     && !trimmed.starts_with(b"interface ") && !trimmed.starts_with(b"object ")
                 {
                     let mut rk = 0usize;
@@ -1657,15 +1662,23 @@ impl<'a> Walker<'a> {
                             let mut st = end;
                             while st > 0 && (b[st - 1].is_ascii_alphanumeric() || b[st - 1] == b'_') { st -= 1; }
                             let ident = &code[st..end];
+                            // The whole dotted chain, not just the last two
+                            // segments: `layout.buildDirectory.file(x)` is
+                            // one call named in full by the one-pass reader,
+                            // and stopping at `buildDirectory.file` filed a
+                            // second call the lexer never has.
                             if !ident.is_empty() && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.as_bytes()[0] == b'_') && !is_kw(ident) && !is_infix_op(code, st) {
                                 let mut full_path = ident.to_string();
-                                if st >= 2 && b[st - 1] == b'.' {
-                                    let mut rst = st - 1;
+                                let mut seg = st;
+                                while seg >= 2 && b[seg - 1] == b'.' {
+                                    let mut rst = seg - 1;
                                     while rst > 0 && (b[rst - 1].is_ascii_alphanumeric() || b[rst - 1] == b'_') { rst -= 1; }
-                                    let recv = &code[rst..st - 1];
-                                    if !recv.is_empty() && (recv.as_bytes()[0].is_ascii_alphabetic() || recv.as_bytes()[0] == b'_') && !is_kw(recv) {
-                                        full_path = format!("{recv}.{ident}");
+                                    let recv = &code[rst..seg - 1];
+                                    if recv.is_empty() || !(recv.as_bytes()[0].is_ascii_alphabetic() || recv.as_bytes()[0] == b'_') || is_kw(recv) {
+                                        break;
                                     }
+                                    full_path = format!("{recv}.{full_path}");
+                                    seg = rst;
                                 }
                                 let prev_word = code[..st].trim_end();
                                 if !prev_word.ends_with("fun") && !prev_word.ends_with("class") && !prev_word.ends_with("constructor") {
@@ -1775,6 +1788,18 @@ impl<'a> Walker<'a> {
             let mut prefix = evs.join(",");
             if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
             sym.events = prefix;
+        }
+        // The slot is a placeholder for events that name the call above it. A
+        // file whose only call sits inside a function leaves the file symbol
+        // with no such event, and the one-pass reader has no row for it.
+        for sym in &mut self.facts.symbols {
+            let Some(slot) = sym.calls.iter().rposition(|c| c.path == "<slot>") else { continue };
+            // Every call after the slot was appended by the scans above and has
+            // no event of its own, so dropping an unreferenced slot shifts no
+            // index an event still names.
+            if !sym.events.contains(&format!("[\"c\",{slot},")) {
+                sym.calls.remove(slot);
+            }
         }
     }
 
