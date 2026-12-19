@@ -30,7 +30,7 @@ impl<'a> Walker<'a> {
         for child in self.children(id) {
             if matches!(
                 self.kind(child),
-                "class_body" | "enum_body" | "interface_body" | "annotation_type_body" | "record_body" | "constructor_body" | "type_body"
+                "class_body" | "enum_body" | "enum_class_body" | "interface_body" | "annotation_type_body" | "record_body" | "constructor_body" | "type_body"
                     // A C# property's body is statements of its own.
                     | "property_body" | "property_tail"
             ) {
