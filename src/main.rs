@@ -75,6 +75,8 @@ fn main() -> ExitCode {
         }
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
+            #[cfg(all(feature = "deep", feature = "parser"))]
+            println!("{USAGE_DEEP}");
             Ok(())
         }
         _ => Err(USAGE.to_string()),
