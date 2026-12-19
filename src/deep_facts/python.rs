@@ -158,16 +158,15 @@ impl<'a> Walker<'a> {
                                     if cand.contains('(') {
                                         continue;
                                     }
-                                    // A bare method is already the tail of a path the
-                                    // walk recorded (`.run`, `x.run`): the line scan
-                                    // fills gaps, it does not add a second spelling.
+                                    // The CST names a method call `.run` and a call on a
+                                    // variable `made.run`; the flat scan only sees the
+                                    // last segment. Adding `run` beside either would be a
+                                    // second call the source never wrote, and it resolves
+                                    // on its own to a method of some class.
                                     let covered = existing_calls[si]
                                         .iter()
-                                        .any(|(path, line)| *line == ln32 && path.ends_with(&format!(".{cand}")));
-                                    if covered {
-                                        continue;
-                                    }
-                                    if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
+                                        .any(|(path, line)| *line == ln32 && (path == &cand || path.ends_with(&format!(".{cand}"))));
+                                    if si < n_syms && !covered && existing_calls[si].insert((cand.clone(), ln32)) {
                                         self.facts.symbols[si].calls.push(Call { path: cand, line: ln32 });
                                     }
                                 }
@@ -375,7 +374,15 @@ impl<'a> Walker<'a> {
             }
             if code.starts_with("return ") || code == "return" || code.starts_with("yield ") || code.contains(" return ") {
                 let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
+                let head = format!(r#"["r",{ln32},"#);
                 for &tsi in &target_syms {
+                    // The CST already wrote this return as a call; the flat
+                    // one is a merge of tokens, and `returns_of` reads every
+                    // top-level return, so a second one that is not a call
+                    // makes a decided return undecided.
+                    if self.facts.symbols[tsi].events.contains(&head) || extra_events[tsi].iter().any(|ev| ev.starts_with(&head)) {
+                        continue;
+                    }
                     let sidx = safe_call_idx[tsi];
                     if sidx == 0 {
                         extra_events[tsi].push(ev_r.clone());
