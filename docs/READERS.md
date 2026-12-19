@@ -11,7 +11,7 @@ test claims is listed here, and every listed construct is claimed by a test.
 
 ## JavaScript — `tests/js_coverage.rs`
 
-Covered (42):
+Covered (44):
 
 - private field holding a function keeps its marker
 - require in a comparison is not an import
@@ -55,6 +55,8 @@ Covered (42):
 - c-style for with an inline body
 - computed method key in a class body
 - labelled statement
+- jQuery $this is a name, not this
+- a multi-line var list is one statement
 
 Known gaps (1):
 
@@ -90,11 +92,9 @@ Covered (25):
 - an arrow with a function-typed parameter keeps its annotated return type whole
 - a generic method signature whose type parameter list wraps in a union
 
-Known gaps (3):
+Known gaps (1):
 
-- a member signature whose line is opened by another group: has(o: any) in a union type
-- a generic method signature whose type argument calls import(): setState<K extends keyof import(…).S>
-- an annotated arrow whose annotation is a function type: the name is before the colon
+- a generic call in a multi-line chain: sql<number>`count(*)::int`
 
 Rows the guard excuses by reading its line (3):
 
@@ -126,6 +126,7 @@ Covered (16):
 Known gaps (1):
 
 - with: several items, continued, parenthesised and partly unbound
+
 ## Rust — `tests/rust_coverage.rs`
 
 Covered (44):
