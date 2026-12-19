@@ -102,18 +102,17 @@ const COVERAGE: &[(&str, &str, Lang, &str)] = &[
         Lang::Cpp,
         "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\nint api_version(void);\nint api_open(const char *path);\n\n#ifdef __cplusplus\n}\n#endif\n",
     ),
-];
-
-/// Shapes that still disagree, with the exact disagreement. A row here must
-/// still lose: closing one without moving it up fails the suite.
-const KNOWN_GAPS: &[(&str, &str, Lang, &str, &str)] = &[
     (
         "a method header read as a call by the lexer",
         "cpp",
         Lang::Cpp,
         "#ifndef ENGINE_H\n#define ENGINE_H\n\nclass Engine {\npublic:\n    int size_;\n#ifdef DEBUG\n    int trace_;\n#endif\n    int size() const {\n        return size_;\n    }\n};\n\n#endif\n",
-        "`int size() const {` is the definition of Engine::size; the lexer also files a call to `size` on line 10, and the CST records the method symbol only (call size line 10)",
     ),
+];
+
+/// Shapes that still disagree, with the exact disagreement. A row here must
+/// still lose: closing one without moving it up fails the suite.
+const KNOWN_GAPS: &[(&str, &str, Lang, &str, &str)] = &[
 ];
 
 #[test]
