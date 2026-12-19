@@ -74,10 +74,32 @@ impl<'a> Walker<'a> {
         let mut li = 0usize;
         let mut lno = 1u32;
         let mut in_block_comment = 0usize;
+        // Enum entries are block openers, not DSL calls: `A { override fun … }`
+        // in an enum body is a constant, and K4 below would file it as the call
+        // `A`. Track the enum body's brace depth so its entries stay with the
+        // CST walk, which knows what they are.
+        let mut enum_depth: i32 = 0;
+        let mut prev_code: Vec<u8> = Vec::new();
         while li < n {
             let line_start = li;
             while li < n && src[li] != b'\n' { li += 1; }
             let raw = &src[line_start..li];
+            let prev_finished = prev_code.ends_with(b")") || prev_code.ends_with(b"}");
+            {
+                let t = raw.trim_ascii_end();
+                if !t.is_empty() {
+                    prev_code = t.to_vec();
+                }
+            }
+            {
+                let line_trimmed = String::from_utf8_lossy(raw);
+                let line_trimmed = line_trimmed.trim();
+                if enum_depth > 0 || line_trimmed.starts_with("enum class ") {
+                    let opens = line_trimmed.bytes().filter(|&b| b == b'{').count() as i32;
+                    let closes = line_trimmed.bytes().filter(|&b| b == b'}').count() as i32;
+                    enum_depth = (enum_depth + opens - closes).max(0);
+                }
+            }
             let line_starts_in_comment = in_block_comment > 0;
             let mut code_end = raw.len();
             let mut k = 0usize;
@@ -375,7 +397,7 @@ impl<'a> Walker<'a> {
                 }
 
                 // K4. Kotlin trailing-lambda/DSL block expressions (`buildPacket {`, `onMessage {`, `when (x) {`).
-                if trimmed.contains(&b'{') && !trimmed.starts_with(b"class ") && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"interface ") && !trimmed.starts_with(b"object ") {
+                if trimmed.contains(&b'{') && enum_depth == 0 && !trimmed.starts_with(b"class ") && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"interface ") && !trimmed.starts_with(b"object ") {
                     let mut parts: Vec<String> = Vec::new();
                     let mut rk = 0usize;
                     let mut instr = false;
@@ -540,16 +562,23 @@ impl<'a> Walker<'a> {
                 // K9. Kotlin `import a.b.Item [as Alias]` & wildcard `import a.b.*`.
                 if trimmed.starts_with(b"import ") {
                     let rest = String::from_utf8_lossy(&trimmed[7..]).trim().trim_end_matches(';').to_string();
+                    // The CST walk already files every import_header it reads;
+                    // this line scan is only for the ones it missed. Pushing a
+                    // second record for the same directive gave the guard two
+                    // imports where the lexer has one (`java.lang.annotation`
+                    // plus `Inherited` beside `java.lang.annotation.Inherited`).
+                    let full = rest.split(" as ").next().unwrap_or("").trim().trim_end_matches(".*").trim();
+                    let dup = !full.is_empty() && self.facts.imports.iter().any(|im| im.module == full);
                     if let Some(mod_p) = rest.strip_suffix(".*") {
                         let module = mod_p.trim().to_string();
-                        if !module.is_empty() && !self.facts.imports.iter().any(|im| im.module == module && im.name.is_empty()) {
+                        if !dup && !module.is_empty() && !self.facts.imports.iter().any(|im| im.module == module && im.name.is_empty()) {
                             self.facts.imports.push(Import { line: lno, module, name: String::new(), alias: String::new(), kind: IMPORT_MODULE, ..Import::default() });
                         }
                     } else {
                         let (path_s, alias_s) = rest.split_once(" as ").map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).unwrap_or((rest, String::new()));
                         if let Some((mod_p, item_p)) = path_s.rsplit_once('.') {
                             let al = if alias_s.is_empty() { item_p.to_string() } else { alias_s };
-                            if !item_p.is_empty() && !self.facts.imports.iter().any(|im| im.module == mod_p && im.name == item_p) {
+                            if !dup && !item_p.is_empty() && !self.facts.imports.iter().any(|im| im.module == mod_p && im.name == item_p) {
                                 self.facts.imports.push(Import { line: lno, module: mod_p.to_string(), name: item_p.to_string(), alias: al, kind: IMPORT_MODULE, ..Import::default() });
                             }
                         }
@@ -931,7 +960,11 @@ impl<'a> Walker<'a> {
                 }
 
                 // K20. Kotlin continuation method chain `.method(...)` lines.
-                if trimmed.starts_with(b".") && trimmed.contains(&b'(') {
+                // A chain line that follows a finished expression (`?.trim()`
+                // then `.lowercase()`) continues a value the line above already
+                // stated: the one-pass reader writes no event for it, so neither
+                // does this scan.
+                if !prev_finished && trimmed.starts_with(b".") && trimmed.contains(&b'(') {
                     let mut parts: Vec<String> = Vec::new();
                     let mut rk = 0usize;
                     let mut instr = false;
