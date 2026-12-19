@@ -176,6 +176,9 @@ impl<'a> Walker<'a> {
                 let file_annotation = trimmed.starts_with(b"@file:") && !trimmed.contains(&b'=');
                 if trimmed.contains(&b'(') && !file_annotation && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"class ")
                     && !trimmed.starts_with(b"interface ") && !trimmed.starts_with(b"object ")
+                    // `@file:JvmName("X")` is an annotation, not a call: the
+                    // CST reads it as one and the lexer files no call for it.
+                    && !trimmed.starts_with(b"@")
                 {
                     let mut rk = 0usize;
                     let mut instr = false;
@@ -1441,9 +1444,11 @@ impl<'a> Walker<'a> {
         let n_syms = self.facts.symbols.len();
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
-        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
-            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
+        // The index only names a call in an event; a symbol with no call needs
+        // no placeholder in its call list, where the one-pass reader never has
+        // one and the call-set comparison would see it as an invented call.
+        let safe_idx: Vec<usize> = self.facts.symbols.iter().map(|sym| {
+            sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')).unwrap_or(0)
         }).collect();
 
         let is_kw = |w: &str| -> bool {
@@ -1661,7 +1666,7 @@ impl<'a> Walker<'a> {
             let s0 = safe_idx[top_si];
 
             // 1. Scan call expressions `ident(` and `recv.method(` outside string literals
-            if code.contains('(') && !code.starts_with("fun ") && !code.starts_with("private fun ")
+            if code.contains('(') && !code.starts_with('@') && !code.starts_with("fun ") && !code.starts_with("private fun ")
                 && !code.starts_with("public fun ") && !code.starts_with("internal fun ")
                 && !code.starts_with("override fun ") && !code.starts_with("suspend fun ")
                 && !code.starts_with("class ") && !code.starts_with("data class ")
@@ -1708,10 +1713,16 @@ impl<'a> Walker<'a> {
                                 }
                                 let prev_word = code[..st].trim_end();
                                 if !prev_word.ends_with("fun") && !prev_word.ends_with("class") && !prev_word.ends_with("constructor") {
-                                    if existing_calls[enc_si].insert((full_path.clone(), ln32)) {
+                                    // `a.b.c(` already filed as the whole chain is not also
+                                    // the shorter `b.c(`: the receiver scan here stops at
+                                    // one dot, so the suffix is the same call.
+                                    let shadowed = |calls: &std::collections::HashSet<(String, u32)>| {
+                                        calls.iter().any(|(p, l)| *l == ln32 && p.len() > full_path.len() && p.ends_with(&format!(".{full_path}")))
+                                    };
+                                    if !shadowed(&existing_calls[enc_si]) && existing_calls[enc_si].insert((full_path.clone(), ln32)) {
                                         extra_calls.push((enc_si, full_path.clone(), ln32));
                                     }
-                                    if enc_si != top_si && existing_calls[top_si].insert((full_path.clone(), ln32)) {
+                                    if enc_si != top_si && !shadowed(&existing_calls[top_si]) && existing_calls[top_si].insert((full_path.clone(), ln32)) {
                                         extra_calls.push((top_si, full_path, ln32));
                                     }
                                 }
