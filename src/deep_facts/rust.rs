@@ -2555,7 +2555,7 @@ impl<'a> Walker<'a> {
                     while m0 > 0 && (trimmed[m0 - 1].is_ascii_alphanumeric() || trimmed[m0 - 1] == b'_') { m0 -= 1; }
                     if bang > m0 {
                         let mname = String::from_utf8_lossy(&trimmed[m0..bang]).to_string();
-                        if !matches!(mname.as_str(), "println" | "eprintln" | "vec" | "panic" | "unreachable" | "todo" | "unimplemented") {
+                        if !matches!(mname.as_str(), "println" | "eprintln" | "vec" | "max" | "assert_eq" | "dbg" | "panic" | "unreachable" | "todo" | "unimplemented") {
                             let abs_open = line_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + bang + 1;
                             let scan_lim = (abs_open + 600).min(n);
                             let mut rk = abs_open + 1;
@@ -4837,7 +4837,9 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                // The assertion macro's own name is not a callee: the record
+                                // keeps it as a name and its arguments as the call's tree.
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !matches!(full.as_str(), "assert" | "assert_eq" | "assert_ne") {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
