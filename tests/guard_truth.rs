@@ -754,3 +754,66 @@ fn a_c_declaration_list_binds_only_the_declarator_it_initialises() {
     let second = events(&lexer, "");
     assert!(second.contains(r#"["a",3,["pS0"],"#), "the assignment keeps the declarator's line: {second}");
 }
+
+/// A conditional type written across several lines of a return type: the
+/// mapped-type members (`-readonly [K in keyof Arg]: …`) and the tuple
+/// branches (`[Arg] extends […] ? …`) are type syntax, not statements. The
+/// one-pass lexer reads each as a tuple value and writes an `x` event; the CST
+/// records nothing, because a type states no runtime fact. Only the head of
+/// each continuation is punctuation the existing rule knows, so every line
+/// beginning with a bracket, a mapped-type modifier or a lone `}` was a
+/// fallback.
+#[test]
+fn conditional_type_expression_members_are_not_statements() {
+    let source = "export function all<const Arg extends Iterable<Config<any>> | Record<string, Config<any>>>(
+  arg: Arg
+): Config<
+  [Arg] extends [ReadonlyArray<Config<any>>] ? {
+      -readonly [K in keyof Arg]: [Arg[K]] extends [Config<infer A>] ? A : never
+    }
+    : [Arg] extends [Iterable<Config<infer A>>] ? Array<A>
+    : [Arg] extends [Record<string, Config<any>>] ? {
+        -readonly [K in keyof Arg]: [Arg[K]] extends [Config<infer A>] ? A : never
+      }
+    : never
+> {
+  const configs: Array<Config<any>> | Record<string, Config<any>> = Array.isArray(arg)
+    ? arg
+    : Symbol.iterator in arg
+    ? [...arg as any]
+    : arg
+  return configs;
+}
+";
+    let language = langs::by_content("ts", source.as_bytes()).expect("a TypeScript row");
+    let lexer = parser::parse(source.as_bytes(), language);
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::TypeScript).expect("a deep parse");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::TypeScript);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "a type expression is not a statement: {} {}", verdict.why().unwrap_or(""), verdict.detail());
+}
+
+/// The control for the rule above: a plain call line is still a call. The
+/// type-continuation test must match type syntax only, never an ordinary
+/// statement that happens to start with a bracket or contain ` in `.
+#[test]
+fn a_plain_call_line_is_still_a_call() {
+    let source = "function f(items: any, arg: any) {
+  const [first, second] = items;
+  for (const key in arg) {
+    use(key);
+  }
+  return compute(first, second);
+}
+";
+    let language = langs::by_content("ts", source.as_bytes()).expect("a TypeScript row");
+    let lexer = parser::parse(source.as_bytes(), language);
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::TypeScript).expect("a deep parse");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::TypeScript);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "a runtime line is not a type: {} {}", verdict.why().unwrap_or(""), verdict.detail());
+    assert!(calls(&lexer).iter().any(|path| path == "compute"), "the call is recorded: {:?}", calls(&lexer));
+    assert!(calls(&deep).iter().any(|path| path == "compute"), "the CST records the call: {:?}", calls(&deep));
+}
+
+
