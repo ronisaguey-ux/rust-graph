@@ -3006,11 +3006,22 @@ impl<'a> Walker<'a> {
                 }
 
                 // 3a12. Struct literal expressions with turbofish or numeric fields (`Type::<T> { field }`, `Type { 0: expr }`).
+                // The condition is only those two shapes: an ordinary
+                // `Type { field: value }` is already one event from the CST,
+                // and writing it again here doubled it.
+                let struct_recovery = trimmed.windows(3).any(|w| w == b"::<")
+                    || trimmed.iter().position(|&b| b == b'{').is_some_and(|lb| {
+                        trimmed[lb + 1..].split(|&b| b == b',').any(|field| {
+                            let mut field = field.iter().skip_while(|b| b.is_ascii_whitespace());
+                            field.next().is_some_and(|b| b.is_ascii_digit()) && field.any(|&b| b == b':')
+                        })
+                    });
                 if !trimmed.starts_with(b"let ") && !trimmed.starts_with(b"struct ") && !trimmed.starts_with(b"pub ")
                     && !trimmed.starts_with(b"enum ") && !trimmed.starts_with(b"impl ") && !trimmed.starts_with(b"fn ")
                     && !trimmed.starts_with(b"trait ") && !trimmed.starts_with(b"mod ")
                     && trimmed.contains(&b'{') && trimmed.contains(&b'}')
                     && trimmed.first().map(|b| b.is_ascii_uppercase()).unwrap_or(false)
+                    && struct_recovery
                 {
                     if let (Some(lb), Some(rb)) = (trimmed.iter().position(|&b| b == b'{'), trimmed.iter().rposition(|&b| b == b'}')) {
                         if rb > lb {
