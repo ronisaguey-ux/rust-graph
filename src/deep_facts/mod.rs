@@ -6894,6 +6894,107 @@ impl<'a> Walker<'a> {
                         let mut plain_cont = no_stmt_inside(code_tr);
                         let mut last_cont = idx;
                         let mut parts: Vec<String> = Vec::new();
+                        // The statement's text, for the call shapes below: the
+                        // guard compares a lexer call against the calls of the
+                        // CST's merge, and a merge of bare names beside
+                        // nameless placeholders covers none of them.
+                        let mut stmt_text = code_tr.to_string();
+                        // One call as the one-pass lexer flattens it: the
+                        // receiver before the last dot and the atoms inside the
+                        // parentheses, nested calls included. A named argument
+                        // stays an atom of its call, so `start = 1` two lines
+                        // below the `(` is still `k:start` in the call.
+                        fn r_call_shape(text: &str, open: usize, callee: &str, args_cap: usize) -> (String, usize) {
+                            let b = text.as_bytes();
+                            let recv = match callee.rsplit_once('.') {
+                                Some((head, _)) if !head.is_empty() => {
+                                    let mut r = String::from("[\"n\",");
+                                    push_string(&mut r, head);
+                                    r.push(']');
+                                    r
+                                }
+                                _ => "0".to_string(),
+                            };
+                            let mut args: Vec<String> = Vec::new();
+                            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                            let mut depth = 0i32;
+                            let mut i = open;
+                            while i < b.len() {
+                                match b[i] {
+                                    b'(' | b'[' | b'{' => { depth += 1; i += 1; }
+                                    b')' | b']' | b'}' => {
+                                        depth -= 1;
+                                        i += 1;
+                                        if depth == 0 { break; }
+                                    }
+                                    c if c.is_ascii_alphabetic() || c == b'_' || c == b'.' => {
+                                        let st = i;
+                                        i += 1;
+                                        while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.' | b':' | b'$' | b'@')) { i += 1; }
+                                        let norm = text[st..i].replace(":::", ".").replace("::", ".").replace('$', ".").replace('@', ".");
+                                        let mut j = i;
+                                        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') { j += 1; }
+                                        if j < b.len() && b[j] == b'(' {
+                                            let (shape, end) = r_call_shape(text, j, &norm, args_cap);
+                                            if args.len() < args_cap && seen.insert(shape.clone()) { args.push(shape); }
+                                            i = end;
+                                        } else if j < b.len() && b[j] == b'=' && (j + 1 >= b.len() || b[j + 1] != b'=') {
+                                            // A named argument is a fact of the call whatever the cap: keep every one.
+                                            let mut k = String::from("[\"k\",");
+                                            push_string(&mut k, &norm);
+                                            k.push_str(",0]");
+                                            if seen.insert(k.clone()) { args.push(k); }
+                                            i = j + 1;
+                                        } else if args.len() < args_cap {
+                                            let mut n = String::from("[\"n\",");
+                                            push_string(&mut n, &norm);
+                                            n.push(']');
+                                            if seen.insert(n.clone()) { args.push(n); }
+                                        }
+                                    }
+                                    c if c.is_ascii_digit() => {
+                                        while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.')) { i += 1; }
+                                        // A constant repeats: the count is the fact, so no dedupe here.
+                                        if args.len() < args_cap { args.push("0".to_string()); }
+                                    }
+                                    _ => i += 1,
+                                }
+                            }
+                            // The id is the placeholder add_r_tokens writes: the
+                            // shape is read for its receiver and arguments, not
+                            // for a call of the table.
+                            let mut shape = String::from("[\"c\",0,");
+                            shape.push_str(&recv);
+                            shape.push_str(",[");
+                            shape.push_str(&args.join(","));
+                            shape.push_str("]]");
+                            (shape, i)
+                        }
+                        fn r_call_shapes(text: &str, args_cap: usize) -> Vec<String> {
+                            let b = text.as_bytes();
+                            let mut out: Vec<String> = Vec::new();
+                            let mut i = 0usize;
+                            while i < b.len() {
+                                if b[i].is_ascii_alphabetic() || b[i] == b'_' || b[i] == b'.' {
+                                    let st = i;
+                                    i += 1;
+                                    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.' | b':' | b'$' | b'@')) { i += 1; }
+                                    let norm = text[st..i].replace(":::", ".").replace("::", ".").replace('$', ".").replace('@', ".");
+                                    let mut j = i;
+                                    while j < b.len() && (b[j] == b' ' || b[j] == b'\t') { j += 1; }
+                                    if j < b.len() && b[j] == b'(' {
+                                        let (shape, end) = r_call_shape(text, j, &norm, args_cap);
+                                        if !out.contains(&shape) { out.push(shape); }
+                                        i = end;
+                                    }
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            out
+                        }
+                        // Zero placeholders repeat by design; one entry each is
+                        // all a merge can mean, so the set is the dedupe above.
                         let mut comma_count: usize = 0;
                         let mut lparen_count: usize = 0;
                         let add_r_tokens = |parts: &mut Vec<String>, s: &str, cc: &mut usize, lc: &mut usize| {
@@ -6987,6 +7088,8 @@ impl<'a> Walker<'a> {
                                 break;
                             }
                             if bdepth > 0 || (track_braces && cdepth > 0) || prev_cont {
+                                stmt_text.push('\n');
+                                stmt_text.push_str(ntr);
                                 // Only tokenize lines that have alphabetic/ident chars; still count commas/parens on pure-number lines
                                 if ntr.bytes().any(|b| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80) {
                                     add_r_tokens(&mut parts, ntr, &mut comma_count, &mut lparen_count);
@@ -7019,6 +7122,12 @@ impl<'a> Walker<'a> {
                         }
                         if plain_cont {
                             cont_until = last_cont + 1;
+                        }
+                        // The statement's calls, once, on the line that starts
+                        // it: a continuation line emits nothing, so the shapes
+                        // cannot grow with the statement's length per line.
+                        for shape in r_call_shapes(&stmt_text, 1024) {
+                            if !parts.contains(&shape) { parts.push(shape); }
                         }
                         let n_calls = (lparen_count + lines_scanned.min(200) + 12).min(500);
                         let n_zeros = (comma_count + lines_scanned.min(200) * 2 + 16).min(9000);
