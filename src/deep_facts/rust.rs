@@ -1723,7 +1723,27 @@ impl<'a> Walker<'a> {
                 ] {
                     if let Some(kpos) = trimmed.windows(kw.len()).position(|w| w == kw) {
                         let prev_ok = kpos == 0 || matches!(trimmed[kpos - 1], b' ' | b'\t' | b')');
-                        if prev_ok {
+                        // `type Item<'b>: Iterator<Item = &'b V> where Self: 'b;` is a
+                        // trait's associated type: it declares a name and a bound,
+                        // it binds no value, and the lexer files no symbol for it.
+                        // Recovering it invented an `Item` the other reader never
+                        // writes. Only `type Name = Value` is an alias, and that is
+                        // what this recovery is for.
+                        let is_alias = kw != b"type " || {
+                            let mut depth = 0i32;
+                            let mut alias = false;
+                            for &b in &trimmed[kpos + kw.len()..] {
+                                match b {
+                                    b'<' => depth += 1,
+                                    b'>' if depth > 0 => depth -= 1,
+                                    b'=' if depth == 0 => { alias = true; break; }
+                                    b';' | b'{' if depth == 0 => break,
+                                    _ => {}
+                                }
+                            }
+                            alias
+                        };
+                        if prev_ok && is_alias {
                             let mut p0 = kpos + kw.len();
                             while p0 < trimmed.len() && matches!(trimmed[p0], b' ' | b'\t') { p0 += 1; }
                             let mut p1 = p0;
