@@ -439,7 +439,19 @@ impl<'a> Parser<'a> {
     /// continuation of a multi-line expression, never the start of a statement.
     fn next_starts_with_ternary(&self, end: usize) -> bool {
         let Some(at) = self.next_line_start(end) else { return false };
-        matches!(self.src.get(at), Some(b'?') | Some(b':') | Some(b'>'))
+        // `in` and `instanceof` are binary operators: a line that starts with
+        // one continues the expression above. `index` is a name, not the
+        // operator, so the word has to end at the boundary.
+        let word = |w: &[u8]| {
+            self.src.get(at..at + w.len()) == Some(w)
+                && self.src.get(at + w.len()).is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_' && *c != b'$')
+        };
+        if word(b"in") || word(b"instanceof") {
+            return true;
+        }
+        // A comma opens the next element of a multi-line list or the next
+        // operand of the comma operator; no JS statement begins with one.
+        matches!(self.src.get(at), Some(b'?') | Some(b':') | Some(b'>') | Some(b','))
             || matches!(
                 self.src.get(at..at + 2),
                 Some(
