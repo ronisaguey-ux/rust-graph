@@ -4458,7 +4458,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4498,7 +4498,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4538,7 +4538,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4578,7 +4578,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4618,26 +4618,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                // `|Helper(external)|`: a closure's parameter list is a
-                                // pattern, not a call. The raw scan sees the tuple pattern
-                                // as `Helper(` and would file a call the CST never writes.
-                                let closure_parameter = match trimmed[..r0].iter().rposition(|&b| b == b'|') {
-                                    Some(open) => {
-                                        let before = String::from_utf8_lossy(&trimmed[..open]);
-                                        let before = before.trim_end();
-                                        let starts_list = before.is_empty()
-                                            || before.chars().next_back().is_some_and(|ch| matches!(ch, '(' | '[' | '{' | ',' | '=' | '&' | '>'))
-                                            || before.ends_with("move")
-                                            || before.ends_with("async")
-                                            || before.ends_with("return");
-                                        let words = trimmed[open + 1..r0]
-                                            .iter()
-                                            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b',' | b'&' | b' ' | b'\t'));
-                                        starts_list && words && trimmed[rk..].contains(&b'|')
-                                    }
-                                    None => false,
-                                };
-                                if !closure_parameter && rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4677,7 +4658,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4717,7 +4698,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4757,7 +4738,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4797,7 +4778,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4837,7 +4818,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4877,7 +4858,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4919,7 +4900,7 @@ impl<'a> Walker<'a> {
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
                                 // The assertion macro's own name is not a callee: the record
                                 // keeps it as a name and its arguments as the call's tree.
-                                if rk < trimmed.len() && trimmed[rk] == b'(' && !matches!(full.as_str(), "assert" | "assert_eq" | "assert_ne") {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !matches!(full.as_str(), "assert" | "assert_eq" | "assert_ne") && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4959,7 +4940,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -4999,7 +4980,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -5039,7 +5020,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -5079,7 +5060,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -5119,7 +5100,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -5159,7 +5140,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -5199,7 +5180,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -5239,7 +5220,7 @@ impl<'a> Walker<'a> {
                             }
                             let full = String::from_utf8_lossy(&trimmed[r0..rk]).replace("::", ".").trim_matches('.').to_string();
                             if !full.is_empty() && !matches!(full.as_str(), "let" | "mut" | "ref" | "as" | "unsafe" | "true" | "false" | "const" | "async" | "await" | "move" | "pub" | "crate") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
+                                if rk < trimmed.len() && trimmed[rk] == b'(' && !closure_parameter_name(trimmed, r0) {
                                     let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
                                     if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                         let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
@@ -5841,4 +5822,29 @@ impl<'a> Walker<'a> {
             }
         }
     }
+}
+
+/// Whether the name at `at` in `line` is a closure's parameter pattern,
+/// `|Helper(external)|`: the pipe before it opens a parameter list when it
+/// follows an opener rather than a value (`a | b(x)` is bit-or).
+fn closure_parameter_name(line: &[u8], at: usize) -> bool {
+    let before = &line[..at];
+    let mut i = before.len();
+    while i > 0 && before[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || before[i - 1] != b'|' {
+        return false;
+    }
+    let mut j = i - 1;
+    while j > 0 && before[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    let head = &before[..j];
+    (match head.last() {
+        None => true,
+        Some(&ch) => matches!(ch, b'(' | b'[' | b'{' | b',' | b'=' | b'&' | b'>'),
+    }) || head.ends_with(b"move")
+        || head.ends_with(b"async")
+        || head.ends_with(b"return")
 }
