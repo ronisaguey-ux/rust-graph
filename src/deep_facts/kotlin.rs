@@ -80,10 +80,36 @@ impl<'a> Walker<'a> {
         // CST walk, which knows what they are.
         let mut enum_depth: i32 = 0;
         let mut prev_code: Vec<u8> = Vec::new();
+        // A raw string spans lines while this scan reads one line at a time.
+        // Without carrying the state, the body of `const val CSS = """…"""`
+        // is read as statements: `th {` becomes a call and every CSS line a map.
+        let mut raw_string = false;
         while li < n {
             let line_start = li;
             while li < n && src[li] != b'\n' { li += 1; }
-            let raw = &src[line_start..li];
+            let raw_all = &src[line_start..li];
+            // Hide the raw string's body, keeping whatever code follows the
+            // closing quotes on the same line. Kotlin raw strings have no
+            // escapes, so a backslash does not protect a triple quote.
+            let mut raw_start = if raw_string { raw_all.len() } else { 0 };
+            let mut raw_end = raw_all.len();
+            let mut rk = 0usize;
+            while rk + 2 < raw_all.len() {
+                if &raw_all[rk..rk + 3] == b"\"\"\"" && (rk == 0 || raw_all[rk - 1] != b'\\') {
+                    if raw_string {
+                        raw_string = false;
+                        raw_start = rk + 3;
+                        raw_end = raw_all.len();
+                    } else {
+                        raw_string = true;
+                        raw_end = rk;
+                    }
+                    rk += 3;
+                } else {
+                    rk += 1;
+                }
+            }
+            let raw = &raw_all[raw_start..raw_end];
             let prev_finished = prev_code.ends_with(b")") || prev_code.ends_with(b"}");
             // A line opening with a unary operator continues the expression
             // above unless the previous line closed it: `-jvmMain` newline
@@ -185,7 +211,7 @@ impl<'a> Walker<'a> {
 
                 // K2. Kotlin property getter/setter `get() = expr` / `set(v) = expr` (multi-line, emitted to symbol 0 + owner).
                 if trimmed.starts_with(b"get()") || trimmed.starts_with(b"set(") {
-                    let abs_start = line_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize);
+                    let abs_start = line_start + raw_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize);
                     let scan_lim = (abs_start + 3000).min(n);
                     let slot0 = self.facts.symbols.get_mut(0).map(|sym| {
                         sym.calls.iter().position(|c| c.path == "<slot>").unwrap_or_else(|| {
