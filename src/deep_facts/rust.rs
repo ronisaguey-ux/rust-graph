@@ -2138,7 +2138,13 @@ impl<'a> Walker<'a> {
                                                     ..Import::default()
                                                 });
                                             }
-                                        } else if !self.facts.imports.iter().any(|im| im.module == mod_p && im.name == item_p) {
+                                        // The CST folds a bare path's last segment into the module
+                                        // (`crate.inner.Thing`, name empty), so the folded row is the
+                                        // same import as `crate.inner` + `Thing` and must not be
+                                        // written twice.
+                                        } else if !self.facts.imports.iter().any(|im| {
+                                            (im.module == mod_p && im.name == item_p) || (im.module == dotted && im.alias == item_p)
+                                        }) {
                                             self.facts.imports.push(Import {
                                                 line: lno,
                                                 module: mod_p.to_string(),
@@ -4012,7 +4018,9 @@ impl<'a> Walker<'a> {
                         let stmt_u = rest_u.split(';').next().unwrap_or("").trim();
                         if let Some(prefix) = stmt_u.strip_suffix("::*") {
                             let module = prefix.trim().replace("::", ".");
-                            if !module.is_empty() && !self.facts.imports.iter().any(|im| im.module == module && im.name == "*") {
+                            // A glob the tree already read is a star import with no name,
+                            // so matching on the name alone wrote a second row for it.
+                            if !module.is_empty() && !self.facts.imports.iter().any(|im| im.module == module && (im.name == "*" || im.kind == IMPORT_STAR)) {
                                 self.facts.imports.push(Import {
                                     line: lno,
                                     module,
