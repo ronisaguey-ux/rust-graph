@@ -217,6 +217,11 @@ fn returns_of(events: &str) -> Vec<Option<u32>> {
                 // not a second value that leaves the class open.
                 (Some(form::Value::Str(tag)), _) if tag == "m" => continue,
                 (Some(form::Value::Str(tag)), Some(form::Value::Num(call))) if tag == "c" => Some(*call),
+                // The Python augmenter appends a second return event whose value
+                // is the whole line's token blob (`["m", ...]`); the walk's own
+                // event already names the returned call, so this one says
+                // nothing about the value and must not read as a bare return.
+                (Some(form::Value::Str(tag)), _) if tag == "m" => continue,
                 _ => None,
             },
             _ => None,
