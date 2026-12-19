@@ -202,6 +202,9 @@ fn returns_of(events: &str) -> Vec<Option<u32>> {
         }
         let value = match parts.get(2) {
             Some(form::Value::List(inner)) => match (inner.first(), inner.get(1)) {
+                // A mirror of the line's tokens repeats the same return; it is
+                // not a second value that leaves the class open.
+                (Some(form::Value::Str(tag)), _) if tag == "m" => continue,
                 (Some(form::Value::Str(tag)), Some(form::Value::Num(call))) if tag == "c" => Some(*call),
                 _ => None,
             },
