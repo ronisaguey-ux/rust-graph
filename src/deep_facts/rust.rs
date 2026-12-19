@@ -2523,10 +2523,28 @@ impl<'a> Walker<'a> {
                     if p1 > p0 {
                         let target = String::from_utf8_lossy(&trimmed[p0..p1]).to_string();
                         if let Some(up) = trimmed.windows(8).position(|w| w == b"unsafe {") {
-                            let mut bk = line_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + up + 8;
+                            let open = line_start + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + up + 8;
+                            let scan_lim = (open + 1200).min(n);
+                            // The block's last line: the CST may already have read a
+                            // call inside it, and this recovery must reuse that call
+                            // rather than write a second one on the let's line.
+                            let mut end_lno = lno;
+                            {
+                                let mut edge = 1usize;
+                                let mut at = open;
+                                while at < scan_lim && edge > 0 {
+                                    match src[at] {
+                                        b'{' => edge += 1,
+                                        b'}' => edge -= 1,
+                                        b'\n' => end_lno += 1,
+                                        _ => {}
+                                    }
+                                    at += 1;
+                                }
+                            }
+                            let mut bk = open;
                             let mut bdepth = 1usize;
                             let mut parts: Vec<String> = Vec::new();
-                            let scan_lim = (bk + 1200).min(n);
                             while bk < scan_lim && bdepth > 0 {
                                 if src[bk] == b'{' { bdepth += 1; bk += 1; continue; }
                                 if src[bk] == b'}' { bdepth -= 1; bk += 1; continue; }
@@ -2551,10 +2569,14 @@ impl<'a> Walker<'a> {
                                                 "0".to_string()
                                             };
                                             if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                                let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                                    sym.calls.push(Call { path: full.clone(), line: lno });
-                                                    sym.calls.len() - 1
-                                                });
+                                                let cidx = sym
+                                                    .calls
+                                                    .iter()
+                                                    .position(|c| c.path == full && c.line >= lno && c.line <= end_lno)
+                                                    .unwrap_or_else(|| {
+                                                        sym.calls.push(Call { path: full.clone(), line: lno });
+                                                        sym.calls.len() - 1
+                                                    });
                                                 parts.push(format!("[\"c\",{cidx},{recv_str},[0]]"));
                                             }
                                         }
