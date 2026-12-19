@@ -10530,7 +10530,15 @@ impl<'a> Walker<'a> {
     pub(crate) fn open_definition(&mut self, id: u32, def: &Def) {
         let line = self.line(id);
         if def.container {
-            let name = self.def_name(id, def).unwrap_or_default();
+            // `const B = class extends Array {}`: an anonymous class takes the
+            // binding's name, the same way a named function expression does.
+            let name = self
+                .def_name(id, def)
+                .or_else(|| {
+                    let at = self.bound.iter().position(|(node, _)| *node == id)?;
+                    Some(self.bound.remove(at).1)
+                })
+                .unwrap_or_default();
             if name.is_empty() {
                 return;
             }
