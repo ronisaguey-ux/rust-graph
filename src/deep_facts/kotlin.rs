@@ -85,6 +85,14 @@ impl<'a> Walker<'a> {
             while li < n && src[li] != b'\n' { li += 1; }
             let raw = &src[line_start..li];
             let prev_finished = prev_code.ends_with(b")") || prev_code.ends_with(b"}");
+            // A line opening with a unary operator continues the expression
+            // above unless the previous line closed it: `-jvmMain` newline
+            // `-nativeMain {` is one expression, while `}` newline
+            // `-linuxMain {` starts a new one.
+            let prev_continues = !prev_finished
+                && prev_code.last().is_some_and(|&b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b']' | b'"' | b'\'')
+                });
             {
                 let t = raw.trim_ascii_end();
                 if !t.is_empty() {
@@ -397,7 +405,8 @@ impl<'a> Walker<'a> {
                 }
 
                 // K4. Kotlin trailing-lambda/DSL block expressions (`buildPacket {`, `onMessage {`, `when (x) {`).
-                if trimmed.contains(&b'{') && enum_depth == 0 && !trimmed.starts_with(b"class ") && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"interface ") && !trimmed.starts_with(b"object ") {
+                let opens_with_unary = matches!(trimmed.first(), Some(b'-' | b'+' | b'!'));
+                if trimmed.contains(&b'{') && enum_depth == 0 && !(prev_continues && opens_with_unary) && !trimmed.starts_with(b"class ") && !trimmed.starts_with(b"fun ") && !trimmed.starts_with(b"interface ") && !trimmed.starts_with(b"object ") {
                     let mut parts: Vec<String> = Vec::new();
                     let mut rk = 0usize;
                     let mut instr = false;
