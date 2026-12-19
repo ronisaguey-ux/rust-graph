@@ -1420,6 +1420,102 @@ impl<'a> Walker<'a> {
                 | "protected" | "open" | "abstract" | "data" | "sealed" | "enum" | "suspend")
         };
 
+        // Whether the identifier starting at `st` is a Kotlin infix operator
+        // rather than a callee: `a shl (b)`, `returns() implies (c)`. The
+        // one-pass reader already reads these as infix expressions (see
+        // expr.rs kt_is_expr_end), so recording a call here would add one the
+        // CST never writes. The decision needs the token before the name, and
+        // for a name that is itself an identifier only the one before that:
+        // `expr infix_op expr` alternates, so `"x" to listOf(..)` keeps
+        // `listOf` a call while `value shr (..)` does not.
+        let is_infix_op = |code: &str, st: usize| -> bool {
+            // Token kinds: 0 name, 1 number, 2 string, 3 operator.
+            let mut toks: Vec<(u8, String)> = Vec::new();
+            let b = code[..st].as_bytes();
+            let mut i = 0usize;
+            while i < b.len() {
+                let c = b[i];
+                if c.is_ascii_whitespace() { i += 1; continue; }
+                if c == b'"' {
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == b'\\' { i += 2; continue; }
+                        if b[i] == b'"' { i += 1; break; }
+                        i += 1;
+                    }
+                    toks.push((2, String::new()));
+                    continue;
+                }
+                if c.is_ascii_alphabetic() || c == b'_' {
+                    let s0 = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                    toks.push((0, code[s0..i].to_string()));
+                    continue;
+                }
+                if c.is_ascii_digit() {
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') { i += 1; }
+                    toks.push((1, String::new()));
+                    continue;
+                }
+                let two = if i + 1 < b.len() { String::from_utf8_lossy(&b[i..i + 2]).to_string() } else { String::new() };
+                if matches!(two.as_str(), "!!" | "?." | "?:" | "::" | ".." | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "->" | "+=" | "-=" | "*=" | "/=" | "%=") {
+                    toks.push((3, two));
+                    i += 2;
+                    continue;
+                }
+                toks.push((3, (c as char).to_string()));
+                i += 1;
+            }
+            fn expr_end(toks: &[(u8, String)], pos: usize) -> bool {
+                match toks[pos].0 {
+                    1 | 2 => true,
+                    0 => {
+                        let w = toks[pos].1.as_str();
+                        if matches!(
+                            w,
+                            "return" | "throw" | "else" | "in" | "is" | "as" | "do" | "by" | "where"
+                                | "if" | "when" | "try" | "catch" | "finally" | "for" | "while"
+                                | "fun" | "val" | "var" | "object" | "class" | "interface"
+                                | "typealias" | "import" | "package"
+                        ) {
+                            return false;
+                        }
+                        !(pos > 0 && expr_end(toks, pos - 1))
+                    }
+                    3 => {
+                        let raw = toks[pos].1.as_str();
+                        if matches!(raw, "]" | "!!") { return true; }
+                        if raw != ")" { return false; }
+                        let mut depth = 0usize;
+                        let mut j = pos;
+                        loop {
+                            if toks[j].0 == 3 {
+                                match toks[j].1.as_str() {
+                                    ")" => depth += 1,
+                                    "(" => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            if j > 0 && toks[j - 1].0 == 0 {
+                                                let bw = toks[j - 1].1.as_str();
+                                                if matches!(bw, "if" | "for" | "while" | "catch" | "when") { return false; }
+                                                if j > 1 && toks[j - 2].0 == 3 && toks[j - 2].1 == "@" { return false; }
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if j == 0 { return false; }
+                            j -= 1;
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            !toks.is_empty() && expr_end(&toks, toks.len() - 1)
+        };
+
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
             .filter(|(_, s)| !s.name.is_empty())
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
@@ -1558,7 +1654,7 @@ impl<'a> Walker<'a> {
                             let mut st = end;
                             while st > 0 && (b[st - 1].is_ascii_alphanumeric() || b[st - 1] == b'_') { st -= 1; }
                             let ident = &code[st..end];
-                            if !ident.is_empty() && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.as_bytes()[0] == b'_') && !is_kw(ident) {
+                            if !ident.is_empty() && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.as_bytes()[0] == b'_') && !is_kw(ident) && !is_infix_op(code, st) {
                                 let mut full_path = ident.to_string();
                                 if st >= 2 && b[st - 1] == b'.' {
                                     let mut rst = st - 1;
