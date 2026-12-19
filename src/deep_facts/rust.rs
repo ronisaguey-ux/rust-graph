@@ -1751,7 +1751,10 @@ impl<'a> Walker<'a> {
                                         }
                                     }
                                     let owner = self.facts.symbols.get(owner_idx).map(|s| s.key.clone()).unwrap_or_default();
-                                    let key = if owner.is_empty() { sname.clone() } else { format!("{owner}.{sname}") };
+                                    // A cfg-gated twin is the same name on another line, so it needs
+                                    // its own key: `base@line`, as add_symbol keys the fn/struct twins.
+                                    let base = if owner.is_empty() { sname.clone() } else { format!("{owner}.{sname}") };
+                                    let key = self.unique_key(base, lno);
                                     self.facts.symbols.push(Symbol {
                                         key,
                                         name: sname,
