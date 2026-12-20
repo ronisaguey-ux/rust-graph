@@ -113,3 +113,31 @@ fn a_custom_hook_is_an_ordinary_call() {
         "useFoo did not resolve as a function: {bound:?}"
     );
 }
+
+#[test]
+fn a_hook_dependency_array_references_its_names() {
+    let record = record(
+        "function a() {}\nfunction b() {}\nfunction C() {\n  useEffect(() => {}, [a, b]);\n  return useMemo(() => 1, [b]);\n}\n",
+    );
+    let bound = bound_calls(&record);
+    for name in ["a", "b"] {
+        assert!(
+            bound.iter().any(|(path, id, _)| path == name && id.ends_with(&format!(":{name}"))),
+            "the dependency {name} did not bind: {bound:?}"
+        );
+    }
+}
+
+#[test]
+fn a_wrapper_component_references_what_it_wraps() {
+    let record = record(
+        "function Bar() { return null; }\nconst Foo = memo(Bar);\nfunction render(props, ref) { return null; }\nconst Forward = forwardRef(render);\nfunction load() { return import('./x'); }\nconst Lazy = React.lazy(load);\n",
+    );
+    let bound = bound_calls(&record);
+    for name in ["Bar", "render", "load"] {
+        assert!(
+            bound.iter().any(|(path, id, _)| path == name && id.ends_with(&format!(":{name}"))),
+            "the wrapped {name} did not bind: {bound:?}"
+        );
+    }
+}

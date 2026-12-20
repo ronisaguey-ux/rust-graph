@@ -9040,6 +9040,9 @@ fn dotted_piece(text: &str) -> bool {
                     }
                 }
             }
+            if self.is_js() {
+                self.js_call_references(id);
+            }
             return self.call_form(id);
         }
         // `val on = false`: the lexer writes a boolean or `null` literal as the
@@ -12577,6 +12580,73 @@ fn dotted_piece(text: &str) -> bool {
             return None;
         }
         Some(self.text_string(callee))
+    }
+
+
+    /// References inside a JavaScript call the expression walk cannot see:
+    /// the identifiers in a hook's dependency array, and the component a
+    /// wrapper such as `memo(Bar)` wraps. Both are values read at the call,
+    /// not calls of their own, so the call table is the only place the record
+    /// can name them.
+    fn js_call_references(&mut self, id: u32) {
+        let children = self.children(id);
+        let Some(callee) = children.iter().copied().find(|&child| {
+            !self.is_layout(child)
+                && !matches!(self.kind(child), "(" | ")" | "arguments" | "argument_list" | "type_arguments" | "new")
+        }) else {
+            return;
+        };
+        let path = self.path_of(callee);
+        let last = path.rsplit('.').next().unwrap_or("");
+        let Some(args) = children
+            .iter()
+            .copied()
+            .find(|&child| matches!(self.kind(child), "arguments" | "argument_list"))
+        else {
+            return;
+        };
+        // A hook's dependency array reads every name in it: `[a, b]` is a
+        // reference to both, so a prop listed only there is used.
+        if last.starts_with("use") {
+            for arg in self.children(args) {
+                if self.kind(arg) != "array" {
+                    continue;
+                }
+                for item in self.children(arg) {
+                    if self.is_layout(item) || matches!(self.kind(item), "[" | "]" | ",") {
+                        continue;
+                    }
+                    if matches!(
+                        self.kind(item),
+                        "identifier" | "member_expression" | "nested_identifier" | "property_identifier"
+                    ) {
+                        let name = self.path_of(item);
+                        if !name.is_empty() && !name.starts_with('.') {
+                            let line = self.line(item);
+                            self.push_call(name, line);
+                        }
+                    }
+                }
+            }
+        }
+        // `memo(Bar)`, `forwardRef(render)`, `React.lazy(load)`: the wrapped
+        // component or render function is the wrapper's argument, and the
+        // wrapper declaration is the only place its name appears.
+        if matches!(last, "memo" | "forwardRef" | "lazy" | "observer") {
+            if let Some(first) = self
+                .children(args)
+                .into_iter()
+                .find(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ","))
+            {
+                if matches!(self.kind(first), "identifier" | "member_expression" | "nested_identifier") {
+                    let name = self.path_of(first);
+                    if !name.is_empty() && !name.starts_with('.') {
+                        let line = self.line(first);
+                        self.push_call(name, line);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn call_form(&mut self, id: u32) -> String {
