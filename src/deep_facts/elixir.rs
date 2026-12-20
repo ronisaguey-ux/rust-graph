@@ -416,6 +416,195 @@ impl<'a> Walker<'a> {
                 sym.events.push_str(&ev);
             }
         }
+
+        self.elixir_heex_refs();
+    }
+
+    /// Names a HEEx template invokes: `<%= expr %>`, `{expr}` and attribute
+    /// values hold Elixir expressions, and `<.name>` / `<Name>` name a
+    /// function component. Plain text and plain HTML attributes are not code.
+    /// The references attach to the module symbol, so the resolver binds them
+    /// against the module's own definitions and imports.
+    pub(crate) fn elixir_heex_refs(&mut self) {
+        if self.facts.symbols.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() {
+            return;
+        }
+        // A .heex file is template from its first byte; a .ex file is template
+        // only inside a `~H` heredoc. There is no path here, so a file whose
+        // first real line is markup (or that writes `<%`/`<.`) is read as one.
+        let template_file = lines.iter().find(|line| !line.trim().is_empty()).is_some_and(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with('<') || trimmed.starts_with("~H") || text.contains("<%") || text.contains("<.")
+        });
+        let mut refs: Vec<(String, u32)> = Vec::new();
+        let mut in_heredoc = false;
+        for (index, line) in lines.iter().enumerate() {
+            let line_no = (index + 1) as u32;
+            if in_heredoc {
+                if let Some(end) = line.find("\"\"\"") {
+                    Self::heex_line_refs(&line[..end], line_no, &mut refs);
+                    in_heredoc = false;
+                } else {
+                    Self::heex_line_refs(line, line_no, &mut refs);
+                }
+                continue;
+            }
+            if let Some(start) = line.find("~H\"\"\"") {
+                let after = &line[start + 5..];
+                if let Some(end) = after.find("\"\"\"") {
+                    Self::heex_line_refs(&after[..end], line_no, &mut refs);
+                } else {
+                    Self::heex_line_refs(after, line_no, &mut refs);
+                    in_heredoc = true;
+                }
+                continue;
+            }
+            if template_file {
+                Self::heex_line_refs(line, line_no, &mut refs);
+            }
+        }
+        let mut seen: std::collections::HashSet<(String, u32)> = self.facts.symbols[0]
+            .calls
+            .iter()
+            .map(|call| (call.path.clone(), call.line))
+            .collect();
+        for (path, line) in refs {
+            if seen.insert((path.clone(), line)) {
+                self.facts.symbols[0].calls.push(Call { path, line });
+            }
+        }
+    }
+
+    /// One template line: the `<%= %>` bodies, every `{...}` value and the
+    /// component tags. A tag is a component when it starts with `.` or an
+    /// upper-case name; `<div>` is HTML.
+    fn heex_line_refs(line: &str, line_no: u32, out: &mut Vec<(String, u32)>) {
+        let bytes = line.as_bytes();
+        let mut from = 0;
+        while let Some(at) = line[from..].find("<%=") {
+            let start = from + at + 3;
+            match line[start..].find("%>") {
+                Some(end) => {
+                    Self::heex_code_refs(&line[start..start + end], line_no, out);
+                    from = start + end + 2;
+                }
+                None => {
+                    Self::heex_code_refs(&line[start..], line_no, out);
+                    break;
+                }
+            }
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'{' {
+                i += 1;
+                continue;
+            }
+            let start = i + 1;
+            let mut depth = 1i32;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let end = if depth == 0 { j - 1 } else { bytes.len() };
+            Self::heex_code_refs(&line[start..end], line_no, out);
+            i = end + 1;
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'<' {
+                i += 1;
+                continue;
+            }
+            let leading_dot = bytes.get(i + 1) == Some(&b'.');
+            let mut j = i + 1 + usize::from(leading_dot);
+            let start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.')) {
+                j += 1;
+            }
+            let name = &line[start..j];
+            if !name.is_empty() && (leading_dot || name.as_bytes()[0].is_ascii_uppercase()) {
+                out.push((name.to_string(), line_no));
+            }
+            i = j.max(i + 1);
+        }
+    }
+
+    /// Identifiers a template expression names, with their dotted path. A
+    /// string, an atom, a keyword and a number name nothing; `@name` is the
+    /// attribute's name.
+    fn heex_code_refs(code: &str, line_no: u32, out: &mut Vec<(String, u32)>) {
+        let bytes = code.as_bytes();
+        let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+        let is_cont = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'?' | b'!');
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            // `:atom` names no function.
+            if bytes[i] == b':' && bytes.get(i + 1).is_some_and(|b| is_start(*b) || *b == b'"') {
+                i += 1;
+                if bytes.get(i) == Some(&b'"') {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && (is_cont(bytes[i]) || bytes[i] == b'.') {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            let attribute = bytes[i] == b'@' && bytes.get(i + 1).is_some_and(|b| is_start(*b));
+            if attribute || is_start(bytes[i]) {
+                if attribute {
+                    i += 1;
+                }
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if is_cont(bytes[i]) {
+                        i += 1;
+                    } else if bytes[i] == b'.' && bytes.get(i + 1).is_some_and(|b| is_start(*b)) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let path = &code[start..i];
+                let head = path.split('.').next().unwrap_or(path);
+                if !head.is_empty() && !matches!(head, "do" | "end" | "if" | "else" | "case" | "cond" | "with" | "for" | "fn" | "try" | "receive" | "when" | "and" | "or" | "not" | "in" | "true" | "false" | "nil") {
+                    out.push((path.to_string(), line_no));
+                }
+                continue;
+            }
+            i += 1;
+        }
     }
 
     pub(crate) fn augment_elixir_r49(&mut self) {
