@@ -3380,6 +3380,7 @@ impl<'a> Walker<'a> {
         }
         if !augmented {
             self.record_export_assignment(&targets, last, line);
+            self.record_registry_strings(&targets, last);
         }
         self.assignment_parts(targets, last, line, weak);
     }
@@ -3456,6 +3457,118 @@ impl<'a> Walker<'a> {
     fn export_name(&self, id: u32) -> Option<String> {
         let path = self.path_of(id);
         path.rsplit('.').next().filter(|name| !name.is_empty()).map(str::to_string)
+    }
+
+    /// A string literal that names a symbol: the value of a dispatch table,
+    /// the name argument of `getattr`, or the key of `globals()["f"]`.
+    /// Nothing else is read, so an unrelated string of the same text is not a
+    /// reference.
+    pub(crate) fn python_string_refs(&mut self, id: u32) {
+        match self.kind(id) {
+            "dictionary" => {
+                for item in self.children(id) {
+                    if self.kind(item) != "pair" {
+                        continue;
+                    }
+                    let value = self
+                        .children(item)
+                        .into_iter()
+                        .filter(|&child| !self.is_layout(child) && self.kind(child) != ":")
+                        .next_back();
+                    if let Some(value) = value {
+                        self.string_reference(value);
+                    }
+                }
+            }
+            "call" => {
+                let parts: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "(" && self.kind(child) != ")")
+                    .collect();
+                let Some(&callee) = parts.first() else { return };
+                let name = self.path_of(callee);
+                if !matches!(name.as_str(), "getattr" | "setattr" | "hasattr" | "delattr") {
+                    return;
+                }
+                let Some(&args) = parts.iter().find(|&&child| matches!(self.kind(child), "argument_list" | "arguments")) else {
+                    return;
+                };
+                let values: Vec<u32> = self
+                    .children(args)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && self.kind(child) != ",")
+                    .collect();
+                if let Some(&second) = values.get(1) {
+                    self.string_reference(second);
+                }
+            }
+            "subscript" => {
+                let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                let (Some(&value), Some(&index)) = (parts.first(), parts.get(1)) else { return };
+                if !matches!(self.path_of(value).as_str(), "globals" | "locals" | "vars") {
+                    return;
+                }
+                for child in self.children(index) {
+                    self.string_reference(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A registry assignment names its members as strings: `HANDLERS =
+    /// ["open_file"]`. Only a target that is conventionally a table or is
+    /// spelled as a constant is read, so an ordinary list of strings is not.
+    fn record_registry_strings(&mut self, targets: &[String], value: u32) {
+        if self.facts.tag != "PY" {
+            return;
+        }
+        let registry = targets.iter().any(|target| {
+            let last = target.rsplit('.').next().unwrap_or(target);
+            let lower = last.to_ascii_lowercase();
+            last.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_' || ch.is_ascii_digit())
+                || ["registry", "handler", "command", "plugin", "dispatch", "route", "table"]
+                    .iter()
+                    .any(|word| lower.contains(word))
+        });
+        if !registry {
+            return;
+        }
+        let mut walk = vec![value];
+        while let Some(node) = walk.pop() {
+            match self.kind(node) {
+                "list" | "tuple" | "set" | "array" => walk.extend(self.children(node)),
+                "string" => self.string_reference(node),
+                _ => {}
+            }
+        }
+    }
+
+    fn string_reference(&mut self, id: u32) {
+        let Some(name) = self.string_name(id) else { return };
+        let line = self.line(id);
+        self.push_call_once(name, line);
+    }
+
+    fn string_name(&self, id: u32) -> Option<String> {
+        if self.kind(id) != "string" {
+            return None;
+        }
+        let text = self.text_string(id);
+        let quote = text.find(|ch| ch == '\'' || ch == '"')?;
+        // An interpolated or formatted string is not a fixed name.
+        if text[..quote].contains('f') || text[..quote].contains('F') {
+            return None;
+        }
+        let mark = text[quote..].chars().next()?;
+        let inner = text[quote + mark.len_utf8()..].strip_suffix(mark)?;
+        (!inner.is_empty()
+            && !inner.contains('\\')
+            && !inner.contains('{')
+            && !inner.contains('"')
+            && !inner.contains('\''))
+        .then(|| inner.to_string())
     }
 
     pub(crate) fn assignment_targets(&self, id: u32) -> Vec<String> {
