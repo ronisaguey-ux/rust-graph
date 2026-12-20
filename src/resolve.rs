@@ -549,6 +549,17 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if let Some(row) = self.index.member(file, key.1, key.2) {
             return Some(row);
         }
+        // A member written as a dotted declaration keeps its whole path as
+        // its name: `F.prototype.m = function` is the row `F.prototype.m`,
+        // and `$.fn.m` is `$.fn.m`. The call spells only the tail, so look
+        // for the owner-qualified name before giving up.
+        if self.index.families[file as usize] == 2 {
+            for qualified in [format!("{class}.{name}"), format!("{class}.prototype.{name}")] {
+                if let Some(row) = self.index.top_level(file, hash(&qualified)) {
+                    return Some(row);
+                }
+            }
+        }
         if depth >= MAX_FOLLOW || self.dead_methods.covers(key, depth) {
             return None;
         }
@@ -606,6 +617,46 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         None
     }
+
+    /// A member declaration reached by a dotted call path: `$.fn.foo` is
+    /// `foo` on `$.fn`, and `Stack.nextElements` is `nextElements` on
+    /// `Stack`. The longest owner prefix wins, so a nested receiver is tried
+    /// before its head.
+    fn member_call(&self, file: u32, path: &str) -> Option<Row> {
+        // Only the JS family defines members this way; other languages keep
+        // their own resolution untouched.
+        if self.index.families[file as usize] != 2 {
+            return None;
+        }
+        let mut cut = path.rfind('.')?;
+        loop {
+            let owner = &path[..cut];
+            let name = &path[cut + 1..];
+            if !owner.is_empty() && !name.is_empty() {
+                // `X.prototype.m` is a method of `X`'s instances: the
+                // prototype is transparent to the lookup, as it is to the
+                // extractor's owner.
+                let base = owner.strip_suffix(".prototype").unwrap_or(owner);
+                if let Some(row) = self.index.member(file, hash(base), hash(name)) {
+                    return Some(row);
+                }
+            }
+            cut = owner.rfind('.')?;
+        }
+    }
+
+    /// The one member of `name` in the file, when the receiver cannot be
+    /// typed: a jQuery-style `obj.delay()` still names the only `delay` the
+    /// file declares, and `{ m() {} }` is the only `m`. Two declarations of
+    /// the name leave it undecided.
+    fn unique_member(&self, file: u32, name: &str) -> Option<Row> {
+        let wanted = hash(name);
+        let mut hits = self.index.rows_in(file).iter().filter(|row| {
+            row.kind != KIND_CLASS
+                && (row.name == wanted || self.index.id(row).rsplit('.').next() == Some(name))
+        });
+        let first = *hits.next()?;
+        hits.next().is_none().then_some(first)    }
 
     fn class_through(&mut self, import: &Import, from: u32) -> Option<(u32, String)> {
         let target = self.module_file(&import.module, from)?;
@@ -798,6 +849,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         }
                     }
                 }
+                // The receiver is a value the tree cannot type (jQuery's
+                // dynamic dispatch): the only member of that name in the file
+                // is still the declaration the call names.
+                if matches!(facts.tag.as_str(), "JS" | "JSX" | "TS" | "TSX") {
+                    if let Some(row) = self.unique_member(file, name) {
+                        return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy: "member-name", constructor: false });
+                    }
+                }
             }
             return Outcome::Unknown;
         }
@@ -908,6 +967,23 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if let Some(target) = self.module_file(&import.module, file) {
                 if let Some((row, constructor)) = self.in_file(target, &parts, 0) {
                     return bound(row, Tag::Extracted, "star-import", constructor);
+                }
+            }
+        }
+        // A method defined in an object literal or assigned onto an object or
+        // prototype is a member declaration like a class method. The call may
+        // spell the whole path (`$.fn.m`) or only its tail (`obj.m`), so try
+        // the path itself and then the one member of that name in the file.
+        if parts.len() >= 2 {
+            if let Some(row) = self.member_call(file, path) {
+                return bound(row, Tag::Extracted, "member", false);
+            }
+            if self.index.families[file as usize] == 2 {
+                if let Some(row) = self.index.top_level(file, hash(path)) {
+                    return bound(row, Tag::Extracted, "member-path", false);
+                }
+                if let Some(row) = self.unique_member(file, parts[parts.len() - 1]) {
+                    return bound(row, Tag::Inferred, "member-name", false);
                 }
             }
         }
