@@ -10100,12 +10100,16 @@ impl<'a> Walker<'a> {
             (String::new(), String::new())
         };
         let owner = if receiver_owner.is_empty() { owner } else { receiver_owner };
-        let mut params = def
-            .params
-            .map(|kind| self.nth_child_of_kind(id, kind, def.params_nth as usize))
-            .flatten()
-            .map(|node| self.params(id, node))
-            .unwrap_or_default();
+        let param_list = def.params.map(|kind| self.nth_child_of_kind(id, kind, def.params_nth as usize)).flatten();
+        let mut params = param_list.map(|node| self.params(id, node)).unwrap_or_default();
+        // A parameter's declared type is a variable binding the body can call
+        // methods on (`place.getCategory()` in `fun use(place: Place)`). The
+        // type was parsed and then dropped, so every call through a typed
+        // parameter stayed unresolved and its callee looked unused.
+        if let Some(list) = param_list {
+            let typed = self.param_types(list);
+            self.facts.vars.extend(typed);
+        }
         // `x = lambda k: f(k)`: the lambda's own parameter list is where the
         // names are, since this binding carries no `parameters` rule.
         if params.is_empty() {
@@ -10402,6 +10406,43 @@ impl<'a> Walker<'a> {
             }
         }
         let _ = def;
+        out
+    }
+
+    /// The `(name, type)` pairs a parameter list declares. The name is the one
+    /// [`Self::params`] keeps; the type is the first other name leaf, which is
+    /// the type in both spellings (`Place place`, `place: Place`) and the outer
+    /// name of a generic (`List<Item>` is `List`). A receiver or `self` binds
+    /// no variable here.
+    pub(crate) fn param_types(&self, list: u32) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let list_kind = self.kind(list);
+        if list_kind == "class_heritage" {
+            return out;
+        }
+        let type_first = self.kinds.family == Family::Java;
+        for child in self.children(list) {
+            let kind = self.kind(child);
+            if matches!(kind, "(" | ")" | "," | "[" | "]" | "{" | "}" | ":" | ";" | "|" | "&") {
+                continue;
+            }
+            let Some(name) = self.parameter_name(child, type_first) else { continue };
+            if matches!(name.as_str(), "self" | "cls" | "this" | "_") {
+                continue;
+            }
+            let mut leaves = Vec::new();
+            self.collect_leaves(child, &mut leaves);
+            let ty = leaves
+                .into_iter()
+                .filter(|&leaf| {
+                    matches!(self.kind(leaf), "identifier" | "type_identifier" | "simple_identifier" | "name")
+                })
+                .map(|leaf| self.text_string(leaf))
+                .find(|text| *text != name && !text.is_empty());
+            if let Some(ty) = ty {
+                out.push((name, ty));
+            }
+        }
         out
     }
 
