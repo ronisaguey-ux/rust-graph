@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE};
+use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
 #[cfg(feature = "coroner-facts")]
 use crate::facts::{CommentMetrics, CoronerSymbol, BINDING_PARAM};
 use crate::index::Index;
@@ -288,6 +288,9 @@ fn symbol_row(path: &str, tag: &str, symbol: &Symbol) -> String {
     if !symbol.bases.is_empty() {
         row.push_str(",\"bases\":");
         push_list(&mut row, &symbol.bases);
+    }
+    if symbol.visibility != VIS_PRIVATE {
+        row.push_str(if symbol.visibility == VIS_PUBLIC { ",\"visibility\":\"public\"" } else { ",\"visibility\":\"protected\"" });
     }
     row.push('}');
     row

@@ -6,6 +6,13 @@ pub const KIND_MODULE: u8 = 0;
 pub const KIND_FUNCTION: u8 = 1;
 pub const KIND_CLASS: u8 = 2;
 
+/// How far a declaration reaches outside its own file. The default is
+/// private: a fact layer that says nothing about visibility must never turn a
+/// dead symbol into a live one.
+pub const VIS_PRIVATE: u8 = 0;
+pub const VIS_PROTECTED: u8 = 1;
+pub const VIS_PUBLIC: u8 = 2;
+
 pub const IMPORT_MODULE: u8 = 0;
 pub const IMPORT_STAR: u8 = 1;
 
@@ -194,6 +201,9 @@ pub struct Symbol {
     pub end_line: u32,
     pub params: Vec<String>,
     pub bases: Vec<String>,
+    /// `VIS_PRIVATE` (the default), `VIS_PROTECTED` or `VIS_PUBLIC`: whether
+    /// the declaration is exported API of its package or module.
+    pub visibility: u8,
     /// JSON array elements, see README "flows". Calls are indexes into `calls`.
     pub events: String,
     pub calls: Vec<Call>,
@@ -301,6 +311,7 @@ impl Facts {
             put_u32(&mut out, symbol.end_line);
             put_list(&mut out, &symbol.params);
             put_list(&mut out, &symbol.bases);
+            out.push(symbol.visibility);
             put_str(&mut out, &symbol.events);
             put_u32(&mut out, symbol.calls.len() as u32);
             for call in &symbol.calls {
@@ -346,12 +357,14 @@ impl Facts {
             let end_line = reader.u32()?;
             let params = reader.list()?;
             let bases = reader.list()?;
+            let visibility = *reader.bytes.get(reader.pos)?;
+            reader.pos += 1;
             let events = reader.string()?;
             let mut calls = Vec::new();
             for _ in 0..reader.u32()? {
                 calls.push(Call { path: reader.string()?, line: reader.u32()? });
             }
-            facts.symbols.push(Symbol { key, name, owner, kind, line, end_line, params, bases, events, calls });
+            facts.symbols.push(Symbol { key, name, owner, kind, line, end_line, params, bases, visibility, events, calls });
         }
         #[cfg(feature = "coroner-facts")]
         {
@@ -653,6 +666,7 @@ mod tests {
                 end_line: 200,
                 params: vec!["x".into()],
                 bases: vec!["B".into()],
+                visibility: VIS_PUBLIC,
                 events: "[\"x\",1,0]".into(),
                 calls: vec![Call { path: "os.system".into(), line: 3 }],
                 ..Symbol::default()
