@@ -7543,6 +7543,20 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let token = &toks[start - 1];
+            // `self.0.value += 1`: a tuple field's index is a segment of the
+            // path, not the end of it. The walk stopped at the number, so the
+            // target was `.value` while the CST wrote `self.0.value`, and the
+            // whole statement was refused as a target mismatch
+            // (apollo-compiler validation/mod.rs, DifferentialTargetsDiffer).
+            if token.kind == Kind::Num
+                && self.lang.tag == "RS"
+                && start >= 2
+                && self.is_join(&toks[start - 2])
+                && self.raw(token).iter().all(u8::is_ascii_digit)
+            {
+                start -= 1;
+                continue;
+            }
             let joins = self.is_join(token);
             if token.kind == Kind::Ident
                 && (start == at || self.raw(&toks[start]) != b".")
@@ -7660,6 +7674,10 @@ impl<'a> Parser<'a> {
                 // A parenthesised receiver contributes its contents, not a dot.
             } else if self.lang.tag == "GO" && self.is_op(token, b"*") {
                 // A dereferenced receiver `(*p).x` contributes `p`, not a dot.
+            } else if token.kind == Kind::Num {
+                // A tuple index is a path segment written as a number:
+                // `self.0.value`, not `self..value`.
+                path.push_str(&self.text(token));
             } else {
                 path.push('.');
             }
