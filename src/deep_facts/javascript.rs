@@ -40,6 +40,23 @@ impl<'a> Walker<'a> {
         sym_spans.sort_by_key(|&(st, _, _)| st);
         // Each line's owning spans, read once for both passes (see span_owners).
         let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
+        // The span enclosing each symbol, so a statement's event can also be
+        // filed on the scope that owns the statement. A declaration like
+        // `const f = (async () => { … }) as T;` opens the `f` symbol on its own
+        // assignment line, and the assignment then lives under `f` alone; the
+        // one-pass reader opens no symbol for a parenthesised arrow and files
+        // the statement under the enclosing function, so the guard saw a
+        // statement boundary the other reader could not mean.
+        let mut parent: Vec<usize> = vec![0; self.facts.symbols.len()];
+        let mut enclosing: Vec<usize> = Vec::new();
+        for at in 0..sym_spans.len() {
+            let (start, _, si) = sym_spans[at];
+            while enclosing.last().is_some_and(|&j| sym_spans[j].1 < start) {
+                enclosing.pop();
+            }
+            parent[si] = enclosing.last().map_or(0, |&j| sym_spans[j].2);
+            enclosing.push(at);
+        }
 
         let mut in_bc = false;
         for (idx, raw_line) in lines.iter().enumerate() {
@@ -573,6 +590,16 @@ impl<'a> Walker<'a> {
                 let rhs_head = code.get(ep + 1..).unwrap_or("").trim_start();
                 let generic_arrow = rhs_head.starts_with('<')
                     && (ln..=cur.min(n_lines)).any(|line| lines[line - 1].contains("=>"));
+                // The initializer of a declaration opens its symbol on the same
+                // line, so the assignment is filed on `f` and not on the function
+                // that owns the statement. File it on the statement's scope too:
+                // the one-pass reader, which has no `f` symbol for a parenthesised
+                // arrow, writes the assignment there, and both records then mean
+                // the same statement boundary.
+                if self.facts.symbols[inner_sym].line == ln32 {
+                    let outer = parent[inner_sym];
+                    if outer != 0 && !target_syms.contains(&outer) { target_syms.push(outer); }
+                }
                 if !generic_arrow {
                     for tlist in cand_targets {
                         let mut ev = format!(r#"["a",{ln32},["#);
