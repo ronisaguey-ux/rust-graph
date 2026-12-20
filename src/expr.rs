@@ -1369,6 +1369,10 @@ impl Emit<'_> {
             let token = self.tok(0)?;
             match token.kind {
                 Kind::Ident | Kind::Num | Kind::Str => self.pos += 1,
+                // A statement split leaves an empty-span Lambda token after a
+                // function expression's closing brace. It is bookkeeping, not
+                // markup: skipped, the JSX element around it reads whole.
+                Kind::Lambda => self.pos += 1,
                 Kind::Op => match self.op_byte(0) {
                     b'.' | b'-' | b':' | b'=' => self.pos += 1,
                     b'>' => {
