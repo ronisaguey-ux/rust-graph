@@ -321,7 +321,10 @@ impl Emit<'_> {
                 out.truncate(mark);
                 break;
             }
-            let empty = &out[body..] == "0" && self.pos == before;
+            // An element that wrote nothing at all (a `..` in a macro, a
+            // punctuation run) must not keep its separator: `[a,]` is not JSON.
+            let body_text = &out[body..];
+            let empty = body_text.is_empty() || (body_text == "0" && self.pos == before);
             if empty {
                 out.truncate(mark);
             } else {
