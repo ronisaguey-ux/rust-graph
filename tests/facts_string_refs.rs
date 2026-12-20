@@ -76,3 +76,48 @@ print(\"unused_target\")
     assert!(has_edge(&json, "a.py:<module>", "a.py:close_file"), "{json}");
     assert!(!has_edge(&json, "a.py:<module>", "a.py:unused_target"), "{json}");
 }
+#[test]
+fn js_and_ts_string_keys_name_their_symbols() {
+    let js = "\
+function open_file() {}
+function close_file() {}
+function unused_target() {}
+const handlers = { \"open\": \"open_file\" };
+window[\"close_file\"];
+console.log(\"unused_target\");
+const message = \"unused_target\";
+";
+    let ts = "\
+function ts_target() {}
+function unused_target_ts() {}
+const table = { \"go\": \"ts_target\" };
+obj[\"ts_target\"];
+console.log(\"unused_target_ts\");
+";
+    let json = Tree::new("jsts", &[("a.js", js), ("b.ts", ts)]).json();
+    assert!(has_edge(&json, "a.js:<module>", "a.js:open_file"), "{json}");
+    assert!(has_edge(&json, "a.js:<module>", "a.js:close_file"), "{json}");
+    assert!(!has_edge(&json, "a.js:<module>", "a.js:unused_target"), "{json}");
+    assert!(has_edge(&json, "b.ts:<module>", "b.ts:ts_target"), "{json}");
+    assert!(!has_edge(&json, "b.ts:<module>", "b.ts:unused_target_ts"), "{json}");
+}
+
+#[test]
+fn ruby_dynamic_dispatch_names_its_symbols() {
+    let source = "\
+def open_file; end
+def close_file; end
+def unused_target; end
+send(:open_file)
+public_send(\"close_file\")
+method(:open_file)
+handlers = { \"open\" => :close_file }
+# unused_target
+puts(\"Unused_target\")
+message = \"unused_target_x\"
+";
+    let json = Tree::new("ruby", &[("a.rb", source)]).json();
+    assert!(has_edge(&json, "a.rb:<module>", "a.rb:open_file"), "{json}");
+    assert!(has_edge(&json, "a.rb:<module>", "a.rb:close_file"), "{json}");
+    assert!(!has_edge(&json, "a.rb:<module>", "a.rb:unused_target"), "{json}");
+}
