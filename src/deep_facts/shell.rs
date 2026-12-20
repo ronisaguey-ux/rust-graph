@@ -69,8 +69,13 @@ impl<'a> Walker<'a> {
             let ln32 = (idx + 1) as u32;
             let tr = raw_line.trim();
             if tr.is_empty() || tr.starts_with('#') { continue; }
+            let code = shell_code_mask(tr);
             for kw in ["source ", "source\t", ". ", ".\t"] {
                 if let Some(pos) = tr.find(kw) {
+                    // A `source` inside a string or a comment is text.
+                    if !code.get(pos).copied().unwrap_or(false) {
+                        continue;
+                    }
                     if pos > 0 {
                         let pb = tr.as_bytes()[pos - 1];
                         if pb.is_ascii_alphanumeric() || pb == b'_' || pb == b'.' || pb == b'/' {
@@ -81,7 +86,10 @@ impl<'a> Walker<'a> {
                     let raw_tok = rest.split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '&' || c == '|' || c == ')').next().unwrap_or("");
                     let clean = raw_tok.trim_matches(|c| c == '"' || c == '\'');
                     if !clean.is_empty() {
-                        let norm_dot = clean.replace('/', ".").replace("${", "").replace('}', "").replace('$', "");
+                        // `./lib.sh` is `lib.sh`, not `..lib.sh`: the leading
+                        // dot of a relative path is not a path segment.
+                        let rel = clean.strip_prefix("./").unwrap_or(clean);
+                        let norm_dot = rel.replace('/', ".").replace("${", "").replace('}', "").replace('$', "");
                         // An absolute path normalises to a leading dot
                         // (`/usr/...` -> `.usr...`), and the one-pass lexer
                         // keeps it; trimming it wrote a module the lexer never
@@ -131,6 +139,9 @@ impl<'a> Walker<'a> {
         sym_spans.sort_by_key(|&(st, _, _)| st);
 
         let mut prev_sh_ident: Option<String> = None;
+        // `cmd=build` then `$cmd`: a variable holding a command name, and the
+        // use that dispatches to it. Best effort, one word per variable.
+        let mut shell_vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
             let tr = raw_line.trim();
@@ -161,16 +172,68 @@ impl<'a> Walker<'a> {
                     None
                 };
             }
-            // a003_bash: scan identifiers across full line (including `#` comments, which the lexer can enter after unclosed quotes)
+            // a003_bash: scan identifiers across the line, but only where the
+            // shell reads them as code: a word inside a string or a comment is
+            // text, not a command. `$name`, `$(...)` and `${...}` stay live even
+            // inside double quotes, because the shell expands them there.
             let bytes = raw_line.as_bytes();
+            let code = shell_code_mask(raw_line);
+            // Also include the most recent symbol started at or before ln32 in case end_line was truncated
+            let mut call_syms = active_syms.clone();
+            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
+                if !call_syms.contains(&last_si) {
+                    call_syms.push(last_si);
+                }
+            }
+            if let Some((name, value)) = shell_command_assignment(raw_line) {
+                shell_vars.insert(name, value);
+            }
+            // `$cmd` names the command the variable holds. Follow one-word
+            // assignments (and chains of them) and record the target as the
+            // call the use dispatches to; `"$@"` and `$undefined_cmd` name
+            // nothing here.
+            let mut j = 0usize;
+            while j < bytes.len() {
+                if code[j] && bytes[j] == 0x24 {
+                    let (name, next) = shell_dollar_name(bytes, j);
+                    j = next;
+                    if let Some(name) = name {
+                        let mut target = shell_vars.get(&name).cloned();
+                        let mut hops = 0;
+                        while let Some(word) = target.clone() {
+                            if !word.starts_with(0x24 as char) {
+                                break;
+                            }
+                            let inner = word.trim_start_matches(0x24 as char).trim_matches(|c| c == '{' || c == '}');
+                            hops += 1;
+                            target = if hops > 8 { None } else { shell_vars.get(inner).cloned() };
+                        }
+                        if let Some(word) = target {
+                            for &si in &call_syms {
+                                if si < n_syms && existing_calls[si].insert((word.clone(), ln32)) {
+                                    self.facts.symbols[si].calls.push(Call { path: word.clone(), line: ln32 });
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                j += 1;
+            }
             let mut i = 0usize;
             while i < bytes.len() {
-                if is_id_start(bytes[i]) {
+                if code[i] && is_id_start(bytes[i]) {
                     let st = i;
-                    while i < bytes.len() && (is_id_cont(bytes[i]) || bytes[i] == b'.') {
+                    while i < bytes.len() && code[i] && (is_id_cont(bytes[i]) || bytes[i] == b'.') {
                         i += 1;
                     }
                     let w = raw_line[st..i].trim_matches('.');
+                    // `$name` is a variable read, not a command: its value is
+                    // what may dispatch (the dollar scan above), and a bare
+                    // `$undefined_cmd` names nothing.
+                    if st > 0 && bytes[st - 1] == 0x24 {
+                        continue;
+                    }
                     // Emit call for identifiers in command position or followed by `(` or whitespace/arg
                     if !w.is_empty() {
                         let mut cands: Vec<&str> = vec![w];
@@ -188,13 +251,6 @@ impl<'a> Walker<'a> {
                         if let Some((_, last_seg)) = w.rsplit_once('.') {
                             if !last_seg.is_empty() && is_id_start(last_seg.as_bytes()[0]) {
                                 cands.push(last_seg);
-                            }
-                        }
-                        // Also include the most recent symbol started at or before ln32 in case end_line was truncated
-                        let mut call_syms = active_syms.clone();
-                        if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
-                            if !call_syms.contains(&last_si) {
-                                call_syms.push(last_si);
                             }
                         }
                         for cand in cands {
@@ -429,6 +485,14 @@ impl<'a> Walker<'a> {
             for ev in evs {
                 if !sym.events.is_empty() { sym.events.push(','); }
                 sym.events.push_str(&ev);
+            }
+        }
+
+        // A shell function is a command any sourced file can call: mark it
+        // public so the star import a `source` statement writes can see it.
+        for sym in &mut self.facts.symbols {
+            if sym.kind == KIND_FUNCTION {
+                sym.visibility = VIS_PUBLIC;
             }
         }
 
@@ -877,4 +941,146 @@ impl<'a> Walker<'a> {
         };
         Some((line, base.to_string(), value))
     }
+}
+
+/// Which bytes of a shell line the shell reads as code: outside single
+/// quotes, outside double-quoted text, and outside a `#` comment. Inside
+/// double quotes a `$…` expansion stays code, because the shell expands it
+/// there - `"$(build)"` runs `build`, while `"source ./lib.sh"` is text.
+fn shell_code_mask(line: &str) -> Vec<bool> {
+    let bytes = line.as_bytes();
+    let mut code = vec![true; bytes.len()];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b';' | b'|' | b'&' | b'(') => {
+                for slot in code.iter_mut().skip(i) {
+                    *slot = false;
+                }
+                break;
+            }
+            b'\\' => i += 2,
+            b'\'' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'\'' {
+                    code[j] = false;
+                    j += 1;
+                }
+                i = j + 1;
+            }
+            b'"' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' {
+                        code[j] = false;
+                        if j + 1 < bytes.len() {
+                            code[j + 1] = false;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == 0x24 {
+                        // A substitution is code to its close; a plain `$name`
+                        // is read by the dollar scan even when its letters are
+                        // masked, so only the bracketed forms need marking.
+                        if matches!(bytes.get(j + 1), Some(&b'(') | Some(&b'{')) {
+                            let mut k = j + 1;
+                            let mut depth = 0i32;
+                            while k < bytes.len() {
+                                match bytes[k] {
+                                    b'(' | b'{' => depth += 1,
+                                    b')' | b'}' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            k += 1;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                code[k] = true;
+                                k += 1;
+                            }
+                            j = k;
+                        } else {
+                            let (_, next) = shell_dollar_name(bytes, j);
+                            j = next;
+                        }
+                        continue;
+                    }
+                    code[j] = false;
+                    j += 1;
+                }
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    code
+}
+
+/// The variable a `$name`, `${name}`, `$1` or `$@` at `at` names, and the
+/// index just past it. A positional or special parameter names no variable.
+fn shell_dollar_name(bytes: &[u8], at: usize) -> (Option<String>, usize) {
+    let mut i = at + 1;
+    if i >= bytes.len() {
+        return (None, i);
+    }
+    if bytes[i] == b'{' {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j] != b'}' {
+            j += 1;
+        }
+        let name = std::str::from_utf8(&bytes[i + 1..j]).ok().filter(|text| {
+            text.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+        return (name.map(str::to_string), (j + 1).min(bytes.len()));
+    }
+    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return (Some(String::from_utf8_lossy(&bytes[start..i]).into_owned()), i);
+    }
+    (None, i + 1)
+}
+
+/// `cmd=build`, `export cmd=build`, `local cmd='build'`: a variable set to a
+/// single word, which `$cmd` may dispatch to. A value with more words, or an
+/// indexed name, is not a command.
+fn shell_command_assignment(line: &str) -> Option<(String, String)> {
+    let text = line.trim();
+    let mut text = ["export ", "local ", "readonly ", "declare "]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .unwrap_or(text)
+        .trim_start();
+    // `declare -x cmd=build`: a flag before the assignment is not its name.
+    while let Some(rest) = text.strip_prefix('-') {
+        text = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric()).trim_start();
+    }
+    let eq = text.find('=')?;
+    let name = text[..eq].trim();
+    if name.is_empty()
+        || !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let value = text[eq + 1..].trim();
+    let value = value
+        .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '#')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| matches!(c, '"' | '\'' | '\\'));
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | 0x24 | b'{' | b'}'))
+    {
+        return None;
+    }
+    Some((name.to_string(), value.to_string()))
 }

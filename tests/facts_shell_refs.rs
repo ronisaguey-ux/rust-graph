@@ -1,0 +1,156 @@
+//! Shell references: a sourced file, a command variable, and the words that
+//! name a function.
+//!
+//! `source ./lib.sh` and `. ./lib.sh` reference the file, and its functions
+//! become importable: a call to `build` in the sourcing script resolves to
+//! `lib.sh:build` through the star import the statement writes. `cmd=build;
+//! $cmd` dispatches to `build`, and `"$@"` forwards arguments without naming
+//! a function. `export -f f`, `declare -f f` and `trap f EXIT` reference `f`,
+//! and `$(f)` is a call as it always was.
+//!
+//! The negatives are the boundary: a `source` written inside a string is
+//! text, not a reference, and `$undefined_cmd` names nothing when no
+//! assignment gives it a command.
+//!
+//! Run with `cargo test --features "deep parser" --test facts_shell_refs`.
+
+#![cfg(all(feature = "deep", feature = "parser"))]
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_rust-graph");
+
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(name: &str, files: &[(&str, &str)]) -> Tree {
+        let dir = std::env::temp_dir().join(format!("rust-graph-shrefs-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (file, source) in files {
+            let target = dir.join(file);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, source).unwrap();
+        }
+        Tree(dir)
+    }
+
+    fn json(&self) -> String {
+        let out: Output = Command::new(BIN)
+            .arg("build")
+            .arg(&self.0)
+            .args(["--stdout", "--no-cache", "--deep"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A call edge from `caller` to `callee` written on `line`.
+fn edge(json: &str, caller: &str, callee: &str, line: u32) -> bool {
+    let needle = format!("\"caller\":\"{caller}\",\"callee\":\"{callee}\",\"line\":{line}");
+    json.lines().any(|row| row.contains(&needle) && row.contains("\"kind\":\"call\""))
+}
+
+fn no_edge_to(json: &str, callee: &str) -> bool {
+    let needle = format!("\"callee\":\"{callee}\"");
+    !json.lines().any(|row| row.contains(&needle) && row.contains("\"kind\":\"call\""))
+}
+
+const LIB: &str = "build() { echo build; }\ndeploy() { echo deploy; }\n";
+
+#[test]
+fn a_sourced_file_makes_its_functions_importable() {
+    let tree = Tree::new(
+        "source",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", "source ./lib.sh\nbuild\ndeploy\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:build", 2), "source did not reference build");
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:deploy", 3), "source did not reference deploy");
+}
+
+#[test]
+fn a_dot_source_with_a_path_is_the_same_reference() {
+    let tree = Tree::new(
+        "dot",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", ". ./lib.sh\nbuild\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:build", 2), ". did not reference build");
+}
+
+#[test]
+fn a_command_variable_dispatches_to_the_function() {
+    let tree = Tree::new(
+        "dispatch",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", "source ./lib.sh\ncmd=build\n$cmd\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:build", 3), "$cmd did not dispatch to build");
+}
+
+#[test]
+fn argument_forwarding_names_no_function() {
+    let tree = Tree::new("forward", &[("main.sh", "forward() { \"$@\"; }\n")]);
+    let json = tree.json();
+    assert!(no_edge_to(&json, "@"), "\"$@\" was recorded as a reference");
+}
+
+#[test]
+fn export_declare_and_trap_reference_the_function() {
+    let tree = Tree::new(
+        "words",
+        &[("main.sh", "f() { :; }\nexport -f f\ndeclare -f f\ntrap f EXIT\n")],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:f", 2), "export -f did not reference f");
+    assert!(edge(&json, "main.sh:<module>", "main.sh:f", 3), "declare -f did not reference f");
+    assert!(edge(&json, "main.sh:<module>", "main.sh:f", 4), "trap did not reference f");
+}
+
+#[test]
+fn command_substitution_is_a_call() {
+    let tree = Tree::new(
+        "substitution",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", "source ./lib.sh\nx=$(build)\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:build", 2), "$(build) was not a call");
+}
+
+#[test]
+fn a_source_inside_a_string_is_not_a_reference() {
+    let tree = Tree::new("string", &[("main.sh", "echo \"source ./lib.sh\"\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"module\":\"./lib.sh\""), "a string was read as a source statement");
+    assert!(!json.contains("\"module\":\"lib.sh\""), "a string was read as a source statement");
+}
+
+#[test]
+fn an_undefined_command_variable_names_nothing() {
+    let tree = Tree::new("undefined", &[("main.sh", "$undefined_cmd\n")]);
+    let json = tree.json();
+    assert!(no_edge_to(&json, "undefined_cmd"), "$undefined_cmd produced an edge");
+}
