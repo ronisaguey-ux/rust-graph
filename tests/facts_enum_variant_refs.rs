@@ -47,6 +47,16 @@ fn has_member(record: &facts::Facts, owner: &str, name: &str) -> bool {
     record.symbols.iter().any(|symbol| symbol.owner == owner && symbol.name == name)
 }
 
+/// Call paths recorded under the symbol named `name`.
+fn calls_of(record: &facts::Facts, name: &str) -> Vec<String> {
+    record
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.name == name)
+        .flat_map(|symbol| symbol.calls.iter().map(|call| call.path.clone()))
+        .collect()
+}
+
 /// Resolve `path` as a call written in the symbol `caller`, against the
 /// record's own file.
 fn resolve_in(record: &facts::Facts, file: &str, caller: &str, path: &str) -> Option<String> {
@@ -75,6 +85,9 @@ fn resolve_in(record: &facts::Facts, file: &str, caller: &str, path: &str) -> Op
 const SWIFT: &str = "enum State {\n    case active\n    case idle\n}\nfunc f(s: State) {\n    switch s {\n    case .active:\n        work()\n    case .idle:\n        rest()\n    }\n}\n";
 const RUST: &str = "enum E {\n    Foo,\n    Bar(u8),\n}\nfn f() {\n    let x = E::Foo;\n}\n";
 const DART: &str = "enum MyEnum {\n  value,\n  other,\n}\nvoid f() {}\n";
+const RUST_MATCH: &str = "enum State { Active, Idle }\nfn f(s: State) {\n    match s {\n        State::Active => a(),\n        State::Idle => b(),\n    }\n}\n";
+const KOTLIN: &str = "enum class State { ACTIVE, IDLE }\nfun f(s: State) {\n    when (s) {\n        State.ACTIVE -> work()\n        State.IDLE -> rest()\n    }\n}\n";
+const DART_SWITCH: &str = "enum State { active, idle }\nvoid f(State s) {\n  switch (s) {\n    case State.active:\n      work();\n      break;\n    case State.idle:\n      rest();\n      break;\n  }\n}\n";
 
 #[test]
 fn swift_enum_cases_are_members() {
@@ -116,6 +129,43 @@ fn a_dart_enum_value_resolves_by_name() {
     let record = extract(DART, Lang::Dart);
     assert_eq!(resolve_in(&record, "fixture.dart", "f", "MyEnum.value").as_deref(), Some("fixture.dart:MyEnum.value"));
     assert_eq!(resolve_in(&record, "fixture.dart", "f", "value").as_deref(), Some("fixture.dart:MyEnum.value"));
+}
+
+#[test]
+fn a_rust_match_pattern_records_and_resolves_its_variant() {
+    let record = extract(RUST_MATCH, Lang::Rust);
+    let calls = calls_of(&record, "f");
+    assert!(calls.iter().any(|call| call == "State.Active"), "the qualified pattern is missing: {calls:?}");
+    assert!(calls.iter().any(|call| call == "Active"), "the bare pattern is missing: {calls:?}");
+    assert_eq!(resolve_in(&record, "fixture.rs", "f", "State.Active").as_deref(), Some("fixture.rs:State.Active"));
+    assert_eq!(resolve_in(&record, "fixture.rs", "f", "Active").as_deref(), Some("fixture.rs:State.Active"));
+}
+
+#[test]
+fn a_swift_case_label_records_its_member() {
+    let record = extract(SWIFT, Lang::Swift);
+    let calls = calls_of(&record, "f");
+    assert!(calls.iter().any(|call| call == "active"), "the case label is missing: {calls:?}");
+    assert!(calls.iter().any(|call| call == "idle"), "the case label is missing: {calls:?}");
+}
+
+#[test]
+fn a_kotlin_when_branch_records_and_resolves_its_entry() {
+    let record = extract(KOTLIN, Lang::Kotlin);
+    assert!(has_member(&record, "State", "ACTIVE"), "State.ACTIVE is missing");
+    assert!(has_member(&record, "State", "IDLE"), "State.IDLE is missing");
+    let calls = calls_of(&record, "f");
+    assert!(calls.iter().any(|call| call == "State.ACTIVE"), "the when branch is missing: {calls:?}");
+    assert_eq!(resolve_in(&record, "fixture.kt", "f", "State.ACTIVE").as_deref(), Some("fixture.kt:State.ACTIVE"));
+    assert_eq!(resolve_in(&record, "fixture.kt", "f", "ACTIVE").as_deref(), Some("fixture.kt:State.ACTIVE"));
+}
+
+#[test]
+fn a_dart_switch_case_records_and_resolves_its_value() {
+    let record = extract(DART_SWITCH, Lang::Dart);
+    let calls = calls_of(&record, "f");
+    assert!(calls.iter().any(|call| call == "active"), "the switch case is missing: {calls:?}");
+    assert_eq!(resolve_in(&record, "fixture.dart", "f", "active").as_deref(), Some("fixture.dart:State.active"));
 }
 
 #[test]

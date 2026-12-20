@@ -770,6 +770,13 @@ struct Walker<'a> {
     /// members of an enum are a single assignment to the lexer, so visiting
     /// each one on its own must not write a second, unpaired event.
     consumed: Vec<u32>,
+    /// Enum members by (owner, name), and every member name: a reference to a
+    /// variant is a call the resolver can tie back to the member.
+    enum_members: std::collections::HashSet<(String, String)>,
+    variant_names: std::collections::HashSet<String>,
+    /// The identifier that declares a member. Visiting it as a reference would
+    /// mark every variant used by its own declaration.
+    declared_variants: std::collections::HashSet<u32>,
     /// `hidden void f(void);`: the macro that opened the declaration, read by
     /// the item's own node and spent on the declaration inside it.
     macro_prefix: Option<String>,
@@ -1181,6 +1188,9 @@ impl<'a> Walker<'a> {
             stack: vec![Frame { node: tree.root, symbol: 0, class: String::new(), receiver: String::new(), container: false, defines: None }],
             bound: Vec::new(),
             consumed: Vec::new(),
+            enum_members: std::collections::HashSet::new(),
+            variant_names: std::collections::HashSet::new(),
+            declared_variants: std::collections::HashSet::new(),
             macro_prefix: None,
             statement_lines: std::collections::HashMap::new(),
             call_texts: std::collections::HashMap::new(),
@@ -1603,10 +1613,14 @@ impl<'a> Walker<'a> {
         if owner.is_empty() {
             return;
         }
-        let Some(name) = self.first_identifier(id) else {
+        let Some(member) = self.variant_name_node(id) else {
             return;
         };
+        let name = self.text_string(member);
         let line = self.line(id);
+        self.declared_variants.insert(member);
+        self.enum_members.insert((owner.clone(), name.clone()));
+        self.variant_names.insert(name.clone());
         if self
             .facts
             .symbols
@@ -1616,6 +1630,18 @@ impl<'a> Walker<'a> {
             return;
         }
         self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
+    }
+
+    /// The identifier that names an enum member: the node itself when it is a
+    /// name, else its first name child (`enum_variant`, `enum_case_declaration`,
+    /// `enum_entry`, `enum_constant`).
+    fn variant_name_node(&self, id: u32) -> Option<u32> {
+        if matches!(self.kind(id), "identifier" | "simple_identifier" | "type_identifier") {
+            return Some(id);
+        }
+        self.children(id)
+            .into_iter()
+            .find(|&child| matches!(self.kind(child), "identifier" | "simple_identifier" | "type_identifier"))
     }
 
     /// Dart lists plain enum values as bare identifiers in the enum body, and
@@ -1631,11 +1657,15 @@ impl<'a> Walker<'a> {
             .into_iter()
             .filter(|&child| matches!(self.kind(child), "identifier" | "enum_constant"))
             .collect();
-        for member in members {
-            let Some(name) = self.first_identifier(member) else {
+        for node in members {
+            let Some(member) = self.variant_name_node(node) else {
                 continue;
             };
-            let line = self.line(member);
+            let name = self.text_string(member);
+            let line = self.line(node);
+            self.declared_variants.insert(member);
+            self.enum_members.insert((owner.clone(), name.clone()));
+            self.variant_names.insert(name.clone());
             if self
                 .facts
                 .symbols
@@ -1645,6 +1675,54 @@ impl<'a> Walker<'a> {
                 continue;
             }
             self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, Vec::new());
+        }
+    }
+
+    /// Record a reference to an enum member as a call: `State::Active` and
+    /// `State.ACTIVE` name the member with its owner, `Active` and `.active`
+    /// only by name. A name no enum declares is left alone, so an ordinary
+    /// identifier costs one set lookup.
+    fn note_variant_reference(&mut self, id: u32) {
+        if self.declared_variants.contains(&id) {
+            return;
+        }
+        let line = self.line(id);
+        match self.kind(id) {
+            "identifier" | "simple_identifier" | "type_identifier" => {
+                let name = self.text_string(id);
+                if self.variant_names.contains(&name) {
+                    self.push_call_once(name, line);
+                }
+            }
+            "implicit_member_expression" => {
+                let name = self.member_name(id);
+                if !name.is_empty() && self.variant_names.contains(&name) {
+                    self.push_call_once(name, line);
+                }
+            }
+            "navigation_expression" | "scoped_identifier" | "scoped_type_identifier"
+            | "qualified_identifier" | "path" | "member_expression" | "field_expression" => {
+                let path = self.path_of(id).replace("::", ".");
+                let path = path.trim_start_matches('.');
+                let Some((owner, member)) = path.rsplit_once('.') else {
+                    return;
+                };
+                if self.enum_members.contains(&(owner.to_string(), member.to_string())) {
+                    self.push_call_once(format!("{owner}.{member}"), line);
+                } else if self.variant_names.contains(member) {
+                    self.push_call_once(member.to_string(), line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `push_call` once per (path, line): a node reached twice by two readers
+    /// is still one reference.
+    pub(crate) fn push_call_once(&mut self, path: String, line: u32) {
+        let symbol = self.frame().symbol;
+        if !self.facts.symbols[symbol].calls.iter().any(|call| call.path == path && call.line == line) {
+            self.push_call(path, line);
         }
     }
 
@@ -3423,10 +3501,14 @@ impl<'a> Walker<'a> {
         // as text and a bare `active` resolves to nothing.
         if (self.language.name == "swift" && kind == "enum_case_declaration")
             || (self.is_rust() && kind == "enum_variant")
+            || (self.is_kotlin() && kind == "enum_entry")
         {
             self.enum_variant_member(id);
         } else if self.language.name == "dart" && kind == "enum_body" {
             self.dart_enum_members(id);
+        }
+        if matches!(self.language.name, "swift" | "rust" | "dart" | "kotlin") {
+            self.note_variant_reference(id);
         }
         if self.is_rust() && self.enter_rust(id) {
             return;
