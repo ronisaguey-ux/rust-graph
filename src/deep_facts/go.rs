@@ -13289,6 +13289,13 @@ fn dotted_piece(text: &str) -> bool {
                 self.jsx_value_references(first);
             }
         }
+        // `Object.assign(obj, proto)` / `Object.setPrototypeOf(obj, proto)`:
+        // the second object is read, so its declaration is referenced.
+        if matches!(path.as_str(), "Object.assign" | "Object.setPrototypeOf") {
+            if let Some(&proto) = values.get(1) {
+                self.jsx_value_references(proto);
+            }
+        }
         // `Object.defineProperty(obj, 'x', …)`: the literal name declares or
         // references `obj.x`.
         if last == "defineProperty" {

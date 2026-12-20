@@ -100,3 +100,17 @@ fn an_unknown_base_or_super_member_stays_open() {
     assert!(!json.contains(r#""callee":"a.js:A.missing""#), "{json}");
     assert!(!json.contains(r#""callee":"a.js:Unknown""#), "{json}");
 }
+
+#[test]
+fn prototype_helpers_reference_the_object_they_read() {
+    let json = Tree::new(
+        "prototype",
+        &[(
+            "a.js",
+            "class Proto { method() {} }\nconst obj = {};\nObject.assign(obj, Proto);\nObject.setPrototypeOf(obj, Proto);\n",
+        )],
+    )
+    .json();
+    assert!(has_edge(&json, "a.js:<module>", "a.js:Proto", 3, "call"), "{json}");
+    assert!(has_edge(&json, "a.js:<module>", "a.js:Proto", 4, "call"), "{json}");
+}
