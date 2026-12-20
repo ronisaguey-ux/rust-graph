@@ -262,3 +262,94 @@ fn a_macro_or_typedef_in_a_header_is_not_a_function_edge() {
     assert!(!json.contains(r#""name":"cb""#), "a typedef is not a function symbol: {json}");
 }
 
+
+#[test]
+fn a_virtual_base_method_links_its_override() {
+    let source = r#"
+class Base {
+public:
+    virtual void run() {}
+};
+
+void use(Base* b) {
+    b->run();
+}
+
+class Derived : public Base {
+public:
+    void run() override {}
+};
+"#;
+    let json = Tree::new("virtual", &[("v.cpp", source)]).json();
+    assert!(has_edge(&json, "v.cpp:Base.run", "v.cpp:Derived.run"), "the override implements the base: {json}");
+    assert!(has_edge(&json, "v.cpp:Base.use", "v.cpp:Base.run"), "the call names the base method: {json}");
+}
+
+#[test]
+fn a_pure_virtual_contract_links_its_override() {
+    let source = r#"
+class Shape {
+public:
+    virtual void draw() = 0;
+};
+
+class Circle : public Shape {
+public:
+    void draw() override {}
+};
+"#;
+    let json = Tree::new("pure", &[("p.cpp", source)]).json();
+    assert!(has_edge(&json, "p.cpp:Shape.draw", "p.cpp:Circle.draw"), "a pure contract is an override target: {json}");
+}
+
+#[test]
+fn a_different_parameter_list_is_not_an_override() {
+    let source = r#"
+class B {
+public:
+    virtual void run(int x) {}
+};
+
+class D : public B {
+public:
+    void run() override {}
+};
+"#;
+    let json = Tree::new("signature", &[("s.cpp", source)]).json();
+    assert!(!has_edge(&json, "s.cpp:B.run", "s.cpp:D.run"), "a different signature hides: {json}");
+}
+
+#[test]
+fn a_non_virtual_base_method_is_not_an_override() {
+    let source = r#"
+class B {
+public:
+    void run() {}
+};
+
+class D : public B {
+public:
+    void run() {}
+};
+"#;
+    let json = Tree::new("hide", &[("h.cpp", source)]).json();
+    assert!(!has_edge(&json, "h.cpp:B.run", "h.cpp:D.run"), "a non-virtual method is hidden, not overridden: {json}");
+}
+
+#[test]
+fn an_unrelated_class_with_the_same_method_stays_unlinked() {
+    let source = r#"
+class A {
+public:
+    virtual void run() {}
+};
+
+class C {
+public:
+    void run() {}
+};
+"#;
+    let json = Tree::new("unrelated", &[("u.cpp", source)]).json();
+    assert!(!has_edge(&json, "u.cpp:A.run", "u.cpp:C.run"), "no base, no override: {json}");
+}
+
