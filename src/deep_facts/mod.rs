@@ -3624,6 +3624,12 @@ impl<'a> Walker<'a> {
         if self.facts.tag == "PY" {
             self.python_string_refs(id);
         }
+        if matches!(self.facts.tag.as_str(), "JS" | "TS") {
+            self.js_string_refs(id);
+        }
+        if self.facts.tag == "RB" {
+            self.ruby_string_refs(id);
+        }
         // An enum case is a member of its enum: it has an owner and a name a
         // reference can be tied to. The readers below walk the members of an
         // enum as statements, so without this row `State.active` exists only

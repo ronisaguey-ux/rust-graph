@@ -3545,6 +3545,115 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// JS/TS string references: a subscript key (`window["handler"]`) and
+    /// the string value of an object member (`{ "open": "open_file" }`).
+    pub(crate) fn js_string_refs(&mut self, id: u32) {
+        match self.kind(id) {
+            "subscript_expression" => {
+                let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                if let Some(&index) = parts.get(1) {
+                    let mut walk = vec![index];
+                    while let Some(node) = walk.pop() {
+                        if self.kind(node) == "string" {
+                            self.string_reference(node);
+                        } else if matches!(self.kind(node), "subscript" | "[" | "]") {
+                            walk.extend(self.children(node));
+                        }
+                    }
+                }
+            }
+            "object" => {
+                for member in self.children(id) {
+                    if self.kind(member) != "pair" {
+                        continue;
+                    }
+                    let value = self
+                        .children(member)
+                        .into_iter()
+                        .filter(|&child| !self.is_layout(child) && self.kind(child) != ":")
+                        .next_back();
+                    if let Some(value) = value {
+                        self.string_reference(value);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Ruby's dynamic dispatch names: `send(:name)`, `public_send("name")`,
+    /// `method(:name)`, and the value of a hash dispatch entry.
+    pub(crate) fn ruby_string_refs(&mut self, id: u32) {
+        match self.kind(id) {
+            "call" => {
+                let parts: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "(" && self.kind(child) != ")")
+                    .collect();
+                let Some(&callee) = parts.first() else { return };
+                if !matches!(self.path_of(callee).as_str(), "send" | "public_send" | "method") {
+                    return;
+                }
+                let Some(&args) = parts.iter().find(|&&child| matches!(self.kind(child), "arguments" | "argument_list")) else {
+                    return;
+                };
+                if let Some(first) = self
+                    .children(args)
+                    .into_iter()
+                    .find(|&child| !self.is_layout(child) && self.kind(child) != ",")
+                {
+                    self.ruby_symbol_reference(first);
+                }
+            }
+            "arrow_pair" => {
+                let value = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "=>")
+                    .next_back();
+                if let Some(value) = value {
+                    self.ruby_symbol_reference(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ruby_symbol_reference(&mut self, id: u32) {
+        match self.kind(id) {
+            "simple_symbol" => {
+                let text = self.text_string(id);
+                let name = text.trim_start_matches(':').trim_matches(|ch| ch == '"' || ch == '\'');
+                if !name.is_empty() {
+                    let line = self.line(id);
+                    self.push_call_once(name.to_string(), line);
+                }
+            }
+            "string" => self.string_reference(id),
+            "interpolated_string" => {
+                let mut name = None;
+                for child in self.children(id) {
+                    match self.kind(child) {
+                        "string_content" => {
+                            if name.is_some() {
+                                return;
+                            }
+                            name = Some(self.text_string(child));
+                        }
+                        "string_start" | "string_end" => {}
+                        _ => return,
+                    }
+                }
+                if let Some(name) = name.filter(|name| !name.is_empty()) {
+                    let line = self.line(id);
+                    self.push_call_once(name, line);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn string_reference(&mut self, id: u32) {
         let Some(name) = self.string_name(id) else { return };
         let line = self.line(id);
