@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION};
+use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE};
 use crate::index::{family, hash, Index, Row};
 
 const MAX_FOLLOW: usize = 8;
@@ -451,6 +451,26 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
 
     /// `names` looked up in a file, following what that file re-exports.
     fn in_file(&mut self, file: u32, names: &[&str], depth: usize) -> Option<(Row, bool)> {
+        // `import def from './x'` and `export { default as Bar } from './b'`
+        // name the module's default export, which has no name of its own in the
+        // import table. The file's one top-level declaration is it; a file
+        // that only re-exports the default follows its own import.
+        if names.is_empty() || names[0] == "default" {
+            if let Some(row) = self.unique_top_level(file) {
+                return Some((row, false));
+            }
+            if depth < MAX_FOLLOW {
+                let imports = self.source.imports_of(file);
+                for import in imports.iter().filter(|import| import.name == "default" || import.alias == "default") {
+                    if let Some(target) = self.module_file(&import.module, file) {
+                        if let Some(hit) = self.in_file(target, &["default"], depth + 1) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
         let (&first, rest) = names.split_first()?;
         if let Some(row) = self.index.top_level(file, hash(first)) {
             if row.kind == KIND_CLASS {
@@ -483,30 +503,48 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if !visited.insert(key) {
                 continue;
             }
-            if let Some(row) = self.index.top_level(file, hash(first)) {
-                if row.kind == KIND_CLASS {
-                    if let Some(method) = rest.first() {
-                        if let Some(found) = self.method(file, first, method, depth) {
-                            return Some((found, false));
-                        }
-                        continue;
-                    }
-                    return Some(self.construct(row, file, first));
-                }
-                if rest.is_empty() {
+            // A default import names no row of its own: the file's one
+            // top-level declaration is the default export.
+            if first == "default" {
+                if let Some(row) = self.unique_top_level(file) {
                     return Some((row, false));
                 }
-                continue;
+            }
+            let imports = self.source.imports_of(file);
+            let default_first = first == "default";
+            // A name this file imports is that binding, not a same-named local:
+            // `export { missing } from './a'` beside a local `missing` still
+            // re-exports the other module's name.
+            let reexported: Vec<Import> = imports
+                .iter()
+                .filter(|import| {
+                    import.kind != IMPORT_STAR
+                        && (import.alias == *first || (default_first && import.name == "default"))
+                })
+                .cloned()
+                .collect();
+            if reexported.is_empty() {
+                if let Some(row) = self.index.top_level(file, hash(first)) {
+                    if row.kind == KIND_CLASS {
+                        if let Some(method) = rest.first() {
+                            if let Some(found) = self.method(file, first, method, depth) {
+                                return Some((found, false));
+                            }
+                            continue;
+                        }
+                        return Some(self.construct(row, file, first));
+                    }
+                    if rest.is_empty() {
+                        return Some((row, false));
+                    }
+                    continue;
+                }
             }
             if depth >= MAX_FOLLOW || self.dead_paths.covers(key, depth) {
                 continue;
             }
             dead.push((key, depth));
-            let imports = self.source.imports_of(file);
-            if imports.is_empty() {
-                continue;
-            }
-            for import in imports.iter().filter(|import| import.alias == *first && import.kind != IMPORT_STAR) {
+            for import in &reexported {
                 self.enqueue_through(import, rest, file, depth + 1, &mut queue);
             }
             for import in imports.iter().filter(|import| import.kind == IMPORT_STAR) {
@@ -532,6 +570,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let mut names: Vec<String> = Vec::with_capacity(rest.len() + 1);
         if !import.name.is_empty() {
             names.push(import.name.clone());
+        } else if rest.is_empty() {
+            // `import def from './x'`: a default import has no name in the
+            // table, and the target's default export is what it binds.
+            names.push("default".to_string());
         }
         names.extend(rest.iter().cloned());
         if let Some(target) = self.module_file(&import.module, from) {
@@ -690,6 +732,18 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         });
         let first = *hits.next()?;
         hits.next().is_none().then_some(first)    }
+
+    /// The one top-level declaration of a file, when there is exactly one:
+    /// what a default export names when the record keeps no `default` row.
+    fn unique_top_level(&self, file: u32) -> Option<Row> {
+        let mut hits = self
+            .index
+            .rows_in(file)
+            .iter()
+            .filter(|row| row.owner == 0 && row.kind != KIND_MODULE);
+        let first = *hits.next()?;
+        hits.next().is_none().then_some(first)
+    }
 
     fn class_through(&mut self, import: &Import, from: u32) -> Option<(u32, String)> {
         let target = self.module_file(&import.module, from)?;
