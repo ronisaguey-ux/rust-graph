@@ -97,3 +97,40 @@ fn private_accessors_and_unknown_members() {
     let json = Tree::new("unknown", &[("a.js", "const o = {};\no.notDeclared;\n")]).json();
     assert!(!json.contains(r#""callee":"a.js:notDeclared""#), "an undeclared member bound: {json}");
 }
+
+#[test]
+fn define_property_with_a_literal_name_names_the_member() {
+    let json = Tree::new(
+        "define",
+        &[(
+            "a.js",
+            "class A {\n  get x() { return 1; }\n}\nObject.defineProperty(A.prototype, 'x', { value: 2 });\n",
+        )],
+    )
+    .json();
+    assert!(has_call(&json, "a.js:<module>", "a.js:A.x", 4), "{json}");
+}
+
+#[test]
+fn registered_event_handlers_are_referenced() {
+    let json = Tree::new(
+        "events",
+        &[(
+            "a.js",
+            "function handler() {}\nfunction fn() {}\nel.addEventListener('click', handler);\nemitter.on('event', fn);\nemitter.once('event', fn);\nemitter.off('event', fn);\nprocess.on('SIGINT', handler);\n",
+        )],
+    )
+    .json();
+    for (callee, line) in [("handler", 3), ("fn", 4), ("fn", 5), ("fn", 6), ("handler", 7)] {
+        assert!(has_call(&json, "a.js:<module>", &format!("a.js:{callee}"), line), "{callee}:{line}: {json}");
+    }
+    for name in ["click", "event", "SIGINT"] {
+        assert!(!json.contains(&format!(r#""callee":"a.js:{name}""#)), "an event string became a symbol: {name}");
+    }
+}
+
+#[test]
+fn an_inline_handler_adds_nothing_extra() {
+    let json = Tree::new("inline", &[("a.js", "el.addEventListener('click', () => {});\n")]).json();
+    assert!(!json.contains(r#""kind":"call""#), "an inline handler added a call: {json}");
+}

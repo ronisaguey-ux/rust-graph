@@ -13140,15 +13140,38 @@ fn dotted_piece(text: &str) -> bool {
                 }
             }
         }
+        let values: Vec<u32> = self
+            .children(args)
+            .into_iter()
+            .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ","))
+            .collect();
         // `React.createElement(Foo, props)`: the component is the first
         // argument, a value rather than a call of its own.
         if last == "createElement" {
-            if let Some(first) = self
-                .children(args)
-                .into_iter()
-                .find(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ","))
-            {
+            if let Some(&first) = values.first() {
                 self.jsx_value_references(first);
+            }
+        }
+        // `Object.defineProperty(obj, 'x', …)`: the literal name declares or
+        // references `obj.x`.
+        if last == "defineProperty" {
+            if let (Some(&object), Some(&name)) = (values.first(), values.get(1)) {
+                if matches!(self.kind(name), "string" | "template_string") {
+                    let owner = self.path_of(object);
+                    let member = self.string_value(name);
+                    if !owner.is_empty() && !member.is_empty() {
+                        let line = self.line(name);
+                        self.push_call(format!("{owner}.{member}"), line);
+                    }
+                }
+            }
+        }
+        // `el.addEventListener('click', handler)`, `emitter.on('event', fn)`,
+        // `process.on('SIGINT', fn)`: the handler is registered by value. An
+        // inline arrow is the handler itself and references nothing extra.
+        if matches!(last, "addEventListener" | "removeEventListener" | "on" | "once" | "off" | "addListener" | "removeListener") {
+            if let Some(&handler) = values.get(1) {
+                self.jsx_value_references(handler);
             }
         }
     }
