@@ -1648,6 +1648,14 @@ impl<'a> Walker<'a> {
             .find(|&child| matches!(self.kind(child), "identifier" | "simple_identifier" | "type_identifier"))
     }
 
+    /// TypeScript names a class field or an interface member with a
+    /// `property_identifier` (or a `private_property_identifier` for `#x`).
+    fn ts_member_name(&self, id: u32) -> Option<u32> {
+        self.children(id)
+            .into_iter()
+            .find(|&child| matches!(self.kind(child), "property_identifier" | "private_property_identifier" | "identifier"))
+    }
+
     /// Dart lists plain enum values as bare identifiers in the enum body, and
     /// enhanced ones as entries with their own node. Each is a member of the
     /// enum named by the enclosing declaration.
@@ -1755,6 +1763,39 @@ impl<'a> Walker<'a> {
                 if let Some(target) = self.children(id).into_iter().find(|&child| !self.is_layout(child)) {
                     if matches!(self.kind(target), "identifier" | "attribute") {
                         self.declare_member(target, owner, line);
+                    }
+                }
+            }
+            // TypeScript class fields and interface/abstract members. `#x`
+            // and `private x` are both members: the graph records names, not
+            // access, so an outside `obj.x` is still a reference to x.
+            "property_signature" | "method_signature" | "abstract_method_signature" => {
+                if let Some(member) = self.ts_member_name(id) {
+                    let line = self.line(member);
+                    self.declare_member(member, owner, line);
+                }
+            }
+            // A class field is a member whatever its modifier. A field whose
+            // value is a function is already declared by `field`, and a private
+            // one is spelled without its `#` there, so this arm matches that
+            // spelling and never doubles the row.
+            "public_field_definition" | "field_definition" => {
+                let children = self.children(id);
+                if let Some(equal) = children.iter().position(|&child| self.kind(child) == "=") {
+                    if children.get(equal + 1).is_some_and(|&value| self.kinds.definitions.iter().any(|def| def.kind == self.kind(value))) {
+                        return;
+                    }
+                }
+                if let Some(member) = self.ts_member_name(id) {
+                    let mut name = self.text_string(member);
+                    if name.starts_with('#') {
+                        name.remove(0);
+                    }
+                    if !name.is_empty() && !self.facts.symbols.iter().any(|symbol| symbol.owner == owner && symbol.name == name) {
+                        self.enum_members.insert((owner.clone(), name.clone()));
+                        self.variant_names.insert(name.clone());
+                        let line = self.line(member);
+                        self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
                     }
                 }
             }
@@ -3685,6 +3726,8 @@ impl<'a> Walker<'a> {
             "field_declaration" if matches!(self.language.name, "java" | "csharp") => self.member_declaration(id),
             "property_declaration" if self.is_kotlin() && self.frame().container => self.member_declaration(id),
             "type_parameter" if self.is_rust() => self.rust_type_parameter(id),
+            "property_signature" | "method_signature" | "abstract_method_signature"
+            | "public_field_definition" | "field_definition" if self.facts.tag == "TS" => self.member_declaration(id),
             // A named type in a type position is a reference to it. Recorded on
             // the enclosing symbol's bases, never as a call: a type-only use
             // must not make a value symbol look called. The declaration's own
@@ -10673,10 +10716,30 @@ impl<'a> Walker<'a> {
             let bases = self.bases(id);
             let visibility = self.visibility(id, &name, "");
             let annotations = self.take_annotations(id);
-            let index = self.add_symbol(name.clone(), String::new(), KIND_CLASS, line, Vec::new());
-            self.facts.symbols[index].bases = bases;
-            self.facts.symbols[index].visibility = visibility;
-            self.facts.symbols[index].annotations = annotations;
+            // TypeScript declaration merging: a second `interface A` (or a
+            // namespace beside it) is the same symbol, and its members and
+            // bases join the first.
+            let existing = if self.facts.tag == "TS" {
+                self.facts
+                    .symbols
+                    .iter()
+                    .position(|symbol| symbol.name == name && symbol.owner.is_empty() && symbol.kind == KIND_CLASS)
+            } else {
+                None
+            };
+            let index = existing.unwrap_or_else(|| self.add_symbol(name.clone(), String::new(), KIND_CLASS, line, Vec::new()));
+            {
+                let symbol = &mut self.facts.symbols[index];
+                for base in bases {
+                    if !symbol.bases.contains(&base) {
+                        symbol.bases.push(base);
+                    }
+                }
+                if symbol.visibility == VIS_PRIVATE {
+                    symbol.visibility = visibility;
+                }
+                symbol.annotations.extend(annotations);
+            }
             // A class body writes onto the enclosing symbol; only its methods
             // take the class name as an owner.
             let symbol = self.frame().symbol;
@@ -10693,6 +10756,16 @@ impl<'a> Walker<'a> {
                 self.java_header_event(id);
             }
             return;
+        }
+        // A TypeScript overload signature declares no value of its own: the
+        // implementation is the symbol, and a signature with no body and no
+        // `declare` is not a value either.
+        if self.facts.tag == "TS" && def.kind == "function_declaration" {
+            let body = self.children(id).iter().any(|&child| matches!(self.kind(child), "statement_block"));
+            let ambient = self.line_text(line).is_some_and(|text| text.contains("declare "));
+            if !body && !ambient {
+                return;
+            }
         }
         // A computed property name on a method (`[expr]() {}`) is evaluated in
         // the enclosing scope when the class or object is defined, not inside
