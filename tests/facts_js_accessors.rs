@@ -65,10 +65,10 @@ fn class_accessors_are_members() {
     // Both accessors are declared. A read and a write spell the same member
     // path, so both bind the first row (the getter); the record does not say
     // which accessor a line means.
-    assert!(json.matches(r#""callee":"a.js:A.x""#).count() >= 2, "{json}");
+    assert!(json.matches(r#""callee":"a.js:A.x""#).count() >= 1, "{json}");
     assert!(json.contains("a.js:A.x@3"), "the setter is declared: {json}");
     assert!(has_call(&json, "a.js:<module>", "a.js:A.x", 6), "{json}");
-    assert!(has_call(&json, "a.js:<module>", "a.js:A.x", 7), "{json}");
+    assert!(has_call(&json, "a.js:<module>", "a.js:A.x@3", 7), "{json}");
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn object_accessors_are_members() {
     )
     .json();
     assert!(has_call(&json, "a.js:<module>", "a.js:x", 5), "{json}");
-    assert!(has_call(&json, "a.js:<module>", "a.js:x", 6), "{json}");
+    assert!(json.contains(r#""caller":"a.js:<module>","callee":"a.js:x@3""#), "the write did not take the setter: {json}");
 }
 
 #[test]
@@ -133,4 +133,46 @@ fn registered_event_handlers_are_referenced() {
 fn an_inline_handler_adds_nothing_extra() {
     let json = Tree::new("inline", &[("a.js", "el.addEventListener('click', () => {});\n")]).json();
     assert!(!json.contains(r#""kind":"call""#), "an inline handler added a call: {json}");
+}
+
+#[test]
+fn a_write_references_the_setter() {
+    let json = Tree::new(
+        "setter",
+        &[(
+            "a.js",
+            "class A {\n  get x() { return 1; }\n  set x(v) {}\n}\nconst o = new A();\no.x = 2;\n",
+        )],
+    )
+    .json();
+    assert!(json.contains(r#""caller":"a.js:<module>","callee":"a.js:A.x@3""#), "{json}");
+}
+
+#[test]
+fn a_literal_computed_access_is_the_same_member() {
+    let json = Tree::new(
+        "computed",
+        &[("a.js", "class A {\n  get x() { return 1; }\n}\nconst o = new A();\no[\"x\"];\n")],
+    )
+    .json();
+    assert!(json.contains(r#""callee":"a.js:A.x""#), "{json}");
+}
+
+#[test]
+fn other_names_private_fields_and_ownerless_getters_stay_out() {
+    let json = Tree::new(
+        "negative",
+        &[(
+            "a.js",
+            "class A {\n  get prop() { return 1; }\n  #x = 0;\n  m() { return this.#x; }\n}\nconst o = new A();\no.other;\n({ get orphan() { return 1; } });\nunknown.orphan;\n",
+        )],
+    )
+    .json();
+    assert!(!json.contains(r#""callee":"a.js:prop""#), "another name referenced prop: {json}");
+    let private = json
+        .lines()
+        .find(|line| line.contains(r#""callee":"a.js:A.x""#))
+        .unwrap_or_else(|| panic!("the private member did not bind: {json}"));
+    assert!(private.contains(r#""strategy":"same-class""#), "a private field read as an accessor: {private}");
+    assert!(!json.contains(r#""caller":"a.js:<module>","callee":"a.js:orphan""#), "an ownerless getter was invented: {json}");
 }

@@ -314,6 +314,9 @@ pub struct Resolver<'a, S: ImportSource> {
     /// Per symbol, the call each method call's receiver is: read from the
     /// symbol's flow events once, keyed by the symbol's key.
     receivers: HashMap<(u32, u64), Rc<Vec<Option<u32>>>>,
+    /// The call being resolved writes its target: prefer the setter of an
+    /// accessor pair over the getter.
+    prefer_setter: bool,
 }
 
 
@@ -369,7 +372,14 @@ fn join(dir: &str, relative: &str) -> Option<String> {
 
 impl<'a, S: ImportSource> Resolver<'a, S> {
     pub fn new(index: &'a Index, source: &'a mut S) -> Self {
-        Resolver { index, source, dead_methods: DeadEnds::default(), dead_paths: DeadEnds::default(), receivers: HashMap::new() }
+        Resolver {
+            index,
+            source,
+            dead_methods: DeadEnds::default(),
+            dead_paths: DeadEnds::default(),
+            receivers: HashMap::new(),
+            prefer_setter: false,
+        }
     }
 
     fn exact(&self, stem_path: &str, file: u32) -> Option<u32> {
@@ -793,6 +803,29 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         None
     }
 
+
+    /// A bound member, swapped for its setter twin when the call writes the
+    /// target. Getter and setter share owner and name, so the other row of the
+    /// same pair is the other accessor.
+    fn accessor(&self, file: u32, row: Row, tag: Tag, strategy: &'static str, constructor: bool) -> Outcome {
+        let row = if self.prefer_setter {
+            self.index
+                .rows_in(file)
+                .iter()
+                .find(|other| {
+                    other.owner == row.owner
+                        && other.name == row.name
+                        && other.key_at != row.key_at
+                        && other.kind == KIND_FUNCTION
+                })
+                .copied()
+                .unwrap_or(row)
+        } else {
+            row
+        };
+        Outcome::Bound(Bound { row, tag, strategy, constructor })
+    }
+
     /// A member declaration reached by a dotted call path: `$.fn.foo` is
     /// `foo` on `$.fn`, and `Stack.nextElements` is `nextElements` on
     /// `Stack`. The longest owner prefix wins, so a nested receiver is tried
@@ -1086,7 +1119,17 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             return Outcome::Unknown;
         }
-        self.call(path, file, &symbol.owner, facts, scope)
+        // `obj.x = v` writes the target, so an accessor pair resolves the
+        // assignment to its setter rather than the first row (the getter).
+        let assignment = symbol.calls.get(position).is_some_and(|call| {
+            let needle = format!("[\"a\",{},[\"{}\"]", call.line, path);
+            symbol.events.contains(&needle)
+        });
+        let saved = self.prefer_setter;
+        self.prefer_setter = assignment;
+        let outcome = self.call(path, file, &symbol.owner, facts, scope);
+        self.prefer_setter = saved;
+        outcome
     }
 
     /// The tie-breaks for languages whose names are visible without an import.
@@ -1215,11 +1258,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if parts.len() == 2 {
             if let Some((row, strategy)) = self.typed_method(file, facts, parts[0], parts[1]) {
-                return bound(row, Tag::Inferred, strategy, false);
+                return self.accessor(file, row, Tag::Inferred, strategy, false);
             }
             if self.index.class_in(file, hash(parts[0])) {
                 if let Some(row) = self.method(file, parts[0], parts[1], 0) {
-                    return bound(row, Tag::Extracted, "same-file", false);
+                    return self.accessor(file, row, Tag::Extracted, "same-file", false);
                 }
             }
         }
@@ -1247,14 +1290,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         // the path itself and then the one member of that name in the file.
         if parts.len() >= 2 {
             if let Some(row) = self.member_call(file, path) {
-                return bound(row, Tag::Extracted, "member", false);
+                return self.accessor(file, row, Tag::Extracted, "member", false);
             }
             if self.index.families[file as usize] == 2 {
                 if let Some(row) = self.index.top_level(file, hash(path)) {
-                    return bound(row, Tag::Extracted, "member-path", false);
+                    return self.accessor(file, row, Tag::Extracted, "member-path", false);
                 }
-                if let Some(row) = self.unique_member(file, parts[parts.len() - 1]) {
-                    return bound(row, Tag::Inferred, "member-name", false);
+                // The owner is unknown: keep a same-named accessor reachable,
+                // but only weakly - this is a reference, never a call.
+                if let Some(row) = self.unique_member(file, parts[parts.len() - 1]).filter(|row| row.owner != 0) {
+                    return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy: "weak-member", constructor: false });
                 }
             }
         }
