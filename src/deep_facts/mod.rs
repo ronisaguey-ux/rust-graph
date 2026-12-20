@@ -1591,6 +1591,59 @@ impl<'a> Walker<'a> {
         self.facts.symbols.len() - 1
     }
 
+    /// One enum case as a member of the enum that declares it: `State.active`
+    /// with owner `State`. The owner is the frame's class, which the enum's
+    /// own body set when it opened.
+    fn enum_variant_member(&mut self, id: u32) {
+        let owner = self.frame().class.clone();
+        if owner.is_empty() {
+            return;
+        }
+        let Some(name) = self.first_identifier(id) else {
+            return;
+        };
+        let line = self.line(id);
+        if self
+            .facts
+            .symbols
+            .iter()
+            .any(|symbol| symbol.owner == owner && symbol.name == name && symbol.line == line)
+        {
+            return;
+        }
+        self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
+    }
+
+    /// Dart lists plain enum values as bare identifiers in the enum body, and
+    /// enhanced ones as entries with their own node. Each is a member of the
+    /// enum named by the enclosing declaration.
+    fn dart_enum_members(&mut self, id: u32) {
+        let owner = self.frame().class.clone();
+        if owner.is_empty() {
+            return;
+        }
+        let members: Vec<u32> = self
+            .children(id)
+            .into_iter()
+            .filter(|&child| matches!(self.kind(child), "identifier" | "enum_constant"))
+            .collect();
+        for member in members {
+            let Some(name) = self.first_identifier(member) else {
+                continue;
+            };
+            let line = self.line(member);
+            if self
+                .facts
+                .symbols
+                .iter()
+                .any(|symbol| symbol.owner == owner && symbol.name == name && symbol.line == line)
+            {
+                continue;
+            }
+            self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, Vec::new());
+        }
+    }
+
     /// `base`, or `base@line` when `base` is taken, or `base@line#n` when
     /// that is taken too: a key is unique within the file.
     pub(crate) fn unique_key(&mut self, base: String, line: u32) -> String {
@@ -3359,6 +3412,17 @@ impl<'a> Walker<'a> {
         let kind = self.kind(id);
         if kind == "export_statement" {
             self.export_depth += 1;
+        }
+        // An enum case is a member of its enum: it has an owner and a name a
+        // reference can be tied to. The readers below walk the members of an
+        // enum as statements, so without this row `State.active` exists only
+        // as text and a bare `active` resolves to nothing.
+        if (self.language.name == "swift" && kind == "enum_case_declaration")
+            || (self.is_rust() && kind == "enum_variant")
+        {
+            self.enum_variant_member(id);
+        } else if self.language.name == "dart" && kind == "enum_body" {
+            self.dart_enum_members(id);
         }
         if self.is_rust() && self.enter_rust(id) {
             return;
