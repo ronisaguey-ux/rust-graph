@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_MODULE};
+use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE};
 #[cfg(feature = "coroner-facts")]
 use crate::facts::{CommentMetrics, CoronerSymbol, BINDING_PARAM};
 use crate::index::Index;
@@ -658,6 +658,26 @@ fn resolve_file(
             calls.push(']');
         }
         calls.push(']');
+        // A member that overrides or witnesses a base member is used by
+        // whatever calls the base: record the reference so the witness is not
+        // read as dead. The base is searched only when the owner is a type in
+        // this file, which is what bases_of needs to say anything.
+        if symbol.kind == KIND_FUNCTION && !symbol.owner.is_empty() {
+            if let Some(base) = resolver.overridden(id, &symbol.owner, &symbol.name) {
+                let target = index.id(&base);
+                if target != caller {
+                    let mut edge = String::from("{\"caller\":");
+                    push_string(&mut edge, &caller);
+                    edge.push_str(",\"callee\":");
+                    push_string(&mut edge, &target);
+                    edge.push_str(&format!(
+                        ",\"line\":{},\"kind\":\"inherit\",\"tag\":\"EXTRACTED\",\"strategy\":\"override\"}}",
+                        symbol.line
+                    ));
+                    out.edges.row(&edge)?;
+                }
+            }
+        }
         if !symbol.events.is_empty() {
             let mut row = String::with_capacity(symbol.events.len() + calls.len() + 64);
             row.push_str("{\"symbol\":");
