@@ -9320,6 +9320,7 @@ impl<'a> Walker<'a> {
             }
             "return_statement" => self.return_statement(id),
             "variable_declarator" if self.is_js() => self.declarator(id),
+            "jsx_element" if self.is_js() => self.jsx_references(id),
             "assignment_expression" | "augmented_assignment_expression" if self.is_js() => {
                 self.assignment_definition(id)
             }
@@ -10300,6 +10301,73 @@ impl<'a> Walker<'a> {
     }
 
     // -- definitions --------------------------------------------------------
+
+
+    /// `<Foo />`, `<Foo.Bar />` and `<Foo onClick={handler} />`: the element
+    /// name is a reference to the component, and a bare name in an attribute
+    /// expression is a reference to what it passes. The walk records calls
+    /// alone, so a component or a handler used as a value had no fact at all.
+    /// Lowercase names are HTML tags, not components. The closing tag names the
+    /// same component and is not counted twice.
+    pub(crate) fn jsx_references(&mut self, id: u32) {
+        let mut opening = false;
+        let mut named = false;
+        for child in self.children(id) {
+            let kind = self.kind(child);
+            if kind == "jsx_tag_open" {
+                opening = true;
+                continue;
+            }
+            if !opening {
+                continue;
+            }
+            if matches!(kind, "jsx_tag_end" | "jsx_self_closing") {
+                break;
+            }
+            if !named && matches!(kind, "jsx_element_name" | "jsx_identifier" | "nested_identifier" | "jsx_namespace_name") {
+                named = true;
+                let text = self.text_string(child);
+                let head = text.split(['.', ':']).next().unwrap_or("");
+                if head.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) && !text.contains(':') {
+                    self.push_call(text, self.line(child));
+                }
+                continue;
+            }
+            if matches!(kind, "jsx_attribute" | "jsx_spread_attribute") {
+                self.jsx_attribute_references(child);
+            }
+        }
+    }
+
+    /// The bare names an attribute expression holds: `{handler}` references
+    /// `handler`, `{theme.colors}` references `theme.colors`. A call is
+    /// already a fact of its own and is left to the expression walk.
+    fn jsx_attribute_references(&mut self, id: u32) {
+        let mut expressions: Vec<u32> = Vec::new();
+        for child in self.children(id) {
+            match self.kind(child) {
+                "jsx_expression" => expressions.push(child),
+                "jsx_attribute_value" => expressions.extend(
+                    self.children(child).into_iter().filter(|&inner| self.kind(inner) == "jsx_expression"),
+                ),
+                _ => {}
+            }
+        }
+        for expression in expressions {
+            for child in self.children(expression) {
+                if matches!(
+                    self.kind(child),
+                    "identifier" | "member_expression" | "nested_identifier" | "property_identifier"
+                ) {
+                    let path = self.path_of(child);
+                    if !path.is_empty() && !path.starts_with('.') {
+                        let line = self.line(child);
+                        self.push_call(path, line);
+                    }
+                }
+            }
+        }
+    }
 
     pub(crate) fn open_definition(&mut self, id: u32, def: &Def) {
         let line = self.line(id);
