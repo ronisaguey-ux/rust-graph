@@ -137,3 +137,31 @@ fn the_guard_agrees_on_trailing_closures_and_attributes() {
         assert!(!verdict.lost(), "{source}: {}", verdict.detail());
     }
 }
+
+#[test]
+fn a_member_call_with_a_trailing_closure_keeps_its_receiver() {
+    let source = "func run(items: [Int]) {\n    items.forEach { item in\n        consume(item)\n    }\n}\n";
+    let calls = calls_of(source, "run");
+    assert!(
+        calls.iter().any(|call| call == "items.forEach"),
+        "the member callee lost its receiver: {calls:?}"
+    );
+    assert!(calls.iter().any(|call| call == "consume"), "the closure body's call is missing: {calls:?}");
+}
+
+#[test]
+fn a_plain_call_with_a_trailing_closure_keeps_both_names() {
+    let source = "func run() {\n    VStack {\n        Text(\"x\")\n    }\n}\n";
+    let calls = calls_of(source, "run");
+    assert!(calls.iter().any(|call| call == "VStack"), "the trailing-closure callee is missing: {calls:?}");
+    assert!(calls.iter().any(|call| call == "Text"), "the closure body's call is missing: {calls:?}");
+}
+
+#[test]
+fn a_call_with_parenthesised_and_trailing_arguments_keeps_both() {
+    let source = "func run() {\n    Window(Text(title), id: 1) {\n        LibraryView()\n    }\n}\n";
+    let calls = calls_of(source, "run");
+    assert!(calls.iter().any(|call| call == "Window"), "the callee is missing: {calls:?}");
+    assert!(calls.iter().any(|call| call == "Text"), "the parenthesised argument's call is missing: {calls:?}");
+    assert!(calls.iter().any(|call| call == "LibraryView"), "the trailing closure body's call is missing: {calls:?}");
+}
