@@ -2552,3 +2552,128 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+impl<'a> Walker<'a> {
+    /// The source text of a 1-based line, used to name a declaration whose
+    /// grammar node lost its head (`def this` in Scala).
+    pub(crate) fn scala_source_line(&self, line: u32) -> &str {
+        let start = self.line_starts.get(line.saturating_sub(1) as usize).copied().unwrap_or(0) as usize;
+        let end = self.line_starts.get(line as usize).copied().unwrap_or(self.src.len() as u32) as usize;
+        if start > end || end > self.src.len() {
+            return "";
+        }
+        std::str::from_utf8(&self.src[start..end]).unwrap_or("")
+    }
+
+    /// The tree-sitter Scala grammar gives a nested import no node: `import`
+    /// inside a class or object body comes back as an ERROR whose `import`
+    /// child has no children, and the rest of the line is read as expressions.
+    /// The one-pass reader still files the import, so every file with one lost
+    /// its line (76 files, one row each, in the scala corpus). Read those
+    /// imports off the source, the way the Objective-C declarations are, and
+    /// spell them exactly as the lexer does.
+    pub(crate) fn scala_import_lines(&mut self) {
+        let taken: std::collections::HashSet<u32> = self.facts.imports.iter().map(|imp| imp.line).collect();
+        let count = self.line_starts.len();
+        for index in 0..count {
+            let start = self.line_starts[index] as usize;
+            let end = self.line_starts.get(index + 1).map(|&at| at as usize).unwrap_or(self.src.len());
+            let line = index as u32 + 1;
+            if taken.contains(&line) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&self.src[start..end]);
+            let trimmed = text.trim();
+            let Some(rest) = trimmed.strip_prefix("import ").map(str::trim) else { continue };
+            if let Some(open) = rest.find('{') {
+                let prefix = rest[..open].trim_end_matches('.').trim().to_string();
+                let Some(close) = rest[open..].find('}').map(|at| open + at) else { continue };
+                for selector in rest[open + 1..close].split(',') {
+                    let selector = selector.trim();
+                    if selector.is_empty() {
+                        continue;
+                    }
+                    let (name, alias) = match selector.split_once("=>") {
+                        Some((name, alias)) => (name.trim().to_string(), alias.trim().to_string()),
+                        None => (selector.to_string(), selector.to_string()),
+                    };
+                    self.facts.imports.push(Import {
+                        line,
+                        module: prefix.clone(),
+                        name,
+                        alias,
+                        kind: IMPORT_MODULE,
+                        ..Import::default()
+                    });
+                }
+            } else {
+                let module = rest.trim_end_matches(';').trim().to_string();
+                let alias = module.rsplit('.').next().unwrap_or("").to_string();
+                self.facts.imports.push(Import {
+                    line,
+                    module,
+                    name: String::new(),
+                    alias,
+                    kind: IMPORT_MODULE,
+                    ..Import::default()
+                });
+            }
+        }
+    }
+
+    /// `val x = f()`: a Scala val/var is not a definition node the walk
+    /// opens, so nothing formed the initializer and every call written there
+    /// (`new Array[T](n)`) was missing from the call table. Form only the
+    /// value after `=` - the type and modifiers are not calls.
+    pub(crate) fn scala_val_definition(&mut self, id: u32) {
+        let children = self.children(id);
+        if let Some(at) = children.iter().position(|&child| self.text_string(child) == "=") {
+            if let Some(&value) = children.get(at + 1) {
+                let form = self.form(value);
+                // The one-pass reader files a `val`/`var` with an initialiser
+                // as an `a` event naming the bound identifier. Reading only the
+                // value left every member of a trait/object body without that
+                // event: the CST folded the whole body into one `x` on the
+                // header line, so every binding lost its line (21 rows in
+                // AnsiColor.scala alone).
+                // The binders are the identifiers before the type annotation:
+                // `var a, b: T = …` declares both, and a type annotation
+                // (`val A: RecordType = …`) puts another identifier after the
+                // colon, which is not a binder (21 rows in RecordType.scala).
+                // Only the first was read, so `b` was missing from every such
+                // line.
+                let colon = children[..at].iter().position(|&child| self.text_string(child) == ":").unwrap_or(at);
+                let names: Vec<String> = children[..colon]
+                    .iter()
+                    .filter(|&&child| self.kind(child) == "identifier")
+                    .map(|&child| self.text_string(child))
+                    .collect();
+                if !names.is_empty() {
+                    let line = self.line(id);
+                    // The lexer also binds a val whose initialiser is a
+                    // constructor call to the class it builds
+                    // (`val bldr = new JLSBuilder(..)` binds `bldr` to
+                    // `JLSBuilder`). Reading only the event left every such
+                    // typed member as a variable the CST missed.
+                    if let Some(class) = self.constructed(value) {
+                        for name in &names {
+                            self.facts.vars.push((name.clone(), class.clone()));
+                        }
+                    }
+                    self.lexer_event(b'a', line, &names, &form, false);
+                }
+            }
+        }
+    }
+
+    /// `(x: T) => self.apply(x)`: Scala's lambda body is an expression, and
+    /// nothing formed it, so every call written there was missing from the
+    /// call table. A nested lambda is visited on its own.
+    pub(crate) fn scala_lambda_expression(&mut self, id: u32) {
+        let mut calls = Vec::new();
+        self.scala_calls_in_lambda(id, &mut calls);
+        for call in calls {
+            self.form(call);
+        }
+    }
+}
