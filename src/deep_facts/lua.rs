@@ -76,6 +76,7 @@ impl<'a> Walker<'a> {
                                 calls: Vec::new(),
                                 events: String::new(),
                                 visibility: 0,
+                                annotations: Vec::new(),
                             });
                         }
                     }
@@ -112,6 +113,7 @@ impl<'a> Walker<'a> {
                             calls: Vec::new(),
                             events: String::new(),
                             visibility: 0,
+                            annotations: Vec::new(),
                         });
                     }
                 }
@@ -991,6 +993,7 @@ impl<'a> Walker<'a> {
                                 calls: Vec::new(),
                                 events: String::new(),
                                 visibility: 0,
+                                annotations: Vec::new(),
                             });
                         }
                     }
@@ -1027,6 +1030,7 @@ impl<'a> Walker<'a> {
                             calls: Vec::new(),
                             events: String::new(),
                             visibility: 0,
+                            annotations: Vec::new(),
                         });
                     }
                 }
