@@ -555,6 +555,109 @@ struct Sections {
     flows: Section,
 }
 
+/// The two sides of a JNI name, collected while files resolve and linked once
+/// every file has been seen: the C export may be written before the Java
+/// class it belongs to.
+#[derive(Default)]
+struct JniRefs {
+    exports: Vec<JniExport>,
+    java: Vec<JniMethod>,
+}
+
+struct JniExport {
+    id: String,
+    module: String,
+    class: String,
+    method: String,
+    line: u32,
+}
+
+struct JniMethod {
+    owner: String,
+    name: String,
+    id: String,
+}
+
+/// The class and method a JNI export name encodes: `Java_com_x_Y_foo` is
+/// `Y.foo`, and an overload's signature suffix (`Java_com_x_Y_foo__I`) is
+/// dropped. `_1`, `_2`, `_3` and `_0xxxx` are JNI's escapes for `_`, `;`,
+/// `[` and a unicode code point.
+///
+/// Only the simple class name survives: a record has no package declaration,
+/// so `com.x.Y` and `org.z.Y` are the same owner here. The linker below
+/// refuses a name two classes declare rather than picking one.
+fn jni_target(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("Java_")?;
+    let rest = rest.split("__").next().unwrap_or(rest);
+    let mut segments = vec![String::new()];
+    let bytes = rest.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'_' {
+            segments.last_mut()?.push(bytes[at] as char);
+            at += 1;
+            continue;
+        }
+        match bytes.get(at + 1) {
+            Some(b'1') => {
+                segments.last_mut()?.push('_');
+                at += 2;
+            }
+            Some(b'2') => {
+                segments.last_mut()?.push(';');
+                at += 2;
+            }
+            Some(b'3') => {
+                segments.last_mut()?.push('[');
+                at += 2;
+            }
+            Some(b'0') if at + 6 <= bytes.len() => {
+                let code = u32::from_str_radix(&rest[at + 2..at + 6], 16).ok()?;
+                segments.last_mut()?.push(char::from_u32(code)?);
+                at += 6;
+            }
+            _ => {
+                segments.push(String::new());
+                at += 1;
+            }
+        }
+    }
+    let method = segments.pop()?;
+    let class = segments.pop()?;
+    (!class.is_empty() && !method.is_empty()).then_some((class, method))
+}
+
+/// Writes the JNI links. The export is an entry point whether or not the Java
+/// side is in the tree: the JVM loads it by name. When exactly one declaration
+/// has the decoded owner and name it is referenced too, so it is not read as
+/// dead; an overload set the name cannot decide stays unlinked.
+fn jni_links(jni: &JniRefs, out: &mut Sections) -> io::Result<()> {
+    for export in &jni.exports {
+        let mut edge = String::from("{\"caller\":");
+        push_string(&mut edge, &export.module);
+        edge.push_str(",\"callee\":");
+        push_string(&mut edge, &export.id);
+        edge.push_str(&format!(
+            ",\"line\":{},\"kind\":\"include\",\"tag\":\"EXTRACTED\",\"strategy\":\"jni-export\"}}",
+            export.line
+        ));
+        out.edges.row(&edge)?;
+        let mut hits = jni.java.iter().filter(|method| method.owner == export.class && method.name == export.method);
+        if let (Some(method), None) = (hits.next(), hits.next()) {
+            let mut edge = String::from("{\"caller\":");
+            push_string(&mut edge, &export.id);
+            edge.push_str(",\"callee\":");
+            push_string(&mut edge, &method.id);
+            edge.push_str(&format!(
+                ",\"line\":{},\"kind\":\"jni\",\"tag\":\"EXTRACTED\",\"strategy\":\"native\"}}",
+                export.line
+            ));
+            out.edges.row(&edge)?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_file(
     id: u32,
     facts: &Facts,
@@ -563,8 +666,45 @@ fn resolve_file(
     index: &Index,
     out: &mut Sections,
     stats: &mut Stats,
+    jni: &mut JniRefs,
 ) -> io::Result<()> {
     let scope = scope_of(&facts.tag);
+    let module = facts
+        .symbols
+        .iter()
+        .find(|symbol| symbol.kind == KIND_MODULE)
+        .map(|symbol| format!("{path}:{}", symbol.key));
+    match facts.tag.as_str() {
+        "C" | "CPP" | "OBJC" => {
+            if let Some(module) = module {
+                for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == KIND_FUNCTION) {
+                    if let Some((class, method)) = jni_target(&symbol.name) {
+                        jni.exports.push(JniExport {
+                            id: format!("{path}:{}", symbol.key),
+                            module: module.clone(),
+                            class,
+                            method,
+                            line: symbol.line,
+                        });
+                    }
+                }
+            }
+        }
+        "JAVA" | "KT" => {
+            for symbol in facts
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.kind == KIND_FUNCTION && !symbol.owner.is_empty())
+            {
+                jni.java.push(JniMethod {
+                    owner: symbol.owner.clone(),
+                    name: symbol.name.clone(),
+                    id: format!("{path}:{}", symbol.key),
+                });
+            }
+        }
+        _ => {}
+    }
     let mut resolver = Resolver::new(index, reader);
     for import in &facts.imports {
         let mut row = String::from("{\"file\":");
@@ -774,6 +914,7 @@ pub fn build(options: &Options) -> io::Result<()> {
         flows: Section::new(scratch.file("flows"))?,
     };
     let mut stats = Stats::default();
+    let mut jni = JniRefs::default();
     let mut symbol_count = 0u64;
     let total_files = reader.entries.len();
     for id in 0..total_files as u32 {
@@ -803,8 +944,9 @@ pub fn build(options: &Options) -> io::Result<()> {
         let language = stats.languages.entry(facts.tag.clone()).or_default();
         language.0 += 1;
         language.1 += defined;
-        resolve_file(id, &facts, &path, &mut reader, &index, &mut sections, &mut stats)?;
+        resolve_file(id, &facts, &path, &mut reader, &index, &mut sections, &mut stats, &mut jni)?;
     }
+    jni_links(&jni, &mut sections)?;
 
     let render = |out: &mut dyn Write, sections: Sections| -> io::Result<()> {
         write!(
