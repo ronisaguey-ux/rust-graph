@@ -220,50 +220,16 @@ impl<'a> Walker<'a> {
                 }
                 j += 1;
             }
-            let mut i = 0usize;
-            while i < bytes.len() {
-                if code[i] && is_id_start(bytes[i]) {
-                    let st = i;
-                    while i < bytes.len() && code[i] && (is_id_cont(bytes[i]) || bytes[i] == b'.') {
-                        i += 1;
+            // A call is a command word, not every word: the first word of a
+            // command, the word a wrapper runs (`sudo helper`, `xargs helper`,
+            // `find -exec helper`), and the commands inside a substitution.
+            // `echo helper` names `echo` only.
+            for word in shell_command_words(raw_line) {
+                for &si in &call_syms {
+                    if si < n_syms && existing_calls[si].insert((word.clone(), ln32)) {
+                        self.facts.symbols[si].calls.push(Call { path: word.clone(), line: ln32 });
                     }
-                    let w = raw_line[st..i].trim_matches('.');
-                    // `$name` is a variable read, not a command: its value is
-                    // what may dispatch (the dollar scan above), and a bare
-                    // `$undefined_cmd` names nothing.
-                    if st > 0 && bytes[st - 1] == 0x24 {
-                        continue;
-                    }
-                    // Emit call for identifiers in command position or followed by `(` or whitespace/arg
-                    if !w.is_empty() {
-                        let mut cands: Vec<&str> = vec![w];
-                        if w == "this" {
-                            cands.push("self");
-                        }
-                        if w.contains('-') {
-                            for part in w.split('-') {
-                                if !part.is_empty() && is_id_start(part.as_bytes()[0]) {
-                                    cands.push(part);
-                                    if part == "this" { cands.push("self"); }
-                                }
-                            }
-                        }
-                        if let Some((_, last_seg)) = w.rsplit_once('.') {
-                            if !last_seg.is_empty() && is_id_start(last_seg.as_bytes()[0]) {
-                                cands.push(last_seg);
-                            }
-                        }
-                        for cand in cands {
-                            for &si in &call_syms {
-                                if si < n_syms && existing_calls[si].insert((cand.to_string(), ln32)) {
-                                    self.facts.symbols[si].calls.push(Call { path: cand.to_string(), line: ln32 });
-                                }
-                            }
-                        }
-                    }
-                    continue;
                 }
-                i += 1;
             }
         }
 
@@ -1083,4 +1049,243 @@ fn shell_command_assignment(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((name.to_string(), value.to_string()))
+}
+
+/// The words and separator tokens of a shell line. Quotes are removed and a
+/// quoted run stays one word (`"source ./lib.sh"` is one word); `;`, `|`, `&`,
+/// `(`, `)`, `{` and `}` are tokens of their own, because each opens a new
+/// command position.
+fn shell_tokens(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has = false;
+    let mut quote: u8 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            } else if b == b'\\' && quote == b'"' && i + 1 < bytes.len() {
+                i += 1;
+                cur.push(bytes[i] as char);
+            } else {
+                cur.push(b as char);
+            }
+            has = true;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = b;
+                has = true;
+            }
+            b'#' if !has => break,
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                if has {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            b';' | b'|' | b'&' | b'(' | b')' | b'{' | b'}' => {
+                if has {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+                out.push((b as char).to_string());
+            }
+            _ => {
+                cur.push(b as char);
+                has = true;
+            }
+        }
+        i += 1;
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+/// `NAME=value` as the shell writes an assignment word.
+fn shell_is_assignment(word: &str) -> bool {
+    let Some(eq) = word.find('=') else {
+        return false;
+    };
+    let name = &word[..eq];
+    !name.is_empty()
+        && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Leading options of a wrapper, as many words as they take.
+fn shell_skip_options(rest: &[String]) -> usize {
+    let mut n = 0;
+    while n < rest.len() && rest[n].starts_with('-') && !matches!(rest[n].as_str(), "-" | "--") {
+        n += 1;
+    }
+    if n < rest.len() && matches!(rest[n].as_str(), "-" | "--") {
+        n += 1;
+    }
+    n
+}
+
+/// How many words after a wrapper come before the command it runs, when the
+/// word is a wrapper at all. `sudo helper` runs `helper`; `timeout 5 helper`
+/// spends one word on the duration; `env FOO=1 helper` on assignments;
+/// `flock /tmp/lock helper` on the lock file; `export -f helper` on the flag.
+fn shell_wrapper_skip(word: &str, rest: &[String]) -> Option<usize> {
+    match word {
+        "sudo" | "nice" | "nohup" | "command" | "builtin" | "exec" | "xargs" | "parallel" | "watch"
+        | "ionice" | "stdbuf" | "setsid" | "time" => Some(shell_skip_options(rest)),
+        "timeout" => {
+            let mut n = shell_skip_options(rest);
+            if rest.get(n).is_some_and(|token| token.as_bytes().first().is_some_and(|b| b.is_ascii_digit())) {
+                n += 1;
+            }
+            Some(n)
+        }
+        "env" => {
+            let mut n = 0;
+            while n < rest.len() && (rest[n].starts_with('-') || shell_is_assignment(&rest[n])) {
+                n += 1;
+            }
+            Some(n)
+        }
+        "flock" => {
+            let mut n = shell_skip_options(rest);
+            if n < rest.len() {
+                n += 1;
+            }
+            Some(n)
+        }
+        "mapfile" | "readarray" => {
+            let mut n = 0;
+            while n < rest.len() && rest[n].starts_with('-') {
+                if matches!(rest[n].as_str(), "-C" | "-c") {
+                    return Some(n + 1);
+                }
+                n += 1;
+            }
+            None
+        }
+        "export" | "declare" | "typeset" | "local" | "readonly" => {
+            if rest.first().is_some_and(|token| matches!(token.as_str(), "-f" | "--function")) {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        "trap" => {
+            if rest.first().is_some_and(|token| token == "-") {
+                None
+            } else {
+                Some(0)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The command words of a line: the word that opens a command, the word a
+/// wrapper runs, and whatever runs inside a command substitution. Arguments
+/// are not commands, so `echo helper` names `echo` alone.
+fn shell_command_words(line: &str) -> Vec<String> {
+    let toks = shell_tokens(line);
+    let mut out = Vec::new();
+    let mut expect = true;
+    let mut i = 0usize;
+    while i < toks.len() {
+        let token = toks[i].as_str();
+        if matches!(token, ";" | "|" | "&" | "(" | ")" | "{" | "}") {
+            expect = true;
+            i += 1;
+            continue;
+        }
+        if matches!(token, "!" | "then" | "do" | "else" | "elif" | "if" | "while" | "until") {
+            i += 1;
+            continue;
+        }
+        if !expect {
+            // `find . -exec helper {} \;`: the word after -exec is a command.
+            if matches!(token, "-exec" | "-execdir") {
+                expect = true;
+            }
+            i += 1;
+            continue;
+        }
+        if shell_is_assignment(token) {
+            i += 1;
+            continue;
+        }
+        // `$cmd` is a variable, whose value the caller dispatches; it is not
+        // itself a command name.
+        if token.as_bytes().first() == Some(&0x24) {
+            expect = false;
+            i += 1;
+            continue;
+        }
+        out.push(token.to_string());
+        match shell_wrapper_skip(token, &toks[i + 1..]) {
+            Some(skip) => {
+                i += 1 + skip;
+                expect = true;
+            }
+            None => {
+                expect = false;
+                i += 1;
+            }
+        }
+    }
+    out.extend(shell_substitution_words(line));
+    out
+}
+
+/// The commands a line runs inside `$(...)` or backticks. A substitution is a
+/// command list of its own, whatever position it sits in.
+fn shell_substitution_words(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let code = shell_code_mask(line);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !code[i] {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            if let Some(offset) = line[i + 1..].find('`') {
+                let end = i + 1 + offset;
+                out.extend(shell_command_words(&line[i + 1..end]));
+                i = end + 1;
+                continue;
+            }
+        }
+        if bytes[i] == 0x24 && bytes.get(i + 1) == Some(&b'(') {
+            let mut depth = 0i32;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 && j < bytes.len() {
+                out.extend(shell_command_words(&line[i + 2..j]));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }

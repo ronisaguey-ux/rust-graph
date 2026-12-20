@@ -154,3 +154,29 @@ fn an_undefined_command_variable_names_nothing() {
     let json = tree.json();
     assert!(no_edge_to(&json, "undefined_cmd"), "$undefined_cmd produced an edge");
 }
+
+#[test]
+fn a_wrapped_word_is_a_command() {
+    // Wrappers run the word after them: find's -exec, xargs, sudo, timeout's
+    // duration, env's assignments, and a quoted word in command position.
+    let tree = Tree::new(
+        "wrapped",
+        &[(
+            "main.sh",
+            "helper() { :; }\nfind . -type f -exec helper {} \\;\nxargs helper\nsudo helper\ntimeout 5 helper\nenv FOO=1 helper\n\"helper\"\n",
+        )],
+    );
+    let json = tree.json();
+    for line in [2, 3, 4, 5, 6, 7] {
+        assert!(edge(&json, "main.sh:<module>", "main.sh:helper", line), "line {line} did not reference helper");
+    }
+}
+
+#[test]
+fn a_function_defined_after_use_still_resolves() {
+    // The call is written first; the declaration later in the file is what it
+    // names. Resolution is over the whole file, not only what came before.
+    let tree = Tree::new("later", &[("main.sh", "helper\nhelper() { :; }\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:helper", 1), "a later definition did not resolve");
+}
