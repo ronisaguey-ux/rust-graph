@@ -543,13 +543,24 @@ impl<'a> Walker<'a> {
                         j -= 1;
                     }
                     let callee = sg[j..end].trim_start_matches('.');
-                    if !callee.is_empty() {
+                    // `func f(`, `init(`, `case bar(Int)`: a name after a
+                    // declaration keyword is the declaration's own name, not
+                    // a call. The lexer opens a symbol there and records no
+                    // call, so reading it as one marked every declared
+                    // function as used by itself.
+                    let before = sg[..j].trim_end();
+                    let prev = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                    if !callee.is_empty()
+                        && !before.ends_with('@')
+                        && !matches!(callee, "init" | "deinit" | "subscript")
+                        && !matches!(prev, "func" | "init" | "subscript" | "class" | "struct" | "enum" | "protocol" | "extension" | "actor" | "typealias" | "operator" | "case" | "var" | "let")
+                    {
                         push_call(callee);
                     }
                 }
                 ci += 1;
             }
-            for kw in ["consume ", "some "] {
+            for kw in ["consume "] {
                 let mut pos = 0usize;
                 while let Some(p) = sg[pos..].find(kw) {
                     let abs_p = pos + p;
@@ -1586,7 +1597,16 @@ impl<'a> Walker<'a> {
                         let r0 = rk;
                         while rk < trimmed_code.len() && (trimmed_code[rk].is_ascii_alphanumeric() || trimmed_code[rk] == b'_' || trimmed_code[rk] == b'.') { rk += 1; }
                         let full = String::from_utf8_lossy(&trimmed_code[r0..rk]).trim_matches('.').to_string();
+                        // `@available(`, `func f(`, `case bar(Int)`: an attribute
+                        // or a declaration head is not a call, whatever the
+                        // line's first word is.
+                        let before = String::from_utf8_lossy(&trimmed_code[..r0]);
+                        let before_trimmed = before.trim_end();
+                        let prev_word = before_trimmed.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                        let declaration_head = before_trimmed.ends_with('@')
+                            || matches!(prev_word, "func" | "init" | "subscript" | "class" | "struct" | "enum" | "protocol" | "extension" | "actor" | "typealias" | "operator" | "case" | "var" | "let");
                         if !full.is_empty() && rk < trimmed_code.len() && trimmed_code[rk] == b'('
+                            && !declaration_head
                             && !matches!(full.as_str(), "if" | "while" | "switch" | "catch" | "guard" | "for" | "init" | "deinit" | "subscript")
                         {
                             let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
