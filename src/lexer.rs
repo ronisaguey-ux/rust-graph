@@ -108,6 +108,32 @@ impl<'a> Lexer<'a> {
             || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA"))
     }
 
+    /// Whether the `/` at `start`, right after a `<`, closes a JSX tag:
+    /// `</name>`. The one-pass reader has no JSX text mode, so the `/` in
+    /// `</b>` looked like a regex opener and swallowed the tag as `/b></`;
+    /// `jsx_skip` then never saw the element's end and every name in it was
+    /// read as code. In real JavaScript a `/` there is a regex only if it
+    /// closes before the tag's `>`, which `</name>` never does.
+    fn jsx_closing_tag(&self, start: usize) -> bool {
+        if !matches!(self.lang.tag, "JS" | "JSX" | "TS" | "TSX") || start == 0 || self.src[start - 1] != b'<' {
+            return false;
+        }
+        let mut at = start + 1;
+        let Some(&first) = self.src.get(at) else { return false; };
+        if !(is_ident_start(first) || first == b'$') {
+            return false;
+        }
+        while let Some(&byte) = self.src.get(at) {
+            if self.is_ident(byte) || matches!(byte, b'.' | b'-' | b':') {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        let at = at + self.src[at..].iter().take_while(|byte| byte.is_ascii_whitespace()).count();
+        self.src.get(at) == Some(&b'>')
+    }
+
     /// `/* outer /* inner */ outer */` nests in Kotlin and Rust: the first
     /// `*/` closes the inner comment only. Stopping there handed the rest of a
     /// KDoc to the statement reader, so the code fence
@@ -1578,6 +1604,7 @@ impl<'a> Lexer<'a> {
             && self.lang.regex_literals
             && !self.after_value
             && !(self.lang.tag == "RB" && start > 0 && self.src[start - 1] == b':')
+            && !self.jsx_closing_tag(start)
             && self.try_regex()
         {
             return self.token(Kind::Str, start, line, col);
