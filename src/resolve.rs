@@ -677,6 +677,26 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         self.method_of_class(file, facts, &class, name)
     }
 
+    /// The one member named `name` whose owner is a type declared in `file`.
+    /// `None` when no member matches or when two owners claim the name.
+    fn same_file_member(&self, file: u32, name: &str) -> Option<Row> {
+        let name = hash(name);
+        let mut found = None;
+        for &row in self.index.rows_in(file) {
+            let Some((owner, _)) = self.row_parts(&row) else {
+                continue;
+            };
+            if row.name != name || owner.is_empty() || !self.index.class_in(file, hash(&owner)) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(row);
+        }
+        found
+    }
+
     fn method_of_class(&mut self, file: u32, facts: &Facts, class: &str, name: &str) -> Option<(Row, &'static str)> {
         if self.index.class_in(file, hash(class)) {
             return self.method(file, class, name, 0).map(|row| (row, "typed-variable"));
@@ -857,6 +877,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy: "member-name", constructor: false });
                     }
                 }
+                // `.active` in a switch over an enum has no receiver to hang on:
+                // the member name alone is the reference, and a unique member
+                // of that name in the file is what it names.
+                return self.call(name, file, &symbol.owner, facts, scope);
             }
             return Outcome::Unknown;
         }
@@ -924,6 +948,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     return bound(row, Tag::Extracted, "same-file", constructor);
                 }
                 return bound(row, Tag::Extracted, "same-file", false);
+            }
+            // `FIFO` after `import static EvictionPolicy.*`, or `active` in a
+            // switch over `State`: a bare name that is a member of a type in
+            // this file names that member. One match only; two owners of one
+            // name is not a fact the record decides.
+            if let Some(row) = self.same_file_member(file, parts[0]) {
+                return bound(row, Tag::Extracted, "same-file-member", false);
             }
         }
         // The longest import binding that prefixes the path wins.
