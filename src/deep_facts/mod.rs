@@ -4497,7 +4497,26 @@ impl<'a> Walker<'a> {
                     .last()
                     .map(|child| self.text_string(child))
                     .unwrap_or_default();
-                if !name.is_empty() {
+                // `[Obsolete]` is a name to the one-pass reader and never a
+                // call: only an attribute with an argument list is called.
+                let arguments = self.children(id).into_iter().any(|child| {
+                    matches!(self.kind(child), "attribute_arguments" | "arguments" | "argument_list")
+                        && self.children(child).iter().any(|&arg| !self.is_layout(arg))
+                });
+                // A member whose head the one-pass reader consumes (`[Fact]
+                // void Test()`) records no call for the attribute: the head
+                // reader skips the section before it ever reads an expression,
+                // so the attribute never takes the first index of the member's
+                // call list. Members without a frame of their own (a property,
+                // a field) leave the attribute to the enclosing statement,
+                // which is exactly where the one-pass reader files it.
+                let head_consumed = self.stack.last().is_some_and(|frame| {
+                    matches!(
+                        self.kind(frame.node),
+                        "method_declaration" | "constructor_declaration" | "local_function_statement"
+                    )
+                });
+                if arguments && !head_consumed && !name.is_empty() {
                     let line = self.line(id);
                     // `[Obsolete] int F()` is written on the member's header,
                     // but the attribute is the class's statement, not the
@@ -4506,39 +4525,15 @@ impl<'a> Walker<'a> {
                     // onto the member, it took the first index and every call
                     // the method itself writes shifted by one, which changed a
                     // method's events when its attributes changed.
-                    let current = self.frame().symbol;
-                    // The attribute decorates the declaration whose frame is
-                    // already open, and the one-pass reader files it while the
-                    // enclosing scope is open - so its call belongs one level up.
-                    // Pushed onto the member it took the first index and every
-                    // call the member itself writes shifted by the attribute's
-                    // count.
-                    let decorated = self.stack.last().is_some_and(|frame| {
-                        matches!(
-                            self.kind(frame.node),
-                            "method_declaration"
-                                | "constructor_declaration"
-                                | "destructor_declaration"
-                                | "property_declaration"
-                                | "field_declaration"
-                                | "event_declaration"
-                                | "indexer_declaration"
-                                | "delegate_declaration"
-                                | "operator_declaration"
-                                | "conversion_operator_declaration"
-                                | "class_declaration"
-                                | "struct_declaration"
-                                | "interface_declaration"
-                                | "enum_declaration"
-                                | "record_declaration"
-                        )
-                    });
-                    let target = if decorated && self.stack.len() > 1 {
-                        self.stack[self.stack.len() - 2].symbol
-                    } else {
-                        current
-                    };
-                    self.facts.symbols[target].calls.push(Call { path: name, line });
+                    let line = self.line(id);
+                    let target = self.frame().symbol;
+                    if !self.facts.symbols[target]
+                        .calls
+                        .iter()
+                        .any(|call| call.path == name && call.line == line)
+                    {
+                        self.facts.symbols[target].calls.push(Call { path: name, line });
+                    }
                 }
             }
             // `@file:JvmName("Test")` heads a file and states no value: the

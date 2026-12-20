@@ -428,8 +428,43 @@ impl<'a> Walker<'a> {
                     active_syms.push(last_si);
                 }
             }
+            // An attribute section is layout: its name and its arguments are
+            // the attribute arm's, never a call of the class or the member it
+            // decorates. Skipping the section keeps the member's own calls at
+            // their own indices.
+            let mut attr_end = 0usize;
+            loop {
+                let mut k = attr_end;
+                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') { k += 1; }
+                if k >= bytes.len() || bytes[k] != b'[' { break; }
+                let mut n = k + 1;
+                while n < bytes.len() && (bytes[n] == b' ' || bytes[n] == b'\t') { n += 1; }
+                if n >= bytes.len() || !(bytes[n].is_ascii_alphabetic() || bytes[n] == b'_' || bytes[n] == b'@') { break; }
+                let mut depth = 0i32;
+                let mut in_string = false;
+                let mut j = k;
+                let mut closed = false;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if in_string {
+                        if b == b'\\' { j += 2; continue; }
+                        if b == b'"' { in_string = false; }
+                    } else if b == b'"' {
+                        in_string = true;
+                    } else if b == b'[' {
+                        depth += 1;
+                    } else if b == b']' {
+                        depth -= 1;
+                        if depth == 0 { closed = true; j += 1; break; }
+                    }
+                    j += 1;
+                }
+                if !closed { break; }
+                attr_end = j;
+            }
             let mut i = 0usize;
             while i < bytes.len() {
+                if i < attr_end { i = attr_end; continue; }
                 if in_bc {
                     if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' { in_bc = false; i += 2; }
                     else { i += 1; }
