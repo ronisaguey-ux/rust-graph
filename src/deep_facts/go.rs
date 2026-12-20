@@ -23,7 +23,14 @@ impl<'a> Walker<'a> {
             // `package shop`, `type Repo struct {...}`: a declaration the lexer
             // keeps as a statement. Its value is the whole header, so a field
             // name in it is a name the lexer read on that line too.
-            "package_clause" | "type_declaration" => self.decl_statement(id),
+            "package_clause" => self.decl_statement(id),
+            // `type S struct { Base }`: the declaration is a statement to the
+            // lexer, and it also declares a type whose members are promoted
+            // from the embedded types.
+            "type_declaration" => {
+                self.decl_statement(id);
+                self.go_type_members(id);
+            }
             // A struct field is its own statement to the lexer, because `struct
             // {` opened a block: `Name string` sits on the module symbol.
             // An interface method is a statement there too: `Get(id int) (...)`.
@@ -247,6 +254,80 @@ impl<'a> Walker<'a> {
             _ => return false,
         }
         true
+    }
+
+    /// The types a `type` declaration introduces, their struct fields, and
+    /// the types they embed. An embedded field is a base, so a method or field
+    /// the outer struct does not declare is found on the embedded type by the
+    /// resolver's ordinary base walk (`s.M()` on `type S struct { Base }`).
+    pub(crate) fn go_type_members(&mut self, id: u32) {
+        let specs: Vec<u32> = self.children(id).into_iter().filter(|&child| self.kind(child) == "type_spec").collect();
+        for spec in specs {
+            let Some(name_node) = self.children(spec).into_iter().find(|&child| self.kind(child) == "identifier") else {
+                continue;
+            };
+            let name = self.text_string(name_node);
+            if name.is_empty() {
+                continue;
+            }
+            let line = self.line(spec);
+            let index = match self
+                .facts
+                .symbols
+                .iter()
+                .position(|symbol| symbol.owner.is_empty() && symbol.name == name && symbol.kind == KIND_CLASS)
+            {
+                Some(index) => index,
+                None => self.add_symbol(name.clone(), String::new(), KIND_CLASS, line, Vec::new()),
+            };
+            let Some(body) = self.child_of_kind(spec, "struct_type") else {
+                continue;
+            };
+            let Some(fields) = self.child_of_kind(body, "field_declaration_list") else {
+                continue;
+            };
+            let mut bases: Vec<String> = Vec::new();
+            let field_nodes: Vec<u32> = self
+                .children(fields)
+                .into_iter()
+                .filter(|&child| self.kind(child) == "field_declaration")
+                .collect();
+            for field in field_nodes {
+                let items: Vec<u32> = self.children(field).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                match items.as_slice() {
+                    // `Base` or `*Base`: one type and no field name, so it is
+                    // embedded and its members are promoted.
+                    [one] => {
+                        let ty = *one;
+                        let target = if self.kind(ty) == "pointer_type" {
+                            self.children(ty).into_iter().find(|&child| !self.is_layout(child))
+                        } else {
+                            Some(ty)
+                        };
+                        if let Some(base) = target.and_then(|ty| self.variant_name_node(ty)) {
+                            bases.push(self.text_string(base));
+                        }
+                    }
+                    // `Field int`: the first name is a member of the struct.
+                    [field_name, ..] if self.kind(*field_name) == "identifier" => {
+                        let member = self.text_string(*field_name);
+                        let at = self.line(*field_name);
+                        if !self
+                            .facts
+                            .symbols
+                            .iter()
+                            .any(|symbol| symbol.owner == name && symbol.name == member && symbol.line == at)
+                        {
+                            self.add_symbol(member, name.clone(), KIND_FUNCTION, at, Vec::new());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !bases.is_empty() {
+                self.facts.symbols[index].bases.extend(bases);
+            }
+        }
     }
 
     /// Emit an `x` event for a jump statement (`pass`, `break`, `continue`,
