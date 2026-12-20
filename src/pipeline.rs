@@ -1185,6 +1185,40 @@ fn resolve_file(
             }
         }
     }
+    // Rust: a trait impl method is invoked by the trait, not by its own name.
+    // A std trait (`Display`, `Iterator`, `Drop`, `From`, `Default`, `Error`,
+    // `Add`, `Index`, `PartialEq`, `Deref`) has no declaration in the tree to
+    // inherit from, so the impl block itself references the method as a
+    // framework entry. The enclosing impl row says which trait the method
+    // witnesses; an inherent method has no base and stays a normal member.
+    let rust_classes: Vec<(&Symbol, Row)> = members.iter().filter(|(symbol, _)| symbol.kind == KIND_CLASS).map(|(symbol, row)| (*symbol, *row)).collect();
+    let class_names: BTreeSet<String> = rust_classes.iter().map(|(symbol, _)| symbol.name.clone()).collect();
+    let mut imported: BTreeSet<String> = BTreeSet::new();
+    for import in &facts.imports {
+        if !import.name.is_empty() {
+            imported.insert(import.name.rsplit('.').next().unwrap_or(&import.name).to_string());
+        }
+        imported.insert(import.alias.rsplit('.').next().unwrap_or(&import.alias).to_string());
+    }
+    for (symbol, row) in &members {
+        if symbol.kind != KIND_FUNCTION || symbol.owner.is_empty() {
+            continue;
+        }
+        let Some((impl_symbol, impl_row)) = rust_classes
+            .iter()
+            .filter(|(class, _)| class.name == symbol.owner && class.line <= symbol.line && symbol.line <= class.end_line)
+            .max_by_key(|(class, _)| class.line)
+        else {
+            continue;
+        };
+        for base in &impl_symbol.bases {
+            let last = base.rsplit('.').next().unwrap_or(base);
+            if class_names.contains(last) || imported.contains(last) {
+                continue;
+            }
+            reference_edge(&mut out.edges, &index.id(impl_row), &index.id(row), symbol.line, "framework")?;
+        }
+    }
     for attr in &facts.attrs {
         if attr.name != "objects" || attr.mode != ATTR_READ {
             continue;
