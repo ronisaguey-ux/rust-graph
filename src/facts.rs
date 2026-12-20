@@ -218,6 +218,10 @@ pub struct Facts {
     pub tag: String,
     pub lines: u32,
     pub imports: Vec<Import>,
+    /// Names the file exports through a table rather than a declaration:
+    /// Python's `__all__`, CommonJS `module.exports = { … }`, and
+    /// `export default { … }`. The line is where the name is written.
+    pub exports: Vec<(String, u32)>,
     pub symbols: Vec<Symbol>,
     /// Variables with a known class: `repo = new Repo()`.
     pub vars: Vec<(String, String)>,
@@ -305,6 +309,11 @@ impl Facts {
             put_str(&mut out, name);
             put_str(&mut out, class);
         }
+        put_u32(&mut out, self.exports.len() as u32);
+        for (name, line) in &self.exports {
+            put_str(&mut out, name);
+            put_u32(&mut out, *line);
+        }
         put_u32(&mut out, self.symbols.len() as u32);
         for symbol in &self.symbols {
             put_str(&mut out, &symbol.key);
@@ -351,6 +360,11 @@ impl Facts {
         }
         for _ in 0..reader.u32()? {
             facts.vars.push((reader.string()?, reader.string()?));
+        }
+        for _ in 0..reader.u32()? {
+            let name = reader.string()?;
+            let line = reader.u32()?;
+            facts.exports.push((name, line));
         }
         for _ in 0..reader.u32()? {
             let key = reader.string()?;
@@ -663,6 +677,7 @@ mod tests {
             lines: 300,
             imports: vec![Import { line: 1, module: "a.b".into(), name: "c".into(), alias: "d".into(), kind: IMPORT_STAR }],
             vars: vec![("r".into(), "Repo".into())],
+            exports: vec![("f".into(), 7)],
             symbols: vec![Symbol {
                 key: "A.f".into(),
                 name: "f".into(),

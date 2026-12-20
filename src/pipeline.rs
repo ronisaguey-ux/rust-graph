@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
 #[cfg(feature = "coroner-facts")]
 use crate::facts::{CommentMetrics, CoronerSymbol, BINDING_PARAM};
-use crate::index::Index;
+use crate::index::{hash, Index};
 use crate::json::{push_list, push_optional, push_string};
 use crate::langs::{self, Language};
 use crate::parser;
@@ -695,6 +695,34 @@ fn resolve_file(
             row.push_str(&calls);
             row.push('}');
             out.flows.row(&row)?;
+        }
+    }
+    // An export table names symbols the file's API exposes. It is a reference,
+    // not a call, so it gets its own edge kind: a reader can still tell the two
+    // apart, while every consumer that counts references sees the symbol.
+    if !facts.exports.is_empty() {
+        let module = facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.kind == KIND_MODULE)
+            .map(|symbol| format!("{path}:{}", symbol.key));
+        if let Some(module) = module {
+            let rows = index.rows_in(id);
+            for (name, line) in &facts.exports {
+                if let Some(row) = rows.iter().find(|row| row.kind != KIND_MODULE && row.name == hash(name)) {
+                    let target = index.id(row);
+                    if target != module {
+                        let mut edge = String::from("{\"caller\":");
+                        push_string(&mut edge, &module);
+                        edge.push_str(",\"callee\":");
+                        push_string(&mut edge, &target);
+                        edge.push_str(&format!(
+                            ",\"line\":{line},\"kind\":\"include\",\"tag\":\"EXTRACTED\",\"strategy\":\"export\"}}"
+                        ));
+                        out.edges.row(&edge)?;
+                    }
+                }
+            }
         }
     }
     Ok(())
