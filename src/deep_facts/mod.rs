@@ -1678,6 +1678,95 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// A constant or static field declares a member like an enum case does:
+    /// `Type.N` in Rust, `A` in a Go const block, `Type.FIELD` in Java and
+    /// Kotlin, `Class.ATTR` in Python, `Type.N` in C#. The owner is the
+    /// enclosing type, or empty for a package-level constant.
+    fn member_declaration(&mut self, id: u32) {
+        let owner = self.frame().class.clone();
+        let line = self.line(id);
+        match self.kind(id) {
+            "const_item" | "const_spec" => {
+                if let Some(member) = self.variant_name_node(id) {
+                    self.declare_member(member, owner, line);
+                }
+            }
+            "field_declaration" => {
+                self.declarator_members(id, &owner);
+                self.direct_declarator_members(id, &owner);
+            }
+            "property_declaration" => {
+                self.declarator_members(id, &owner);
+                if let Some(head) = self.child_of_kind(id, "property_head") {
+                    if let Some(member) = self.variant_name_node(head) {
+                        let line = self.line(head);
+                        self.declare_member(member, owner, line);
+                    }
+                }
+            }
+            "assignment" => {
+                if let Some(target) = self.children(id).into_iter().find(|&child| !self.is_layout(child)) {
+                    if matches!(self.kind(target), "identifier" | "attribute") {
+                        self.declare_member(target, owner, line);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The names a field or property declaration binds: Java writes a
+    /// `variable_declarator` per name, C# and Kotlin wrap them in a
+    /// `variable_declaration`.
+    fn declarator_members(&mut self, id: u32, owner: &str) {
+        for child in self.children(id) {
+            match self.kind(child) {
+                "variable_declarator" => {
+                    if let Some(member) = self.variant_name_node(child) {
+                        let line = self.line(child);
+                        self.declare_member(member, owner.to_string(), line);
+                    }
+                }
+                "variable_declaration" => self.declarator_members(child, owner),
+                _ => {}
+            }
+        }
+    }
+
+    /// Names written directly in a declaration, for a grammar that has no
+    /// declarator node: C# `public const int N = 1;` puts N beside the type.
+    /// A name is a declarator when the next child is a value, a separator or
+    /// the end, which leaves a user type before it alone.
+    fn direct_declarator_members(&mut self, id: u32, owner: &str) {
+        let children = self.children(id);
+        for (at, &child) in children.iter().enumerate() {
+            if self.kind(child) != "identifier" {
+                continue;
+            }
+            let next = children.get(at + 1).map(|&node| self.kind(node));
+            if at + 1 == children.len() || matches!(next, Some("=" | "," | ";" | "[")) {
+                let line = self.line(child);
+                self.declare_member(child, owner.to_string(), line);
+            }
+        }
+    }
+
+    fn declare_member(&mut self, member: u32, owner: String, line: u32) {
+        let name = self.text_string(member);
+        self.declared_variants.insert(member);
+        self.enum_members.insert((owner.clone(), name.clone()));
+        self.variant_names.insert(name.clone());
+        if self
+            .facts
+            .symbols
+            .iter()
+            .any(|symbol| symbol.owner == owner && symbol.name == name && symbol.line == line)
+        {
+            return;
+        }
+        self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
+    }
+
     /// Record a reference to an enum member as a call: `State::Active` and
     /// `State.ACTIVE` name the member with its owner, `Active` and `.active`
     /// only by name. A name no enum declares is left alone, so an ordinary
@@ -1701,7 +1790,8 @@ impl<'a> Walker<'a> {
                 }
             }
             "navigation_expression" | "scoped_identifier" | "scoped_type_identifier"
-            | "qualified_identifier" | "path" | "member_expression" | "field_expression" => {
+            | "qualified_identifier" | "path" | "member_expression" | "field_expression"
+            | "field_access" | "member_access" | "member_access_expression" | "attribute" => {
                 let path = self.path_of(id).replace("::", ".");
                 let path = path.trim_start_matches('.');
                 let Some((owner, member)) = path.rsplit_once('.') else {
@@ -1709,7 +1799,11 @@ impl<'a> Walker<'a> {
                 };
                 if self.enum_members.contains(&(owner.to_string(), member.to_string())) {
                     self.push_call_once(format!("{owner}.{member}"), line);
+                    self.push_call_once(member.to_string(), line);
                 } else if self.variant_names.contains(member) {
+                    if owner == "self" {
+                        self.push_call_once(format!("self.{member}"), line);
+                    }
                     self.push_call_once(member.to_string(), line);
                 }
             }
@@ -3507,9 +3601,20 @@ impl<'a> Walker<'a> {
         } else if self.language.name == "dart" && kind == "enum_body" {
             self.dart_enum_members(id);
         }
-        if matches!(self.language.name, "swift" | "rust" | "dart" | "kotlin") {
-            self.note_variant_reference(id);
+        match kind {
+            "const_item" if self.is_rust() => self.member_declaration(id),
+            "const_spec" if self.facts.tag == "GO" => self.member_declaration(id),
+            "field_declaration" if matches!(self.language.name, "java" | "csharp") => self.member_declaration(id),
+            "property_declaration" if self.is_kotlin() && self.frame().container => self.member_declaration(id),
+            "assignment" if self.language.name == "python" && self.frame().container && !self.frame().class.is_empty() => {
+                self.member_declaration(id)
+            }
+            _ => {}
         }
+        // A member name spelled anywhere is a reference to it; the resolver
+        // decides whether the owner is known. Every language reaches this
+        // because a constant is declared in every one of them.
+        self.note_variant_reference(id);
         if self.is_rust() && self.enter_rust(id) {
             return;
         }
