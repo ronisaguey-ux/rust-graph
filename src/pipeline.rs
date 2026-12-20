@@ -1056,6 +1056,22 @@ fn emit_barrel_edges(
     Ok(())
 }
 
+/// Whether a Python file belongs to an importable library package: an
+/// `__init__.py` beside it and no script, bin or test directory in its path.
+/// `__main__.py` is an entry point, not API.
+fn python_library_file(path: &str, index: &Index) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if file == "__main__.py" {
+        return false;
+    }
+    if path.split('/').any(|part| matches!(part, "scripts" | "bin" | "tests" | "test")) {
+        return false;
+    }
+    let dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+    let init = if dir.is_empty() { "__init__.py".to_string() } else { format!("{dir}/__init__.py") };
+    index.paths.iter().any(|known| known == &init)
+}
+
 fn resolve_file(
     id: u32,
     facts: &Facts,
@@ -1282,6 +1298,64 @@ fn resolve_file(
                         push_string(&mut edge, &target);
                         edge.push_str(&format!(
                             ",\"line\":{line},\"kind\":\"include\",\"tag\":\"EXTRACTED\",\"strategy\":\"export\"}}"
+                        ));
+                        out.edges.row(&edge)?;
+                    }
+                }
+            }
+        }
+    }
+    // A library package's public names are its API: a top-level name without
+    // the private underscore is referenced from the package root. So is a
+    // name re-exported by `__init__.py`, under its own or an alias name. The
+    // package is decided by structure (an `__init__.py` beside the file, no
+    // script/test directory), never by the project.
+    if facts.tag == "PY" {
+        let module = facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.kind == KIND_MODULE)
+            .map(|symbol| format!("{path}:{}", symbol.key));
+        if let Some(module) = module {
+            if python_library_file(path, index) {
+                for symbol in facts
+                    .symbols
+                    .iter()
+                    .filter(|symbol| symbol.kind != KIND_MODULE && symbol.owner.is_empty() && !symbol.name.starts_with('_'))
+                {
+                    let target = format!("{path}:{}", symbol.key);
+                    if target != module {
+                        let mut edge = String::from("{\"caller\":");
+                        push_string(&mut edge, &module);
+                        edge.push_str(",\"callee\":");
+                        push_string(&mut edge, &target);
+                        edge.push_str(&format!(
+                            ",\"line\":{},\"kind\":\"include\",\"tag\":\"EXTRACTED\",\"strategy\":\"public-api\"}}",
+                            symbol.line
+                        ));
+                        out.edges.row(&edge)?;
+                    }
+                }
+            }
+            if path.ends_with("__init__.py") {
+                for import in facts.imports.iter().filter(|import| import.kind != IMPORT_STAR) {
+                    let bound = if import.alias.is_empty() { import.name.as_str() } else { import.alias.as_str() };
+                    if bound.is_empty() || bound.starts_with('_') {
+                        continue;
+                    }
+                    let Some(target_path) = import_target(&resolver, import, id) else { continue };
+                    let Some(file) = index.paths.iter().position(|path| path == &target_path) else { continue };
+                    let name = if import.name.is_empty() { bound } else { import.name.as_str() };
+                    let Some(row) = index.top_level(file as u32, hash(name)) else { continue };
+                    let target = index.id(&row);
+                    if target != module {
+                        let mut edge = String::from("{\"caller\":");
+                        push_string(&mut edge, &module);
+                        edge.push_str(",\"callee\":");
+                        push_string(&mut edge, &target);
+                        edge.push_str(&format!(
+                            ",\"line\":{},\"kind\":\"include\",\"tag\":\"EXTRACTED\",\"strategy\":\"reexport\"}}",
+                            import.line
                         ));
                         out.edges.row(&edge)?;
                     }
