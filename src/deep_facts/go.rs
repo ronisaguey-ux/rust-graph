@@ -3735,6 +3735,114 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Go's string-keyed lookups: a map index whose key is a string, and the
+    /// name argument of `MethodByName`. Struct tags are field metadata, not
+    /// lookups, and are never read here.
+    pub(crate) fn go_string_refs(&mut self, id: u32) {
+        match self.kind(id) {
+            "index_expression" => {
+                let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                if let Some(&index) = parts.get(1) {
+                    self.string_reference_in(index);
+                }
+            }
+            "call_expression" => {
+                let parts: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "(" && self.kind(child) != ")")
+                    .collect();
+                let Some(&callee) = parts.first() else { return };
+                if self.text_string(callee).rsplit('.').next() != Some("MethodByName") {
+                    return;
+                }
+                if let Some(&args) = parts.iter().find(|&&child| self.kind(child) == "arguments") {
+                    if let Some(first) = self.children(args).into_iter().find(|&child| self.quoted_name(child).is_some()) {
+                        self.string_reference(first);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Java/Kotlin reflective lookups and method references. `forName` is a
+    /// type name, so a fully-qualified one also tries its last segment; the
+    /// member lookups and `::name` are exactly the name they spell.
+    pub(crate) fn java_string_refs(&mut self, id: u32) {
+        match self.kind(id) {
+            "method_invocation" | "call_expression" => {
+                let parts: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ","))
+                    .collect();
+                // The argument list is a node in most grammars; a reader that
+                // inlines it leaves the arguments as the trailing children.
+                let args_at = parts.iter().position(|&child| {
+                    matches!(self.kind(child), "arguments" | "argument_list") || self.text_string(child).starts_with('(')
+                });
+                let search_end = args_at
+                    .unwrap_or_else(|| parts.iter().position(|&child| self.quoted_name(child).is_some()).unwrap_or(parts.len()));
+                let Some(&callee) = parts[..search_end].iter().rev().find(|&&child| self.kind(child) != ".") else { return };
+                let path = self.path_of(callee);
+                let text = self.text_string(callee);
+                let name = path
+                    .rsplit('.')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| text.rsplit('.').next())
+                    .unwrap_or("");
+                let lookup = matches!(name, "forName" | "getMethod" | "getDeclaredMethod" | "getField" | "getDeclaredField");
+                if !lookup {
+                    return;
+                }
+                let mut args: Vec<u32> = match args_at {
+                    Some(at) => self.children(parts[at]),
+                    None => parts[search_end..].to_vec(),
+                };
+                args.sort_by_key(|&child| self.line(child));
+                let Some(first) = args.into_iter().find(|&child| self.quoted_name(child).is_some()) else { return };
+                let Some(text) = self.quoted_name(first) else { return };
+                let line = self.line(first);
+                if name == "forName" {
+                    let last = text.rsplit('.').next().unwrap_or(&text);
+                    if text.contains('.') && last.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+                        self.push_call_once(last.to_string(), line);
+                        return;
+                    }
+                }
+                self.push_call_once(text, line);
+            }
+            "method_reference" | "callable_reference" | "absolute_reference" => {
+                let name = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child))
+                    .next_back()
+                    .map(|child| self.path_of(child))
+                    .unwrap_or_default();
+                let name = name.rsplit('.').next().unwrap_or(name.as_str());
+                if !name.is_empty() && !matches!(name, "new" | "class") {
+                    let line = self.line(id);
+                    self.push_call_once(name.to_string(), line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn string_reference_in(&mut self, id: u32) {
+        let mut walk = vec![id];
+        while let Some(node) = walk.pop() {
+            if self.string_name(node).is_some() {
+                self.string_reference(node);
+            } else if matches!(self.kind(node), "index" | "subscript" | "[" | "]") {
+                walk.extend(self.children(node));
+            }
+        }
+    }
+
     fn string_reference(&mut self, id: u32) {
         let Some(name) = self.string_name(id) else { return };
         let line = self.line(id);
@@ -3742,11 +3850,32 @@ impl<'a> Walker<'a> {
     }
 
     fn string_name(&self, id: u32) -> Option<String> {
-        if self.kind(id) != "string" {
+        let kind = self.kind(id);
+        if self.node(id).first_child != NONE
+            && matches!(kind, "string_literal" | "interpolated_string")
+        {
+            let mut name = String::new();
+            for child in self.children(id) {
+                match self.kind(child) {
+                    "string_text" | "string_content" => name.push_str(&self.text_string(child)),
+                    "string_start" | "string_end" => {}
+                    // A template or interpolation is not a fixed name.
+                    _ => return None,
+                }
+            }
+            return (!name.is_empty()).then_some(name);
+        }
+        if !matches!(kind, "string" | "string_literal" | "interpreted_string_literal" | "raw_string_literal") {
             return None;
         }
+        self.quoted_name(id)
+    }
+
+    /// The text of a quoted literal with its quotes removed, when it is one
+    /// fixed name: no escape, no template field, no nested quote.
+    fn quoted_name(&self, id: u32) -> Option<String> {
         let text = self.text_string(id);
-        let quote = text.find(|ch| ch == '\'' || ch == '"')?;
+        let quote = text.find(|ch| matches!(ch, '\'' | '"' | '`'))?;
         // An interpolated or formatted string is not a fixed name.
         if text[..quote].contains('f') || text[..quote].contains('F') {
             return None;
@@ -3756,6 +3885,8 @@ impl<'a> Walker<'a> {
         (!inner.is_empty()
             && !inner.contains('\\')
             && !inner.contains('{')
+            && !inner.contains('}')
+            && !inner.contains('$')
             && !inner.contains('"')
             && !inner.contains('\''))
         .then(|| inner.to_string())
