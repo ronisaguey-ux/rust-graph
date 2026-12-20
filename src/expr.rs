@@ -809,7 +809,12 @@ impl Emit<'_> {
                 // One value already written is the key: `createNode: () => new
                 // Scalar(null)` spends its parameter list inside group() and
                 // leaves count at 1, so count >= 2 was too strict.
-                let key = first_word.as_deref().map(|w| format!("[\"n\",{w:?}]"));
+                let key = first_word.as_deref().map(|w| {
+                    let mut key = String::from("[\"n\",");
+                    push_string(&mut key, w);
+                    key.push(']');
+                    key
+                });
                 let paired = close == b'}' && count >= 1 && first_end > start
                     && key.is_some_and(|k| out[start..first_end] == k[..]);
                 if paired {
@@ -3627,7 +3632,9 @@ mod tests {
             for path in &calls {
                 // A bare callee (no receiver) has no business also standing as
                 // a value; a method's path stays in the call table.
-                let as_name = format!("[\"n\",\"{path}\"]");
+                let mut as_name = String::from("[\"n\",");
+                push_string(&mut as_name, path);
+                as_name.push(']');
                 assert!(
                     !path.contains('.') || !value.contains(&as_name),
                     "{suffix} {body}: callee {path} also rendered as a name: {value}"
@@ -3648,6 +3655,28 @@ mod tests {
         // read by the normal call path.
         assert_eq!(form("js", "new.target").1.len(), 0);
         assert_eq!(form("js", "new Foo()").1, vec!["Foo".to_string()]);
+    }
+
+    #[test]
+    fn an_object_key_is_json_escaped_before_it_is_compared() {
+        // The arrow pairing compares the key the object already wrote with a
+        // key rebuilt from the source word. Rust's debug escaping is not JSON
+        // escaping: a zero-width character becomes \\u{200b}, which no JSON
+        // reader accepts, so the rebuilt key never matched and the real key was
+        // dropped. The source spelling must survive as a JSON string.
+        let (value, _) = form("js", "{ a\u{200b}b: v => x }");
+        assert!(value.contains("a\u{200b}b"), "object key was dropped: {value}");
+        let mut chars = value.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                continue;
+            }
+            let escaped = chars.next().expect("a trailing backslash is not JSON");
+            assert!(
+                matches!(escaped, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u'),
+                "invalid JSON escape \\\\{escaped} in {value}"
+            );
+        }
     }
 
     #[test]
