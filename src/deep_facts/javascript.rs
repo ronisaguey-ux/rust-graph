@@ -12,6 +12,7 @@ impl<'a> Walker<'a> {
             return;
         }
         let orig_n_syms = self.facts.symbols.len();
+        self.declare_js_object_members(&lines);
         let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b == b'#' || b == b'@';
         let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
@@ -1089,6 +1090,40 @@ impl<'a> Walker<'a> {
     }
 }
 
+
+/// The name an object literal is assigned to, read from the text before its
+/// opening brace: `const Colors = ` is `Colors`, `$.fn = ` is `$.fn` and
+/// `var a = jQuery.fn = ` is `jQuery.fn`. A brace that is not the value of
+/// an assignment (a function body, an argument, a block) has no owner.
+fn object_member_owner(prefix: &str) -> Option<String> {
+    let before = prefix.trim_end();
+    let equal = before.rfind('=')?;
+    let prev = before[..equal].chars().last();
+    let next = before[equal + 1..].chars().next();
+    if next == Some('=') || next == Some('>') || matches!(prev, Some('=' | '!' | '<' | '>')) {
+        return None;
+    }
+    trailing_js_path(before[..equal].trim_end())
+}
+
+/// The identifier path at the end of `text`: `const Colors` is `Colors`,
+/// `x = jQuery.fn` is `jQuery.fn`. A path that starts or ends with a dot is
+/// not a name.
+fn trailing_js_path(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut start = bytes.len();
+    while start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric() || matches!(bytes[start - 1], b'_' | b'$' | b'.'))
+    {
+        start -= 1;
+    }
+    let path = &text[start..];
+    if path.is_empty() || path.starts_with('.') || path.ends_with('.') {
+        return None;
+    }
+    Some(path.to_string())
+}
+
 /// Words that cannot name a declarator: the declaration keyword, operators and
 /// reserved words, so a scan of a `var` list takes the names and not the syntax.
 fn is_js_word(word: &str) -> bool {
@@ -1119,6 +1154,122 @@ fn this_as_self(path: &str) -> String {
 }
 
 impl<'a> Walker<'a> {
+    /// An object literal's properties are members of the object it is
+    /// assigned to: `const Colors = { RED: 1 }` declares `Colors.RED`, and
+    /// a later `Colors.RED` is a reference to it. The walk opens a symbol for
+    /// methods alone, so the plain keys are declared here, with the owner the
+    /// literal is bound to.
+    fn declare_js_object_members(&mut self, lines: &[&str]) {
+        struct Frame {
+            owner: Option<String>,
+            paren: i32,
+            expect_key: bool,
+        }
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut pending: Vec<(u32, String, String)> = Vec::new();
+        let mut block_comment = false;
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx as u32 + 1;
+            let bytes = raw.as_bytes();
+            let mut i = 0usize;
+            let mut quote = 0u8;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if block_comment {
+                    if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        block_comment = false;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if quote != 0 {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == quote {
+                        quote = 0;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    break;
+                }
+                if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    block_comment = true;
+                    i += 2;
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' | b'`' => quote = b,
+                    b'{' => {
+                        let owner = object_member_owner(&raw[..i]);
+                        stack.push(Frame { owner, paren: 0, expect_key: true });
+                    }
+                    b'(' | b'[' => {
+                        if let Some(frame) = stack.last_mut() {
+                            frame.paren += 1;
+                        }
+                    }
+                    b')' | b']' => {
+                        if let Some(frame) = stack.last_mut() {
+                            frame.paren -= 1;
+                        }
+                    }
+                    b',' => {
+                        if let Some(frame) = stack.last_mut() {
+                            if frame.owner.is_some() && frame.paren == 0 {
+                                frame.expect_key = true;
+                            }
+                        }
+                    }
+                    b'}' => {
+                        stack.pop();
+                    }
+                    _ if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') => {
+                        let start = i;
+                        i += 1;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+                        {
+                            i += 1;
+                        }
+                        let word = &raw[start..i];
+                        let expect = stack.last().is_some_and(|frame| frame.expect_key);
+                        if expect {
+                            if let Some(frame) = stack.last_mut() {
+                                frame.expect_key = false;
+                            }
+                            let mut look = i;
+                            while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
+                                look += 1;
+                            }
+                            if bytes.get(look) == Some(&b':') && bytes.get(look + 1) != Some(&b':') {
+                                if let Some(owner) = stack.last().and_then(|frame| frame.owner.clone()) {
+                                    if !is_js_word(word) {
+                                        pending.push((ln, owner, word.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        for (line, owner, name) in pending {
+            let key = format!("{owner}.{name}");
+            if self.facts.symbols.iter().any(|symbol| symbol.line == line && (symbol.name == name || symbol.key == key)) {
+                continue;
+            }
+            self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
+        }
+    }
     /// `for (var i = 0; i < a.length; i++) {`: the one-pass lexer reads the
     /// header as one statement on the `for` line, a flat merge of the init's
     /// binder, the condition's names and `0` for the update. The `for_header`

@@ -173,3 +173,15 @@ fn a_member_inherited_from_a_class_base_is_bound() {
     );
     assert!(!bound.iter().any(|(_, id, _)| id.ends_with(":Other.m")), "c.m bound the wrong base: {bound:?}");
 }
+
+#[test]
+fn an_enum_like_object_member_is_referenced() {
+    let record = record("const Colors = { RED: 1, BLUE: 2 };\nColors.RED;\n");
+    assert!(record.symbols.iter().any(|symbol| symbol.key == "Colors.RED"), "the member");
+    let bound = bound_calls(&record);
+    assert!(
+        bound.iter().any(|(path, id, _)| path == "Colors.RED" && id.ends_with(":Colors.RED")),
+        "Colors.RED did not bind: {bound:?}"
+    );
+    assert!(!bound.iter().any(|(_, id, _)| id.ends_with(":Colors.BLUE")), "an unread member bound: {bound:?}");
+}
