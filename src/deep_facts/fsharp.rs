@@ -781,6 +781,7 @@ impl<'a> Walker<'a> {
                                 params: Vec::new(),
                                 calls: Vec::new(),
                                 events: String::new(),
+                                visibility: 0,
                             });
                         }
                     }
@@ -806,6 +807,7 @@ impl<'a> Walker<'a> {
                                 params: Vec::new(),
                                 calls: Vec::new(),
                                 events: String::new(),
+                                visibility: 0,
                             });
                         }
                     }
