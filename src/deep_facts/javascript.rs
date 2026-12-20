@@ -14,6 +14,7 @@ impl<'a> Walker<'a> {
         let orig_n_syms = self.facts.symbols.len();
         self.declare_js_object_members(&lines);
         self.declare_js_private_members(&lines);
+        self.declare_js_dynamic_imports(&lines);
         let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b == b'#' || b == b'@';
         let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
@@ -1338,6 +1339,48 @@ impl<'a> Walker<'a> {
                 continue;
             }
             self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
+        }
+    }
+
+    /// `import('./a').then(m => m.foo())`: the callback's parameter is the
+    /// imported module's namespace, so a member read on it is the module's
+    /// export. Record the namespace binding the way `import * as m` does.
+    fn declare_js_dynamic_imports(&mut self, lines: &[&str]) {
+        let mut pending: Vec<(String, String, u32)> = Vec::new();
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx as u32 + 1;
+            let mut at = 0usize;
+            while let Some(found) = raw[at..].find("import(") {
+                let open = at + found + "import(".len();
+                at = open;
+                let rest = raw[open..].trim_start();
+                let Some(quote) = rest.as_bytes().first().copied().filter(|b| matches!(b, b'\'' | b'"' | b'`')) else {
+                    continue;
+                };
+                let Some(close) = rest[1..].find(quote as char) else { continue };
+                let module = &rest[1..1 + close];
+                let after = rest[1 + close + 1..].trim_start();
+                let Some(after) = after.strip_prefix(')').map(str::trim_start) else { continue };
+                let Some(after) = after.strip_prefix(".then(").map(str::trim_start) else { continue };
+                let after = after.strip_prefix("function").map(str::trim_start).unwrap_or(after);
+                let Some(param) = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).find(|part| !part.is_empty()) else {
+                    continue;
+                };
+                if !module.is_empty() {
+                    pending.push((module.to_string(), param.to_string(), ln));
+                }
+            }
+        }
+        for (module, alias, line) in pending {
+            if self
+                .facts
+                .imports
+                .iter()
+                .any(|import| import.module == module && import.alias == alias && import.line == line)
+            {
+                continue;
+            }
+            self.facts.imports.push(Import { module, name: String::new(), alias, kind: 0, line });
         }
     }
     /// `for (var i = 0; i < a.length; i++) {`: the one-pass lexer reads the
