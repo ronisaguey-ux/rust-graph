@@ -418,6 +418,106 @@ impl<'a> Walker<'a> {
         }
 
         self.elixir_heex_refs();
+        self.elixir_behaviour_refs();
+    }
+
+    /// Callbacks a behaviour invokes: `@impl` marks one, and `@behaviour` /
+    /// `use` make the module's callback contract live. The reference is filed
+    /// on the annotation line, so it is a root edge of its own and not the
+    /// self-call a `def` line writes. Arity must match the contract: an
+    /// `@impl true` on the wrong shape marks nothing.
+    pub(crate) fn elixir_behaviour_refs(&mut self) {
+        if self.facts.symbols.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut defs: Vec<(String, u32)> = Vec::new();
+        let mut impls: Vec<(u32, Option<String>, String, u32)> = Vec::new();
+        let mut behaviour_lines: Vec<(u32, String)> = Vec::new();
+        let mut overridable: Vec<(u32, String)> = Vec::new();
+        let mut supers: Vec<(u32, String)> = Vec::new();
+        let mut active: Vec<String> = Vec::new();
+        let mut pending: Option<(u32, Option<String>)> = None;
+        let mut last_def: Option<String> = None;
+        for (index, line) in lines.iter().enumerate() {
+            let line_no = (index + 1) as u32;
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("@behaviour ") {
+                let module = elixir_module_name(rest);
+                if !module.is_empty() {
+                    active.push(module.clone());
+                    behaviour_lines.push((line_no, module));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("use ") {
+                let module = elixir_module_name(rest);
+                if !module.is_empty() {
+                    if elixir_callbacks(&module).is_some() {
+                        active.push(module.clone());
+                    }
+                    behaviour_lines.push((line_no, module));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("@impl") {
+                let value = rest.trim();
+                let named = if value == "true" || value.is_empty() { None } else { Some(elixir_module_name(value)) };
+                pending = Some((line_no, named));
+            }
+            if let Some((name, arity)) = elixir_def_head(trimmed) {
+                defs.push((name.clone(), arity));
+                if let Some((at, named)) = pending.take() {
+                    impls.push((at, named, name.clone(), arity));
+                }
+                last_def = Some(name);
+            } else if let Some(rest) = trimmed.strip_prefix("defoverridable") {
+                for part in rest.split(',') {
+                    let name = part.split(':').next().unwrap_or("").trim();
+                    let name: String = name.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '?' | '!')).collect();
+                    if !name.is_empty() {
+                        overridable.push((line_no, name));
+                    }
+                }
+            }
+            if trimmed.contains("super(") {
+                if let Some(name) = &last_def {
+                    supers.push((line_no, name.clone()));
+                }
+            }
+        }
+        let mut roots: Vec<(String, u32)> = Vec::new();
+        for (line, module) in &behaviour_lines {
+            roots.push((module.clone(), *line));
+            if let Some(callbacks) = elixir_callbacks(module) {
+                for (name, arity) in callbacks {
+                    if defs.iter().any(|(def, def_arity)| def == name && def_arity == arity) {
+                        roots.push(((*name).to_string(), *line));
+                    }
+                }
+            }
+        }
+        for (line, named, name, arity) in &impls {
+            let matches = match named {
+                Some(module) => elixir_callbacks(module).is_some_and(|callbacks| callbacks.iter().any(|(cb, cb_arity)| cb == name && cb_arity == arity)),
+                None => {
+                    active.iter().any(|module| elixir_callbacks(module).is_some_and(|callbacks| callbacks.iter().any(|(cb, cb_arity)| cb == name && cb_arity == arity)))
+                        || (active.is_empty() && elixir_all_callbacks().iter().any(|(cb, cb_arity)| cb == name && cb_arity == arity))
+                }
+            };
+            if matches {
+                roots.push((name.clone(), *line));
+            }
+        }
+        roots.extend(overridable.into_iter().map(|(line, name)| (name, line)));
+        roots.extend(supers.into_iter().map(|(line, name)| (name, line)));
+        let mut seen: std::collections::HashSet<(String, u32)> = self.facts.symbols[0]
+            .calls
+            .iter()
+            .map(|call| (call.path.clone(), call.line))
+            .collect();
+        for (path, line) in roots {
+            if seen.insert((path.clone(), line)) {
+                self.facts.symbols[0].calls.push(Call { path, line });
+            }
+        }
     }
 
     /// Names a HEEx template invokes: `<%= expr %>`, `{expr}` and attribute
@@ -777,4 +877,134 @@ impl<'a> Walker<'a> {
             }
         }
     }
+}
+
+/// The callbacks of the standard OTP and Phoenix behaviours, by module name
+/// and by the short name an alias gives them. This is a contract list, not a
+/// list of projects: any module that implements one of these is invoked by
+/// the runtime through it.
+const ELIXIR_BEHAVIOUR_CALLBACKS: &[(&str, &[(&str, u32)])] = &[
+    (
+        "GenServer",
+        &[
+            ("init", 1),
+            ("handle_call", 3),
+            ("handle_cast", 2),
+            ("handle_info", 2),
+            ("handle_continue", 2),
+            ("terminate", 2),
+            ("code_change", 3),
+            ("format_status", 1),
+            ("format_status", 2),
+        ],
+    ),
+    ("Supervisor", &[("init", 1), ("start_link", 2), ("child_spec", 1)]),
+    (
+        "Phoenix.LiveView",
+        &[
+            ("mount", 3),
+            ("handle_params", 3),
+            ("handle_event", 3),
+            ("handle_info", 2),
+            ("handle_call", 3),
+            ("handle_cast", 2),
+            ("handle_async", 3),
+            ("update", 2),
+            ("render", 1),
+            ("terminate", 2),
+        ],
+    ),
+    (
+        "Phoenix.LiveComponent",
+        &[("mount", 1), ("update", 2), ("preload", 1), ("render", 1), ("handle_event", 3), ("handle_info", 2)],
+    ),
+    ("Agent", &[("init", 1), ("handle_call", 3), ("handle_cast", 2), ("handle_info", 2), ("terminate", 2)]),
+    ("Plug", &[("init", 1), ("call", 2)]),
+];
+
+fn elixir_callbacks(module: &str) -> Option<&'static [(&'static str, u32)]> {
+    let short = module.rsplit('.').next().unwrap_or(module);
+    ELIXIR_BEHAVIOUR_CALLBACKS
+        .iter()
+        .find(|(name, _)| *name == module || *name == short)
+        .map(|(_, callbacks)| *callbacks)
+}
+
+fn elixir_all_callbacks() -> Vec<(&'static str, u32)> {
+    let mut out: Vec<(&'static str, u32)> = Vec::new();
+    for (_, callbacks) in ELIXIR_BEHAVIOUR_CALLBACKS {
+        for callback in *callbacks {
+            if !out.contains(callback) {
+                out.push(*callback);
+            }
+        }
+    }
+    out
+}
+
+/// The module a `@behaviour` / `use` clause names, up to its first option.
+fn elixir_module_name(text: &str) -> String {
+    text.trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
+        .collect()
+}
+
+/// `def name(args)` -> `(name, arity)`. Guards, default values and nested
+/// patterns count as the arguments they are.
+fn elixir_def_head(line: &str) -> Option<(String, u32)> {
+    let rest = ["def ", "defp ", "defmacro ", "defmacrop "]
+        .iter()
+        .find_map(|keyword| line.strip_prefix(keyword))?;
+    let rest = rest.trim_start();
+    let name: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '?' | '!'))
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let after = &rest[name.len()..];
+    let Some(open) = after.find('(') else { return Some((name, 0)) };
+    let bytes = after.as_bytes();
+    let (mut depth, mut commas, mut any) = (0i32, 0u32, false);
+    let mut quote: Option<u8> = None;
+    let mut i = open;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(q) = quote {
+            if byte == b'\\' {
+                i += 2;
+                continue;
+            }
+            if byte == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > 1 {
+                    any = true;
+                }
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b',' if depth == 1 => {
+                commas += 1;
+                any = true;
+            }
+            _ if depth >= 1 && !byte.is_ascii_whitespace() => any = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    Some((name, if any { commas + 1 } else { 0 }))
 }
