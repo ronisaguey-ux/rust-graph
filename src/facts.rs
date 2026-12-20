@@ -13,6 +13,23 @@ pub const VIS_PRIVATE: u8 = 0;
 pub const VIS_PROTECTED: u8 = 1;
 pub const VIS_PUBLIC: u8 = 2;
 
+/// A dynamic member access: the reader saw `obj.name`, but `obj`'s type is
+/// what decides which declaration it names.
+pub const ATTR_READ: u8 = 0;
+pub const ATTR_WRITE: u8 = 1;
+pub const ATTR_DELETE: u8 = 2;
+
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct Attr {
+    /// Index into the same file's `Facts::symbols`: who performs the access.
+    pub caller: u32,
+    /// The receiver's type when the reader knows it, else empty.
+    pub owner: String,
+    pub name: String,
+    pub mode: u8,
+    pub line: u32,
+}
+
 pub const IMPORT_MODULE: u8 = 0;
 pub const IMPORT_STAR: u8 = 1;
 
@@ -222,6 +239,9 @@ pub struct Facts {
     /// Python's `__all__`, CommonJS `module.exports = { … }`, and
     /// `export default { … }`. The line is where the name is written.
     pub exports: Vec<(String, u32)>,
+    /// Member accesses whose target the resolver decides from the declared
+    /// accessors.
+    pub attrs: Vec<Attr>,
     pub symbols: Vec<Symbol>,
     /// Variables with a known class: `repo = new Repo()`.
     pub vars: Vec<(String, String)>,
@@ -314,6 +334,14 @@ impl Facts {
             put_str(&mut out, name);
             put_u32(&mut out, *line);
         }
+        put_u32(&mut out, self.attrs.len() as u32);
+        for attr in &self.attrs {
+            put_u32(&mut out, attr.caller);
+            put_str(&mut out, &attr.owner);
+            put_str(&mut out, &attr.name);
+            out.push(attr.mode);
+            put_u32(&mut out, attr.line);
+        }
         put_u32(&mut out, self.symbols.len() as u32);
         for symbol in &self.symbols {
             put_str(&mut out, &symbol.key);
@@ -365,6 +393,15 @@ impl Facts {
             let name = reader.string()?;
             let line = reader.u32()?;
             facts.exports.push((name, line));
+        }
+        for _ in 0..reader.u32()? {
+            let caller = reader.u32()?;
+            let owner = reader.string()?;
+            let name = reader.string()?;
+            let mode = *reader.bytes.get(reader.pos)?;
+            reader.pos += 1;
+            let line = reader.u32()?;
+            facts.attrs.push(Attr { caller, owner, name, mode, line });
         }
         for _ in 0..reader.u32()? {
             let key = reader.string()?;
@@ -678,6 +715,7 @@ mod tests {
             imports: vec![Import { line: 1, module: "a.b".into(), name: "c".into(), alias: "d".into(), kind: IMPORT_STAR }],
             vars: vec![("r".into(), "Repo".into())],
             exports: vec![("f".into(), 7)],
+            attrs: vec![Attr { caller: 0, owner: "A".into(), name: "x".into(), mode: ATTR_READ, line: 3 }],
             symbols: vec![Symbol {
                 key: "A.f".into(),
                 name: "f".into(),

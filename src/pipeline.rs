@@ -3,17 +3,17 @@
 //! pack a file at a time, resolves calls, and writes each section to its own
 //! spool; the spools are then concatenated into one sorted document.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
+use crate::facts::{Facts, Import, Symbol, ATTR_DELETE, ATTR_READ, ATTR_WRITE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
 #[cfg(feature = "coroner-facts")]
 use crate::facts::{CommentMetrics, CoronerSymbol, BINDING_PARAM};
-use crate::index::{hash, Index};
+use crate::index::{hash, Index, Row};
 use crate::json::{push_list, push_optional, push_string};
 use crate::langs::{self, Language};
 use crate::parser;
@@ -861,6 +861,92 @@ fn resolve_file(
                         ));
                         out.edges.row(&edge)?;
                     }
+                }
+            }
+        }
+    }
+    // A member access names an accessor the class declares: a read is the
+    // getter, a write the setter (or the getter when there is none), a delete
+    // the deleter. The access is only a reference when such an accessor
+    // exists, so an ordinary attribute of an unknown type adds nothing.
+    if !facts.attrs.is_empty() {
+        let rows = index.rows_in(id);
+        let members = facts.symbols.iter().filter(|symbol| symbol.kind != KIND_MODULE).zip(rows);
+        let mut properties: BTreeMap<(String, String, u8), Vec<Row>> = BTreeMap::new();
+        for (symbol, row) in members {
+            if symbol.owner.is_empty() {
+                continue;
+            }
+            for annotation in &symbol.annotations {
+                let mode = if annotation == "property"
+                    || annotation.ends_with("cached_property")
+                    || annotation.ends_with(".getter")
+                {
+                    Some(ATTR_READ)
+                } else if annotation.ends_with(".setter") {
+                    Some(ATTR_WRITE)
+                } else if annotation.ends_with(".deleter") {
+                    Some(ATTR_DELETE)
+                } else {
+                    None
+                };
+                if let Some(mode) = mode {
+                    properties
+                        .entry((symbol.owner.clone(), symbol.name.clone(), mode))
+                        .or_default()
+                        .push(*row);
+                }
+            }
+        }
+        let mut seen: BTreeSet<(String, String, u32)> = BTreeSet::new();
+        for attr in &facts.attrs {
+            // The attribute node of an assignment target is also a read; the
+            // write (or delete) on the same line is the access that happened.
+            if attr.mode == ATTR_READ
+                && facts.attrs.iter().any(|other| {
+                    other.mode != ATTR_READ && other.caller == attr.caller && other.line == attr.line && other.name == attr.name
+                })
+            {
+                continue;
+            }
+            let owners: Vec<&String> = if attr.owner.is_empty() {
+                let mut named = BTreeSet::new();
+                for (owner, name, _) in properties.keys() {
+                    if name == &attr.name {
+                        named.insert(owner);
+                    }
+                }
+                if named.len() == 1 { named.into_iter().collect() } else { Vec::new() }
+            } else {
+                vec![&attr.owner]
+            };
+            let Some(caller) = facts.symbols.get(attr.caller as usize).map(|symbol| format!("{path}:{}", symbol.key)) else {
+                continue;
+            };
+            for owner in owners {
+                let modes: &[u8] = match attr.mode {
+                    ATTR_WRITE => &[ATTR_WRITE, ATTR_READ],
+                    ATTR_DELETE => &[ATTR_DELETE, ATTR_READ],
+                    _ => &[ATTR_READ],
+                };
+                for mode in modes {
+                    let Some(targets) = properties.get(&(owner.clone(), attr.name.clone(), *mode)) else { continue };
+                    for row in targets {
+                        let target = index.id(row);
+                        if target == caller || !seen.insert((caller.clone(), target.clone(), attr.line)) {
+                            continue;
+                        }
+                        let mut edge = String::from("{\"caller\":");
+                        push_string(&mut edge, &caller);
+                        edge.push_str(",\"callee\":");
+                        push_string(&mut edge, &target);
+                        edge.push_str(&format!(
+                            ",\"line\":{},\"kind\":\"call\",\"tag\":\"EXTRACTED\",\"strategy\":\"property\"}}",
+                            attr.line
+                        ));
+                        out.edges.row(&edge)?;
+                    }
+                    break;
                 }
             }
         }
