@@ -322,6 +322,7 @@ impl<'a> Walker<'a> {
             }
             "ERROR" => {
                 self.rust_recovered_calls(id);
+                self.rust_recovered_lets(id);
                 false
             }
             _ => false,
@@ -368,6 +369,95 @@ impl<'a> Walker<'a> {
                 self.push_call(name, line);
             }
             at = end + 1;
+        }
+    }
+
+    /// `let` bindings visible in the raw tokens of an `ERROR` region:
+    /// `let mark = MarkOpened(self.nodes.len());`. The region is reached only
+    /// where the grammar failed to build a `let_declaration`, so a binding read
+    /// here is one the structured walk could not see. The convention is
+    /// `rust_let`'s, applied to flat tokens: a plain single-name pattern, and a
+    /// call whose last path segment is capitalised constructs that class. That
+    /// is exactly what the one-pass lexer's `note_class` records, so the guard
+    /// compares like with like instead of demanding a fact the lexer never had.
+    pub(crate) fn rust_recovered_lets(&mut self, id: u32) {
+        let tokens: Vec<u32> = self.children(id);
+        let mut at = 0;
+        while at < tokens.len() {
+            if self.kind(tokens[at]) != "let" {
+                at += 1;
+                continue;
+            }
+            // The pattern runs to `=`, and an annotation ends it: `let x: T = v`.
+            let mut index = at + 1;
+            let mut depth = 0i32;
+            let mut equal = None;
+            while index < tokens.len() {
+                match self.kind(tokens[index]) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => {
+                        depth -= 1;
+                        if depth < 0 {
+                            break;
+                        }
+                    }
+                    ";" if depth == 0 => break,
+                    "=" if depth == 0 => {
+                        equal = Some(index);
+                        break;
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            let Some(equal) = equal else {
+                at += 1;
+                continue;
+            };
+            let pattern: Vec<&str> = tokens[at + 1..equal]
+                .iter()
+                .map(|&token| self.kind(token))
+                .take_while(|kind| *kind != ":")
+                .collect();
+            let names: Vec<u32> = tokens[at + 1..equal]
+                .iter()
+                .copied()
+                .take_while(|&token| self.kind(token) != ":")
+                .filter(|&token| self.kind(token) == "identifier")
+                .collect();
+            // A tuple, slice or struct pattern binds several names (or fields),
+            // and the lexer names no class for any of them.
+            if names.len() != 1 || !pattern.iter().all(|kind| matches!(*kind, "identifier" | "mut" | "ref")) {
+                at += 1;
+                continue;
+            }
+            let mut value = equal + 1;
+            while value < tokens.len() && matches!(self.kind(tokens[value]), "&" | "mut") {
+                value += 1;
+            }
+            let mut end = value;
+            let mut last = String::new();
+            if end < tokens.len() && self.kind(tokens[end]) == "identifier" {
+                last = self.text_string(tokens[end]);
+                while end + 2 < tokens.len()
+                    && self.kind(tokens[end + 1]) == "::"
+                    && self.kind(tokens[end + 2]) == "identifier"
+                {
+                    end += 2;
+                    last = self.text_string(tokens[end]);
+                }
+            }
+            if !last.is_empty()
+                && last.starts_with(|ch: char| ch.is_uppercase())
+                && end + 1 < tokens.len()
+                && self.kind(tokens[end + 1]) == "("
+            {
+                let name = self.text_string(names[0]);
+                if !self.facts.vars.iter().any(|(existing, class)| existing == &name && class == &last) {
+                    self.facts.vars.push((name, last));
+                }
+            }
+            at += 1;
         }
     }
 
