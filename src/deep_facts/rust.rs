@@ -2415,7 +2415,13 @@ impl<'a> Walker<'a> {
                                         for part in inside.split(',') {
                                             let pt = part.trim().trim_start_matches("mut ").split(':').next().unwrap_or("").trim();
                                             if !pt.is_empty() && (pt == "_" || pt.as_bytes()[0].is_ascii_alphabetic() || pt.as_bytes()[0] == b'_') {
-                                                cparams.push(format!("[\"n\",\"{pt}\"]"));
+                                                // `|param|` text is source, not a name the grammar
+                                                // vouched for (`r"a|b\.c d)|e"` puts a backslash inside
+                                                // the span): it goes through the JSON string writer.
+                                                let mut atom = String::from("[\"n\",");
+                                                push_string(&mut atom, pt);
+                                                atom.push(']');
+                                                cparams.push(atom);
                                             }
                                         }
                                         if !cparams.is_empty() {
