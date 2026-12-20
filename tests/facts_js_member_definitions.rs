@@ -52,12 +52,14 @@ impl resolve::ImportSource for NoImports {
 }
 
 /// Every call the resolver binds, as (spelled path, row id, strategy).
-fn bound_calls(record: &facts::Facts) -> Vec<(String, String, &'static str)> {
+fn bound_calls_with<S: resolve::ImportSource>(
+    record: &facts::Facts,
+    imports: &mut S,
+) -> Vec<(String, String, &'static str)> {
     let mut index = index::Index::default();
     index.add_file("member.js", record);
     index.seal();
-    let mut imports = NoImports;
-    let mut resolver = resolve::Resolver::new(&index, &mut imports);
+    let mut resolver = resolve::Resolver::new(&index, imports);
     let mut out = Vec::new();
     for symbol in &record.symbols {
         for (position, call) in symbol.calls.iter().enumerate() {
@@ -69,6 +71,37 @@ fn bound_calls(record: &facts::Facts) -> Vec<(String, String, &'static str)> {
         }
     }
     out
+}
+
+fn bound_calls(record: &facts::Facts) -> Vec<(String, String, &'static str)> {
+    bound_calls_with(record, &mut NoImports)
+}
+
+/// The bases a class row declares, so inheritance through `extends` is
+/// followed the way the pack reader follows it.
+struct FactsBases(Vec<(String, Vec<String>)>);
+
+impl FactsBases {
+    fn of(record: &facts::Facts) -> FactsBases {
+        FactsBases(
+            record
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.kind == facts::KIND_CLASS)
+                .map(|symbol| (symbol.name.clone(), symbol.bases.clone()))
+                .collect(),
+        )
+    }
+}
+
+impl resolve::ImportSource for FactsBases {
+    fn imports_of(&mut self, _file: u32) -> std::rc::Rc<Vec<facts::Import>> {
+        std::rc::Rc::new(Vec::new())
+    }
+
+    fn bases_of(&mut self, _file: u32, class: &str) -> Vec<String> {
+        self.0.iter().find(|row| row.0 == class).map(|row| row.1.clone()).unwrap_or_default()
+    }
 }
 
 #[test]
@@ -109,4 +142,34 @@ fn a_member_that_is_never_read_stays_unbound() {
     let bound = bound_calls(&record);
     assert!(bound.iter().any(|(_, id, _)| id.ends_with(":read")), "obj.read did not bind: {bound:?}");
     assert!(!bound.iter().any(|(_, id, _)| id.contains("never")), "an unread key bound: {bound:?}");
+}
+
+#[test]
+fn a_member_inherited_from_a_prototype_is_bound() {
+    let record = record(
+        "function Parent() {}\nParent.prototype.m = function () { return 1; };\nfunction Other() {}\nOther.prototype.m = function () { return 2; };\nfunction Child() {}\nChild.prototype = Object.create(Parent.prototype);\nconst c = new Child();\nc.m();\n",
+    );
+    let bound = bound_calls(&record);
+    assert!(
+        bound.iter().any(|(path, id, _)| path == "c.m" && id.ends_with(":Parent.prototype.m")),
+        "c.m did not reach Parent.prototype.m: {bound:?}"
+    );
+    assert!(
+        !bound.iter().any(|(path, id, _)| path == "c.m" && id.ends_with(":Other.prototype.m")),
+        "c.m bound the wrong prototype: {bound:?}"
+    );
+}
+
+#[test]
+fn a_member_inherited_from_a_class_base_is_bound() {
+    let record = record(
+        "class Parent {\n  m() { return 1; }\n}\nclass Other {\n  m() { return 2; }\n}\nclass Child extends Parent {}\nconst c = new Child();\nc.m();\n",
+    );
+    let mut bases = FactsBases::of(&record);
+    let bound = bound_calls_with(&record, &mut bases);
+    assert!(
+        bound.iter().any(|(path, id, strategy)| path == "c.m" && id.ends_with(":Parent.m") && *strategy == "typed-variable"),
+        "c.m did not reach Parent.m through extends: {bound:?}"
+    );
+    assert!(!bound.iter().any(|(_, id, _)| id.ends_with(":Other.m")), "c.m bound the wrong base: {bound:?}");
 }

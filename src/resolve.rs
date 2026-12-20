@@ -316,6 +316,39 @@ pub struct Resolver<'a, S: ImportSource> {
     receivers: HashMap<(u32, u64), Rc<Vec<Option<u32>>>>,
 }
 
+
+/// The bases a JavaScript prototype assignment states:
+/// `Child.prototype = Object.create(Parent.prototype)` makes `Parent` a
+/// base of `Child`. A line that assigns one prototype from another names
+/// both, so the first prototype on the line is the child and the rest are its
+/// bases. `class` heritage is already in `bases_of`.
+fn prototype_bases(facts: &Facts, class: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut lines: Vec<(u32, Vec<&str>)> = Vec::new();
+    for symbol in &facts.symbols {
+        for call in &symbol.calls {
+            let Some(prefix) = call.path.strip_suffix(".prototype") else { continue };
+            if prefix.is_empty() {
+                continue;
+            }
+            match lines.last_mut() {
+                Some((line, names)) if *line == call.line => names.push(prefix),
+                _ => lines.push((call.line, vec![prefix])),
+            }
+        }
+    }
+    for (_, names) in lines {
+        if names.first() == Some(&class) {
+            for base in &names[1..] {
+                if *base != class && !out.iter().any(|seen| seen == base) {
+                    out.push((*base).to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |pair| pair.0)
 }
@@ -700,6 +733,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     fn method_of_class(&mut self, file: u32, facts: &Facts, class: &str, name: &str) -> Option<(Row, &'static str)> {
         if self.index.class_in(file, hash(class)) {
             return self.method(file, class, name, 0).map(|row| (row, "typed-variable"));
+        }
+        // `Child.prototype = Object.create(Parent.prototype)`: the prototype
+        // assignment states the base the class syntax would, so a member only
+        // declared on the parent is found the same way.
+        for base in prototype_bases(facts, class) {
+            if let Some(row) = self.method(file, &base, name, 0) {
+                return Some((row, "typed-variable"));
+            }
         }
         for import in facts.imports.iter().filter(|import| import.alias == class) {
             if let Some((owner_file, class_name)) = self.class_through(import, file) {
