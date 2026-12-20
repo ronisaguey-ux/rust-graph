@@ -886,9 +886,86 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     fn class_through(&mut self, import: &Import, from: u32) -> Option<(u32, String)> {
-        let target = self.module_file(&import.module, from)?;
         let name = if import.name.is_empty() { import.alias.clone() } else { import.name.clone() };
+        let target = self
+            .module_file(&import.module, from)
+            .or_else(|| self.jvm_class_file(&import.module, &name, from))?;
         self.index.class_in(target, hash(&name)).then_some((target, name))
+    }
+
+    /// A JVM import names a package and a type (`import a.b.ImageUtil`), not
+    /// a module file: `a/b` is a directory and the file is
+    /// `a/b/ImageUtil.java`. Search the file stems already indexed for the
+    /// type, keeping only a path that ends in `pkg/Name`, and accept it only
+    /// when it is unique in the family.
+    fn jvm_class_file(&self, module: &str, name: &str, from: u32) -> Option<u32> {
+        let fam = self.index.families[from as usize];
+        if fam != family("JAVA") || name.is_empty() {
+            return None;
+        }
+        let package = module.trim_matches('.').replace('.', "/");
+        let mut found = None;
+        for row in self.index.named(hash(name)) {
+            if self.index.families[row.file as usize] != fam {
+                continue;
+            }
+            let path = self.index.paths[row.file as usize].as_str();
+            let stem = path.rsplit_once('.').map_or(path, |pair| pair.0);
+            let wanted = if package.is_empty() { format!("/{name}") } else { format!("/{package}/{name}") };
+            if stem.ends_with(&wanted) {
+                if found.is_some_and(|seen| seen != row.file) {
+                    return None;
+                }
+                found = Some(row.file);
+            }
+        }
+        found
+    }
+
+    /// The one file in the family that declares a class `name`.
+    fn jvm_type(&self, file: u32, name: &str) -> Option<u32> {
+        let fam = self.index.families[file as usize];
+        if fam != family("JAVA") {
+            return None;
+        }
+        let mut found = None;
+        for row in self.index.named(hash(name)) {
+            if self.index.families[row.file as usize] != fam || row.kind != KIND_CLASS {
+                continue;
+            }
+            if found.is_some_and(|seen| seen != row.file) {
+                return None;
+            }
+            found = Some(row.file);
+        }
+        found
+    }
+
+    /// `Class.member` and `obj.MEMBER` across JVM files. A class name is the
+    /// first tie-break; a constant-like receiver (all upper case) falls back
+    /// to the one member of that name in the family, the same rule `global`
+    /// uses for a bare name.
+    fn jvm_member(&mut self, file: u32, head: &str, name: &str) -> Option<Row> {
+        if let Some(target) = self.jvm_type(file, head) {
+            if let Some(row) = self.method(target, head, name, 0) {
+                return Some(row);
+            }
+        }
+        let constant_like = head.bytes().any(|b| b == b'_') || head.bytes().all(|b| !b.is_ascii_lowercase());
+        if !constant_like {
+            return None;
+        }
+        let family = self.index.families[file as usize];
+        let rows: Vec<Row> = self
+            .index
+            .named(hash(name))
+            .into_iter()
+            .filter(|row| self.index.families[row.file as usize] == family && row.owner != 0)
+            .collect();
+        match rows.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
     }
 
     /// Follow one import, with `rest` the path still to apply after it.
@@ -1267,6 +1344,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if let Some((row, constructor)) = self.through(import, &parts[width..], file, 0) {
                 return bound(row, Tag::Extracted, "import", constructor);
             }
+            if self.index.families[file as usize] == family("JAVA") && parts.len() == 2 {
+                if let Some(row) = self.jvm_member(file, parts[0], parts[1]) {
+                    return bound(row, Tag::Inferred, "jvm-type", false);
+                }
+            }
             let mut canonical = import.module.trim_start_matches("./").replace('/', ".").replace("::", ".");
             if !import.name.is_empty() {
                 canonical.push('.');
@@ -1285,6 +1367,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if self.index.class_in(file, hash(parts[0])) {
                 if let Some(row) = self.method(file, parts[0], parts[1], 0) {
                     return self.accessor(file, row, Tag::Extracted, "same-file", false);
+                }
+            }
+            if self.index.families[file as usize] == family("JAVA") {
+                if let Some(row) = self.jvm_member(file, parts[0], parts[1]) {
+                    return bound(row, Tag::Inferred, "jvm-type", false);
                 }
             }
         }
