@@ -121,3 +121,71 @@ message = \"unused_target_x\"
     assert!(has_edge(&json, "a.rb:<module>", "a.rb:close_file"), "{json}");
     assert!(!has_edge(&json, "a.rb:<module>", "a.rb:unused_target"), "{json}");
 }
+#[test]
+fn go_string_keys_and_method_names_are_references_but_tags_are_not() {
+    let source = "\
+package main
+
+func Reflected() {}
+func Keyed() {}
+func Unused() {}
+
+var m = map[string]func(){}
+var h = reflect.ValueOf(x).MethodByName(\"Reflected\")
+var k = m[\"Keyed\"]
+
+type T struct {
+    Name string `json:\"Unused\"`
+}
+
+func log2() { println(\"Unused\") }
+";
+    let json = Tree::new("go", &[("a.go", source)]).json();
+    assert!(has_edge(&json, "a.go:<module>", "a.go:Reflected"), "{json}");
+    assert!(has_edge(&json, "a.go:<module>", "a.go:Keyed"), "{json}");
+    assert!(!has_edge(&json, "a.go:<module>", "a.go:Unused"), "{json}");
+}
+
+#[test]
+fn java_and_kotlin_reflective_names_and_method_references_are_references() {
+    let java = "\
+package com.example;
+
+class Target {}
+
+class Api {
+    void foo() {}
+
+    void use() throws Exception {
+        Class.forName(\"com.example.Target\");
+        getClass().getMethod(\"foo\");
+        Runnable r = this::foo;
+    }
+}
+";
+    let kotlin = "\
+class KTarget
+
+class KApi {
+    fun bar() {}
+
+    fun use() {
+        Class.forName(\"KTarget\")
+        this::bar
+    }
+}
+
+fun unusedTarget() {}
+
+@Suppress(\"unusedTarget\")
+fun annotated() {
+    println(\"unusedTarget\")
+}
+";
+    let json = Tree::new("jvm", &[("Api.java", java), ("Api.kt", kotlin)]).json();
+    assert!(has_edge(&json, "Api.java:Api.use", "Api.java:Target"), "{json}");
+    assert!(has_edge(&json, "Api.java:Api.use", "Api.java:Api.foo"), "{json}");
+    assert!(has_edge(&json, "Api.kt:KApi.use", "Api.kt:KTarget"), "{json}");
+    assert!(has_edge(&json, "Api.kt:KApi.use", "Api.kt:KApi.bar"), "{json}");
+    assert!(!has_edge(&json, "Api.kt:<module>", "Api.kt:unusedTarget"), "{json}");
+}
