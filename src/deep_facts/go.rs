@@ -3668,7 +3668,7 @@ impl<'a> Walker<'a> {
                 if let Some(&index) = parts.get(1) {
                     let mut walk = vec![index];
                     while let Some(node) = walk.pop() {
-                        if self.kind(node) == "string" {
+                        if matches!(self.kind(node), "string" | "template_string") {
                             self.string_reference(node);
                         } else if matches!(self.kind(node), "subscript" | "[" | "]") {
                             walk.extend(self.children(node));
@@ -3884,6 +3884,15 @@ impl<'a> Walker<'a> {
 
     fn string_name(&self, id: u32) -> Option<String> {
         let kind = self.kind(id);
+        // A template with no substitution is a fixed name, like a quoted subscript key.
+        if kind == "template_string" {
+            let text = self.text_string(id);
+            if text.contains("${") {
+                return None;
+            }
+            let name = text.trim_matches('`');
+            return (!name.is_empty()).then(|| name.to_string());
+        }
         if self.node(id).first_child != NONE
             && matches!(kind, "string_literal" | "interpolated_string")
         {

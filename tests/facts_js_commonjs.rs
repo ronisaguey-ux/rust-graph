@@ -120,3 +120,18 @@ fn missing_modules_and_members_stay_unresolved() {
     assert!(!has_edge(&json, "b.js:<module>", "b.js:notThere", "call"), "{json}");
     assert!(!has_edge(&json, "b.js:<module>", "b.js:method", "call"), "an object value bound: {json}");
 }
+
+#[test]
+fn a_literal_computed_key_names_the_member() {
+    let json = Tree::new(
+        "computed",
+        &[(
+            "a.js",
+            "class A {\n  method() { return 1; }\n}\nconst obj = new A();\nobj[\"method\"]();\nobj[`method`]();\nobj[k]();\n",
+        )],
+    )
+    .json();
+    assert!(has_call(&json, "a.js:<module>", "a.js:A.method", 5), "{json}");
+    assert!(has_call(&json, "a.js:<module>", "a.js:A.method", 6), "{json}");
+    assert!(!has_call(&json, "a.js:<module>", "a.js:A.method", 7), "a non-literal key bound: {json}");
+}
