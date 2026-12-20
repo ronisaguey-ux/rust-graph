@@ -10632,7 +10632,11 @@ impl<'a> Walker<'a> {
                 })
                 .map(|leaf| self.text_string(leaf))
                 .find(|text| *text != name && !text.is_empty());
-            if let Some(ty) = ty {
+            // A lower-case type is a primitive or a built-in (`name string`,
+            // `id int`) and names no class to resolve against; keeping it
+            // would only shadow a real variable. A class is capitalised in
+            // every convention this reader follows.
+            if let Some(ty) = ty.filter(|ty| ty.chars().next().is_some_and(|first| first.is_uppercase())) {
                 out.push((name, ty));
             }
         }
