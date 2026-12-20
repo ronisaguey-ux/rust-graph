@@ -55,7 +55,13 @@ fn calls_of(record: &facts::Facts, name: &str) -> Vec<String> {
         .collect()
 }
 
-fn resolve_in(record: &facts::Facts, file: &str, caller: &str, path: &str) -> Option<String> {
+fn resolve_records(
+    records: &[(&str, &facts::Facts)],
+    file: u32,
+    caller: &str,
+    path: &str,
+    scope: resolve::Scope,
+) -> Option<String> {
     struct NoImports;
     impl resolve::ImportSource for NoImports {
         fn imports_of(&mut self, _file: u32) -> std::rc::Rc<Vec<facts::Import>> {
@@ -67,15 +73,22 @@ fn resolve_in(record: &facts::Facts, file: &str, caller: &str, path: &str) -> Op
     }
 
     let mut idx = index::Index::default();
-    idx.add_file(file, record);
+    for (name, record) in records {
+        idx.add_file(name, record);
+    }
     idx.seal();
+    let record = records[file as usize].1;
     let symbol = record.symbols.iter().find(|symbol| symbol.name == caller)?;
     let mut source = NoImports;
     let mut resolver = resolve::Resolver::new(&idx, &mut source);
-    match resolver.call_at(path, symbol, 0, 0, record, resolve::Scope::default()) {
+    match resolver.call_at(path, symbol, 0, 0, record, scope) {
         resolve::Outcome::Bound(bound) => Some(idx.id(&bound.row).to_string()),
         _ => None,
     }
+}
+
+fn resolve_in(record: &facts::Facts, file: &str, caller: &str, path: &str) -> Option<String> {
+    resolve_records(&[(file, record)], 0, caller, path, resolve::Scope::default())
 }
 
 const RUST: &str = "struct Type;\nimpl Type {\n    const N: u32 = 1;\n}\nfn f() {\n    let x = Type::N;\n}\n";
@@ -139,4 +152,57 @@ fn a_csharp_const_or_readonly_field_is_a_member() {
     assert!(has_member(&record, "Type", "M"), "Type.M is missing");
     assert_eq!(resolve_in(&record, "fixture.cs", "F", "Type.N").as_deref(), Some("fixture.cs:Type.N"));
     assert_eq!(resolve_in(&record, "fixture.cs", "F", "M").as_deref(), Some("fixture.cs:Type.M"));
+}
+
+const GO_EDGE: &str = "package p\nconst (\n\tA = 1 << iota\n\tB\n)\nconst (\n\tX = 1\n\tY\n)\nfunc f() {\n\t_ = A\n\t_ = B\n\t_ = X\n\t_ = Y\n}\n";
+const GO_FILE_A: &str = "package p\nconst Exported = 1\n";
+const GO_FILE_B: &str = "package p\nfunc f() int {\n\tx := Exported\n\treturn x\n}\n";
+const RUST_TRAIT: &str = "trait T {\n    const N: u32;\n}\nstruct S;\nimpl T for S {\n    const N: u32 = 1;\n}\nfn f<U: T>() {\n    let x = U::N;\n}\nfn g() {\n    let y = S::N;\n}\n";
+const PYTHON_ENUM: &str = "from enum import IntEnum, auto\nclass E(IntEnum):\n    A = auto()\n    B = auto()\n    UNUSED = 3\ndef f(x: E):\n    return x == E.A\n";
+
+#[test]
+fn a_go_shift_and_implicit_repetition_declare_every_name() {
+    let record = extract(GO_EDGE, Lang::Go);
+    for name in ["A", "B", "X", "Y"] {
+        assert!(record.symbols.iter().any(|symbol| symbol.owner.is_empty() && symbol.name == name), "{name} is missing");
+    }
+    let calls = calls_of(&record, "f");
+    for name in ["A", "B", "X", "Y"] {
+        assert!(calls.iter().any(|call| call == name), "the reference to {name} is missing: {calls:?}");
+    }
+}
+
+#[test]
+fn a_go_constant_reference_reaches_another_file_of_the_package() {
+    let a = extract(GO_FILE_A, Lang::Go);
+    let b = extract(GO_FILE_B, Lang::Go);
+    assert!(calls_of(&b, "f").iter().any(|call| call == "Exported"), "the cross-file reference is missing");
+    let scope = resolve::Scope { globals: true, members: false };
+    let records = [("a.go", &a), ("b.go", &b)];
+    assert_eq!(resolve_records(&records, 1, "f", "Exported", scope).as_deref(), Some("a.go:Exported"));
+}
+
+#[test]
+fn a_rust_trait_const_binds_through_a_generic_bound() {
+    let record = extract(RUST_TRAIT, Lang::Rust);
+    assert!(has_member(&record, "T", "N"), "T.N is missing");
+    assert!(has_member(&record, "S", "N"), "S.N is missing");
+    let calls = calls_of(&record, "f");
+    assert!(calls.iter().any(|call| call == "U.N"), "the bounded path is missing: {calls:?}");
+    assert_eq!(resolve_in(&record, "fixture.rs", "f", "U.N").as_deref(), Some("fixture.rs:T.N"));
+    assert_eq!(resolve_in(&record, "fixture.rs", "g", "S.N").as_deref(), Some("fixture.rs:S.N"));
+}
+
+#[test]
+fn a_python_intenum_member_binds_and_an_unreferenced_one_stays_unreferenced() {
+    let record = extract(PYTHON_ENUM, Lang::Python);
+    for name in ["A", "B", "UNUSED"] {
+        assert!(has_member(&record, "E", name), "E.{name} is missing");
+    }
+    assert_eq!(resolve_in(&record, "fixture.py", "f", "E.A").as_deref(), Some("fixture.py:E.A"));
+    // No over-suppression: nothing in the file names the unused member.
+    assert!(
+        !record.symbols.iter().flat_map(|symbol| &symbol.calls).any(|call| call.path == "UNUSED"),
+        "UNUSED gained a reference it does not have"
+    );
 }

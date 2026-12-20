@@ -1678,6 +1678,25 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// `U: T` in a generic list binds the parameter to its first bound, so a
+    /// path `U::N` can find the associated constant `T.N`.
+    fn rust_type_parameter(&mut self, id: u32) {
+        let children = self.children(id);
+        let name = children.iter().find_map(|&child| self.leaf_name(child));
+        let bound = children
+            .iter()
+            .find(|&&child| matches!(self.kind(child), "trait_bound" | "trait_bounds"))
+            .and_then(|&bounds| {
+                self.leaf_name(bounds)
+                    .or_else(|| self.children(bounds).into_iter().find_map(|child| self.leaf_name(child)))
+            });
+        if let (Some(name), Some(bound)) = (name, bound) {
+            if name != bound && !self.facts.vars.iter().any(|pair| pair.0 == name) {
+                self.facts.vars.push((name, bound));
+            }
+        }
+    }
+
     /// A constant or static field declares a member like an enum case does:
     /// `Type.N` in Rust, `A` in a Go const block, `Type.FIELD` in Java and
     /// Kotlin, `Class.ATTR` in Python, `Type.N` in C#. The owner is the
@@ -1779,7 +1798,12 @@ impl<'a> Walker<'a> {
         match self.kind(id) {
             "identifier" | "simple_identifier" | "type_identifier" => {
                 let name = self.text_string(id);
-                if self.variant_names.contains(&name) {
+                // Go's exported names are capitalized and visible to every file
+                // of the package: a bare exported name is a reference to a
+                // package symbol that may be declared in another file. A
+                // declaration's own name is marked and skipped above.
+                let exported = self.facts.tag == "GO" && name.chars().next().is_some_and(|ch| ch.is_ascii_uppercase());
+                if self.variant_names.contains(&name) || exported {
                     self.push_call_once(name, line);
                 }
             }
@@ -1792,7 +1816,13 @@ impl<'a> Walker<'a> {
             "navigation_expression" | "scoped_identifier" | "scoped_type_identifier"
             | "qualified_identifier" | "path" | "member_expression" | "field_expression"
             | "field_access" | "member_access" | "member_access_expression" | "attribute" => {
-                let path = self.path_of(id).replace("::", ".");
+                // A scoped path (U::N) is read from its text: path_of names only
+                // the leaf, which loses the owner the resolver needs.
+                let path = if matches!(self.kind(id), "scoped_identifier" | "scoped_type_identifier" | "qualified_identifier") {
+                    self.text_string(id).split_whitespace().collect::<String>().replace("::", ".")
+                } else {
+                    self.path_of(id).replace("::", ".")
+                };
                 let path = path.trim_start_matches('.');
                 let Some((owner, member)) = path.rsplit_once('.') else {
                     return;
@@ -1801,9 +1831,10 @@ impl<'a> Walker<'a> {
                     self.push_call_once(format!("{owner}.{member}"), line);
                     self.push_call_once(member.to_string(), line);
                 } else if self.variant_names.contains(member) {
-                    if owner == "self" {
-                        self.push_call_once(format!("self.{member}"), line);
-                    }
+                    // The owner may be a value, a type parameter or self; the
+                    // full path keeps it for the resolver, the bare name is
+                    // the fallback when the owner cannot be typed.
+                    self.push_call_once(format!("{owner}.{member}"), line);
                     self.push_call_once(member.to_string(), line);
                 }
             }
@@ -3610,6 +3641,7 @@ impl<'a> Walker<'a> {
             "const_spec" if self.facts.tag == "GO" => self.member_declaration(id),
             "field_declaration" if matches!(self.language.name, "java" | "csharp") => self.member_declaration(id),
             "property_declaration" if self.is_kotlin() && self.frame().container => self.member_declaration(id),
+            "type_parameter" if self.is_rust() => self.rust_type_parameter(id),
             "assignment" if self.language.name == "python" && self.frame().container && !self.frame().class.is_empty() => {
                 self.member_declaration(id)
             }
@@ -10375,6 +10407,12 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn open_definition(&mut self, id: u32, def: &Def) {
         let line = self.line(id);
+        // The name a definition introduces is not a reference to itself. The
+        // Go exported-name rule below reads every capitalized name, so the
+        // declaration's own must be marked here.
+        if let Some(&named) = self.children(id).iter().find(|&&child| def.name.contains(&self.kind(child))) {
+            self.declared_variants.insert(named);
+        }
         if def.container {
             // `const B = class extends Array {}`: an anonymous class takes the
             // binding's name, the same way a named function expression does.
