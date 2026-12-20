@@ -1462,6 +1462,53 @@ fn resolve_file(
             reference_edge(&mut out.edges, &index.id(impl_row), &index.id(row), symbol.line, "framework")?;
         }
     }
+    // C++ virtual dispatch: a base's virtual method is the contract an
+    // override implements. The edge goes base -> override so a call through a
+    // base pointer keeps every override reachable. The parameter signature
+    // decides: a same-named non-virtual or differently-typed method hides, it
+    // does not override, and an unrelated class has no base to follow.
+    if facts.tag == "CPP" {
+        let class_rows: Vec<(&Symbol, Row)> = members.iter().filter(|(symbol, _)| symbol.kind == KIND_CLASS).map(|(symbol, row)| (*symbol, *row)).collect();
+        let mut bases_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (symbol, _) in &class_rows {
+            let entry = bases_of.entry(symbol.name.clone()).or_default();
+            for base in &symbol.bases {
+                let last = base.rsplit('.').next().unwrap_or(base).to_string();
+                if !entry.contains(&last) {
+                    entry.push(last);
+                }
+            }
+        }
+        let methods: Vec<(&Symbol, Row)> = members
+            .iter()
+            .filter(|(symbol, _)| symbol.kind == KIND_FUNCTION && !symbol.owner.is_empty())
+            .map(|(symbol, row)| (*symbol, *row))
+            .collect();
+        let signature = |symbol: &Symbol| -> String {
+            symbol.annotations.iter().find_map(|annotation| annotation.strip_prefix("signature:")).unwrap_or("").to_string()
+        };
+        let virtual_method = |symbol: &Symbol| symbol.annotations.iter().any(|annotation| annotation == "virtual");
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        for (derived, derived_row) in &methods {
+            let Some(bases) = bases_of.get(derived.owner.as_str()) else { continue };
+            for base in bases {
+                for (base_method, base_row) in &methods {
+                    if base_method.owner != *base || base_method.name != derived.name || !virtual_method(base_method) {
+                        continue;
+                    }
+                    if signature(base_method) != signature(derived) {
+                        continue;
+                    }
+                    // Multiple inheritance: each base that declares the
+                    // signature gets its own edge.
+                    let pair = (index.id(base_row), index.id(derived_row));
+                    if seen.insert(pair) {
+                        reference_edge(&mut out.edges, &index.id(base_row), &index.id(derived_row), derived.line, "override")?;
+                    }
+                }
+            }
+        }
+    }
     for attr in &facts.attrs {
         if attr.name != "objects" || attr.mode != ATTR_READ {
             continue;

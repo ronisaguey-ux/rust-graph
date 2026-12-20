@@ -1050,6 +1050,23 @@ impl<'a> Walker<'a> {
                 {
                     if let Some(name) = self.declarator_name(id) {
                         let line = self.line(id);
+                        // `virtual void run() = 0;` is a declaration, not a
+                        // definition, so the walk opened no symbol for the
+                        // interface contract. It is a method of its class all
+                        // the same, and an override has to link to it.
+                        let pure = self.text_string(id).contains("= 0");
+                        if pure && self.frame().container && !self.frame().class.is_empty() {
+                            if let Some(list) = self.c_descendant(id, "parameter_list") {
+                                let owner = self.frame().class.clone();
+                                let params = self.c_params(list);
+                                let index = self.add_symbol(name.clone(), owner, KIND_FUNCTION, line, params);
+                                self.facts.symbols[index].annotations = vec![
+                                    "virtual".to_string(),
+                                    "pure".to_string(),
+                                    format!("signature:{}", self.c_signature(list)),
+                                ];
+                            }
+                        }
                         let index = self.push_call(name, line);
                         // The lexer reads a prototype as one statement: the
                         // return type's words, then the call with each
@@ -1664,14 +1681,68 @@ impl<'a> Walker<'a> {
                 self.push_call(path, self.line(scoped));
             }
         }
-        let params = declarator
+        let parameter_list = declarator
             .and_then(|node| self.child_of_kind(node, "parameter_list"))
-            .or_else(|| children.iter().copied().find(|&child| self.kind(child) == "parameter_list"))
-            .map(|list| self.c_params(list))
-            .unwrap_or_default();
+            .or_else(|| children.iter().copied().find(|&child| self.kind(child) == "parameter_list"));
+        let params = parameter_list.map(|list| self.c_params(list)).unwrap_or_default();
         let owner = if self.frame().container { self.frame().class.clone() } else { String::new() };
         let index = self.add_symbol(name.clone(), owner.clone(), KIND_FUNCTION, line, params);
+        // Virtual dispatch is a fact of the declaration: a base method marked
+        // `virtual` (or pure) is the contract an override implements, and the
+        // parameter types are its signature. `override` and `final` are kept so
+        // the resolver can tell an override from a hide.
+        let text = self.text_string(id);
+        let mut annotations: Vec<String> = Vec::new();
+        let words: Vec<&str> = text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).filter(|word| !word.is_empty()).collect();
+        let virtual_method = words.contains(&"virtual") || text.contains("= 0");
+        if virtual_method {
+            annotations.push("virtual".to_string());
+        }
+        if text.contains("= 0") {
+            annotations.push("pure".to_string());
+        }
+        if words.contains(&"override") {
+            annotations.push("override".to_string());
+        }
+        if words.contains(&"final") {
+            annotations.push("final".to_string());
+        }
+        if let Some(list) = parameter_list {
+            annotations.push(format!("signature:{}", self.c_signature(list)));
+        }
+        self.facts.symbols[index].annotations = annotations;
         self.stack.push(Frame { node: id, symbol: index, class: owner, receiver: String::new(), container: false, defines: Some(index) });
+    }
+
+    /// The parameter types of a C-family parameter list, joined by commas: the
+    /// words of each group without the parameter's own name. `int x` and
+    /// `int y` are one signature, `int x` and `char x` are not.
+    fn c_signature(&self, list: u32) -> String {
+        let mut groups: Vec<Vec<String>> = vec![Vec::new()];
+        for child in self.children(list) {
+            if self.kind(child) == "," {
+                groups.push(Vec::new());
+                continue;
+            }
+            groups.last_mut().unwrap().extend(self.c_words_of(child));
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for mut words in groups {
+            if words.is_empty() || words == ["void"] {
+                continue;
+            }
+            if words.last().is_some_and(|word| word == "...") {
+                parts.push("...".to_string());
+                continue;
+            }
+            // The last word is the parameter's name when the group has a type
+            // beside it; a lone word is an unnamed type.
+            if words.len() > 1 {
+                words.pop();
+            }
+            parts.push(words.join(" "));
+        }
+        parts.join(",")
     }
 
     /// A parameter group as the lexer reads it: a type with no name is the
