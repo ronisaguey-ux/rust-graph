@@ -11901,7 +11901,28 @@ fn dotted_piece(text: &str) -> bool {
             // identifier leaf (`WindowGroup`), the generic fallback skips it
             // because `first_child == NONE`.
             "trailing_closure" if self.language.name == "swift" => {
-                let callee = self.expression_child(id).map_or_else(|| "0".to_string(), |child| self.form(child));
+                let callee_node = self.expression_child(id);
+                let callee = callee_node.map_or_else(|| "0".to_string(), |child| self.form(child));
+                // `VStack { … }`, `items.forEach { … }`: a call whose only
+                // argument is a trailing closure has no call node of its own,
+                // so nothing recorded the callee and every type or helper used
+                // only that way looked unused. The trailing closure is part of
+                // the call site: record the callee as a call of the enclosing
+                // callable, and its body's calls belong to that same callable.
+                // A parenthesised call (`Window(...) { … }`) already records
+                // itself as the callee's call_expression, so it is left alone.
+                if let Some(node) = callee_node {
+                    if !self.kinds.calls.contains(&self.kind(node)) {
+                        let path = self.path_of(node);
+                        let line = self.line(node);
+                        let symbol = self.frame().symbol;
+                        if !path.is_empty()
+                            && !self.facts.symbols[symbol].calls.iter().any(|call| call.path == path && call.line == line)
+                        {
+                            self.push_call(path, line);
+                        }
+                    }
+                }
                 let closure = self.children(id).into_iter().find(|&child| self.kind(child) == "closure");
                 match closure.map(|child| self.form(child)) {
                     Some(form) if form != "0" => format!("[\"m\",[{callee},[\"m\",[{form}]]]]"),
