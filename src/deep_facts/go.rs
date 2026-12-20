@@ -4163,6 +4163,13 @@ impl<'a> Walker<'a> {
             }
         }
         let weak = augmented || targets.is_empty();
+        // The targets are locals from here on, so a later `handler` value is
+        // the local, not the function of the same name. The right-hand side is
+        // read as a value: `x = callback` references callback.
+        for target in &targets {
+            self.note_local(target);
+        }
+        self.note_value_refs(value);
         let expr = self.form(value);
         if targets.is_empty() {
             if expr != "0" {
@@ -14075,6 +14082,64 @@ fn dotted_piece(text: &str) -> bool {
         parts.len() == 3 && self.kind(parts[0]) == "variable_name" && self.kind(parts[1]) == "="
     }
 
+    /// The names an expression reads as values: an argument, a right-hand
+    /// side, a container element or a substitution hole names a function
+    /// without calling it. A callee is already a call, an object key or a
+    /// binding target is not read, and a name bound as a parameter or local
+    /// shadows any function of the same name, so it is not a reference to it.
+    fn note_value_refs(&mut self, id: u32) {
+        if self.is_layout(id) {
+            return;
+        }
+        let kind = self.kind(id);
+        match kind {
+            "identifier" | "simple_identifier" | "variable_name" | "name" | "shorthand_property_identifier" => {
+                let text = self.text_string(id);
+                let name = text.trim_start_matches('$');
+                if !name.is_empty() && !self.is_local(name) {
+                    self.push_call_once(name.to_string(), self.line(id));
+                }
+            }
+            _ if self.kinds.calls.contains(&kind) => {
+                // The callee is a call; only the arguments are values.
+                for child in self.children(id) {
+                    if matches!(self.kind(child), "arguments" | "argument_list" | "call_arguments" | "value_arguments") {
+                        for argument in self.children(child) {
+                            self.note_value_refs(argument);
+                        }
+                    }
+                }
+            }
+            "pair" | "pair_pattern" | "keyword_argument" | "named_argument" | "labeled_argument" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "=" | ":"))
+                    .collect();
+                if items.len() > 1 {
+                    if let Some(&value) = items.last() {
+                        self.note_value_refs(value);
+                    }
+                }
+            }
+            "assignment" | "assignment_expression" | "augmented_assignment_expression" => {
+                if let Some(&value) = self.children(id).last() {
+                    self.note_value_refs(value);
+                }
+            }
+            // A member is a reference of its own (a dotted path), not a bare
+            // name: `obj.method` without parens is not a call to `method`.
+            "member_expression" | "attribute" | "field_expression" | "member_access"
+            | "member_access_expression" | "navigation_expression" => {}
+            _ if self.kinds.definitions.iter().any(|def| def.kind == kind) => {}
+            _ => {
+                for child in self.children(id) {
+                    self.note_value_refs(child);
+                }
+            }
+        }
+    }
+
     pub(crate) fn arguments(&mut self, list: u32) -> String {
         if self.facts.tag == "LUA" && self.kind(list) == "call_arguments" {
             self.delim_depth += 1;
@@ -14125,6 +14190,9 @@ fn dotted_piece(text: &str) -> bool {
             if self.is_layout(child) && !ellipsis && !nothing {
                 continue;
             }
+            // An argument is a value: `map(fn)` and `on('x', handler)` name
+            // the function without calling it.
+            self.note_value_refs(child);
             if !first {
                 out.push(',');
             }

@@ -781,6 +781,9 @@ struct Walker<'a> {
     /// The identifier that declares a member. Visiting it as a reference would
     /// mark every variant used by its own declaration.
     declared_variants: std::collections::HashSet<u32>,
+    /// Names bound as locals or parameters, by symbol index: a bare name used
+    /// as a value references a function only when no local binding shadows it.
+    local_names: std::collections::HashMap<usize, std::collections::HashSet<String>>,
     /// `hidden void f(void);`: the macro that opened the declaration, read by
     /// the item's own node and spent on the declaration inside it.
     macro_prefix: Option<String>,
@@ -1195,6 +1198,7 @@ impl<'a> Walker<'a> {
             enum_members: std::collections::HashSet::new(),
             variant_names: std::collections::HashSet::new(),
             declared_variants: std::collections::HashSet::new(),
+            local_names: std::collections::HashMap::new(),
             macro_prefix: None,
             statement_lines: std::collections::HashMap::new(),
             call_texts: std::collections::HashMap::new(),
@@ -1909,6 +1913,24 @@ impl<'a> Walker<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Record a local binding so a later value reference to the same name is
+    /// not read as a reference to a function. Dotted targets are members, not
+    /// locals.
+    pub(crate) fn note_local(&mut self, name: &str) {
+        if name.is_empty() || name.contains('.') {
+            return;
+        }
+        let symbol = self.frame().symbol;
+        self.local_names.entry(symbol).or_default().insert(name.to_string());
+    }
+
+    /// Whether `name` is bound in the current symbol as a parameter or a local.
+    pub(crate) fn is_local(&self, name: &str) -> bool {
+        let symbol = self.frame().symbol;
+        self.facts.symbols[symbol].params.iter().any(|param| param == name)
+            || self.local_names.get(&symbol).is_some_and(|names| names.contains(name))
     }
 
     /// `push_call` once per (path, line): a node reached twice by two readers
