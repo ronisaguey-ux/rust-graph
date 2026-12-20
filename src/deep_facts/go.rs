@@ -3569,9 +3569,6 @@ impl<'a> Walker<'a> {
                     .collect();
                 let Some(&callee) = parts.first() else { return };
                 let name = self.path_of(callee);
-                if !matches!(name.as_str(), "getattr" | "setattr" | "hasattr" | "delattr") {
-                    return;
-                }
                 let Some(&args) = parts.iter().find(|&&child| matches!(self.kind(child), "argument_list" | "arguments")) else {
                     return;
                 };
@@ -3580,14 +3577,50 @@ impl<'a> Walker<'a> {
                     .into_iter()
                     .filter(|&child| !self.is_layout(child) && self.kind(child) != ",")
                     .collect();
-                if let Some(&second) = values.get(1) {
-                    self.string_reference(second);
+                // `importlib.import_module("a.b")`: the string is the module
+                // the code loads, so it is an import even though no import
+                // statement is written.
+                if name.rsplit('.').next() == Some("import_module") {
+                    if let Some(text) = values.first().and_then(|&value| self.quoted_name(value)) {
+                        let line = self.line(id);
+                        if !self.facts.imports.iter().any(|import| import.module == text && import.line == line) {
+                            self.facts.imports.push(Import { line, module: text.clone(), name: String::new(), alias: text, kind: IMPORT_MODULE });
+                        }
+                    }
+                    return;
                 }
+                if !matches!(name.as_str(), "getattr" | "setattr" | "hasattr" | "delattr") {
+                    return;
+                }
+                let Some(&second) = values.get(1) else { return };
+                let Some(attribute) = self.quoted_name(second) else { return };
+                // When the object is a known instance, name the member on its
+                // class; otherwise leave the bare member name for the resolver.
+                let class = values
+                    .first()
+                    .map(|&object| self.path_of(object))
+                    .and_then(|object| {
+                        if object == "self" {
+                            Some(self.frame().class.clone())
+                        } else {
+                            self.facts.vars.iter().rev().find(|(name, _)| *name == object).map(|(_, class)| class.clone())
+                        }
+                    })
+                    .filter(|class| !class.is_empty());
+                let line = self.line(second);
+                let path = class.map_or(attribute.clone(), |class| format!("{class}.{attribute}"));
+                self.push_call_once(path, line);
             }
             "subscript" => {
                 let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
                 let (Some(&value), Some(&index)) = (parts.first(), parts.get(1)) else { return };
-                if !matches!(self.path_of(value).as_str(), "globals" | "locals" | "vars") {
+                let base = self.path_of(value);
+                let base = if base.is_empty() {
+                    self.text_string(value).split('(').next().unwrap_or("").to_string()
+                } else {
+                    base
+                };
+                if !matches!(base.as_str(), "globals" | "locals" | "vars") {
                     return;
                 }
                 for child in self.children(index) {
