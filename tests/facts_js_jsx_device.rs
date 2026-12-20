@@ -1,0 +1,48 @@
+//! A JSX expression container's value is read by the CST, not written as 0.
+//!
+//! eclipsesource_tabris-js snippets/device.jsx: the lexer reads
+//! `{device.platform}` and friends inside a JSX element as name values, but the
+//! CST wrote the whole container as the constant 0, so the guard lost the event.
+
+#![cfg(all(feature = "deep", feature = "parser"))]
+
+#[path = "../src/facts.rs"]
+mod facts;
+#[path = "../src/json.rs"]
+mod json;
+#[path = "../src/langs.rs"]
+mod langs;
+#[path = "../src/lexer.rs"]
+mod lexer;
+#[path = "../src/expr.rs"]
+mod expr;
+#[path = "../src/parser.rs"]
+mod parser;
+#[path = "../src/index.rs"]
+mod index;
+#[path = "../src/resolve.rs"]
+mod resolve;
+#[path = "../src/sha256.rs"]
+mod sha256;
+#[path = "../src/deep/mod.rs"]
+mod deep;
+#[path = "../src/deep_facts/mod.rs"]
+mod deep_facts;
+#[path = "../src/pipeline.rs"]
+mod pipeline;
+
+#[allow(unused_imports)]
+use pipeline::gate::*;
+
+use deep_integration::Lang;
+
+#[test]
+fn a_jsx_expression_container_is_not_the_constant_zero() {
+    let source = include_str!("../fixtures/js_jsx_device.jsx");
+    let language = langs::by_content("jsx", source.as_bytes()).expect("a JavaScript row");
+    let lexer = parser::parse(source.as_bytes(), language);
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a JavaScript tree");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::JavaScript);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{}", verdict.detail());
+}
