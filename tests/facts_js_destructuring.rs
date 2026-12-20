@@ -88,6 +88,13 @@ fn object_destructuring_reads_its_members() {
         bound_calls(&renamed)
     );
     assert!(renamed.symbols[0].events.contains("\"b\""), "the rename did not bind b: {:?}", renamed.symbols[0].events);
+
+    let nested = record("const obj = { a: { b() { return 1; } } };\nconst { a: { b } } = obj;\n");
+    assert!(
+        bound_calls(&nested).iter().any(|(path, _, _)| path == "obj.a.b"),
+        "nested pattern did not read obj.a.b: {:?}",
+        bound_calls(&nested)
+    );
 }
 
 #[test]
@@ -101,13 +108,13 @@ fn array_destructuring_names_no_member() {
 #[test]
 fn optional_chaining_names_the_same_member() {
     let chained = record(
-        "const obj = { foo() { return 1; } };\nobj?.foo();\nobj?.foo;\n",
+        "const obj = { foo() { return 1; } };\nobj?.foo();\nobj?.foo;\nobj?.[\"foo\"];\n",
     );
     let bound = bound_calls(&chained);
     assert_eq!(
         bound.iter().filter(|(path, _, _)| path == "obj.foo").count(),
-        2,
-        "the optional forms did not both reference foo: {bound:?}"
+        3,
+        "the three optional forms did not all reference foo: {bound:?}"
     );
 
     let callable = record("function obj() { return 1; }\nobj?.();\n");

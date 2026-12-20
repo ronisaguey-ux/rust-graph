@@ -73,6 +73,27 @@ impl<'a> Walker<'a> {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
+            // `obj?.["foo"]`: the optional subscript names its literal key
+            // exactly like `obj["foo"]`, which the tree reads on its own.
+            let mut search = 0usize;
+            while let Some(found) = raw_line[search..].find("?.[") {
+                let start = search + found + 3;
+                search = start;
+                let rest = &raw_line[start..];
+                let Some(quote) = rest.chars().next().filter(|ch| matches!(ch, '\'' | '"' | '`')) else { continue };
+                let Some(end) = rest[1..].find(quote) else { continue };
+                let name = rest[1..1 + end].to_string();
+                search = start + end + 2;
+                if name.is_empty() {
+                    continue;
+                }
+                for &si in &target_syms {
+                    if existing_calls[si].insert((name.clone(), ln32)) {
+                        self.facts.symbols[si].calls.push(Call { path: name.clone(), line: ln32 });
+                    }
+                }
+            }
+
             // Scan line for block comments, calls, require(), and var bindings
             let mut i = 0usize;
             let mut q: u8 = 0;
@@ -1208,7 +1229,20 @@ impl<'a> Walker<'a> {
                 match b {
                     b'"' | b'\'' | b'`' => quote = b,
                     b'{' => {
-                        let owner = object_member_owner(&raw[..i]);
+                        let mut owner = object_member_owner(&raw[..i]);
+                        // `{ a: { b() {} } }`: a nested literal is the member
+                        // `a` of the object around it, so its keys are `a.b`.
+                        if owner.is_none() {
+                            let prefix = raw[..i].trim_end();
+                            if let Some(before) = prefix.strip_suffix(':') {
+                                if let (Some(parent), Some(key)) = (
+                                    stack.last().and_then(|frame| frame.owner.clone()),
+                                    trailing_js_path(before.trim_end()),
+                                ) {
+                                    owner = Some(format!("{parent}.{key}"));
+                                }
+                            }
+                        }
                         stack.push(Frame { owner, paren: 0, expect_key: true });
                     }
                     b'(' | b'[' => {
