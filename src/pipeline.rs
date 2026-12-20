@@ -465,6 +465,164 @@ fn report(totals: &Totals, stats: Stats, files: usize, symbols: u64) -> String {
     text
 }
 
+/// Whether a file's package publishes a library API or is an application.
+/// This is what a consumer needs to decide whether a public declaration is a
+/// root: a library's public API is reachable from outside, an application's
+/// public members are not automatically. Inferred from the manifests and
+/// entry files around the path; a path with no manifest is unknown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageKind {
+    Library,
+    Binary,
+    Unknown,
+}
+
+impl PackageKind {
+    fn text(self) -> &'static str {
+        match self {
+            PackageKind::Library => "library",
+            PackageKind::Binary => "binary",
+            PackageKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// The closest ancestor directory (relative, `""` is the root) holding `name`.
+fn manifest_dir(root: &Path, dir: &str, name: &str) -> Option<String> {
+    let mut at = dir.to_string();
+    loop {
+        let candidate = if at.is_empty() { name.to_string() } else { format!("{at}/{name}") };
+        if root.join(&candidate).is_file() {
+            return Some(at);
+        }
+        if at.is_empty() {
+            return None;
+        }
+        at = at.rsplit_once('/').map_or(String::new(), |pair| pair.0.to_string());
+    }
+}
+
+fn manifest_text(root: &Path, dir: &str, name: &str) -> String {
+    let path = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+    fs::read_to_string(root.join(path)).unwrap_or_default()
+}
+
+/// Rust: a lib target (`[lib]` or `src/lib.rs`) makes it a library even when a
+/// `main.rs` also exists; a crate with only a bin target is a binary.
+fn rust_package(root: &Path, at: &str) -> PackageKind {
+    let text = manifest_text(root, at, "Cargo.toml");
+    let src = if at.is_empty() { "src".to_string() } else { format!("{at}/src") };
+    let has = |field: &str| text.lines().any(|line| line.trim_start().starts_with(field));
+    if has("[lib]") || root.join(&src).join("lib.rs").is_file() {
+        PackageKind::Library
+    } else if has("[[bin]]") || root.join(&src).join("main.rs").is_file() {
+        PackageKind::Binary
+    } else {
+        PackageKind::Unknown
+    }
+}
+
+/// Node: an entry field (`main`, `module`, `exports`, `types`) is a published
+/// API; a package without one is an application, whose exports are internal.
+fn node_package(root: &Path, at: &str) -> PackageKind {
+    let text = manifest_text(root, at, "package.json");
+    let has = |key: &str| text.contains(&format!("\"{key}\""));
+    if ["main", "module", "exports", "types", "typings"].iter().any(|key| has(key)) {
+        PackageKind::Library
+    } else {
+        PackageKind::Binary
+    }
+}
+
+/// Go: `package main` is a command; any other package name is a library.
+fn go_package(root: &Path, path: &str) -> PackageKind {
+    let text = fs::read_to_string(root.join(path)).unwrap_or_default();
+    match text.lines().find_map(|line| line.trim().strip_prefix("package ")) {
+        Some("main") => PackageKind::Binary,
+        Some(_) => PackageKind::Library,
+        None => PackageKind::Unknown,
+    }
+}
+
+/// Python: a directory with `__init__.py` is an importable package; a lone
+/// `__main__.py` is an entry script; anything else is unknown.
+fn python_package(root: &Path, dir: &str) -> PackageKind {
+    let mut at = dir.to_string();
+    loop {
+        let init = if at.is_empty() { "__init__.py".to_string() } else { format!("{at}/__init__.py") };
+        if root.join(&init).is_file() {
+            return PackageKind::Library;
+        }
+        if at.is_empty() {
+            break;
+        }
+        at = at.rsplit_once('/').map_or(String::new(), |pair| pair.0.to_string());
+    }
+    let main = if dir.is_empty() { "__main__.py".to_string() } else { format!("{dir}/__main__.py") };
+    if root.join(main).is_file() {
+        PackageKind::Binary
+    } else {
+        PackageKind::Unknown
+    }
+}
+
+/// JVM: a build file does not state this in one way, so only an explicit
+/// application plugin (`com.android.application`, `id 'application'`,
+/// Spring Boot) or a library plugin (`java-library`, a jar packaging) decides;
+/// anything else is pinned unknown rather than guessed.
+fn jvm_package(root: &Path, at: &str, name: &str) -> PackageKind {
+    let text = manifest_text(root, at, name);
+    let app = ["com.android.application", "id 'application'", "id(\"application\")", "spring-boot"]
+        .iter()
+        .any(|word| text.contains(word));
+    let lib = ["java-library", "<packaging>jar"].iter().any(|word| text.contains(word));
+    if app {
+        PackageKind::Binary
+    } else if lib {
+        PackageKind::Library
+    } else {
+        PackageKind::Unknown
+    }
+}
+
+/// The package a file belongs to, cached per manifest directory: the entry
+/// fields are read once, not once per file.
+fn package_kind(root: &Path, path: &str, cache: &mut HashMap<String, PackageKind>) -> PackageKind {
+    let dir = Path::new(path).parent().map(|parent| parent.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let extension = path.rsplit_once('.').map_or("", |pair| pair.1);
+    let key = match extension {
+        "rs" => manifest_dir(root, &dir, "Cargo.toml").map(|at| format!("cargo:{at}")),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            manifest_dir(root, &dir, "package.json").map(|at| format!("node:{at}"))
+        }
+        "java" | "kt" | "kts" | "scala" | "groovy" => ["build.gradle.kts", "build.gradle", "pom.xml"]
+            .iter()
+            .find_map(|name| manifest_dir(root, &dir, name).map(|at| format!("jvm:{at}:{name}"))),
+        _ => None,
+    };
+    if let Some(key) = key {
+        if let Some(kind) = cache.get(&key) {
+            return *kind;
+        }
+        let kind = if let Some(at) = key.strip_prefix("cargo:") {
+            rust_package(root, at)
+        } else if let Some(at) = key.strip_prefix("node:") {
+            node_package(root, at)
+        } else if let Some(rest) = key.strip_prefix("jvm:") {
+            let (at, name) = rest.rsplit_once(':').unwrap_or(("", rest));
+            jvm_package(root, at, name)
+        } else {
+            PackageKind::Unknown
+        };
+        cache.insert(key, kind);
+        return kind;
+    }
+    match extension {
+        "go" => go_package(root, path),
+        "py" => python_package(root, &dir),
+        _ => PackageKind::Unknown,
+    }
+}
 fn scope_of(tag: &str) -> Scope {
     let row = langs::LANGUAGES.iter().find(|language| language.tag == tag);
     Scope {
@@ -1001,20 +1159,23 @@ pub fn build(options: &Options) -> io::Result<()> {
     };
     let mut stats = Stats::default();
     let mut jni = JniRefs::default();
+    let mut packages: HashMap<String, PackageKind> = HashMap::new();
     let mut symbol_count = 0u64;
     let total_files = reader.entries.len();
     for id in 0..total_files as u32 {
         let facts = reader.facts(id)?;
         let entry = &reader.entries[id as usize];
         let path = entry.path.clone();
+        let package = package_kind(options.root.as_path(), &path, &mut packages);
         let mut row = String::from("{\"path\":");
         push_string(&mut row, &path);
         row.push_str(&format!(
-            ",\"lang\":\"{}\",\"sha256\":\"{}\",\"bytes\":{},\"lines\":{}",
+            ",\"lang\":\"{}\",\"sha256\":\"{}\",\"bytes\":{},\"lines\":{},\"package_kind\":\"{}\"",
             facts.tag,
             hex(&entry.sha),
             entry.bytes,
-            facts.lines
+            facts.lines,
+            package.text()
         ));
         #[cfg(feature = "coroner-facts")]
         {
