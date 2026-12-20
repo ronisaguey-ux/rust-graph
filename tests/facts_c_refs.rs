@@ -142,3 +142,73 @@ struct holder { void (*cb)(void); };
     assert!(external.is_empty(), "an unreferenced static function has no external caller: {external:?}");
     assert!(!json.contains(r#""name":"cb""#), "a struct field is not a function symbol: {json}");
 }
+
+fn has_callee(json: &str, callee: &str) -> bool {
+    json.lines().any(|line| line.contains(&format!(r#""callee":"{callee}""#)) && line.contains(r#""kind":"call""#))
+}
+
+#[test]
+fn calls_in_every_expression_position_are_recorded() {
+    let source = r#"
+void tern_t(void) {}
+void tern_f(void) {}
+void comma_a(void) {}
+void comma_b(void) {}
+void macro_arg(void) {}
+void nested_inner(void) {}
+void nested_outer(void) {}
+void while_check(void) {}
+int init_make(void) { return 0; }
+
+struct S { int x; };
+
+void use(int cond) {
+    int a = cond ? tern_t() : tern_f();
+    comma_a(), comma_b();
+    MACRO(macro_arg());
+    nested_outer(nested_inner());
+    while (while_check()) {
+        comma_a();
+    }
+    struct S s = { .x = init_make() };
+    (void)a;
+    (void)s;
+}
+"#;
+    let json = Tree::new("positions", &[("a.c", source)]).json();
+    for callee in ["tern_t", "tern_f", "comma_a", "comma_b", "macro_arg", "nested_inner", "nested_outer", "while_check", "init_make"] {
+        assert!(has_callee(&json, &format!("a.c:{callee}")), "{callee}() in an expression position: {json}");
+    }
+}
+
+#[test]
+fn a_member_call_with_a_same_file_owner_binds() {
+    let source = r#"
+class Foo {
+public:
+    void run();
+};
+
+void Foo::run() {}
+
+void use(Foo f) {
+    f.run();
+}
+"#;
+    let json = Tree::new("member", &[("m.cpp", source)]).json();
+    assert!(
+        json.lines().any(|line| line.contains(r#""caller":"m.cpp:Foo.use""#) && line.contains(r#""callee":"m.cpp:Foo.run""#)),
+        "the receiver type is declared in this file: {json}"
+    );
+}
+
+#[test]
+fn an_ambiguous_unqualified_call_is_not_bound() {
+    let a = "void twice(void) {}\n";
+    let b = "void twice(void) {}\n";
+    let main = "void use(void) { twice(); }\n";
+    let json = Tree::new("ambiguous", &[("a.c", a), ("b.c", b), ("main.c", main)]).json();
+    assert!(!has_edge(&json, "main.c:use", "a.c:twice"), "two definitions leave twice ambiguous: {json}");
+    assert!(!has_edge(&json, "main.c:use", "b.c:twice"), "two definitions leave twice ambiguous: {json}");
+}
+
