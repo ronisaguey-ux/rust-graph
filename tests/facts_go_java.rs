@@ -101,13 +101,19 @@ fn go_facts_are_read_off_the_tree() {
         ]
     );
 
-    // Go has no class declaration: a struct is a statement, so the only symbols
-    // are the module and the two functions. A method takes its owner from the
-    // receiver's type and its parameters from the second list.
-    assert_eq!(facts.symbols.len(), 3);
+    // A Go struct declares a type and its fields as members (1784a588), so
+    // beside the module and the two functions there is the class `Repo` and
+    // its field `name`. A method takes its owner from the receiver's type and
+    // its parameters from the second list.
+    assert_eq!(facts.symbols.len(), 5);
     let module = symbol(&facts, "<module>");
     assert_eq!(module.kind, KIND_MODULE);
     assert_eq!(module.line, 1);
+
+    let repo = symbol(&facts, "Repo");
+    assert_eq!((repo.name.as_str(), repo.kind, repo.line), ("Repo", KIND_CLASS, 8));
+    let field = symbol(&facts, "Repo.name");
+    assert_eq!((field.name.as_str(), field.owner.as_str(), field.kind, field.line), ("name", "Repo", KIND_FUNCTION, 9));
 
     let new = symbol(&facts, "NewRepo");
     assert_eq!((new.name.as_str(), new.owner.as_str(), new.kind, new.line), ("NewRepo", "", KIND_FUNCTION, 12));
@@ -118,10 +124,19 @@ fn go_facts_are_read_off_the_tree() {
     assert_eq!(find.params, owned(&["id"]));
 
     // A call with a receiver keeps the path the source spells, and the
-    // receiver's own name is `self` exactly as the lexer writes it.
+    // receiver's own name is `self` exactly as the lexer writes it. The
+    // receiver type and each member name are references of their own too:
+    // `Repo` on the receiver line and the bare `TrimSpace`/`Println`
+    // beside their dotted calls (1784a588, 18b87c53).
     assert_eq!(
         calls(&facts, "Repo.Find"),
-        vec![("str.TrimSpace".to_string(), 17), ("fmt.Println".to_string(), 18)]
+        vec![
+            ("Repo".to_string(), 16),
+            ("str.TrimSpace".to_string(), 17),
+            ("fmt.Println".to_string(), 18),
+            ("TrimSpace".to_string(), 17),
+            ("Println".to_string(), 18),
+        ]
     );
 
     // The events: `trimmed := str.TrimSpace(r.name)` is an assignment to one
@@ -181,6 +196,9 @@ fn java_facts_are_read_off_the_tree() {
             ("self.names.get".to_string(), 14),
             ("Logger.log".to_string(), 15),
             ("name.trim".to_string(), 15),
+            // The field is a member symbol too, and reading it references it
+            // by its bare name beside the receiver path (18b87c53).
+            ("names".to_string(), 14),
         ]
     );
 
@@ -192,8 +210,9 @@ fn java_facts_are_read_off_the_tree() {
     // lexer spells `self.names`.
     assert!(constructor.events.contains("\"a\",10,[\"self.names\"]"), "{}", constructor.events);
 
-    // `private final List<String> names;` is a statement on the enclosing
-    // symbol, as it is to the lexer: the field's type names are in it.
+    // `private final List<String> names;` is still a statement on the
+    // enclosing symbol, as it is to the lexer: the field's type names are in
+    // it. It also declares the member `Store.names` (18b87c53).
     let module = symbol(&facts, "<module>");
     assert!(module.events.contains("\"x\",7,"), "{}", module.events);
 }
