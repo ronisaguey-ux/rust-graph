@@ -11924,10 +11924,28 @@ fn dotted_piece(text: &str) -> bool {
                         let path = self.path_of(node);
                         let line = self.line(node);
                         let symbol = self.frame().symbol;
-                        if !path.is_empty()
-                            && !self.facts.symbols[symbol].calls.iter().any(|call| call.path == path && call.line == line)
-                        {
-                            self.push_call(path, line);
+                        // A modifier on a call ('.padding { ... }') has no
+                        // receiver path: path_of names it '.padding', and a
+                        // path that starts with a dot names nothing on its
+                        // own, so the member was never recorded as a
+                        // reference. Record the name without the dot too, and
+                        // the member itself for a longer chained modifier.
+                        let member = self.member_name(node);
+                        let mut names = vec![path.clone()];
+                        if let Some(rest) = path.strip_prefix('.') {
+                            if !rest.is_empty() {
+                                names.push(rest.to_string());
+                            }
+                            if !member.is_empty() {
+                                names.push(member);
+                            }
+                        }
+                        for name in names {
+                            if !name.is_empty()
+                                && !self.facts.symbols[symbol].calls.iter().any(|call| call.path == name && call.line == line)
+                            {
+                                self.push_call(name, line);
+                            }
                         }
                     }
                 }
