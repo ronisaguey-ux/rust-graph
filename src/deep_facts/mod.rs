@@ -3588,6 +3588,7 @@ impl<'a> Walker<'a> {
         let kind = self.kind(id);
         if kind == "export_statement" {
             self.export_depth += 1;
+            self.record_export_statement(id);
         }
         // An enum case is a member of its enum: it has an owner and a name a
         // reference can be tied to. The readers below walk the members of an
@@ -10659,6 +10660,38 @@ impl<'a> Walker<'a> {
             }
             "JS" | "TS" => if self.export_depth > 0 { VIS_PUBLIC } else { VIS_PRIVATE },
             _ => VIS_PRIVATE,
+        }
+    }
+
+    /// The references an `export` statement writes: `export { foo }` names
+    /// `foo`, and `export default { foo }` is the same object table as
+    /// `module.exports = { foo }`.
+    fn record_export_statement(&mut self, id: u32) {
+        if !self.is_js() {
+            return;
+        }
+        let children = self.children(id);
+        for (at, &child) in children.iter().enumerate() {
+            match self.kind(child) {
+                "export_clause" => {
+                    for inner in self.children(child) {
+                        if matches!(self.kind(inner), "identifier" | "property_identifier") {
+                            let line = self.line(inner);
+                            let name = self.text_string(inner);
+                            if !name.is_empty() {
+                                self.facts.exports.push((name, line));
+                            }
+                        }
+                    }
+                }
+                "default" => {
+                    if let Some(&value) = children[at + 1..].iter().find(|&&next| !self.is_layout(next)) {
+                        let line = self.line(value);
+                        self.record_export_object(value, line);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 

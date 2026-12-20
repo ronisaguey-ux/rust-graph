@@ -3378,7 +3378,84 @@ impl<'a> Walker<'a> {
                 return;
             }
         }
+        if !augmented {
+            self.record_export_assignment(&targets, last, line);
+        }
         self.assignment_parts(targets, last, line, weak);
+    }
+
+    /// Export tables name symbols without calling them: Python's
+    /// `__all__ = ["foo"]`, CommonJS `module.exports = { foo }`. The names are
+    /// references to the declarations, so they are recorded as such.
+    fn record_export_assignment(&mut self, targets: &[String], value: u32, line: u32) {
+        let [target] = targets else { return };
+        let target = target.as_str();
+        if self.facts.tag == "PY" && (target == "__all__" || target.ends_with(".__all__")) {
+            self.record_export_names(value);
+            return;
+        }
+        if self.is_js() {
+            let last = target.rsplit('.').next().unwrap_or(target);
+            if last == "exports" {
+                self.record_export_object(value, line);
+            }
+        }
+    }
+
+    fn record_export_names(&mut self, value: u32) {
+        let mut walk = vec![value];
+        while let Some(node) = walk.pop() {
+            match self.kind(node) {
+                "list" | "tuple" | "set" | "array" => walk.extend(self.children(node)),
+                "string" => {
+                    let text = self.text_string(node);
+                    let name = text.trim_matches(|ch| ch == '\'' || ch == '"');
+                    if !name.is_empty() {
+                        let line = self.line(node);
+                        self.facts.exports.push((name.to_string(), line));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn record_export_object(&mut self, value: u32, line: u32) {
+        if !matches!(self.kind(value), "object" | "object_expression" | "object_literal") {
+            if let Some(name) = self.export_name(value) {
+                self.facts.exports.push((name, line));
+            }
+            return;
+        }
+        for member in self.children(value) {
+            if self.is_layout(member) || matches!(self.kind(member), "," | "{" | "}") {
+                continue;
+            }
+            let member_line = self.line(member);
+            match self.kind(member) {
+                "pair" => {
+                    let value = self
+                        .children(member)
+                        .into_iter()
+                        .filter(|&child| !self.is_layout(child) && self.kind(child) != ":")
+                        .next_back();
+                    if let Some(name) = value.and_then(|value| self.export_name(value)) {
+                        self.facts.exports.push((name, member_line));
+                    }
+                }
+                "spread_element" => {}
+                _ => {
+                    if let Some(name) = self.export_name(member) {
+                        self.facts.exports.push((name, member_line));
+                    }
+                }
+            }
+        }
+    }
+
+    fn export_name(&self, id: u32) -> Option<String> {
+        let path = self.path_of(id);
+        path.rsplit('.').next().filter(|name| !name.is_empty()).map(str::to_string)
     }
 
     pub(crate) fn assignment_targets(&self, id: u32) -> Vec<String> {
