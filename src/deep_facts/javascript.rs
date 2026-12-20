@@ -1242,6 +1242,19 @@ impl<'a> Walker<'a> {
                         let word = &raw[start..i];
                         let expect = stack.last().is_some_and(|frame| frame.expect_key);
                         if expect {
+                            // `get x()` / `set x(v)`: the accessor keyword is
+                            // not the key, the name after it is.
+                            if matches!(word, "get" | "set") {
+                                let mut look = i;
+                                while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
+                                    look += 1;
+                                }
+                                if bytes.get(look).is_some_and(|next| {
+                                    next.is_ascii_alphabetic() || matches!(next, b'_' | b'$')
+                                }) {
+                                    continue;
+                                }
+                            }
                             if let Some(frame) = stack.last_mut() {
                                 frame.expect_key = false;
                             }
