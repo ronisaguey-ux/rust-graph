@@ -482,6 +482,47 @@ fn report(totals: &Totals, stats: Stats, files: usize, symbols: u64) -> String {
 /// root: a library's public API is reachable from outside, an application's
 /// public members are not automatically. Inferred from the manifests and
 /// entry files around the path; a path with no manifest is unknown.
+/// What a file is for, read from its path: test and example code exists to be
+/// run by a runner, so its definitions are roots rather than dead code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileRole {
+    Production,
+    Test,
+    Example,
+    Bench,
+    Story,
+    Fixture,
+}
+
+/// Classify a file by its directories and filename suffixes. Only whole path
+/// components and dotted suffixes count: `contest.ts` and `testing-utils.ts`
+/// are production files.
+fn file_role(path: &str) -> FileRole {
+    let parts: Vec<&str> = path.split('/').collect();
+    let file = parts.last().copied().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |pair| pair.0);
+    let in_dir = |names: &[&str]| parts[..parts.len().saturating_sub(1)].iter().any(|part| names.contains(part));
+    if in_dir(&["__tests__", "test", "tests", "cypress", "playwright", "e2e"])
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
+    {
+        return FileRole::Test;
+    }
+    if in_dir(&["fixtures", "testdata", "__fixtures__"]) {
+        return FileRole::Fixture;
+    }
+    if in_dir(&["examples", "example"]) || stem.ends_with(".example") {
+        return FileRole::Example;
+    }
+    if in_dir(&["bench", "benchmark", "benchmarks"]) || stem.ends_with(".bench") {
+        return FileRole::Bench;
+    }
+    if stem.ends_with(".stories") {
+        return FileRole::Story;
+    }
+    FileRole::Production
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PackageKind {
     Library,
@@ -1061,6 +1102,29 @@ fn resolve_file(
             }
         }
         _ => {}
+    }
+    // Test, example, bench, story and fixture files are entry points: the
+    // runner or the build invokes their top-level definitions, so each one is
+    // reachable from the file's module.
+    if file_role(path) != FileRole::Production {
+        if let Some(module) = facts.symbols.iter().find(|symbol| symbol.kind == KIND_MODULE) {
+            let caller = format!("{path}:{}", module.key);
+            let mut written = std::collections::HashSet::new();
+            for symbol in facts.symbols.iter().filter(|symbol| symbol.kind != KIND_MODULE && symbol.owner.is_empty()) {
+                let target = format!("{path}:{}", symbol.key);
+                if target != caller && written.insert(target.clone()) {
+                    let mut edge = String::from("{\"caller\":");
+                    push_string(&mut edge, &caller);
+                    edge.push_str(",\"callee\":");
+                    push_string(&mut edge, &target);
+                    edge.push_str(&format!(
+                        ",\"line\":{},\"kind\":\"include\",\"tag\":\"EXTRACTED\",\"strategy\":\"file-root\"}}",
+                        symbol.line
+                    ));
+                    out.edges.row(&edge)?;
+                }
+            }
+        }
     }
     emit_barrel_edges(id, facts, path, reader, index, out)?;
     let mut resolver = Resolver::new(index, reader);
