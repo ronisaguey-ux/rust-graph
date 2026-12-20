@@ -427,6 +427,7 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn augment_cpp_r37(&mut self) {
+        self.augment_c_type_refs();
         let text = String::from_utf8_lossy(self.src);
         let lines_v: Vec<&str> = text.lines().collect();
         let push_ev = |events: &mut String, ev: &str| {

@@ -6889,6 +6889,128 @@ impl<'a> Walker<'a> {
     }
 
 
+    /// A name in a type position references a project-defined type.
+    pub(crate) fn augment_c_type_refs(&mut self) {
+        let src = std::str::from_utf8(self.src).unwrap_or("").to_string();
+        // Type-position references: a project-defined type named where a type
+        // is used references its declaration. Only names that are classes in
+        // these facts are considered, so primitives and unknown external types
+        // produce nothing.
+        let class_names: Vec<String> = self
+            .facts
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == KIND_CLASS && !symbol.name.is_empty())
+            .map(|symbol| symbol.name.clone())
+            .collect();
+        for (idx, raw_line) in src.lines().enumerate() {
+            let lno = (idx + 1) as u32;
+            // Drop the comment and every string literal: a name in a message is
+            // not a type use.
+            let code = raw_line.split("//").next().unwrap_or(raw_line);
+            let mut text = String::new();
+            let mut quote: Option<char> = None;
+            let mut escape = false;
+            for ch in code.chars() {
+                if let Some(q) = quote {
+                    if escape {
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == q {
+                        quote = None;
+                    }
+                    text.push(' ');
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    text.push(' ');
+                } else {
+                    text.push(ch);
+                }
+            }
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let owner = self
+                .facts
+                .symbols
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, symbol)| symbol.line <= lno && lno <= symbol.end_line)
+                .max_by_key(|(_, symbol)| symbol.line)
+                .map(|(position, _)| position)
+                .unwrap_or(0);
+            // The name a class/struct/enum definition declares is not a use.
+            let declared = {
+                let mut words = trimmed.split_whitespace();
+                let mut first = words.next().unwrap_or("");
+                if first == "typedef" {
+                    first = words.next().unwrap_or("");
+                }
+                if matches!(first, "class" | "struct" | "union" | "enum") {
+                    let mut next = words.next().unwrap_or("");
+                    if next == "class" || next == "struct" {
+                        next = words.next().unwrap_or("");
+                    }
+                    Some(next.trim_matches(|ch: char| ch == ':' || ch == '{' || ch == ';').to_string())
+                } else {
+                    None
+                }
+            };
+            for name in &class_names {
+                if declared.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
+                let mut from = 0;
+                while let Some(found) = text[from..].find(name.as_str()) {
+                    let start = from + found;
+                    let end = start + name.len();
+                    from = end;
+                    let boundary = |at: usize| at == 0 || !(text.as_bytes()[at - 1].is_ascii_alphanumeric() || text.as_bytes()[at - 1] == b'_');
+                    let after_boundary = end == text.len()
+                        || !(text.as_bytes()[end].is_ascii_alphanumeric() || text.as_bytes()[end] == b'_');
+                    if !boundary(start) || !after_boundary {
+                        continue;
+                    }
+                    let before = text[..start].trim_end();
+                    let after = text[end..].trim_start();
+                    if before.ends_with('.') || before.ends_with("->") {
+                        continue;
+                    }
+                    let in_template = {
+                        let open = before.rfind('<');
+                        let close = before.rfind('>');
+                        open.is_some_and(|open| close.is_none_or(|close| open > close))
+                    };
+                    let type_position = after.starts_with('*')
+                        || after.starts_with('&')
+                        || after.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+                        || before.ends_with("new")
+                        || before.ends_with("sizeof(")
+                        || before.ends_with("sizeof (")
+                        || before.ends_with("static_cast<")
+                        || before.ends_with("dynamic_cast<")
+                        || before.ends_with("reinterpret_cast<")
+                        || before.ends_with("const_cast<")
+                        || before.ends_with("public")
+                        || before.ends_with("private")
+                        || before.ends_with("protected")
+                        || in_template
+                        || (before.ends_with('(') && (after.starts_with('*') || after.starts_with(')')));
+                    if !type_position {
+                        continue;
+                    }
+                    let call = crate::facts::Call { path: name.clone(), line: lno };
+                    if !self.facts.symbols[owner].calls.iter().any(|seen| seen.path == call.path && seen.line == call.line) {
+                        self.facts.symbols[owner].calls.push(call);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn augment_c(&mut self) {
         let src = std::str::from_utf8(self.src).unwrap_or("").to_string();
         let raw_lines: Vec<&str> = src.lines().collect();
@@ -7280,6 +7402,7 @@ impl<'a> Walker<'a> {
                 self.facts.symbols[0].events = prepend_ev;
             }
         }
+        self.augment_c_type_refs();
         // `__attribute__((visibility("hidden")))` is not public API. The
         // declaration is still a call to the lexer, so the call keeps its index
         // (the event refers to it) but stops naming the definition: a marker
