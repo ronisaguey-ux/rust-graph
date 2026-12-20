@@ -187,3 +187,45 @@ fn an_argument_is_not_a_command() {
     let json = tree.json();
     assert!(!edge(&json, "main.sh:<module>", "main.sh:helper", 2), "echo helper referenced helper");
 }
+
+#[test]
+fn an_unquoted_heredoc_body_is_shell() {
+    let tree = Tree::new("heredoc", &[("main.sh", "cat <<EOF\nbuild\nEOF\nbuild() { :; }\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:build", 2), "heredoc body did not reference build");
+}
+
+#[test]
+fn a_quoted_heredoc_body_is_text() {
+    let tree = Tree::new("heredoc-quoted", &[("main.sh", "cat <<'EOF'\nbuild\nEOF\nbuild() { :; }\n")]);
+    let json = tree.json();
+    assert!(!edge(&json, "main.sh:<module>", "main.sh:build", 2), "quoted heredoc body referenced build");
+}
+
+#[test]
+fn a_here_string_runs_its_substitution() {
+    let tree = Tree::new("herestring", &[("main.sh", "build() { :; }\ncat <<< \"$(build)\"\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:build", 2), "here-string substitution was not a call");
+}
+
+#[test]
+fn eval_of_a_literal_is_a_command_list() {
+    let tree = Tree::new("eval", &[("main.sh", "build() { :; }\neval \"build --flag\"\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:build", 2), "eval literal did not reference build");
+}
+
+#[test]
+fn an_interpreter_script_string_is_a_command_list() {
+    let tree = Tree::new("bash-c", &[("main.sh", "build() { :; }\nbash -c \"build\"\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:build", 2), "bash -c literal did not reference build");
+}
+
+#[test]
+fn eval_of_a_variable_is_not_guessed() {
+    let tree = Tree::new("eval-var", &[("main.sh", "build() { :; }\neval \"$var\"\n")]);
+    let json = tree.json();
+    assert!(!edge(&json, "main.sh:<module>", "main.sh:build", 2), "eval of a variable guessed build");
+}

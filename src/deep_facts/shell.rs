@@ -13,6 +13,9 @@ impl<'a> Walker<'a> {
         }
         let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
         let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        // Lines inside a quoted here-doc are literal text, and the closing
+        // delimiter of either form is not a command.
+        let heredoc_skip = shell_heredoc_lines(&lines);
 
         // 1. Add missing shell function symbols (`function foo`, `foo()`, `function foo()`)
         let mut existing_syms: std::collections::HashSet<(String, u32)> = self
@@ -23,6 +26,7 @@ impl<'a> Walker<'a> {
             .collect();
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
+            if heredoc_skip[ln32 as usize] { continue; }
             let tr = raw_line.trim();
             if tr.is_empty() || tr.starts_with('#') { continue; }
             let fn_name: Option<&str> = if let Some(rest) = tr.strip_prefix("function ").or_else(|| tr.strip_prefix("function\t")) {
@@ -67,6 +71,7 @@ impl<'a> Walker<'a> {
             .collect();
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
+            if heredoc_skip[ln32 as usize] { continue; }
             let tr = raw_line.trim();
             if tr.is_empty() || tr.starts_with('#') { continue; }
             let code = shell_code_mask(tr);
@@ -144,6 +149,7 @@ impl<'a> Walker<'a> {
         let mut shell_vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
+            if heredoc_skip[ln32 as usize] { continue; }
             let tr = raw_line.trim();
             if tr.is_empty() { continue; }
             let mut active_syms: Vec<usize> = vec![0usize];
@@ -1228,6 +1234,28 @@ fn shell_command_words(line: &str) -> Vec<String> {
             continue;
         }
         out.push(token.to_string());
+        // `eval "build --flag"`: the argument is a command list when it is a
+        // literal. A variable argument is not guessed: `eval "$var"` runs
+        // whatever the variable holds, and the record does not know it.
+        if token == "eval" {
+            let rest: Vec<String> = toks[i + 1..].to_vec();
+            if !rest.is_empty() && !rest.iter().any(|word| word.as_bytes().first() == Some(&0x24)) {
+                out.extend(shell_command_words(&rest.join(" ")));
+            }
+            break;
+        }
+        // `bash -c "build"`, `sh -c 'build --flag'`: the script string is a
+        // command list. A variable script is not guessed.
+        if matches!(token, "bash" | "sh" | "zsh" | "dash" | "ksh") {
+            if let Some(at) = toks[i + 1..].iter().position(|word| word == "-c") {
+                if let Some(script) = toks.get(i + 1 + at + 1) {
+                    if script.as_bytes().first() != Some(&0x24) {
+                        out.extend(shell_command_words(script));
+                    }
+                }
+                break;
+            }
+        }
         match shell_wrapper_skip(token, &toks[i + 1..]) {
             Some(skip) => {
                 i += 1 + skip;
@@ -1288,4 +1316,63 @@ fn shell_substitution_words(line: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+/// Which lines are literal here-doc content or a here-doc delimiter: a body
+/// under a quoted delimiter (`<<'EOF'`) is text, and the closing delimiter is
+/// never a command. An unquoted body is shell and stays unmarked, so its
+/// commands are read like any other line.
+fn shell_heredoc_lines(lines: &[&str]) -> Vec<bool> {
+    let mut skip = vec![false; lines.len() + 1];
+    let mut active: Option<(String, bool)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let number = idx + 1;
+        if let Some((delimiter, quoted)) = &active {
+            let body = line.trim_end_matches('\r');
+            if body.trim_start_matches('\t') == delimiter || body.trim_end() == delimiter {
+                skip[number] = true;
+                active = None;
+            } else if *quoted {
+                skip[number] = true;
+            }
+            continue;
+        }
+        active = shell_heredoc_open(line);
+    }
+    skip
+}
+
+/// The delimiter a line opens a here-doc with, and whether it is quoted. A
+/// quoted delimiter turns the body into literal text; `<<<` is a here-string,
+/// not a here-doc.
+fn shell_heredoc_open(line: &str) -> Option<(String, bool)> {
+    let bytes = line.as_bytes();
+    let code = shell_code_mask(line);
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if code[i] && bytes[i] == b'<' && bytes[i + 1] == b'<' && bytes.get(i + 2) != Some(&b'<') {
+            let mut j = i + 2;
+            if bytes.get(j) == Some(&b'-') {
+                j += 1;
+            }
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let start = j;
+            let mut quoted = false;
+            while j < bytes.len() && !bytes[j].is_ascii_whitespace() && !matches!(bytes[j], b';' | b'&' | b'|' | b')') {
+                if matches!(bytes[j], b'\'' | b'"' | b'\\') {
+                    quoted = true;
+                }
+                j += 1;
+            }
+            let raw = &line[start..j];
+            let delimiter = raw.trim_matches(|c| matches!(c, '\'' | '"' | '\\'));
+            if !delimiter.is_empty() {
+                return Some((delimiter.to_string(), quoted));
+            }
+        }
+        i += 1;
+    }
+    None
 }
