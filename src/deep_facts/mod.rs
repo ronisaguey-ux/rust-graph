@@ -9578,6 +9578,27 @@ impl<'a> Walker<'a> {
                         .map(|call| call.path.clone())
                         .filter(|path| !path.is_empty())
                         .or_else(|| self.annotation_path(id));
+                    // `@wraps(fn)` names the function it wraps: the
+                    // decorator's argument is a reference, not just the
+                    // decorator's own call.
+                    if path.as_deref().is_some_and(|path| path.rsplit('.').next() == Some("wraps")) {
+                        let args = self
+                            .children(id)
+                            .into_iter()
+                            .find(|&child| !self.is_layout(child) && self.kind(child) != "@")
+                            .and_then(|call| self.child_of_kind(call, "argument_list"));
+                        if let Some(args) = args {
+                            if let Some(first) = self.children(args).into_iter().find(|&child| {
+                                !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ",")
+                            }) {
+                                let target = self.path_of(first);
+                                if !target.is_empty() {
+                                    let line = self.line(first);
+                                    self.push_call_once(target, line);
+                                }
+                            }
+                        }
+                    }
                     if let Some(path) = path.filter(|path| !self.pending_annotations.contains(path)) {
                         self.pending_annotations.push(path);
                     }
