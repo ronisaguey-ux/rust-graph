@@ -45,3 +45,17 @@ fn a_pipe_span_with_a_backslash_stays_valid_json() {
         }
     }
 }
+
+/// A macro's token tree joins its parts with commas. A part the walker cannot
+/// spell is empty, and joining it left a trailing comma (`[a,]`), which is not
+/// JSON: HelixDB's `matches!(what, E::Value(..) if text == " ")` in a match
+/// guard broke the whole facts file.
+#[test]
+fn a_macro_token_tree_never_ends_with_a_comma() {
+    let source = "fn f(x: E, ok: Option<W>) {\n    match x {\n        E::Trim { trim_characters: None } if ok.is_none_or(|what| {\n            matches!(what, E::Value(ValueWithSpan { value: SingleQuotedString(text), .. }) if text == \" \")\n        }) =>\n        {\n            let _ = 1;\n        }\n    }\n}\n";
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::Rust).expect("a Rust tree");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::Rust);
+    for symbol in &deep.symbols {
+        assert!(!symbol.events.contains(",]"), "trailing comma in {}: {}", symbol.name, symbol.events);
+    }
+}
