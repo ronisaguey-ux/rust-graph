@@ -412,7 +412,7 @@ pub const LANGUAGES: &[Language] = &[
         name: "Elixir",
         member_calls: true,
         tag: "EX",
-        extensions: &["ex", "exs", "heex"],
+        extensions: &["ex", "exs", "heex", "eex"],
         blocks: Blocks::End,
         line_comments: HASH_COMMENT,
         block_comments: &[],

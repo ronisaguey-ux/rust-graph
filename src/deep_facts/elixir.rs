@@ -541,31 +541,39 @@ impl<'a> Walker<'a> {
             let trimmed = line.trim_start();
             trimmed.starts_with('<') || trimmed.starts_with("~H") || text.contains("<%") || text.contains("<.")
         });
+        // Both template languages write `<% %>`; only HEEx also writes
+        // `{expr}` and `<.component>`. When nothing says HEEx, a file is EEx
+        // and braces in it are text.
+        let heex_mode = text.contains("~H")
+            || text.contains("<.")
+            || text.contains("phx-")
+            || text.contains("{@")
+            || text.contains("={");
         let mut refs: Vec<(String, u32)> = Vec::new();
         let mut in_heredoc = false;
         for (index, line) in lines.iter().enumerate() {
             let line_no = (index + 1) as u32;
             if in_heredoc {
                 if let Some(end) = line.find("\"\"\"") {
-                    Self::heex_line_refs(&line[..end], line_no, &mut refs);
+                    Self::heex_line_refs(&line[..end], line_no, &mut refs, true);
                     in_heredoc = false;
                 } else {
-                    Self::heex_line_refs(line, line_no, &mut refs);
+                    Self::heex_line_refs(line, line_no, &mut refs, true);
                 }
                 continue;
             }
             if let Some(start) = line.find("~H\"\"\"") {
                 let after = &line[start + 5..];
                 if let Some(end) = after.find("\"\"\"") {
-                    Self::heex_line_refs(&after[..end], line_no, &mut refs);
+                    Self::heex_line_refs(&after[..end], line_no, &mut refs, true);
                 } else {
-                    Self::heex_line_refs(after, line_no, &mut refs);
+                    Self::heex_line_refs(after, line_no, &mut refs, true);
                     in_heredoc = true;
                 }
                 continue;
             }
             if template_file {
-                Self::heex_line_refs(line, line_no, &mut refs);
+                Self::heex_line_refs(line, line_no, &mut refs, heex_mode);
             }
         }
         let mut seen: std::collections::HashSet<(String, u32)> = self.facts.symbols[0]
@@ -583,21 +591,32 @@ impl<'a> Walker<'a> {
     /// One template line: the `<%= %>` bodies, every `{...}` value and the
     /// component tags. A tag is a component when it starts with `.` or an
     /// upper-case name; `<div>` is HTML.
-    fn heex_line_refs(line: &str, line_no: u32, out: &mut Vec<(String, u32)>) {
+    fn heex_line_refs(line: &str, line_no: u32, out: &mut Vec<(String, u32)>, heex: bool) {
         let bytes = line.as_bytes();
         let mut from = 0;
-        while let Some(at) = line[from..].find("<%=") {
-            let start = from + at + 3;
-            match line[start..].find("%>") {
-                Some(end) => {
-                    Self::heex_code_refs(&line[start..start + end], line_no, out);
-                    from = start + end + 2;
-                }
-                None => {
-                    Self::heex_code_refs(&line[start..], line_no, out);
-                    break;
+        while let Some(at) = line[from..].find("<%") {
+            let start = from + at + 2;
+            // `<%# ... %>` is a comment, and an unclosed tag stays text.
+            if line[start..].starts_with('#') {
+                match line[start..].find("%>") {
+                    Some(end) => {
+                        from = start + end + 2;
+                        continue;
+                    }
+                    None => break,
                 }
             }
+            let code_start = if line[start..].starts_with('=') { start + 1 } else { start };
+            match line[code_start..].find("%>") {
+                Some(end) => {
+                    Self::heex_code_refs(&line[code_start..code_start + end], line_no, out);
+                    from = code_start + end + 2;
+                }
+                None => break,
+            }
+        }
+        if !heex {
+            return;
         }
         let mut i = 0;
         while i < bytes.len() {
@@ -657,6 +676,25 @@ impl<'a> Walker<'a> {
                         i += 2;
                         continue;
                     }
+                    // `"#{expr}"`: the interpolation is code, the words around
+                    // it are not.
+                    if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'{') {
+                        let start = i + 2;
+                        let mut depth = 1i32;
+                        let mut j = start;
+                        while j < bytes.len() && depth > 0 {
+                            match bytes[j] {
+                                b'{' => depth += 1,
+                                b'}' => depth -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        let end = if depth == 0 { j - 1 } else { bytes.len() };
+                        Self::heex_code_refs(&code[start..end], line_no, out);
+                        i = end + 1;
+                        continue;
+                    }
                     if bytes[i] == quote {
                         i += 1;
                         break;
@@ -698,7 +736,14 @@ impl<'a> Walker<'a> {
                 }
                 let path = &code[start..i];
                 let head = path.split('.').next().unwrap_or(path);
-                if !head.is_empty() && !matches!(head, "do" | "end" | "if" | "else" | "case" | "cond" | "with" | "for" | "fn" | "try" | "receive" | "when" | "and" | "or" | "not" | "in" | "true" | "false" | "nil") {
+                // A keyword argument's key (`to: path`) names nothing; the value
+                // after it does.
+                let mut next = i;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                let key = bytes.get(next) == Some(&b':') && bytes.get(next + 1) != Some(&b':');
+                if !key && !head.is_empty() && !matches!(head, "do" | "end" | "if" | "else" | "case" | "cond" | "with" | "for" | "fn" | "try" | "receive" | "when" | "and" | "or" | "not" | "in" | "true" | "false" | "nil") {
                     out.push((path.to_string(), line_no));
                 }
                 continue;
