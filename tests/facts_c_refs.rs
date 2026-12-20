@@ -1,0 +1,144 @@
+//! C references: function-pointer tables, header/implementation linkage,
+//! macro-generated names and constructor attributes.
+//!
+//! A designated initializer `.run = my_run` and an assignment `ops.run = my_run`
+//! name the function as a value; a call through the field (`ops.run()`) is not a
+//! call to `my_run`. A prototype in a header is not a symbol, so a call through
+//! the header reaches the one definition. A macro body's `name` is not the
+//! argument `foo`. A constructor/destructor function is invoked by the runtime.
+//! A static function with no reference stays unreferenced, and a struct field
+//! is not a function.
+//!
+//! Run with `cargo test --features "deep parser" --test facts_c_refs`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_rust-graph");
+
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(name: &str, files: &[(&str, &str)]) -> Tree {
+        let dir = std::env::temp_dir().join(format!("rust-graph-crefs-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (file, source) in files {
+            let target = dir.join(file);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, source).unwrap();
+        }
+        Tree(dir)
+    }
+
+    fn json(&self) -> String {
+        let out: Output = Command::new(BIN)
+            .arg("build")
+            .arg(&self.0)
+            .args(["--stdout", "--no-cache", "--deep"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn has_edge(json: &str, caller: &str, callee: &str) -> bool {
+    let edge = format!(r#""caller":"{caller}","callee":"{callee}""#);
+    json.lines().any(|line| line.contains(&edge) && line.contains(r#""kind":"call""#))
+}
+
+#[test]
+fn function_pointer_table_values_reference_the_function() {
+    let source = r#"
+struct ops { void (*run)(void); };
+
+static void my_run(void) {}
+
+static void run(void) {}
+
+static struct ops table = { .run = my_run };
+
+void setup(void) {
+    table.run = my_run;
+}
+
+void invoke(void) {
+    table.run();
+}
+"#;
+    let json = Tree::new("table", &[("a.c", source)]).json();
+    assert!(has_edge(&json, "a.c:<module>", "a.c:my_run"), "the designated value names my_run: {json}");
+    assert!(has_edge(&json, "a.c:setup", "a.c:my_run"), "the assignment names my_run: {json}");
+    assert!(!has_edge(&json, "a.c:invoke", "a.c:my_run"), "a call through the field is not a call to my_run: {json}");
+    assert!(!has_edge(&json, "a.c:invoke", "a.c:run"), "a call through the field is not the free run either: {json}");
+}
+
+#[test]
+fn a_call_through_a_header_reaches_the_definition() {
+    let header = "void helper(void);\n";
+    let implementation = "#include \"foo.h\"\nvoid helper(void) {}\n";
+    let main = "#include \"foo.h\"\nvoid run(void) { helper(); }\n";
+    let json = Tree::new("header", &[("foo.h", header), ("foo.c", implementation), ("main.c", main)]).json();
+    assert!(
+        has_edge(&json, "main.c:run", "foo.c:helper"),
+        "the header prototype is not a second symbol, so the definition is the target: {json}"
+    );
+}
+
+#[test]
+fn a_macro_generated_name_is_not_the_argument() {
+    let source = r#"
+#define DECLARE(name) void name(void) {}
+
+DECLARE(foo)
+
+void use(void) {
+    DECLARE(bar);
+}
+"#;
+    let json = Tree::new("macro", &[("a.c", source)]).json();
+    assert!(!json.contains(r#""name":"foo""#), "the macro body's name is not expanded to foo: {json}");
+    assert!(!json.contains(r#""name":"bar""#), "the macro body's name is not expanded to bar: {json}");
+    assert!(json.contains("DECLARE"), "the macro call itself is what the reader sees: {json}");
+}
+
+#[test]
+fn constructor_and_destructor_functions_are_framework_invoked() {
+    let source = r#"
+__attribute__((constructor)) static void boot(void) {}
+
+__attribute__((destructor)) static void shutdown(void) {}
+"#;
+    let json = Tree::new("ctor", &[("a.c", source)]).json();
+    assert!(has_edge(&json, "a.c:<module>", "a.c:boot"), "a constructor is invoked by the runtime: {json}");
+    assert!(has_edge(&json, "a.c:<module>", "a.c:shutdown"), "a destructor is invoked by the runtime: {json}");
+}
+
+#[test]
+fn an_unreferenced_static_function_and_a_struct_field_stay_plain() {
+    let source = r#"
+static void never_called(void) {}
+
+struct holder { void (*cb)(void); };
+"#;
+    let json = Tree::new("negative", &[("a.c", source)]).json();
+    // The declaration writes its own name (the lexer does too) and the module
+    // files it; neither is a reference from another function.
+    let external: Vec<&str> = json
+        .lines()
+        .filter(|line| line.contains(r#""callee":"a.c:never_called""#))
+        .filter_map(|line| line.split(r#""caller":""#).nth(1))
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|caller| *caller != "a.c:<module>" && *caller != "a.c:never_called")
+        .collect();
+    assert!(external.is_empty(), "an unreferenced static function has no external caller: {external:?}");
+    assert!(!json.contains(r#""name":"cb""#), "a struct field is not a function symbol: {json}");
+}
