@@ -122,6 +122,22 @@ fn a_heex_template_references_what_it_names() {
 }
 
 #[test]
+fn an_eex_tag_is_code_and_its_text_is_not() {
+    let source = "<%= link \"x\", to: path %>\n<%# hidden_comment %>\n<%= \"hello #{name} world\" %>\n<% assign(conn, :x, value) %>\ntext <%= not actually\n";
+    let facts = record(source);
+    let calls: Vec<(&str, u32)> =
+        facts.symbols.iter().flat_map(|symbol| symbol.calls.iter().map(|call| (call.path.as_str(), call.line))).collect();
+    for (path, line) in [("link", 1), ("path", 1), ("name", 3), ("assign", 4), ("conn", 4), ("value", 4)] {
+        assert!(calls.contains(&(path, line)), "{path}@{line} missing: {calls:?}");
+    }
+    // A keyword key, a comment, the words around an interpolation and an
+    // unclosed tag are not references.
+    for (path, line) in [("to", 1), ("hidden_comment", 2), ("hello", 3), ("world", 3), ("not", 5), ("actually", 5)] {
+        assert!(!calls.contains(&(path, line)), "{path}@{line} was read: {calls:?}");
+    }
+}
+
+#[test]
 fn a_heex_file_is_a_template_without_a_heredoc() {
     let source = "<div>\n  <%= show(@item) %>\n  <span class=\"plain\">text</span>\n</div>\n";
     let facts = record(source);
