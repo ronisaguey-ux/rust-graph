@@ -10464,6 +10464,21 @@ fn dotted_piece(text: &str) -> bool {
                         None => "0".to_string(),
                     }
                 } else {
+                    // A member read that is not a call (`const f = obj.method`,
+                    // `setTimeout(this.tick, 100)`) still references the member.
+                    // Only call facts reach the resolver, so a getter or a method
+                    // passed as a value had no edge and the member looked unused.
+                    // The path keeps its receiver (`self` for `this`), which the
+                    // resolver's own member branches already bind. JS family only:
+                    // the other readers spell member reads as their own nodes and
+                    // are not changed here.
+                    if self.is_js() && path.contains('.') {
+                        let line = self.line(id);
+                        let symbol = self.frame().symbol;
+                        if !self.facts.symbols[symbol].calls.iter().any(|call| call.path == path && call.line == line) {
+                            self.facts.symbols[symbol].calls.push(crate::facts::Call { path: path.clone(), line });
+                        }
+                    }
                     let mut out = "[\"n\",".to_string();
                     push_string(&mut out, &path);
                     out.push(']');
