@@ -7216,6 +7216,15 @@ impl<'a> Parser<'a> {
         // a fun stored in a variable rather than constructing a class.
         let capital = capital && !matches!(self.lang.tag, "CS" | "ERL");
         if called && (explicit || capital) && name.starts_with(|ch: char| ch.is_uppercase()) {
+            // `self.nodes[mark.0] = Node::Rule(..)`: the element is written, not
+            // the container. target_path names the receiver (`self.nodes`) for a
+            // subscript target, so a class noted here would claim the vec holds
+            // a Rule and the resolver would follow `self.nodes.push` as one.
+            // `suite[0].children[a:b] = v` is the same shape: the element is
+            // written, and `children` keeps its own type.
+            if self.target_is_subscript(targets) {
+                return;
+            }
             let target = self.target_path(targets);
             if let Some(target) = target {
                 // A C# declarator names one identifier; a dotted target is a
@@ -7353,6 +7362,33 @@ impl<'a> Parser<'a> {
             }
         }
         None
+    }
+
+    /// Whether an assignment target ends in a subscript, `self.nodes[i]`,
+    /// so the value is stored in an element and not in the named receiver.
+    /// `target_path` deliberately drops the brackets to name the receiver, and
+    /// that is right for the event's target but wrong for a class: the
+    /// container's type does not change when one of its elements does.
+    /// A type annotation is cut first, exactly as `target_path` cuts it, so
+    /// `let key: [u8; 4] = ...` is a binding and not a subscript.
+    fn target_is_subscript(&self, toks: &[Token]) -> bool {
+        let mut depth = 0i32;
+        let mut end = toks.len();
+        for (index, token) in toks.iter().enumerate() {
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.raw(token) {
+                b"(" | b"[" | b"<" => depth += 1,
+                b")" | b"]" | b">" => depth -= 1,
+                b":" if depth == 0 => {
+                    end = index;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        toks[..end].last().is_some_and(|token| self.is_op(token, b"]"))
     }
 
     fn target_path(&self, toks: &[Token]) -> Option<String> {
