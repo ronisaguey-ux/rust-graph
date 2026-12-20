@@ -4716,7 +4716,13 @@ fn shape_at(
                         false
                     })
                 });
-            if anonymous_shape_call(path, &receiver) || path.contains("().") {
+            // An anonymous-shaped call with arguments still carries them:
+            // `(1).contains(&u)` is a member call on a value with no path, and
+            // erasing it left the guard comparing the receiver alone against
+            // the lexer's `c(0;[n:u])` and counting `u` as lost. The erased
+            // form is only for a bare application (`i.Reader.(Flusher)`,
+            // `Config{…}.Froze()`), where no argument can go missing.
+            if (anonymous_shape_call(path, &receiver) && argument_count == 0) || path.contains("().") {
                 if !typed_call {
                     out.push_str(&receiver);
                     return;
