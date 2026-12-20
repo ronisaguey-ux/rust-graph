@@ -1123,9 +1123,11 @@ fn resolve_file(
                     push_string(&mut edge, &caller);
                     edge.push_str(",\"callee\":");
                     push_string(&mut edge, &target);
+                    let kind = if bound.strategy == "weak-member" { "include" } else { "call" };
                     edge.push_str(&format!(
-                        ",\"line\":{},\"kind\":\"call\",\"tag\":\"{}\",\"strategy\":\"{}\"}}",
+                        ",\"line\":{},\"kind\":\"{}\",\"tag\":\"{}\",\"strategy\":\"{}\"}}",
                         call.line,
+                        kind,
                         bound.tag.text(),
                         bound.strategy
                     ));

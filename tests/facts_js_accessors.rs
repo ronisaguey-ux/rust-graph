@@ -176,3 +176,18 @@ fn other_names_private_fields_and_ownerless_getters_stay_out() {
     assert!(private.contains(r#""strategy":"same-class""#), "a private field read as an accessor: {private}");
     assert!(!json.contains(r#""caller":"a.js:<module>","callee":"a.js:orphan""#), "an ownerless getter was invented: {json}");
 }
+
+#[test]
+fn an_unknown_owner_keeps_an_accessor_weakly() {
+    let json = Tree::new(
+        "weak",
+        &[("a.js", "const p = { get prop() { return 1; } };\nunknown.prop;\n")],
+    )
+    .json();
+    let weak = json
+        .lines()
+        .find(|line| line.contains(r#""callee":"a.js:prop""#))
+        .unwrap_or_else(|| panic!("no weak reference: {json}"));
+    assert!(weak.contains(r#""kind":"include""#) && weak.contains(r#""strategy":"weak-member""#), "{weak}");
+    assert!(!weak.contains(r#""kind":"call""#), "a weak member became a call: {weak}");
+}
