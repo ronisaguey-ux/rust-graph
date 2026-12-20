@@ -11912,7 +11912,15 @@ fn dotted_piece(text: &str) -> bool {
                 // A parenthesised call (`Window(...) { … }`) already records
                 // itself as the callee's call_expression, so it is left alone.
                 if let Some(node) = callee_node {
-                    if !self.kinds.calls.contains(&self.kind(node)) {
+                    // Only an expression call names a callable: an identifier or
+                    // a member expression in expression position. A declaration
+                    // head, an attribute and a type-position keyword (`some`,
+                    // `any`) are names the lexer never records as calls, so a
+                    // trailing closure after one must not invent a call.
+                    let callee_kind = self.kind(node);
+                    let callable = matches!(callee_kind, "identifier" | "simple_identifier" | "navigation_expression")
+                        && !matches!(self.text_string(node).as_str(), "some" | "any");
+                    if callable && !self.kinds.calls.contains(&callee_kind) {
                         let path = self.path_of(node);
                         let line = self.line(node);
                         let symbol = self.frame().symbol;
