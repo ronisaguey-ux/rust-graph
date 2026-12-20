@@ -5,14 +5,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE};
+use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PUBLIC};
 use crate::index::{family, hash, Index, Row};
 
 const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
 const MAX_DEAD_ENDS: usize = 1 << 16;
 const CONSTRUCTORS: [&str; 5] = ["__init__", "constructor", "initialize", "init", "new"];
-const EXTENSIONS: [&str; 13] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go"];
+const EXTENSIONS: [&str; 14] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs"];
 
 /// The flow encoding, read back. A symbol's `events` is a comma-separated list
 /// of forms (`["c",index,receiver,args]`, `["r",line,value]`, `["n","a.b"]`,
@@ -417,9 +417,75 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         found
     }
 
+    /// The crate root directory and module path of a Rust file, read off its
+    /// path: `crates/x/src/a/b.rs` is module `a::b` under `crates/x/src`.
+    fn rust_module(&self, file: u32) -> Option<(String, String)> {
+        if self.index.families[file as usize] != family("RS") {
+            return None;
+        }
+        let path = self.index.paths[file as usize].as_str();
+        let (root, rest) = match path.rsplit_once("/src/") {
+            Some((head, tail)) => (format!("{head}/src"), tail),
+            None => match path.strip_prefix("src/") {
+                Some(tail) => ("src".to_string(), tail),
+                None => ("".to_string(), path),
+            },
+        };
+        let stem = rest.rsplit_once('.').map_or(rest, |pair| pair.0);
+        let mut parts: Vec<&str> = stem.split('/').filter(|part| !part.is_empty()).collect();
+        if matches!(parts.last(), Some(&"mod" | &"lib" | &"main")) {
+            parts.pop();
+        }
+        Some((root, parts.join("::")))
+    }
+
+    /// `use super::*` and friends: the path is relative to the file's own
+    /// module, not a file named `super`.
+    fn rust_module_file(&self, module: &str, from: u32) -> Option<u32> {
+        let (root, here) = self.rust_module(from)?;
+        let written = module.replace('.', "::");
+        let mut rest: Vec<&str> = written.split("::").filter(|part| !part.is_empty()).collect();
+        let mut base: Vec<&str> = here.split("::").filter(|part| !part.is_empty()).collect();
+        while let Some(head) = rest.first().copied() {
+            match head {
+                "crate" => base.clear(),
+                "self" => {}
+                "super" => {
+                    base.pop();
+                }
+                _ => break,
+            }
+            rest.remove(0);
+        }
+        let mut path = root;
+        for part in base.iter().chain(rest.iter()) {
+            path.push('/');
+            path.push_str(part);
+        }
+        self.exact(&path, from).or_else(|| self.exact(&format!("{path}/lib"), from))
+    }
+
+    /// Whether a glob import from the module that owns `row` may see it from
+    /// `from`: public items always, the rest only inside that module's own
+    /// subtree (Rust privacy gives a module and its descendants the private
+    /// names of the module).
+    fn glob_visible(&self, row: &Row, from: u32) -> bool {
+        if row.visibility == VIS_PUBLIC {
+            return true;
+        }
+        let Some((_, here)) = self.rust_module(from) else { return false };
+        let Some((_, there)) = self.rust_module(row.file) else { return false };
+        there.is_empty() || here == there || here.starts_with(&format!("{there}::"))
+    }
+
     fn module_file(&self, module: &str, from: u32) -> Option<u32> {
         let importer = self.index.paths[from as usize].as_str();
         let dir = parent(importer);
+        if !module.starts_with('.') {
+            if let Some(hit) = self.rust_module_file(module, from) {
+                return Some(hit);
+            }
+        }
         if module.starts_with("./") || module.starts_with("../") {
             return self.exact(&join(dir, module)?, from);
         }
@@ -450,7 +516,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     /// `names` looked up in a file, following what that file re-exports.
-    fn in_file(&mut self, file: u32, names: &[&str], depth: usize) -> Option<(Row, bool)> {
+    fn in_file(&mut self, file: u32, names: &[&str], depth: usize, glob_from: Option<u32>) -> Option<(Row, bool)> {
         // `import def from './x'` and `export { default as Bar } from './b'`
         // name the module's default export, which has no name of its own in the
         // import table. The file's one top-level declaration is it; a file
@@ -463,7 +529,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 let imports = self.source.imports_of(file);
                 for import in imports.iter().filter(|import| import.name == "default" || import.alias == "default") {
                     if let Some(target) = self.module_file(&import.module, file) {
-                        if let Some(hit) = self.in_file(target, &["default"], depth + 1) {
+                        if let Some(hit) = self.in_file(target, &["default"], depth + 1, glob_from) {
                             return Some(hit);
                         }
                     }
@@ -473,19 +539,21 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         let (&first, rest) = names.split_first()?;
         if let Some(row) = self.index.top_level(file, hash(first)) {
-            if row.kind == KIND_CLASS {
-                if let Some(&method) = rest.first() {
-                    return self.method(file, first, method, depth).map(|row| (row, false));
+            if glob_from.is_none_or(|from| self.glob_visible(&row, from)) {
+                if row.kind == KIND_CLASS {
+                    if let Some(&method) = rest.first() {
+                        return self.method(file, first, method, depth).map(|row| (row, false));
+                    }
+                    return Some(self.construct(row, file, first));
                 }
-                return Some(self.construct(row, file, first));
+                return rest.is_empty().then_some((row, false));
             }
-            return rest.is_empty().then_some((row, false));
         }
         if depth >= MAX_FOLLOW {
             return None;
         }
         let mut queue = VecDeque::new();
-        queue.push_back((file, names.iter().map(|s| (*s).to_string()).collect(), depth));
+        queue.push_back((file, names.iter().map(|s| (*s).to_string()).collect(), depth, glob_from));
         self.search_imports(queue)
     }
 
@@ -493,10 +561,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     /// Because states are popped in non-decreasing depth order, the first visit to
     /// any `(file, path)` is guaranteed to be at its shortest depth, breaking dense
     /// `IMPORT_STAR` cycles in O(V + E) instead of `branches^MAX_FOLLOW`.
-    fn search_imports(&mut self, mut queue: VecDeque<(u32, Vec<String>, usize)>) -> Option<(Row, bool)> {
+    fn search_imports(&mut self, mut queue: VecDeque<(u32, Vec<String>, usize, Option<u32>)>) -> Option<(Row, bool)> {
         let mut visited: HashSet<(u32, u64, u64)> = HashSet::new();
         let mut dead: Vec<((u32, u64, u64), usize)> = Vec::new();
-        while let Some((file, names, depth)) = queue.pop_front() {
+        while let Some((file, names, depth, glob)) = queue.pop_front() {
             let Some((first, rest)) = names.split_first() else { continue };
             let path = names.iter().fold(0, |acc: u64, name| acc.rotate_left(7) ^ hash(name));
             let key = (file, path, names.len() as u64);
@@ -525,19 +593,21 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 .collect();
             if reexported.is_empty() {
                 if let Some(row) = self.index.top_level(file, hash(first)) {
-                    if row.kind == KIND_CLASS {
-                        if let Some(method) = rest.first() {
-                            if let Some(found) = self.method(file, first, method, depth) {
-                                return Some((found, false));
+                    if glob.is_none_or(|from| self.glob_visible(&row, from)) {
+                        if row.kind == KIND_CLASS {
+                            if let Some(method) = rest.first() {
+                                if let Some(found) = self.method(file, first, method, depth) {
+                                    return Some((found, false));
+                                }
+                                continue;
                             }
-                            continue;
+                            return Some(self.construct(row, file, first));
                         }
-                        return Some(self.construct(row, file, first));
+                        if rest.is_empty() {
+                            return Some((row, false));
+                        }
+                        continue;
                     }
-                    if rest.is_empty() {
-                        return Some((row, false));
-                    }
-                    continue;
                 }
             }
             if depth >= MAX_FOLLOW || self.dead_paths.covers(key, depth) {
@@ -547,9 +617,33 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             for import in &reexported {
                 self.enqueue_through(import, rest, file, depth + 1, &mut queue);
             }
-            for import in imports.iter().filter(|import| import.kind == IMPORT_STAR) {
+            let stars: Vec<Import> = imports.iter().filter(|import| import.kind == IMPORT_STAR).cloned().collect();
+            // A bare name reached through globs: one candidate binds, two
+            // different ones stay unresolved rather than taking the first.
+            // The explicit import above already won when it resolved.
+            if reexported.is_empty() && rest.is_empty() {
+                let origin = glob.unwrap_or(file);
+                let mut hits: Vec<Row> = Vec::new();
+                for import in &stars {
+                    if let Some(target) = self.module_file(&import.module, file) {
+                        if let Some(row) = self.index.top_level(target, hash(first)) {
+                            if self.glob_visible(&row, origin)
+                                && !hits.iter().any(|seen| seen.file == row.file && seen.name == row.name)
+                            {
+                                hits.push(row);
+                            }
+                        }
+                    }
+                }
+                match hits.len() {
+                    1 => return Some((hits[0], false)),
+                    n if n > 1 => return None,
+                    _ => {}
+                }
+            }
+            for import in &stars {
                 if let Some(target) = self.module_file(&import.module, file) {
-                    queue.push_back((target, names.clone(), depth + 1));
+                    queue.push_back((target, names.clone(), depth + 1, glob.or(Some(file))));
                 }
             }
         }
@@ -565,7 +659,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         rest: &[String],
         from: u32,
         depth: usize,
-        queue: &mut VecDeque<(u32, Vec<String>, usize)>,
+        queue: &mut VecDeque<(u32, Vec<String>, usize, Option<u32>)>,
     ) {
         let mut names: Vec<String> = Vec::with_capacity(rest.len() + 1);
         if !import.name.is_empty() {
@@ -577,7 +671,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         names.extend(rest.iter().cloned());
         if let Some(target) = self.module_file(&import.module, from) {
-            queue.push_back((target, names.clone(), depth));
+            queue.push_back((target, names.clone(), depth, None));
         }
         // `from app import dangerous` and `use a::b::helper` may name a module.
         let joiner = if import.module.contains('/') { "/" } else { "." };
@@ -590,7 +684,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             module.push_str(&names[at]);
             at += 1;
             if let Some(target) = self.module_file(&module, from) {
-                queue.push_back((target, names[at..].to_vec(), depth));
+                queue.push_back((target, names[at..].to_vec(), depth, None));
             }
         }
         // `use a::b::helper`: the last part of the path is the member.
@@ -602,7 +696,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         let mut path = Vec::with_capacity(rest.len() + 1);
                         path.push(last.to_string());
                         path.extend(rest.iter().cloned());
-                        queue.push_back((target, path, depth));
+                        queue.push_back((target, path, depth, None));
                     }
                 }
             }
@@ -1115,12 +1209,22 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         let stars: Vec<Import> = facts.imports.iter().filter(|import| import.kind == IMPORT_STAR).cloned().collect();
+        let mut star_hits: Vec<(Row, bool)> = Vec::new();
         for import in &stars {
             if let Some(target) = self.module_file(&import.module, file) {
-                if let Some((row, constructor)) = self.in_file(target, &parts, 0) {
-                    return bound(row, Tag::Extracted, "star-import", constructor);
+                if let Some((row, constructor)) = self.in_file(target, &parts, 0, Some(file)) {
+                    if !star_hits.iter().any(|(seen, _)| seen.file == row.file && seen.name == row.name) {
+                        star_hits.push((row, constructor));
+                    }
                 }
             }
+        }
+        match star_hits.as_slice() {
+            [(row, constructor)] => return bound(*row, Tag::Extracted, "star-import", *constructor),
+            // Two globs name the same path: do not pick one.
+            [_, _, ..] if self.index.families[file as usize] == family("RS") => return Outcome::Unknown,
+            [first, ..] => return bound(first.0, Tag::Extracted, "star-import", first.1),
+            [] => {}
         }
         // A method defined in an object literal or assigned onto an object or
         // prototype is a member declaration like a class method. The call may

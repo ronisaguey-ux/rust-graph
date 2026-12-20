@@ -21,6 +21,9 @@ pub struct Row {
     pub key_at: u32,
     pub key_len: u16,
     pub kind: u8,
+    /// `VIS_PUBLIC`, `VIS_PROTECTED` or `VIS_PRIVATE`: a glob import only
+    /// brings in what the importing module may see.
+    pub visibility: u8,
 }
 
 /// Languages whose files can call each other.
@@ -86,6 +89,7 @@ impl Index {
                 key_at,
                 key_len: symbol.key.len().min(u16::MAX as usize) as u16,
                 kind: symbol.kind,
+                visibility: symbol.visibility,
             });
         }
     }
