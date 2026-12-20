@@ -245,6 +245,13 @@ const COVERAGE: &[(&str, &str)] = &[
         "a minified require after an object takes the name after the comma",
         "var x={a:1},t=e.require(\"jquery.select2\");\n",
     ),
+    (
+        // The guard now treats the lexer's one-item merge `m:[0]` as the
+        // constant it is, so both readers agree on the class expression: the
+        // row moved here from KNOWN_GAPS.
+        "arrow returning a class expression",
+        "const r = x => class { m() {} };\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.
@@ -252,13 +259,7 @@ const COVERAGE: &[(&str, &str)] = &[
 /// This list is asserted, not skipped: a test that fails here means a gap was
 /// closed and the row moved up to `COVERAGE`, which is how a known gap stops
 /// being a comment and starts being a checklist.
-const KNOWN_GAPS: &[(&str, &str, &str)] = &[
-    (
-        "arrow returning a class expression",
-        "const r = x => class { m() {} };\n",
-        "the lexer writes the value as the one-item merge `m:[0]`; the CST writes the constant 0",
-    ),
-];
+const KNOWN_GAPS: &[(&str, &str, &str)] = &[];
 
 
 #[test]
