@@ -11033,15 +11033,22 @@ impl<'a> Walker<'a> {
                 })
                 .map(|leaf| self.text_string(leaf))
                 .find(|text| *text != name && !text.is_empty());
-            // A lower-case type is a primitive or a built-in (`name string`,
-            // `id int`) and names no class to resolve against; keeping it
-            // would only shadow a real variable. A class is capitalised in
-            // every convention this reader follows.
-            if let Some(ty) = ty.filter(|ty| ty.chars().next().is_some_and(|first| first.is_uppercase())) {
+            // Only a type this file can name is a receiver: a class it
+            // declares, or an imported one. `name string` and `ctx: Context`
+            // (with no `Context` in the tree) bind no class, and keeping them
+            // would only shadow a real variable.
+            if let Some(ty) = ty.filter(|ty| self.type_is_known(ty)) {
                 out.push((name, ty));
             }
         }
         out
+    }
+
+    /// Whether the file can name the type: it declares a class of that name
+    /// or imports one under it.
+    fn type_is_known(&self, ty: &str) -> bool {
+        self.facts.symbols.iter().any(|symbol| symbol.kind == KIND_CLASS && symbol.name == ty)
+            || self.facts.imports.iter().any(|import| import.name == ty || import.alias == ty)
     }
 
     /// The value of one enum member as a flow form: a literal is `0`, and a
