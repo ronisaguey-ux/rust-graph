@@ -7,6 +7,21 @@ impl<'a> Walker<'a> {
     pub(crate) fn augment_scala(&mut self) {
         let src = self.orig_src;
         let n = src.len();
+        // Method names declared by `def` anywhere in the file. A zero-paren
+        // selection on a typed value is a call only when its member is one of
+        // these; a `val` field stays a plain field access.
+        let scala_defs: std::collections::HashSet<String> = {
+            let text = String::from_utf8_lossy(src);
+            let mut set = std::collections::HashSet::new();
+            for line in text.lines() {
+                if let Some(pos) = line.find("def ") {
+                    let rest = line[pos + 4..].trim_start();
+                    let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !name.is_empty() { set.insert(name); }
+                }
+            }
+            set
+        };
         let mut li = 0usize;
         let mut lno = 1u32;
         let mut in_block_comment = 0usize;
@@ -947,6 +962,73 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
+
+            // S26. Scala zero-paren member references: `obj.method` and
+            // `JavaClass.staticMethod` without an argument list. A method with no
+            // parameters may be called without `()`, so the selection is the only
+            // evidence of the call. Only a lower-case member on a class/object-like
+            // head (upper-case first segment), or a bare name declared by a `def`
+            // in this file, is recorded: `obj.field` on a value receiver and
+            // type/package paths stay out, and the resolver still has to find a
+            // declaration before an edge exists.
+            if !trimmed.is_empty()
+                && !trimmed.starts_with(b"import ")
+                && !trimmed.starts_with(b"package ")
+                && !trimmed.starts_with(b"//")
+            {
+                let mut rk = 0usize;
+                let mut zq = false;
+                while rk < trimmed.len() {
+                    if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { zq = !zq; rk += 1; continue; }
+                    if zq { rk += 1; continue; }
+                    if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
+                        let r0 = rk;
+                        while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
+                        let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
+                        let mut nx = rk;
+                        while nx < trimmed.len() && matches!(trimmed[nx], b' ' | b'\t') { nx += 1; }
+                        let next = trimmed.get(nx).copied();
+                        // A following `(` is S8's call; `=`/`:`/`{` mean a target,
+                        // a type or a block, not a value read.
+                        let value_use = !matches!(next, Some(b'(') | Some(b'=') | Some(b':') | Some(b'{') | Some(b'[') | Some(b'@'));
+                        let prev = if r0 == 0 { None } else { trimmed.get(r0 - 1).copied() };
+                        let after_dot = prev == Some(b'.');
+                        // A name right after a declaration keyword is the declared
+                        // name, not a read: `def run`, `val b`, `class Box`.
+                        let mut back = r0;
+                        while back > 0 && matches!(trimmed[back - 1], b' ' | b'\t') { back -= 1; }
+                        let word_before = {
+                            let mut w = back;
+                            while w > 0 && (trimmed[w - 1].is_ascii_alphanumeric() || trimmed[w - 1] == b'_') { w -= 1; }
+                            String::from_utf8_lossy(&trimmed[w..back]).to_string()
+                        };
+                        let declared = matches!(word_before.as_str(), "def" | "val" | "var" | "class" | "trait" | "object" | "type" | "given" | "enum");
+                        let last = full.rsplit('.').next().unwrap_or("");
+                        let head = full.split('.').next().unwrap_or("");
+                        let typed_head = self.facts.vars.iter().any(|(v, _)| v == head);
+                        let member_like = full.contains('.')
+                            && last.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
+                            && (head.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
+                                || (typed_head && scala_defs.contains(last)));
+                        let bare_def = !full.contains('.') && self.facts.symbols.iter().any(|sym| sym.name == full && sym.kind == 1);
+                        if !full.is_empty()
+                            && !after_dot
+                            && !declared
+                            && value_use
+                            && (member_like || bare_def)
+                            && !matches!(full.as_str(), "this" | "super" | "true" | "false" | "null")
+                        {
+                            if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
+                                if !sym.calls.iter().any(|c| c.line == lno && c.path == full) {
+                                    sym.calls.push(Call { path: full, line: lno });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    rk += 1;
+                }
+            }
 
             // SCALA_NEXT_RULE
             }
