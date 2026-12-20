@@ -3684,6 +3684,49 @@ impl<'a> Walker<'a> {
             "field_declaration" if matches!(self.language.name, "java" | "csharp") => self.member_declaration(id),
             "property_declaration" if self.is_kotlin() && self.frame().container => self.member_declaration(id),
             "type_parameter" if self.is_rust() => self.rust_type_parameter(id),
+            // A named type in a type position is a reference to it. Recorded on
+            // the enclosing symbol's bases, never as a call: a type-only use
+            // must not make a value symbol look called. The declaration's own
+            // name was marked when its symbol opened, and a type parameter's
+            // name is marked just below, so neither counts as a reference.
+            // A named type in a type position is a reference to it. Recorded on
+            // the enclosing symbol's bases, never as a call: a type-only use
+            // must not make a value symbol look called.
+            "type_annotation" | "type_arguments" | "extends_type_clause" | "implements_clause" if self.facts.tag == "TS" => {
+                self.record_type_names(id)
+            }
+            // `foo(): Baz`: the return type sits beside the parameter list, and
+            // the parameters' own types were already read as annotations.
+            "method_signature" | "call_signature" if self.facts.tag == "TS" => {
+                let children = self.children(id);
+                let after = children
+                    .iter()
+                    .position(|&child| matches!(self.kind(child), "formal_parameters" | "parameters"))
+                    .map_or(1, |at| at + 1);
+                for &child in &children[after..] {
+                    self.record_type_names(child);
+                }
+            }
+            // `typeof v` names a value in a type position; it is a reference
+            // to v, and still not a call.
+            "typeof_type" | "type_query" if self.facts.tag == "TS" => self.record_type_names(id),
+            // `T extends Base`: T is declared, Base is referenced. Reading the
+            // whole list would count the parameter's own name.
+            "type_parameters" if self.facts.tag == "TS" => {
+                let params: Vec<u32> = self.children(id).into_iter().filter(|&child| self.kind(child) == "type_parameter").collect();
+                // The parameter's own name is a declaration, so a later `x: T`
+                // does not read it as a reference to some type T.
+                for &param in &params {
+                    if let Some(name) = self.children(param).into_iter().find(|&inner| matches!(self.kind(inner), "type_identifier" | "identifier")) {
+                        self.declared_variants.insert(name);
+                    }
+                }
+                for &param in &params {
+                    // The parameter's own name is skipped by the collector, and
+                    // every bound after it is a reference.
+                    self.record_type_names(param);
+                }
+            }
             "assignment" if self.language.name == "python" && self.frame().container && !self.frame().class.is_empty() => {
                 self.member_declaration(id)
             }
@@ -9876,6 +9919,16 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn leave(&mut self, id: u32) {
         let kind = self.kind(id);
+        // The alias's own frame is open until the end of `leave`, so its right
+        // hand side is recorded on the alias symbol, not on the module.
+        if kind == "type_alias_declaration" && self.facts.tag == "TS" {
+            let children = self.children(id);
+            if let Some(at) = children.iter().position(|&child| self.kind(child) == "=") {
+                for &child in &children[at + 1..] {
+                    self.record_type_names(child);
+                }
+            }
+        }
         if kind == "export_statement" {
             self.export_depth = self.export_depth.saturating_sub(1);
         }
@@ -10547,6 +10600,54 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The type names under `id`, in source order and deduplicated: a
+    /// `type_identifier` is a named type, while a `type_parameter`'s own name
+    /// is a declaration and only its constraint is read.
+    fn type_names(&mut self, id: u32, out: &mut Vec<String>) {
+        for child in self.children(id) {
+            match self.kind(child) {
+                "type_identifier" | "identifier" | "nested_type_identifier" | "qualified_name" => {
+                    if self.declared_variants.contains(&child) {
+                        continue;
+                    }
+                    let name = self.text_string(child).trim().to_string();
+                    if !name.is_empty() && !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                // `T extends Base`: T is declared here, Base is referenced.
+                "type_parameter" => {
+                    let children = self.children(child);
+                    if let Some(at) = children.iter().position(|&node| matches!(self.kind(node), "extends" | "constraint")) {
+                        for &node in &children[at + 1..] {
+                            self.type_names(node, out);
+                        }
+                    }
+                }
+                _ => self.type_names(child, out),
+            }
+        }
+    }
+
+    /// Record the type names of a type position on the enclosing symbol as its
+    /// bases: a type reference is not a call, so a value symbol is never made
+    /// to look called by `let x: Foo` or `T extends Base`.
+    fn record_type_names(&mut self, id: u32) {
+        let mut names = Vec::new();
+        self.type_names(id, &mut names);
+        if names.is_empty() {
+            return;
+        }
+        let frame = self.frame();
+        let symbol = frame.defines.unwrap_or(frame.symbol);
+        let bases = &mut self.facts.symbols[symbol].bases;
+        for name in names {
+            if !bases.contains(&name) {
+                bases.push(name);
+            }
+        }
+    }
+
     pub(crate) fn open_definition(&mut self, id: u32, def: &Def) {
         let line = self.line(id);
         // The name a definition introduces is not a reference to itself. The
@@ -10958,6 +11059,7 @@ impl<'a> Walker<'a> {
                     self.kind(child),
                     "argument_list"
                         | "class_heritage"
+                        | "extends_type_clause"
                         | "implements_clause"
                         | "superclass"
                         | "super_interfaces"
