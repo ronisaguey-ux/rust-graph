@@ -180,14 +180,18 @@ fn a_java_for_condition_assignment_writes_its_event() {
 /// The symbol table each row must produce. Generics, annotations and
 /// attributes contribute no names of their own: `Box<T extends Comparable<T>>`
 /// declares `Box`, its constructor and its getter, and nothing else.
+///
+/// A field is a member of its type (1784a588, 18b87c53), so `Box.value`,
+/// `Cache._items` and `Registry.rows` are declared rows like a method is;
+/// annotations, attributes and type parameters still contribute none.
 const EXPECTED: &[&[&str]] = &[
-    &["<module>", "Box", "Box.Box", "Box.get"],
+    &["<module>", "Box", "Box.value", "Box.Box", "Box.get"],
     &["<module>", "Lists", "Lists.of"],
     &["<module>", "UserController", "UserController.find"],
     &["<module>", "Marker", "Marker.value", "Uses", "Uses.f"],
-    &["<module>", "Cache", "Cache.Get"],
+    &["<module>", "Cache", "Cache._items", "Cache.Get"],
     &["<module>", "ItemsController", "ItemsController.Get"],
-    &["<module>", "Registry", "Registry.pick"],
+    &["<module>", "Registry", "Registry.rows", "Registry.pick"],
     &["<module>", "Repo", "Repo.Load"],
     &["<module>", "Item"],
     &["<module>", "MarkerAttribute"],
