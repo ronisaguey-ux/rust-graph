@@ -1914,7 +1914,14 @@ impl<'a> Walker<'a> {
                             let mut parts: Vec<String> = Vec::new();
                             let mut rhs_parts: Vec<String> = Vec::new();
                             if !path_str.is_empty() && path_str.as_bytes()[0].is_ascii_alphabetic() {
-                                parts.push(format!("[\"n\",\"{path_str}\"]"));
+                                // The path before the brace is a slice of the line, not a
+                                // name the grammar vouched for: a line inside a string can
+                                // put a backslash or a quote in it (`let a\.b { x: y } = z;`),
+                                // and written raw it broke the event JSON.
+                                let mut atom = String::from("[\"n\",");
+                                push_string(&mut atom, &path_str);
+                                atom.push(']');
+                                parts.push(atom);
                             }
                             let mut rk = 0usize;
                             while rk < rhs.len() {
@@ -1944,7 +1951,9 @@ impl<'a> Walker<'a> {
                                 rk += 1;
                             }
                             if !path_str.is_empty() && path_str.as_bytes()[0].is_ascii_alphabetic() {
-                                let ev_p = format!("[\"x\",{lno},[\"n\",\"{path_str}\"]]");
+                                let mut ev_p = format!("[\"x\",{lno},");
+                                push_string(&mut ev_p, &path_str);
+                                ev_p.push(']');
                                 if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
                                     if !sym.events.is_empty() { sym.events.push(','); }
                                     sym.events.push_str(&ev_p);
