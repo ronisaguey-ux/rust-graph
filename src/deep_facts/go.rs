@@ -2667,6 +2667,66 @@ impl<'a> Walker<'a> {
         }
     }
 
+
+    /// The members an object pattern reads from `base`: `const { foo } = obj`
+    /// is `obj.foo`, `{ a: b }` is `obj.a`, and `{ a: { b } }` is
+    /// `obj.a.b`. A rest element binds the remainder and names no member.
+    fn js_destructure_members(&mut self, pattern: u32, base: &str) {
+        if !self.is_js() || base.is_empty() {
+            return;
+        }
+        if self.kind(pattern) != "object_pattern" && self.kind(pattern) != "object" {
+            return;
+        }
+        for child in self.children(pattern) {
+            match self.kind(child) {
+                "pair" | "pair_pattern" => {
+                    let pair = self.children(child);
+                    let Some(colon) = pair.iter().position(|&part| self.kind(part) == ":") else { continue };
+                    let key = pair[..colon]
+                        .iter()
+                        .rev()
+                        .find(|&&part| !self.is_layout(part))
+                        .map(|&part| {
+                            if matches!(self.kind(part), "string" | "template_string") {
+                                self.string_value(part)
+                            } else {
+                                self.text_string(part)
+                            }
+                        })
+                        .unwrap_or_default();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let member = format!("{base}.{key}");
+                    let line = self.line(child);
+                    self.push_call(member.clone(), line);
+                    if let Some(&value) = pair[colon + 1..].iter().find(|&&part| !self.is_layout(part)) {
+                        self.js_destructure_members(value, &member);
+                    }
+                }
+                "shorthand_property_identifier_pattern" | "identifier" | "property_identifier" => {
+                    let name = self.text_string(child);
+                    if !name.is_empty() {
+                        let line = self.line(child);
+                        self.push_call(format!("{base}.{name}"), line);
+                    }
+                }
+                "object_assignment_pattern" => {
+                    if let Some(&first) = self.children(child).iter().find(|&&part| !self.is_layout(part)) {
+                        let name = self.text_string(first);
+                        if !name.is_empty() {
+                            let line = self.line(first);
+                            self.push_call(format!("{base}.{name}"), line);
+                        }
+                    }
+                }
+                // `...rest` binds the remainder; it is not a member read.
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn pattern_names(&self, id: u32) -> Vec<String> {
         let mut out = Vec::new();
         let mut walk = vec![id];
@@ -3179,6 +3239,12 @@ impl<'a> Walker<'a> {
             return;
         }
         let line = self.line(id);
+        if self.is_js() && matches!(self.kind(name_node), "object_pattern" | "object") {
+            let base = self.path_of(value);
+            if !base.is_empty() && !base.starts_with('.') {
+                self.js_destructure_members(name_node, &base);
+            }
+        }
         let targets = self.pattern_names(name_node);
         self.assignment_parts(targets, value, line, false);
     }
@@ -3780,9 +3846,30 @@ impl<'a> Walker<'a> {
     /// the string value of an object member (`{ "open": "open_file" }`).
     pub(crate) fn js_string_refs(&mut self, id: u32) {
         match self.kind(id) {
+            // `obj?.["foo"]`: the optional wrapper holds the same subscript.
+            "optional_chaining_expression" => {
+                let text = self.text_string(id);
+                if let Some(key) = text.split_once("?.[").map(|(_, rest)| rest) {
+                    let quote = key.chars().next().filter(|ch| matches!(ch, '\'' | '"' | '`'));
+                    if let Some(quote) = quote {
+                        if let Some(end) = key[1..].find(quote) {
+                            let name = &key[1..1 + end];
+                            if !name.is_empty() {
+                                let line = self.line(id);
+                                self.push_call_once(name.to_string(), line);
+                            }
+                        }
+                    }
+                }
+                for child in self.children(id) {
+                    self.js_string_refs(child);
+                }
+            }
             "subscript_expression" => {
                 let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
-                if let Some(&index) = parts.get(1) {
+                // Every part after the receiver may hold the key: `obj["x"]`
+                // and `obj?.["x"]` spell the optional operator between them.
+                for &index in parts.iter().skip(1) {
                     let mut walk = vec![index];
                     while let Some(node) = walk.pop() {
                         if matches!(self.kind(node), "string" | "template_string") {
@@ -3808,7 +3895,23 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                // The optional operator may sit in a plain member node rather
+                // than an optional wrapper; the spelling is the same.
+                let text = self.text_string(id);
+                if let Some(key) = text.split_once("?.[").map(|(_, rest)| rest) {
+                    let quote = key.chars().next().filter(|ch| matches!(ch, '\'' | '"' | '`'));
+                    if let Some(quote) = quote {
+                        if let Some(end) = key[1..].find(quote) {
+                            let name = &key[1..1 + end];
+                            if !name.is_empty() {
+                                let line = self.line(id);
+                                self.push_call_once(name.to_string(), line);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4678,6 +4781,18 @@ impl<'a> Walker<'a> {
                 })
                 .collect();
             let value = *inner.get(at + 1)?;
+            // `for (const { id } of items)` reads `items.id`.
+            let mut walk: Vec<u32> = inner[..at].to_vec();
+            while let Some(node) = walk.pop() {
+                if matches!(self.kind(node), "object_pattern" | "object") {
+                    let base = self.path_of(value);
+                    if !base.is_empty() && !base.starts_with('.') {
+                        self.js_destructure_members(node, &base);
+                    }
+                    break;
+                }
+                walk.extend(self.children(node));
+            }
             return Some((targets, value));
         }
         let at = split?;
