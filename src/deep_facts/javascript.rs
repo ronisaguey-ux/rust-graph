@@ -1090,3 +1090,60 @@ fn this_as_self(path: &str) -> String {
     }
     out
 }
+
+impl<'a> Walker<'a> {
+    /// `for (var i = 0; i < a.length; i++) {`: the one-pass lexer reads the
+    /// header as one statement on the `for` line, a flat merge of the init's
+    /// binder, the condition's names and `0` for the update. The `for_header`
+    /// arm writes the condition on its own and drops the update's `0`, so on
+    /// a minified line holding two functions nothing paired with the lexer's
+    /// row. Only the shape the lexer reads that way is written: an init that
+    /// is empty or one binder with a number, a condition with no constants,
+    /// one update expression and a braced body. `formed` holds the forms the
+    /// arm already computed (forming twice would record the calls twice).
+    pub(crate) fn js_for_header_row(&self, id: u32, init: &[u32], formed: &[(u32, String)]) -> Option<String> {
+        let body = self.children(id).into_iter().rev().find(|&c| !self.is_layout(c))?;
+        if self.kind(body) != "statement_block" {
+            return None;
+        }
+        let mut items = Vec::new();
+        let mut binders = 0;
+        for &child in init {
+            match self.kind(child) {
+                "(" | "var" | "let" | "const" => {}
+                "variable_declarator" | "assignment_expression" => {
+                    binders += 1;
+                    let all = self.children(child);
+                    if !all.iter().any(|&c| self.kind(c) == "=") {
+                        return None;
+                    }
+                    let parts: Vec<u32> = all.into_iter().filter(|&c| !self.is_layout(c) && self.kind(c) != "=").collect();
+                    let [target, value] = parts.as_slice() else { return None };
+                    if self.kind(*target) != "identifier" || self.kind(*value) != "number" {
+                        return None;
+                    }
+                    let mut name = String::from("[\"n\",");
+                    crate::json::push_string(&mut name, &self.text_string(*target));
+                    name.push(']');
+                    items.push(name);
+                }
+                _ => return None,
+            }
+        }
+        if binders > 1 {
+            return None;
+        }
+        let [(_, condition), (update, _)] = formed else { return None };
+        if self.kind(*update) != "update_expression" {
+            return None;
+        }
+        let start = items.len();
+        flat_merge(condition, &mut items);
+        if items[start..].iter().any(|item| item == "0") {
+            return None;
+        }
+        items.push("0".to_string());
+        let line = self.line(id);
+        Some(format!("[\"x\",{line},[\"m\",[{}]]]", items.join(",")))
+    }
+}
