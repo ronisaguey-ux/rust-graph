@@ -171,6 +171,9 @@ const TS_ONLY_DEFS: &[Def] = &[
     Def { kind: "interface_declaration", name: &["type_identifier", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "enum_declaration", name: &["identifier", "type_identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "type_alias_declaration", name: &["type_identifier", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: false },
+    // `namespace N { export function f() {} }`: the namespace is a container,
+    // so its members are owned by N and `N.f()` has something to resolve to.
+    Def { kind: "internal_module", name: &["identifier", "nested_identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
 ];
 
 /// TypeScript's declarations: JavaScript's, then the constructs only it has.
@@ -180,6 +183,7 @@ const TS_DEFS: &[Def] = &[
     Def { kind: "interface_declaration", name: &["type_identifier", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "enum_declaration", name: &["identifier", "type_identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "type_alias_declaration", name: &["type_identifier", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: false },
+    Def { kind: "internal_module", name: &["identifier", "nested_identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "function_declaration", name: &["identifier"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "generator_function_declaration", name: &["identifier"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "method_definition", name: &["property_identifier", "identifier"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
@@ -1675,6 +1679,30 @@ impl<'a> Walker<'a> {
                 continue;
             }
             self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, Vec::new());
+        }
+    }
+
+    /// TypeScript lists enum members as `property_identifier` (or a
+    /// `enum_assignment` holding one). Each is a member of the enum named by
+    /// the enclosing declaration, so `E.A` has a row to reference.
+    fn ts_enum_members(&mut self, id: u32) {
+        let owner = self.frame().class.clone();
+        if owner.is_empty() {
+            return;
+        }
+        for child in self.children(id) {
+            let member = match self.kind(child) {
+                "property_identifier" | "identifier" => Some(child),
+                "enum_assignment" => self
+                    .children(child)
+                    .into_iter()
+                    .find(|&inner| matches!(self.kind(inner), "property_identifier" | "identifier")),
+                _ => None,
+            };
+            if let Some(member) = member {
+                let line = self.line(child);
+                self.declare_member(member, owner.clone(), line);
+            }
         }
     }
 
@@ -3647,6 +3675,8 @@ impl<'a> Walker<'a> {
             self.enum_variant_member(id);
         } else if self.language.name == "dart" && kind == "enum_body" {
             self.dart_enum_members(id);
+        } else if matches!(self.language.name, "typescript" | "tsx") && kind == "enum_body" {
+            self.ts_enum_members(id);
         }
         match kind {
             "const_item" if self.is_rust() => self.member_declaration(id),
@@ -10777,7 +10807,13 @@ impl<'a> Walker<'a> {
                     .is_some_and(|mods| self.subtree_has_word(mods, &["public", "open"]));
                 if public { VIS_PUBLIC } else { VIS_PRIVATE }
             }
-            "JS" | "TS" => if self.export_depth > 0 { VIS_PUBLIC } else { VIS_PRIVATE },
+            // `declare function f(): void` is ambient API: it has no body and
+            // exists for other files to call, so it is exported even without an
+            // `export` keyword (every .d.ts declaration is written this way).
+            "JS" | "TS" => {
+                let ambient = self.line_text(self.line(id)).is_some_and(|text| text.trim_start().starts_with("declare "));
+                if self.export_depth > 0 || ambient { VIS_PUBLIC } else { VIS_PRIVATE }
+            }
             _ => VIS_PRIVATE,
         }
     }
