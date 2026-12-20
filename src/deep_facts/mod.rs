@@ -1803,6 +1803,13 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            "annotated" => {
+                if let Some(target) = self.children(id).into_iter().find(|&child| !self.is_layout(child)) {
+                    if matches!(self.kind(target), "identifier" | "attribute") {
+                        self.declare_member(target, owner, line);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -3794,6 +3801,11 @@ impl<'a> Walker<'a> {
                 }
             }
             "assignment" if self.language.name == "python" && self.frame().container && !self.frame().class.is_empty() => {
+                self.member_declaration(id)
+            }
+            // `name: str` and `name: str = "x"`: a class-body annotation is
+            // a field, the Pydantic and dataclass shape.
+            "annotated" if self.language.name == "python" && self.frame().container && !self.frame().class.is_empty() => {
                 self.member_declaration(id)
             }
             _ => {}

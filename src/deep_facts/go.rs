@@ -3596,6 +3596,45 @@ impl<'a> Walker<'a> {
                     }
                     return;
                 }
+                // Frameworks take their roots as arguments: a dependency, a
+                // view, a relationship target, a column default. The names are
+                // data in the table, the rule is the argument position.
+                match name.rsplit('.').next().unwrap_or("") {
+                    "Depends" => {
+                        if let Some(&arg) = values.first() {
+                            self.reference_expr(arg);
+                        }
+                    }
+                    "path" | "re_path" | "url" => {
+                        if let Some(&arg) = values.get(1) {
+                            if matches!(self.kind(arg), "identifier" | "attribute" | "string") {
+                                self.reference_expr(arg);
+                            }
+                        }
+                    }
+                    "relationship" | "ForeignKey" | "ManyToManyField" | "OneToOneField" => {
+                        if let Some(&arg) = values.first() {
+                            self.reference_expr(arg);
+                        }
+                    }
+                    "Column" | "Field" => {
+                        for &arg in &values {
+                            if self.kind(arg) != "keyword_argument" {
+                                continue;
+                            }
+                            let parts: Vec<u32> =
+                                self.children(arg).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                            let (key, value) = match parts.as_slice() {
+                                [key, value] | [key, _, value] => (*key, *value),
+                                _ => continue,
+                            };
+                            if matches!(self.text_string(key).as_str(), "default" | "onupdate") {
+                                self.reference_expr(value);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if !matches!(name.as_str(), "getattr" | "setattr" | "hasattr" | "delattr") {
                     return;
                 }
@@ -3940,6 +3979,19 @@ impl<'a> Walker<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn reference_expr(&mut self, id: u32) {
+        if let Some(name) = self.quoted_name(id) {
+            let line = self.line(id);
+            self.push_call_once(name, line);
+            return;
+        }
+        let path = self.path_of(id);
+        if !path.is_empty() {
+            let line = self.line(id);
+            self.push_call_once(path, line);
         }
     }
 
