@@ -253,3 +253,12 @@ fn a_string_attribute_is_not_a_reference() {
     let bound = bound_calls(&record);
     assert!(!bound.iter().any(|(path, _, _)| path == "handler"), "a string became a reference: {bound:?}");
 }
+
+#[test]
+fn create_element_references_its_component() {
+    let record = record(
+        "function Foo() { return null; }\nconst a = React.createElement(Foo, null);\n",
+    );
+    let bound = bound_calls(&record);
+    assert!(bound.iter().any(|(path, id, _)| path == "Foo" && id.ends_with(":Foo")), "createElement did not reference Foo: {bound:?}");
+}

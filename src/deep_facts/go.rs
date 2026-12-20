@@ -13140,6 +13140,17 @@ fn dotted_piece(text: &str) -> bool {
                 }
             }
         }
+        // `React.createElement(Foo, props)`: the component is the first
+        // argument, a value rather than a call of its own.
+        if last == "createElement" {
+            if let Some(first) = self
+                .children(args)
+                .into_iter()
+                .find(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ","))
+            {
+                self.jsx_value_references(first);
+            }
+        }
     }
 
     pub(crate) fn call_form(&mut self, id: u32) -> String {
