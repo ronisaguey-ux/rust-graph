@@ -249,23 +249,32 @@ impl<'a> Walker<'a> {
             }
         }
 
-        // A7: printf/echo/builtin calls
+        // A7: printf/echo/builtin calls. Only the command word is a call:
+        // `echo helper` prints the word `helper`, it does not run it, and
+        // reading the first three words as calls made every argument of an
+        // echo a reference. `builtin helper` does run helper, so the wrapped
+        // word is read too.
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             let clean = strip_sh_comment(raw_line);
             let tr = clean.trim();
-            if tr.starts_with("printf ") || tr.starts_with("echo ") || tr.starts_with("builtin ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                for tok in tr.split_whitespace().take(3) {
-                    if !tok.is_empty() && (tok.as_bytes()[0].is_ascii_alphabetic() || tok.as_bytes()[0] == b'_')
-                        && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                    {
-                        add_call(&mut self.facts.symbols, owner, tok, lno);
+            let mut words = tr.split_whitespace();
+            let Some(head) = words.next() else { continue };
+            if !matches!(head, "printf" | "echo" | "builtin") {
+                continue;
+            }
+            let owner = find_owner(&self.facts.symbols, lno);
+            add_call(&mut self.facts.symbols, owner, head, lno);
+            if head == "builtin" {
+                if let Some(next) = words.find(|word| !word.starts_with('-')) {
+                    let next = next.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+                    if !next.is_empty() && next.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                        add_call(&mut self.facts.symbols, owner, next, lno);
                     }
                 }
-                let ids = extract_sh_idents(tr);
-                emit_x_ev(&mut self.facts.symbols, owner, lno, &ids);
             }
+            let ids = extract_sh_idents(tr);
+            emit_x_ev(&mut self.facts.symbols, owner, lno, &ids);
         }
 
         // A8: if/elif/while/until conditions

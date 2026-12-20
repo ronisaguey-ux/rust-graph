@@ -180,3 +180,10 @@ fn a_function_defined_after_use_still_resolves() {
     let json = tree.json();
     assert!(edge(&json, "main.sh:<module>", "main.sh:helper", 1), "a later definition did not resolve");
 }
+
+#[test]
+fn an_argument_is_not_a_command() {
+    let tree = Tree::new("argument", &[("main.sh", "helper() { :; }\necho helper\n")]);
+    let json = tree.json();
+    assert!(!edge(&json, "main.sh:<module>", "main.sh:helper", 2), "echo helper referenced helper");
+}
