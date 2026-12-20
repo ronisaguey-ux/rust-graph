@@ -816,6 +816,17 @@ fn jni_links(jni: &JniRefs, out: &mut Sections) -> io::Result<()> {
     Ok(())
 }
 
+fn reference_edge(out: &mut Section, caller: &str, target: &str, line: u32, strategy: &str) -> io::Result<()> {
+    let mut edge = String::from("{\"caller\":");
+    push_string(&mut edge, caller);
+    edge.push_str(",\"callee\":");
+    push_string(&mut edge, target);
+    edge.push_str(&format!(
+        ",\"line\":{line},\"kind\":\"call\",\"tag\":\"EXTRACTED\",\"strategy\":\"{strategy}\"}}"
+    ));
+    out.row(&edge)
+}
+
 fn resolve_file(
     id: u32,
     facts: &Facts,
@@ -1108,6 +1119,68 @@ fn resolve_file(
                 }
             }
         }
+    }
+    // Framework-declared roots: a class the framework instantiates and a
+    // function it invokes through a name, not through a call edge.
+    let rows = index.rows_in(id);
+    let members: Vec<(&Symbol, Row)> = facts
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind != KIND_MODULE)
+        .zip(rows.iter().copied())
+        .collect();
+    let classes: BTreeMap<&str, Row> = members
+        .iter()
+        .filter(|(symbol, _)| symbol.kind == KIND_CLASS)
+        .map(|(symbol, row)| (symbol.name.as_str(), *row))
+        .collect();
+    // pytest: a test parameter names the fixture function that fills it.
+    let fixtures: BTreeMap<&str, Row> = members
+        .iter()
+        .filter(|(symbol, _)| {
+            symbol.annotations.iter().any(|annotation| annotation == "pytest.fixture" || annotation.ends_with(".fixture"))
+        })
+        .map(|(symbol, row)| (symbol.name.as_str(), *row))
+        .collect();
+    if !fixtures.is_empty() {
+        for (symbol, row) in &members {
+            if !symbol.name.starts_with("test_") && !symbol.annotations.iter().any(|annotation| annotation.contains("test")) {
+                continue;
+            }
+            for param in &symbol.params {
+                if let Some(fixture) = fixtures.get(param.as_str()) {
+                    reference_edge(&mut out.edges, &index.id(row), &index.id(fixture), symbol.line, "fixture")?;
+                }
+            }
+        }
+    }
+    // Django: a class-based view's HTTP methods are invoked by the framework,
+    // and `Model.objects` is the model's manager.
+    for (class, class_row) in &classes {
+        let view = members.iter().find(|(symbol, _)| symbol.name == *class).is_some_and(|(symbol, _)| {
+            symbol.bases.iter().any(|base| {
+                let last = base.rsplit('.').next().unwrap_or(base);
+                last == "View" || last.ends_with("View")
+            })
+        });
+        if view {
+            for (method, method_row) in &members {
+                if method.owner == *class
+                    && matches!(method.name.as_str(), "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "dispatch")
+                {
+                    reference_edge(&mut out.edges, &index.id(class_row), &index.id(method_row), method.line, "framework")?;
+                }
+            }
+        }
+    }
+    for attr in &facts.attrs {
+        if attr.name != "objects" || attr.mode != ATTR_READ {
+            continue;
+        }
+        let (Some(class), Some(caller)) = (classes.get(attr.owner.as_str()), facts.symbols.get(attr.caller as usize)) else {
+            continue;
+        };
+        reference_edge(&mut out.edges, &format!("{path}:{}", caller.key), &index.id(class), attr.line, "manager")?;
     }
     Ok(())
 }
