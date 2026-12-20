@@ -1817,6 +1817,7 @@ impl<'a> Walker<'a> {
             && self.child_of_kind(id, "struct_body").is_none()
             && self.child_of_kind(id, "field_declaration_list").is_none()
             && self.child_of_kind(id, "enumerator_list").is_none()
+            && self.child_of_kind(id, "enum_body").is_none()
         {
             return;
         }

@@ -353,3 +353,66 @@ public:
     assert!(!has_edge(&json, "u.cpp:A.run", "u.cpp:C.run"), "no base, no override: {json}");
 }
 
+
+#[test]
+fn type_positions_reference_project_types() {
+    let source = r#"
+struct MemberType { int x; };
+struct S { MemberType m; };
+
+struct TemplateType { int x; };
+void take(std::vector<TemplateType> items);
+
+struct NewType { int x; };
+void make() {
+    NewType* p = new NewType();
+    (void)p;
+}
+
+struct CastType { int x; };
+void cast_it(void* p) {
+    (void)(CastType*)p;
+}
+
+class BaseType {};
+class DerivedType : public BaseType {};
+
+struct TypedefType { int x; };
+typedef TypedefType Alias;
+
+enum class Color { Red };
+void paint(Color c) {}
+"#;
+    let json = Tree::new("types", &[("t.cpp", source)]).json();
+    for name in ["MemberType", "TemplateType", "NewType", "CastType", "BaseType", "TypedefType", "Color"] {
+        assert!(has_callee(&json, &format!("t.cpp:{name}")), "{name} in a type position: {json}");
+    }
+    assert!(!has_callee(&json, "t.cpp:Alias"), "the typedef alias is declared, not referenced: {json}");
+}
+
+#[test]
+fn a_value_named_like_a_type_is_not_a_type_reference() {
+    let source = r#"
+struct ValueType { int x; };
+void set() {
+    ValueType = 5;
+}
+"#;
+    let json = Tree::new("value", &[("a.cpp", source)]).json();
+    assert!(!has_callee(&json, "a.cpp:ValueType"), "an assignment target is a value: {json}");
+}
+
+#[test]
+fn a_primitive_is_not_a_project_type() {
+    let source = "void prim(int x) {}\n";
+    let json = Tree::new("primitive", &[("p.cpp", source)]).json();
+    assert!(!json.contains(r#""callee":"p.cpp:int""#), "int is not a project type: {json}");
+}
+
+#[test]
+fn a_comment_is_not_a_type_reference() {
+    let source = "struct CommentType {};\n// CommentType x;\n";
+    let json = Tree::new("comment", &[("c.cpp", source)]).json();
+    assert!(!has_callee(&json, "c.cpp:CommentType"), "a comment mentions no type: {json}");
+}
+
