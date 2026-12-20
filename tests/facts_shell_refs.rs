@@ -229,3 +229,96 @@ fn eval_of_a_variable_is_not_guessed() {
     let json = tree.json();
     assert!(!edge(&json, "main.sh:<module>", "main.sh:build", 2), "eval of a variable guessed build");
 }
+
+#[test]
+fn a_source_path_from_dirname_of_the_script_is_static() {
+    let tree = Tree::new(
+        "dirname",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", "source \"$(dirname \"$0\")/lib.sh\"\nbuild\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:build", 2), "dirname $0 target did not resolve");
+}
+
+#[test]
+fn a_source_path_from_bash_source_is_static() {
+    let tree = Tree::new(
+        "bash-source",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", "source \"$(dirname \"${BASH_SOURCE[0]}\")/lib.sh\"\nbuild\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:build", 2), "BASH_SOURCE dirname target did not resolve");
+}
+
+#[test]
+fn a_source_path_from_a_bash_source_suffix_strip_is_static() {
+    let tree = Tree::new(
+        "bash-source-strip",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", "source \"${BASH_SOURCE[0]%/*}/lib.sh\"\nbuild\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:build", 2), "BASH_SOURCE strip target did not resolve");
+}
+
+#[test]
+fn a_source_path_from_one_literal_variable_is_static() {
+    let tree = Tree::new(
+        "script-dir",
+        &[
+            ("scripts/lib.sh", LIB),
+            ("main.sh", "SCRIPT_DIR=scripts\nsource \"$SCRIPT_DIR/lib.sh\"\nbuild\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "scripts/lib.sh:build", 3), "SCRIPT_DIR target did not resolve");
+}
+
+#[test]
+fn a_multiply_assigned_variable_is_not_guessed() {
+    let tree = Tree::new(
+        "multi",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", "SCRIPT_DIR=a\nSCRIPT_DIR=b\nsource \"$SCRIPT_DIR/lib.sh\"\nbuild\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(!json.contains("\"target\":\"lib.sh\""), "a multiply-assigned variable was guessed");
+    assert!(!edge(&json, "main.sh:<module>", "lib.sh:build", 4), "a multiply-assigned variable produced an edge");
+}
+
+#[test]
+fn a_positional_source_argument_is_not_a_reference() {
+    let tree = Tree::new(
+        "positional",
+        &[
+            ("lib.sh", LIB),
+            ("main.sh", "source \"$1\"\nbuild\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(!json.contains("\"target\":\"lib.sh\""), "a positional argument was read as a path");
+    assert!(!edge(&json, "main.sh:<module>", "lib.sh:build", 2), "a positional argument produced an edge");
+}
+
+#[test]
+fn an_exported_function_of_a_sourced_file_resolves() {
+    let tree = Tree::new(
+        "exported",
+        &[
+            ("lib.sh", "helper() { :; }\nexport -f helper\n"),
+            ("main.sh", "source ./lib.sh\nhelper\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:helper", 2), "export -f in the sourced file did not stay importable");
+}

@@ -16,6 +16,9 @@ impl<'a> Walker<'a> {
         // Lines inside a quoted here-doc are literal text, and the closing
         // delimiter of either form is not a command.
         let heredoc_skip = shell_heredoc_lines(&lines);
+        // Variables a source target may name: one literal value each, and
+        // unknown as soon as a second value or a command could set them.
+        let shell_path_vars = shell_path_variables(&lines);
 
         // 1. Add missing shell function symbols (`function foo`, `foo()`, `function foo()`)
         let mut existing_syms: std::collections::HashSet<(String, u32)> = self
@@ -62,69 +65,62 @@ impl<'a> Walker<'a> {
             }
         }
 
-        // 2. Add missing shell `source` / `.` imports
+        // 2. Add shell `source` / `.` imports. The target may be an expression
+        // the file states statically - `$(dirname "$0")/lib.sh`,
+        // `${BASH_SOURCE[0]%/*}/lib.sh`, `$SCRIPT_DIR/lib.sh` with one literal
+        // assignment - or a plain path. A target that depends on a variable
+        // with several values, a command's output or a positional argument is
+        // unknown: no import is written, and none is guessed. The CST writes
+        // its own import for the raw words, so every source line is rebuilt
+        // here from the one target.
+        let source_lines: Vec<u32> = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| ((idx + 1) as u32, *line))
+            .filter(|(number, _)| !heredoc_skip[*number as usize])
+            .filter(|(_, line)| shell_has_source(line))
+            .map(|(number, _)| number)
+            .collect();
+        self.facts.imports.retain(|import| !source_lines.contains(&import.line));
         let mut existing_imps: std::collections::HashSet<(String, String, u8)> = self
             .facts
             .imports
             .iter()
             .map(|im| (im.module.clone(), im.alias.clone(), im.kind))
             .collect();
-        for (idx, raw_line) in lines.iter().enumerate() {
-            let ln32 = (idx + 1) as u32;
-            if heredoc_skip[ln32 as usize] { continue; }
-            let tr = raw_line.trim();
-            if tr.is_empty() || tr.starts_with('#') { continue; }
-            let code = shell_code_mask(tr);
-            for kw in ["source ", "source\t", ". ", ".\t"] {
-                if let Some(pos) = tr.find(kw) {
-                    // A `source` inside a string or a comment is text.
-                    if !code.get(pos).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    if pos > 0 {
-                        let pb = tr.as_bytes()[pos - 1];
-                        if pb.is_ascii_alphanumeric() || pb == b'_' || pb == b'.' || pb == b'/' {
-                            continue;
-                        }
-                    }
-                    let rest = tr[pos + kw.len()..].trim_start();
-                    let raw_tok = rest.split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '&' || c == '|' || c == ')').next().unwrap_or("");
-                    let clean = raw_tok.trim_matches(|c| c == '"' || c == '\'');
-                    if !clean.is_empty() {
-                        // `./lib.sh` is `lib.sh`, not `..lib.sh`: the leading
-                        // dot of a relative path is not a path segment.
-                        let rel = clean.strip_prefix("./").unwrap_or(clean);
-                        let norm_dot = rel.replace('/', ".").replace("${", "").replace('}', "").replace('$', "");
-                        // An absolute path normalises to a leading dot
-                        // (`/usr/...` -> `.usr...`), and the one-pass lexer
-                        // keeps it; trimming it wrote a module the lexer never
-                        // has (chruby.plugin.zsh).
-                        let norm_dot = if norm_dot.starts_with('.') {
-                            norm_dot.trim_end_matches('.').to_string()
-                        } else {
-                            norm_dot.trim_matches('.').to_string()
-                        };
-                        let base = clean.rsplit('/').next().unwrap_or(clean).to_string();
-                        for mod_cand in [clean.to_string(), base.clone(), norm_dot.clone()] {
-                            if mod_cand.is_empty() { continue; }
-                            let al1 = mod_cand.rsplit('.').next().unwrap_or(&mod_cand).to_string();
-                            let al2 = mod_cand.rsplit('/').next().unwrap_or(&mod_cand).to_string();
-                            for al in [al1, al2] {
-                                if al.is_empty() { continue; }
-                                for k in [IMPORT_MODULE, IMPORT_STAR] {
-                                    if existing_imps.insert((mod_cand.clone(), al.clone(), k)) {
-                                        self.facts.imports.push(Import {
-                                            kind: k, module: mod_cand.clone(), name: String::new(), alias: al.clone(), line: ln32,
-                                        });
-                                    }
-                                }
-                            }
+        for &ln32 in &source_lines {
+            let raw_line = lines[ln32 as usize - 1];
+            let Some(clean) = shell_source_target(raw_line, &shell_path_vars) else { continue };
+            // `./lib.sh` is `lib.sh`, not `..lib.sh`: the leading
+            // dot of a relative path is not a path segment.
+            let rel = clean.strip_prefix("./").unwrap_or(&clean);
+            let norm_dot = rel.replace('/', ".").replace("${", "").replace('}', "").replace('$', "");
+            // An absolute path normalises to a leading dot
+            // (`/usr/...` -> `.usr...`), and the one-pass lexer
+            // keeps it; trimming it wrote a module the lexer never
+            // has (chruby.plugin.zsh).
+            let norm_dot = if norm_dot.starts_with('.') {
+                norm_dot.trim_end_matches('.').to_string()
+            } else {
+                norm_dot.trim_matches('.').to_string()
+            };
+            let base = clean.rsplit('/').next().unwrap_or(&clean).to_string();
+            for mod_cand in [clean.clone(), base.clone(), norm_dot.clone()] {
+                if mod_cand.is_empty() { continue; }
+                let al1 = mod_cand.rsplit('.').next().unwrap_or(&mod_cand).to_string();
+                let al2 = mod_cand.rsplit('/').next().unwrap_or(&mod_cand).to_string();
+                for al in [al1, al2] {
+                    if al.is_empty() { continue; }
+                    for k in [IMPORT_MODULE, IMPORT_STAR] {
+                        if existing_imps.insert((mod_cand.clone(), al.clone(), k)) {
+                            self.facts.imports.push(Import {
+                                kind: k, module: mod_cand.clone(), name: String::new(), alias: al.clone(), line: ln32,
+                            });
                         }
                     }
                 }
             }
         }
-
         // 3. Add missing shell calls (command words, `ident(`, `$(cmd ...)`, `` `cmd` ``) attributed to module 0 + enclosing symbols
         let n_syms = self.facts.symbols.len();
         let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self
@@ -1083,6 +1079,31 @@ fn shell_tokens(line: &str) -> Vec<String> {
             i += 1;
             continue;
         }
+        if b == 0x24 && bytes.get(i + 1) == Some(&b'{') {
+            // `${BASH_SOURCE[0]%/*}` is one word: the braces of a parameter
+            // expansion are not block separators.
+            let mut depth = 0i32;
+            let mut j = i;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            cur.push('}');
+                            j += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                cur.push(bytes[j] as char);
+                j += 1;
+            }
+            has = true;
+            i = j;
+            continue;
+        }
         match b {
             b'\'' | b'"' => {
                 quote = b;
@@ -1314,6 +1335,127 @@ fn shell_substitution_words(line: &str) -> Vec<String> {
             }
         }
         i += 1;
+    }
+    out
+}
+
+/// Whether a line writes a `source` / `.` statement in code position.
+fn shell_has_source(line: &str) -> bool {
+    let code = shell_code_mask(line);
+    ["source ", "source\t", ". ", ".\t"].iter().any(|keyword| {
+        line.find(keyword).is_some_and(|pos| {
+            code.get(pos).copied().unwrap_or(false)
+                && (pos == 0 || {
+                    let before = line.as_bytes()[pos - 1];
+                    !(before.is_ascii_alphanumeric() || matches!(before, b'_' | b'.' | b'/'))
+                })
+        })
+    })
+}
+
+/// Variables that may appear in a `source` target, each with the one literal
+/// value the file gives it. A second value, a command, a loop binder or an
+/// expansion makes it `None`: the path is not known.
+fn shell_path_variables(lines: &[&str]) -> std::collections::HashMap<String, Option<String>> {
+    let mut vars: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+    for line in lines {
+        for token in shell_tokens(line) {
+            if !shell_is_assignment(&token) {
+                continue;
+            }
+            let Some(eq) = token.find('=') else { continue };
+            let name = &token[..eq];
+            let value = &token[eq + 1..];
+            let literal = !value.is_empty() && !value.contains('$') && !value.contains('`') && !value.contains('(');
+            let slot = vars.entry(name.to_string()).or_insert_with(|| literal.then(|| value.to_string()));
+            if slot.as_deref() != literal.then_some(value) {
+                *slot = None;
+            }
+        }
+        // `for dir in a b` assigns twice, whatever the body does.
+        if let Some(rest) = line.trim_start().strip_prefix("for ") {
+            if let Some(name) = rest.split_whitespace().next() {
+                if name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+                    vars.insert(name.to_string(), None);
+                }
+            }
+        }
+    }
+    vars
+}
+
+/// The file a `source` / `.` statement names, when the line states it
+/// statically. Script-directory idioms (`$(dirname "$0")`,
+/// `${BASH_SOURCE[0]%/*}`, `${0%/*}`) are the sourcing file's own directory,
+/// written `.`; a variable is its one literal value. A command, a positional
+/// argument or a multiply-assigned variable leaves `None`.
+fn shell_source_target(line: &str, vars: &std::collections::HashMap<String, Option<String>>) -> Option<String> {
+    let toks = shell_tokens(line);
+    let at = toks.iter().position(|token| token == "source" || token == ".")?;
+    let arg = toks.get(at + 1)?;
+    if arg.is_empty() {
+        return None;
+    }
+    let mut text = shell_dirname_to_dot(arg);
+    text = shell_param_dir_to_dot(&text);
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x24 {
+            let (name, next) = shell_dollar_name(bytes, i);
+            let Some(name) = name else { return None };
+            match vars.get(&name) {
+                Some(Some(value)) => out.push_str(value),
+                _ => return None,
+            }
+            i = next;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    if out.contains('$') || out.contains('`') || out.contains('(') || out.contains(')') {
+        return None;
+    }
+    if out.is_empty() || out.split_whitespace().count() != 1 {
+        return None;
+    }
+    Some(out)
+}
+
+/// `$(dirname <script>)` is the script's directory: replace it with `.`.
+fn shell_dirname_to_dot(text: &str) -> String {
+    let mut out = text.to_string();
+    while let Some(start) = out.find("$(dirname ") {
+        let Some(close) = out[start + "$(dirname ".len()..].find(')') else { break };
+        let end = start + "$(dirname ".len() + close;
+        let inner = out[start + "$(dirname ".len()..end].trim().trim_matches(|c: char| c == '"' || c as u32 == 39 || c as u32 == 92);
+        if matches!(inner, "$0" | "${BASH_SOURCE[0]}" | "${BASH_SOURCE}" | "$BASH_SOURCE") {
+            out = format!("{}.{}", &out[..start], &out[end + 1..]);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// `${<script>%/*}` is the script's directory without its last segment:
+/// replace it with `.`.
+fn shell_param_dir_to_dot(text: &str) -> String {
+    let mut out = text.to_string();
+    while let Some(start) = out.find("${") {
+        let Some(close) = out[start + 2..].find('}') else { break };
+        let end = start + 2 + close;
+        let inner = &out[start + 2..end];
+        let script = inner
+            .strip_suffix("%/*")
+            .is_some_and(|head| matches!(head, "0" | "BASH_SOURCE[0]" | "BASH_SOURCE" | "$0"));
+        if script {
+            out = format!("{}.{}", &out[..start], &out[end + 1..]);
+        } else {
+            break;
+        }
     }
     out
 }
