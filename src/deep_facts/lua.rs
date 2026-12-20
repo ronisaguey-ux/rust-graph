@@ -3744,3 +3744,21 @@ fn lua_call_args(code: &str, k: usize) -> String {
     }
     format!("[{}]", vals.join(","))
 }
+
+impl<'a> Walker<'a> {
+    pub(crate) fn lua_collect_expr_lines(&self, id: u32, base_line: u32, out: &mut Vec<u32>) {
+        let k = self.kind(id);
+        if matches!(k, "function_definition" | "table_constructor" | "block" | "string") {
+            return;
+        }
+        let ln = self.line(id);
+        if ln > base_line {
+            out.push(ln);
+        }
+        for ch in self.children(id) {
+            if !self.is_layout(ch) {
+                self.lua_collect_expr_lines(ch, base_line, out);
+            }
+        }
+    }
+}

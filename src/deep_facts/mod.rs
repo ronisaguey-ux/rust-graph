@@ -1623,21 +1623,6 @@ impl<'a> Walker<'a> {
     /// records is the value the expression produces: `A()`, `new Foo()`,
     /// `a.b()`. `f()()` records only `f`, and that value is what gets called,
     /// not what the expression produces.
-    fn lua_collect_expr_lines(&self, id: u32, base_line: u32, out: &mut Vec<u32>) {
-        let k = self.kind(id);
-        if matches!(k, "function_definition" | "table_constructor" | "block" | "string") {
-            return;
-        }
-        let ln = self.line(id);
-        if ln > base_line {
-            out.push(ln);
-        }
-        for ch in self.children(id) {
-            if !self.is_layout(ch) {
-                self.lua_collect_expr_lines(ch, base_line, out);
-            }
-        }
-    }
 
     pub(crate) fn named_call(&self, id: u32) -> bool {
         if !matches!(
