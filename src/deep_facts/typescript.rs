@@ -61,6 +61,7 @@ impl<'a> Walker<'a> {
                     calls: Vec::new(),
                     events: String::new(),
                     visibility: 0,
+                    annotations: Vec::new(),
                 });
                 // Emit top-level assign events for immediate class field initializers inside this anonymous class
                 for cur in (idx + 1)..(idx + 15).min(n_lines) {
@@ -189,6 +190,7 @@ impl<'a> Walker<'a> {
                             calls: sym_calls,
                             events: sym_evs.join(","),
                             visibility: 0,
+                            annotations: Vec::new(),
                         });
                     }
                 }
