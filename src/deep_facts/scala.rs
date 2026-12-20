@@ -1150,6 +1150,7 @@ impl<'a> Walker<'a> {
                         calls: Vec::new(),
                         events: String::new(),
                         visibility: 0,
+                        annotations: Vec::new(),
                         ..Symbol::default()
                     });
                 }
@@ -2459,7 +2460,7 @@ impl<'a> Walker<'a> {
                     if !nm.is_empty() && !self.facts.symbols.iter().any(|s| s.name == nm && s.kind == 1 && s.line == lno) {
                         self.facts.symbols.push(Symbol {
                             key: format!("r2_{lno}_{nm}"), name: nm, owner: String::new(), kind: 1, line: lno, end_line: lno,
-                            params: Vec::new(), bases: Vec::new(), calls: Vec::new(), events: String::new(), visibility: 0,
+                            params: Vec::new(), bases: Vec::new(), calls: Vec::new(), events: String::new(), visibility: 0, annotations: Vec::new(),
                         });
                     }
                 }
