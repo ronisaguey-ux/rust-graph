@@ -459,7 +459,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         let mut path = root;
         for part in base.iter().chain(rest.iter()) {
-            path.push('/');
+            // A flat layout (`main.rs` beside `a.rs`) has no root directory:
+            // a leading slash would ask for `/a.rs` and the module never bind.
+            if !path.is_empty() {
+                path.push('/');
+            }
             path.push_str(part);
         }
         self.exact(&path, from).or_else(|| self.exact(&format!("{path}/lib"), from))
