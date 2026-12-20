@@ -10282,8 +10282,18 @@ impl<'a> Walker<'a> {
             .filter(|&child| {
                 matches!(
                     self.kind(child),
-                    "argument_list" | "class_heritage" | "implements_clause" | "superclass" | "super_interfaces"
+                    "argument_list"
+                        | "class_heritage"
+                        | "implements_clause"
+                        | "superclass"
+                        | "super_interfaces"
                         | "extends_interfaces"
+                        // Swift and the languages that spell heritage as a colon
+                        // clause: class C: Base, Proto / struct S: P.
+                        | "inheritance_clause"
+                        | "inheritance"
+                        | "inheritance_specifier"
+                        | "mixin_heritage"
                 )
             })
             .collect();

@@ -576,6 +576,37 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         None
     }
 
+    /// The member a declaration overrides or witnesses: the same name on a
+    /// superclass, mixin or implemented protocol, searched exactly like a call
+    /// on the base type. The declaration itself is skipped, or every method
+    /// would witness itself.
+    pub(crate) fn overridden(&mut self, file: u32, class: &str, name: &str) -> Option<Row> {
+        self.overridden_at(file, class, name, 0)
+    }
+
+    fn overridden_at(&mut self, file: u32, class: &str, name: &str, depth: usize) -> Option<Row> {
+        if depth >= MAX_FOLLOW {
+            return None;
+        }
+        for base in self.source.bases_of(file, class) {
+            if self.index.class_in(file, hash(&base)) {
+                if let Some(row) = self.method(file, &base, name, depth + 1) {
+                    return Some(row);
+                }
+                continue;
+            }
+            let imports = self.source.imports_of(file);
+            for import in imports.iter().filter(|import| import.alias == base) {
+                if let Some((owner_file, class_name)) = self.class_through(import, file) {
+                    if let Some(row) = self.method(owner_file, &class_name, name, depth + 1) {
+                        return Some(row);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn class_through(&mut self, import: &Import, from: u32) -> Option<(u32, String)> {
         let target = self.module_file(&import.module, from)?;
         let name = if import.name.is_empty() { import.alias.clone() } else { import.name.clone() };
