@@ -790,6 +790,9 @@ struct Walker<'a> {
     /// Depth inside an `export`/`export default` statement: a declaration
     /// entered while it is non-zero is the module's exported API.
     export_depth: usize,
+    /// Decorators read before the declaration they decorate (Python writes
+    /// them as siblings), waiting for that declaration to open.
+    pending_annotations: Vec<String>,
     /// Depth inside `(...)` or `[...]` while forming expressions; the lexer
     /// does not split a multiline binary expression at a newline inside
     /// delimiters.
@@ -1183,6 +1186,7 @@ impl<'a> Walker<'a> {
             call_texts: std::collections::HashMap::new(),
             in_kotlin_expr_body: false,
             export_depth: 0,
+            pending_annotations: Vec::new(),
             delim_depth: 0,
             go_literal_frames: std::collections::HashMap::new(),
             keys: std::collections::HashSet::new(),
@@ -9296,7 +9300,21 @@ impl<'a> Walker<'a> {
             // reader does model the line, so only the JS family skips it.
             "decorator" => {
                 if !self.is_js() {
+                    // The decorator's own call is the most faithful name:
+                    // `@app.route("/x")` records `app.route`, while a bare
+                    // `@cache` records only the name event.
+                    let symbol = self.frame().symbol;
+                    let before = self.facts.symbols[symbol].calls.len();
                     self.expression_statement(id);
+                    let path = self.facts.symbols[symbol]
+                        .calls
+                        .get(before)
+                        .map(|call| call.path.clone())
+                        .filter(|path| !path.is_empty())
+                        .or_else(|| self.annotation_path(id));
+                    if let Some(path) = path.filter(|path| !self.pending_annotations.contains(path)) {
+                        self.pending_annotations.push(path);
+                    }
                 }
             }
             // `raise E(x) from c(y)`, `assert a(v), b(v)`, `del xs[k(v)]`:
@@ -10113,9 +10131,11 @@ impl<'a> Walker<'a> {
             }
             let bases = self.bases(id);
             let visibility = self.visibility(id, &name, "");
+            let annotations = self.take_annotations(id);
             let index = self.add_symbol(name.clone(), String::new(), KIND_CLASS, line, Vec::new());
             self.facts.symbols[index].bases = bases;
             self.facts.symbols[index].visibility = visibility;
+            self.facts.symbols[index].annotations = annotations;
             // A class body writes onto the enclosing symbol; only its methods
             // take the class name as an owner.
             let symbol = self.frame().symbol;
@@ -10197,8 +10217,10 @@ impl<'a> Walker<'a> {
             params.remove(0);
         }
         let visibility = self.visibility(id, &name, &owner);
+        let annotations = self.take_annotations(id);
         let index = self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, params);
         self.facts.symbols[index].visibility = visibility;
+        self.facts.symbols[index].annotations = annotations;
         self.stack.push(Frame { node: id, symbol: index, class: owner, receiver, container: false, defines: Some(index) });
         // A binding whose body is a lambda (`x = lambda k: f(k)`) is a
         // definition the grammar writes as one node: nothing else in the walk
@@ -10383,6 +10405,54 @@ impl<'a> Walker<'a> {
             "JS" | "TS" => if self.export_depth > 0 { VIS_PUBLIC } else { VIS_PRIVATE },
             _ => VIS_PRIVATE,
         }
+    }
+
+    /// The name a decorator/annotation/attribute node applies, without its
+    /// arguments: `@app.route("/x")` is `app.route`.
+    fn annotation_path(&self, id: u32) -> Option<String> {
+        for child in self.children(id) {
+            if self.is_layout(child) || self.kind(child) == "@" {
+                continue;
+            }
+            let path = self.path_of(child);
+            return (!path.is_empty()).then_some(path);
+        }
+        None
+    }
+
+    /// Annotations written on the declaration itself (Java/Kotlin modifiers,
+    /// JS decorators, Swift attributes) plus the decorators pending from
+    /// before it (Python writes those as siblings).
+    fn take_annotations(&mut self, id: u32) -> Vec<String> {
+        let mut out = std::mem::take(&mut self.pending_annotations);
+        for child in self.children(id) {
+            match self.kind(child) {
+                "annotation" | "marker_annotation" | "annotation_item" | "decorator" | "attribute" => {
+                    if let Some(path) = self.annotation_path(child) {
+                        if !out.contains(&path) {
+                            out.push(path);
+                        }
+                    }
+                }
+                "modifiers" | "modifier" | "declaration_modifiers" | "attribute_list" | "attributes"
+                | "annotation_list" => {
+                    for inner in self.children(child) {
+                        if matches!(
+                            self.kind(inner),
+                            "annotation" | "marker_annotation" | "annotation_item" | "decorator" | "attribute"
+                        ) {
+                            if let Some(path) = self.annotation_path(inner) {
+                                if !out.contains(&path) {
+                                    out.push(path);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     fn subtree_has_word(&self, id: u32, words: &[&str]) -> bool {
