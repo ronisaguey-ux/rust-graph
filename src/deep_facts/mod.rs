@@ -10339,69 +10339,135 @@ impl<'a> Walker<'a> {
     // -- definitions --------------------------------------------------------
 
 
+
     /// `<Foo />`, `<Foo.Bar />` and `<Foo onClick={handler} />`: the element
-    /// name is a reference to the component, and a bare name in an attribute
-    /// expression is a reference to what it passes. The walk records calls
-    /// alone, so a component or a handler used as a value had no fact at all.
-    /// Lowercase names are HTML tags, not components. The closing tag names the
-    /// same component and is not counted twice.
+    /// name is a reference to the component, and a value in an attribute or a
+    /// child expression is a reference to what it passes. The walk records
+    /// calls alone, so a component or a handler used as a value had no fact at
+    /// all. Lowercase names are HTML tags, not components. The closing tag
+    /// names the same component and is not counted twice.
     pub(crate) fn jsx_references(&mut self, id: u32) {
         let mut opening = false;
         let mut named = false;
         for child in self.children(id) {
             let kind = self.kind(child);
-            if kind == "jsx_tag_open" {
-                opening = true;
-                continue;
-            }
-            if !opening {
-                continue;
-            }
-            if matches!(kind, "jsx_tag_end" | "jsx_self_closing") {
-                break;
-            }
-            if !named && matches!(kind, "jsx_element_name" | "jsx_identifier" | "nested_identifier" | "jsx_namespace_name") {
-                named = true;
-                let text = self.text_string(child);
-                let head = text.split(['.', ':']).next().unwrap_or("");
-                if head.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) && !text.contains(':') {
-                    self.push_call(text, self.line(child));
+            match kind {
+                "jsx_tag_open" => {
+                    opening = true;
+                    continue;
                 }
-                continue;
+                "jsx_self_closing" => break,
+                "jsx_tag_end" => {
+                    opening = false;
+                    continue;
+                }
+                _ => {}
             }
-            if matches!(kind, "jsx_attribute" | "jsx_spread_attribute") {
-                self.jsx_attribute_references(child);
+            if opening {
+                if !named
+                    && matches!(kind, "jsx_element_name" | "jsx_identifier" | "nested_identifier" | "jsx_namespace_name")
+                {
+                    named = true;
+                    let text = self.text_string(child);
+                    let head = text.split(['.', ':']).next().unwrap_or("");
+                    if head.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) && !text.contains(':') {
+                        self.push_call(text, self.line(child));
+                    }
+                    continue;
+                }
+                if matches!(kind, "jsx_attribute" | "jsx_spread_attribute") {
+                    self.jsx_attribute_references(child);
+                }
+            } else if kind == "jsx_expression" {
+                self.jsx_expression_references(child);
             }
         }
     }
 
-    /// The bare names an attribute expression holds: `{handler}` references
-    /// `handler`, `{theme.colors}` references `theme.colors`. A call is
-    /// already a fact of its own and is left to the expression walk.
+    /// The values an attribute holds: `{handler}`, `{...props}`,
+    /// `{x as T}` (x is a value, T a type) and `{...{ onClick: handler }}`.
     fn jsx_attribute_references(&mut self, id: u32) {
-        let mut expressions: Vec<u32> = Vec::new();
         for child in self.children(id) {
             match self.kind(child) {
-                "jsx_expression" => expressions.push(child),
-                "jsx_attribute_value" => expressions.extend(
-                    self.children(child).into_iter().filter(|&inner| self.kind(inner) == "jsx_expression"),
-                ),
-                _ => {}
+                "jsx_expression" => self.jsx_expression_references(child),
+                "jsx_attribute_value" => {
+                    for inner in self.children(child) {
+                        if self.kind(inner) == "jsx_expression" {
+                            self.jsx_expression_references(inner);
+                        }
+                    }
+                }
+                "jsx_expr_open" | "jsx_expr_close" | "=" | "..." => {}
+                _ => self.jsx_value_references(child),
             }
         }
-        for expression in expressions {
-            for child in self.children(expression) {
-                if matches!(
-                    self.kind(child),
-                    "identifier" | "member_expression" | "nested_identifier" | "property_identifier"
-                ) {
-                    let path = self.path_of(child);
-                    if !path.is_empty() && !path.starts_with('.') {
-                        let line = self.line(child);
-                        self.push_call(path, line);
+    }
+
+    /// A `{…}` written as an attribute value or between tags.
+    fn jsx_expression_references(&mut self, id: u32) {
+        for child in self.children(id) {
+            if matches!(self.kind(child), "jsx_expr_open" | "jsx_expr_close") {
+                continue;
+            }
+            self.jsx_value_references(child);
+        }
+    }
+
+    /// The names an expression reads as values. Type positions (`x as T`) and
+    /// binding positions (object keys, function parameters) are not reads:
+    /// only the names a program evaluates are recorded.
+    fn jsx_value_references(&mut self, id: u32) {
+        let kind = self.kind(id);
+        if matches!(kind, "identifier" | "member_expression" | "nested_identifier" | "property_identifier") {
+            let path = self.path_of(id);
+            if !path.is_empty() && !path.starts_with('.') {
+                let line = self.line(id);
+                self.push_call(path, line);
+            }
+            return;
+        }
+        match kind {
+            // `x as T`: the left side is the value, the right side a type.
+            "as_expression" | "satisfies_expression" => {
+                let children = self.children(id);
+                if let Some(at) = children.iter().position(|&child| matches!(self.kind(child), "as" | "satisfies")) {
+                    for &child in &children[..at] {
+                        self.jsx_value_references(child);
                     }
                 }
             }
+            // An object literal in a spread: its keys are names, its values
+            // are reads.
+            "object" => {
+                for child in self.children(id) {
+                    if self.kind(child) != "pair" {
+                        continue;
+                    }
+                    let pair = self.children(child);
+                    if let Some(at) = pair.iter().position(|&part| self.kind(part) == ":") {
+                        for &value in &pair[at + 1..] {
+                            self.jsx_value_references(value);
+                        }
+                    }
+                }
+            }
+            // `cond && <Bar />`, `(a || b)`, `a ? b : c`: the operands are
+            // values. A nested JSX element is visited by its own arm.
+            "binary_expression" | "parenthesized_expression" | "ternary_expression" | "sequence_expression" => {
+                for child in self.children(id) {
+                    if !self.is_layout(child) {
+                        self.jsx_value_references(child);
+                    }
+                }
+            }
+            "array" => {
+                for child in self.children(id) {
+                    if !self.is_layout(child) && !matches!(self.kind(child), "[" | "]" | ",") {
+                        self.jsx_value_references(child);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

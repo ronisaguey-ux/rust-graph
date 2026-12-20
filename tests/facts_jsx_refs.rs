@@ -34,9 +34,13 @@ mod deep_facts;
 
 use deep_integration::Lang;
 
+fn record_with(source: &str, lang: Lang) -> facts::Facts {
+    let cst = deep_integration::parse_file(source.as_bytes(), lang).expect("a JavaScript tree");
+    deep_facts::extract(source.as_bytes(), &cst, lang)
+}
+
 fn record(source: &str) -> facts::Facts {
-    let cst = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("a JavaScript tree");
-    deep_facts::extract(source.as_bytes(), &cst, Lang::JavaScript)
+    record_with(source, Lang::JavaScript)
 }
 
 struct NoImports;
@@ -138,6 +142,66 @@ fn a_wrapper_component_references_what_it_wraps() {
         assert!(
             bound.iter().any(|(path, id, _)| path == name && id.ends_with(&format!(":{name}"))),
             "the wrapped {name} did not bind: {bound:?}"
+        );
+    }
+}
+
+#[test]
+fn a_generic_jsx_argument_is_a_type_not_a_reference() {
+    let record = record_with(
+        "function Foo() { return null; }\nfunction Bar() { return null; }\nconst a = <Foo<Bar> />;\n",
+        Lang::Tsx,
+    );
+    let bound = bound_calls(&record);
+    assert!(bound.iter().any(|(path, id, _)| path == "Foo" && id.ends_with(":Foo")), "Foo did not bind: {bound:?}");
+    assert!(!bound.iter().any(|(path, _, _)| path == "Bar"), "a type argument became a reference: {bound:?}");
+}
+
+#[test]
+fn a_type_assertion_references_only_its_value() {
+    let record = record_with(
+        "function x() { return 1; }\nfunction T() { return 1; }\nfunction Foo(props) { return null; }\nconst a = <Foo value={x as T} />;\n",
+        Lang::Tsx,
+    );
+    let bound = bound_calls(&record);
+    assert!(bound.iter().any(|(path, id, _)| path == "x" && id.ends_with(":x")), "the value x did not bind: {bound:?}");
+    assert!(!bound.iter().any(|(path, _, _)| path == "T"), "the asserted type became a reference: {bound:?}");
+}
+
+#[test]
+fn spread_props_and_spread_object_values_are_referenced() {
+    let props = record(
+        "function props() { return {}; }\nfunction Foo(p) { return null; }\nconst a = <Foo {...props} />;\n",
+    );
+    let bound = bound_calls(&props);
+    assert!(bound.iter().any(|(path, id, _)| path == "props" && id.ends_with(":props")), "props did not bind: {bound:?}");
+
+    let object = record(
+        "function handler() { return 1; }\nfunction Foo(p) { return null; }\nconst a = <Foo {...{ onClick: handler }} />;\n",
+    );
+    let bound = bound_calls(&object);
+    assert!(
+        bound.iter().any(|(path, id, _)| path == "handler" && id.ends_with(":handler")),
+        "the spread object's value did not bind: {bound:?}"
+    );
+}
+
+#[test]
+fn jsx_children_reference_their_values() {
+    let simple = record(
+        "function bar() { return null; }\nfunction Foo(p) { return null; }\nconst a = <Foo>{bar}</Foo>;\n",
+    );
+    let bound = bound_calls(&simple);
+    assert!(bound.iter().any(|(path, id, _)| path == "bar" && id.ends_with(":bar")), "the child bar did not bind: {bound:?}");
+
+    let conditional = record(
+        "function cond() { return true; }\nfunction Bar() { return null; }\nfunction Foo(p) { return null; }\nconst a = <Foo>{cond && <Bar />}</Foo>;\n",
+    );
+    let bound = bound_calls(&conditional);
+    for name in ["cond", "Bar"] {
+        assert!(
+            bound.iter().any(|(path, id, _)| path == name && id.ends_with(&format!(":{name}"))),
+            "the child {name} did not bind: {bound:?}"
         );
     }
 }
