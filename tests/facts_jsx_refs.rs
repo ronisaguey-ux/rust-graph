@@ -205,3 +205,36 @@ fn jsx_children_reference_their_values() {
         );
     }
 }
+
+#[test]
+fn a_closing_tag_and_a_namespaced_member_reference() {
+    let element_record = record(
+        "function Foo() { return null; }\nconst a = <Foo><span /></Foo>;\n",
+    );
+    let bound = bound_calls(&element_record);
+    assert!(bound.iter().any(|(path, id, _)| path == "Foo" && id.ends_with(":Foo")), "the element did not bind: {bound:?}");
+
+}
+
+#[test]
+fn a_member_element_references_its_head_too() {
+    let record = record(
+        "function Foo() { return null; }\nFoo.bar = function () { return 1; };\nconst a = <Foo.bar />;\n",
+    );
+    let bound = bound_calls(&record);
+    for path in ["Foo", "Foo.bar"] {
+        assert!(
+            bound.iter().any(|(called, _, _)| called == path),
+            "{path} did not bind: {bound:?}"
+        );
+    }
+}
+
+#[test]
+fn a_string_attribute_is_not_a_reference() {
+    let record = record(
+        "function handler() { return 1; }\nfunction Foo(props) { return null; }\nconst a = <Foo title=\"handler\" />;\nconst b = <Foo>{\"handler\"}</Foo>;\n",
+    );
+    let bound = bound_calls(&record);
+    assert!(!bound.iter().any(|(path, _, _)| path == "handler"), "a string became a reference: {bound:?}");
+}

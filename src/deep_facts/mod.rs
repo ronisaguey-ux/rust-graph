@@ -10433,8 +10433,21 @@ impl<'a> Walker<'a> {
                     named = true;
                     let text = self.text_string(child);
                     let head = text.split(['.', ':']).next().unwrap_or("");
-                    if head.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) && !text.contains(':') {
-                        self.push_call(text, self.line(child));
+                    // A single lowercase name is an HTML tag; a dotted name is
+                    // a member expression (`<ns.Foo />`, `<Foo.bar />`).
+                    let dotted = text.contains('.');
+                    if !text.contains(':') && (dotted || head.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())) {
+                        let line = self.line(child);
+                        // `<Foo.bar />`: the member is the element, and an
+                        // uppercase head is the component it belongs to, so
+                        // both are references. A lowercase head is a namespace
+                        // (`<ns.Foo />`) and names no component by itself.
+                        if let Some((owner, _)) = text.split_once('.') {
+                            if owner.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+                                self.push_call(owner.to_string(), line);
+                            }
+                        }
+                        self.push_call(text, line);
                     }
                     continue;
                 }
