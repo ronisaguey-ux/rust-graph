@@ -1249,7 +1249,9 @@ impl<'a> Walker<'a> {
                             while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
                                 look += 1;
                             }
-                            if bytes.get(look) == Some(&b':') && bytes.get(look + 1) != Some(&b':') {
+                            let declares = (bytes.get(look) == Some(&b':') && bytes.get(look + 1) != Some(&b':'))
+                                || bytes.get(look) == Some(&b'(');
+                            if declares {
                                 if let Some(owner) = stack.last().and_then(|frame| frame.owner.clone()) {
                                     if !is_js_word(word) {
                                         pending.push((ln, owner, word.to_string()));
@@ -1266,7 +1268,18 @@ impl<'a> Walker<'a> {
         }
         for (line, owner, name) in pending {
             let key = format!("{owner}.{name}");
-            if self.facts.symbols.iter().any(|symbol| symbol.line == line && (symbol.name == name || symbol.key == key)) {
+            if self.facts.symbols.iter().any(|symbol| symbol.key == key) {
+                continue;
+            }
+            // A method the walk already opened on this line takes the owner
+            // the literal gives it: `const ns = { Foo() {} }` is `ns.Foo`.
+            if let Some(symbol) = self
+                .facts
+                .symbols
+                .iter_mut()
+                .find(|symbol| symbol.line == line && symbol.name == name && symbol.owner.is_empty())
+            {
+                symbol.owner = owner;
                 continue;
             }
             self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());

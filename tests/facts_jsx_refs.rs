@@ -213,7 +213,22 @@ fn a_closing_tag_and_a_namespaced_member_reference() {
     );
     let bound = bound_calls(&element_record);
     assert!(bound.iter().any(|(path, id, _)| path == "Foo" && id.ends_with(":Foo")), "the element did not bind: {bound:?}");
+}
 
+#[test]
+fn a_namespace_member_reference_binds() {
+    let namespace_record = record(
+        "const ns = { Foo() { return null; } };\nconst a = <ns.Foo />;\n",
+    );
+    assert!(
+        namespace_record.symbols.iter().any(|symbol| symbol.name == "Foo" && symbol.owner == "ns"),
+        "the member kept no namespace owner"
+    );
+    let bound = bound_calls(&namespace_record);
+    assert!(
+        bound.iter().any(|(path, id, strategy)| path == "ns.Foo" && id.ends_with(":Foo") && *strategy == "member"),
+        "the namespace member did not bind: {bound:?}"
+    );
 }
 
 #[test]
