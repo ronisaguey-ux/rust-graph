@@ -224,7 +224,19 @@ impl ImportSource for PackReader {
                 self.classes.get_or(file, || rows)
             }
         };
-        rows.iter().find(|row| row.0 == class).map_or_else(Vec::new, |row| row.1.clone())
+        // A type and its impls are several rows of one name (`struct X;` and
+        // `impl Trait for X`): every row's bases belong to the class, or the
+        // impl's trait was hidden behind the struct's empty base list and the
+        // witness method had no inherit edge to the trait declaration.
+        let mut bases = Vec::new();
+        for row in rows.iter().filter(|row| row.0 == class) {
+            for base in &row.1 {
+                if !bases.contains(base) {
+                    bases.push(base.clone());
+                }
+            }
+        }
+        bases
     }
 }
 
