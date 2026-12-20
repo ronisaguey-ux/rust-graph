@@ -2472,10 +2472,16 @@ impl<'a> Walker<'a> {
             let mut parts = vec![self.cs_member_value(value_node)];
             for &(later_name, later_value) in &members[1..] {
                 let later = self.text_string(later_name);
+                // A member name is source text, not a name the grammar vouched
+                // for: it goes through the JSON string writer like any other.
+                let mut name = String::from("[\"n\",");
+                push_string(&mut name, &later);
+                name.push(']');
                 if self.kind(later_value).ends_with("integer_literal") {
-                    parts.push(format!("[\"n\",\"{later}\"]"));
+                    parts.push(name);
                 } else {
-                    parts.push(format!("[\"m\",[[\"n\",\"{later}\"],{}]]", self.cs_member_value(later_value)));
+                    let value = self.cs_member_value(later_value);
+                    parts.push(format!("[\"m\",[{name},{value}]]"));
                 }
             }
             format!("[\"t\",[{}]]", parts.join(","))
@@ -4892,7 +4898,14 @@ impl<'a> Walker<'a> {
                 let idx = self.push_call("package".to_string(), line);
                 let arg = self
                     .child_of_kind(id, "module_name")
-                    .map(|mn| format!("[\"n\",\"{}\"]", self.text_string(mn).replace("::", ".")))
+                    .map(|mn| {
+                        // A module path is source text: written by the JSON
+                        // string writer, not spliced between two quotes.
+                        let mut atom = String::from("[\"n\",");
+                        push_string(&mut atom, &self.text_string(mn).replace("::", "."));
+                        atom.push(']');
+                        atom
+                    })
                     .unwrap_or_default();
                 let val = if arg.is_empty() {
                     format!("[\"c\",{idx},0,[]]")
