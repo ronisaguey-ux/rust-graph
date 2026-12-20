@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use crate::expr::{lexeme, Emit};
-use crate::facts::{Facts, Import, Symbol, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE};
+use crate::facts::{Facts, Import, Symbol, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
 use crate::json::push_string;
 use crate::langs::{Blocks, Imports, Language};
 use crate::lexer::{Kind, Lexer, Token};
@@ -165,10 +165,15 @@ pub struct Parser<'a> {
     /// declarator the C++ grammar files inside the declaration on the header's
     /// line, so the tail writes no event of its own.
     typedef_block: Option<usize>,
+    /// Byte offset of each line's first byte, so a symbol's declaration line
+    /// can be read back for its visibility modifiers.
+    line_starts: Vec<u32>,
 }
 
 pub fn parse(src: &[u8], lang: &'static Language) -> Facts {
     let _probe = crate::expr::prof::on().then(|| crate::expr::prof::Probe::enter(12));
+    let mut line_starts = vec![0u32];
+    line_starts.extend(src.iter().enumerate().filter(|(_, byte)| **byte == b'\n').map(|(at, _)| at as u32 + 1));
     let parser = Parser {
         src,
         lang,
@@ -189,6 +194,7 @@ pub fn parse(src: &[u8], lang: &'static Language) -> Facts {
         conditional_type_open: false,
         suppress_event: false,
         typedef_block: None,
+        line_starts,
     };
     parser.run()
 }
@@ -3206,8 +3212,68 @@ impl<'a> Parser<'a> {
                 key = format!("{stem}#{n}");
             }
         }
-        self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, ..Symbol::default() });
+        let visibility = self.visibility(&name, &owner, line);
+        self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, visibility, ..Symbol::default() });
         self.facts.symbols.len() - 1
+    }
+
+    /// The text of a 1-based line, without its line break.
+    fn line_text(&self, line: u32) -> &'a [u8] {
+        let at = line.saturating_sub(1) as usize;
+        let start = self.line_starts.get(at).copied().unwrap_or(0) as usize;
+        let end = self.line_starts.get(at + 1).copied().map_or(self.src.len(), |next| next as usize);
+        &self.src[start..end.min(self.src.len())]
+    }
+
+    /// Words on a line, so `exportedThing` is not the keyword `export`.
+    fn line_words(&self, line: u32) -> Vec<&'a [u8]> {
+        let text = self.line_text(line);
+        let mut words = Vec::new();
+        let mut start = None;
+        for (at, byte) in text.iter().enumerate() {
+            let word = byte.is_ascii_alphanumeric() || *byte == b'_';
+            match (word, start) {
+                (true, None) => start = Some(at),
+                (false, Some(from)) => {
+                    words.push(&text[from..at]);
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(from) = start {
+            words.push(&text[from..]);
+        }
+        words
+    }
+
+    fn line_has(&self, line: u32, word: &[u8]) -> bool {
+        self.line_words(line).iter().any(|candidate| *candidate == word)
+    }
+
+    /// Whether a declaration is exported API. Conservative by construction:
+    /// anything this reader cannot justify stays private.
+    fn visibility(&self, name: &str, owner: &str, line: u32) -> u8 {
+        match self.lang.tag {
+            "DART" => {
+                let owner_private = owner.split('.').any(|part| part.starts_with('_'));
+                if name.starts_with('_') || owner_private { VIS_PRIVATE } else { VIS_PUBLIC }
+            }
+            // `pub(crate)` is not API: the word is `pub` but the line also
+            // opens a restriction group.
+            "RS" => {
+                let text = self.line_text(line);
+                let restricted = text.windows(4).any(|window| window == b"pub(" || window == b"pub (");
+                if self.line_has(line, b"pub") && !restricted { VIS_PUBLIC } else { VIS_PRIVATE }
+            }
+            "SWIFT" => {
+                if self.line_has(line, b"public") || self.line_has(line, b"open") { VIS_PUBLIC } else { VIS_PRIVATE }
+            }
+            "JS" | "TS" => {
+                if self.line_has(line, b"export") { VIS_PUBLIC } else { VIS_PRIVATE }
+            }
+            _ => VIS_PRIVATE,
+        }
     }
 
     fn push_class(&mut self, name: String, bases: Vec<String>, col: u32, saved: Option<(Vec<Token>, Vec<u8>)>) {

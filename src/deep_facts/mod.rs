@@ -83,7 +83,7 @@ mod coroner;
 
 use crate::deep::syntax::Language;
 use crate::deep_integration::{Cst, Lang, Node, NONE};
-use crate::facts::{Call, Facts, Import, Symbol, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE};
+use crate::facts::{Call, Facts, Import, Symbol, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
 use crate::json::push_string;
 
 // ---------------------------------------------------------------------------
@@ -787,6 +787,9 @@ struct Walker<'a> {
     /// (P5-11).
     call_texts: std::collections::HashMap<u32, String>,
     in_kotlin_expr_body: bool,
+    /// Depth inside an `export`/`export default` statement: a declaration
+    /// entered while it is non-zero is the module's exported API.
+    export_depth: usize,
     /// Depth inside `(...)` or `[...]` while forming expressions; the lexer
     /// does not split a multiline binary expression at a newline inside
     /// delimiters.
@@ -1179,6 +1182,7 @@ impl<'a> Walker<'a> {
             statement_lines: std::collections::HashMap::new(),
             call_texts: std::collections::HashMap::new(),
             in_kotlin_expr_body: false,
+            export_depth: 0,
             delim_depth: 0,
             go_literal_frames: std::collections::HashMap::new(),
             keys: std::collections::HashSet::new(),
@@ -3353,6 +3357,9 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn enter(&mut self, id: u32) {
         let kind = self.kind(id);
+        if kind == "export_statement" {
+            self.export_depth += 1;
+        }
         if self.is_rust() && self.enter_rust(id) {
             return;
         }
@@ -9500,6 +9507,9 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn leave(&mut self, id: u32) {
         let kind = self.kind(id);
+        if kind == "export_statement" {
+            self.export_depth = self.export_depth.saturating_sub(1);
+        }
         if matches!(self.kinds.family, Family::Go | Family::Java) {
             if self.frame().node == id {
                 let frame = self.stack.pop().expect("a frame to pop");
@@ -10038,8 +10048,10 @@ impl<'a> Walker<'a> {
                 return;
             }
             let bases = self.bases(id);
+            let visibility = self.visibility(id, &name, "");
             let index = self.add_symbol(name.clone(), String::new(), KIND_CLASS, line, Vec::new());
             self.facts.symbols[index].bases = bases;
+            self.facts.symbols[index].visibility = visibility;
             // A class body writes onto the enclosing symbol; only its methods
             // take the class name as an owner.
             let symbol = self.frame().symbol;
@@ -10120,7 +10132,9 @@ impl<'a> Walker<'a> {
         if params.first().is_some_and(|first| matches!(first.as_str(), "self" | "cls" | "this")) {
             params.remove(0);
         }
+        let visibility = self.visibility(id, &name, &owner);
         let index = self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, params);
+        self.facts.symbols[index].visibility = visibility;
         self.stack.push(Frame { node: id, symbol: index, class: owner, receiver, container: false, defines: Some(index) });
         // A binding whose body is a lambda (`x = lambda k: f(k)`) is a
         // definition the grammar writes as one node: nothing else in the walk
@@ -10274,6 +10288,51 @@ impl<'a> Walker<'a> {
         }
         let text = self.text_string(name);
         (!text.is_empty()).then_some(text)
+    }
+
+    /// Whether a declaration is exported API rather than a file-local name.
+    /// The fact is conservative: a language whose marker this walk does not
+    /// recognize stays private, so a dead symbol can never become live by
+    /// accident.
+    fn visibility(&self, id: u32, name: &str, owner: &str) -> u8 {
+        match self.facts.tag.as_str() {
+            // Dart privacy is the leading underscore, on the member and on
+            // the type that owns it; everything else is library API.
+            "DART" => {
+                let owner_private = owner.split('.').any(|part| part.starts_with('_'));
+                if name.starts_with('_') || owner_private { VIS_PRIVATE } else { VIS_PUBLIC }
+            }
+            "RS" => {
+                let public = self
+                    .child_of_kind(id, "visibility_modifier")
+                    .is_some_and(|vis| self.text_string(vis).trim() == "pub");
+                if public { VIS_PUBLIC } else { VIS_PRIVATE }
+            }
+            // Swift's default is internal: only an explicit public/open
+            // modifier exports the declaration.
+            "SWIFT" => {
+                let public = self
+                    .child_of_kind(id, "declaration_modifiers")
+                    .is_some_and(|mods| self.subtree_has_word(mods, &["public", "open"]));
+                if public { VIS_PUBLIC } else { VIS_PRIVATE }
+            }
+            "JS" | "TS" => if self.export_depth > 0 { VIS_PUBLIC } else { VIS_PRIVATE },
+            _ => VIS_PRIVATE,
+        }
+    }
+
+    fn subtree_has_word(&self, id: u32, words: &[&str]) -> bool {
+        let mut walk = vec![id];
+        while let Some(node) = walk.pop() {
+            if self.node(node).first_child == NONE {
+                if words.contains(&self.text_string(node).as_str()) {
+                    return true;
+                }
+            } else {
+                walk.extend(self.children(node));
+            }
+        }
+        false
     }
 
     pub(crate) fn bases(&self, id: u32) -> Vec<String> {
