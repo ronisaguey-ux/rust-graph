@@ -243,3 +243,17 @@ fn an_overridden_method_binds_the_child() {
     );
     assert!(!bound.iter().any(|(path, id, _)| path == "c.m" && id.ends_with(":Parent.m")), "c.m bound the parent: {bound:?}");
 }
+
+#[test]
+fn a_private_member_is_declared_and_bound() {
+    let record = record("class A {\n  #n = 0;\n  m() { return this.#n; }\n}\n");
+    assert!(
+        record.symbols.iter().any(|symbol| symbol.owner == "A" && symbol.name == "n"),
+        "the private member was not declared"
+    );
+    let bound = bound_calls(&record);
+    assert!(
+        bound.iter().any(|(path, id, _)| path == "self.n" && id.ends_with(":A.n")),
+        "this.#n did not bind to A.n: {bound:?}"
+    );
+}

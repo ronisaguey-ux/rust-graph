@@ -13,6 +13,7 @@ impl<'a> Walker<'a> {
         }
         let orig_n_syms = self.facts.symbols.len();
         self.declare_js_object_members(&lines);
+        self.declare_js_private_members(&lines);
         let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b == b'#' || b == b'@';
         let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
@@ -1265,6 +1266,75 @@ impl<'a> Walker<'a> {
         for (line, owner, name) in pending {
             let key = format!("{owner}.{name}");
             if self.facts.symbols.iter().any(|symbol| symbol.line == line && (symbol.name == name || symbol.key == key)) {
+                continue;
+            }
+            self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
+        }
+    }
+
+    /// A private field or method is a member of its class: `#n = 0` and
+    /// `#m() {}` declare `n` / `m` on the class, and `this.#n` is a
+    /// reference to it. The walk names neither, so the names are read from the
+    /// source inside each class's span.
+    fn declare_js_private_members(&mut self, lines: &[&str]) {
+        let classes: Vec<(String, u32, u32)> = self
+            .facts
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == KIND_CLASS)
+            .map(|symbol| (symbol.name.clone(), symbol.line, symbol.end_line.max(symbol.line)))
+            .collect();
+        let mut pending: Vec<(u32, String, String)> = Vec::new();
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx as u32 + 1;
+            let Some((class, _, _)) = classes
+                .iter()
+                .filter(|(_, start, end)| *start <= ln && ln <= *end)
+                .min_by_key(|(_, start, end)| end - start)
+            else {
+                continue;
+            };
+            let bytes = raw.as_bytes();
+            let mut i = 0usize;
+            let mut quote = 0u8;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if quote != 0 {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == quote {
+                        quote = 0;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    break;
+                }
+                if matches!(b, b'"' | b'\'' | b'`') {
+                    quote = b;
+                    i += 1;
+                    continue;
+                }
+                if b == b'#' && bytes.get(i + 1).is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, b'_' | b'$')) {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'$'))
+                    {
+                        end += 1;
+                    }
+                    pending.push((ln, class.clone(), raw[start..end].to_string()));
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        for (line, owner, name) in pending {
+            if self.facts.symbols.iter().any(|symbol| symbol.owner == owner && symbol.name == name) {
                 continue;
             }
             self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
