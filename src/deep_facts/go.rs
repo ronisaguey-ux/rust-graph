@@ -3462,6 +3462,13 @@ impl<'a> Walker<'a> {
         if !augmented {
             self.record_export_assignment(&targets, last, line);
             self.record_registry_strings(&targets, last);
+            if self.facts.tag == "PY" {
+                for target in &targets {
+                    if let Some((owner, name)) = self.python_target_attr(target) {
+                        self.push_attr(owner, name, ATTR_WRITE, line);
+                    }
+                }
+            }
         }
         self.assignment_parts(targets, last, line, weak);
     }
@@ -3629,6 +3636,77 @@ impl<'a> Walker<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Python member accesses, kept as facts because only the declared
+    /// accessors can say what `obj.x` names. Reads come from the attribute
+    /// node; a write target and a `del` add their own mode on the same line,
+    /// which the resolver prefers over the read.
+    pub(crate) fn python_property_refs(&mut self, id: u32) {
+        match self.kind(id) {
+            "attribute" => {
+                let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                let (Some(&object), Some(&name)) = (parts.first(), parts.iter().rev().find(|&&child| self.kind(child) == "identifier")) else {
+                    return;
+                };
+                let name = self.text_string(name);
+                if name.is_empty() {
+                    return;
+                }
+                let owner = self.python_object_owner(object);
+                let line = self.line(id);
+                self.push_attr(owner, name, ATTR_READ, line);
+            }
+            "delete_statement" => {
+                let mut walk = vec![id];
+                while let Some(node) = walk.pop() {
+                    if self.kind(node) == "attribute" {
+                        let parts: Vec<u32> =
+                            self.children(node).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                        if let (Some(&object), Some(&name)) =
+                            (parts.first(), parts.iter().rev().find(|&&child| self.kind(child) == "identifier"))
+                        {
+                            let name = self.text_string(name);
+                            if !name.is_empty() {
+                                let owner = self.python_object_owner(object);
+                                let line = self.line(node);
+                                self.push_attr(owner, name, ATTR_DELETE, line);
+                            }
+                        }
+                    } else {
+                        walk.extend(self.children(node));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn python_target_attr(&self, target: &str) -> Option<(String, String)> {
+        let (owner, name) = target.rsplit_once('.')?;
+        Some((self.python_owner_of_path(owner), name.to_string()))
+    }
+
+    fn python_object_owner(&self, object: u32) -> String {
+        self.python_owner_of_path(&self.path_of(object))
+    }
+
+    fn python_owner_of_path(&self, path: &str) -> String {
+        if path == "self" {
+            return self.frame().class.clone();
+        }
+        if let Some((_, class)) = self.facts.vars.iter().rev().find(|(name, _)| name == path) {
+            return class.clone();
+        }
+        if self.facts.symbols.iter().any(|symbol| symbol.kind == KIND_CLASS && symbol.name == path) {
+            return path.to_string();
+        }
+        String::new()
+    }
+
+    fn push_attr(&mut self, owner: String, name: String, mode: u8, line: u32) {
+        let caller = self.frame().symbol as u32;
+        self.facts.attrs.push(Attr { caller, owner, name, mode, line });
     }
 
     /// A registry assignment names its members as strings: `HANDLERS =

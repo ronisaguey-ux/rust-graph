@@ -83,7 +83,7 @@ mod coroner;
 
 use crate::deep::syntax::Language;
 use crate::deep_integration::{Cst, Lang, Node, NONE};
-use crate::facts::{Call, Facts, Import, Symbol, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
+use crate::facts::{Attr, Call, Facts, Import, Symbol, ATTR_DELETE, ATTR_READ, ATTR_WRITE, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
 use crate::json::push_string;
 
 // ---------------------------------------------------------------------------
@@ -3651,6 +3651,7 @@ impl<'a> Walker<'a> {
         }
         if self.facts.tag == "PY" {
             self.python_string_refs(id);
+            self.python_property_refs(id);
         }
         if matches!(self.facts.tag.as_str(), "JS" | "TS") {
             self.js_string_refs(id);
