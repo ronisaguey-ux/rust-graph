@@ -202,6 +202,36 @@ impl<'a> Walker<'a> {
                 }
                 true
             }
+            // `#[case(fixture)]` / `#[rstest(...)]`: the arguments of a test
+            // harness attribute name fixtures and other items as values. Only
+            // the harness attributes are read; `#[cfg(test)]` or
+            // `#[derive(Debug)]` are metadata, and a name there is not a use.
+            "attribute_item" | "inner_attribute_item" => {
+                for child in self.children(id) {
+                    if self.kind(child) != "attribute" {
+                        continue;
+                    }
+                    let children = self.children(child);
+                    let head = children
+                        .iter()
+                        .copied()
+                        .find(|&node| {
+                            let text = self.text_string(node);
+                            text.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                        })
+                        .map(|node| self.text_string(node))
+                        .unwrap_or_default();
+                    if !(head == "rstest" || head == "case" || head.ends_with("case")) {
+                        continue;
+                    }
+                    for inner in children {
+                        if matches!(self.kind(inner), "token_tree" | "token_tree_bracket" | "token_tree_brace") {
+                            self.rust_tt_value(inner);
+                        }
+                    }
+                }
+                false
+            }
             // `sched_to_start_impl!(scheduled_time);` where an item goes: an item
             // carries no statement event, so the line the one-pass reader writes
             // as the macro's name and its argument words had no event at all
@@ -1365,6 +1395,23 @@ impl<'a> Walker<'a> {
         path
     }
 
+    /// A bare name in a macro token tree references an item without calling
+    /// it. Full macro expansion is out of scope: the token is read as a name,
+    /// and the resolver decides whether a declaration of that name exists.
+    /// Keywords, paths with a receiver, and names followed by `:`, `::` or
+    /// `=` (a field, a path segment, a named argument) are not references.
+    fn rust_macro_ref(&mut self, path: &str, line: u32, next: Option<&str>) {
+        if path.is_empty()
+            || path.contains('.')
+            || matches!(path, "self" | "Self" | "crate" | "super")
+            || matches!(next, Some(":" | "::" | "="))
+            || self.is_local(path)
+        {
+            return;
+        }
+        self.push_call_once(path.to_string(), line);
+    }
+
     /// Macro invocations and calls inside a macro's argument list: the calls in
     /// them are facts.
     pub(crate) fn rust_tt_value(&mut self, id: u32) -> String {
@@ -1482,6 +1529,14 @@ impl<'a> Walker<'a> {
                 path = format!("{path}.{rest}");
             }
             if !path.is_empty() {
+                // A bare name in a token tree is a reference, not a call: the
+                // macro will evaluate it (criterion_group!'s list, #name in
+                // quote!, a fixture in #[case]). A field or a named argument
+                // (`f: i32`, `key = v`) is not read as a function.
+                if at >= kids.len() || !matches!(self.kind(kids[at]), "!" | "token_tree" | "token_tree_bracket" | "token_tree_brace") {
+                    let next = kids.get(at).map(|&node| self.text_string(node));
+                    self.rust_macro_ref(&path, self.line(kids[start]), next.as_deref());
+                }
                 if at + 1 < kids.len() && self.kind(kids[at]) == "!" && matches!(self.kind(kids[at + 1]), "token_tree" | "token_tree_bracket" | "token_tree_brace") {
                     let args = self.rust_tt_value(kids[at + 1]);
                     // An empty argument list joined after a comma is `[a,]`,

@@ -14186,6 +14186,12 @@ fn dotted_piece(text: &str) -> bool {
                     self.note_value_refs(value);
                 }
             }
+            // A macro's own name is not a value: `vec![1, 2]` does not
+            // reference a function `vec`. The token tree's names are read by
+            // the Rust macro reader (`rust_tt_value`), which knows a nested
+            // `vec!` from a bare identifier.
+            "macro_invocation" | "macro_invocation_item" => {}
+            "token_tree" | "token_tree_bracket" | "token_tree_brace" => {}
             // A member is a reference of its own (a dotted path), not a bare
             // name: `obj.method` without parens is not a call to `method`.
             "member_expression" | "attribute" | "field_expression" | "member_access"
