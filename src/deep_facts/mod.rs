@@ -11069,15 +11069,38 @@ impl<'a> Walker<'a> {
             return;
         }
         let children = self.children(id);
+        // `export * as ns from './m'`: the namespace alias is the exported
+        // name, and the import row is a plain `* as ns` binding.
+        if children.iter().any(|&child| self.kind(child) == "*") {
+            if let Some(as_at) = children.iter().position(|&child| self.kind(child) == "as") {
+                if let Some(&name) = children.get(as_at + 1) {
+                    let line = self.line(name);
+                    let name = self.text_string(name);
+                    if !name.is_empty() {
+                        self.facts.exports.push((name, line));
+                    }
+                }
+            }
+        }
         for (at, &child) in children.iter().enumerate() {
             match self.kind(child) {
                 "export_clause" => {
-                    for inner in self.children(child) {
-                        if matches!(self.kind(inner), "identifier" | "property_identifier") {
-                            let line = self.line(inner);
-                            let name = self.text_string(inner);
-                            if !name.is_empty() {
-                                self.facts.exports.push((name, line));
+                    // `export { a, b as c }` wraps each name in an
+                    // `export_specifier`, so the clause's direct children are
+                    // not the names themselves.
+                    let mut walk = vec![child];
+                    while let Some(node) = walk.pop() {
+                        for inner in self.children(node) {
+                            match self.kind(inner) {
+                                "identifier" | "property_identifier" => {
+                                    let line = self.line(inner);
+                                    let name = self.text_string(inner);
+                                    if !name.is_empty() {
+                                        self.facts.exports.push((name, line));
+                                    }
+                                }
+                                "export_specifier" | "module_export_name" => walk.push(inner),
+                                _ => {}
                             }
                         }
                     }
@@ -11086,6 +11109,12 @@ impl<'a> Walker<'a> {
                     if let Some(&value) = children[at + 1..].iter().find(|&&next| !self.is_layout(next)) {
                         let line = self.line(value);
                         self.record_export_object(value, line);
+                        // A marker the resolver can see in the index: a default
+                        // import names this file's default export, and a file
+                        // without one must not fall back to another symbol.
+                        if !self.facts.symbols.iter().any(|symbol| symbol.name == "default") {
+                            self.add_symbol("default".to_string(), String::new(), KIND_FUNCTION, line, Vec::new());
+                        }
                     }
                 }
                 _ => {}

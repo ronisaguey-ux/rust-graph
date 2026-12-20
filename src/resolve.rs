@@ -526,8 +526,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         // import table. The file's one top-level declaration is it; a file
         // that only re-exports the default follows its own import.
         if names.is_empty() || names[0] == "default" {
-            if let Some(row) = self.unique_top_level(file) {
-                return Some((row, false));
+            if self.has_default_export(file) {
+                if let Some(row) = self.unique_top_level(file) {
+                    return Some((row, false));
+                }
             }
             if depth < MAX_FOLLOW {
                 let imports = self.source.imports_of(file);
@@ -577,7 +579,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             // A default import names no row of its own: the file's one
             // top-level declaration is the default export.
-            if first == "default" {
+            if first == "default" && self.has_default_export(file) {
                 if let Some(row) = self.unique_top_level(file) {
                     return Some((row, false));
                 }
@@ -834,13 +836,20 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     /// The one top-level declaration of a file, when there is exactly one:
     /// what a default export names when the record keeps no `default` row.
     fn unique_top_level(&self, file: u32) -> Option<Row> {
+        let marker = hash("default");
         let mut hits = self
             .index
             .rows_in(file)
             .iter()
-            .filter(|row| row.owner == 0 && row.kind != KIND_MODULE);
+            .filter(|row| row.owner == 0 && row.kind != KIND_MODULE && row.name != marker);
         let first = *hits.next()?;
         hits.next().is_none().then_some(first)
+    }
+
+    /// Whether the file states a default export: the extractor writes a
+    /// `default` marker row beside it.
+    fn has_default_export(&self, file: u32) -> bool {
+        self.index.top_level(file, hash("default")).is_some()
     }
 
     fn class_through(&mut self, import: &Import, from: u32) -> Option<(u32, String)> {
