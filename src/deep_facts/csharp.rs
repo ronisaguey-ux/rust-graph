@@ -1721,3 +1721,48 @@ impl<'a> Walker<'a> {
         }
     }
 }
+
+impl<'a> Walker<'a> {
+    /// `uint A(int hc) => hc.ToHashCode();`: an expression-bodied member
+    /// writes its body after the arrow, and the one-pass reader drops the
+    /// member header before `=>` and records only that body.
+    pub(crate) fn cs_expression_bodied_member(&mut self, id: u32) {
+        self.cs_arrow_body(id, self.line(id));
+    }
+
+    /// `Assert.Throws(null, () => G(1))` and `Export(def, () => part.Get())`:
+    /// a lambda passed as an argument is the whole content of that argument,
+    /// and the expression reader gives a lambda no form, so every call written
+    /// inside one stayed in the tree and out of the call table. They are calls
+    /// all the same - the cast arm has the same shape of gap - so they are read
+    /// here, and only the call table is written: a lambda has no value of its
+    /// own to compare.
+    pub(crate) fn cs_lambda_expression(&mut self, id: u32) {
+        self.cs_lambda_assignment_symbol(id);
+        let mut calls = Vec::new();
+        self.lambda_calls(id, &mut calls);
+        for call in calls {
+            self.form(call);
+        }
+    }
+
+    /// `yield return v;` hands `v` out of the body exactly as `return v;`
+    /// does, so it is read by the return handler.
+    pub(crate) fn cs_yield_statement(&mut self, id: u32) {
+        self.return_statement(id);
+    }
+
+    /// An `ERROR` node in a C# tree still holds calls and events the
+    /// recovered-statement reader can salvage.
+    pub(crate) fn cs_error(&mut self, id: u32) {
+        self.cs_recovered_calls(id);
+        self.cs_recovered_events(id);
+    }
+
+    /// `lock (obj) stmt`: evaluates the lock expression and opens a block,
+    /// like `while`, rather than walking the body via `lambda_calls`.
+    pub(crate) fn cs_lock_statement(&mut self, id: u32) {
+        self.condition_before(id);
+        self.event("[\"b\"]");
+    }
+}

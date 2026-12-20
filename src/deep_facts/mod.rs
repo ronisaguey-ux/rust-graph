@@ -4159,9 +4159,7 @@ impl<'a> Walker<'a> {
             // `uint A(int hc) => hc.ToHashCode();`: an expression-bodied member
             // writes its body after the arrow, and the one-pass reader drops
             // the member header before `=>` and records only that body.
-            "expression_bodied_member" if self.language.name == "csharp" => {
-                self.cs_arrow_body(id, self.line(id));
-            }
+            "expression_bodied_member" if self.language.name == "csharp" => self.cs_expression_bodied_member(id),
             // `var o = JObject.Parse(text);` and `int depth = 0;` and `using var x = ...;`:
             // C# local and using declarations are assignment statements to the
             // lexer. `cs_field_assignment` handles direct calls/creations; any
@@ -4808,14 +4806,7 @@ impl<'a> Walker<'a> {
             // call table. They are calls all the same — the cast arm below has
             // the same shape of gap — so they are read here, and only the call
             // table is written: a lambda has no value of its own to compare.
-            "lambda_expression" if self.language.name == "csharp" => {
-                self.cs_lambda_assignment_symbol(id);
-                let mut calls = Vec::new();
-                self.lambda_calls(id, &mut calls);
-                for call in calls {
-                    self.form(call);
-                }
-            }
+            "lambda_expression" if self.language.name == "csharp" => self.cs_lambda_expression(id),
             // `new CVariation(t) { Attribute = new Variation("x") { Pri = 0 } }`:
             // a creation inside an object initialiser is a call of its own, and
             // the initialiser was read for its assignments alone, so every nested
@@ -4826,7 +4817,7 @@ impl<'a> Walker<'a> {
             // every call in it (and every `new T[]` event) vanished from the
             // CST: an iterator accessor such as `get { yield return f(); }` lost
             // its whole body.
-            "yield_statement" if self.language.name == "csharp" => self.return_statement(id),
+            "yield_statement" if self.language.name == "csharp" => self.cs_yield_statement(id),
             "object_initializer" | "array_initializer" | "anonymous_body"
             | "using_statement"
             | "fixed_statement"
@@ -4876,10 +4867,7 @@ impl<'a> Walker<'a> {
                     self.form(call);
                 }
             }
-            "ERROR" if self.language.name == "csharp" => {
-                self.cs_recovered_calls(id);
-                self.cs_recovered_events(id);
-            }
+            "ERROR" if self.language.name == "csharp" => self.cs_error(id),
             "ERROR" if self.facts.tag == "ERL" => {
                 let _ = self.erl_recovered_calls(id);
                 self.erl_recovered_events(id);
@@ -9753,10 +9741,7 @@ impl<'a> Walker<'a> {
             }
             // `lock (obj) stmt`: evaluates the lock expression and opens a
             // block, like `while`, rather than walking the body via `lambda_calls`.
-            "lock_statement" if self.language.name == "csharp" => {
-                self.condition_before(id);
-                self.event("[\"b\"]");
-            }
+            "lock_statement" if self.language.name == "csharp" => self.cs_lock_statement(id),
             "try_statement" | "match_statement" | "do_statement" => self.event("[\"b\"]"),
             // `switch (x)` carries a condition the one-pass reader writes as an
             // expression on the header line; the clause events below are the
