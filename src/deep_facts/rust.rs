@@ -1394,7 +1394,17 @@ impl<'a> Walker<'a> {
             if !path.is_empty() {
                 if at + 1 < kids.len() && self.kind(kids[at]) == "!" && matches!(self.kind(kids[at + 1]), "token_tree" | "token_tree_bracket" | "token_tree_brace") {
                     let args = self.rust_tt_value(kids[at + 1]);
-                    parts.push(format!("[\"m\",[[\"n\",\"{path}\"],{args}]]"));
+                    // An empty argument list joined after a comma is `[a,]`,
+                    // which is not JSON; and the path is source text, so it
+                    // goes through the JSON string writer.
+                    let mut head = String::from("[\"n\",");
+                    push_string(&mut head, &path);
+                    head.push(']');
+                    if args.is_empty() {
+                        parts.push(format!("[\"m\",[{head}]]"));
+                    } else {
+                        parts.push(format!("[\"m\",[{head},{args}]]"));
+                    }
                     at += 2;
                     continue;
                 }
@@ -1435,10 +1445,17 @@ impl<'a> Walker<'a> {
             } else if self.kind(node) == "mut" && alone(start) {
                 parts.push("0".to_string());
             } else if !self.is_layout(node) {
-                parts.push(self.form(node));
+                // A node the walker cannot spell forms to an empty string; a
+                // joined list must not keep a comma for it (`[a,]` is not JSON).
+                let value = self.form(node);
+                if !value.is_empty() {
+                    parts.push(value);
+                }
             }
             at = start + 1;
         }
+        // An empty fragment joined with its comma is `[a,]`, which is not JSON.
+        parts.retain(|part| !part.is_empty());
         match parts.len() {
             0 => "0".to_string(),
             1 => parts.pop().unwrap_or_else(|| "0".to_string()),
@@ -5302,7 +5319,15 @@ impl<'a> Walker<'a> {
                 if trimmed.starts_with(b"self.") && trimmed.contains(&b'=') {
                     if let Some(eq_p) = trimmed.iter().position(|&b| b == b'=') {
                         if eq_p > 5 && eq_p + 1 < trimmed.len() && !matches!(trimmed[eq_p - 1], b'=' | b'!' | b'<' | b'>') && !matches!(trimmed[eq_p + 1], b'=' | b'>') {
-                            let target = String::from_utf8_lossy(&trimmed[..eq_p]).trim().to_string();
+                            // `self.filter = ...` gives a field path, but a line whose
+                            // first `=` sits inside a string or a macro (`self.register(x,
+                            // &format!("{}", ...)`) would hand the event writer raw source
+                            // with quotes in it. Keep only name characters.
+                            let target: String = trimmed[..eq_p]
+                                .iter()
+                                .map(|&b| b as char)
+                                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+                                .collect();
                             let rhs = &trimmed[eq_p + 1..];
                             let mut parts: Vec<String> = Vec::new();
                             let mut rk = 0usize;
