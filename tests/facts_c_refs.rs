@@ -212,3 +212,53 @@ fn an_ambiguous_unqualified_call_is_not_bound() {
     assert!(!has_edge(&json, "main.c:use", "b.c:twice"), "two definitions leave twice ambiguous: {json}");
 }
 
+
+#[test]
+fn a_public_header_prototype_references_a_never_called_definition() {
+    let header = "void api(void);\n";
+    let implementation = "void api(void) {}\n";
+    let json = Tree::new("public", &[("foo.h", header), ("foo.c", implementation)]).json();
+    assert!(has_edge(&json, "foo.h:<module>", "foo.c:api"), "the header declaration is a root reference: {json}");
+}
+
+#[test]
+fn a_static_function_in_a_c_file_stays_plain() {
+    let implementation = "static void internal(void) {}\n";
+    let json = Tree::new("static", &[("foo.c", implementation)]).json();
+    // The declaration names itself, as the lexer reads it; no other function does.
+    let external: Vec<&str> = json
+        .lines()
+        .filter(|line| line.contains(r#""callee":"foo.c:internal""#))
+        .filter_map(|line| line.split(r#""caller":""#).nth(1))
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|caller| *caller != "foo.c:<module>" && *caller != "foo.c:internal")
+        .collect();
+    assert!(external.is_empty(), "a static function with no caller has no external reference: {external:?}");
+}
+
+#[test]
+fn a_hidden_visibility_prototype_is_not_a_root() {
+    let header = "__attribute__((visibility(\"hidden\"))) void hidden_api(void);\n";
+    let implementation = "void hidden_api(void) {}\n";
+    let json = Tree::new("hidden", &[("foo.h", header), ("foo.c", implementation)]).json();
+    assert!(!has_edge(&json, "foo.h:<module>", "foo.c:hidden_api"), "hidden visibility is not public API: {json}");
+}
+
+#[test]
+fn two_same_name_definitions_stay_unresolved_from_a_header() {
+    let header = "void dup(void);\n";
+    let a = "void dup(void) {}\n";
+    let b = "void dup(void) {}\n";
+    let json = Tree::new("dup", &[("foo.h", header), ("a.c", a), ("b.c", b)]).json();
+    assert!(!has_edge(&json, "foo.h:<module>", "a.c:dup"), "two definitions are ambiguous: {json}");
+    assert!(!has_edge(&json, "foo.h:<module>", "b.c:dup"), "two definitions are ambiguous: {json}");
+}
+
+#[test]
+fn a_macro_or_typedef_in_a_header_is_not_a_function_edge() {
+    let header = "#define API(x) x\ntypedef void (*cb)(void);\n#define DECL(n) void n(void)\n";
+    let json = Tree::new("macros", &[("foo.h", header)]).json();
+    assert!(!json.contains(r#""name":"API""#), "a macro is not a symbol: {json}");
+    assert!(!json.contains(r#""name":"cb""#), "a typedef is not a function symbol: {json}");
+}
+

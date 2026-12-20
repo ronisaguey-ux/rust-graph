@@ -7280,6 +7280,52 @@ impl<'a> Walker<'a> {
                 self.facts.symbols[0].events = prepend_ev;
             }
         }
+        // `__attribute__((visibility("hidden")))` is not public API. The
+        // declaration is still a call to the lexer, so the call keeps its index
+        // (the event refers to it) but stops naming the definition: a marker
+        // owner binds nothing, and a hidden prototype is not a root.
+        for (idx, raw_line) in src.lines().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = raw_line.split("//").next().unwrap_or(raw_line).trim();
+            if !(tr.contains("visibility") && tr.contains("hidden")) {
+                continue;
+            }
+            let bytes = tr.as_bytes();
+            let mut names: Vec<String> = Vec::new();
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
+                    let start = at;
+                    while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                        at += 1;
+                    }
+                    let word = &tr[start..at];
+                    let mut next = at;
+                    while next < bytes.len() && bytes[next] == b' ' {
+                        next += 1;
+                    }
+                    if next < bytes.len()
+                        && bytes[next] == b'('
+                        && !matches!(word, "__attribute__" | "__attribute" | "visibility" | "hidden")
+                    {
+                        names.push(word.to_string());
+                    }
+                } else {
+                    at += 1;
+                }
+            }
+            for symbol in &mut self.facts.symbols {
+                for call in &mut symbol.calls {
+                    if call.line != lno || call.path.starts_with("hidden_visibility.") {
+                        continue;
+                    }
+                    let last = call.path.rsplit('.').next().unwrap_or(&call.path);
+                    if names.iter().any(|name| name == last) {
+                        call.path = format!("hidden_visibility.{}", call.path);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn augment_solidity(&mut self) {
