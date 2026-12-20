@@ -3269,8 +3269,11 @@ impl<'a> Parser<'a> {
             "SWIFT" => {
                 if self.line_has(line, b"public") || self.line_has(line, b"open") { VIS_PUBLIC } else { VIS_PRIVATE }
             }
+            // `declare function f(): void` is ambient API with no body: it is
+            // exported even without an `export` keyword (every .d.ts
+            // declaration is written this way).
             "JS" | "TS" => {
-                if self.line_has(line, b"export") { VIS_PUBLIC } else { VIS_PRIVATE }
+                if self.line_has(line, b"export") || self.line_has(line, b"declare") { VIS_PUBLIC } else { VIS_PRIVATE }
             }
             _ => VIS_PRIVATE,
         }
