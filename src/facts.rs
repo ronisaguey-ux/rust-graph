@@ -204,6 +204,10 @@ pub struct Symbol {
     /// `VIS_PRIVATE` (the default), `VIS_PROTECTED` or `VIS_PUBLIC`: whether
     /// the declaration is exported API of its package or module.
     pub visibility: u8,
+    /// Decorators, annotations and attributes written on the declaration, in
+    /// source order: `@app.route` is `app.route`. A framework reads these to
+    /// register or invoke the symbol, so they are part of its identity.
+    pub annotations: Vec<String>,
     /// JSON array elements, see README "flows". Calls are indexes into `calls`.
     pub events: String,
     pub calls: Vec<Call>,
@@ -312,6 +316,7 @@ impl Facts {
             put_list(&mut out, &symbol.params);
             put_list(&mut out, &symbol.bases);
             out.push(symbol.visibility);
+            put_list(&mut out, &symbol.annotations);
             put_str(&mut out, &symbol.events);
             put_u32(&mut out, symbol.calls.len() as u32);
             for call in &symbol.calls {
@@ -359,12 +364,13 @@ impl Facts {
             let bases = reader.list()?;
             let visibility = *reader.bytes.get(reader.pos)?;
             reader.pos += 1;
+            let annotations = reader.list()?;
             let events = reader.string()?;
             let mut calls = Vec::new();
             for _ in 0..reader.u32()? {
                 calls.push(Call { path: reader.string()?, line: reader.u32()? });
             }
-            facts.symbols.push(Symbol { key, name, owner, kind, line, end_line, params, bases, visibility, events, calls });
+            facts.symbols.push(Symbol { key, name, owner, kind, line, end_line, params, bases, visibility, annotations, events, calls });
         }
         #[cfg(feature = "coroner-facts")]
         {
@@ -667,6 +673,7 @@ mod tests {
                 params: vec!["x".into()],
                 bases: vec!["B".into()],
                 visibility: VIS_PUBLIC,
+                annotations: vec!["app.route".into()],
                 events: "[\"x\",1,0]".into(),
                 calls: vec![Call { path: "os.system".into(), line: 3 }],
                 ..Symbol::default()

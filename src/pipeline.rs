@@ -292,6 +292,10 @@ fn symbol_row(path: &str, tag: &str, symbol: &Symbol) -> String {
     if symbol.visibility != VIS_PRIVATE {
         row.push_str(if symbol.visibility == VIS_PUBLIC { ",\"visibility\":\"public\"" } else { ",\"visibility\":\"protected\"" });
     }
+    if !symbol.annotations.is_empty() {
+        row.push_str(",\"annotations\":");
+        push_list(&mut row, &symbol.annotations);
+    }
     row.push('}');
     row
 }
