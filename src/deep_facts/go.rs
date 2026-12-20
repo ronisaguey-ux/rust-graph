@@ -8173,6 +8173,8 @@ impl<'a> Walker<'a> {
                         self.kind(child),
                         "function_declaration" | "class_declaration" | "lexical_declaration" | "variable_declaration"
                             | "generator_function_declaration" | "type_alias_declaration" | "interface_declaration"
+                            // `export namespace M { … }`: a namespace is a declaration, not an expression.
+                            | "internal_module"
                     )
                 }) {
                     self.expression_statement(id);
