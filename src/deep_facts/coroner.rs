@@ -373,7 +373,13 @@ impl<'a> Tree<'a> {
                 let text = String::from_utf8_lossy(self.text(node)).into_owned();
                 if writes.contains(&node) {
                     *writes_count.entry(text).or_default() += 1;
-                } else if !self.is_field_name(node, parent) && !self.is_callee(node, parent) {
+                } else if !self.is_key_name(node, parent) {
+                    // Every identifier that forms part of an expression name
+                    // is a reference: a member name (`a.b`), a bare callee
+                    // (`f()`), an attribute or a conformance name. Skipping
+                    // field names and callees left a symbol used only that way
+                    // with no read at all, so it looked unused. Only a mapping
+                    // key (`{key: value}`) names nothing.
                     *reads.entry(text).or_default() += 1;
                 }
             }
@@ -464,11 +470,6 @@ impl<'a> Tree<'a> {
             return false;
         }
         self.next_sibling(parent, node).map(|next| self.text(next)) == Some(b":")
-    }
-
-    /// The identifier is a call's callee: the call's first meaningful child.
-    fn is_callee(&self, node: u32, parent: u32) -> bool {
-        parent != NONE && is_call(self.kind(parent)) && self.children(parent).into_iter().find(|&child| !self.is_layout(child)) == Some(node)
     }
 
     fn previous_sibling(&self, parent: u32, node: u32) -> Option<u32> {

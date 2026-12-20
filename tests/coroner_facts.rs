@@ -163,6 +163,29 @@ fn scope_refs_bind_write_read_and_discard() {
 }
 
 #[test]
+fn a_name_expression_is_a_reference() {
+    // A member call, a bare callee and a member value are all name
+    // expressions. The leaves that spell them were skipped as field names or
+    // callees, so a symbol used only this way looked unused.
+    let cases = [
+        (Lang::Swift, "class C {\n    func run(owner: C) {\n        owner.member()\n        helper()\n        let value = owner.property\n        print(value)\n    }\n}\n"),
+        (Lang::JavaScript, "function run(owner) {\n  owner.member();\n  helper();\n  let value = owner.property;\n  print(value);\n}\n"),
+        (Lang::Dart, "void run(C owner) {\n  owner.member();\n  helper();\n  var value = owner.property;\n  print(value);\n}\n"),
+    ];
+    let mut missing = Vec::new();
+    for (lang, source) in cases {
+        let facts = extract(source, lang);
+        let scopes = &coroner(&facts, "run").scopes;
+        for name in ["owner", "member", "helper", "property"] {
+            if !scopes.reads.iter().any(|(read, _)| read == name) {
+                missing.push(format!("{lang:?}: {name} (reads {:?})", scopes.reads));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "name expressions are references:\n{}", missing.join("\n"));
+}
+
+#[test]
 fn cfg_blocks_span_what_a_terminator_strands() {
     let source = r#"def f(x):
     if x:
