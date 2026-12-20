@@ -4756,6 +4756,20 @@ impl<'a> Parser<'a> {
     }
 
     fn js_bindings(&mut self, toks: &[Token], module: &str, line: u32) {
+        // `import type { X } from './x'` and `import type Foo from './x'` are
+        // type-only: they bind no value, so they are no value reference to X.
+        // The word is a modifier only when it opens the clause (`type {`,
+        // `type *`, `type Foo`); `import type from './x'` and
+        // `import type, { X }` import a default named `type`.
+        let type_only = toks.first().is_some_and(|token| token.kind == Kind::Ident && self.raw(token) == b"type")
+            && match toks.get(1) {
+                Some(token) if token.kind == Kind::Ident => !matches!(self.raw(token), b"from" | b"as"),
+                Some(token) => self.is_op(token, b"{") || self.is_op(token, b"*"),
+                None => false,
+            };
+        if type_only {
+            return;
+        }
         let mut index = 0;
         while index < toks.len() {
             let token = &toks[index];
@@ -4786,6 +4800,14 @@ impl<'a> Parser<'a> {
         let parts: Vec<&[Token]> = toks[..close].split(|token| self.is_op(token, b",")).collect();
         for part in parts {
             let Some(first) = part.iter().find(|token| token.kind == Kind::Ident) else { continue };
+            // `import { type X }`: the word marks the specifier type-only, so X
+            // is no value binding. `{ type }` and `{ type as t }` import a
+            // member really named `type` and keep theirs.
+            if self.raw(first) == b"type"
+                && part.iter().filter(|token| token.kind == Kind::Ident).nth(1).is_some_and(|next| self.raw(next) != b"as")
+            {
+                continue;
+            }
             let name = self.text(first);
             let renamed = part.iter().position(|token| self.raw(token) == rename);
             let alias = renamed.and_then(|at| part.get(at + 1)).map_or(name.clone(), |token| self.text(token));

@@ -8932,6 +8932,15 @@ fn dotted_piece(text: &str) -> bool {
     pub(crate) fn js_import(&mut self, id: u32) {
         let line = self.line(id);
         let children = self.children(id);
+        // `import type { X } from './x'`: a type-only clause binds no value, so
+        // it is no value reference to X. A `type` followed by a comma is a
+        // default binding really named `type`, and keeps its specifiers.
+        let type_only = children.iter().position(|&child| self.kind(child) == "type").is_some_and(|at| {
+            children.get(at + 1).is_some_and(|&next| !matches!(self.kind(next), "," | "from" | "string"))
+        });
+        if type_only {
+            return;
+        }
         let module = children
             .iter()
             .find(|&&child| self.kind(child) == "string")
@@ -9030,6 +9039,12 @@ fn dotted_piece(text: &str) -> bool {
     pub(crate) fn js_specifier(&mut self, id: u32, module: &str, line: u32) {
         let children = self.children(id);
         let Some(&first) = children.first() else { return };
+        // `import { type X }`: the word marks the specifier type-only, so X is
+        // no value binding. `{ type }` and `{ type as t }` import a member
+        // really named `type` and keep theirs.
+        if self.kind(first) == "type" && children.get(1).is_some_and(|&next| self.kind(next) != "as") {
+            return;
+        }
         let name = self.text_string(first);
         let alias = children
             .iter()
