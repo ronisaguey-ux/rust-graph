@@ -1113,10 +1113,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         // `super.m()` is `m` on the class this one extends, read from the
         // same base list an inherited method call follows.
         if parts[0] == "super"
-            && parts.len() == 2
+            && (parts.len() == 1 || parts.len() == 2)
             && !class.is_empty()
             && matches!(facts.tag.as_str(), "JS" | "JSX" | "TS" | "TSX")
         {
+            // `super()` is the base constructor; `super.m()` is its method.
+            let name = parts.get(1).copied().unwrap_or("constructor");
             let mut bases = self.source.bases_of(file, class);
             for base in prototype_bases(facts, class) {
                 if !bases.contains(&base) {
@@ -1124,7 +1126,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
             for base in bases {
-                if let Some(row) = self.method(file, &base, parts[1], 0) {
+                if let Some(row) = self.method(file, &base, name, 0) {
                     return bound(row, Tag::Extracted, "super", false);
                 }
             }
