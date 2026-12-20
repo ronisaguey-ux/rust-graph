@@ -468,3 +468,58 @@ fn a_csharp_attribute_with_an_alias_qualified_name_parses() {
     let cst = deep_integration::parse_file(source.as_bytes(), Lang::CSharp).expect("a deep parse");
     assert_eq!(cst.errors, 0);
 }
+
+/// `[Obsolete] int P { get; set; }`, `[Fact] void Test() { }`, `[Inject]
+/// IFoo _foo;`: an attribute decorates a member and never becomes its name.
+/// The one-pass reader consumes a method's attributes with its head and files
+/// a property's or a field's on the enclosing statement, so the CST must agree
+/// on both the name and the scope - and a bare attribute is a name, never a
+/// call.
+#[test]
+fn a_csharp_member_attribute_keeps_the_member_its_name() {
+    const CASES: &[(&str, &str, Option<&str>, &str)] = &[
+        ("a bare property attribute", "[Obsolete]\npublic int P { get; set; }", None, "Obsolete"),
+        ("a called property attribute", "[Obsolete(\"x\")]\npublic int P { get; set; }", None, "Obsolete"),
+        ("a bare method attribute", "[Fact]\npublic void Test() { }", Some("C.Test"), "Fact"),
+        ("a called method attribute", "[Fact(\"x\")]\npublic void Test() { }", Some("C.Test"), "Fact"),
+        ("a bare field attribute", "[Inject]\nprivate IFoo _foo;", None, "Inject"),
+        ("a called field attribute", "[Inject(typeof(X))]\nprivate IFoo _foo;", None, "Inject"),
+    ];
+    let calls = |facts: &Facts, attribute: &str| -> Vec<(String, u32)> {
+        let mut out: Vec<(String, u32)> = facts
+            .symbols
+            .iter()
+            .flat_map(|symbol| {
+                symbol.calls.iter().filter_map(|call| {
+                    let leaf = call.path.rsplit('.').next().unwrap_or(&call.path);
+                    (leaf == attribute).then(|| (symbol.key.clone(), call.line))
+                })
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let mut problems: Vec<String> = Vec::new();
+    for (what, member, symbol, attribute) in CASES {
+        let source = format!("class C {{\n    {member}\n}}\n");
+        let lexer = lexer_facts("cs", &source);
+        let cst = deep_facts(Lang::CSharp, &source);
+        for (reader, facts) in [("lexer", &lexer), ("cst", &cst)] {
+            if let Some(named) = facts.symbols.iter().find(|symbol| symbol.name == *attribute) {
+                problems.push(format!("{what} [{reader}]: `{attribute}` became a symbol `{}`", named.key));
+            }
+            if let Some(symbol) = symbol {
+                if !facts.symbols.iter().any(|found| found.key == *symbol) {
+                    problems.push(format!("{what} [{reader}]: no symbol `{symbol}`"));
+                }
+            }
+        }
+        let (lexer_calls, cst_calls) = (calls(&lexer, attribute), calls(&cst, attribute));
+        if lexer_calls != cst_calls {
+            problems.push(format!(
+                "{what}: the attribute's calls {cst_calls:?} (cst) != {lexer_calls:?} (lexer)"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "a C# member attribute moved a name or a scope:\n{}", problems.join("\n"));
+}
