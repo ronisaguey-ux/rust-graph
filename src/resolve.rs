@@ -962,12 +962,38 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let bound = |row: Row, tag: Tag, strategy: &'static str, constructor: bool| {
             Outcome::Bound(Bound { row, tag, strategy, constructor })
         };
+        // `super.m()` is `m` on the class this one extends, read from the
+        // same base list an inherited method call follows.
+        if parts[0] == "super"
+            && parts.len() == 2
+            && !class.is_empty()
+            && matches!(facts.tag.as_str(), "JS" | "JSX" | "TS" | "TSX")
+        {
+            let mut bases = self.source.bases_of(file, class);
+            for base in prototype_bases(facts, class) {
+                if !bases.contains(&base) {
+                    bases.push(base);
+                }
+            }
+            for base in bases {
+                if let Some(row) = self.method(file, &base, parts[1], 0) {
+                    return bound(row, Tag::Extracted, "super", false);
+                }
+            }
+            return Outcome::Unknown;
+        }
         if parts[0] == "self" {
             if parts.len() == 2 && !class.is_empty() {
-                return match self.method(file, class, parts[1], 0) {
-                    Some(row) => bound(row, Tag::Extracted, "same-class", false),
-                    None => Outcome::Unknown,
-                };
+                if let Some(row) = self.method(file, class, parts[1], 0) {
+                    return bound(row, Tag::Extracted, "same-class", false);
+                }
+                // `this.constructor` is the class itself, not a method of it.
+                if parts[1] == "constructor" && matches!(facts.tag.as_str(), "JS" | "JSX" | "TS" | "TSX") {
+                    if let Some(row) = self.index.top_level(file, hash(class)) {
+                        return bound(row, Tag::Extracted, "this-constructor", false);
+                    }
+                }
+                return Outcome::Unknown;
             }
             if parts.len() == 3 {
                 let var = format!("self.{}", parts[1]);

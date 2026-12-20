@@ -185,3 +185,61 @@ fn an_enum_like_object_member_is_referenced() {
     );
     assert!(!bound.iter().any(|(_, id, _)| id.ends_with(":Colors.BLUE")), "an unread member bound: {bound:?}");
 }
+
+#[test]
+fn super_method_follows_the_base() {
+    let record = record(
+        "class Parent {\n  m() { return 1; }\n}\nclass Child extends Parent {\n  n() { return super.m(); }\n}\n",
+    );
+    let mut bases = FactsBases::of(&record);
+    let bound = bound_calls_with(&record, &mut bases);
+    assert!(
+        bound.iter().any(|(path, id, strategy)| path == "super.m" && id.ends_with(":Parent.m") && *strategy == "super"),
+        "super.m did not reach Parent.m: {bound:?}"
+    );
+}
+
+#[test]
+fn static_members_and_this_constructor_bind() {
+    let static_record = record("class Child {\n  static sm() { return 1; }\n}\nChild.sm();\n");
+    let bound = bound_calls(&static_record);
+    assert!(
+        bound.iter().any(|(path, id, _)| path == "Child.sm" && id.ends_with(":Child.sm")),
+        "Child.sm did not bind: {bound:?}"
+    );
+
+    let class_record = record("class A {\n  m() { return this.constructor.name; }\n}\n");
+    let bound = bound_calls(&class_record);
+    assert!(
+        bound.iter().any(|(path, id, _)| path == "self.constructor" && id.ends_with(":A")),
+        "this.constructor did not bind to A: {bound:?}"
+    );
+}
+
+#[test]
+fn accessors_are_members_and_a_read_binds() {
+    let record = record(
+        "class A {\n  get x() { return 1; }\n  set x(v) { this.v = v; }\n}\nconst a = new A();\na.x;\n",
+    );
+    assert!(record.symbols.iter().any(|symbol| symbol.key == "A.x"), "the getter");
+    assert!(record.symbols.iter().any(|symbol| symbol.key.starts_with("A.x@")), "the setter");
+    let bound = bound_calls(&record);
+    assert!(
+        bound.iter().any(|(path, id, _)| path == "a.x" && id.contains(":A.x")),
+        "a.x did not bind to an accessor: {bound:?}"
+    );
+}
+
+#[test]
+fn an_overridden_method_binds_the_child() {
+    let record = record(
+        "class Parent {\n  m() { return 1; }\n}\nclass Child extends Parent {\n  m() { return 2; }\n}\nconst c = new Child();\nc.m();\n",
+    );
+    let mut bases = FactsBases::of(&record);
+    let bound = bound_calls_with(&record, &mut bases);
+    assert!(
+        bound.iter().any(|(path, id, _)| path == "c.m" && id.ends_with(":Child.m")),
+        "c.m did not bind Child.m: {bound:?}"
+    );
+    assert!(!bound.iter().any(|(path, id, _)| path == "c.m" && id.ends_with(":Parent.m")), "c.m bound the parent: {bound:?}");
+}
