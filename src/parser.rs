@@ -2613,6 +2613,23 @@ impl<'a> Parser<'a> {
         let after_lambda = closed_line != 0
             && self.stmt.first().is_some_and(|token| token.line == closed_line);
         let mut stmt = std::mem::take(&mut self.stmt);
+        // `Pat if guard => {`: an arm header is a pattern and a guard, and the
+        // guard is an expression whose calls are facts. The header opens the
+        // arm's block and is consumed there, so nothing formed it and every
+        // call written in a guard (`_ if c.peek() == b'/' =>`) was missing
+        // from the record. Read the guard on its own: the pattern before the
+        // `if` is not a value, and the arm's body is the block that follows.
+        if let Some(arrow) = stmt.iter().rposition(|token| self.is_op(token, b"=>")) {
+            if let Some(if_at) = stmt[..arrow]
+                .iter()
+                .position(|token| token.kind == Kind::Ident && self.raw(token) == b"if")
+            {
+                let guard: Vec<Token> = stmt[if_at + 1..arrow].to_vec();
+                if !guard.is_empty() {
+                    self.with_emit(&guard, |emit, out| emit.mix(out, 0));
+                }
+            }
+        }
         // `'descend: loop { … }` and `'label: { … }`: the label names the loop
         // or block for `continue`/`break` and is not its value. The CST writes
         // no event for the label, so the label and its colon are dropped.
