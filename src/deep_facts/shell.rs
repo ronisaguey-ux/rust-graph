@@ -547,6 +547,14 @@ impl<'a> Walker<'a> {
         // the line (`x=1; echo '$x'`).
         for (idx, raw_line) in lines.iter().enumerate() {
             let line = (idx + 1) as u32;
+            // A quoted here-doc body and a closing delimiter are text: nothing
+            // on the line is a reference, whatever the CST read there.
+            if heredoc_skip[line as usize] {
+                for sym in &mut self.facts.symbols {
+                    sym.calls.retain(|call| call.line != line);
+                }
+                continue;
+            }
             let text = shell_text_names(raw_line);
             if text.is_empty() {
                 continue;
@@ -1382,7 +1390,9 @@ fn shell_substitution_words(line: &str) -> Vec<String> {
                 continue;
             }
         }
-        if bytes[i] == 0x24 && bytes.get(i + 1) == Some(&b'(') {
+        // `$(cmd)`, and `<(cmd)` / `>(cmd)` process substitution: each runs
+        // a command list of its own.
+        if matches!(bytes[i], 0x24 | b'<' | b'>') && bytes.get(i + 1) == Some(&b'(') {
             let mut depth = 0i32;
             let mut j = i + 1;
             while j < bytes.len() {
@@ -1429,7 +1439,7 @@ fn shell_has_source(line: &str) -> bool {
 fn shell_path_variables(lines: &[&str]) -> std::collections::HashMap<String, Option<String>> {
     let mut vars: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
     for line in lines {
-        for token in shell_tokens(line) {
+        for token in shell_tokens(&shell_without_substitutions(line)) {
             if !shell_is_assignment(&token) {
                 continue;
             }
@@ -1598,7 +1608,9 @@ const KIND_VARIABLE: u8 = 3;
 /// command; `x[i]=v` and `x+=v` are assignments to x; a `for` binder is a
 /// variable too.
 fn shell_variable_symbols(line: &str) -> Vec<(String, bool)> {
-    let toks = shell_tokens(line);
+    // An assignment inside `$(...)`, backticks or a process substitution runs
+    // in a subshell and does not define a variable of this scope.
+    let toks = shell_tokens(&shell_without_substitutions(line));
     let mut out: Vec<(String, bool)> = Vec::new();
     // `for f in *; do`: f is bound for the loop body.
     if let Some(rest) = line.trim_start().strip_prefix("for ") {
@@ -1785,6 +1797,58 @@ fn shell_code_names(line: &str) -> std::collections::HashSet<String> {
     }
     for name in shell_variable_reads(line) {
         out.insert(name);
+    }
+    out
+}
+
+/// The line with every `$(...)`, backtick and `<(...)` / `>(...)` region
+/// blanked. Assignments inside run in a subshell: they are not variables of
+/// this scope, though the reads inside are still reads.
+fn shell_without_substitutions(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let code = shell_code_mask(line);
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if code[i] {
+            let opens = (bytes[i] == 0x24 || matches!(bytes[i], b'<' | b'>')) && bytes.get(i + 1) == Some(&b'(');
+            if opens {
+                let mut depth = 0i32;
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 && j < bytes.len() {
+                    for _ in i..=j {
+                        out.push(' ');
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'`' {
+                if let Some(offset) = line[i + 1..].find('`') {
+                    let end = i + 1 + offset;
+                    for _ in i..=end {
+                        out.push(' ');
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
     }
     out
 }

@@ -439,3 +439,51 @@ fn an_exported_read_of_an_unassigned_name_stays_unresolved() {
     let json = tree.json();
     assert!(!json.contains("\"callee\":\"main.sh:CHILD_ONLY\""), "an unassigned exported name resolved");
 }
+
+#[test]
+fn a_command_substitution_runs_its_commands_without_leaking_assignments() {
+    let tree = Tree::new(
+        "subshell",
+        &[("main.sh", "build() { :; }\nx=$(inner=1; build)\necho \"$inner\"\n")],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:build", 2), "a call in $(...) did not resolve");
+    assert!(!json.contains("\"callee\":\"main.sh:inner\""), "an assignment in $(...) leaked to the parent");
+    assert!(!json.contains("\"name\":\"inner\""), "an assignment in $(...) defined a parent symbol");
+}
+
+#[test]
+fn a_process_substitution_runs_its_command() {
+    let tree = Tree::new("process-sub", &[("main.sh", "build() { :; }\ncat <(build)\ncat >(build)\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:build", 2), "<(build) did not resolve");
+    assert!(edge(&json, "main.sh:<module>", "main.sh:build", 3), ">(build) did not resolve");
+}
+
+#[test]
+fn an_unquoted_heredoc_expands_and_reads_variables() {
+    let tree = Tree::new("heredoc-expand", &[("main.sh", "x=1\ncat <<EOF\n$x\nEOF\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:x", 3), "$x in an unquoted heredoc did not read x");
+}
+
+#[test]
+fn a_quoted_heredoc_reads_nothing() {
+    let tree = Tree::new("heredoc-literal", &[("main.sh", "x=1\ncat <<'EOF'\n$x\nEOF\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:x\""), "$x in a quoted heredoc was read");
+}
+
+#[test]
+fn an_undefined_substitution_invents_nothing() {
+    let tree = Tree::new("sub-undefined", &[("main.sh", "x=$(undefined_cmd)\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:undefined_cmd\""), "$(undefined_cmd) resolved");
+}
+
+#[test]
+fn a_comment_substitution_is_ignored() {
+    let tree = Tree::new("comment-sub", &[("main.sh", "build() { :; }\n# $(build)\n")]);
+    let json = tree.json();
+    assert!(!edge(&json, "main.sh:<module>", "main.sh:build", 2), "a comment was read as a command");
+}
