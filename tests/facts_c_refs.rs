@@ -515,8 +515,8 @@ void use() {
     assert!(has_callee(&json, "t.cpp:Foo"), "Foo::staticMethod references the owner Foo: {json}");
     assert!(json.contains(r#""Foo.staticMethod""#), "the qualified call keeps its member name: {json}");
     assert!(json.contains(r#""CONST""#), "the qualified constant keeps its name: {json}");
-    assert!(!has_callee(&json, "t.cpp:Foo.staticMethod"), "no member symbol was declared: {json}");
-    assert!(!has_callee(&json, "t.cpp:Foo.CONST"), "no constant symbol was declared: {json}");
+    assert!(!has_callee(&json, "t.cpp:Foo.staticMethod"), "no method symbol was declared: {json}");
+    assert!(has_callee(&json, "t.cpp:Foo.CONST"), "the static constant is a field symbol: {json}");
     assert!(!json.contains(r#""name":"auto""#), "auto is not a declared symbol: {json}");
 }
 
@@ -613,5 +613,91 @@ fn an_extern_with_no_definition_stays_unresolved() {
     let source = "extern int h;\n";
     let json = Tree::new("externmissing", &[("m.c", source)]).json();
     assert!(!json.contains(r#""callee":"m.c:h""#), "nothing defines h: {json}");
+}
+
+
+#[test]
+fn struct_members_are_field_symbols_and_reads_bind_to_them() {
+    let source = r#"
+struct Foo {
+    int x;
+    static const int N = 3;
+    void method();
+};
+
+void Foo::method() {
+    this->x = 1;
+}
+
+void use(Foo f, Foo* p) {
+    f.x = 1;
+    int a = p->x;
+    int b = Foo::N;
+    Foo g = { .x = 1 };
+    (void)a;
+    (void)b;
+    (void)g;
+}
+"#;
+    let json = Tree::new("fields", &[("f.cpp", source)]).json();
+    assert!(has_callee(&json, "f.cpp:Foo.x"), "the field is a symbol and reads bind: {json}");
+    assert!(has_callee(&json, "f.cpp:Foo.N"), "Foo::N binds to the static member: {json}");
+    assert!(
+        json.lines().any(|line| line.contains(r#""caller":"f.cpp:Foo.method""#) && line.contains(r#""callee":"f.cpp:Foo.x""#)),
+        "this->x inside a method binds to the field: {json}"
+    );
+}
+
+#[test]
+fn a_constructor_member_initializer_binds_to_the_field() {
+    let source = r#"
+struct Foo {
+    Foo();
+    int x_;
+};
+
+Foo::Foo() : x_(0) {}
+"#;
+    let json = Tree::new("ctorfield", &[("c.cpp", source)]).json();
+    assert!(has_callee(&json, "c.cpp:Foo.x_"), "x_(0) binds to the declared field: {json}");
+}
+
+#[test]
+fn fields_keep_their_negatives() {
+    let source = r#"
+struct Foo {
+    int x;
+};
+
+void use(Foo f) {
+    f.unknown();
+    (void)f;
+}
+
+// x
+"#;
+    let json = Tree::new("fieldneg", &[("n.cpp", source)]).json();
+    assert!(!json.contains(r#""callee":"n.cpp:Foo.unknown""#), "an unknown member invents nothing: {json}");
+    assert!(!has_callee(&json, "n.cpp:Foo.x"), "a comment is not a member read: {json}");
+}
+
+#[test]
+fn a_local_variable_shadows_a_field() {
+    let source = r#"
+struct Foo {
+    int x;
+    void m();
+};
+
+void Foo::m() {
+    int x = 0;
+    x = 1;
+}
+"#;
+    let json = Tree::new("shadowfield", &[("s.cpp", source)]).json();
+    assert!(
+        !json.lines().any(|line| line.contains(r#""caller":"s.cpp:Foo.m""#) && line.contains(r#""callee":"s.cpp:Foo.x""#)),
+        "the local x wins over the field: {json}"
+    );
 }
 
