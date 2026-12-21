@@ -416,3 +416,68 @@ fn a_comment_is_not_a_type_reference() {
     assert!(!has_callee(&json, "c.cpp:CommentType"), "a comment mentions no type: {json}");
 }
 
+
+#[test]
+fn operator_overloads_and_constructors_are_referenced() {
+    let source = r#"
+struct Num {
+    int v;
+    Num() : v(0) {}
+    Num(int x) : v(x) {}
+    ~Num() {}
+    Num operator+(const Num& o) const { return Num(v + o.v); }
+    int operator[](int i) const { return v + i; }
+    Num& operator=(const Num& o) { v = o.v; return *this; }
+};
+
+void use(Num a, Num b) {
+    Num c(1);
+    Num d = a + b;
+    int x = a[0];
+    c = b;
+    (void)d;
+    (void)x;
+}
+"#;
+    let json = Tree::new("operators", &[("o.cpp", source)]).json();
+    assert!(has_callee(&json, "o.cpp:Num.operator+"), "a + b references operator+: {json}");
+    assert!(has_callee(&json, "o.cpp:Num.operator[]"), "a[0] references operator[]: {json}");
+    assert!(has_callee(&json, "o.cpp:Num.operator="), "c = b references operator=: {json}");
+    assert!(has_callee(&json, "o.cpp:Num.Num"), "Num c(1) references a constructor: {json}");
+    assert!(has_callee(&json, "o.cpp:Num.~Num"), "the destructor is rooted: {json}");
+}
+
+
+#[test]
+fn an_operator_with_no_overload_produces_no_edge() {
+    let source = "void f(int a, int b) { int c = a + b; (void)c; }\n";
+    let json = Tree::new("noop", &[("n.cpp", source)]).json();
+    assert!(!json.lines().any(|line| line.contains(r#""callee":"n.cpp:"#) && line.contains("operator")), "nothing declares operator+: {json}");
+}
+
+#[test]
+fn an_operator_in_a_string_is_not_a_use() {
+    let source = r#"
+struct S { S operator+(const S& o) { return o; } };
+void f() {
+    const char* text = "a + b";
+    (void)text;
+}
+"#;
+    let json = Tree::new("opstring", &[("s.cpp", source)]).json();
+    assert!(!has_callee(&json, "s.cpp:S.operator+"), "a + inside a string is not operator+: {json}");
+}
+
+#[test]
+fn a_builtin_addition_is_not_an_overload() {
+    let source = r#"
+struct Num { Num operator+(const Num& o) { return o; } };
+void f(int a, int b) {
+    int c = a + b;
+    (void)c;
+}
+"#;
+    let json = Tree::new("builtin", &[("b.cpp", source)]).json();
+    assert!(!has_callee(&json, "b.cpp:Num.operator+"), "int + int is not the overload: {json}");
+}
+
