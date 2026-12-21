@@ -557,3 +557,81 @@ fn an_array_in_a_single_quoted_string_is_text() {
     let json = tree.json();
     assert!(!json.contains("\"callee\":\"main.sh:arr\""), "a single-quoted array name was read");
 }
+
+#[test]
+fn set_a_sourcing_makes_the_env_file_variables_readable() {
+    let tree = Tree::new(
+        "set-a",
+        &[
+            ("env.sh", "KEY=value\n"),
+            ("main.sh", "set -a\n. ./env.sh\nset +a\necho \"$KEY\"\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "env.sh:KEY", 4), "a sourced env variable did not resolve");
+}
+
+#[test]
+fn eval_of_a_literal_command_resolves_it() {
+    let tree = Tree::new("eval-literal", &[("main.sh", "run_it() { :; }\neval \"run_it\"\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:run_it", 2), "eval of a literal did not resolve run_it");
+}
+
+#[test]
+fn a_source_after_a_script_dir_cd_resolves_relative_to_it() {
+    let tree = Tree::new(
+        "cd-source",
+        &[
+            ("lib/x.sh", "xfn() { :; }\n"),
+            ("proj/scripts/main.sh", "cd \"$(dirname \"$0\")/..\"\nsource ../lib/x.sh\nxfn\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "proj/scripts/main.sh:<module>", "lib/x.sh:xfn", 3), "the cd-relative source did not resolve");
+}
+
+#[test]
+fn declare_unset_and_readonly_name_a_function() {
+    let tree = Tree::new(
+        "func-words",
+        &[("main.sh", "f() { :; }\ndeclare -f f\nunset -f f\nreadonly -f f\n")],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:f", 2), "declare -f did not reference f");
+    assert!(edge(&json, "main.sh:<module>", "main.sh:f", 3), "unset -f did not reference f");
+    assert!(edge(&json, "main.sh:<module>", "main.sh:f", 4), "readonly -f did not reference f");
+}
+
+#[test]
+fn eval_of_an_unknown_variable_invents_nothing() {
+    let tree = Tree::new("eval-unknown", &[("main.sh", "eval \"$unknown\"\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:unknown\""), "eval of an unknown variable resolved something");
+}
+
+#[test]
+fn a_name_probe_is_not_a_call() {
+    let tree = Tree::new(
+        "probe",
+        &[("main.sh", "nope() { :; }\ncommand -v nope\ntype -f nope\nhash nope\n")],
+    );
+    let json = tree.json();
+    for line in [2, 3, 4] {
+        assert!(!edge(&json, "main.sh:<module>", "main.sh:nope", line), "a probe created a call edge");
+    }
+}
+
+#[test]
+fn a_commented_source_is_ignored() {
+    let tree = Tree::new(
+        "commented-source",
+        &[
+            ("env.sh", "KEY=value\n"),
+            ("main.sh", "# . ./env.sh\necho \"$KEY\"\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(!json.contains("\"target\":\"env.sh\""), "a commented source created an import");
+    assert!(!json.contains("\"callee\":\"env.sh:KEY\""), "a commented source resolved a variable");
+}

@@ -19,6 +19,23 @@ impl<'a> Walker<'a> {
         // Variables a source target may name: one literal value each, and
         // unknown as soon as a second value or a command could set them.
         let shell_path_vars = shell_path_variables(&lines);
+        // `cd "$(dirname "$0")/.."` moves the shell before a later relative
+        // `source`: the sourced path is relative to that directory, not to the
+        // script's. Only a statically known cd is followed; an unknown one
+        // leaves the path as written.
+        let mut line_cwd: Vec<Option<String>> = vec![None; n_lines + 1];
+        let mut cwd: Option<String> = Some(String::new());
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            line_cwd[ln32 as usize] = cwd.clone();
+            if heredoc_skip[ln32 as usize] { continue; }
+            if let Some(target) = shell_cd_target(raw_line) {
+                cwd = match (&cwd, shell_static_path(&target, &shell_path_vars)) {
+                    (Some(base), Some(path)) => Some(shell_join(base, &path)),
+                    _ => None,
+                };
+            }
+        }
 
         // 1. Add missing shell function symbols (`function foo`, `foo()`, `function foo()`)
         let mut existing_syms: std::collections::HashSet<(String, u32)> = self
@@ -133,6 +150,12 @@ impl<'a> Walker<'a> {
         for &ln32 in &source_lines {
             let raw_line = lines[ln32 as usize - 1];
             let Some(clean) = shell_source_target(raw_line, &shell_path_vars) else { continue };
+            let clean = match &line_cwd[ln32 as usize] {
+                // A path is relative to the script directory until a `cd`
+                // moves it; keep the written form (and its `./`) otherwise.
+                Some(cwd) if !cwd.is_empty() => shell_join(cwd, &clean),
+                _ => clean,
+            };
             // `./lib.sh` is `lib.sh`, not `..lib.sh`: the leading
             // dot of a relative path is not a path segment.
             let rel = clean.strip_prefix("./").unwrap_or(&clean);
@@ -557,6 +580,16 @@ impl<'a> Walker<'a> {
             if heredoc_skip[line as usize] {
                 for sym in &mut self.facts.symbols {
                     sym.calls.retain(|call| call.line != line);
+                }
+                continue;
+            }
+            // A probe asks whether a name exists; it does not run it.
+            if let Some(name) = shell_probe_name(raw_line) {
+                for sym in &mut self.facts.symbols {
+                    sym.calls.retain(|call| {
+                        let leaf = call.path.rsplit('.').next().unwrap_or(&call.path);
+                        call.line != line || leaf != name
+                    });
                 }
                 continue;
             }
@@ -1255,8 +1288,16 @@ fn shell_skip_options(rest: &[String]) -> usize {
 /// `flock /tmp/lock helper` on the lock file; `export -f helper` on the flag.
 fn shell_wrapper_skip(word: &str, rest: &[String]) -> Option<usize> {
     match word {
-        "sudo" | "nice" | "nohup" | "command" | "builtin" | "exec" | "xargs" | "parallel" | "watch"
+        "sudo" | "nice" | "nohup" | "builtin" | "exec" | "xargs" | "parallel" | "watch"
         | "ionice" | "stdbuf" | "setsid" | "time" => Some(shell_skip_options(rest)),
+        // `command -v foo` asks whether foo exists; it does not run it.
+        "command" => {
+            if rest.first().is_some_and(|token| matches!(token.as_str(), "-v" | "-V")) {
+                None
+            } else {
+                Some(shell_skip_options(rest))
+            }
+        }
         "timeout" => {
             let mut n = shell_skip_options(rest);
             if rest.get(n).is_some_and(|token| token.as_bytes().first().is_some_and(|b| b.is_ascii_digit())) {
@@ -1491,6 +1532,12 @@ fn shell_source_target(line: &str, vars: &std::collections::HashMap<String, Opti
     let toks = shell_tokens(line);
     let at = toks.iter().position(|token| token == "source" || token == ".")?;
     let arg = toks.get(at + 1)?;
+    shell_static_path(arg, vars)
+}
+
+/// The path an argument states statically: script-directory idioms are `.`,
+/// and a variable is its one literal value.
+fn shell_static_path(arg: &str, vars: &std::collections::HashMap<String, Option<String>>) -> Option<String> {
     if arg.is_empty() {
         return None;
     }
@@ -1891,4 +1938,59 @@ fn shell_without_substitutions(line: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// The argument of a `cd` on the line, when one is written.
+fn shell_cd_target(line: &str) -> Option<String> {
+    let toks = shell_tokens(line);
+    let at = toks.iter().position(|token| token == "cd")?;
+    toks[at + 1..].iter().find(|token| !token.starts_with('-')).cloned()
+}
+
+/// `base` joined with `path`, normalised: `..` cancels the segment before it
+/// and a leading `..` is kept. An absolute `path` ignores `base`.
+fn shell_join(base: &str, path: &str) -> String {
+    if path.starts_with('/') {
+        return shell_normalize(path);
+    }
+    if base.is_empty() {
+        return shell_normalize(path);
+    }
+    shell_normalize(&format!("{base}/{path}"))
+}
+
+/// Collapse `.`, `..` and empty segments of a relative path.
+fn shell_normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// The name a probe on the line tests: `command -v foo`, `type -f foo`,
+/// `hash foo`. It is a question about foo, not a call to it.
+fn shell_probe_name(line: &str) -> Option<String> {
+    let toks = shell_tokens(line);
+    let first = toks.first()?.as_str();
+    match first {
+        "command" if toks.get(1).is_some_and(|token| matches!(token.as_str(), "-v" | "-V")) => {
+            toks.get(2).cloned()
+        }
+        "type" if toks.iter().any(|token| token == "-f") => {
+            toks.iter().skip(1).find(|token| !token.starts_with('-')).cloned()
+        }
+        "hash" => toks.iter().skip(1).find(|token| !token.starts_with('-')).cloned(),
+        _ => None,
+    }
 }
