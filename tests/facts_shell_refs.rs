@@ -334,7 +334,7 @@ fn a_plain_assignment_is_read_by_its_use() {
 fn a_local_assignment_is_read_by_its_use() {
     let tree = Tree::new("var-local", &[("main.sh", "f() { local y=1; echo \"$y\"; }\n")]);
     let json = tree.json();
-    assert!(edge(&json, "main.sh:f", "main.sh:y", 1), "$y did not read the local y");
+    assert!(edge(&json, "main.sh:f", "main.sh:f.y", 1), "$y did not read the local y");
 }
 
 #[test]
@@ -379,4 +379,63 @@ fn a_positional_parameter_is_not_a_file_symbol() {
     for bad in ["main.sh:1", "main.sh:@", "main.sh:?"] {
         assert!(!json.contains(&format!("\"callee\":\"{bad}\"")), "positional {bad} was a file symbol");
     }
+}
+
+#[test]
+fn a_local_variable_is_read_in_its_function() {
+    let tree = Tree::new("local-read", &[("main.sh", "f() { local x=1; echo \"$x\"; }\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:f", "main.sh:f.x", 1), "$x did not read the local x of f");
+}
+
+#[test]
+fn a_local_variable_does_not_link_across_functions() {
+    let tree = Tree::new(
+        "local-isolation",
+        &[("main.sh", "f() { local x=1; :; }\ng() { echo \"$x\"; }\n")],
+    );
+    let json = tree.json();
+    assert!(!json.contains("\"caller\":\"main.sh:g\",\"callee\":\"main.sh:f.x\""), "g read f's local x");
+    assert!(!json.contains("\"callee\":\"main.sh:x\""), "a local leaked to file scope");
+}
+
+#[test]
+fn a_for_loop_binds_its_variable() {
+    let tree = Tree::new("for-var", &[("main.sh", "for f in a b; do echo \"${f}\"; done\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:f", 1), "loop variable was not read");
+}
+
+#[test]
+fn a_sourced_file_variable_resolves_in_the_sourcing_file() {
+    let tree = Tree::new(
+        "sourced-var",
+        &[
+            ("lib.sh", "export LIBVAR=1\n"),
+            ("main.sh", "source ./lib.sh\necho \"$LIBVAR\"\n"),
+        ],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "lib.sh:LIBVAR", 2), "a sourced variable did not resolve");
+}
+
+#[test]
+fn a_heredoc_string_defines_no_variable() {
+    let tree = Tree::new("heredoc-var", &[("main.sh", "cat <<'EOF'\nlocal x=1\nEOF\necho \"$x\"\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:x\""), "a heredoc string defined x");
+}
+
+#[test]
+fn an_undefined_variable_stays_unresolved() {
+    let tree = Tree::new("undefined-var", &[("main.sh", "echo \"$undefined\"\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:undefined\""), "$undefined resolved");
+}
+
+#[test]
+fn an_exported_read_of_an_unassigned_name_stays_unresolved() {
+    let tree = Tree::new("export-unassigned", &[("main.sh", "declare -x CHILD_ONLY\necho \"$CHILD_ONLY\"\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:CHILD_ONLY\""), "an unassigned exported name resolved");
 }
