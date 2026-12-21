@@ -542,3 +542,76 @@ void use() {
     assert!(!json.lines().any(|line| line.contains(r#""callee":"s.cpp:method""#) || line.contains(r#""callee":"s.cpp:unknown.method""#)), "an unknown receiver method stays unresolved: {json}");
 }
 
+
+#[test]
+fn an_out_of_line_method_references_its_class_member() {
+    let source = r#"
+struct Foo {
+    void bar();
+};
+
+void Foo::bar() {}
+"#;
+    let json = Tree::new("outofline", &[("o.cpp", source)]).json();
+    assert!(has_callee(&json, "o.cpp:Foo.bar"), "Foo::bar() declares Foo.bar: {json}");
+}
+
+#[test]
+fn an_out_of_line_constructor_references_its_class_and_member_initializer() {
+    let source = r#"
+struct Foo {
+    Foo();
+    int x_;
+};
+
+Foo::Foo() : x_(0) {}
+"#;
+    let json = Tree::new("outofline-ctor", &[("c.cpp", source)]).json();
+    assert!(has_callee(&json, "c.cpp:Foo"), "Foo::Foo() references Foo: {json}");
+    assert!(json.contains(r#""x_""#), "the member initializer keeps x_: {json}");
+    assert!(!json.contains(r#""callee":"c.cpp:x_""#), "a field is not a function symbol: {json}");
+}
+
+#[test]
+fn an_include_by_basename_resolves_to_the_project_file() {
+    let header = "void api(void);\n";
+    let main = "#include \"foo.h\"\nvoid run(void) {}\n";
+    let json = Tree::new("include", &[("foo.h", header), ("main.c", main)]).json();
+    assert!(json.contains(r#""module":"foo.h""#), "the include is an import: {json}");
+    assert!(json.contains(r#""module":"foo.h","name":"","alias":"","star":true,"target":"foo.h""#), "the basename resolves: {json}");
+}
+
+#[test]
+fn an_extern_declaration_is_a_name_with_no_variable_symbol() {
+    let source = "extern int g;\nint g = 1;\n";
+    let json = Tree::new("extern", &[("e.c", source)]).json();
+    // Variables are not symbols in the graph: the extern name stays a name
+    // and the definition stays an assignment, so there is nothing to link yet.
+    assert!(!json.contains(r#""name":"g""#), "no variable symbol is invented: {json}");
+    assert!(json.contains(r#""g""#), "the name is still written: {json}");
+}
+
+#[test]
+fn an_unknown_member_initializer_invents_nothing() {
+    let source = r#"
+struct Foo { Foo(); };
+Foo::Foo() : y_(0) {}
+"#;
+    let json = Tree::new("unknownmember", &[("u.cpp", source)]).json();
+    assert!(!json.contains(r#""callee":"u.cpp:y_""#), "an unknown member is not a symbol: {json}");
+}
+
+#[test]
+fn a_commented_qualified_call_is_ignored() {
+    let source = "struct Foo { void bar(); };\n// Foo::bar()\n";
+    let json = Tree::new("comment", &[("k.cpp", source)]).json();
+    assert!(!has_callee(&json, "k.cpp:Foo.bar"), "a comment is not a call: {json}");
+}
+
+#[test]
+fn an_extern_with_no_definition_stays_unresolved() {
+    let source = "extern int h;\n";
+    let json = Tree::new("externmissing", &[("m.c", source)]).json();
+    assert!(!json.contains(r#""callee":"m.c:h""#), "nothing defines h: {json}");
+}
+

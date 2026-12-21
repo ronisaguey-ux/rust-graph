@@ -1731,6 +1731,20 @@ impl<'a> Walker<'a> {
             annotations.push(format!("signature:{}", self.c_signature(list)));
         }
         self.facts.symbols[index].annotations = annotations;
+        // `Foo::Foo() : x_(0) {}`: a member initializer names the member. The
+        // name is a reference like any other; the class body may not have opened
+        // a symbol for the field, in which case it stays unresolved rather than
+        // inventing one.
+        if let Some(list) = self.c_descendant(id, "member_initializer_list") {
+            for init in self.children(list) {
+                let Some(name) = self.first_identifier(init) else { continue };
+                let line = self.line(init);
+                let call = crate::facts::Call { path: name, line };
+                if !self.facts.symbols[index].calls.iter().any(|seen| seen.path == call.path && seen.line == call.line) {
+                    self.facts.symbols[index].calls.push(call);
+                }
+            }
+        }
         self.stack.push(Frame { node: id, symbol: index, class: owner, receiver: String::new(), container: false, defines: Some(index) });
     }
 
