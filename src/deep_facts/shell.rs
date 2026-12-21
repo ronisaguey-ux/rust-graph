@@ -280,6 +280,11 @@ impl<'a> Walker<'a> {
             // unresolved, which is the answer.
             for name in shell_variable_reads(raw_line) {
                 for &si in &call_syms {
+                    // A variable symbol is a name, not a code block: a read
+                    // belongs to the module and to enclosing functions.
+                    if si != 0 && self.facts.symbols[si].kind != KIND_FUNCTION {
+                        continue;
+                    }
                     if si < n_syms && existing_calls[si].insert((name.clone(), ln32)) {
                         self.facts.symbols[si].calls.push(Call { path: name.clone(), line: ln32 });
                     }
@@ -566,7 +571,14 @@ impl<'a> Walker<'a> {
                     call.line != line || !text.contains(leaf) || code.contains(leaf)
                 });
             }
-        }    }
+        }
+        // One reference per (name, line): the CST and the passes above can
+        // each read the same expansion.
+        for sym in &mut self.facts.symbols {
+            let mut seen = std::collections::HashSet::new();
+            sym.calls.retain(|call| seen.insert((call.path.clone(), call.line)));
+        }
+    }
 
     pub(crate) fn augment_shell_r50(&mut self) {
         let text = String::from_utf8_lossy(self.src);
@@ -1284,7 +1296,9 @@ fn shell_wrapper_skip(word: &str, rest: &[String]) -> Option<usize> {
             }
         }
         "trap" => {
-            if rest.first().is_some_and(|token| token == "-") {
+            // `trap - EXIT` clears and `trap '' INT` ignores: neither names a
+            // handler function.
+            if rest.first().is_some_and(|token| token == "-" || token.is_empty()) {
                 None
             } else {
                 Some(0)
@@ -1304,6 +1318,10 @@ fn shell_command_words(line: &str) -> Vec<String> {
     let mut i = 0usize;
     while i < toks.len() {
         let token = toks[i].as_str();
+        if token.is_empty() {
+            i += 1;
+            continue;
+        }
         if matches!(token, ";" | "|" | "&" | "(" | ")" | "{" | "}") {
             expect = true;
             i += 1;
@@ -1629,10 +1647,13 @@ fn shell_variable_symbols(line: &str) -> Vec<(String, bool)> {
     let mut expect = true;
     // Some(local): the declaration keyword before the assignment.
     let mut declare: Option<bool> = None;
+    // `declare -A m` / `declare -a a` declares the name that follows.
+    let mut array_decl = false;
     for token in &toks {
         if matches!(token.as_str(), ";" | "|" | "&" | "(" | ")" | "{" | "}") {
             expect = true;
             declare = None;
+            array_decl = false;
             continue;
         }
         if matches!(token.as_str(), "local" | "declare" | "typeset") {
@@ -1650,6 +1671,21 @@ fn shell_variable_symbols(line: &str) -> Vec<(String, bool)> {
             if token == "-g" {
                 declare = Some(false);
             }
+            if token.contains('A') || token.contains('a') {
+                array_decl = true;
+            }
+            continue;
+        }
+        if declare.is_some() && array_decl {
+            array_decl = false;
+            if token.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                let local = declare.unwrap_or(false);
+                if !out.iter().any(|(seen, _)| seen == token) {
+                    out.push((token.clone(), local));
+                }
+            }
             continue;
         }
         if let Some(name) = shell_assignment_symbol(token) {
@@ -1660,10 +1696,12 @@ fn shell_variable_symbols(line: &str) -> Vec<(String, bool)> {
                 }
             }
             // `x=1 y=2 cmd`: the assignments leave the command position open.
+            array_decl = false;
             continue;
         }
         expect = false;
         declare = None;
+        array_decl = false;
     }
     out
 }
@@ -1739,6 +1777,8 @@ fn shell_param_name(bytes: &[u8], at: usize) -> (Option<String>, usize) {
 /// The leading identifier of a parameter expansion's inside: `x` in
 /// `x:-default`, `x[0]` and `x#pat`. A `#`, `!` or digit first reads nothing.
 fn shell_leading_name(inner: &[u8]) -> Option<String> {
+    // `${#arr[@]}` is the length of arr: it still reads arr.
+    let inner = inner.strip_prefix(b"#").unwrap_or(inner);
     let first = *inner.first()?;
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;

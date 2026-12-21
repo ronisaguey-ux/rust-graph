@@ -487,3 +487,73 @@ fn a_comment_substitution_is_ignored() {
     let json = tree.json();
     assert!(!edge(&json, "main.sh:<module>", "main.sh:build", 2), "a comment was read as a command");
 }
+
+#[test]
+fn trap_references_the_handler_function() {
+    let tree = Tree::new(
+        "trap-fn",
+        &[("main.sh", "cleanup() { :; }\non_sig() { :; }\ntrap cleanup EXIT\ntrap 'on_sig' INT\ntrap - HUP\ntrap '' TERM\n")],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:cleanup", 3), "trap cleanup did not reference cleanup");
+    assert!(edge(&json, "main.sh:<module>", "main.sh:on_sig", 4), "trap 'on_sig' did not reference on_sig");
+    assert!(!json.contains("\"callee\":\"main.sh:HUP\""), "trap - referenced a signal");
+    assert!(!json.contains("\"callee\":\"main.sh:TERM\""), "trap '' referenced a signal");
+}
+
+#[test]
+fn xargs_references_the_function_it_runs() {
+    let tree = Tree::new(
+        "xargs-fn",
+        &[("main.sh", "process() { :; }\nprintf x | xargs -n1 process\n")],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:process", 2), "xargs did not reference process");
+}
+
+#[test]
+fn an_array_is_one_symbol_read_once() {
+    let tree = Tree::new(
+        "array",
+        &[("main.sh", "arr=(a b c)\narr+=(d)\necho \"${arr[0]}\" \"${arr[@]}\" \"${#arr[@]}\"\n")],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:arr", 3), "an array expansion did not read arr");
+    assert_eq!(json.matches("\"id\":\"main.sh:arr\"").count(), 1, "arr was declared more than once");
+    assert_eq!(json.matches("\"callee\":\"main.sh:arr\"").count(), 1, "arr was read more than once on one line");
+}
+
+#[test]
+fn an_associative_array_is_one_symbol() {
+    let tree = Tree::new(
+        "assoc",
+        &[("main.sh", "declare -A m\nm[key]=v\necho \"${m[key]}\"\n")],
+    );
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:m", 3), "an associative element did not read m");
+    assert_eq!(json.matches("\"id\":\"main.sh:m\"").count(), 1, "m was declared more than once");
+    // The declaration alone is a symbol: a read before any element assignment
+    // still names m.
+    let declared = Tree::new("assoc-declare", &[("main.sh", "declare -A m\necho \"${m[key]}\"\n")]);
+    assert!(edge(&declared.json(), "main.sh:<module>", "main.sh:m", 2), "declare -A did not define m");}
+
+#[test]
+fn an_unknown_trap_handler_invents_nothing() {
+    let tree = Tree::new("trap-unknown", &[("main.sh", "trap 'unknown_fn' EXIT\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:unknown_fn\""), "an undeclared trap handler resolved");
+}
+
+#[test]
+fn xargs_echo_invents_no_project_function() {
+    let tree = Tree::new("xargs-echo", &[("main.sh", "xargs echo\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:echo\""), "xargs echo resolved to a project function");
+}
+
+#[test]
+fn an_array_in_a_single_quoted_string_is_text() {
+    let tree = Tree::new("array-text", &[("main.sh", "arr=(a b)\necho '$arr'\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:arr\""), "a single-quoted array name was read");
+}
