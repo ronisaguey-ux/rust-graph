@@ -2012,7 +2012,217 @@ impl<'a> Walker<'a> {
                 sym.events = out;
             }
         }
+        self.ruby_refs();
         // RB_R38_NEXT
+    }
+
+    /// Accessors, mixins and symbol-to-proc callbacks.
+    ///
+    /// `attr_reader :a` declares `A.a`, `attr_writer :a` declares `A.a=`,
+    /// and `obj.a` / `obj.a = v` reference them when `obj`'s class is known
+    /// in the file (`obj = A.new`, `self`, or a constant). `include M` names
+    /// M and makes its instance methods reachable through the class's bases.
+    /// `&:sym` and `&method(:foo)` reference `sym` and `foo`.
+    pub(crate) fn ruby_refs(&mut self) {
+        if self.facts.symbols.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(self.src);
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() {
+            return;
+        }
+        let owner_at = |syms: &[Symbol], line: u32| -> usize {
+            syms.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, symbol)| symbol.line <= line && line <= symbol.end_line)
+                .max_by_key(|(_, symbol)| symbol.line)
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        };
+        let class_at = |syms: &[Symbol], line: u32| -> String {
+            let index = owner_at(syms, line);
+            let symbol = &syms[index];
+            if symbol.kind == KIND_CLASS {
+                symbol.name.clone()
+            } else {
+                symbol.owner.clone()
+            }
+        };
+        let id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'@';
+        let id_cont = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'?' | b'!');
+
+        // `obj = A.new`: the receiver's class is written in the same file.
+        let mut typed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for line in &lines {
+            let trimmed = line.trim();
+            let Some((left, right)) = trimmed.split_once('=') else { continue };
+            if right.trim_start().chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+                let class: String = right
+                    .trim_start()
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    .collect();
+                let var = left.trim().trim_start_matches('@').to_string();
+                if !var.is_empty() && !class.is_empty() {
+                    if !self.facts.vars.iter().any(|(known, _)| known == &var) {
+                        self.facts.vars.push((var.clone(), class.clone()));
+                    }
+                    typed.insert(var, class);
+                }
+            }
+        }
+
+        let mut readers: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
+        let mut writers: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
+        let mut edges: Vec<(u32, String)> = Vec::new();
+        let mut bases: Vec<(usize, String)> = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let line_no = (index + 1) as u32;
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let owner = class_at(&self.facts.symbols, line_no);
+            for (keyword, reader, writer) in [
+                ("attr_reader", true, false),
+                ("attr_writer", false, true),
+                ("attr_accessor", true, true),
+            ] {
+                let Some(rest) = trimmed.strip_prefix(keyword) else { continue };
+                if !rest.starts_with(' ') && !rest.starts_with('(') {
+                    continue;
+                }
+                for name in rest.split([',', '(', ')', ' ']).filter_map(|part| {
+                    let name = part.trim().trim_start_matches(':');
+                    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then(|| name.to_string())
+                }) {
+                    if reader {
+                        readers.entry(owner.clone()).or_default().insert(name.clone());
+                        if !self.facts.symbols.iter().any(|s| s.owner == owner && s.name == name) {
+                            self.add_symbol(name.clone(), owner.clone(), KIND_FUNCTION, line_no, Vec::new());
+                        }
+                    }
+                    if writer {
+                        let setter = format!("{name}=");
+                        writers.entry(owner.clone()).or_default().insert(setter.clone());
+                        if !self.facts.symbols.iter().any(|s| s.owner == owner && s.name == setter) {
+                            self.add_symbol(setter, owner.clone(), KIND_FUNCTION, line_no, Vec::new());
+                        }
+                    }
+                }
+            }
+            for keyword in ["include", "extend", "prepend"] {
+                let Some(rest) = trimmed.strip_prefix(keyword) else { continue };
+                if !rest.starts_with(' ') {
+                    continue;
+                }
+                for module in rest.split([',', ' ']).filter(|part| {
+                    !part.is_empty() && part.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+                }) {
+                    let module = module.trim();
+                    edges.push((owner_at(&self.facts.symbols, line_no) as u32, module.to_string()));
+                    if let Some(target) = self.facts.symbols.iter().position(|s| s.kind == KIND_CLASS && s.name == module) {
+                        bases.push((owner_at(&self.facts.symbols, line_no), self.facts.symbols[target].name.clone()));
+                    }
+                }
+            }
+            // `&:sym` and `&method(:foo)` name the method they turn into a proc.
+            let mut rest = trimmed;
+            while let Some(at) = rest.find("&:") {
+                let tail = &rest[at + 2..];
+                let name: String = tail.chars().take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '?' | '!')).collect();
+                let consumed = name.len().min(tail.len());
+                if !name.is_empty() {
+                    edges.push((owner_at(&self.facts.symbols, line_no) as u32, name));
+                }
+                rest = &tail[consumed..];
+            }
+            if let Some(at) = trimmed.find("&method(") {
+                let tail = &trimmed[at + 8..];
+                let name: String = tail
+                    .trim_start()
+                    .trim_start_matches(':')
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '?' | '!'))
+                    .collect();
+                if !name.is_empty() {
+                    edges.push((owner_at(&self.facts.symbols, line_no) as u32, name));
+                }
+            }
+            // `recv.name` and `recv.name = v`.
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if !id_start(bytes[i]) {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                i += 1;
+                while i < bytes.len() && id_cont(bytes[i]) {
+                    i += 1;
+                }
+                let receiver = &line[start..i];
+                if bytes.get(i) != Some(&b'.') {
+                    continue;
+                }
+                let name_start = i + 1;
+                let mut j = name_start;
+                while j < bytes.len() && id_cont(bytes[j]) {
+                    j += 1;
+                }
+                if j == name_start {
+                    continue;
+                }
+                let name = &line[name_start..j];
+                let mut after = j;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                let write = bytes.get(after) == Some(&b'=')
+                    && bytes.get(after + 1) != Some(&b'=')
+                    && after.checked_sub(1).map(|p| bytes[p]) != Some(b'=');
+                let class = if receiver == "self" {
+                    Some(class_at(&self.facts.symbols, line_no))
+                } else if receiver.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+                    Some(receiver.to_string())
+                } else {
+                    typed.get(receiver.trim_start_matches('@')).cloned()
+                };
+                if let Some(class) = class {
+                    let known = if write {
+                        writers.get(&class).is_some_and(|names| names.contains(&format!("{name}=")))
+                    } else {
+                        readers.get(&class).is_some_and(|names| names.contains(name))
+                    };
+                    if known {
+                        // `self` is the enclosing class, spelled so the
+                        // resolver can reach the member without a receiver
+                        // type on the method symbol.
+                        let spelled = if receiver == "self" { class.as_str() } else { receiver };
+                        let path = format!("{spelled}.{name}{}", if write { "=" } else { "" });
+                        edges.push((owner_at(&self.facts.symbols, line_no) as u32, path));
+                    }
+                }
+                i = j;
+            }
+        }
+        for (owner, module) in bases {
+            let bases = &mut self.facts.symbols[owner].bases;
+            if !bases.contains(&module) {
+                bases.push(module);
+            }
+        }
+        for (owner, path) in edges {
+            let owner = owner as usize;
+            if self.facts.symbols[owner].calls.iter().any(|call| call.path == path) {
+                continue;
+            }
+            let line = self.facts.symbols[owner].line.max(1);
+            self.facts.symbols[owner].calls.push(Call { path, line });
+        }
     }
 
     pub(crate) fn augment_ruby_r2(&mut self) {
