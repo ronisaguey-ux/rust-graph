@@ -65,31 +65,50 @@ impl<'a> Walker<'a> {
             }
         }
 
-        // Variables: an assignment defines a file-scope variable symbol, and
-        // a `$name` read is a call to it. A variable assigned and never read
-        // keeps no reference (a real unused finding); a read of an unassigned
-        // name resolves to nothing.
+        // Variables: an assignment defines a symbol, and a `$name` read is a
+        // call to it. `local x` inside a function is owned by that function, so
+        // only reads in the same function link to it; a plain assignment is
+        // file scope. A variable assigned and never read keeps no reference (a
+        // real unused finding); a read of an unassigned name resolves to
+        // nothing.
+        let functions_at: Vec<(u32, String)> = self
+            .facts
+            .symbols
+            .iter()
+            .filter(|sym| sym.kind == KIND_FUNCTION && sym.owner.is_empty())
+            .map(|sym| (sym.line, sym.key.clone()))
+            .collect();
+        let owner_at = |line: u32| -> String {
+            functions_at
+                .iter()
+                .filter(|(at, _)| *at <= line)
+                .max_by_key(|(at, _)| *at)
+                .map(|(_, key)| key.clone())
+                .unwrap_or_default()
+        };
         let mut var_taken: std::collections::HashSet<String> =
             self.facts.symbols.iter().map(|sym| sym.key.clone()).collect();
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
             if heredoc_skip[ln32 as usize] { continue; }
-            for name in shell_variable_symbols(raw_line) {
-                if var_taken.insert(name.clone()) {
+            for (name, local) in shell_variable_symbols(raw_line) {
+                let owner = if local { owner_at(ln32) } else { String::new() };
+                let key = if owner.is_empty() { name.clone() } else { format!("{owner}.{name}") };
+                if var_taken.insert(key.clone()) {
+                    let visibility = if owner.is_empty() { VIS_PUBLIC } else { VIS_PRIVATE };
                     self.facts.symbols.push(Symbol {
-                        key: name.clone(),
+                        key,
                         name,
-                        owner: String::new(),
+                        owner,
                         kind: KIND_VARIABLE,
                         line: ln32,
                         end_line: n_lines as u32,
+                        visibility,
                         ..Symbol::default()
                     });
                 }
             }
         }
-        // 2. Add shell `source` / `.` imports. The target may be an expression
-        // the file states statically - `$(dirname "$0")/lib.sh`,
         // `${BASH_SOURCE[0]%/*}/lib.sh`, `$SCRIPT_DIR/lib.sh` with one literal
         // assignment - or a plain path. A target that depends on a variable
         // with several values, a command's output or a positional argument is
@@ -1573,42 +1592,69 @@ fn shell_heredoc_open(line: &str) -> Option<(String, bool)> {
 /// A shell variable's symbol kind: not a callable and not a type, but a name
 /// that lives in the file scope and can be read.
 const KIND_VARIABLE: u8 = 3;
-
 /// The variables a line assigns at command position, or after `local`,
-/// `export`, `readonly`, `declare` or `typeset`. `x=1 cmd` assigns x and still
-/// opens a command; `x[i]=v` and `x+=v` are assignments to x.
-fn shell_variable_symbols(line: &str) -> Vec<String> {
+/// `export`, `readonly`, `declare` or `typeset`, each with whether the
+/// assignment is function-local. `x=1 cmd` assigns x and still opens a
+/// command; `x[i]=v` and `x+=v` are assignments to x; a `for` binder is a
+/// variable too.
+fn shell_variable_symbols(line: &str) -> Vec<(String, bool)> {
     let toks = shell_tokens(line);
-    let mut out = Vec::new();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    // `for f in *; do`: f is bound for the loop body.
+    if let Some(rest) = line.trim_start().strip_prefix("for ") {
+        let head = rest.trim_start();
+        if !head.starts_with('(') {
+            if let Some(name) = head.split_whitespace().next() {
+                if name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !out.iter().any(|(seen, _)| seen == name)
+                {
+                    out.push((name.to_string(), true));
+                }
+            }
+        }
+    }
     let mut expect = true;
-    let mut declare = false;
+    // Some(local): the declaration keyword before the assignment.
+    let mut declare: Option<bool> = None;
     for token in &toks {
         if matches!(token.as_str(), ";" | "|" | "&" | "(" | ")" | "{" | "}") {
             expect = true;
-            declare = false;
+            declare = None;
             continue;
         }
-        if matches!(token.as_str(), "local" | "export" | "readonly" | "declare" | "typeset") {
-            declare = true;
+        if matches!(token.as_str(), "local" | "declare" | "typeset") {
+            declare = Some(true);
             expect = false;
             continue;
         }
-        if declare && token.starts_with('-') {
+        if matches!(token.as_str(), "export" | "readonly") {
+            declare = Some(false);
+            expect = false;
+            continue;
+        }
+        if declare.is_some() && token.starts_with('-') {
+            // `declare -g x` makes x global even inside a function.
+            if token == "-g" {
+                declare = Some(false);
+            }
             continue;
         }
         if let Some(name) = shell_assignment_symbol(token) {
-            if (expect || declare) && !out.contains(&name) {
-                out.push(name);
+            if expect || declare.is_some() {
+                let local = declare.unwrap_or(false);
+                if !out.iter().any(|(seen, _)| *seen == name) {
+                    out.push((name, local));
+                }
             }
             // `x=1 y=2 cmd`: the assignments leave the command position open.
             continue;
         }
         expect = false;
-        declare = false;
+        declare = None;
     }
     out
 }
-
 /// The variable an assignment word names: `x=1`, `x+=1`, `x[i]=1`.
 fn shell_assignment_symbol(word: &str) -> Option<String> {
     let eq = word.find('=')?;

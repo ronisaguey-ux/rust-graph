@@ -1119,6 +1119,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             return Outcome::Unknown;
         }
+        // A bare name inside a function resolves to that function's own member
+        // when the extractor declared one: a shell `local x` is a symbol owned
+        // by the function, not a file-level name.
+        if symbol.kind == KIND_FUNCTION && !path.contains('.') && !symbol.key.is_empty() {
+            if let Some(row) = self.index.member(file, hash(&symbol.key), hash(path)) {
+                return Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "function-scope", constructor: false });
+            }
+        }
         // `obj.x = v` writes the target, so an accessor pair resolves the
         // assignment to its setter rather than the first row (the getter).
         let assignment = symbol.calls.get(position).is_some_and(|call| {
