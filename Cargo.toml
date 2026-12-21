@@ -57,3 +57,762 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[[test]]
+name = "c_family_reader"
+path = "tests/c_family_reader.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "coroner_facts"
+path = "tests/coroner_facts.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "deep_facts"
+path = "tests/deep_facts.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "deep_nesting"
+path = "tests/deep_nesting.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "fact_loss"
+path = "tests/fact_loss.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_awk_call_arguments"
+path = "tests/facts_awk_call_arguments.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_c_family_fixtures"
+path = "tests/facts_c_family_fixtures.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_c_preprocessor"
+path = "tests/facts_c_preprocessor.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_calls_expr_positions"
+path = "tests/facts_calls_expr_positions.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_clojure_call_wrapper"
+path = "tests/facts_clojure_call_wrapper.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_const_members"
+path = "tests/facts_const_members.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_crystal_macro_call"
+path = "tests/facts_crystal_macro_call.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_crystal_return_type"
+path = "tests/facts_crystal_return_type.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_dart_named_bool"
+path = "tests/facts_dart_named_bool.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_deep_facts_escape"
+path = "tests/facts_deep_facts_escape.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_elixir_behaviours"
+path = "tests/facts_elixir_behaviours.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_elixir_heex"
+path = "tests/facts_elixir_heex.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_enum_variant_refs"
+path = "tests/facts_enum_variant_refs.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_fn_value_refs"
+path = "tests/facts_fn_value_refs.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_fortran_char_boundary"
+path = "tests/facts_fortran_char_boundary.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_go_java"
+path = "tests/facts_go_java.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_go_keywords"
+path = "tests/facts_go_keywords.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_go_receiver"
+path = "tests/facts_go_receiver.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_groovy_bare_fields"
+path = "tests/facts_groovy_bare_fields.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_haskell_member_events"
+path = "tests/facts_haskell_member_events.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_java_csharp"
+path = "tests/facts_java_csharp.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_app_share"
+path = "tests/facts_js_app_share.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_as_name"
+path = "tests/facts_js_as_name.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_async_name"
+path = "tests/facts_js_async_name.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_built_require_path"
+path = "tests/facts_js_built_require_path.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_chained_assign_arrow"
+path = "tests/facts_js_chained_assign_arrow.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_class_field_require"
+path = "tests/facts_js_class_field_require.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_declarator_list"
+path = "tests/facts_js_declarator_list.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_destructuring"
+path = "tests/facts_js_destructuring.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_for_header_row"
+path = "tests/facts_js_for_header_row.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_for_init_fn_value"
+path = "tests/facts_js_for_init_fn_value.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_for_init_lines"
+path = "tests/facts_js_for_init_lines.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_for_init_nested_assign"
+path = "tests/facts_js_for_init_nested_assign.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_for_switch_body"
+path = "tests/facts_js_for_switch_body.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_function_values"
+path = "tests/facts_js_function_values.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_jsx_children_expression"
+path = "tests/facts_js_jsx_children_expression.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_jsx_device"
+path = "tests/facts_js_jsx_device.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_keyword_class_name"
+path = "tests/facts_js_keyword_class_name.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_keyword_import_alias"
+path = "tests/facts_js_keyword_import_alias.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_keyword_property_function"
+path = "tests/facts_js_keyword_property_function.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_leading_operator"
+path = "tests/facts_js_leading_operator.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_member_definitions"
+path = "tests/facts_js_member_definitions.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_member_read"
+path = "tests/facts_js_member_read.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_method_body_require"
+path = "tests/facts_js_method_body_require.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_named_function_tail"
+path = "tests/facts_js_named_function_tail.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_new_target"
+path = "tests/facts_js_new_target.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_new_this_call"
+path = "tests/facts_js_new_this_call.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_object_pattern_class"
+path = "tests/facts_js_object_pattern_class.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_require_alias_name"
+path = "tests/facts_js_require_alias_name.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_template_require"
+path = "tests/facts_js_template_require.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_ternary_call_function"
+path = "tests/facts_js_ternary_call_function.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_js_this_key"
+path = "tests/facts_js_this_key.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_jsx_refs"
+path = "tests/facts_jsx_refs.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_jvm_interop"
+path = "tests/facts_jvm_interop.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_accessors"
+path = "tests/facts_kotlin_accessors.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_annotation_statement"
+path = "tests/facts_kotlin_annotation_statement.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_annotations"
+path = "tests/facts_kotlin_annotations.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_backtick_idents"
+path = "tests/facts_kotlin_backtick_idents.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_bare_accessor"
+path = "tests/facts_kotlin_bare_accessor.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_block_comments"
+path = "tests/facts_kotlin_block_comments.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_constructor_delegation"
+path = "tests/facts_kotlin_constructor_delegation.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_continuations"
+path = "tests/facts_kotlin_continuations.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_entry_list"
+path = "tests/facts_kotlin_entry_list.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_extension_receiver"
+path = "tests/facts_kotlin_extension_receiver.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_file_calls"
+path = "tests/facts_kotlin_file_calls.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_imports"
+path = "tests/facts_kotlin_imports.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_infix_parens"
+path = "tests/facts_kotlin_infix_parens.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_infix_tail"
+path = "tests/facts_kotlin_infix_tail.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_labelled_receiver"
+path = "tests/facts_kotlin_labelled_receiver.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_lambda_arrow"
+path = "tests/facts_kotlin_lambda_arrow.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_lambda_in_parens"
+path = "tests/facts_kotlin_lambda_in_parens.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_package_names"
+path = "tests/facts_kotlin_package_names.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_raw_strings"
+path = "tests/facts_kotlin_raw_strings.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_scripts"
+path = "tests/facts_kotlin_scripts.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_star_import"
+path = "tests/facts_kotlin_star_import.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_swift_interp"
+path = "tests/facts_kotlin_swift_interp.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_unary_continuation"
+path = "tests/facts_kotlin_unary_continuation.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_kotlin_when_arrow"
+path = "tests/facts_kotlin_when_arrow.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_lua_dotted_arg"
+path = "tests/facts_lua_dotted_arg.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_lua_key_json"
+path = "tests/facts_lua_key_json.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_matlab_call_args"
+path = "tests/facts_matlab_call_args.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_no_invented_suffix_calls"
+path = "tests/facts_no_invented_suffix_calls.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_objc_messages"
+path = "tests/facts_objc_messages.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_php_closure_symbol"
+path = "tests/facts_php_closure_symbol.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_php_lexer_heads"
+path = "tests/facts_php_lexer_heads.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_php_value_forms"
+path = "tests/facts_php_value_forms.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_promoted_members"
+path = "tests/facts_promoted_members.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_and_block_value"
+path = "tests/facts_rust_and_block_value.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_block_comments"
+path = "tests/facts_rust_block_comments.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_brace_macro_stmt"
+path = "tests/facts_rust_brace_macro_stmt.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_break_tuple"
+path = "tests/facts_rust_break_tuple.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_cfg_twins"
+path = "tests/facts_rust_cfg_twins.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_compound_assign_value"
+path = "tests/facts_rust_compound_assign_value.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_decl_macro"
+path = "tests/facts_rust_decl_macro.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_impl_paren"
+path = "tests/facts_rust_impl_paren.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_impl_reference"
+path = "tests/facts_rust_impl_reference.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_json"
+path = "tests/facts_rust_json.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_macro_grouped_use"
+path = "tests/facts_rust_macro_grouped_use.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_macro_refs"
+path = "tests/facts_rust_macro_refs.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_pipe_span_escape"
+path = "tests/facts_rust_pipe_span_escape.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_raw_string_scan"
+path = "tests/facts_rust_raw_string_scan.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_ref_pattern"
+path = "tests/facts_rust_ref_pattern.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_self_pointer"
+path = "tests/facts_rust_self_pointer.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_span_escape"
+path = "tests/facts_rust_span_escape.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_this_name"
+path = "tests/facts_rust_this_name.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_tt_bare_mut"
+path = "tests/facts_rust_tt_bare_mut.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_tt_struct_keyword"
+path = "tests/facts_rust_tt_struct_keyword.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_rust_use_alias_value"
+path = "tests/facts_rust_use_alias_value.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_shell_subscript"
+path = "tests/facts_shell_subscript.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_solidity_binary_args"
+path = "tests/facts_solidity_binary_args.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_swift_accessor_json"
+path = "tests/facts_swift_accessor_json.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_swift_callee_names"
+path = "tests/facts_swift_callee_names.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_swift_trailing_closure"
+path = "tests/facts_swift_trailing_closure.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_symbol_keys_unique"
+path = "tests/facts_symbol_keys_unique.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_tcl_augment_call"
+path = "tests/facts_tcl_augment_call.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_tcl_call_words"
+path = "tests/facts_tcl_call_words.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_ts_decl_merge"
+path = "tests/facts_ts_decl_merge.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_ts_declarations"
+path = "tests/facts_ts_declarations.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_ts_paren_async_arrow"
+path = "tests/facts_ts_paren_async_arrow.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_ts_type_imports"
+path = "tests/facts_ts_type_imports.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "facts_ts_type_refs"
+path = "tests/facts_ts_type_refs.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "fuzz_recovery"
+path = "tests/fuzz_recovery.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "guard_elm_call_argument"
+path = "tests/guard_elm_call_argument.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "guard_r_call_argument"
+path = "tests/guard_r_call_argument.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "guard_rust_grouped_value"
+path = "tests/guard_rust_grouped_value.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "guard_shared_key_rows"
+path = "tests/guard_shared_key_rows.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "guard_targets_tuple_field"
+path = "tests/guard_targets_tuple_field.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "guard_truth"
+path = "tests/guard_truth.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "guard_truth_haskell"
+path = "tests/guard_truth_haskell.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "impl_owners"
+path = "tests/impl_owners.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "js_coverage"
+path = "tests/js_coverage.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "per_language_gate"
+path = "tests/per_language_gate.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "python_coverage"
+path = "tests/python_coverage.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "r_deep_continuation"
+path = "tests/r_deep_continuation.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "registry"
+path = "tests/registry.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "resolved_receivers"
+path = "tests/resolved_receivers.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "rust_arm_merge"
+path = "tests/rust_arm_merge.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "rust_attributes"
+path = "tests/rust_attributes.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "rust_coverage"
+path = "tests/rust_coverage.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "rust_fields"
+path = "tests/rust_fields.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "rust_keywords"
+path = "tests/rust_keywords.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "rust_lifetimes"
+path = "tests/rust_lifetimes.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "rust_template_recovery"
+path = "tests/rust_template_recovery.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "scanners_parity"
+path = "tests/scanners_parity.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "scratch_class51"
+path = "tests/scratch_class51.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "ts_coverage"
+path = "tests/ts_coverage.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
+name = "x_event_nesting"
+path = "tests/x_event_nesting.rs"
+required-features = ["deep", "parser"]
