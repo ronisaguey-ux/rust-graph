@@ -6995,6 +6995,8 @@ impl<'a> Walker<'a> {
                     };
                     let type_position = after.starts_with('*')
                         || after.starts_with('&')
+                        // `Box<int> b;`: the specialization names the template.
+                        || after.starts_with('<')
                         || after.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
                         || before.ends_with("new")
                         || before.ends_with("sizeof(")

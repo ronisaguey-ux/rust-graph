@@ -481,3 +481,64 @@ void f(int a, int b) {
     assert!(!has_callee(&json, "b.cpp:Num.operator+"), "int + int is not the overload: {json}");
 }
 
+
+#[test]
+fn template_specialization_and_qualified_names_reference() {
+    let source = r#"
+template <typename T>
+class Box {
+    T value;
+};
+
+struct Foo {
+    static void staticMethod();
+    static const int CONST;
+};
+
+void use() {
+    Box<int> b;
+    Foo::staticMethod();
+    int c = Foo::CONST;
+    int items[2] = {1, 2};
+    for (auto& x : items) {
+        (void)x;
+    }
+    (void)b;
+    (void)c;
+}
+"#;
+    let json = Tree::new("template", &[("t.cpp", source)]).json();
+    assert!(has_callee(&json, "t.cpp:Box"), "Box<int> references Box: {json}");
+    // The members are declared but the class body opens no symbols for them,
+    // so the qualified names keep the owner reference and the member names stay
+    // unresolved rather than inventing declarations.
+    assert!(has_callee(&json, "t.cpp:Foo"), "Foo::staticMethod references the owner Foo: {json}");
+    assert!(json.contains(r#""Foo.staticMethod""#), "the qualified call keeps its member name: {json}");
+    assert!(json.contains(r#""CONST""#), "the qualified constant keeps its name: {json}");
+    assert!(!has_callee(&json, "t.cpp:Foo.staticMethod"), "no member symbol was declared: {json}");
+    assert!(!has_callee(&json, "t.cpp:Foo.CONST"), "no constant symbol was declared: {json}");
+    assert!(!json.contains(r#""name":"auto""#), "auto is not a declared symbol: {json}");
+}
+
+#[test]
+fn stl_and_unknown_receivers_invent_no_project_symbols() {
+    let source = r#"
+#include <vector>
+#include <string>
+
+void use() {
+    std::vector<int> numbers;
+    numbers.push_back(1);
+    std::string name = "x";
+    unknown.method();
+    (void)name;
+}
+"#;
+    let json = Tree::new("stl", &[("s.cpp", source)]).json();
+    assert!(!json.contains(r#""callee":"s.cpp:int""#), "int is not a project class: {json}");
+    assert!(!json.contains(r#""callee":"s.cpp:std""#), "std is not a project class: {json}");
+    assert!(!json.contains(r#""callee":"s.cpp:vector""#), "the STL container is not a project symbol: {json}");
+    assert!(!json.contains(r#""callee":"s.cpp:string""#), "std::string is not a project symbol: {json}");
+    assert!(!json.lines().any(|line| line.contains(r#""callee":"s.cpp:method""#) || line.contains(r#""callee":"s.cpp:unknown.method""#)), "an unknown receiver method stays unresolved: {json}");
+}
+
