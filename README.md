@@ -142,12 +142,11 @@ MATLAB look alike at a glance and do not at the first line.
 The table is the whole language set in one place: the extensions a file is
 recognised by, how many files of that language fell back to the lexer in the
 last full sweep, what they cost in loss rows, and whether the CST reader already
-carries a fact table for it (`--deep`). Every language has its own reader module under
-`src/deep_facts/` (one file per language; C, C++ and Objective-C share
-`c_family.rs`, JavaScript and TypeScript share `javascript.rs`, Visual Basic and
-VB.NET share `vbnet.rs`), so `--deep` produces facts for all of them, not just a
-parse. The grammars live in `crates/deep-grammars` and some still degrade on real
-code; the loss-row column is where that shows.
+carries a fact table for it (`--deep`). All 43 languages have a CST grammar in
+`crates/deep-grammars`, but only six rows (five readers: Python, JavaScript and
+TypeScript, Rust, Go, Java) have a fact table under `src/deep_facts/`; the rest
+parse and then stay on the lexer path. The grammars live in `crates/deep-grammars`
+and some still degrade on real code; the loss-row column is where that shows.
 `—` in the loss-row column means that language was under the file gate when the
 sweep ran and its rows were not counted separately.
 
@@ -512,17 +511,4 @@ runs a modified rust-graph as a network service must publish their changes,
 which is the point of building it in public and keeping the analyser that
 consumes it private.
 
-## Our stack
-
-Built inside our own agent stack and recommended alongside it:
-
-- [tool-call-compactor](https://github.com/ronisaguey-ux/tool-call-compactor) — one MCP entry point for an agent: grouped tools, budgeted results, a single config line.
-- [wake-condom](https://github.com/ronisaguey-ux/wake-condom) — delivers a wake into a pinned agent session, budget-checked and quiet-hours aware.
-- [commit-condom](https://github.com/ronisaguey-ux/commit-condom) — the pre-push gate these commits go through: file and line caps, conventional subjects, secret scan.
-- [token-condom](https://github.com/ronisaguey-ux/token-condom) — trims tool output (JSON, logs, tables) before it reaches the model.
-- [memory-condom](https://github.com/ronisaguey-ux/memory-condom) — append-only agent memory rendered into AGENTS.md, artifacts for the long text.
-- [secret-condom](https://github.com/ronisaguey-ux/secret-condom) — keeps credentials out of the tree and out of every diff.
-- [free-ai](https://github.com/ronisaguey-ux/free-ai) — the fallback model lane when the paid provider is down or rate-limited.
-
-This project still runs standalone, but outside that stack you re-wire delivery, model fallback and
-the commit gate yourself.
+Contributions require signing the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
