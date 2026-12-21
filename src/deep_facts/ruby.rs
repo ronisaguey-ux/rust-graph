@@ -2041,17 +2041,41 @@ impl<'a> Walker<'a> {
                 .map(|(index, _)| index)
                 .unwrap_or(0)
         };
-        let class_at = |syms: &[Symbol], line: u32| -> String {
-            let index = owner_at(syms, line);
-            let symbol = &syms[index];
-            if symbol.kind == KIND_CLASS {
-                symbol.name.clone()
-            } else {
-                symbol.owner.clone()
+        // The nearest `class`/`module` written above the line is the owner a
+        // metaprogramming call runs in; symbol spans are rough for Ruby.
+        let class_at = |_syms: &[Symbol], line: u32| -> String {
+            for index in (0..line as usize).rev() {
+                let trimmed = lines.get(index.saturating_sub(1)).map(|line| line.trim()).unwrap_or("");
+                if let Some(rest) = trimmed.strip_prefix("class ").or_else(|| trimmed.strip_prefix("module ")) {
+                    let name: String = rest.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
+                    if !name.is_empty() {
+                        return name;
+                    }
+                }
             }
+            String::new()
         };
         let id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'@';
         let id_cont = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'?' | b'!');
+        // `:name` literals, in order; a variable or `:@ivar` names none.
+        let symbol_args = |text: &str| -> Vec<String> {
+            let bytes = text.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b':' && bytes[i + 1] != b':' && bytes[i + 1].is_ascii_alphabetic() || (bytes[i] == b':' && bytes.get(i + 1) == Some(&b'_')) {
+                    let start = i + 1;
+                    i = start;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'?' | b'!')) {
+                        i += 1;
+                    }
+                    out.push(text[start..i].to_string());
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        };
 
         // `obj = A.new`: the receiver's class is written in the same file.
         let mut typed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -2078,6 +2102,9 @@ impl<'a> Walker<'a> {
         let mut writers: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
         let mut edges: Vec<(u32, String)> = Vec::new();
         let mut bases: Vec<(usize, String)> = Vec::new();
+        let mut members: Vec<(String, String, u32)> = Vec::new();
+        let mut renames: Vec<(usize, String, String)> = Vec::new();
+        let mut class_new: Option<(String, i32)> = None;
         for (index, line) in lines.iter().enumerate() {
             let line_no = (index + 1) as u32;
             let trimmed = line.trim();
@@ -2151,6 +2178,89 @@ impl<'a> Walker<'a> {
                     edges.push((owner_at(&self.facts.symbols, line_no) as u32, name));
                 }
             }
+            // Metaprogramming declares members the source never writes as
+            // `def`: only a literal name declares one, a variable invents none.
+            if let Some(rest) = trimmed.strip_prefix("define_method") {
+                if let Some(name) = symbol_args(rest).into_iter().next() {
+                    members.push((owner.clone(), name, line_no));
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("def_delegators") {
+                // The first argument is the delegation target; an `:@ivar` target is
+                // not a symbol literal, so it never entered the list.
+                let skip = usize::from(!rest.split(',').next().unwrap_or("").contains(":@"));
+                for name in symbol_args(rest).into_iter().skip(skip) {
+                    members.push((owner.clone(), name, line_no));
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("delegate") {
+                if let Some(name) = symbol_args(rest).into_iter().next() {
+                    members.push((owner.clone(), name, line_no));
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("alias_method") {
+                let names = symbol_args(rest);
+                if let (Some(new), Some(old)) = (names.first(), names.get(1)) {
+                    members.push((owner.clone(), new.clone(), line_no));
+                    edges.push((owner_at(&self.facts.symbols, line_no) as u32, format!("{owner}.{old}")));
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("module_function") {
+                for name in symbol_args(rest) {
+                    edges.push((owner_at(&self.facts.symbols, line_no) as u32, format!("{owner}.{name}")));
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("def self.") {
+                let name: String = rest.chars().take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '?' | '!')).collect();
+                if !name.is_empty() {
+                    let qualified = format!("{owner}.self.{name}");
+                    if let Some(index) = self.facts.symbols.iter().position(|symbol| {
+                        symbol.key == qualified || symbol.name == format!("self.{name}") || symbol.owner == format!("{owner}.self")
+                    }) {
+                        // `M.f` written anywhere is a reference to the module
+                        // method; the plain dotted name is not otherwise a call.
+                        let spelled = format!("{owner}.{name}");
+                        if lines.iter().enumerate().any(|(other, text)| other + 1 != line_no as usize && text.contains(&spelled)) {
+                            if let Some(module) = self.facts.symbols.iter().position(|symbol| symbol.kind == KIND_CLASS && symbol.name == owner) {
+                                edges.push((module as u32, spelled));
+                            }
+                        }
+                        renames.push((index, owner.clone(), name));
+                    }
+                }
+            }
+            if let Some((left, right)) = trimmed.split_once('=') {
+                let (left, right) = (left.trim(), right.trim_start());
+                if right.starts_with("Class.new") {
+                    class_new = Some((left.to_string(), 1));
+                } else if right.starts_with("Struct.new") {
+                    for name in symbol_args(right) {
+                        members.push((left.to_string(), name, line_no));
+                    }
+                }
+            }
+            if let Some((owner_new, depth)) = class_new.as_mut() {
+                // A coarse block depth: the constructors and definitions that
+                // open a Ruby block, less each `end`.
+                let opens = [" do", "def ", "class ", "module ", "if ", "unless ", "case ", "begin", "while ", "until ", "for "]
+                    .iter()
+                    .filter(|word| trimmed.contains(*word))
+                    .count() as i32;
+                let ends = trimmed
+                    .split(|ch: char| !ch.is_ascii_alphanumeric())
+                    .filter(|word| *word == "end")
+                    .count() as i32;
+                *depth += opens - ends;
+                if let Some(rest) = trimmed.strip_prefix("def ") {
+                    let name: String = rest.chars().take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '?' | '!')).collect();
+                    if !name.is_empty() {
+                        members.push((owner_new.clone(), name, line_no));
+                    }
+                }
+            }
+            if class_new.as_ref().is_some_and(|(_, depth)| *depth <= 0) {
+                class_new = None;
+            }
             // `recv.name` and `recv.name = v`.
             let bytes = line.as_bytes();
             let mut i = 0;
@@ -2207,6 +2317,16 @@ impl<'a> Walker<'a> {
                     }
                 }
                 i = j;
+            }
+        }
+        for (index, owner, name) in renames {
+            self.facts.symbols[index].owner = owner.clone();
+            self.facts.symbols[index].name = name.clone();
+            self.facts.symbols[index].key = if owner.is_empty() { name } else { format!("{owner}.{name}") };
+        }
+        for (owner, name, line) in members {
+            if !self.facts.symbols.iter().any(|symbol| symbol.owner == owner && symbol.name == name) {
+                self.add_symbol(name, owner, KIND_FUNCTION, line, Vec::new());
             }
         }
         for (owner, module) in bases {

@@ -78,6 +78,52 @@ obj.zzz
     assert!(!has_edge(&json, "a.rb:Widget.run", "a.rb:Widget.zzz"), "an unknown member was referenced: {json}");
 }
 
+fn has_symbol(json: &str, id: &str) -> bool {
+    json.contains(&format!(r#""id":"{id}""#))
+}
+
+#[test]
+fn metaprogramming_declares_the_members_it_names() {
+    let source = "\
+module M
+  def self.f
+  end
+  def g
+  end
+  module_function :g
+end
+
+class C
+  define_method(:foo) { 1 }
+  define_method(name) { 2 }
+  def_delegators :@x, :a, :b
+  delegate :bar, to: :baz
+  def old_name
+  end
+  alias_method :new_name, :old_name
+end
+
+S = Struct.new(:x, :y)
+
+M.f
+M.g
+M.missing
+\"def foo\"
+";
+    let json = Tree::new("meta", &[("a.rb", source)]).json();
+    let ids: Vec<&str> = json.split("\"id\":\"").skip(1).map(|part| part.split('"').next().unwrap_or("")).collect();
+    for id in ["a.rb:M.f", "a.rb:C.foo", "a.rb:C.a", "a.rb:C.b", "a.rb:C.bar", "a.rb:C.new_name", "a.rb:S.x", "a.rb:S.y"] {
+        assert!(has_symbol(&json, id), "{id} not declared: {ids:?}");
+    }
+    assert!(has_edge(&json, "a.rb:M", "a.rb:M.f"), "M.f does not reference the module method: {json}");
+    assert!(has_edge(&json, "a.rb:M", "a.rb:M.g"), "module_function does not expose M.g: {json}");
+    assert!(has_edge(&json, "a.rb:C", "a.rb:C.old_name"), "alias_method does not reference old_name: {json}");
+    // A variable name and a string are not declarations, and a missing member is not an edge.
+    assert!(!has_symbol(&json, "a.rb:C.name"), "a variable define_method invented a symbol: {json}");
+    assert!(!has_symbol(&json, "a.rb:foo@"), "a string invented a symbol: {json}");
+    assert!(!has_edge(&json, "a.rb:<module>", "a.rb:M.missing"), "a missing method got an edge: {json}");
+}
+
 #[test]
 fn mixins_and_symbol_procs_reference_their_methods() {
     let source = "module Helpers
