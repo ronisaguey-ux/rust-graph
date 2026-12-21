@@ -1705,7 +1705,17 @@ impl<'a> Walker<'a> {
             .and_then(|node| self.child_of_kind(node, "parameter_list"))
             .or_else(|| children.iter().copied().find(|&child| self.kind(child) == "parameter_list"));
         let params = parameter_list.map(|list| self.c_params(list)).unwrap_or_default();
-        let owner = if self.frame().container { self.frame().class.clone() } else { String::new() };
+        // `Foo::bar()` outside the class still belongs to Foo: the scoped name
+        // is the owner, and without it `this->x` in the body could not find
+        // the field.
+        let mut owner = if self.frame().container { self.frame().class.clone() } else { String::new() };
+        if owner.is_empty() {
+            if let Some(scoped) = self.child_of_kind(id, "scoped_type_name") {
+                if let Some(path) = self.c_path(scoped) {
+                    owner = path.split('.').next().unwrap_or("").to_string();
+                }
+            }
+        }
         let index = self.add_symbol(name.clone(), owner.clone(), KIND_FUNCTION, line, params);
         // Virtual dispatch is a fact of the declaration: a base method marked
         // `virtual` (or pure) is the contract an override implements, and the
@@ -1894,6 +1904,7 @@ impl<'a> Walker<'a> {
         if let Some(body) = self
             .child_of_kind(id, "field_declaration_list")
             .or_else(|| self.child_of_kind(id, "struct_body"))
+            .or_else(|| self.child_of_kind(id, "class_body"))
         {
             self.c_field_events(body);
         }
@@ -1901,6 +1912,28 @@ impl<'a> Walker<'a> {
 
     /// One `x` event per member line inside an aggregate body.
     fn c_field_events(&mut self, body: u32) {
+        // A member declaration is a field symbol owned by its class:
+        // `int x;`, `Foo* p;`, `static const int N = 3;`. A method
+        // declaration has a parameter list and is not a field.
+        let owner = self.frame().class.clone();
+        if !owner.is_empty() {
+            for child in self.children(body) {
+                if !matches!(self.kind(child), "field_declaration" | "declaration" | "declaration_statement")
+                    || self.c_has_kind(child, "parameter_list")
+                {
+                    continue;
+                }
+                let line = self.line(child);
+                let declarators: Vec<u32> = self.children(child).into_iter().filter(|&node| self.kind(node) == "direct_declarator").collect();
+                for declarator in declarators {
+                    let Some(name) = self.declarator_of(declarator) else { continue };
+                    if self.facts.symbols.iter().any(|symbol| symbol.name == name && symbol.owner == owner) {
+                        continue;
+                    }
+                    self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, Vec::new());
+                }
+            }
+        }
         // `BIT(persist);`: the grammar reads a function-like macro member as a
         // type name followed by a declarator, and the lexer reads the same
         // tokens as a call to that name. curl's bit fields are 48 C++ files.
@@ -2245,6 +2278,8 @@ impl<'a> Walker<'a> {
             return None;
         }
         let key = keys.join(".");
+        // `.x = 1` names the field it initializes.
+        self.push_call_once(key.clone(), self.line(id));
         let mut name = "[\"n\",".to_string();
         push_string(&mut name, &key);
         name.push(']');

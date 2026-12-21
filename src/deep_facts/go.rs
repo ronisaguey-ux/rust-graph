@@ -11477,11 +11477,19 @@ fn dotted_piece(text: &str) -> bool {
                     // resolver's own member branches already bind. JS family only:
                     // the other readers spell member reads as their own nodes and
                     // are not changed here.
-                    if self.is_js() && path.contains('.') {
+                    if (self.is_js() || self.is_c()) && path.contains('.') {
                         let line = self.line(id);
                         let symbol = self.frame().symbol;
-                        if !self.facts.symbols[symbol].calls.iter().any(|call| call.path == path && call.line == line) {
-                            self.facts.symbols[symbol].calls.push(crate::facts::Call { path: path.clone(), line });
+                        // C++ spells the receiver `this`; the resolver's own
+                        // member branch reads `self`, as the path builder does
+                        // everywhere else.
+                        let reference = if let Some(member) = path.strip_prefix("this.") {
+                            format!("self.{member}")
+                        } else {
+                            path.clone()
+                        };
+                        if !self.facts.symbols[symbol].calls.iter().any(|call| call.path == reference && call.line == line) {
+                            self.facts.symbols[symbol].calls.push(crate::facts::Call { path: reference, line });
                         }
                     }
                     let mut out = "[\"n\",".to_string();
