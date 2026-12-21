@@ -1095,7 +1095,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     ) -> Outcome {
         if let Some(name) = path.strip_prefix('.') {
             if !name.is_empty() && !name.contains('.') {
-                if let Some(receiver) = self.receiver_call(file, symbol, position) {
+                let receiver = self.receiver_call(file, symbol, position);
+                if let Some(receiver) = receiver {
                     if let Some((class_file, class, strategy)) =
                         self.call_class(symbol, receiver as usize, file, facts, scope, 0)
                     {
@@ -1114,7 +1115,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
                 // `.active` in a switch over an enum has no receiver to hang on:
                 // the member name alone is the reference, and a unique member
-                // of that name in the file is what it names.
+                // of that name in the file is what it names. A receiver that
+                // exists but could not be typed is not that case: the call is
+                // on a value whose class the tree does not state, so it stays
+                // open rather than borrowing an unrelated member of the name.
+                if receiver.is_some() {
+                    return Outcome::Unknown;
+                }
                 return self.call(name, file, &symbol.owner, facts, scope);
             }
             return Outcome::Unknown;
