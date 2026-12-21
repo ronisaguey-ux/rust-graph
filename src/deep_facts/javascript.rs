@@ -15,6 +15,7 @@ impl<'a> Walker<'a> {
         self.declare_js_object_members(&lines);
         self.declare_js_private_members(&lines);
         self.declare_js_dynamic_imports(&lines);
+        self.declare_js_export_aliases(&lines);
         let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b == b'#' || b == b'@';
         let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
@@ -1406,7 +1407,7 @@ impl<'a> Walker<'a> {
     /// imported module's namespace, so a member read on it is the module's
     /// export. Record the namespace binding the way `import * as m` does.
     fn declare_js_dynamic_imports(&mut self, lines: &[&str]) {
-        let mut pending: Vec<(String, String, u32)> = Vec::new();
+        let mut pending: Vec<(String, Option<String>, u32)> = Vec::new();
         for (idx, raw) in lines.iter().enumerate() {
             let ln = idx as u32 + 1;
             let mut at = 0usize;
@@ -1419,19 +1420,29 @@ impl<'a> Walker<'a> {
                 };
                 let Some(close) = rest[1..].find(quote as char) else { continue };
                 let module = &rest[1..1 + close];
-                let after = rest[1 + close + 1..].trim_start();
-                let Some(after) = after.strip_prefix(')').map(str::trim_start) else { continue };
-                let Some(after) = after.strip_prefix(".then(").map(str::trim_start) else { continue };
-                let after = after.strip_prefix("function").map(str::trim_start).unwrap_or(after);
-                let Some(param) = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).find(|part| !part.is_empty()) else {
+                if module.is_empty() {
                     continue;
-                };
-                if !module.is_empty() {
-                    pending.push((module.to_string(), param.to_string(), ln));
                 }
+                // `import('./m').then(m => …)` binds the namespace parameter;
+                // a bare `import('./m')` still names the module.
+                let after = rest[1 + close + 1..].trim_start();
+                let alias = after
+                    .strip_prefix(')')
+                    .map(str::trim_start)
+                    .and_then(|after| after.strip_prefix(".then("))
+                    .map(str::trim_start)
+                    .map(|after| after.strip_prefix("function").map(str::trim_start).unwrap_or(after))
+                    .and_then(|after| {
+                        after
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                            .find(|part| !part.is_empty())
+                            .map(str::to_string)
+                    });
+                pending.push((module.to_string(), alias, ln));
             }
         }
         for (module, alias, line) in pending {
+            let alias = alias.unwrap_or_default();
             if self
                 .facts
                 .imports
@@ -1441,6 +1452,40 @@ impl<'a> Walker<'a> {
                 continue;
             }
             self.facts.imports.push(Import { module, name: String::new(), alias, kind: 0, line });
+        }
+    }
+
+    /// `export { b as c }` with no `from`: `c` is another name for the
+    /// binding `b` already has. When `b` is an import, add `c` as an alias
+    /// of the same module and name, so a consumer importing `c` follows the
+    /// chain.
+    fn declare_js_export_aliases(&mut self, lines: &[&str]) {
+        let mut pending: Vec<(String, Import, u32)> = Vec::new();
+        for (idx, raw) in lines.iter().enumerate() {
+            let ln = idx as u32 + 1;
+            let code = raw.trim();
+            let Some(rest) = code.strip_prefix("export").map(str::trim_start) else { continue };
+            let Some(rest) = rest.strip_prefix('{') else { continue };
+            let Some(close) = rest.find('}') else { continue };
+            if rest[close + 1..].trim_start().starts_with("from") {
+                continue;
+            }
+            for segment in rest[..close].split(',') {
+                let words: Vec<&str> = segment.split_whitespace().collect();
+                if words.len() < 3 || words[1] != "as" {
+                    continue;
+                }
+                let (local, alias) = (words[0], words[2]);
+                if let Some(import) = self.facts.imports.iter().find(|import| import.alias == local).cloned() {
+                    pending.push((alias.to_string(), import, ln));
+                }
+            }
+        }
+        for (alias, import, line) in pending {
+            if self.facts.imports.iter().any(|known| known.alias == alias && known.module == import.module) {
+                continue;
+            }
+            self.facts.imports.push(Import { alias, line, ..import });
         }
     }
     /// `for (var i = 0; i < a.length; i++) {`: the one-pass lexer reads the

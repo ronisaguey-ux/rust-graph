@@ -130,3 +130,86 @@ fn a_reexport_of_an_undeclared_name_stays_unresolved() {
     assert!(!has_edge(&json, "c.js:<module>", "b.js:missing", "call"), "bound the local twin: {json}");
     assert!(!has_edge(&json, "c.js:<module>", "a.js:other", "call"), "bound an unrelated name: {json}");
 }
+
+#[test]
+fn a_dynamic_import_inside_a_function_names_its_module() {
+    let json = Tree::new(
+        "dynamic-in-function",
+        &[
+            ("a.js", "export function foo() {}\n"),
+            ("b.js", "function load() {\n  return import('./a');\n}\nload();\n"),
+        ],
+    )
+    .json();
+    assert!(json.contains(r#""module":"./a","name":"","alias":""#), "the dynamic import is not recorded: {json}");
+    assert!(json.contains(r#""target":"a.js""#), "the dynamic import did not resolve: {json}");
+}
+
+#[test]
+fn a_star_chain_and_an_alias_chain_resolve() {
+    let json = Tree::new(
+        "star-chain",
+        &[
+            ("a.js", "export function foo() {}\n"),
+            ("b.js", "export * from './a';\n"),
+            ("c.js", "export * from './b';\n"),
+            ("d.js", "import { foo } from './c';\nfoo();\n"),
+        ],
+    )
+    .json();
+    assert!(has_edge(&json, "d.js:<module>", "a.js:foo", "call"), "{json}");
+
+    let json = Tree::new(
+        "alias-chain",
+        &[
+            ("a.js", "export function a() {}\n"),
+            ("b.js", "import { a as b } from './a';\nexport { b as c };\n"),
+            ("c.js", "import { c } from './b';\nc();\n"),
+        ],
+    )
+    .json();
+    assert!(has_edge(&json, "c.js:<module>", "a.js:a", "call"), "{json}");
+}
+
+#[test]
+fn commonjs_export_tables_reference_their_values() {
+    let json = Tree::new(
+        "commonjs-object",
+        &[("a.js", "function a() {}\nfunction b() {}\nmodule.exports = { a, b };\n")],
+    )
+    .json();
+    for name in ["a", "b"] {
+        assert!(has_edge(&json, "a.js:<module>", &format!("a.js:{name}"), "include"), "{name}: {json}");
+    }
+
+    let json = Tree::new(
+        "commonjs-value",
+        &[("a.js", "function foo() {}\nmodule.exports = foo;\n")],
+    )
+    .json();
+    assert!(has_edge(&json, "a.js:<module>", "a.js:foo", "include"), "{json}");
+
+    let json = Tree::new(
+        "commonjs-member",
+        &[("a.js", "function a() {}\nexports.a = a;\n")],
+    )
+    .json();
+    assert!(has_edge(&json, "a.js:<module>", "a.js:a", "call"), "{json}");
+}
+
+#[test]
+fn unresolved_dynamic_and_string_reexports_invent_nothing() {
+    let json = Tree::new(
+        "dynamic-missing",
+        &[("b.js", "function load() { return import('./missing'); }\n")],
+    )
+    .json();
+    assert!(!json.contains(r#""target":"missing.js""#), "a missing module resolved: {json}");
+
+    let json = Tree::new(
+        "string-reexport",
+        &[("b.js", "const text = \"export * from './a'\";\n")],
+    )
+    .json();
+    assert!(!json.contains(r#""module":"./a""#), "a string became a re-export: {json}");
+}
