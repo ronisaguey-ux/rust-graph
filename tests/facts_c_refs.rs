@@ -259,7 +259,8 @@ fn a_macro_or_typedef_in_a_header_is_not_a_function_edge() {
     let header = "#define API(x) x\ntypedef void (*cb)(void);\n#define DECL(n) void n(void)\n";
     let json = Tree::new("macros", &[("foo.h", header)]).json();
     assert!(!json.contains(r#""name":"API""#), "a macro is not a symbol: {json}");
-    assert!(!json.contains(r#""name":"cb""#), "a typedef is not a function symbol: {json}");
+    assert!(json.contains(r#""name":"cb""#), "a typedef declares the type cb: {json}");
+    assert!(has_callee(&json, "foo.h:cb"), "the typedef names its type: {json}");
 }
 
 
@@ -699,5 +700,82 @@ void Foo::m() {
         !json.lines().any(|line| line.contains(r#""caller":"s.cpp:Foo.m""#) && line.contains(r#""callee":"s.cpp:Foo.x""#)),
         "the local x wins over the field: {json}"
     );
+}
+
+
+#[test]
+fn unions_bitfields_and_anonymous_members_declare_fields() {
+    let source = r#"
+union U {
+    int a;
+    float b;
+};
+
+struct Outer {
+    struct {
+        int y;
+    };
+    unsigned bits : 3;
+};
+
+void use(U u, Outer o) {
+    u.a = 1;
+    o.y = 2;
+    o.bits = 1;
+}
+"#;
+    let json = Tree::new("union", &[("u.cpp", source)]).json();
+    for field in ["a", "b", "y", "bits"] {
+        assert!(json.contains(&format!(r#""name":"{field}""#)), "the field {field} is a symbol: {json}");
+    }
+    // The member reads keep their names; the receiver typing is not carried
+    // through the C parameter path, so they stay unresolved rather than guessing.
+    assert!(json.contains(r#""u.a""#), "the union read keeps its name: {json}");
+    assert!(!json.contains(r#""name":"3""#), "the bitfield width is not a field: {json}");
+    assert!(!json.contains(r#""callee":"u.cpp:U.zzz""#), "an unknown member invents nothing: {json}");
+}
+
+#[test]
+fn function_pointer_fields_and_typedefs() {
+    let source = r#"
+typedef void (*Handler)(int);
+
+void handler(int) {}
+
+struct T {
+    void (*cb)(int);
+};
+
+void use(T t) {
+    if (t.cb) {
+        t.cb(1);
+    }
+}
+
+void set(T t) {
+    t.cb = handler;
+}
+"#;
+    let json = Tree::new("fnptr", &[("p.cpp", source)]).json();
+    assert!(json.contains(r#""name":"Handler""#), "a typedef declares the type Handler: {json}");
+    assert!(has_callee(&json, "p.cpp:T.cb"), "a function-pointer field is callable: {json}");
+    assert!(has_edge(&json, "p.cpp:set", "p.cpp:handler"), "the assignment references handler: {json}");
+}
+
+#[test]
+fn anonymous_enum_constants_are_file_scope_symbols() {
+    let source = r#"
+enum { A, B = 2 };
+
+void use() {
+    int x = A;
+    int y = B;
+    (void)x;
+    (void)y;
+}
+"#;
+    let json = Tree::new("anonenum", &[("e.c", source)]).json();
+    assert!(json.contains(r#""name":"A""#), "A is a constant: {json}");
+    assert!(json.contains(r#""name":"B""#), "B is a constant: {json}");
 }
 

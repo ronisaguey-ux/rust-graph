@@ -1052,6 +1052,14 @@ impl<'a> Walker<'a> {
                 {
                     if let Some(name) = self.declarator_name(id) {
                         let line = self.line(id);
+                        // `typedef void (*Handler)(int);` declares a type, not
+                        // a field: it is named at file scope.
+                        if self.text_string(id).trim_start().starts_with("typedef")
+                            && self.c_has_kind(id, "parenthesized_declarator")
+                            && !self.facts.symbols.iter().any(|symbol| symbol.name == name && symbol.owner.is_empty())
+                        {
+                            self.add_symbol(name.clone(), String::new(), KIND_CLASS, line, Vec::new());
+                        }
                         // `virtual void run() = 0;` is a declaration, not a
                         // definition, so the walk opened no symbol for the
                         // interface contract. It is a method of its class all
@@ -1705,6 +1713,13 @@ impl<'a> Walker<'a> {
             .and_then(|node| self.child_of_kind(node, "parameter_list"))
             .or_else(|| children.iter().copied().find(|&child| self.kind(child) == "parameter_list"));
         let params = parameter_list.map(|list| self.c_params(list)).unwrap_or_default();
+        // A parameter's declared type is what a member call on it is resolved
+        // through: `U u; u.a` needs `u -> U`, exactly as the shared walk does
+        // for the languages it reads.
+        if let Some(list) = parameter_list {
+            let typed = self.param_types(list);
+            self.facts.vars.extend(typed);
+        }
         // `Foo::bar()` outside the class still belongs to Foo: the scoped name
         // is the owner, and without it `this->x` in the body could not find
         // the field.
@@ -1873,8 +1888,21 @@ impl<'a> Walker<'a> {
             if let Some(body) = self
                 .child_of_kind(id, "field_declaration_list")
                 .or_else(|| self.child_of_kind(id, "struct_body"))
+                .or_else(|| self.child_of_kind(id, "class_body"))
             {
                 self.c_field_events(body);
+            }
+            // `enum { A, B = 2 };`: an anonymous enum still declares its
+            // constants at file scope.
+            if let Some(body) = self.child_of_kind(id, "enum_body") {
+                for member in self.children(body) {
+                    if let Some(name) = self.first_identifier(member) {
+                        let line = self.line(member);
+                        if !self.facts.symbols.iter().any(|symbol| symbol.name == name && symbol.owner.is_empty()) {
+                            self.add_symbol(name, String::new(), KIND_FUNCTION, line, Vec::new());
+                        }
+                    }
+                }
             }
             return;
         };
@@ -1918,9 +1946,11 @@ impl<'a> Walker<'a> {
         let owner = self.frame().class.clone();
         if !owner.is_empty() {
             for child in self.children(body) {
-                if !matches!(self.kind(child), "field_declaration" | "declaration" | "declaration_statement")
-                    || self.c_has_kind(child, "parameter_list")
-                {
+                // A method declaration has a parameter list; a function
+                // pointer field `void (*cb)(int);` has one too but also a
+                // parenthesised declarator, and it is a field.
+                let method = self.c_has_kind(child, "parameter_list") && !self.c_has_kind(child, "parenthesized_declarator");
+                if !matches!(self.kind(child), "field_declaration" | "declaration" | "declaration_statement") || method {
                     continue;
                 }
                 let line = self.line(child);
