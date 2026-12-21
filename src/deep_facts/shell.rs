@@ -65,6 +65,29 @@ impl<'a> Walker<'a> {
             }
         }
 
+        // Variables: an assignment defines a file-scope variable symbol, and
+        // a `$name` read is a call to it. A variable assigned and never read
+        // keeps no reference (a real unused finding); a read of an unassigned
+        // name resolves to nothing.
+        let mut var_taken: std::collections::HashSet<String> =
+            self.facts.symbols.iter().map(|sym| sym.key.clone()).collect();
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let ln32 = (idx + 1) as u32;
+            if heredoc_skip[ln32 as usize] { continue; }
+            for name in shell_variable_symbols(raw_line) {
+                if var_taken.insert(name.clone()) {
+                    self.facts.symbols.push(Symbol {
+                        key: name.clone(),
+                        name,
+                        owner: String::new(),
+                        kind: KIND_VARIABLE,
+                        line: ln32,
+                        end_line: n_lines as u32,
+                        ..Symbol::default()
+                    });
+                }
+            }
+        }
         // 2. Add shell `source` / `.` imports. The target may be an expression
         // the file states statically - `$(dirname "$0")/lib.sh`,
         // `${BASH_SOURCE[0]%/*}/lib.sh`, `$SCRIPT_DIR/lib.sh` with one literal
@@ -230,6 +253,16 @@ impl<'a> Walker<'a> {
                 for &si in &call_syms {
                     if si < n_syms && existing_calls[si].insert((word.clone(), ln32)) {
                         self.facts.symbols[si].calls.push(Call { path: word.clone(), line: ln32 });
+                    }
+                }
+            }
+            // Every `$x`, `${x...}`, `"$x"` in code is a read of x. A name with
+            // no assignment is still recorded: the resolver leaves it
+            // unresolved, which is the answer.
+            for name in shell_variable_reads(raw_line) {
+                for &si in &call_syms {
+                    if si < n_syms && existing_calls[si].insert((name.clone(), ln32)) {
+                        self.facts.symbols[si].calls.push(Call { path: name.clone(), line: ln32 });
                     }
                 }
             }
@@ -488,7 +521,25 @@ impl<'a> Walker<'a> {
             sym.key = leaf.clone();
             taken.insert(leaf);
         }
-    }
+        // A name written inside a string or a comment is text, not a
+        // reference. The CST and the passes above read words by text, so a
+        // call it recorded for a word that lives only in quoted or commented
+        // text is dropped here - unless the same name also stands as code on
+        // the line (`x=1; echo '$x'`).
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let line = (idx + 1) as u32;
+            let text = shell_text_names(raw_line);
+            if text.is_empty() {
+                continue;
+            }
+            let code = shell_code_names(raw_line);
+            for sym in &mut self.facts.symbols {
+                sym.calls.retain(|call| {
+                    let leaf = call.path.rsplit('.').next().unwrap_or(&call.path);
+                    call.line != line || !text.contains(leaf) || code.contains(leaf)
+                });
+            }
+        }    }
 
     pub(crate) fn augment_shell_r50(&mut self) {
         let text = String::from_utf8_lossy(self.src);
@@ -1517,4 +1568,177 @@ fn shell_heredoc_open(line: &str) -> Option<(String, bool)> {
         i += 1;
     }
     None
+}
+
+/// A shell variable's symbol kind: not a callable and not a type, but a name
+/// that lives in the file scope and can be read.
+const KIND_VARIABLE: u8 = 3;
+
+/// The variables a line assigns at command position, or after `local`,
+/// `export`, `readonly`, `declare` or `typeset`. `x=1 cmd` assigns x and still
+/// opens a command; `x[i]=v` and `x+=v` are assignments to x.
+fn shell_variable_symbols(line: &str) -> Vec<String> {
+    let toks = shell_tokens(line);
+    let mut out = Vec::new();
+    let mut expect = true;
+    let mut declare = false;
+    for token in &toks {
+        if matches!(token.as_str(), ";" | "|" | "&" | "(" | ")" | "{" | "}") {
+            expect = true;
+            declare = false;
+            continue;
+        }
+        if matches!(token.as_str(), "local" | "export" | "readonly" | "declare" | "typeset") {
+            declare = true;
+            expect = false;
+            continue;
+        }
+        if declare && token.starts_with('-') {
+            continue;
+        }
+        if let Some(name) = shell_assignment_symbol(token) {
+            if (expect || declare) && !out.contains(&name) {
+                out.push(name);
+            }
+            // `x=1 y=2 cmd`: the assignments leave the command position open.
+            continue;
+        }
+        expect = false;
+        declare = false;
+    }
+    out
+}
+
+/// The variable an assignment word names: `x=1`, `x+=1`, `x[i]=1`.
+fn shell_assignment_symbol(word: &str) -> Option<String> {
+    let eq = word.find('=')?;
+    if word.as_bytes().get(eq + 1) == Some(&b'=') {
+        return None;
+    }
+    let mut lhs = &word[..eq];
+    if let Some(bracket) = lhs.find('[') {
+        lhs = &lhs[..bracket];
+    }
+    let lhs = lhs.trim_end_matches('+');
+    if lhs.is_empty()
+        || !lhs.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    Some(lhs.to_string())
+}
+
+/// Every `$x`, `${x...}`, `"$x"` read on a line, in code position. A single-
+/// quoted `'$x'`, a comment and a positional parameter name nothing.
+fn shell_variable_reads(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let code = shell_code_mask(line);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if code[i] && bytes[i] == 0x24 {
+            let (name, next) = shell_param_name(bytes, i);
+            if let Some(name) = name {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            i = next.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The name a `$…` at `at` reads, and the index past it. `${x:-default}`,
+/// `${x#pat}` and `${x[0]}` all read x; `$1`, `$@`, `$?` and `${#x}` read no
+/// variable.
+fn shell_param_name(bytes: &[u8], at: usize) -> (Option<String>, usize) {
+    let mut i = at + 1;
+    if i >= bytes.len() {
+        return (None, i);
+    }
+    if bytes[i] == b'{' {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j] != b'}' {
+            j += 1;
+        }
+        let name = shell_leading_name(&bytes[i + 1..j]);
+        return (name, (j + 1).min(bytes.len()));
+    }
+    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return (Some(String::from_utf8_lossy(&bytes[start..i]).into_owned()), i);
+    }
+    (None, i + 1)
+}
+
+/// The leading identifier of a parameter expansion's inside: `x` in
+/// `x:-default`, `x[0]` and `x#pat`. A `#`, `!` or digit first reads nothing.
+fn shell_leading_name(inner: &[u8]) -> Option<String> {
+    let first = *inner.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut i = 0;
+    while i < inner.len() && (inner[i].is_ascii_alphanumeric() || inner[i] == b'_') {
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&inner[..i]).into_owned())
+}
+
+/// Identifiers written where the shell reads text: inside strings or after a
+/// comment. A word here is not a command or a variable.
+fn shell_text_names(line: &str) -> std::collections::HashSet<String> {
+    let bytes = line.as_bytes();
+    let code = shell_code_mask(line);
+    let mut out = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !code[i] && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let start = i;
+            while i < bytes.len() && !code[i] && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.')) {
+                i += 1;
+            }
+            out.insert(line[start..i].trim_matches('.').to_string());
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Identifiers the shell reads as code on a line, plus the names a `$…`
+/// expansion reads (whose letters are text inside double quotes but the
+/// expansion is live).
+fn shell_code_names(line: &str) -> std::collections::HashSet<String> {
+    let bytes = line.as_bytes();
+    let code = shell_code_mask(line);
+    let mut out = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if code[i] && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let start = i;
+            while i < bytes.len() && code[i] && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.')) {
+                i += 1;
+            }
+            out.insert(line[start..i].trim_matches('.').to_string());
+            continue;
+        }
+        i += 1;
+    }
+    // A quoted word in a wrapper position or an eval/-c script is a command
+    // even though its letters sit in text; the command reader already says so.
+    for name in shell_command_words(line) {
+        out.insert(name);
+    }
+    for name in shell_variable_reads(line) {
+        out.insert(name);
+    }
+    out
 }

@@ -322,3 +322,61 @@ fn an_exported_function_of_a_sourced_file_resolves() {
     let json = tree.json();
     assert!(edge(&json, "main.sh:<module>", "lib.sh:helper", 2), "export -f in the sourced file did not stay importable");
 }
+
+#[test]
+fn a_plain_assignment_is_read_by_its_use() {
+    let tree = Tree::new("var-read", &[("main.sh", "x=1\necho \"$x\"\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:x", 2), "$x did not read x");
+}
+
+#[test]
+fn a_local_assignment_is_read_by_its_use() {
+    let tree = Tree::new("var-local", &[("main.sh", "f() { local y=1; echo \"$y\"; }\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:f", "main.sh:y", 1), "$y did not read the local y");
+}
+
+#[test]
+fn an_export_assignment_is_read_by_its_use() {
+    let tree = Tree::new("var-export", &[("main.sh", "export z=1\necho \"$z\"\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:z", 2), "$z did not read the exported z");
+}
+
+#[test]
+fn a_default_expansion_reads_the_variable() {
+    let tree = Tree::new("var-default", &[("main.sh", "d=1\necho \"${d:-0}\"\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:d", 2), "default expansion did not read d");
+}
+
+#[test]
+fn an_array_element_reads_the_array() {
+    let tree = Tree::new("var-array", &[("main.sh", "arr=(1 2)\necho \"${arr[0]}\"\n")]);
+    let json = tree.json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:arr", 2), "array element did not read arr");
+}
+
+#[test]
+fn an_unread_variable_stays_unreferenced() {
+    let tree = Tree::new("var-unread", &[("main.sh", "unused=1\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:unused\""), "an unread variable was referenced");
+}
+
+#[test]
+fn a_single_quoted_dollar_is_not_a_read() {
+    let tree = Tree::new("var-single", &[("main.sh", "x=1\necho '$x'\n")]);
+    let json = tree.json();
+    assert!(!json.contains("\"callee\":\"main.sh:x\""), "a single-quoted $x was read");
+}
+
+#[test]
+fn a_positional_parameter_is_not_a_file_symbol() {
+    let tree = Tree::new("var-positional", &[("main.sh", "f() { echo \"$1\" \"$@\" \"$?\" \"${#1}\"; }\n")]);
+    let json = tree.json();
+    for bad in ["main.sh:1", "main.sh:@", "main.sh:?"] {
+        assert!(!json.contains(&format!("\"callee\":\"{bad}\"")), "positional {bad} was a file symbol");
+    }
+}
