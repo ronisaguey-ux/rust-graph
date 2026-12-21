@@ -1201,6 +1201,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
                 return Outcome::Unknown;
             }
+            // `this.m()` in a static block has no class frame of its own:
+            // the only member of that name in the file is still the one.
+            if parts.len() == 2 {
+                if let Some(row) = self.unique_member(file, parts[1]) {
+                    return bound(row, Tag::Inferred, "this-member", false);
+                }
+            }
             if parts.len() == 3 {
                 let var = format!("self.{}", parts[1]);
                 if let Some((row, strategy)) = self.typed_method(file, facts, &var, parts[2]) {

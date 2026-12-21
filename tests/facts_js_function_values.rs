@@ -167,3 +167,34 @@ fn missing_inline_data_and_string_members_stay_unreferenced() {
     let string = record("function m() {}\nconst text = 'm()';\n");
     assert!(!bound_calls(&string).iter().any(|(path, _, _)| path == "m"), "{:?}", bound_calls(&string));
 }
+
+#[test]
+fn private_static_optional_and_tagged_shapes_are_referenced() {
+    let private = record("class A {\n  #x = 1;\n  m() { return this.#x; }\n}\n");
+    assert!(private.symbols.iter().any(|symbol| symbol.owner == "A" && symbol.name == "x"), "the private field");
+    assert!(bound_calls(&private).iter().any(|(path, id, _)| path == "self.x" && id.ends_with(":A.x")), "{:?}", bound_calls(&private));
+
+    let statics = record("class A {\n  static m() { return 1; }\n  static { this.m(); }\n}\n");
+    assert!(bound_calls(&statics).iter().any(|(path, id, _)| path == "self.m" && id.ends_with(":A.m")), "{:?}", bound_calls(&statics));
+
+    let optional = record("function run() {}\nrun?.();\n");
+    assert!(bound_calls(&optional).iter().any(|(path, id, _)| path == "run" && id.ends_with(":run")), "{:?}", bound_calls(&optional));
+
+    let nullish = record("class A {\n  x() { return 1; }\n}\nconst o = new A();\no.x ??= other;\n");
+    assert!(bound_calls(&nullish).iter().any(|(path, id, _)| path == "o.x" && id.ends_with(":A.x")), "{:?}", bound_calls(&nullish));
+
+    let tagged = record("function tag() {}\ntag`x`;\n");
+    assert!(bound_calls(&tagged).iter().any(|(path, id, _)| path == "tag" && id.ends_with(":tag")), "{:?}", bound_calls(&tagged));
+}
+
+#[test]
+fn missing_private_outside_and_string_shapes_stay_unreferenced() {
+    let missing = record("class A {}\nconst o = new A();\no?.missing;\n");
+    assert!(!bound_calls(&missing).iter().any(|(_, id, _)| id.ends_with(":missing")), "{:?}", bound_calls(&missing));
+
+    let outside = record("class A {\n  #x = 1;\n}\nconst o = new A();\no.#x;\n");
+    assert!(!bound_calls(&outside).iter().any(|(path, _, _)| path.contains("#x")), "{:?}", bound_calls(&outside));
+
+    let string = record("function a() {}\nconst text = \"a?.b\";\n");
+    assert!(!bound_calls(&string).iter().any(|(path, _, _)| path == "a.b"), "{:?}", bound_calls(&string));
+}
