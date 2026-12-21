@@ -117,3 +117,53 @@ fn keys_strings_and_shadowed_names_are_not_references() {
     let bound = bound_calls(&record);
     assert!(!bound.iter().any(|(path, _, _)| path == "handler"), "a key, a string or a shadow bound: {bound:?}");
 }
+
+#[test]
+fn prototype_and_instance_method_values_are_referenced() {
+    let record = record(
+        "class A {\n  m() { return 1; }\n}\nconst f = A.prototype.m;\nconst g = new A().m;\n",
+    );
+    let bound = bound_calls(&record);
+    assert!(bound.iter().any(|(path, id, _)| path == "A.prototype.m" && id.ends_with(":A.m")), "{bound:?}");
+    // The instance value spells the member without its receiver; the method
+    // is reached twice, once from each read.
+    assert!(bound.iter().filter(|(_, id, _)| id.ends_with(":A.m")).count() >= 2, "{bound:?}");
+}
+
+#[test]
+fn object_literal_methods_are_referenced() {
+    let record = record("const o = { m() {}, n: function () {} };\no.m();\no.n();\n");
+    let bound = bound_calls(&record);
+    for name in ["m", "n"] {
+        assert!(
+            bound
+                .iter()
+                .any(|(path, id, _)| path == &format!("o.{name}") && (id.ends_with(&format!(":{name}")) || id.ends_with(&format!(".{name}")))),
+            "{name}: {bound:?}"
+        );
+    }
+}
+
+#[test]
+fn a_getter_on_a_known_object_is_referenced() {
+    let record = record("class A {\n  get x() { return 1; }\n}\nconst o = new A();\nconst v = o.x;\n");
+    assert!(bound_calls(&record).iter().any(|(path, id, _)| path == "o.x" && id.ends_with(":A.x")), "{:?}", bound_calls(&record));
+}
+
+#[test]
+fn a_named_export_references_its_value() {
+    let record = record("function handler() {}\nexport { handler };\n");
+    assert!(record.exports.iter().any(|(name, _)| name == "handler"), "the export table: {:?}", record.exports);
+}
+
+#[test]
+fn missing_inline_data_and_string_members_stay_unreferenced() {
+    let missing = record("const o = {};\no.missing();\n");
+    assert!(!bound_calls(&missing).iter().any(|(_, id, _)| id.ends_with(":missing")), "{:?}", bound_calls(&missing));
+
+    let inline = record("const read = ({ m: 1 }).m;\n");
+    assert!(!bound_calls(&inline).iter().any(|(path, _, _)| path == "m"), "{:?}", bound_calls(&inline));
+
+    let string = record("function m() {}\nconst text = 'm()';\n");
+    assert!(!bound_calls(&string).iter().any(|(path, _, _)| path == "m"), "{:?}", bound_calls(&string));
+}
