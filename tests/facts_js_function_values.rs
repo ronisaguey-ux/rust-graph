@@ -198,3 +198,44 @@ fn missing_private_outside_and_string_shapes_stay_unreferenced() {
     let string = record("function a() {}\nconst text = \"a?.b\";\n");
     assert!(!bound_calls(&string).iter().any(|(path, _, _)| path == "a.b"), "{:?}", bound_calls(&string));
 }
+
+#[test]
+fn async_and_generator_flow_reference_their_calls() {
+    let record = record(
+        "async function f() {}\nfunction gen() {}\nfunction other() {}\nfunction stream() {}\nfunction ok() {}\nfunction* g() {\n  yield gen();\n  yield* other();\n}\nasync function load() {\n  await f();\n  for await (const x of stream()) {}\n  f().then(ok);\n}\n",
+    );
+    for name in ["f", "gen", "other", "stream", "ok"] {
+        assert!(
+            bound_calls(&record).iter().any(|(path, id, _)| path == name && id.ends_with(&format!(":{name}"))),
+            "{name} was not referenced: {:?}",
+            bound_calls(&record)
+        );
+    }
+}
+
+#[test]
+fn event_wiring_references_its_handler() {
+    let record = record(
+        "function handler() {}\nemitter.on('x', handler);\nemitter.once('x', handler);\nel.addEventListener('x', handler);\n",
+    );
+    assert!(
+        bound_calls(&record).iter().filter(|(path, id, _)| path == "handler" && id.ends_with(":handler")).count() >= 3,
+        "{:?}",
+        bound_calls(&record)
+    );
+}
+
+#[test]
+fn promise_executor_parameters_are_not_project_functions() {
+    let record = record("new Promise((res, rej) => { res(1); rej(2); });\n");
+    let bound = bound_calls(&record);
+    assert!(!bound.iter().any(|(_, id, _)| id.ends_with(":res") || id.ends_with(":rej")), "{bound:?}");
+}
+
+#[test]
+fn non_name_async_values_stay_unreferenced() {
+    let record = record("async function n() { await 1; }\nfunction* s() { yield \"handler\"; }\nemitter.on('x', unknownFn);\n");
+    let bound = bound_calls(&record);
+    assert!(!bound.iter().any(|(path, _, _)| path == "handler"), "{bound:?}");
+    assert!(!bound.iter().any(|(path, _, _)| path == "unknownFn"), "{bound:?}");
+}
