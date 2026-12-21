@@ -3239,6 +3239,15 @@ impl<'a> Walker<'a> {
             return;
         }
         let line = self.line(id);
+        if self.is_js()
+            && matches!(
+                self.kind(value),
+                "identifier" | "member_expression" | "object" | "array" | "ternary_expression"
+                    | "binary_expression" | "assignment_expression"
+            )
+        {
+            self.js_value_references(value);
+        }
         if self.is_js() && matches!(self.kind(name_node), "object_pattern" | "object") {
             let base = self.path_of(value);
             if !base.is_empty() && !base.starts_with('.') {
@@ -13497,6 +13506,83 @@ fn dotted_piece(text: &str) -> bool {
     }
 
 
+
+    /// The names an expression reads as values, not as the callee of a call:
+    /// `setTimeout(run, 100)`, `promise.then(ok, fail)`, `arr.map(transform)`,
+    /// `{ onClick: handler }`, `[a, b]`, `cond ? a : b`. Only a name that is a
+    /// value is recorded; a call's own callee is not, and a parameter that
+    /// shadows a same-named function is skipped.
+    fn js_value_references(&mut self, id: u32) {
+        if self.is_layout(id) {
+            return;
+        }
+        let kind = self.kind(id);
+        // A type is not a value, and a JSX element is read by its own arm.
+        if matches!(
+            kind,
+            "type_parameters" | "type_arguments" | "type_annotation" | "type_identifier" | "predefined_type"
+                | "generic_type" | "type" | "jsx_element" | "jsx_expression"
+        ) {
+            return;
+        }
+        match kind {
+            "identifier" | "property_identifier" | "member_expression" | "nested_identifier" => {
+                let path = self.path_of(id);
+                if path.is_empty() || path.starts_with('.') {
+                    return;
+                }
+                let leaf = path.rsplit('.').next().unwrap_or("");
+                let frame = self.frame().symbol;
+                if self.facts.symbols[frame].params.iter().any(|param| param == leaf) {
+                    return;
+                }
+                let line = self.line(id);
+                self.push_call(path, line);
+            }
+            // A call's arguments are values; its callee is already a call.
+            "call_expression" | "new_expression" => {
+                for child in self.children(id) {
+                    if matches!(self.kind(child), "arguments" | "argument_list") {
+                        for arg in self.children(child) {
+                            self.js_value_references(arg);
+                        }
+                    }
+                }
+            }
+            // An object literal reads its values, never its keys.
+            "object" | "object_pattern" => {
+                for child in self.children(id) {
+                    if matches!(self.kind(child), "pair" | "pair_pattern") {
+                        let pair = self.children(child);
+                        if let Some(colon) = pair.iter().position(|&part| self.kind(part) == ":") {
+                            for &value in &pair[colon + 1..] {
+                                self.js_value_references(value);
+                            }
+                        }
+                    }
+                }
+            }
+            "array" | "parenthesized_expression" | "ternary_expression" | "binary_expression" | "sequence_expression" => {
+                for child in self.children(id) {
+                    if !matches!(self.kind(child), "[" | "]" | "(" | ")" | "," | "?" | ":") {
+                        self.js_value_references(child);
+                    }
+                }
+            }
+            "assignment_expression" => {
+                let children = self.children(id);
+                if let Some(equal) = children.iter().position(|&child| self.kind(child) == "=") {
+                    for &value in &children[equal + 1..] {
+                        self.js_value_references(value);
+                    }
+                }
+            }
+            // A function or class body is walked on its own; its parameters are
+            // bindings, not value reads.
+            _ => {}
+        }
+    }
+
     /// References inside a JavaScript call the expression walk cannot see:
     /// the identifiers in a hook's dependency array, and the component a
     /// wrapper such as `memo(Bar)` wraps. Both are values read at the call,
@@ -13543,35 +13629,15 @@ fn dotted_piece(text: &str) -> bool {
                 }
             }
         }
-        // `memo(Bar)`, `forwardRef(render)`, `React.lazy(load)`: the wrapped
-        // component or render function is the wrapper's argument, and the
-        // wrapper declaration is the only place its name appears.
-        if matches!(last, "memo" | "forwardRef" | "lazy" | "observer") {
-            if let Some(first) = self
-                .children(args)
-                .into_iter()
-                .find(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ","))
-            {
-                if matches!(self.kind(first), "identifier" | "member_expression" | "nested_identifier") {
-                    let name = self.path_of(first);
-                    if !name.is_empty() && !name.starts_with('.') {
-                        let line = self.line(first);
-                        self.push_call(name, line);
-                    }
-                }
-            }
-        }
         let values: Vec<u32> = self
             .children(args)
             .into_iter()
             .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ","))
             .collect();
-        // `React.createElement(Foo, props)`: the component is the first
-        // argument, a value rather than a call of its own.
-        if last == "createElement" {
-            if let Some(&first) = values.first() {
-                self.jsx_value_references(first);
-            }
+        // Every argument is read as a value: a handler, a component, a
+        // transform or an object holding them. The callee itself is not.
+        for &value in &values {
+            self.js_value_references(value);
         }
         // `Object.assign(obj, proto)` / `Object.setPrototypeOf(obj, proto)`:
         // the second object is read, so its declaration is referenced.
@@ -13592,14 +13658,6 @@ fn dotted_piece(text: &str) -> bool {
                         self.push_call(format!("{owner}.{member}"), line);
                     }
                 }
-            }
-        }
-        // `el.addEventListener('click', handler)`, `emitter.on('event', fn)`,
-        // `process.on('SIGINT', fn)`: the handler is registered by value. An
-        // inline arrow is the handler itself and references nothing extra.
-        if matches!(last, "addEventListener" | "removeEventListener" | "on" | "once" | "off" | "addListener" | "removeListener") {
-            if let Some(&handler) = values.get(1) {
-                self.jsx_value_references(handler);
             }
         }
     }
