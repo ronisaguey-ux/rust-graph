@@ -424,6 +424,153 @@ impl<'a> Walker<'a> {
                 sym.events.push_str(&ev);
             }
         }
+        // Operator overloads, constructors and destructors are invoked by
+        // syntax, not by a call expression. A same-file overload is referenced
+        // from the operator's use, a constructor from the object it builds
+        // (by arity when the argument count is known), and a user-declared
+        // destructor is rooted from its owner because the runtime calls it at
+        // scope exit.
+        let classes: Vec<(String, usize)> = self
+            .facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| symbol.kind == KIND_CLASS && !symbol.name.is_empty())
+            .map(|(position, symbol)| (symbol.name.clone(), position))
+            .collect();
+        let methods: Vec<(String, String, usize, Vec<String>)> = self
+            .facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| symbol.kind == KIND_FUNCTION && !symbol.owner.is_empty())
+            .map(|(position, symbol)| (symbol.owner.clone(), symbol.name.clone(), position, symbol.params.clone()))
+            .collect();
+        fn add_ref(symbols: &mut [crate::facts::Symbol], symbol: usize, path: &str, line: u32) {
+            let call = crate::facts::Call { path: path.to_string(), line };
+            if !symbols[symbol].calls.iter().any(|seen| seen.path == call.path && seen.line == call.line) {
+                symbols[symbol].calls.push(call);
+            }
+        }
+        for (idx, raw_line) in src_str.lines().enumerate() {
+            let lno = (idx + 1) as u32;
+            let code = raw_line.split("//").next().unwrap_or(raw_line);
+            let mut line = String::new();
+            let mut quote: Option<char> = None;
+            let mut escape = false;
+            for ch in code.chars() {
+                if let Some(q) = quote {
+                    if escape {
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == q {
+                        quote = None;
+                    }
+                    line.push(' ');
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    line.push(' ');
+                } else {
+                    line.push(ch);
+                }
+            }
+            if line.trim().is_empty() || line.contains("operator") {
+                continue;
+            }
+            let owner = self
+                .facts
+                .symbols
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, symbol)| symbol.line <= lno && lno <= symbol.end_line)
+                .max_by_key(|(_, symbol)| symbol.line)
+                .map(|(position, _)| position)
+                .unwrap_or(0);
+            for (_, name, method, _) in &methods {
+                if !name.starts_with("operator") {
+                    continue;
+                }
+                let token = name.trim_start_matches("operator");
+                let token = match token {
+                    "[]" => "[",
+                    "()" => "(",
+                    other => other,
+                };
+                if token.is_empty() || !line.contains(token) {
+                    continue;
+                }
+                // A builtin `int + int` is not the overload: only a line that
+                // names a same-file class can be an overload use.
+                if token == "+" && !classes.iter().any(|(class, _)| line.contains(class.as_str())) {
+                    continue;
+                }
+                // `Num d = a + b;` is an initialisation, not `operator=`:
+                // an assignment target is a lone name before the `=`.
+                if token == "=" {
+                    let head = line.split('=').next().unwrap_or("").trim();
+                    if head.contains(char::is_whitespace) {
+                        continue;
+                    }
+                }
+                add_ref(&mut self.facts.symbols, owner, name, lno);
+                let _ = method;
+            }
+            let trimmed = line.trim();
+            for (class, class_symbol) in &classes {
+                let mut from = 0;
+                while let Some(found) = line[from..].find(class.as_str()) {
+                    let start = from + found;
+                    let end = start + class.len();
+                    from = end;
+                    let before = line[..start].trim_end();
+                    let after = line[end..].trim_start();
+                    if before.ends_with('.') || before.ends_with("->") {
+                        continue;
+                    }
+                    if after.starts_with("::") {
+                        continue;
+                    }
+                    // The class definition itself declares, it does not use.
+                    if after.starts_with('{') || (after.starts_with(':') && trimmed.starts_with(class.as_str())) {
+                        continue;
+                    }
+                    let mut arity: Option<usize> = None;
+                    if let Some(rest) = after.strip_prefix('(') {
+                        let inner = rest.split(')').next().unwrap_or("");
+                        arity = Some(if inner.trim().is_empty() { 0 } else { inner.matches(',').count() + 1 });
+                    } else if after.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') {
+                        let tail = after.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).nth(1).unwrap_or("").trim_start();
+                        if tail.is_empty() {
+                            arity = Some(0);
+                        } else if let Some(rest) = tail.strip_prefix('(') {
+                            let inner = rest.split(')').next().unwrap_or("");
+                            arity = Some(if inner.trim().is_empty() { 0 } else { inner.matches(',').count() + 1 });
+                        }
+                    }
+                    if let Some(arity) = arity {
+                        let matching: Vec<&(String, String, usize, Vec<String>)> = methods
+                            .iter()
+                            .filter(|(owner, name, _, params)| owner == class && name == class && params.len() == arity)
+                            .collect();
+                        for (_, name, method, _) in matching {
+                            add_ref(&mut self.facts.symbols, *class_symbol, name, lno);
+                            let _ = method;
+                        }
+                    }
+                }
+            }
+        }
+        for (owner, name, method, _) in &methods {
+            if !name.starts_with('~') {
+                continue;
+            }
+            if let Some((_, class_symbol)) = classes.iter().find(|(class, _)| class == owner) {
+                let line = self.facts.symbols[*method].line;
+                add_ref(&mut self.facts.symbols, *class_symbol, name, line);
+            }
+        }
     }
 
     pub(crate) fn augment_cpp_r37(&mut self) {

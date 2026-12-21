@@ -34,7 +34,9 @@ impl<'a> Walker<'a> {
             | "plain_user_function"
             | "specified_user_function"
             | "scoped_user_function"
-            | "specified_scoped_function" => self.c_function(id),
+            | "specified_scoped_function"
+            | "destructor_definition"
+            | "scoped_destructor_definition" => self.c_function(id),
             // C spells it `struct_or_union_specifier`, C++ `class_specifier`;
             // both carry a body and a name, and the lexer files both as a class.
             "class_specifier" | "struct_or_union_specifier" | "struct_specifier" | "enum_specifier" => {
@@ -1670,6 +1672,24 @@ impl<'a> Walker<'a> {
                     .and_then(|path| path.rsplit('.').next().map(str::to_string))
             });
         let Some(name) = name else { return };
+        // `operator+` and `~Num` are the names, not the type or parameter inside
+        // the declarator: a reader that took the first identifier called every
+        // operator after its argument type and the destructor after its class.
+        let name = if let Some(operator) = declarator
+            .and_then(|node| self.c_descendant(node, "operator_name"))
+            .or_else(|| self.c_descendant(id, "operator_name"))
+        {
+            self.text_string(operator).split_whitespace().collect::<String>()
+        } else if let Some(destructor) = declarator
+            .and_then(|node| self.c_descendant(node, "destructor_name"))
+            .or_else(|| self.c_descendant(id, "destructor_name"))
+        {
+            self.text_string(destructor).trim().to_string()
+        } else if matches!(self.kind(id), "destructor_definition" | "scoped_destructor_definition") && !name.starts_with('~') {
+            format!("~{name}")
+        } else {
+            name
+        };
         let line = self.line(id);
         // `int Guard::level() const { … }`: the lexer reads the qualified name
         // as a call, and the definition's own node never wrote one, so every
