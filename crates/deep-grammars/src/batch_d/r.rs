@@ -1,49 +1,64 @@
 //! R: function definitions, control flow, calls, indexing and the assignment
-//! operators.
+//! operators, with the precedence table of R's own `gram.y`.
 //!
-//! A newline is whitespace: R ends a statement where the next token cannot
-//! continue the expression, and that is exactly how a statement list ends here.
-//! `;` is the explicit separator and is accepted after any statement.
+//! A newline ends a statement in a block and at the top of the file, and is
+//! whitespace inside `(` and `[`, after an operator and before `else`. The
+//! innermost bracket decides, so brackets switch the lexer's mode. `r_tokens`
+//! says where a token ends; the lexer-side reader cuts with the same file.
 //!
-//! What is missing, named here rather than accepted silently:
+//! Shapes worth knowing:
 //!
 //! - **A definition is an `assignment` whose right side is a `function_literal`.**
-//!   R has no named function form, so `f <- function(x) x` has no node of its
-//!   own; the name, the parameters and the body are all still there.
-//! - **A named argument is an assignment.** `f(x = 1)` parses `x = 1` through
-//!   the assignment row, not as a separate argument node.
-//! - **`if`/`else` is an expression**, as R has it, so a conditional statement
-//!   is an `expression_statement` holding an `if_expression`; there is no
-//!   separate `if_statement` kind.
-//! - **Formulas** (`y ~ x + z`) are an operator here, not a formula node.
-//! - **S4/S3 dispatch and `R6` classes** are ordinary calls: `setClass` and
-//!   `R6Class` are not modelled as class declarations.
-//! - **A missing separator between two statements is accepted** when the first
-//!   expression cannot continue: `x <- 1 y <- 2` on one line is two statements.
-//! - **`%op%` custom infix operators** are lexed as one `%...%` token and are
-//!   not accepted where an operator is expected.
+//!   R has no named function form.
+//! - **Control flow is an expression**, as R has it: `x <- if (a) b else c`.
+//! - **`:=` is an operator**: the packages that use it give it a meaning, R does
+//!   not, and it binds no variable.
+//! - **S4/S3 dispatch and `R6` classes** are ordinary calls.
+//! - **A missing separator between two statements is accepted**: `x <- 1 y <- 2`
+//!   on one line is two statements.
 
-use super::lex;
+use super::r_tokens::{self as tokens, Class};
 use crate::deep::lexer::Cursor;
-use crate::deep::syntax::Kind;
+use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
 rust_graph_deep::grammar! { R {
     name = "r";
-    lex = lex_r;
+    lex = lex_statements;
+
+    modes {
+        BLOCK = lex_statements,
+        GROUP = lex_group,
+        DOUBLE = lex_double,
+    }
+    switch LPAREN => push GROUP;
+    switch LBRACKET => push GROUP;
+    switch LDOUBLE => push DOUBLE;
+    switch LBRACE => push BLOCK;
+    switch RPAREN => pop;
+    switch RBRACKET => pop;
+    switch RDOUBLE => pop;
+    switch RBRACE => pop;
 
     tokens {
         LPAREN = "(" open parens,
         RPAREN = ")" close parens,
         LBRACKET = "[" open brackets,
         RBRACKET = "]" close brackets,
+        LDOUBLE = "[[" open doubles,
+        RDOUBLE = "]]" close doubles,
         LBRACE = "{" open braces,
         RBRACE = "}" close braces,
+        NEWLINE = "newline",
         COMMA = ",",
         SEMI = ";",
-        DOT = ".",
         ASSIGN = "<-",
-        ASSIGN_ALT = "=",
         SUPERASSIGN = "<<-",
+        ASSIGN_RIGHT = "->",
+        SUPERASSIGN_RIGHT = "->>",
+        ASSIGN_ALT = "=",
+        DEFINE = ":=",
+        NATIVE_PIPE = "|>",
+        PIPE_BIND = "=>",
         TILDE = "~",
         OR = "||",
         AND = "&&",
@@ -59,7 +74,7 @@ rust_graph_deep::grammar! { R {
         MINUS = "-",
         STAR = "*",
         SLASH = "/",
-        PERCENT = "%",
+        SPECIAL = "special_operator",
         CARET = "^",
         COLON = ":",
         DOLLAR = "$",
@@ -68,8 +83,8 @@ rust_graph_deep::grammar! { R {
         NAMESPACE_INNER = ":::",
         BANG = "!",
         QUESTION = "?",
-        BACKSLASH = "\\",
         IDENT = "identifier",
+        CONSTANT = "constant",
         NUMBER = "number",
         STRING = "string",
         BAD_STRING = "bad_string" bad,
@@ -83,167 +98,133 @@ rust_graph_deep::grammar! { R {
         KW_REPEAT = "repeat",
         KW_BREAK = "break",
         KW_NEXT = "next",
-        KW_RETURN = "return",
-        KW_TRUE = "TRUE",
-        KW_FALSE = "FALSE",
-        KW_NULL = "NULL",
-        KW_NA = "NA",
-        KW_INF = "Inf",
-        KW_NAN = "NaN",
     }
 
-    program: _statement*,
+    program: _line*,
+    _line: NEWLINE | ";" | expression_statement,
+    expression_statement: _expression,
 
-    _statement: (_statement_kind) ";"*,
-    _statement_kind:
-        for_statement
-        | while_statement
-        | repeat_statement
-        | return_statement
-        | break_statement
-        | next_statement
-        | expression_statement,
+    block: "{" _line* "}",
 
-    block: "{" _statement* "}",
-    _terminator: ";",
-
-    expression_statement: _expression _terminator*,
-    return_statement: "return" [_expression] _terminator*,
-    break_statement: "break" _terminator*,
-    next_statement: "next" _terminator*,
-
-    function_literal: "function" parameters _body,
+    function_literal: "function" parameters [NEWLINE] _expression,
     parameters: "(" [parameter ("," parameter)*] ")",
-    parameter: IDENT ["=" _expression],
-    _body: block | (_statement_kind ";"*),
+    parameter: IDENT ["=" [_expression]],
 
-    if_expression: "if" paren_expression _body [else_clause],
-    else_clause: "else" _body,
-    for_statement: "for" for_header _body,
+    if_expression: "if" paren_expression [NEWLINE] _expression [else_clause],
+    else_clause: "else" _expression,
+    for_expression: "for" for_header [NEWLINE] _expression,
     for_header: "(" IDENT "in" _expression ")",
-    while_statement: "while" paren_expression _body,
-    repeat_statement: "repeat" _body,
+    while_expression: "while" paren_expression [NEWLINE] _expression,
+    repeat_expression: "repeat" _expression,
 
     paren_expression: "(" _expression ")",
 
     _expression: precedence _primary {
-        right "<-" | "=" | "<<-" => assignment,
-        left "~" => formula,
-        left "||" | "&&" => logical_operator,
-        left "|" | "&" => logical_operator,
-        left "==" | "!=" | "<" | ">" | "<=" | ">=" => comparison,
-        left "+" | "-" => arithmetic,
-        left "*" | "/" => arithmetic,
-        left "%" => arithmetic,
-        prefix "-" | "+" | "!" => unary,
-        right "^" => arithmetic,
-        left ":" => sequence,
+        left "?" => binary,
+        prefix "?" => unary,
+        right "=" => assignment,
+        right "<-" | "<<-" => assignment,
+        right ":=" => binary,
+        left "->" | "->>" => right_assignment,
+        left "~" => binary,
+        prefix "~" => unary,
+        left "||" | "|" => binary,
+        left "&&" | "&" => binary,
+        prefix "!" => unary,
+        left "==" | "!=" | "<" | ">" | "<=" | ">=" => binary,
+        left "+" | "-" => binary,
+        left "*" | "/" => binary,
+        left SPECIAL | "|>" => pipe,
+        left "=>" => binary,
+        left ":" => binary,
+        prefix "-" | "+" => unary,
+        right "^" => binary,
+        postfix ("$" | "@") _field => member,
+        postfix ("::" | ":::") _name => member,
         postfix call_arguments => call,
         postfix index_arguments => index,
-        postfix "$" IDENT => member,
-        postfix "." IDENT => member,
-        postfix "@" IDENT => member,
-        postfix "::" IDENT => qualified_name,
+        postfix element_arguments => index,
     },
 
-    call_arguments: "(" [argument ("," argument)*] ")",
-    argument: _expression,
-    index_arguments: "[" [argument ("," argument)*] "]"
-    ,
-    /// `x[[i]]`: the inner bracket is a value, so the outer index sees one.
-    bracket_expression: "[" [argument ("," argument)*] "]",
+    _name: IDENT | STRING,
+    _field: _name | paren_expression,
+
+    call_arguments: "(" _arguments ")",
+    index_arguments: "[" _arguments "]",
+    element_arguments: "[[" _arguments "]]",
+    _arguments: [_argument] ("," [_argument])*,
+    _argument: &(_argument_name "=") named_argument | _expression,
+    named_argument: _argument_name "=" [_expression],
+    _argument_name: IDENT | STRING | CONSTANT,
 
     _primary:
         IDENT
+        | CONSTANT
         | NUMBER
         | STRING
-        | "TRUE"
-        | "FALSE"
-        | "NULL"
-        | "NA"
-        | "Inf"
-        | "NaN"
+        | block
         | paren_expression
         | function_literal
         | if_expression
-        | bracket_expression,
+        | for_expression
+        | while_expression
+        | repeat_expression
+        | "break"
+        | "next",
 } }
 
-pub fn lex_r(c: &mut Cursor) -> Kind {
-    use crate::deep::syntax::{COMMENT, UNKNOWN, WHITESPACE};
-    let byte = c.peek();
-    match byte {
-        b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' => {
-            c.eat_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c'));
-            WHITESPACE
-        }
-        b'#' => { lex::line_comment(c); COMMENT }
-        b'\'' | b'"' => if lex::quoted(c, byte) { STRING } else { BAD_STRING },
-        b'`' => {
-            c.bump();
-            c.eat_while(|byte| byte != b'`' && byte != b'\n');
-            c.eat(b'`');
-            IDENT
-        }
-        b'0'..=b'9' => { lex::number(c); NUMBER }
-        b'.' if c.peek_at(1).is_ascii_digit() => { c.bump(); lex::number(c); NUMBER }
-        b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-            let start = c.rest();
-            let length = c.eat_while(lex::is_word_byte);
-            keyword(&start[..length])
-        }
-        b'(' => { c.bump(); LPAREN }
-        b')' => { c.bump(); RPAREN }
-        b'[' => { c.bump(); LBRACKET }
-        b']' => { c.bump(); RBRACKET }
-        b'{' => { c.bump(); LBRACE }
-        b'}' => { c.bump(); RBRACE }
-        b'.' => { c.bump(); DOT }
-        b',' => { c.bump(); COMMA }
-        b';' => { c.bump(); SEMI }
-        b'<' if c.peek_at(1) == b'<' && c.peek_at(2) == b'-' => { c.bump_n(3); SUPERASSIGN }
-        b'<' if c.peek_at(1) == b'-' => { c.bump_n(2); ASSIGN }
-        b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
-        b'<' => { c.bump(); LT }
-        b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
-        b'=' => { c.bump(); ASSIGN_ALT }
-        b'!' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
-        b'!' => { c.bump(); BANG }
-        b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
-        b'>' => { c.bump(); GT }
-        b'|' if c.peek_at(1) == b'|' => { c.bump_n(2); OR }
-        b'|' => { c.bump(); VECTOR_OR }
-        b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); AND }
-        b'&' => { c.bump(); VECTOR_AND }
-        b'+' => { c.bump(); PLUS }
-        b'-' if c.peek_at(1) == b'>' => { c.bump_n(2); ASSIGN }
-        b'-' => { c.bump(); MINUS }
-        b'*' => { c.bump(); STAR }
-        b'/' => { c.bump(); SLASH }
-        b'%' => {
-            c.bump();
-            if c.peek() != b'%' {
-                c.eat_while(|byte| byte != b'%' && byte != b'\n');
-                c.eat(b'%');
-            } else {
-                c.bump();
-            }
-            PERCENT
-        }
-        b'^' => { c.bump(); CARET }
-        b':' if c.peek_at(1) == b':' && c.peek_at(2) == b':' => { c.bump_n(3); NAMESPACE_INNER }
-        b':' if c.peek_at(1) == b':' => { c.bump_n(2); NAMESPACE }
-        b':' => { c.bump(); COLON }
-        b'$' => { c.bump(); DOLLAR }
-        b'@' => { c.bump(); AT }
-        b'~' => { c.bump(); TILDE }
-        b'?' => { c.bump(); QUESTION }
-        b'\\' => { c.bump(); BACKSLASH }
-        _ => UNKNOWN,
+/// In a block or at the top of the file, where a newline may end a statement.
+pub fn lex_statements(c: &mut Cursor) -> Kind {
+    let kind = token(c);
+    if kind != NEWLINE || starts_or_continues(c.previous()) || tokens::else_follows(c.source(), c.pos()) {
+        return if kind == NEWLINE { WHITESPACE } else { kind };
+    }
+    NEWLINE
+}
+
+/// Inside `(` and `[`, where it never does.
+pub fn lex_group(c: &mut Cursor) -> Kind {
+    let kind = token(c);
+    if kind == NEWLINE { WHITESPACE } else { kind }
+}
+
+/// Inside `[[`, which a `]]` closes.
+pub fn lex_double(c: &mut Cursor) -> Kind {
+    if c.starts_with(b"]]") {
+        c.bump_n(2);
+        return RDOUBLE;
+    }
+    lex_group(c)
+}
+
+/// True when a newline after `previous` ends nothing: no statement was read
+/// since the last end, or the one being read needs more.
+fn starts_or_continues(previous: Kind) -> bool {
+    !matches!(
+        previous,
+        IDENT | CONSTANT | NUMBER | STRING | BAD_STRING | RPAREN | RBRACKET | RDOUBLE | RBRACE | KW_BREAK | KW_NEXT
+    )
+}
+
+fn token(c: &mut Cursor) -> Kind {
+    let (class, end) = tokens::scan(c.source(), c.pos());
+    let text = &c.source()[c.pos()..end];
+    c.bump_n(end - c.pos());
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Newline => NEWLINE,
+        Class::Comment => COMMENT,
+        Class::Word => word(text),
+        Class::Quoted => IDENT,
+        Class::Number => NUMBER,
+        Class::Text => STRING,
+        Class::Broken => BAD_STRING,
+        Class::Operator => operator(text),
+        Class::Other => UNKNOWN,
     }
 }
 
-fn keyword(text: &[u8]) -> Kind {
+fn word(text: &[u8]) -> Kind {
     match text {
         b"function" => KW_FUNCTION,
         b"if" => KW_IF,
@@ -254,13 +235,55 @@ fn keyword(text: &[u8]) -> Kind {
         b"repeat" => KW_REPEAT,
         b"break" => KW_BREAK,
         b"next" => KW_NEXT,
-        b"return" => KW_RETURN,
-        b"TRUE" | b"T" => KW_TRUE,
-        b"FALSE" | b"F" => KW_FALSE,
-        b"NULL" => KW_NULL,
-        b"NA" => KW_NA,
-        b"Inf" | b"inf" => KW_INF,
-        b"NaN" => KW_NAN,
+        _ if tokens::constant(text) => CONSTANT,
         _ => IDENT,
+    }
+}
+
+fn operator(text: &[u8]) -> Kind {
+    match text {
+        b"(" => LPAREN,
+        b")" => RPAREN,
+        b"[[" => LDOUBLE,
+        b"[" => LBRACKET,
+        b"]" => RBRACKET,
+        b"{" => LBRACE,
+        b"}" => RBRACE,
+        b"," => COMMA,
+        b";" => SEMI,
+        b"<-" => ASSIGN,
+        b"<<-" => SUPERASSIGN,
+        b"->" => ASSIGN_RIGHT,
+        b"->>" => SUPERASSIGN_RIGHT,
+        b"=" => ASSIGN_ALT,
+        b":=" => DEFINE,
+        b"|>" => NATIVE_PIPE,
+        b"=>" => PIPE_BIND,
+        b"~" => TILDE,
+        b"||" => OR,
+        b"&&" => AND,
+        b"|" => VECTOR_OR,
+        b"&" => VECTOR_AND,
+        b"==" => EQ,
+        b"!=" => NE,
+        b"<" => LT,
+        b">" => GT,
+        b"<=" => LE,
+        b">=" => GE,
+        b"+" => PLUS,
+        b"-" => MINUS,
+        b"*" => STAR,
+        b"/" => SLASH,
+        b"^" | b"**" => CARET,
+        b":" => COLON,
+        b"$" => DOLLAR,
+        b"@" => AT,
+        b"::" => NAMESPACE,
+        b":::" => NAMESPACE_INNER,
+        b"!" => BANG,
+        b"?" => QUESTION,
+        // `\(x) x + 1`: the short spelling of `function`.
+        b"\\" => KW_FUNCTION,
+        _ => SPECIAL,
     }
 }
