@@ -59,15 +59,11 @@ const TYPES: &[&str] = &[
 /// One value out of what an expression names: constants name nothing, and a
 /// name written twice is one name.
 pub(crate) fn merged(atoms: Vec<String>) -> String {
-    let mut kept: Vec<String> = Vec::with_capacity(atoms.len());
-    for atom in atoms {
-        if !kept.contains(&atom) {
-            kept.push(atom);
-        }
-    }
-    match kept.len() {
-        0 => "0".to_string(),
-        1 => kept.remove(0),
+    let mut seen = HashSet::with_capacity(atoms.len());
+    let kept: Vec<&str> = atoms.iter().map(String::as_str).filter(|atom| seen.insert(*atom)).collect();
+    match kept[..] {
+        [] => "0".to_string(),
+        [atom] => atom.to_string(),
         _ => format!("[\"m\",[{}]]", kept.join(",")),
     }
 }
@@ -526,7 +522,8 @@ impl<'a> Parser<'a> {
             }
             match toks.get(next + 1).filter(|token| token.kind == Kind::Ident && self.is_op(&toks[next], b"%")) {
                 Some(name) => {
-                    path = format!("{path}.{}", self.text(name));
+                    path.push('.');
+                    path.push_str(&self.text(name));
                     line = name.line;
                     next += 2;
                 }
