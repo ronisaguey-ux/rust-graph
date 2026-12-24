@@ -195,6 +195,49 @@ impl Default for Cutter {
 }
 
 impl Cutter {
+    /// The token at `start`, which is where the last one ended.
+    pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        if let Some(class) = self.queue.pop_front() {
+            self.last = class;
+            return (class, start);
+        }
+        if start == 0 {
+            self.begin(src);
+        }
+        if let Some((end, remark)) = trivia_end(src, start, self.style) {
+            self.column = column_after(self.column, &src[start..end]);
+            self.spaced = true;
+            return (if remark { Class::Comment } else { Class::Blank }, end);
+        }
+        if self.top().column == 0 && self.top().mode == Mode::File {
+            self.top().column = self.column;
+        }
+        let (class, end) = self.cut(src, start);
+        self.follow(class, &src[start..end]);
+        self.column = column_after(self.column, &src[start..end]);
+        self.spaced = false;
+        self.settle(src, end);
+        (class, end)
+    }
+
+    /// How many tokens with no bytes come next.
+    pub fn owes(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn begin(&mut self, src: &[u8]) {
+        self.style = style(src);
+        let templates = extends(src, b"TemplateHaskell") || extends(src, b"TemplateHaskellQuotes");
+        self.extensions = Extensions {
+            splices: extends(src, b"TemplateHaskell"),
+            quotes: templates || extends(src, b"QuasiQuotes"),
+            unboxed: extends(src, b"UnboxedTuples") || extends(src, b"UnboxedSums"),
+            recursive: extends(src, b"RecursiveDo") || extends(src, b"Arrows"),
+            arrows: extends(src, b"Arrows"),
+            labels: extends(src, b"OverloadedLabels"),
+        };
+    }
+
     fn top(&mut self) -> &mut Frame {
         // The block of the file is never popped.
         self.frames.last_mut().expect("the file has a frame")
@@ -203,6 +246,46 @@ impl Cutter {
     /// The nearest open bracket that is no block without braces.
     fn bracket(&self) -> Option<usize> {
         self.frames.iter().rposition(|frame| !frame.implicit())
+    }
+
+    /// The open bracket that the text at `start` closes.
+    fn closed(&self, src: &[u8], start: usize) -> Option<usize> {
+        if !matches!(at(src, start), b')' | b']' | b'}' | b'|' | b'#') {
+            return None;
+        }
+        let rest = &src[start.min(src.len())..];
+        let nearest = self.bracket()?;
+        if rest.starts_with(self.frames[nearest].closer) {
+            return Some(nearest);
+        }
+        // One that something else was left open in.
+        let from = self.frames.len().saturating_sub(64);
+        let closes = |frame: &Frame| frame.closer.len() == 1 && rest.starts_with(frame.closer);
+        self.frames[from..].iter().rposition(closes).map(|found| from + found)
+    }
+
+    fn cut(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let one = start + 1;
+        if let Some(found) = self.closed(src, start) {
+            let frame = &self.frames[found];
+            return (Class::Close(frame.bracket), start + frame.closer.len());
+        }
+        match at(src, start) {
+            b'(' | b'[' | b'{' => self.open(src, start),
+            b',' => (Class::Comma, one),
+            b';' => (Class::Semicolon, one),
+            b'"' => {
+                let (end, closed) = string_end(src, start);
+                (if closed { Class::Constant } else { Class::Broken }, end)
+            }
+            // `'name` is the name of a name.
+            b'\'' => character_end(src, start).map_or((Class::Prefix, one), |end| (Class::Constant, end)),
+            b'`' => quoted_end(src, start).map_or((Class::Broken, one), |end| (Class::Operator, end)),
+            b'0'..=b'9' => (Class::Constant, number_end(src, start)),
+            _ if starts_word(src, start) => self.word(src, start),
+            _ if is_symbol(src, start) => self.operator(src, start),
+            _ => (Class::Other, character(src, start).1),
+        }
     }
 
     fn open(&mut self, src: &[u8], start: usize) -> (Class, usize) {
@@ -351,6 +434,271 @@ impl Cutter {
             b"of" => Some(Mode::Of),
             b"case" | b"cases" if self.lambda => Some(Mode::Of),
             _ => None,
+        }
+    }
+
+    /// What the token changes about what is open.
+    fn follow(&mut self, class: Class, text: &[u8]) {
+        let begins = std::mem::replace(&mut self.top().start, false);
+        match class {
+            Class::Keyword => {
+                let word = text.rsplit(|byte| *byte == b'.').next().unwrap_or(text);
+                self.opening = self.opens(word);
+                let lambda = self.lambda;
+                let top = self.top();
+                match word {
+                    b"if" => top.ifs += 1,
+                    b"else" => top.ifs = top.ifs.saturating_sub(1),
+                    b"case" if !lambda => top.cases += 1,
+                    b"of" => top.cases = top.cases.saturating_sub(1),
+                    b"module" | b"import" if begins && top.mode == Mode::File => self.header = true,
+                    _ => {}
+                }
+            }
+            Class::Close(_) => {
+                if let Some(found) = self.bracket() {
+                    self.released = self.frames[found].mode == Mode::Let;
+                    self.frames.truncate(found.max(1));
+                }
+            }
+            Class::Semicolon => self.line(),
+            Class::Lambda => self.top().lambdas += 1,
+            Class::Bar => (self.top().guard, self.top().typing) = (true, false),
+            Class::Equals => (self.top().guard, self.top().bound, self.top().typing) = (false, true, false),
+            Class::Arrow if self.top().lambdas > 0 => self.top().lambdas -= 1,
+            Class::Arrow if !self.top().typing => (self.top().guard, self.top().bound) = (false, true),
+            Class::Colons => self.top().typing = true,
+            Class::Comma | Class::LeftArrow => self.top().typing = false,
+            _ => {}
+        }
+        self.lambda = class == Class::Lambda;
+        self.operand = matches!(class, Class::Name | Class::Constructor | Class::Constant | Class::Close(_));
+        self.last = class;
+    }
+
+    fn line(&mut self) {
+        self.top().begin();
+        if self.top().mode == Mode::File {
+            self.header = false;
+        }
+    }
+
+    /// Closes the innermost block.
+    fn shut(&mut self) {
+        if self.top().implicit() && self.frames.len() > 1 {
+            self.released = self.top().mode == Mode::Let;
+            self.queue.push_back(Class::Close(Bracket::Block));
+        }
+        if self.frames.len() > 1 {
+            self.frames.pop();
+        }
+    }
+
+    fn upcoming(&self, src: &[u8], end: usize) -> Next {
+        let mut next = Next { start: end, column: self.column, fresh: false };
+        while let Some((end, _)) = trivia_end(src, next.start, self.style) {
+            next.fresh |= src[next.start..end].contains(&b'\n');
+            next.column = column_after(next.column, &src[next.start..end]);
+            next.start = end;
+        }
+        next
+    }
+
+    /// Opens, closes and goes on with blocks before the token after `end`.
+    fn settle(&mut self, src: &[u8], end: usize) {
+        if !matches!(self.last, Class::Close(_)) {
+            self.released = false;
+        }
+        let next = self.upcoming(src, end);
+        let over = next.start >= src.len();
+        let guards = self.top().ifs > 0 && at(src, next.start) == b'|' && src[..end].ends_with(b"if");
+        if guards && self.last == Class::Keyword && !is_symbol(src, next.start + 1) {
+            self.top().ifs -= 1;
+            self.opening = Some(Mode::Guards);
+        }
+        let mut opened = false;
+        if let Some(mode) = self.opening.take() {
+            let file = mode == Mode::Where && self.header && self.frames.len() == 1;
+            if at(src, next.start) == b'{' {
+                self.braced = Some(if file { Mode::File } else { mode });
+                return;
+            }
+            if file {
+                self.top().column = if over { 1 } else { next.column };
+                self.queue.push_back(Class::Semicolon);
+                return self.line();
+            }
+            opened = self.enter(mode, &next, over);
+        }
+        if over {
+            while self.frames.len() > 1 {
+                self.shut();
+            }
+            return;
+        }
+        if next.fresh && !opened {
+            self.lines(src, &next);
+        }
+        self.interrupted(src, next.start);
+    }
+
+    fn enter(&mut self, mode: Mode, next: &Next, over: bool) -> bool {
+        self.queue.push_back(Class::Open(Bracket::Block));
+        let around = self.frames.iter().rfind(|frame| frame.bracket == Bracket::Block);
+        let (column, within) = around.map_or((0, Mode::File), |frame| (frame.column, frame.mode));
+        // A `do` in a `do` may go on in the same column.
+        let level = mode == Mode::Do && matches!(within, Mode::Do | Mode::Of) && next.column == column && next.fresh;
+        let opened = !over && (next.column > column || level) && self.frames.len() < MAX_FRAMES;
+        match opened {
+            true => self.frames.push(Frame::new(Bracket::Block, mode, next.column, b"")),
+            false => {
+                self.queue.push_back(Class::Close(Bracket::Block));
+                self.released = mode == Mode::Let;
+            }
+        }
+        opened
+    }
+
+    /// The next token is the first of its line.
+    fn lines(&mut self, src: &[u8], next: &Next) {
+        let joins = self.joins(src, next.start);
+        let base = self.frames[0].column;
+        // Nothing but the file goes on there: a bracket has been left open.
+        let braces = self.frames.iter().any(|frame| frame.bracket == Bracket::Block && !frame.implicit());
+        if next.column <= base && !joins && !braces && !self.header && self.closed(src, next.start).is_none() {
+            while self.frames.len() > 1 {
+                self.shut();
+            }
+        }
+        while self.top().implicit() && self.frames.len() > 1 && next.column < self.top().column {
+            self.shut();
+        }
+        while self.top().implicit() && next.column <= self.top().column {
+            let word = word_at(src, next.start);
+            let alone = self.frames.len() == 1;
+            let top = self.top();
+            let goes_on = match word {
+                b"then" | b"else" => top.ifs > 0,
+                b"of" => top.cases > 0,
+                b"in" => true,
+                b"where" => false,
+                _ => !joins && top.mode != Mode::Guards,
+            };
+            if goes_on || alone {
+                if !joins && !matches!(word, b"then" | b"else" | b"of" | b"in" | b"where") {
+                    self.queue.push_back(Class::Semicolon);
+                    self.line();
+                }
+                return;
+            }
+            if top.mode == Mode::Guards && at(src, next.start) == b'|' {
+                return;
+            }
+            self.shut();
+        }
+    }
+
+    /// True for a token that no line starts with.
+    fn joins(&self, src: &[u8], start: usize) -> bool {
+        if at(src, start) == b'`' || matches!(at(src, start), b',' | b')' | b']' | b'}') {
+            return true;
+        }
+        let end = operator_end(src, start);
+        let spaced = matches!(at(src, end), b' ' | b'\t' | b'\n' | b'\r');
+        end > start
+            && match &src[start..end] {
+                b"\\" | b"-" | b"@" => false,
+                b"!" | b"~" | b"$" | b"$$" | b"?" | b"#" => spaced,
+                _ => true,
+            }
+    }
+
+    /// Closes the blocks that the token at `start` cannot go on with.
+    fn interrupted(&mut self, src: &[u8], start: usize) {
+        if let Some(found) = self.closed(src, start) {
+            while self.frames.len() > found + 1 {
+                self.shut();
+            }
+            return;
+        }
+        if at(src, start) == b',' {
+            return self.separated();
+        }
+        let word = word_at(src, start);
+        match word {
+            b"then" | b"else" => self.until(|frame| frame.ifs > 0),
+            b"of" => self.until(|frame| frame.cases > 0),
+            b"in" if !self.released => {
+                self.until(|frame| frame.mode == Mode::Let);
+                if self.top().mode == Mode::Let && self.top().implicit() {
+                    self.shut();
+                }
+            }
+            b"where" => {
+                while self.top().implicit() && matches!(self.top().mode, Mode::Do | Mode::Guards) {
+                    self.shut();
+                }
+            }
+            b"" if is_symbol(src, start) => match &src[start..operator_end(src, start)] {
+                b"=" => self.assigned(),
+                b"->" => self.arrived(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Closes the blocks above the nearest one that `wanted` holds for, if no
+    /// bracket stands between.
+    fn until(&mut self, wanted: impl Fn(&Frame) -> bool) {
+        let around = self.bracket().unwrap_or(0);
+        let from = around.max(self.frames.len().saturating_sub(64));
+        if let Some(found) = self.frames[from..].iter().rposition(wanted) {
+            while self.frames.len() > from + found + 1 {
+                self.shut();
+            }
+        }
+    }
+
+    /// Before a `,`: it belongs to a bracket, a guard or the names of a type.
+    fn separated(&mut self) {
+        let outer = self.frames.iter().rposition(|frame| !frame.implicit() || frame.guard);
+        let Some(outer) = outer else { return };
+        while self.frames.len() > outer + 1 {
+            let top = self.top();
+            if matches!(top.mode, Mode::Let | Mode::Where) && !top.bound {
+                return;
+            }
+            self.shut();
+        }
+    }
+
+    /// Before a `=`: no line of a `do` or an `of` has one.
+    fn assigned(&mut self) {
+        while self.frames.len() > 1 && self.top().implicit() {
+            let guarded = self.frames[self.frames.len() - 2].guard;
+            let top = self.top();
+            let ends = match top.mode {
+                Mode::Do | Mode::Of | Mode::Guards => true,
+                Mode::Let => top.bound && guarded,
+                _ => false,
+            };
+            if !ends {
+                return;
+            }
+            self.shut();
+        }
+    }
+
+    /// Before a `->`: a `let` in the guard of an alternative ends.
+    fn arrived(&mut self) {
+        while self.frames.len() > 1 && self.top().implicit() {
+            let guarded = self.frames[self.frames.len() - 2].guard;
+            let top = self.top();
+            if !(guarded && top.mode == Mode::Let && top.bound && top.lambdas == 0 && !top.typing) {
+                return;
+            }
+            self.shut();
         }
     }
 }
