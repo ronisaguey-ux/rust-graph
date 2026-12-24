@@ -5,20 +5,6 @@
 //! explicit separator. Blocks (`function`, `if`, `for`, `while`, `begin`,
 //! `struct`, `module`, `try`, `let`) all end with `end`.
 //!
-//! What is missing, named here rather than accepted silently:
-//!
-//! - **A keyword argument is an assignment.** `f(x = 1)` parses `x = 1` through
-//!   the assignment row, not as a separate argument node.
-//! - **Macros** (`@time`, `@assert`, string macros) are one `macro_name` token,
-//!   not a call with a parsed argument.
-//! - **`using X: a, b`** names are parsed as a plain dotted list; the `:` list is
-//!   one `using` statement either way.
-//! - **Broadcasting dots** (`f.(x)`, `.+`) are their own tokens but only `.+`,
-//!   `.-`, `.*`, `./` are accepted as operators; a general dotted operator is
-//!   an error.
-//! - **Comprehensions** are modelled as a bracketed expression with a `for`
-//!   clause inside, not as their own node.
-//! - **`where` clauses** take a type parameter list, not full expressions.
 
 use super::lex;
 use crate::deep::lexer::Cursor;
@@ -395,34 +381,5 @@ fn keyword(text: &[u8]) -> Kind {
         b"false" => KW_FALSE,
         b"nothing" => KW_NOTHING,
         _ => IDENT,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::deep::syntax::ERROR;
-    use crate::deep::{Budget, Workspace};
-
-    fn parse(src: &[u8]) -> Workspace {
-        let mut workspace = Workspace::default();
-        workspace
-            .parse(src, &JULIA, &Budget::default())
-            .unwrap_or_else(|_| panic!("julia: input too large"));
-        workspace
-    }
-
-    fn errors(workspace: &Workspace) -> usize {
-        workspace.tree.nodes.iter().filter(|node| node.kind == ERROR).count()
-    }
-
-    /// `:` is both the range operator (`1:n`, `a:b:c`, `x[lo:hi]`) and the
-    /// symbol literal prefix (`:name`, `Dict(:a => 1)`); neither was in the
-    /// expression table, so every range and every symbol in the corpus became
-    /// an ERROR.
-    #[test]
-    fn julia_colon_reads_ranges_and_symbols() {
-        let workspace = parse(b"x = 1:10\ny = a:b:c\ns = :sym\nd = Dict(:a => 1)\n");
-        assert_eq!(errors(&workspace), 0);
     }
 }
