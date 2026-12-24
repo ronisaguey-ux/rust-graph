@@ -1334,7 +1334,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             // switch over `State`: a bare name that is a member of a type in
             // this file names that member. One match only; two owners of one
             // name is not a fact the record decides.
-            if let Some(row) = self.same_file_member(file, parts[0]) {
+            // In Ruby the receiver of a bare name is `self`: a method reaches
+            // the members of another type only when that type builds on its own.
+            let found = self.same_file_member(file, parts[0]).filter(|row| {
+                if facts.tag != "RB" || class.is_empty() {
+                    return true;
+                }
+                let owner = self.row_parts(row).map(|(owner, _)| owner);
+                owner.is_some_and(|owner| self.source.bases_of(file, &owner).iter().any(|base| base == class))
+            });
+            if let Some(row) = found {
                 return bound(row, Tag::Extracted, "same-file-member", false);
             }
         }
@@ -1385,8 +1394,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         // `Reader.new(io)`, or `new(io)` in a method of `Reader` itself: Crystal
-        // hands both to `initialize`. A `def self.new` was found above.
-        if facts.tag == "CR" && parts.last() == Some(&"new") {
+        // and Ruby hand both to `initialize`. A `def self.new` was found above.
+        if matches!(facts.tag.as_str(), "CR" | "RB") && parts.last() == Some(&"new") {
             let name = parts.iter().rev().nth(1).copied().filter(|name| *name != "self").unwrap_or(class);
             if let Some(row) = self.index.top_level(file, hash(name)).filter(|row| row.kind == KIND_CLASS) {
                 let (row, constructor) = self.construct(row, file, name);
