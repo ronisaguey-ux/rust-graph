@@ -402,7 +402,8 @@ pub fn lex_crystal(c: &mut Cursor) -> Kind {
         Class::StringClose => STRING_CLOSE,
         Class::Stem => STEM,
         Class::Tail => TAIL,
-        Class::Other => UNKNOWN,
+        // Only Ruby has the others.
+        _ => UNKNOWN,
     }
 }
 
@@ -443,6 +444,8 @@ fn infix(level: Level) -> Kind {
         Level::Plus => PLUS,
         Level::Times => TIMES,
         Level::Power => POWER,
+        // Only Ruby has the other.
+        _ => UNKNOWN,
     }
 }
 
