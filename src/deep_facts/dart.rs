@@ -71,7 +71,11 @@ impl<'a> Walker<'a> {
             if tr.starts_with("//") || tr.starts_with('*') { continue; }
 
             // 1. Missing `var lhs = [const|new] TypeName[(|<|.]` bindings (multiset count, `this.` -> `self.`)
-            if let Some(ep) = tr.find(" = ") {
+            if let Some((ep, after_eq)) = tr
+                .find(" = ")
+                .map(|p| (p, tr[p + 3..].trim()))
+                .or_else(|| tr.strip_suffix(" =").map(|h| (h.len(), "")))
+            {
                 let lhs_raw = tr[..ep].trim().split_whitespace().last().unwrap_or("");
                 let lhs = if let Some(rest) = lhs_raw.strip_prefix("this.") {
                     format!("self.{rest}")
@@ -81,7 +85,10 @@ impl<'a> Walker<'a> {
                 if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
                     && (lhs.as_bytes()[0].is_ascii_alphabetic() || lhs.as_bytes()[0] == b'_')
                 {
-                    let mut rhs = tr[ep + 3..].trim();
+                    let mut rhs = after_eq;
+                    if rhs.is_empty() && idx + 1 < n_lines {
+                        rhs = lines[idx + 1].split("//").next().unwrap_or(lines[idx + 1]).trim();
+                    }
                     if let Some(r) = rhs.strip_prefix("const ") { rhs = r.trim(); }
                     if let Some(r) = rhs.strip_prefix("new ") { rhs = r.trim(); }
                     let ty: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -115,14 +122,14 @@ impl<'a> Walker<'a> {
             // 3. `operator ==` multi-line `return other is Type && ...;` or `=>\n other is Type && ...;`
             if tr.starts_with("return other is ") && tr.ends_with("&&") {
                 let mut end = idx;
-                while end + 1 < n_lines && end < idx + 25 && !lines[end].trim().ends_with(';') {
+                while end + 1 < n_lines && end < idx + 150 && !lines[end].trim().ends_with(';') {
                     end += 1;
                 }
                 let vj = tokenize_expr(idx, end);
                 extra_ev.push(format!(r#"["r",{ln32},{vj}]"#));
             } else if tr.starts_with("other is ") && tr.ends_with("&&") && idx >= 2 {
                 let mut end = idx;
-                while end + 1 < n_lines && end < idx + 25 && !lines[end].trim().ends_with(';') {
+                while end + 1 < n_lines && end < idx + 150 && !lines[end].trim().ends_with(';') {
                     end += 1;
                 }
                 let vj = tokenize_expr(idx, end);
@@ -227,6 +234,27 @@ impl<'a> Walker<'a> {
                         });
                     }
                 }
+                // Arrow-assigned function expressions: `lhs = (...) => expr`
+                if tr.contains("=>") {
+                    if let Some((lhs_s, rhs_s)) = tr.split_once(" = ") {
+                        let rhs_t = rhs_s.trim_start().strip_prefix("async ").map_or(rhs_s.trim_start(), str::trim_start);
+                        if rhs_t.starts_with('(') && rhs_t.contains("=>") {
+                            let last_tok = lhs_s.trim_end().split_whitespace().last().unwrap_or("");
+                            let nm = last_tok.rsplit('.').next().unwrap_or(last_tok);
+                            if !nm.is_empty()
+                                && nm.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+                                && (nm.as_bytes()[0].is_ascii_alphabetic() || matches!(nm.as_bytes()[0], b'_' | b'$'))
+                                && existing_syms.insert((nm.to_string(), ln32))
+                            {
+                                self.facts.symbols.push(Symbol {
+                                    key: nm.to_string(), name: nm.to_string(), owner: String::new(), kind: KIND_FUNCTION,
+                                    line: ln32, end_line: ln32, bases: Vec::new(), calls: Vec::new(),
+                                    events: String::new(), ..Symbol::default()
+                                });
+                            }
+                        }
+                    }
+                }
                 // Check `import '...'` / `import "..."` / `import pkg.Class;` (including inside test templates)
                 if let Some(after_imp) = tr.strip_prefix("import ") {
                     let a = after_imp.trim_start();
@@ -283,6 +311,8 @@ impl<'a> Walker<'a> {
         let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
         let mut in_block_comment = false;
+        let mut in_triple_quote: u8 = 0;
+        let mut in_triple_raw = false;
         let mut prev_line_last_ident: Option<String> = None;
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln = idx + 1;
@@ -333,87 +363,177 @@ impl<'a> Walker<'a> {
                 }
             }
             // a003_dart: UTF-8 Unicode identifier scanning for Dart calls
-            let is_u_start = |c: char| c.is_alphabetic() || c == '_' || c == '$';
-            let is_u_cont = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+            let mut found_calls: Vec<String> = Vec::new();
+            let scan_slice = |text: &str, out: &mut Vec<String>| {
+                let is_u_start = |c: char| c.is_alphabetic() || c == '_' || c == '$';
+                let is_u_cont = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                let tb = text.as_bytes();
+                let mut ti = 0usize;
+                while ti < tb.len() {
+                    let c = text[ti..].chars().next().unwrap_or('\0');
+                    if is_u_start(c) {
+                        let st = ti;
+                        ti += c.len_utf8();
+                        while ti < tb.len() {
+                            let c2 = text[ti..].chars().next().unwrap_or('\0');
+                            if is_u_cont(c2) { ti += c2.len_utf8(); }
+                            else if tb[ti] == b'.' && ti + 1 < tb.len() && text[ti + 1..].chars().next().is_some_and(is_u_start) { ti += 1; }
+                            else if tb[ti] == b'?' && ti + 1 < tb.len() && tb[ti + 1] == b'.' && ti + 2 < tb.len() && text[ti + 2..].chars().next().is_some_and(is_u_start) { ti += 2; }
+                            else { break; }
+                        }
+                        let raw_id = &text[st..ti];
+                        let mut k = ti;
+                        while k < tb.len() && (tb[k] == b' ' || tb[k] == b'\t') { k += 1; }
+                        if k < tb.len() && tb[k] == b'<' {
+                            let mut depth = 1i32;
+                            let mut g = k + 1;
+                            while g < tb.len() && depth > 0 {
+                                if tb[g] == b'<' { depth += 1; }
+                                else if tb[g] == b'>' { depth -= 1; }
+                                else if tb[g] == b';' || tb[g] == b'{' || tb[g] == b'}' { depth = -1; break; }
+                                g += 1;
+                            }
+                            if depth == 0 {
+                                k = g;
+                                while k < tb.len() && (tb[k] == b' ' || tb[k] == b'\t') { k += 1; }
+                            }
+                        }
+                        if k < tb.len() && tb[k] == b'(' {
+                            let norm = raw_id.replace("?.", ".");
+                            if !norm.is_empty() && !matches!(norm.as_str(), "if" | "for" | "while" | "switch" | "catch" | "return" | "assert" | "super" | "this") {
+                                out.push(norm);
+                            }
+                        }
+                        continue;
+                    }
+                    ti += c.len_utf8().max(1);
+                }
+            };
+            let scan_interps = |body: &str, out: &mut Vec<String>| {
+                let bb = body.as_bytes();
+                let mut bi = 0usize;
+                while bi + 1 < bb.len() {
+                    if bb[bi] == b'\\' { bi += 2; continue; }
+                    if bb[bi] == b'$' && bb[bi + 1] == b'{' {
+                        let est = bi + 2;
+                        let mut bd = 1i32;
+                        let mut bj = est;
+                        while bj < bb.len() && bd > 0 {
+                            if bb[bj] == b'{' { bd += 1; }
+                            else if bb[bj] == b'}' { bd -= 1; }
+                            bj += 1;
+                        }
+                        let eend = if bd == 0 { bj - 1 } else { bj };
+                        if est < eend { scan_slice(&body[est..eend], out); }
+                        bi = bj;
+                        continue;
+                    }
+                    bi += 1;
+                }
+            };
             let mut i = 0usize;
+            let mut code_seg_start = 0usize;
             while i < bytes.len() {
+                if in_triple_quote != 0 {
+                    let qch = in_triple_quote;
+                    let body_start = i;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if !in_triple_raw && bytes[i] == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
+                        if i + 2 < bytes.len() && bytes[i] == qch && bytes[i + 1] == qch && bytes[i + 2] == qch {
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !in_triple_raw && body_start < i { scan_interps(&raw_line[body_start..i], &mut found_calls); }
+                    if closed {
+                        i += 3;
+                        in_triple_quote = 0;
+                        in_triple_raw = false;
+                        code_seg_start = i;
+                    } else {
+                        code_seg_start = bytes.len();
+                    }
+                    continue;
+                }
                 if in_block_comment {
                     if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                         in_block_comment = false;
                         i += 2;
+                        code_seg_start = i;
                     } else {
                         i += 1;
                     }
                     continue;
                 }
                 if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    if code_seg_start < i { scan_slice(&raw_line[code_seg_start..i], &mut found_calls); }
+                    code_seg_start = bytes.len();
                     break;
                 }
                 if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    if code_seg_start < i { scan_slice(&raw_line[code_seg_start..i], &mut found_calls); }
                     in_block_comment = true;
                     i += 2;
                     continue;
                 }
-                let ch = raw_line[i..].chars().next().unwrap_or('\0');
-                if is_u_start(ch) {
-                    let st = i;
-                    i += ch.len_utf8();
+                // Skip string literals (including multi-line triple quotes) so `/*` or `//` inside
+                // strings never open comments, while scanning `${...}` interpolations for calls.
+                if bytes[i] == b'\'' || bytes[i] == b'"' {
+                    if code_seg_start < i { scan_slice(&raw_line[code_seg_start..i], &mut found_calls); }
+                    let is_raw = i > 0 && bytes[i - 1] == b'r' && (i < 2 || !is_id_cont(bytes[i - 2]));
+                    let qch = bytes[i];
+                    let triple = i + 2 < bytes.len() && bytes[i + 1] == qch && bytes[i + 2] == qch;
+                    i += if triple { 3 } else { 1 };
+                    let body_start = i;
+                    let mut closed = false;
                     while i < bytes.len() {
-                        let c2 = raw_line[i..].chars().next().unwrap_or('\0');
-                        if is_u_cont(c2) {
-                            i += c2.len_utf8();
-                        } else if bytes[i] == b'.' && i + 1 < bytes.len() && raw_line[i + 1..].chars().next().is_some_and(is_u_start) {
-                            i += 1;
-                        } else if bytes[i] == b'?' && i + 1 < bytes.len() && bytes[i + 1] == b'.' && i + 2 < bytes.len() && raw_line[i + 2..].chars().next().is_some_and(is_u_start) {
-                            i += 2;
-                        } else {
+                        if !is_raw && bytes[i] == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
+                        if triple {
+                            if i + 2 < bytes.len() && bytes[i] == qch && bytes[i + 1] == qch && bytes[i + 2] == qch {
+                                closed = true;
+                                break;
+                            }
+                        } else if bytes[i] == qch {
+                            closed = true;
                             break;
                         }
+                        i += 1;
                     }
-                    let raw_id = &raw_line[st..i];
-                    let mut k = i;
-                    while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                        k += 1;
-                    }
-                    // Skip optional generic type arguments `<...>` before `(`
-                    if k < bytes.len() && bytes[k] == b'<' {
-                        let mut depth = 1i32;
-                        let mut g = k + 1;
-                        while g < bytes.len() && depth > 0 {
-                            if bytes[g] == b'<' { depth += 1; }
-                            else if bytes[g] == b'>' { depth -= 1; }
-                            else if bytes[g] == b';' || bytes[g] == b'{' || bytes[g] == b'}' { depth = -1; break; }
-                            g += 1;
-                        }
-                        if depth == 0 {
-                            k = g;
-                            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                                k += 1;
-                            }
-                        }
-                    }
-                    if k < bytes.len() && bytes[k] == b'(' {
-                        let norm = raw_id.replace("?.", ".");
-                        if !norm.is_empty() && !matches!(norm.as_str(), "if" | "for" | "while" | "switch" | "catch" | "return" | "assert" | "super" | "this") {
-                            let mut cands: Vec<String> = vec![norm.clone()];
-                            let segs: Vec<&str> = norm.split('.').collect();
-                            if segs.len() >= 2 {
-                                cands.push(format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]));
-                                cands.push(segs[segs.len() - 1].to_string());
-                            }
-                            for cand in cands {
-                                if cand.is_empty() { continue; }
-                                for &si in &active_syms {
-                                    if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
-                                        self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: ln32 });
-                                    }
-                                }
-                            }
-                        }
+                    if !is_raw && body_start < i { scan_interps(&raw_line[body_start..i], &mut found_calls); }
+                    if closed {
+                        i += if triple { 3 } else { 1 };
+                        code_seg_start = i;
+                    } else if triple {
+                        in_triple_quote = qch;
+                        in_triple_raw = is_raw;
+                        code_seg_start = bytes.len();
+                    } else {
+                        code_seg_start = bytes.len();
                     }
                     continue;
                 }
-                i += ch.len_utf8().max(1);
+                i += 1;
+            }
+            if !in_block_comment && in_triple_quote == 0 && code_seg_start < bytes.len() {
+                scan_slice(&raw_line[code_seg_start..], &mut found_calls);
+            }
+            for norm in found_calls {
+                let mut cands: Vec<String> = vec![norm.clone()];
+                let segs: Vec<&str> = norm.split('.').collect();
+                if segs.len() >= 2 {
+                    cands.push(format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]));
+                    cands.push(segs[segs.len() - 1].to_string());
+                }
+                for cand in cands {
+                    if cand.is_empty() { continue; }
+                    for &si in &active_syms {
+                        if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
+                            self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: ln32 });
+                        }
+                    }
+                }
             }
             // a002_dart: extract Dart `var`/`final`/`const`/`static` constructor-typed bindings (`lhs = [const|new] UpperType(...)`) into self.facts.vars
             if !in_block_comment {
@@ -448,6 +568,9 @@ impl<'a> Walker<'a> {
                     let lhs_nm = &lhs_s[li..];
                     if !lhs_nm.is_empty() && is_id_start(lhs_nm.as_bytes()[0]) {
                         let mut rhs_s = code_part[ep + 1..].trim_start();
+                        if rhs_s.is_empty() && idx + 1 < n_lines {
+                            rhs_s = lines[idx + 1].split("//").next().unwrap_or(lines[idx + 1]).trim();
+                        }
                         loop {
                             if let Some(r) = rhs_s.strip_prefix("const ").or_else(|| rhs_s.strip_prefix("new ")).or_else(|| rhs_s.strip_prefix("await ")) {
                                 rhs_s = r.trim_start();
@@ -1466,10 +1589,13 @@ impl<'a> Walker<'a> {
                 .map(|(i, _)| i)
                 .unwrap_or(0)
         };
+        let mut per_sym: std::collections::HashMap<usize, Vec<(String, &'static str)>> =
+            std::collections::HashMap::new();
+        let mut seen: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
         for (idx, raw_line) in lines_v.iter().enumerate() {
             let lno = (idx + 1) as u32;
             if raw_line.trim_start().starts_with("//") { continue; }
-            let mut keys: Vec<(String, &str)> = Vec::new();
+            let mut keys: Vec<(String, &'static str)> = Vec::new();
             for word in ["true", "false"] {
                 let mut rest = *raw_line;
                 while let Some(p) = rest.find(&format!(": {word}")) {
@@ -1490,19 +1616,29 @@ impl<'a> Walker<'a> {
             let mut at = vec![top_si, owner];
             at.dedup();
             for si in at {
-                let mut events = std::mem::take(&mut self.facts.symbols[si].events);
+                let list = per_sym.entry(si).or_default();
                 for (key, word) in &keys {
-                    // The raw payload spells a named argument as
-                    // `["k","name",value]`; the shaped form is built later. Every
-                    // event on the line carries the argument (the call and the
-                    // merge around it), so replace them all - patching only the
-                    // first left the call the guard pairs with still at 0.
-                    let pat = format!(r#"["k","{key}",0]"#);
+                    if seen.insert((si, key.clone())) {
+                        list.push((key.clone(), *word));
+                    }
+                }
+            }
+        }
+        for (si, keys) in per_sym {
+            let mut events = std::mem::take(&mut self.facts.symbols[si].events);
+            for (key, word) in keys {
+                // The raw payload spells a named argument as
+                // `["k","name",value]`; the shaped form is built later. Every
+                // event on the line carries the argument (the call and the
+                // merge around it), so replace them all - patching only the
+                // first left the call the guard pairs with still at 0.
+                let pat = format!(r#"["k","{key}",0]"#);
+                if events.contains(&pat) {
                     let rep = format!(r#"["k","{key}",["n","{word}"]]"#);
                     events = events.replace(&pat, &rep);
                 }
-                self.facts.symbols[si].events = events;
             }
+            self.facts.symbols[si].events = events;
         }
     }
 }
