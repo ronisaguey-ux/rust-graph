@@ -12,7 +12,7 @@ const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
 const MAX_DEAD_ENDS: usize = 1 << 16;
 const CONSTRUCTORS: [&str; 5] = ["__init__", "constructor", "initialize", "init", "new"];
-const EXTENSIONS: [&str; 16] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs"];
+const EXTENSIONS: [&str; 17] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim"];
 
 /// The flow encoding, read back. A symbol's `events` is a comma-separated list
 /// of forms (`["c",index,receiver,args]`, `["r",line,value]`, `["n","a.b"]`,
@@ -657,7 +657,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     _ => {}
                 }
             }
-            for import in &stars {
+            // A module of Nim hands on what it has included or exports again,
+            // not what it imports for itself.
+            let kept = self.index.families[file as usize] == family("NIM");
+            for import in stars.iter().filter(|import| !kept || import.alias.is_empty()) {
                 if let Some(target) = self.module_file(&import.module, file) {
                     queue.push_back((target, names.clone(), depth + 1, glob.or(Some(file))));
                 }
@@ -1253,7 +1256,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     pub fn call(&mut self, path: &str, file: u32, class: &str, facts: &Facts, scope: Scope) -> Outcome {
-        if path.starts_with('.') {
+        if path.starts_with('.') && facts.tag != "NIM" {
             return Outcome::Unknown;
         }
         if let Some((class, method)) = path.split_once("().") {
@@ -1263,7 +1266,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 None => Outcome::Unknown,
             };
         }
-        let parts: Vec<&str> = path.split('.').collect();
+        let mut parts: Vec<&str> = path.split('.').collect();
         let bound = |row: Row, tag: Tag, strategy: &'static str, constructor: bool| {
             Outcome::Bound(Bound { row, tag, strategy, constructor })
         };
@@ -1289,7 +1292,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             return Outcome::Unknown;
         }
-        if parts[0] == "self" {
+        if parts[0] == "self" && facts.tag != "NIM" {
             if parts.len() == 2 && !class.is_empty() {
                 if let Some(row) = self.method(file, class, parts[1], 0) {
                     return bound(row, Tag::Extracted, "same-class", false);
@@ -1402,6 +1405,19 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 return bound(row, Tag::Extracted, "same-file", constructor);
             }
         }
+        // `a.run(b)` is `run(a, b)` in Nim: what follows the dot is a procedure
+        // of this file or of one it imports, whatever type `a` has.
+        let called = parts.len() > 1 && facts.tag == "NIM";
+        if called {
+            parts.drain(..parts.len() - 1);
+            if NIM_SYSTEM.contains(&parts[0]) {
+                return Outcome::Unknown;
+            }
+            if let Some(row) = self.index.top_level(file, hash(parts[0])).filter(|row| row.kind == KIND_FUNCTION) {
+                return bound(row, Tag::Inferred, "same-file", false);
+            }
+        }
+        let tag = if called { Tag::Inferred } else { Tag::Extracted };
         let stars: Vec<Import> = facts.imports.iter().filter(|import| import.kind == IMPORT_STAR).cloned().collect();
         let mut star_hits: Vec<(Row, bool)> = Vec::new();
         for import in &stars {
@@ -1414,10 +1430,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         match star_hits.as_slice() {
-            [(row, constructor)] => return bound(*row, Tag::Extracted, "star-import", *constructor),
+            [(row, constructor)] => return bound(*row, tag, "star-import", *constructor),
             // Two globs name the same path: do not pick one.
-            [_, _, ..] if self.index.families[file as usize] == family("RS") => return Outcome::Unknown,
-            [first, ..] => return bound(first.0, Tag::Extracted, "star-import", first.1),
+            [_, _, ..] if called || self.index.families[file as usize] == family("RS") => return Outcome::Unknown,
+            [first, ..] => return bound(first.0, tag, "star-import", first.1),
             [] => {}
         }
         // A method defined in an object literal or assigned onto an object or
@@ -1445,6 +1461,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         Outcome::Unknown
     }
 }
+
+/// What Nim's `system` defines for strings, sequences, sets and files: every
+/// file has it, so a procedure of that name in the tree need not be meant.
+const NIM_SYSTEM: &[&str] = &[
+    "add", "card", "close", "contains", "dec", "del", "delete", "excl", "find", "high", "inc", "incl", "insert", "items", "len", "low",
+    "new", "pairs", "pop", "readLine", "repr", "setLen", "substr", "write", "writeLine",
+];
 
 /// Where an import statement points, for the `imports` section.
 pub fn import_target<S: ImportSource>(resolver: &Resolver<'_, S>, import: &Import, file: u32) -> Option<String> {
