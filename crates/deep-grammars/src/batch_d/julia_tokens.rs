@@ -8,7 +8,7 @@
 //! brackets and blocks and decides each of these once, so neither reader has
 //! to and both cut a file at the same places.
 
-use super::julia_operators::{operator, Level};
+use super::julia_operators::{operator, spelled, Level, Operator};
 use super::julia_scan::{
     at, blanks_end, character_end, comment_end, is_blank, is_triple, macro_text_end, next_code, next_word, number_end,
     starts_word, text_stop, word_end, Stop,
@@ -256,7 +256,7 @@ impl Cutter {
                 (Class::Semicolon, one)
             }
             _ if starts_word(src, start) => self.word(src, start),
-            _ => (Class::Other, one),
+            _ => self.operator(src, start),
         }
     }
 
@@ -375,13 +375,151 @@ impl Cutter {
         if self.after == After::Dot {
             return (Class::Name, end);
         }
-        if matches!(next, b'"' | b'`') {
+        let class = self.reserved(src, word, end);
+        if class == Class::Name && matches!(next, b'"' | b'`') {
             return match macro_text_end(src, end) {
                 Some(end) if word == b"var" => (Class::Name, end),
                 Some(end) => (Class::Text, end),
                 None => (Class::Broken, src.len()),
             };
         }
-        (Class::Name, end)
+        (class, end)
+    }
+
+    /// What a word is where it stands.
+    fn reserved(&mut self, src: &[u8], word: &[u8], end: usize) -> Class {
+        let operand = self.operand;
+        let bracket = matches!(self.top().scope, Scope::Bracket(_));
+        if self.top().names && !(operand && word == b"end") {
+            return if operand && word == b"as" { Class::Keyword } else { Class::Name };
+        }
+        match word {
+            b"true" | b"false" | b"nothing" | b"missing" => Class::Constant,
+            b"in" | b"isa" if operand => Class::Infix(Level::Compare),
+            b"where" if operand => Class::Where,
+            b"for" | b"if" if operand && bracket => {
+                self.top().macros = false;
+                Class::Clause
+            }
+            b"begin" | b"end" if self.top().index && (word == b"end" || !operand && at(src, end) != b'\n') => Class::Constant,
+            b"end" => {
+                while self.blocks > 0 && self.frames.pop().is_some_and(|frame| frame.scope != Scope::Block) {}
+                self.blocks = self.blocks.saturating_sub(1);
+                Class::Keyword
+            }
+            b"else" | b"elseif" | b"catch" | b"finally" => {
+                if !bracket {
+                    self.settle();
+                }
+                Class::Keyword
+            }
+            b"module" | b"baremodule" | b"function" | b"macro" | b"struct" | b"begin" | b"quote" | b"let" | b"for" | b"while"
+            | b"if" | b"try" | b"do" => {
+                self.push(Scope::Block);
+                Class::Keyword
+            }
+            b"abstract" | b"primitive" if next_word(src, end) == b"type" => {
+                self.push(Scope::Block);
+                Class::Keyword
+            }
+            // `typegroup` holds types that name each other, and is a name anywhere else.
+            b"typegroup" if !operand && !bracket && at(src, blanks_end(src, end)) == b'\n' => {
+                self.push(Scope::Block);
+                Class::Keyword
+            }
+            b"type" if self.after == After::Type => Class::Keyword,
+            b"mutable" if next_word(src, end) == b"struct" => Class::Keyword,
+            b"outer" if self.after == After::For && !matches!(next_word(src, end), b"" | b"in") => Class::Keyword,
+            b"public" if !operand && !bracket && !matches!(next_word(src, end), b"" | b"in" | b"isa" | b"where") => {
+                self.top().names = true;
+                Class::Keyword
+            }
+            b"import" | b"using" | b"export" => {
+                self.top().names = true;
+                Class::Keyword
+            }
+            b"return" | b"break" | b"continue" | b"const" | b"global" | b"local" => Class::Keyword,
+            _ => Class::Name,
+        }
+    }
+
+    fn operator(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let operand = self.operand;
+        let rest = &src[start..];
+        let names = self.top().names && !operand;
+        if names && rest[0] == b'.' {
+            return (Class::Dots, start + rest.iter().take_while(|byte| **byte == b'.').count());
+        }
+        if let Some(length) = spelled(rest).filter(|length| !operand && at(src, start + length) == b')') {
+            return (Class::Name, start + length);
+        }
+        let fixed = match rest {
+            [b'.', b'.', b'.', ..] => (if operand { Class::Splat } else { Class::Name }, 3),
+            [b'.', b'.', ..] => (if operand { Class::Infix(Level::Colon) } else { Class::Name }, 2),
+            [b':', b':', ..] => (Class::Typed, 2),
+            [b'-', b'>', ..] => (Class::Lambda, 2),
+            [b'$', ..] => (Class::Dollar, 1),
+            [b'?', ..] if operand => {
+                let macros = self.top().macros;
+                self.top().ternaries.push(macros);
+                (Class::Question, 1)
+            }
+            [b':', next, ..] if *next != b'=' || !operand => return self.colon(src, start),
+            _ => (Class::Other, 0),
+        };
+        if fixed.1 > 0 {
+            return (fixed.0, start + fixed.1);
+        }
+        match operator(src, start) {
+            Some(found) => (self.infix(src, start, found, names), start + found.length),
+            None if rest[0] == b'.' => (Class::Dot, start + 1),
+            None if rest[0] == b':' => (Class::Constant, start + 1),
+            None => (Class::Other, start + 1),
+        }
+    }
+
+    /// An operator after a value is infix. Before one it is a prefix, or a name
+    /// where it is called or handed on: `+(a, b)`, `map(+, xs)`.
+    fn infix(&self, src: &[u8], start: usize, found: Operator, names: bool) -> Class {
+        match found.infix {
+            Some(level) if self.operand => return Class::Infix(level),
+            _ if names || !found.prefix => return Class::Name,
+            _ => {}
+        }
+        let next = start + found.length;
+        match at(src, blanks_end(src, next)) {
+            0 | b')' | b']' | b'}' | b',' | b';' | b'\n' => Class::Name,
+            _ if at(src, next) == b'(' || next_word(src, next) == b"end" => Class::Name,
+            _ => Class::Prefix,
+        }
+    }
+
+    fn colon(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let next = start + 1;
+        if self.operand {
+            let top = self.top();
+            return match top.ternaries.pop() {
+                Some(macros) => {
+                    top.macros = macros;
+                    (Class::Otherwise, next)
+                }
+                None => (Class::Infix(Level::Colon), next),
+            };
+        }
+        if starts_word(src, next) {
+            let end = word_end(src, next);
+            let quoted = &src[next..end] == b"var" && at(src, end) == b'"';
+            return (Class::Symbol, if quoted { macro_text_end(src, end).unwrap_or(end) } else { end });
+        }
+        if self.top().names {
+            return (Class::Name, next);
+        }
+        match at(src, next) {
+            b'(' | b'[' | b'{' | b'"' | b'`' | b'\'' | b'@' | b'0'..=b'9' => return (Class::Quote, next),
+            b'$' if starts_word(src, next + 1) || matches!(at(src, next + 1), b'(' | b'$') => return (Class::Quote, next),
+            _ => {}
+        }
+        let length = operator(src, next).map(|found| found.length).or_else(|| spelled(&src[next..]));
+        length.map_or((Class::Constant, next), |length| (Class::Symbol, next + length))
     }
 }
