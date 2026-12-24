@@ -80,9 +80,13 @@ impl<'a> Walker<'a> {
                 ("class ", KIND_CLASS),
             ] {
                 if let Some(rest) = tr.strip_prefix(kw) {
-                    let rest = rest.trim_start();
+                    // `method virtual private clean`: modifiers come in any order.
+                    let mut rest = rest.trim_start();
+                    while let Some(bare) = ["rec ", "private ", "virtual ", "mutable "].iter().find_map(|word| rest.strip_prefix(word)) {
+                        rest = bare.trim_start();
+                    }
                     let nm: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\'').collect();
-                    if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) && !matches!(nm.as_str(), "open" | "in" | "rec" | "type") {
+                    if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) && !is_reserved(&nm) {
                         if existing_syms.insert((nm.clone(), ln32)) {
                             let key = if existing_keys.insert(nm.clone()) {
                                 nm.clone()
@@ -391,7 +395,7 @@ impl<'a> Walker<'a> {
                 let nm = &lhs[li..];
                 if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) { cands.push(nm.to_string()); }
                 // 2) First identifier after `let [rec]` or `and` (for `let f x y = ...`)
-                for kw in ["let rec ", "let ", "and ", "external ", "val ", "type ", "module "] {
+                for kw in ["let rec ", "let ", "and ", "val ", "type ", "module ", "method private ", "method "] {
                     if let Some(rest) = lhs.strip_prefix(kw) {
                         let fnm: String = rest.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\'').collect();
                         if !fnm.is_empty() && is_id_start(fnm.as_bytes()[0]) { cands.push(fnm); }
