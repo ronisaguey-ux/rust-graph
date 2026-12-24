@@ -4685,6 +4685,22 @@ impl<'a> Parser<'a> {
         if self.import_of(stmt) {
             return;
         }
+        // `class operator T.= (a, b: T): Boolean;` and `operator + (...): T;`
+        // (optionally preceded by `implementation` / `interface` with no `;`)
+        // declare operator overloads, never assignments to `T.`.
+        let mut head_at = 0usize;
+        while self.word_at(stmt, head_at).is_some_and(|w| {
+            matches!(w.as_str(), "interface" | "implementation" | "initialization" | "finalization")
+        }) {
+            head_at += 1;
+        }
+        if let Some(hw) = self.word_at(stmt, head_at) {
+            if hw == "operator"
+                || (hw == "class" && self.word_at(stmt, head_at + 1).as_deref() == Some("operator"))
+            {
+                return;
+            }
+        }
         if self.lang.defs.contains(&word.as_str()) || self.has_def_word(stmt) {
             self.pending = self.function_head(stmt, true);
             return;
@@ -4692,6 +4708,7 @@ impl<'a> Parser<'a> {
         // `begin`, `end` and the block words arrive as the first word of what
         // may be a longer statement, because they carry no `;` of their own.
         let mut start = 0;
+        let mut after_until = false;
         while let Some(word) = self.word_at(stmt, start) {
             if word == "begin" || word == "try" || word == "repeat" {
                 match self.pending.take() {
@@ -4707,22 +4724,76 @@ impl<'a> Parser<'a> {
                             col: 0,
                             saved: None,
                             defines: None,
-                        type_only: false,
-                        initialiser: false,
-        enumerators: false,
+                            type_only: false,
+                            initialiser: false,
+                            enumerators: false,
                         });
                     }
                 }
                 start += 1;
             } else if self.lang.closers.contains(&word.as_str()) {
+                if word == "until" {
+                    after_until = true;
+                }
                 self.close_end_block();
                 start += 1;
             } else {
                 break;
             }
         }
-        if start < stmt.len() {
-            self.simple_statement(&stmt[start..]);
+        // `;` is a statement separator in Pascal, so `end` may terminate a
+        // statement without a preceding `;` (`begin LE := not GT(a, b) end;`).
+        let mut end = stmt.len();
+        let mut trailing_ends = 0usize;
+        while end > start && self.word_at(stmt, end - 1).as_deref() == Some("end") {
+            end -= 1;
+            trailing_ends += 1;
+        }
+        if start < end {
+            // Balance mid-statement `begin`/`try`/`repeat`/`end` blocks (e.g.
+            // `if cond then begin stmt;`) so a later `end;` pops that block
+            // rather than the enclosing routine.
+            let mut depth = 0i32;
+            let mut inner_opens = 0usize;
+            for idx in start..end {
+                if stmt[idx].kind == Kind::Op {
+                    match self.raw(&stmt[idx]) {
+                        b"(" | b"[" => depth += 1,
+                        b")" | b"]" => depth -= 1,
+                        _ => {}
+                    }
+                } else if depth == 0 {
+                    match self.word_at(stmt, idx).as_deref() {
+                        Some("begin" | "try" | "repeat") => inner_opens += 1,
+                        Some("end" | "until") => inner_opens = inner_opens.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+            }
+            for _ in 0..inner_opens {
+                let symbol = self.top().symbol;
+                let class = self.top().class.clone();
+                self.frames.push(Frame {
+                    kind: FrameKind::Plain,
+                    symbol,
+                    class,
+                    receiver: String::new(),
+                    col: 0,
+                    saved: None,
+                    defines: None,
+                    type_only: false,
+                    initialiser: false,
+                    enumerators: false,
+                });
+            }
+            if after_until {
+                self.expression_event("x", &stmt[start..end]);
+            } else {
+                self.simple_statement(&stmt[start..end]);
+            }
+        }
+        for _ in 0..trailing_ends {
+            self.close_end_block();
         }
     }
 
@@ -9418,6 +9489,31 @@ end
         assert!(
             !facts.symbols.iter().any(|s| s.name == "t"),
             "return type `T` must not be recorded as the function symbol"
+        );
+    }
+
+    #[test]
+    fn pascal_trailing_end_class_operator_and_until_condition() {
+        let src = b"implementation\nclass operator TItem. = (a, b: TItem): Boolean;\nbegin\n  Result := False;\nend;\nfunction LE(a, b: Double): Boolean; begin LE := a <= b end;\nprocedure After;\nbegin\n  repeat\n    Inc(x);\n  until ((x - 1) mod step) = 0;\nend;\n";
+        let lang = crate::langs::by_content("pas", src).unwrap();
+        let facts = parse(src, lang);
+        let top = facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
+        assert!(
+            !top.events.contains(r#"["a",1,"#) && !top.events.contains(r#"["a",2,"#),
+            "class operator header must not emit assignment: {}",
+            top.events
+        );
+        let le = facts.symbols.iter().find(|s| s.name == "le").expect("le");
+        assert!(
+            !le.events.contains("inc"),
+            "trailing `end` must close `LE` before `After`: {}",
+            le.events
+        );
+        let after = facts.symbols.iter().find(|s| s.name == "after").expect("after");
+        assert!(
+            !after.events.contains(r#"["a",11,["step"]"#),
+            "`until ((...) mod step) = 0` must not assign to `step`: {}",
+            after.events
         );
     }
 }
