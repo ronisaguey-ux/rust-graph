@@ -5,6 +5,18 @@
 //! break ends a statement, a space separates two arguments of a macro, an `end`
 //! is an index. The lexer-side reader cuts with the same file, and the grammar
 //! is left with no choice that depends on a blank.
+//!
+//! Shapes worth knowing:
+//!
+//! - **Everything is an expression**, as Julia has it: `x = if a b else c end`,
+//!   `@inline function f() end`.
+//! - **A short definition is an `assignment`** whose left side is a call:
+//!   `f(x) = x + 1`.
+//! - **A signature is an expression**: a call, with the `::` and the `where`
+//!   around it.
+//! - **The items of a bracket are flat**: elements, separators and the clauses
+//!   of a comprehension are siblings.
+//! - **A missing separator between two statements is accepted**: `if a b end`.
 
 use std::cell::RefCell;
 
@@ -393,5 +405,38 @@ fn keyword(text: &[u8]) -> Kind {
         b"local" => KW_LOCAL,
         b"macro" => KW_MACRO,
         _ => KW_DO,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deep::syntax::ERROR;
+    use crate::deep::{Budget, Workspace};
+
+    fn errors(src: &str) -> usize {
+        let mut workspace = Workspace::default();
+        workspace.parse(src.as_bytes(), &JULIA, &Budget::default()).unwrap_or_else(|_| panic!("julia: input too large"));
+        workspace.tree.nodes.iter().filter(|node| node.kind == ERROR).count()
+    }
+
+    #[test]
+    fn julia_statements_parse_cleanly() {
+        for src in [
+            "x = 1:10\ny = a:b:c\ns = :sym\nd = Dict(:a => 1)\n",
+            "f(x::T; k=1, rest...)::Int where {T<:Real} = 2x + k\n",
+            "Base.:+(a::P, b::P) = P(a.x + b.x)\n(==)(a, b) = a === b\n(p::P)(x) = p.f(x)\n",
+            "@inline function f(x) x end\n@assert x == 1 \"bad\"\nBase.@time run(x)\n",
+            "map(xs) do x, y\n  x\nend\nopen(p) do io; read(io) end\n",
+            "import ..A: b as c, @d, +, =>\ntypegroup\n  struct A end\nend\nusing Base.C, D\nimport Base:\n  a,\n  b\nexport f, @g\n",
+            "v = [a -b; c d]\nw = [f(x) for x in xs, y = 1:2 if x > y]\nz = x[end-1, :]\n",
+            "a, (b, c) = x ? y : z\nd, = f()\nfor (i, j) in p, k = 1:2 end\n",
+            "try\n  f()\ncatch e\n  g(e)\nelse\n  h()\nfinally\n  k()\nend\n",
+            "mutable struct A{T} <: B{T}\n  const x::T\n  A(x) = new{typeof(x)}(x)\nend\nabstract type S <: T end\n",
+            "s = \"a $b $(f(\"c\")) d\"\nq = :($a + $(b...))\nr = quote\n  $x = 1\nend\n",
+            "let x = 1, y\n  x\nend\nif a b elseif c d else e end\nx || return y\nA' * b'\n",
+        ] {
+            assert_eq!(errors(src), 0, "{src}");
+        }
     }
 }
