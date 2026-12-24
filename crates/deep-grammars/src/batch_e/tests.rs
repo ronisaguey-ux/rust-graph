@@ -260,6 +260,23 @@ fn ocaml_reads_labels_in_arguments_parameters_and_types() {
 }
 
 #[test]
+fn ocaml_reads_type_parameters_manifests_and_constructor_forms() {
+    let src = "type (+'a, !'b) t = ('a, 'b) Result.t\n\
+               type fpclass = Stdlib.fpclass =\n  | FP_normal\n  | FP_zero\n\
+               type engine_id = ..\n\
+               type M.tag += Paused\n\
+               type 'a mode = Input : input mode | Output : output mode\n\
+               type 'a l = 'a list = [] | (::) of 'a * 'a l\n\
+               type e = [`Retry of int | `Fatal] and p = private int\n\
+               type r = { f : 'a. 'a -> 'a; g : < get : int; .. > }\n\
+               val copy : (< .. > as 'a) -> 'a\n\
+               exception Undefined = Lazy.Undefined\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in type definitions");
+}
+
+#[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
     assert_eq!(
         significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),

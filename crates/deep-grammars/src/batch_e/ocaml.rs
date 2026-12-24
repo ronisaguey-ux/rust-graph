@@ -218,12 +218,18 @@ rust_graph_deep::grammar! { OCAML {
     module_specification: "module" UIDENT ":" _type,
 
     type_definition: "type" ["nonrec"] type_declarator ("and" type_declarator)*,
-    type_declarator: _type_parameters? IDENT ["=" _type],
-    _type_parameters: TYPE_VAR+,
+    // `type t = M.t = A | B`, `type t = ..`, `type M.t += A`, `type t = private int`.
+    type_declarator: [_type_params] (IDENT | type_path) [("=" | "+=") _type_body ["=" _type_body]] type_constraint*,
+    _type_params: type_parameter | type_parameters,
+    type_parameters: "(" type_parameter ("," type_parameter)* ")",
+    // `'a`, `+'a`, `!-'a`, `_`.
+    type_parameter: ["+" | "-" | "!" | PREFIX_OP | ADD_OP] (TYPE_VAR | "_"),
+    _type_body: ["private"] (".." | [BAR] _type),
+    type_constraint: "constraint" _type "=" _type,
     record_type: "{" [_field_declaration %? ";"] "}",
     _field_declaration: ["mutable"] IDENT ":" _type,
 
-    exception_definition: "exception" UIDENT ["of" _type],
+    exception_definition: "exception" UIDENT [("of" | ":") _type | "=" module_path],
     external_definition: "external" _value_name ":" _type "=" STRING STRING*,
 
     class_definition: "class" ["virtual"] IDENT [binding] [":" _type] "=" class_expression,
@@ -378,6 +384,9 @@ rust_graph_deep::grammar! { OCAML {
 
     _type: precedence _type_atom {
         variant: left "|" => variant_type,
+        // `A : t -> u`, a constructor that names its result type.
+        gadt: right ":" => constructor_signature,
+        alias: left "as" => alias_type,
         payload: left "of" => constructor_declaration,
         arrow: right "->" => function_type,
         product: right "*" => tuple_type,
@@ -386,20 +395,34 @@ rust_graph_deep::grammar! { OCAML {
     _type_atom:
         // `f:int -> t`: a label reads as a name until its `:`.
         &(IDENT ":") labeled_type
-        | labeled_type
+        | &(OPTLABEL) labeled_type
+        | &("?" IDENT ":") labeled_type
         | type_path
         | IDENT
+        | &(TYPE_VAR ".") polymorphic_type
         | TYPE_VAR
         | UNDERSCORE
         | POLY_VARIANT
         | EXTENSION
+        | &(operator_name) operator_name
         | parenthesized_type
         | bracketed_type
+        | object_type
+        | class_type_path
         | record_type,
-    labeled_type: (IDENT ":" | OPTLABEL) _type_atom,
+    // A comment between the name and its `:` splits the label: `?random (* c *) :bool`.
+    labeled_type: (IDENT ":" | OPTLABEL | "?" IDENT ":") _type_atom,
     type_path: UIDENT ("." (UIDENT | IDENT))*,
-    parenthesized_type: "(" [_type] ")",
-    bracketed_type: "[" (_type %? "|") "]",
+    // `'a 'b. 'a -> 'b`: the variables a field or method type is polymorphic in.
+    polymorphic_type: TYPE_VAR+ "." _type,
+    parenthesized_type: "(" [_type ("," _type)*] ")",
+    // `[]`, `[ `A | `B of t ]`, `[< `A ]`, `[> `A ]`.
+    bracketed_type: "[" ["<" | ">"] [BAR] [_type] "]",
+    // `< .. >`, `< get : int; .. >`.
+    object_type: "<" [_object_fields] ">",
+    _object_fields: ".." | method_type [";" [_object_fields]],
+    method_type: IDENT ":" _type,
+    class_type_path: "#" (IDENT | type_path),
 } }
 
 /// One token at the cursor.
