@@ -782,6 +782,23 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
+            // Elixir multi-line `def`/`defp`/`defmacro` headers may break before
+            // `when` guards, after `and`/`or` inside a guard, or before `do`/`do:`.
+            // Keeping the header whole lets `end_family_statement` distinguish
+            // bodyless default-argument heads (`def f(x \\ [])`) from `do ... end`
+            // and `, do:` definitions.
+            if self.lang.tag == "EX"
+                && self.has_def_word(&self.stmt)
+                && self.raw(last) != b"do"
+                && !self.stmt.windows(2).any(|p| self.raw(&p[0]) == b"do" && self.is_op(&p[1], b":"))
+                && (self.next_starts_with_word(last.end as usize, b"when")
+                    || self.next_starts_with_word(last.end as usize, b"do")
+                    || (self.stmt.iter().any(|t| t.kind == Kind::Ident && self.raw(t) == b"when")
+                        && last.kind == Kind::Ident
+                        && matches!(self.raw(last), b"and" | b"or")))
+            {
+                return;
+            }
             // Swift multi-line `if`/`while`/`guard` conditions: a line break
             // before `{`, `else`, `&&`, or `||` continues the header. Ended
             // here, a mixed condition like `if a == b,\n let c = d\n{` became
@@ -4290,10 +4307,22 @@ impl<'a> Parser<'a> {
                 .position(|pair| self.raw(&pair[0]) == b"do" && self.is_op(&pair[1], b":"))
                 .map(|at| at + 2)
                 .or_else(|| (self.lang.tag == "RB").then(|| self.ruby_endless_def_body(stmt)).flatten());
+            let elixir_bodyless_def = self.lang.tag == "EX"
+                && inline_body.is_none()
+                && !one_liner
+                && !stmt.iter().enumerate().any(|(i, t)| {
+                    t.kind == Kind::Ident
+                        && self.raw(t) == b"do"
+                        && !stmt.get(i + 1).is_some_and(|n| self.is_op(n, b":"))
+                        && !(i > 0 && [&b"."[..], b":"].iter().any(|op| self.is_op(&stmt[i - 1], op)))
+                });
             if let Some(body) = inline_body {
                 let mut head = head;
                 head.body = Some(body);
                 self.inline_function(head, stmt);
+            } else if elixir_bodyless_def {
+                self.push_function(head, col, None);
+                self.pop_frame();
             } else if one_liner {
                 self.push_function(head, col, None);
                 self.simple_statement(&stmt[..stmt.len() - 1]);
@@ -4304,7 +4333,11 @@ impl<'a> Parser<'a> {
             return;
         }
         if self.lang.openers.contains(&word.as_str()) {
-            if one_liner {
+            let elixir_inline_do = self.lang.tag == "EX"
+                && stmt.windows(2).any(|pair| self.raw(&pair[0]) == b"do" && self.is_op(&pair[1], b":"));
+            if elixir_inline_do {
+                self.expression_event("x", stmt);
+            } else if one_liner {
                 let body = if self.lang.tag == "LUA" && self.raw(&stmt[stmt.len() - 1]) == b"end" {
                     &stmt[..stmt.len() - 1]
                 } else {
@@ -4316,11 +4349,13 @@ impl<'a> Parser<'a> {
             }
             return;
         }
-        let opener = stmt.iter().position(|token| {
-            token.kind == Kind::Ident && self.lang.inline_openers.iter().any(|word| word.as_bytes() == self.raw(token))
+        let opener = stmt.iter().enumerate().position(|(idx, token)| {
+            token.kind == Kind::Ident
+                && !(idx > 0 && [&b"."[..], b"&.", b"::", b":"].iter().any(|op| self.is_op(&stmt[idx - 1], op)))
+                && self.lang.inline_openers.iter().any(|word| word.as_bytes() == self.raw(token))
         });
         if let Some(at) = opener {
-            let balanced_in_stmt = matches!(self.lang.tag, "LUA" | "RB") && {
+            let balanced_in_stmt = matches!(self.lang.tag, "LUA" | "RB" | "EX") && {
                 let is_named = |i: usize| {
                     i > 0 && [&b"."[..], b"&.", b"::", b":"].iter().any(|op| self.is_op(&stmt[i - 1], op))
                 };
@@ -4343,6 +4378,10 @@ impl<'a> Parser<'a> {
                                     return false;
                                 }
                             }
+                        }
+                        if self.lang.tag == "EX" {
+                            return (raw == b"do" && !stmt.get(idx + 1).is_some_and(|n| self.is_op(n, b":")))
+                                || raw == b"fn";
                         }
                         self.lang.openers.iter().any(|w| w.as_bytes() == raw)
                             || self.lang.inline_openers.iter().any(|w| w.as_bytes() == raw)
@@ -4368,11 +4407,27 @@ impl<'a> Parser<'a> {
             }
             return;
         }
+        // Elixir `do ... end` blocks on non-opener forms (`try do`, `receive do`,
+        // `quote do`, `test "..." do`, `describe "..." do`, `defimpl ... do`):
+        // push a plain frame so their `end` closes them instead of popping the
+        // enclosing `def` or `defmodule`.
+        if self.lang.tag == "EX"
+            && stmt.last().is_some_and(|t| t.kind == Kind::Ident && self.raw(t) == b"do")
+            && !(stmt.len() >= 2 && [&b"."[..], b":"].iter().any(|op| self.is_op(&stmt[stmt.len() - 2], op)))
+            && !matches!(self.raw(&stmt[0]), b")" | b"]" | b"}" | b"when" | b"and" | b"or" | b"|>" | b"<-")
+        {
+            self.simple_statement(stmt);
+            let symbol = self.top().symbol;
+            let class = self.top().class.clone();
+            let receiver = self.top().receiver.clone();
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false });
+            return;
+        }
         // `def look; attributes end` / `if nn == 0 then nn = 1; actlist[0] = x end`:
         // the one-line body is split at `;`, so the `end` that closes the block
         // arrives as the last word of a plain statement. Read as a word it leaked
         // `n:end` and left the enclosing block/function open to the end of the file.
-        if matches!(self.lang.tag, "RB" | "LUA") && self.trailing_closer(stmt) {
+        if matches!(self.lang.tag, "RB" | "LUA" | "EX") && self.trailing_closer(stmt) {
             self.simple_statement(&stmt[..stmt.len() - 1]);
             self.close_end_block();
             return;
@@ -4399,6 +4454,10 @@ impl<'a> Parser<'a> {
             let Some(text) = word(index) else { continue };
             if is(self.lang.closers, text) {
                 closes += 1;
+            } else if self.lang.tag == "EX" {
+                if (text == b"do" && !stmt.get(index + 1).is_some_and(|n| self.is_op(n, b":"))) || text == b"fn" {
+                    opens += 1;
+                }
             } else if is(self.lang.openers, text) || is(self.lang.inline_openers, text) || is(self.lang.defs, text) || is(self.lang.classes, text) {
                 opens += 1;
             }
