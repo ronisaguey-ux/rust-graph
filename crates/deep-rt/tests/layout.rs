@@ -312,3 +312,36 @@ fn three_hundred_nested_blocks_do_not_overflow_the_stack() {
     assert!(complete, "a deeply nested file did not parse");
     assert_eq!((indents, dedents), (depth - 1, depth - 1));
 }
+
+/// [`lex`] with an `indent` and a `dedent` after every `+`, announced with
+/// [`Cursor::owe`].
+fn owing(c: &mut Cursor) -> Kind {
+    match c.previous() {
+        PLUS => return INDENT,
+        INDENT => return DEDENT,
+        _ => {}
+    }
+    let kind = lex(c);
+    if kind == PLUS {
+        c.owe(2);
+    }
+    kind
+}
+
+static OWING: Language = Language::new("owing", MODULE, KINDS, owing, module);
+
+/// The kind and the text of every token.
+fn owed(src: &str) -> Vec<(&'static str, &str)> {
+    let mut workspace = Workspace::default();
+    workspace.parse(src.as_bytes(), &OWING, &Budget::default()).unwrap();
+    let tokens = &workspace.tokens;
+    let text = |at| std::str::from_utf8(tokens.text(src.as_bytes(), at)).unwrap();
+    (0..tokens.len()).map(|at| (OWING.name(tokens.kind[at]), text(at))).collect()
+}
+
+#[test]
+fn a_step_announces_tokens_without_bytes() {
+    let announced = [("identifier", "a"), ("+", "+"), ("indent", ""), ("dedent", "")];
+    assert_eq!(owed("a+"), announced, "also where the file ends");
+    assert_eq!(owed("a+b"), [&announced[..], &[("identifier", "b")]].concat());
+}

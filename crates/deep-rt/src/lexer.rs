@@ -62,11 +62,13 @@ pub struct Cursor<'s> {
     pos: usize,
     /// The kind of the last token that is not trivia, or `UNKNOWN` at the start.
     previous: Kind,
+    /// How many of the next tokens have no bytes.
+    owed: usize,
 }
 
 impl<'s> Cursor<'s> {
     pub fn new(src: &'s [u8]) -> Self {
-        Cursor { src, pos: 0, previous: UNKNOWN }
+        Cursor { src, pos: 0, previous: UNKNOWN, owed: 0 }
     }
 
     /// The kind of the last significant token before the cursor, or `UNKNOWN`
@@ -76,6 +78,15 @@ impl<'s> Cursor<'s> {
     #[inline]
     pub fn previous(&self) -> Kind {
         self.previous
+    }
+
+    /// Announces that the next `count` tokens have no bytes. A language whose
+    /// step function tracks its own blocks opens and closes them this way, also
+    /// where the file ends. [`lex`] ignores it from a step that did not advance,
+    /// so it still ends.
+    #[inline]
+    pub fn owe(&mut self, count: usize) {
+        self.owed = count;
     }
 
     #[inline]
@@ -199,7 +210,8 @@ pub const MAX_INPUT: usize = u32::MAX as usize - 1;
 
 /// Lexes `src` into `tokens` with the language's step function. Every step must
 /// advance; a step that does not costs one character as [`UNKNOWN`], so lexing
-/// always terminates. Runs of unknown characters merge into one token.
+/// always terminates. Runs of unknown characters merge into one token. Only the
+/// tokens a step has announced with [`Cursor::owe`] have no bytes.
 pub fn lex(src: &[u8], language: &Language, tokens: &mut Tokens) {
     assert!(src.len() <= MAX_INPUT, "input over 4 GiB reached the lexer");
     tokens.clear();
@@ -216,6 +228,7 @@ pub fn lex(src: &[u8], language: &Language, tokens: &mut Tokens) {
             kind = UNKNOWN;
         }
         let end = cursor.pos as u32;
+        let owed = std::mem::take(&mut cursor.owed);
         if !language.is_trivia(kind) {
             cursor.previous = kind;
         }
@@ -224,6 +237,13 @@ pub fn lex(src: &[u8], language: &Language, tokens: &mut Tokens) {
         } else {
             tokens.push(kind, end);
         }
+        for _ in 0..owed {
+            let kind = (language.lex)(&mut cursor);
+            cursor.pos = end as usize;
+            cursor.previous = kind;
+            tokens.push(kind, end);
+        }
+        cursor.owed = 0;
     }
 }
 
