@@ -1,24 +1,28 @@
-//! What a Crystal program records: one writer for both readers.
+//! What a Crystal or a Ruby program records: one writer for both readers.
 //!
 //! Everything in Crystal is an expression, so a tree is read in one of two
 //! ways: for its events, or for the value it hands on. A name alone is a local
 //! variable or a call, and which one it is depends on what the method has
-//! named before it, as in Crystal's own parser.
+//! named before it, as in the parsers of both languages. What only Ruby has is
+//! in `ruby_record.rs`.
 
 use std::collections::HashSet;
 
-use super::crystal_tree::{declared, definition, head, Control, Expr, Node, Try};
+use super::crystal_tree::{declared, definition, head, parameter, Control, Expr, Node, Try};
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
+use super::ruby_record::{built, is_silent, Script};
 use crate::facts::{Import, IMPORT_STAR};
 
 pub(crate) struct Writer<'s, S: Sink> {
-    sink: &'s mut S,
+    pub(super) sink: &'s mut S,
     /// What the method being read has named. Outside of one, and in the code of
     /// a macro, it is not known what a name alone means.
-    known: Option<HashSet<String>>,
+    pub(super) known: Option<HashSet<String>>,
     /// The statements of a macro tag are being read.
     tagged: bool,
+    /// What the file declares, when it is Ruby.
+    pub(super) script: Option<Script>,
 }
 
 /// True for what a statement reads arm by arm instead of as one value.
@@ -79,7 +83,12 @@ fn included(body: &Expr) -> Vec<String> {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn new(sink: &'s mut S) -> Self {
-        Writer { sink, known: None, tagged: false }
+        Writer { sink, known: None, tagged: false, script: None }
+    }
+
+    /// A Ruby program has no macros, so what a name means is known everywhere.
+    pub(crate) fn of_ruby(sink: &'s mut S, program: &Expr) -> Self {
+        Writer { sink, known: Some(HashSet::new()), tagged: false, script: Some(Script::of(program)) }
     }
 
     /// Reads an expression for its events.
@@ -89,6 +98,9 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Branch(arms) => self.branch(arms, None),
             Node::Try(parts) => self.attempt(parts, None),
             Node::Block(call, params, body) if single(body).is_none() => {
+                if self.writes_method(expr) {
+                    return;
+                }
                 self.statement(call);
                 self.block(call, params, body);
             }
@@ -165,7 +177,7 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn given(&mut self, call: &Expr, params: &[Expr]) {
         let mut names = Vec::new();
-        params.iter().for_each(|param| declared(param, &mut names));
+        params.iter().for_each(|param| parameter(param, &mut names));
         params.iter().for_each(|param| self.learn(param));
         let from = match &call.node {
             Node::Call(callee, _) => match &callee.node {
@@ -188,13 +200,19 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn contain(&mut self, expr: &Expr, of: &Expr, body: &Expr) {
-        let (name, mut bases) = match &of.node {
-            Node::Merge(sides) => (head(&sides[0]), sides[1..].iter().filter_map(head).collect()),
-            _ => (head(of), Vec::new()),
+        let (name, sides) = match &of.node {
+            Node::Merge(sides) => (head(&sides[0]), &sides[1..]),
+            _ => (head(of), &[][..]),
         };
+        let built = sides.first().filter(|_| self.script.is_some()).and_then(built);
+        let mut bases = built.as_ref().map_or_else(|| sides.iter().filter_map(head).collect(), |built| built.bases.clone());
         bases.extend(included(body));
         let named = name.map(|name| self.sink.contain_in(name, String::new(), bases, expr.line)).is_some();
+        let known = self.known.as_ref().map(|_| HashSet::new());
+        let known = std::mem::replace(&mut self.known, known);
+        built.into_iter().for_each(|built| self.members(&built.members, expr.line));
         self.statement(body);
+        self.known = known;
         if named {
             self.sink.close(expr.end);
         }
@@ -205,7 +223,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.effect(&value, expr.line);
     }
 
-    fn effect(&mut self, value: &str, line: u32) {
+    pub(super) fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
             self.sink.event(&format!("[\"x\",{line},{value}]"));
         }
@@ -219,7 +237,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
     }
 
-    fn merge(&mut self, expr: &Expr) -> String {
+    pub(super) fn merge(&mut self, expr: &Expr) -> String {
         let mut atoms = Vec::new();
         self.value(expr, &mut atoms);
         merged(atoms)
@@ -229,8 +247,10 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// on the way there is written first.
     fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
         match &expr.node {
-            Node::Constant | Node::Text(_) | Node::Symbol(_) | Node::Refer(_) => {}
+            Node::Constant | Node::Text(_) | Node::Symbol(_) => {}
+            Node::Refer(name) => self.refer(name, expr.line, atoms),
             Node::Name(name) if matches!(name.as_str(), "_" | "yield") => {}
+            Node::Name(name) if self.script.is_some() && is_silent(name) => {}
             Node::Name(name) if self.calls(expr) => {
                 let index = self.sink.call(name.clone(), expr.line);
                 atoms.push(format!("[\"c\",{index},0,[]]"));
@@ -250,13 +270,17 @@ impl<'s, S: Sink> Writer<'s, S> {
                 }
             }
             Node::Member(base, name, _) => match expr.path() {
-                Some(path) if !self.calls(expr) && !name.ends_with(['?', '!']) && !of_type(base) => {
+                // Ruby has no fields: what follows a dot is a method.
+                Some(path)
+                    if self.script.is_none() && !self.calls(expr) && !name.ends_with(['?', '!']) && !of_type(base) =>
+                {
                     atoms.push(atom(&path));
                 }
                 _ => self.called(expr, &[], None, atoms),
             },
             Node::Call(callee, args) => self.called(callee, args, None, atoms),
             Node::Label(_, value) => self.value(value, atoms),
+            Node::Block(..) if self.writes_method(expr) => {}
             Node::Block(call, params, body) => match (single(body), &call.node) {
                 (Some(result), Node::Call(callee, args)) => {
                     self.given(call, params);
@@ -310,12 +334,14 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn calls(&self, expr: &Expr) -> bool {
         let named = |name: &str| name.starts_with(|first: char| first.is_lowercase() || first == '_') && name != "self";
         match (&self.known, expr.root()) {
+            // The parameter of a block that names none.
+            (_, Some("it" | "_1" | "_2")) if self.script.is_some() => false,
             (Some(known), Some(root)) => named(root) && !root.starts_with("__") && !known.contains(root),
             _ => false,
         }
     }
 
-    fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+    pub(super) fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
         let mut inner = Vec::new();
         self.value(expr, &mut inner);
         atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
@@ -379,6 +405,10 @@ impl<'s, S: Sink> Writer<'s, S> {
             return self.statement(body);
         };
         let owner = defined.owner.unwrap_or_else(|| self.sink.owner());
+        if self.script.is_some() {
+            self.exposes(&owner, &defined.name, expr.line);
+            return self.define((defined.name, owner), defined.params, body, (expr.line, expr.end), Some(HashSet::new()));
+        }
         // A setter shares the name of its getter: `def a=(value)`.
         let name = match defined.name.strip_suffix('=') {
             Some(name) if name.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '}')) => name.to_string(),
@@ -387,7 +417,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.define((name, owner), defined.params, body, (expr.line, expr.end), Some(HashSet::new()));
     }
 
-    fn define(
+    pub(super) fn define(
         &mut self,
         (name, owner): (String, String),
         params: &[Expr],
@@ -396,7 +426,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         known: Option<HashSet<String>>,
     ) {
         let mut names = Vec::new();
-        params.iter().for_each(|param| declared(param, &mut names));
+        params.iter().for_each(|param| parameter(param, &mut names));
         self.sink.open_in(name, owner, names, span.0);
         let before = std::mem::replace(&mut self.known, known);
         for param in params {
@@ -422,6 +452,12 @@ impl<'s, S: Sink> Writer<'s, S> {
                 self.param(param);
             }
             Node::Field(name) => self.bind(&[format!("self.{name}")], &atom(name), param.line, false),
+            Node::Label(name, value) if !matches!(&value.node, Node::Name(same) if same == name) => {
+                let value = self.merge(value);
+                if value != "0" {
+                    self.bind(std::slice::from_ref(name), &value, param.line, true);
+                }
+            }
             Node::Typed(inner) => self.param(inner),
             Node::Call(_, args) => args.iter().for_each(|arg| self.param(arg)),
             Node::Tag(control, items) => self.tag(*control, items),
@@ -438,12 +474,17 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn called(&mut self, callee: &Expr, args: &[Expr], result: Option<&Expr>, atoms: &mut Vec<String>) {
         let (path, receiver, line) = match &callee.node {
             // `Array(Int32)` is a type.
-            _ if callee.is_type() => return atoms.extend(callee.path().as_deref().map(atom)),
+            _ if callee.is_type() && self.script.is_none() => return atoms.extend(callee.path().as_deref().map(atom)),
             Node::Name(name) if name == "yield" => {
                 args.iter().for_each(|arg| self.value(arg, atoms));
                 return;
             }
-            Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
+            Node::Name(name) if self.script.is_some() && is_silent(name) => {
+                args.iter().for_each(|arg| self.value(arg, atoms));
+                return;
+            }
+            Node::Name(_) if self.imports(callee, args) => return,
+            Node::Name(name) => (self.on_self(name).unwrap_or_else(|| name.clone()), "0".to_string(), callee.line),
             Node::Member(base, name, line) => match callee.path() {
                 Some(path) => (path, self.merge(base), *line),
                 None => (format!(".{name}"), self.merge(base), *line),
@@ -459,6 +500,9 @@ impl<'s, S: Sink> Writer<'s, S> {
         let mut values = self.arguments(args);
         values.extend(result.map(|result| self.merge(result)));
         atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        if self.script.is_some() {
+            self.meant(callee, args, line, atoms);
+        }
     }
 
     fn arguments(&mut self, args: &[Expr]) -> Vec<String> {
@@ -477,6 +521,12 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {
+        if self.script.is_some() {
+            if self.builds(expr, target, value) {
+                return;
+            }
+            self.sets(target);
+        }
         let value = self.merge(value);
         let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
         self.targets(target, &mut names, &mut calls, &mut weak);

@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use super::crystal_record::Writer;
 use super::crystal_tree::{definition, head, Expr, Node};
+use super::r_record::Sink;
+use crate::facts::{Call, Import, IMPORT_STAR, KIND_CLASS};
 
 /// What the whole file declares. A name in a symbol is only a method when there
 /// is one.
@@ -147,4 +150,165 @@ pub(super) fn typed(program: &Expr) -> Vec<(String, String)> {
     let mut found = BTreeMap::new();
     see(program, &mut found);
     found.into_iter().filter_map(|(path, class)| Some((path, class?))).collect()
+}
+
+impl<S: Sink> Writer<'_, S> {
+    /// Reads a Ruby program.
+    pub(crate) fn ruby(sink: &mut S, program: &Expr) {
+        sink.facts().vars.extend(typed(program));
+        Writer::of_ruby(sink, program).statement(program);
+    }
+
+    fn call_to(&mut self, path: String, line: u32, atoms: &mut Vec<String>) {
+        let index = self.sink.call(path, line);
+        atoms.push(format!("[\"c\",{index},0,[]]"));
+    }
+
+    /// A reference the body of a type makes is one of the type.
+    fn refers(&mut self, path: String, line: u32, atoms: &mut Vec<String>) {
+        let owner = self.sink.owner();
+        let symbols = &mut self.sink.facts().symbols;
+        let Some(symbol) = symbols.iter_mut().rev().find(|symbol| symbol.kind == KIND_CLASS && symbol.name == owner) else {
+            return self.call_to(path, line, atoms);
+        };
+        if !symbol.events.is_empty() {
+            symbol.events.push(',');
+        }
+        symbol.events.push_str(&format!("[\"x\",{line},[\"c\",{},0,[]]]", symbol.calls.len()));
+        symbol.calls.push(Call { path, line });
+    }
+
+    /// In the body of a type a bare name is called on the type: `register(a)` is
+    /// `Type.register(a)`.
+    pub(super) fn on_self(&self, name: &str) -> Option<String> {
+        let path = format!("{}.{name}", self.sink.owner());
+        self.script.as_ref().is_some_and(|script| script.members.contains(&path)).then_some(path)
+    }
+
+    /// The method a symbol names, when the file has one.
+    pub(super) fn refer(&mut self, name: &str, line: u32, atoms: &mut Vec<String>) {
+        if self.script.as_ref().is_some_and(|script| script.methods.contains(name)) {
+            self.call_to(name.to_string(), line, atoms);
+        }
+    }
+
+    /// Declares methods that have no body of their own.
+    pub(super) fn members(&mut self, names: &[String], line: u32) {
+        let owner = self.sink.owner();
+        for name in names.iter().filter(|_| !owner.is_empty()) {
+            self.sink.open_in(name.clone(), owner.clone(), Vec::new(), line);
+            self.sink.close(line);
+        }
+    }
+
+    /// `require "a/b"` and `require_relative "b"`.
+    pub(super) fn imports(&mut self, callee: &Expr, args: &[Expr]) -> bool {
+        let (Node::Name(name), [Expr { node: Node::Text(module), .. }]) = (&callee.node, args) else { return false };
+        if self.script.is_none() || !matches!(name.as_str(), "require" | "require_relative" | "load") {
+            return false;
+        }
+        let alias = module.rsplit('/').next().unwrap_or(module).trim_end_matches(".rb").to_string();
+        let import = Import { line: callee.line, module: module.clone(), alias, kind: IMPORT_STAR, ..Import::default() };
+        self.sink.facts().imports.push(import);
+        true
+    }
+
+    /// What a call does beyond being made: it writes methods, mixes a module in
+    /// or calls the method its first argument names.
+    pub(super) fn meant(&mut self, callee: &Expr, args: &[Expr], line: u32, atoms: &mut Vec<String>) {
+        let (Node::Name(name) | Node::Member(_, name, _)) = &callee.node else { return };
+        let first = args.first().and_then(literal);
+        match (name.as_str(), first) {
+            ("send" | "public_send" | "__send__" | "method", Some(first)) => return self.refer(first, line, atoms),
+            _ if !matches!(callee.node, Node::Name(_)) => return,
+            _ => {}
+        }
+        self.members(&written(name, args), line);
+        let owner = self.sink.owner();
+        match name.as_str() {
+            "alias_method" => {
+                let of = args.get(1).and_then(literal).filter(|of| self.script.as_ref().is_some_and(|script| script.methods.contains(*of)));
+                if let Some(of) = of {
+                    self.refers(if owner.is_empty() { of.to_string() } else { format!("{owner}.{of}") }, line, atoms);
+                }
+            }
+            "module_function" => {
+                for name in args.iter().filter_map(literal) {
+                    self.refers(format!("{owner}.{name}"), line, atoms);
+                }
+            }
+            "include" | "extend" | "prepend" => {
+                for module in args.iter().filter_map(head) {
+                    if self.has_type(&module) {
+                        self.refers(module, line, atoms);
+                    }
+                }
+            }
+            // `raise Failure, "why"` makes a `Failure`.
+            "raise" => {
+                if let Some(error) = args.first().filter(|error| error.is_type()).and_then(head).filter(|error| self.has_type(error)) {
+                    self.call_to(error, line, atoms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A type hands out the methods the file calls on it: `M.f`.
+    pub(super) fn exposes(&mut self, owner: &str, name: &str, line: u32) {
+        let path = format!("{owner}.{name}");
+        if self.sink.owner() == owner && self.script.as_ref().is_some_and(|script| script.called.contains(&path)) {
+            self.refers(path, line, &mut Vec::new());
+        }
+    }
+
+    fn has_type(&self, name: &str) -> bool {
+        self.script.as_ref().is_some_and(|script| script.types.contains(name))
+    }
+
+    /// `define_method(:name) { |a| ... }` is a method.
+    pub(super) fn writes_method(&mut self, block: &Expr) -> bool {
+        let Node::Block(call, params, body) = &block.node else { return false };
+        let Node::Call(callee, args) = &call.node else { return false };
+        let named = matches!(&callee.node, Node::Name(name) if matches!(name.as_str(), "define_method" | "define_singleton_method"));
+        let owner = self.sink.owner();
+        let Some(name) = args.first().and_then(literal).filter(|_| self.script.is_some() && named && !owner.is_empty()) else {
+            return false;
+        };
+        let known = self.known.clone();
+        self.define((name.to_string(), owner), params, body, (block.line, block.end), known);
+        true
+    }
+
+    /// `Point = Struct.new(:x, :y) do ... end`
+    pub(super) fn builds(&mut self, expr: &Expr, target: &Expr, value: &Expr) -> bool {
+        let Some(built) = built(value).filter(|_| target.is_type()) else { return false };
+        let Some(name) = head(target) else { return false };
+        self.sink.contain_in(name, String::new(), built.bases, expr.line);
+        self.members(&built.members, expr.line);
+        if let Node::Block(_, _, body) = &value.node {
+            let known = self.known.replace(HashSet::new());
+            self.statement(body);
+            self.known = known;
+        }
+        self.sink.close(expr.end);
+        true
+    }
+
+    /// `a.size = 1` calls `size=`, when the file has one.
+    pub(super) fn sets(&mut self, target: &Expr) {
+        match &target.node {
+            Node::Sequence(items) => items.iter().for_each(|item| self.sets(item)),
+            Node::Member(base, name, line) => {
+                let setter = format!("{name}=");
+                if self.script.as_ref().is_some_and(|script| script.methods.contains(&setter)) {
+                    let receiver = self.merge(base);
+                    let path = target.path().map_or_else(|| format!(".{setter}"), |path| format!("{path}="));
+                    let index = self.sink.call(path, *line);
+                    self.effect(&format!("[\"c\",{index},{receiver},[]]"), *line);
+                }
+            }
+            _ => {}
+        }
+    }
 }
