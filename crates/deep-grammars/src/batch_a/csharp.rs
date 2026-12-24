@@ -2103,4 +2103,45 @@ mod tests {
         assert!(fixtures::clean(&CSHARP, "class C { internal static bool X =>\n#if A\n        true;\n#else\n        RuntimeInformation.IsOSPlatform(OSPlatform.Windows);\n#endif\n}"));
         assert!(fixtures::clean(&CSHARP, "class C { string F(string text) =>\n#if NET\n        text.ReplaceLineEndings(\"\\n\");\n#else\n        text.Replace(\"\\r\\n\", \"\\n\");\n#endif\n}"));
     }
+
+    /// Every row left an error node in the tree before its rule was written.
+    #[test]
+    fn csharp_real_file_forms_parse() {
+        for body in [
+            "(int a, var b) = F();",
+            "foreach (var (k, v) in xs) F(k);",
+            "var q = from a in xs let b = a.B where b > 1 orderby b descending select new { a, b };",
+            "var q = from a in xs join b in ys on a.Id equals b.Id into g group a by a.K into h select h;",
+            "_ = x is { Length: > 3, Name: \"a\" or \"b\" } and not null;",
+            "var y = o switch { int n when n > 1 => n, string { Length: 0 } => 0, (1, 2) => 3, _ => 4 };",
+            "var y = x switch { > 1 and < 3 => 1, not null => 2, _ => throw new E() };",
+            "a?.B?[1]?.C(); d ??= e; f = g!.H!;",
+            "_ = new { A = 1, b.C, D = new { E = new { F = 2 } } };",
+            "x = a with { B = 1, C = { 1, 2 } };",
+            "Span<int> a = (Span<int>)[1, 2]; var b = (int)-x; var c = (T)(object)d;",
+            "F(a,\n#if X\n b\n#else\n c\n#endif\n );",
+        ] {
+            assert!(fixtures::clean(&CSHARP, &format!("class C {{ void M() {{ {body} }} }}")), "{body}");
+        }
+        for source in [
+            "class C(int x, string y) : B(x), I { int X { get; } = x; }",
+            "public sealed record class Q(string A) : P(1, 2);",
+            "union Shape(Circle, Square);",
+            "public closed class L { } closed class M { }",
+            "class C { int F(string key!!) => 1; }",
+            "class C { void I<A>.M<T>() where T : class?, new() { } int I<A>.P { get; } }",
+            "global using A = System.B; using static X.Y; extern alias Z;",
+            "#if false\nclass { broken\n#endif\nclass C { }",
+        ] {
+            assert!(fixtures::clean(&CSHARP, source), "{source}");
+        }
+    }
+
+    /// One predicate that reads a nested body reads the innermost one twice a
+    /// level, and the budget of steps ends the tree there.
+    #[test]
+    fn csharp_nested_anonymous_objects_stay_linear() {
+        let body = format!("{}1{}", "new { A = ".repeat(24), " }".repeat(24));
+        assert!(fixtures::clean(&CSHARP, &format!("class C {{ object X = {body}; }}")));
+    }
 }
