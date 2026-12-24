@@ -775,6 +775,7 @@ impl<'a> Parser<'a> {
                     || self.is_op(&self.stmt[0], b".")
                     || matches!(self.stmt[0].kind, Kind::Str | Kind::Num)
                     || (self.is_op(&self.stmt[0], b"@") && self.stmt.get(1).is_some_and(|t| t.kind == Kind::Str))
+                    || self.word_at(&self.stmt, 0).as_deref() == Some("else")
                     || (self.stmt.iter().any(|t| self.is_op(t, b"."))
                         && !self.stmt.iter().any(|t| self.is_op(t, b"("))))
             {
@@ -8573,7 +8574,12 @@ impl<'a> Parser<'a> {
                 let mut arrow = None;
                 let mut pipes = 0usize;
                 let mut last_pipe = None;
+                let mut last_else = None;
                 for (index, token) in targets.iter().enumerate() {
+                    if token.kind == Kind::Ident && depth == 0 && self.raw(token) == b"else" {
+                        last_else = Some(index);
+                        continue;
+                    }
                     if token.kind != Kind::Op {
                         continue;
                     }
@@ -8588,7 +8594,10 @@ impl<'a> Parser<'a> {
                         _ => {}
                     }
                 }
-                if let Some(at) = arrow.filter(|&at| at + 1 < targets.len()) {
+                if let Some(at) = last_else.filter(|&at| at + 1 < targets.len()) {
+                    targets = &targets[at + 1..];
+                    line = targets[0].line;
+                } else if let Some(at) = arrow.filter(|&at| at + 1 < targets.len()) {
                     targets = &targets[at + 1..];
                     line = targets[0].line;
                 } else if pipes >= 2 {
@@ -9067,6 +9076,21 @@ end
             g.events.contains(r#"["a",8,["z"]"#),
             "Zig labeled block `if (...) blk: {{` should open a block: {}",
             g.events
+        );
+
+        let else_src = b"const T = if (c) A\n    else B,\nconst x = 1;\npub fn h(a: bool, out: *u8) void {\n    if (a) foo()\n    else\n        out.* = 2;\n}\n";
+        let else_facts = parse(else_src, zig_lang);
+        let et = else_facts.symbols.iter().find(|s| s.name.is_empty()).expect("et");
+        assert!(
+            et.events.contains(r#"["a",3,["x"]"#),
+            "Zig `else B,` field should flush at newline before `const x = 1`: {}",
+            et.events
+        );
+        let h = else_facts.symbols.iter().find(|s| s.name == "h").expect("h");
+        assert!(
+            h.events.contains(r#"["a",7,["out"]"#),
+            "Zig multiline `if (...) ... else lhs = rhs` should bind `out` on line 7: {}",
+            h.events
         );
     }
 }

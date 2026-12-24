@@ -5906,6 +5906,9 @@ impl<'a> Walker<'a> {
                             push_string(&mut atom, s);
                             atom.push(']');
                             parts.push(atom);
+                            if s == "this" && seen.insert("self".to_string()) {
+                                parts.push(String::from("[\"n\",\"self\"]"));
+                            }
                         }
                     }
                     if tok.contains('.') {
@@ -6054,12 +6057,12 @@ impl<'a> Walker<'a> {
                 || code_tr.starts_with("fn ")
                 || code_tr.starts_with("pub fn ");
             let is_decl_brace = brace_depth > 0
-                && !is_ctrl_head
                 && (has_assign_eq
-                    || code_tr.starts_with("return ")
-                    || code_tr.contains("enum")
-                    || code_tr.contains("struct")
-                    || code_tr.contains("union"));
+                    || (!is_ctrl_head
+                        && (code_tr.starts_with("return ")
+                            || code_tr.contains("enum")
+                            || code_tr.contains("struct")
+                            || code_tr.contains("union"))));
             let prev_nonempty_is_comma = code_lines[..idx]
                 .iter()
                 .rev()
@@ -6072,6 +6075,7 @@ impl<'a> Walker<'a> {
                 && code_tr.ends_with(',')
                 && has_assign_eq
                 && !prev_nonempty_is_comma;
+            let start_depth = depth;
             let mut look = idx + 1;
             let mut non_empty_seen = 0usize;
             let mut last_tail = code_tr;
@@ -6080,7 +6084,7 @@ impl<'a> Walker<'a> {
                 && !has_assign_eq
                 && !code_tr.ends_with(';')
                 && !code_tr.ends_with(',')
-                && !code_tr.ends_with('{')
+                && (!code_tr.ends_with('{') || code_tr.ends_with(".{"))
                 && code_tr.contains(':')
                 && (code_tr.starts_with("var ")
                     || code_tr.starts_with("const ")
@@ -6090,8 +6094,13 @@ impl<'a> Walker<'a> {
                     || code_tr.contains(": switch "));
             let is_multiline_expr = !is_ctrl_head
                 && !code_tr.ends_with(';')
-                && !code_tr.ends_with('{')
-                && (has_assign_eq || is_typed_decl_head || code_tr.starts_with("return ") || code_tr.starts_with("try "));
+                && (!code_tr.ends_with('{') || code_tr.contains(".{"))
+                && (has_assign_eq
+                    || is_typed_decl_head
+                    || code_tr.starts_with("return ")
+                    || code_tr.starts_with("try ")
+                    || code_tr.starts_with("break ")
+                    || (brace_depth > 0 && code_tr.contains(".{")));
             while look < n_lines {
                 let nl = code_lines[look].trim();
                 if nl.is_empty() {
@@ -6107,7 +6116,7 @@ impl<'a> Walker<'a> {
                 let closed_stmt = depth <= 0
                     && brace_depth <= 0
                     && (last_tail.ends_with(';') || (last_tail.ends_with('}') && !cont_op));
-                let cont = if is_decl_brace && (brace_depth > 0 || depth > 0 || cont_op || last_tail.ends_with("++")) {
+                let cont = if is_decl_brace && (brace_depth > 0 || depth > 0 || cont_op || last_tail.ends_with("++") || last_tail.ends_with("||")) {
                     let max_lines = if seen_toks.len() < 32 { 25_000 } else { 8000 };
                     look <= idx + max_lines && seen_toks.len() < 4000
                 } else if is_comma_body_head && brace_depth >= 0 {
@@ -6119,7 +6128,7 @@ impl<'a> Walker<'a> {
                         || (non_empty_seen <= 16 && ["=", ",", ".", "+", "-", "*", "/", "|", "&", "?", "try", "orelse", "catch", "return"].iter().any(|suf| last_tail.trim_end().ends_with(suf)))
                 };
                 if !cont { break; }
-                if is_typed_decl_head && nl.contains(" = ") {
+                if is_typed_decl_head && (nl.contains(" = ") || nl.ends_with(" =")) {
                     look_saw_eq = true;
                 }
                 collect_open_args(nl, &mut call_shapes, &mut open_calls);
@@ -6137,6 +6146,7 @@ impl<'a> Walker<'a> {
                 look += 1;
                 if is_decl_brace && brace_depth <= 0 && depth <= 0 {
                     let next_cont = nl.ends_with("++")
+                        || nl.ends_with("||")
                         || code_lines[look..]
                             .iter()
                             .map(|l| l.trim())
@@ -6233,7 +6243,7 @@ impl<'a> Walker<'a> {
                                 }
                             }
                         }
-                        for kw in ["pub ", "export ", "extern ", "comptime ", "threadlocal ", "const ", "var "] {
+                        for kw in ["pub ", "export ", "extern ", "comptime ", "threadlocal ", "defer ", "errdefer ", "const ", "var "] {
                             if let Some(r) = lhs.strip_prefix(kw) {
                                 lhs = r.trim();
                             }
@@ -6248,8 +6258,8 @@ impl<'a> Walker<'a> {
                             let cand = vec![lhs_deref_clean.to_string()];
                             if !a_targets.contains(&cand) { a_targets.push(cand); }
                         }
-                        // Post-call/post-subscript field suffix: `@field(...).a.b`, `items(...)[i].dbg_stmt`.
-                        if let Some(pos) = lhs_no_ty.rfind([']', ')']) {
+                        // Post-call/post-subscript/quoted-ident field suffix: `@field(...).a.b`, `items(...)[i].dbg_stmt`, `@"switch".default`.
+                        if let Some(pos) = lhs_no_ty.rfind([']', ')', '"']) {
                             let tail = lhs_no_ty[pos + 1..].trim();
                             if tail.starts_with('.') && tail.len() > 1 {
                                 let dotted = tail.replace(".*", "").replace(".?", "");
@@ -6334,18 +6344,30 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
-                // Inline `enum(...) { a = 4, b = 6, ... };`: the lexer opens `{` as a block
-                // and emits member assignment targets on the same line.
+                // Inline `enum(...) { a = 4, b = 6, ... };` or `enum(u8) { a, b, c = 7 };`:
+                // the lexer opens `{` as a block and emits member assignment targets.
                 if code_tr.contains("enum") {
                     if let (Some(ob), Some(cb)) = (code_tr.find('{'), code_tr.rfind('}')) {
                         if ob < cb {
                             let inner = &code_tr[ob + 1..cb];
+                            let mut prefix_names: Vec<String> = Vec::new();
                             for part in inner.split(',') {
                                 if let Some((mlhs, _)) = part.split_once('=') {
                                     let m = mlhs.trim();
                                     if !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                                         let cand = vec![m.to_string()];
                                         if !a_targets.contains(&cand) { a_targets.push(cand); }
+                                        if !prefix_names.is_empty() {
+                                            let mut combo = prefix_names.clone();
+                                            combo.push(m.to_string());
+                                            if !a_targets.contains(&combo) { a_targets.push(combo); }
+                                        }
+                                    }
+                                    prefix_names.clear();
+                                } else {
+                                    let m = part.trim();
+                                    if !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                        prefix_names.push(m.to_string());
                                     }
                                 }
                             }
@@ -6451,7 +6473,7 @@ impl<'a> Walker<'a> {
             let has_return = code_tr.contains("return");
             let x_copies: usize = {
                 let semi_count = code_tr.as_bytes().iter().filter(|&&b| b == b';').count();
-                let not_block_open = !code_tr.ends_with('{') || code_tr.ends_with(".{");
+                let not_block_open = !code_tr.ends_with('{') || code_tr.ends_with(".{") || start_depth > 0;
                 let inline_ctrl = not_block_open
                     && (code_tr.starts_with("if ")
                         || code_tr.starts_with("if(")
