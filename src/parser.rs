@@ -67,6 +67,9 @@ const CONTROL: [&str; 24] = [
     "if", "elif", "elsif", "elseif", "else", "for", "foreach", "while", "until", "unless", "switch", "match", "try",
     "catch", "except", "finally", "rescue", "ensure", "do", "loop", "when", "with", "select", "repeat",
 ];
+/// Kotlin's own control words. `with (x) { … }` is a call of the standard
+/// library there, and `match`, `loop` and `switch` are names like any other.
+const KT_CONTROL: [&str; 9] = ["if", "else", "for", "while", "do", "when", "try", "catch", "finally"];
 /// Java's own control words. `CONTROL` also carries Python, Ruby and Go words
 /// (`select`, `with`, `when`, `match`, `loop`, …), and in Java every one of
 /// them is an ordinary method name: read as a header, `select(...)` was never
@@ -931,7 +934,7 @@ impl<'a> Parser<'a> {
                 && ((self.is_op(last, b":")
                     && self.stmt.iter().any(|token| {
                         token.kind == Kind::Ident
-                            && matches!(self.raw(token), b"class" | b"interface" | b"fun" | b"val" | b"var")
+                            && matches!(self.raw(token), b"class" | b"interface" | b"object" | b"fun" | b"val" | b"var")
                     }))
                     || self.next_line_start(last.end as usize).is_some_and(|at| {
                         self.src.get(at) == Some(&b'=') && self.src.get(at + 1) != Some(&b'=')
@@ -939,15 +942,24 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
-            // `internal constructor` newline `(...) : Iterable<Char> {`: the
-            // parameter list on the next line belongs to the constructor header.
-            // Ending here turned `(...) : Iterable<Char>` into a standalone
-            // value expression statement that the CST never writes.
+            // `fun <T, E> get(point: E): List<T>` newline `where T : Any, E : Base`:
+            // the bounds of the type parameters close the head they belong to.
+            if self.lang.tag == "KT" && self.kotlin_declares_only(&self.stmt) && self.next_starts_with_word(last.end as usize, b"where") {
+                return;
+            }
+            // `typealias F =` newline `suspend context(A, B)` newline
+            // `Route.() -> Unit`, `val m: Map<` newline `K, () -> V` newline
+            // `> = f()`: neither a context list nor an open list of type
+            // arguments ends a type.
             if self.lang.tag == "KT"
-                && last.kind == Kind::Ident
-                && self.raw(last) == b"constructor"
-                && self.next_line_start(last.end as usize).is_some_and(|at| self.src.get(at) == Some(&b'('))
+                && self.kotlin_declares_only(&self.stmt)
+                && (self.kotlin_context_ends(&self.stmt)
+                    || (self.angle_depth() > 0 && !self.stmt.iter().any(|token| self.is_op(token, b"="))))
             {
+                return;
+            }
+            // `domainObjectSet(Action::class.java)` newline `as DomainObjectSet<Action>`.
+            if self.lang.tag == "KT" && self.next_starts_with_word(last.end as usize, b"as") {
                 return;
             }
             // `internal constructor` newline `(...) : Iterable<Char> {`: the
@@ -961,26 +973,20 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
-            // `-jvmMain` newline `-nativeMain { … }`: Kotlin lets an operator
-            // open the continuation line, so a leading `-` or `+` after a value
-            // continues the expression. Ended here, the two lines became two
-            // statements and the second one a call the CST never writes (20
-            // rows in the kotlin corpus, all `-name {` lines in kts blocks).
-            if self.lang.tag == "KT"
-                && matches!(last.kind, Kind::Ident | Kind::Num | Kind::Str)
-                && self
-                    .next_line_start(last.end as usize)
-                    .is_some_and(|at| matches!(self.src.get(at), Some(b'-') | Some(b'+')))
-            {
-                return;
-            }
-            // `fun f() =` newline `@Suppress("UNCHECKED_CAST")` newline
-            // `aggregate { ... }`: an annotation on the RHS of `=` prefixes the
-            // expression on the next line, never ending the declaration.
+            // `interface I :` newline `@Suppress("DEPRECATION")` newline `Base,`:
+            // an annotation in a supertype list prefixes the type on the next
+            // line. Ended there, the type became a statement of its own.
             if self.lang.tag == "KT"
                 && self
-                    .top_level_assign(&self.stmt)
-                    .is_some_and(|eq| self.kotlin_annotation_alone(&self.stmt[eq + 1..]))
+                    .stmt
+                    .iter()
+                    .any(|token| token.kind == Kind::Ident && matches!(self.raw(token), b"class" | b"interface" | b"object"))
+                && self
+                    .stmt
+                    .iter()
+                    .rposition(|token| self.is_op(token, b"@"))
+                    .filter(|&at| at > 0 && matches!(self.raw(&self.stmt[at - 1]), b":" | b","))
+                    .is_some_and(|at| self.kotlin_annotation_alone(&self.stmt[at..]))
             {
                 return;
             }
@@ -1186,6 +1192,10 @@ impl<'a> Parser<'a> {
     fn on_op(&mut self, token: Token) {
         let raw = self.raw(&token);
         if raw.len() != 1 {
+            if self.lang.tag == "KT" && raw == b"->" && self.brackets.is_empty() && self.kotlin_arrow_head() {
+                self.stmt.clear();
+                return;
+            }
             self.stmt.push(token);
             return;
         }
@@ -3414,6 +3424,9 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "JAVA" {
             return JAVA_CONTROL.contains(&word);
         }
+        if self.lang.tag == "KT" {
+            return KT_CONTROL.contains(&word);
+        }
         CONTROL.contains(&word) || (self.lang.tag == "SWIFT" && word == "guard") || (self.lang.tag == "CS" && word == "lock")
     }
 
@@ -5580,6 +5593,10 @@ impl<'a> Parser<'a> {
                     if self.lang.tag == "JAVA" && angle > 0 {
                         continue;
                     }
+                    // `fun f(): T? = e`: the mark of a nullable type.
+                    if self.lang.tag == "KT" && toks.get(index + 1).is_some_and(|t| self.is_op(t, b"=")) {
+                        continue;
+                    }
                     // `private readonly Action? _dispose = null;`: a `?` after a
                     // type is the nullable marker in C#, not the start of a
                     // ternary. Bailing on it made the whole declaration read as
@@ -6495,7 +6512,8 @@ impl<'a> Parser<'a> {
         // Go functions always open with `func` (`keyword_head`), never C-style
         // `ret name(args) {`. Returning early prevents `return func(...) {`
         // and `type G [len(xs)]map[string]struct{}` from inventing symbols.
-        if self.lang.tag == "GO" {
+        // Neither do Kotlin's: `tasks.register("x") {` hands a block to a call.
+        if matches!(self.lang.tag, "GO" | "KT") {
             return None;
         }
         // Skip leading modifiers (`private protected override (A, B) F()`):
@@ -6889,8 +6907,22 @@ impl<'a> Parser<'a> {
         // the keyword arrives alone and the block's own statements are read as
         // the class's. Read as an expression it wrote `n:init`, an event the
         // CST never has.
-        if self.lang.tag == "KT" && self.kotlin_declares_only(stmt) {
-            return;
+        if self.lang.tag == "KT" {
+            if let Some((targets, equal)) = self.kotlin_binding(stmt) {
+                let value = &stmt[equal + 1..];
+                // `val size: Int get() = 0`: the value is the getter's, read
+                // whenever the property is and bound to nothing.
+                if self.is_op(&stmt[equal - 1], b")") && self.is_op(&stmt[equal - 2], b"(") {
+                    self.expression_event("x", value);
+                } else {
+                    self.note_class(&targets, value);
+                    self.assignment(&targets, value, targets[0].line, false);
+                }
+                return;
+            }
+            if self.kotlin_declares_only(stmt) {
+                return;
+            }
         }
         // `_intercepted` / `?: (context[ContinuationInterceptor]?.…)` and
         // `this === other || other is Instant` / `&& this.nanosecondsOfSecond
@@ -7447,6 +7479,98 @@ impl<'a> Parser<'a> {
         stmt.first().is_some_and(|token| {
             token.kind == Kind::Op && matches!(self.raw(token), b"?" | b"?." | b"&&" | b"||" | b"." | b"<")
         })
+    }
+
+    /// `task ->`, `(a, b), _ ->`, `Kind.A, is B ->`: what the arrow of a lambda
+    /// or a `when` arm closes. The parameters and conditions are no part of the
+    /// statement behind the arrow; a condition that calls is still read, for
+    /// its calls.
+    fn kotlin_arrow_head(&self) -> bool {
+        let mut angles = 0i32;
+        for (index, token) in self.stmt.iter().enumerate() {
+            match token.kind {
+                Kind::Ident => {
+                    if matches!(self.raw(token), b"return" | b"throw" | b"as" | b"if" | b"for" | b"while") {
+                        return false;
+                    }
+                }
+                Kind::Op => match self.raw(token) {
+                    b"(" if index > 0 && self.stmt[index - 1].kind == Kind::Ident => return false,
+                    b"<" => angles += 1,
+                    b">" => angles -= 1,
+                    b">>" => angles -= 2,
+                    b"(" | b")" | b"," | b"." | b":" | b"::" | b"?" | b"-" | b".." => {}
+                    _ => return false,
+                },
+                Kind::Str if self.raw(token).contains(&b'$') && self.raw(token).contains(&b'{') => return false,
+                _ => {}
+            }
+        }
+        angles == 0 && !self.stmt.is_empty() && !self.kotlin_declares_only(&self.stmt)
+    }
+
+    /// `… context(A, B)`: the parameters a function type is called in the
+    /// context of, with the type itself still to come.
+    fn kotlin_context_ends(&self, stmt: &[Token]) -> bool {
+        let open = stmt.iter().rposition(|token| self.is_op(token, b"("));
+        stmt.last().is_some_and(|last| self.is_op(last, b")"))
+            && open.is_some_and(|at| at > 1 && stmt[at - 1].kind == Kind::Ident && self.raw(&stmt[at - 1]) == b"context")
+    }
+
+    /// `val b: Map<K, V>? = t.run(1)`, `val (a, b) = pair`, `val x by lazy`:
+    /// the names a declaration binds and where its value starts. The declared
+    /// type between them is no target, whatever is written in it.
+    fn kotlin_binding(&self, stmt: &[Token]) -> Option<(Vec<Token>, usize)> {
+        if !self.kotlin_declares_only(stmt) {
+            return None;
+        }
+        let (mut depth, mut angle, mut start, mut colon) = (0i32, 0i32, None, None);
+        for (index, token) in stmt.iter().enumerate() {
+            let raw = self.raw(token);
+            let target = index >= 2 && self.is_op(&stmt[index - 2], b"@");
+            let outer = depth == 0 && angle == 0;
+            match (token.kind, raw) {
+                (Kind::Ident, b"val" | b"var") if outer && start.is_none() => start = Some(index),
+                (Kind::Ident, b"fun" | b"class" | b"interface" | b"object" | b"typealias") if outer && start.is_none() => return None,
+                (Kind::Op, b"(" | b"[" | b"{") => depth += 1,
+                (Kind::Op, b")" | b"]" | b"}") => depth -= 1,
+                (Kind::Op, b"<") => angle += 1,
+                (Kind::Op, b">") => angle -= 1,
+                (Kind::Op, b">>") => angle -= 2,
+                (Kind::Op, b":") if outer && !target && start.is_some() && colon.is_none() => colon = Some(index),
+                (Kind::Op, b"=") | (Kind::Ident, b"by") if outer => {
+                    let mut start = start?;
+                    let mut end = colon.unwrap_or(index);
+                    if self.is_op(&stmt[start + 1], b"(") && self.is_op(&stmt[end - 1], b")") {
+                        (start, end) = (start + 1, end - 1);
+                    } else if !self.is_op(&stmt[start + 1], b"[") && !self.is_op(&stmt[index - 1], b")") {
+                        // `val Project.name by …`: the receiver is a type.
+                        start = end.saturating_sub(2).max(start);
+                    }
+                    if end <= start + 1 || index + 1 >= stmt.len() {
+                        return None;
+                    }
+                    // `val (a, b: Map<K, V>) = pair`: what follows a colon is a
+                    // type up to the comma behind it.
+                    let (mut names, mut typed, mut angle) = (Vec::new(), false, 0i32);
+                    for token in &stmt[start + 1..end] {
+                        match self.raw(token) {
+                            b":" => typed = true,
+                            b"<" => angle += 1,
+                            b">" => angle -= 1,
+                            b"," if angle == 0 => typed = false,
+                            _ => {}
+                        }
+                        if !typed {
+                            names.push(token.clone());
+                        }
+                    }
+                    return (!names.is_empty()).then_some((names, index));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn kotlin_declares_only(&self, stmt: &[Token]) -> bool {
@@ -8251,7 +8375,7 @@ impl<'a> Parser<'a> {
             && (self.raw(token) == b"."
                 || (self.raw(token) == b"::" && self.lang.tag != "EX")
                 || (self.raw(token) == b"->" && !matches!(self.lang.tag, "KT" | "EX"))
-                || (self.raw(token) == b"?." && self.lang.tag == "CS"))
+                || (self.raw(token) == b"?." && matches!(self.lang.tag, "CS" | "KT")))
     }
 
     /// True when a parenthesised group's top-level tokens form a path/call chain

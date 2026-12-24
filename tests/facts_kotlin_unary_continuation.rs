@@ -1,13 +1,12 @@
-//! A Kotlin line that opens with an operator continues the expression above.
+//! A Kotlin line that opens with a sign is a statement of its own.
 //!
-//! `-jvmMain` newline `-nativeMain { … }` in a kts block is one binary
-//! expression: the CST stamps the name on the line it is written (4) and writes
-//! no call, while a reader that ended the statement at the newline opened a
-//! statement at the name and filed `c(0;[0])` for its brace — 20 rows in the
-//! kotlin corpus, every one of them a `-name {` line in a kts block.
+//! Kotlin writes a binary `+` or `-` at the end of a line. `-jvmMain` newline
+//! `-nativeMain { … }` in a kts block is two unary expressions, and a reader
+//! that joined them lost the second one.
 //!
-//! What is pinned is that neither reader files a call for that name, and that a
-//! name on its own line still states its own value.
+//! What is pinned is that each such line states its name once, that neither
+//! reader files a call for that name, and that a name on its own line still
+//! states its own value.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
@@ -57,25 +56,17 @@ fn both(source: &str) -> (String, String) {
     (events(&lexer), events(&deep))
 }
 
-const CONTINUED: &str = "commonMain {\n    -concurrentMain {\n        -jvmMain\n        -nativeMain {\n            println(1)\n        }\n    }\n}\n";
+const SIGNED: &str = "commonMain {\n    -concurrentMain {\n        -jvmMain\n        -nativeMain {\n            println(1)\n        }\n    }\n}\n";
 
 #[test]
-fn kotlin_operator_opens_a_continuation_line() {
-    let (lexer, deep) = both(CONTINUED);
+fn kotlin_sign_opens_a_statement() {
+    let (lexer, deep) = both(SIGNED);
     for (side, events) in [("the lexer", &lexer), ("the cst", &deep)] {
-        assert!(
-            !events.contains("[\"x\",4,"),
-            "{side} started a statement on the continuation line: {events}"
-        );
-        assert!(
-            events.contains("nativeMain"),
-            "{side} lost the name: {events}"
-        );
+        assert!(events.contains("[\"x\",3,") && events.contains("jvmMain"), "{side} lost the first name: {events}");
+        assert!(events.contains("[\"x\",4,"), "{side} joined the second name to the line above: {events}");
+        assert!(events.contains("nativeMain"), "{side} lost the second name: {events}");
+        assert!(!events.contains("[\"x\",4,[\"c\""), "{side} read the name as a call: {events}");
     }
-    assert!(
-        lexer.contains("jvmMain"),
-        "the lexer lost the first name: {lexer}"
-    );
 }
 
 const STANDALONE: &str = "fun g() {\n    -x\n}\n";
