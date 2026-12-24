@@ -381,6 +381,9 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "F90" {
             self.run_fortran();
         }
+        if self.lang.tag == "R" {
+            self.run_r();
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;

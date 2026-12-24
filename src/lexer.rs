@@ -1503,6 +1503,9 @@ impl<'a> Lexer<'a> {
         if self.lang.tag == "F90" {
             return self.fortran_next();
         }
+        if self.lang.tag == "R" {
+            return self.r_next();
+        }
         self.skip_trivia();
         let start = self.pos;
         let line = self.line;
