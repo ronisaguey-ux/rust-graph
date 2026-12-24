@@ -100,10 +100,8 @@ pub struct Language {
     pub prefix_calls: bool,
     /// A bare name inside a class means a member of that class first.
     pub member_calls: bool,
-    /// `.` before whitespace ends a statement (Erlang forms, COBOL sentences).
+    /// `.` before whitespace ends a statement (COBOL sentences).
     pub period_ends: bool,
-    /// A statement runs to that period, however many lines it takes.
-    pub period_only: bool,
 }
 
 const BASE: Language = Language {
@@ -141,7 +139,6 @@ const BASE: Language = Language {
     prefix_calls: false,
     member_calls: false,
     period_ends: false,
-    period_only: false,
 };
 
 const C_LIKE: Language = Language { type_first: true, global_names: true, imports: Imports::Include, classes: &["struct", "class", "union", "namespace"], ..BASE };
@@ -732,20 +729,12 @@ pub const LANGUAGES: &[Language] = &[
     },
     Language {
         name: "Erlang",
-        period_ends: true,
-        period_only: true,
         tag: "ERL",
         extensions: &["erl", "hrl"],
         blocks: Blocks::Column,
         line_comments: &["%"],
         block_comments: &[],
         quotes: b"\"'",
-        // OTP 27 documents a function with a triple-quoted string: an attribute
-        // that opens with three quotes and closes on its own line. Read one quote
-        // at a time the attribute swallowed the definitions below it, and a whole
-        // module came back with no symbols at all (stdlib/src/ets.erl: 0 from the
-        // lexer, 1 from the deep reader).
-        triple_quotes: true,
         semicolons: false,
         classes: &[],
         ..BASE

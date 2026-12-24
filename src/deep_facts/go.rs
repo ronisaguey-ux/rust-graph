@@ -2813,9 +2813,7 @@ impl<'a> Walker<'a> {
         self.statement_node(id, child);
     }
 
-    /// One expression of a statement list, dispatched by its kind. A grammar
-    /// that keeps several expressions in one node (Erlang's `body`) calls this
-    /// once per child; everything else reaches it through `expression_statement`.
+    /// One expression of a statement, dispatched by its kind.
     pub(crate) fn statement_node(&mut self, id: u32, mut child: u32) {
         // Swift `var x: T { get set }`: the grammar reads `get` as a statement
         // and leaves `set` beside it as an ERROR leaf; the lexer files both
@@ -2888,11 +2886,7 @@ impl<'a> Walker<'a> {
             self.cs_lambda_assignment_symbol(child);
         }
         match self.kind(child) {
-            // Erlang spells a binding `match_expression`: `X = f(Y)`. Read
-            // through the default arm it formed the variable and dropped the
-            // call on its right, so every binding whose value is a call lost it.
             "assignment" | "assignment_expression" => self.assignment(child, false),
-            "match_expression" if self.facts.tag == "ERL" => self.assignment(child, false),
             // Rust's `=` is the same statement: the lexer records the target,
             // the value and the class the value constructs.
             _ if self.is_rust() && self.kind(child) == "assignment_expression" => {
@@ -9055,58 +9049,6 @@ fn dotted_piece(text: &str) -> bool {
                     return out;
                 }
             }
-            // `mod:f(Args)`: the grammar writes the module as the first child and
-            // the function inside a `module_call`. Read through the generic arm
-            // the callee was the MODULE (`supervisor`), so every remote call
-            // disagreed with the one-pass lexer's `start_link` and 1,727 rows of
-            // the erlang corpus stopped there.
-            if self.facts.tag == "ERL" && kind == "remote_call" {
-                if let Some(&recv) = self.children(id).first() {
-                    if !matches!(self.kind(recv), "atom" | "variable" | "quoted_atom" | "macro_reference") {
-                        let _ = self.form(recv);
-                    }
-                }
-                if let Some(module_call) = self.child_of_kind(id, "module_call") {
-                    let children = self.children(module_call);
-                    for &child in &children {
-                        if self.kind(child) == "ERROR" {
-                            let _ = self.erl_recovered_calls(child);
-                            self.erl_recovered_events(child);
-                        }
-                    }
-                    let mut callee_node = children
-                        .iter()
-                        .copied()
-                        .find(|&child| matches!(self.kind(child), "atom" | "variable" | "quoted_atom" | "type" | "module" | "export" | "import" | "record" | "include" | "define" | "spec" | "behaviour"));
-                    if callee_node.is_none() {
-                        // When recovery puts `throw:{...} -> filename:basename` inside ERROR right before `call_arguments`,
-                        // the last name leaf in that ERROR is the callee.
-                        for &child in &children {
-                            if self.kind(child) == "ERROR" {
-                                let mut leaves = Vec::new();
-                                self.cs_collect_leaves(child, &mut leaves);
-                                if let Some(&last_tok) = leaves.iter().rev().find(|&&t| self.erl_leaf_name(t).is_some()) {
-                                    callee_node = Some(last_tok);
-                                }
-                            }
-                        }
-                    }
-                    let name = callee_node
-                        .map(|child| self.text_string(child).trim_matches('\'').to_string())
-                        .unwrap_or_default();
-                    if !name.is_empty() {
-                        let args = children
-                            .iter()
-                            .copied()
-                            .find(|&child| self.kind(child) == "call_arguments")
-                            .map(|list| self.arguments(list))
-                            .unwrap_or_else(|| "[]".to_string());
-                        let line = callee_node.map(|c| self.line(c)).unwrap_or_else(|| self.line(id));
-                        let index = self.push_call(name, line);
-                        return format!("[\"c\",{index},0,{args}]");
-                    }
-                }
-            }
             // `repositories { mavenCentral() }`: the Kotlin DSL idiom, a call
             // whose only argument is a lambda. The lexer files the line as the
             // name, not as a call, so the value is the name and the call below
@@ -9587,122 +9529,6 @@ fn dotted_piece(text: &str) -> bool {
                 return format!("[\"t\",[{}]]", parts.join(","));
             }
             return format!("[\"m\",[{}]]", parts.join(","));
-        }
-        if self.facts.tag == "ERL" && kind == "unary" {
-            let children = self.children(id);
-            let mut saw_catch = false;
-            for c in children {
-                if self.is_layout(c) { continue; }
-                let ck = self.kind(c);
-                if ck == "catch" {
-                    saw_catch = true;
-                } else if saw_catch {
-                    if ck == "paren_expression" {
-                        let line = self.line(id);
-                        self.push_call("catch".to_string(), line);
-                    }
-                    break;
-                }
-            }
-        }
-        if self.facts.tag == "ERL" && kind == "bitwise" {
-            let children = self.children(id);
-            let mut prev_op: Option<(String, u32)> = None;
-            for c in children {
-                if self.is_layout(c) { continue; }
-                let ck = self.kind(c);
-                if matches!(ck, "bor" | "band" | "bxor" | "bsl" | "bsr") {
-                    prev_op = Some((ck.to_string(), self.line(c)));
-                } else if let Some((op, oline)) = prev_op.take() {
-                    if ck == "paren_expression" {
-                        self.push_call(op, oline);
-                    }
-                }
-            }
-        }
-        if self.facts.tag == "ERL" && kind == "case_expression" {
-            let children = self.children(id);
-            let first_expr = children
-                .iter()
-                .copied()
-                .find(|&c| !self.is_layout(c) && self.kind(c) != "case");
-            if let Some(expr) = first_expr {
-                if self.kind(expr) == "paren_expression" {
-                    let line = self.line(id);
-                    self.push_call("case".to_string(), line);
-                }
-            }
-        }
-        if self.facts.tag == "ERL"
-            && matches!(
-                kind,
-                "tuple_literal" | "list_literal" | "list_item" | "list_tail" | "list_comp_tail"
-                    | "qualifier" | "case_expression" | "case_clauses" | "case_clause"
-                    | "if_expression" | "begin_expression" | "receive_expression"
-                    | "after_clause" | "try_expression" | "catch_clause" | "catch_clauses" | "catch_item" | "body"
-                    | "map_literal" | "map_body" | "map_field" | "map_assoc"
-                    | "anonymous_clauses" | "anonymous_clause" | "paren_expression" | "guard" | "guard_sequence" | "parameter_group" | "parameters"
-                    | "send_expression" | "logical_expression" | "comparison" | "list_operation"
-                    | "arithmetic" | "bitwise" | "match_expression" | "record_access" | "unary" | "argument"
-                    | "hash_expression" | "hash_body" | "record_part" | "record_name" | "record_body"
-                    | "record_field" | "record_field_name" | "binary_expression" | "binary_items"
-                    | "bin_element" | "binary_comp_tail" | "maybe_expression" | "type_expression"
-                    | "type_annotation" | "spec_clauses" | "spec_clause" | "spec_cont"
-                    | "attribute_value" | "attribute_argument" | "fun_group" | "fun_group_content"
-                    | "fun_after" | "fun_clauses" | "fun_ref" | "fun_ref_module" | "fun_ref_name"
-                    | "string_concat" | "record_update" | "type_union" | "range_expression"
-                    | "fun_named" | "fun_name"
-                    | "record_ref" | "record_suffix" | "binary_literal" | "binary_item"
-                    | "binary_value" | "binary_postfix" | "binary_type" | "binary_type_value"
-                    | "maybe_body" | "maybe_item" | "fun_form" | "fun_type_body" | "fun_inner"
-                    | "fun_ref_body" | "spec_continuation" | "map_update"
-            )
-        {
-            let mut parts = Vec::new();
-            let kids: Vec<u32> = self.children(id).into_iter().filter(|&c| !self.is_layout(c)).collect();
-            for (ki, &c) in kids.iter().enumerate() {
-                if self.kind(c) == "ERROR" {
-                    if let Some(&next) = kids.get(ki + 1) {
-                        if matches!(self.kind(next), "paren_expression" | "call_arguments" | "parameter_group" | "(") {
-                            let mut leaves = Vec::new();
-                            self.cs_collect_leaves(c, &mut leaves);
-                            if let Some(&last_tok) = leaves.iter().rev().find(|&&t| self.erl_leaf_name(t).is_some()) {
-                                if let Some(nm) = self.erl_leaf_name(last_tok) {
-                                    let _ = self.push_call(nm, self.line(last_tok));
-                                }
-                            }
-                        }
-                    }
-                }
-                let v = self.form(c);
-                if !v.is_empty() && v != "0" {
-                    parts.push(v);
-                }
-            }
-            if parts.is_empty() {
-                return "0".to_string();
-            }
-            if matches!(kind, "tuple_literal" | "list_literal") {
-                return format!("[\"t\",[{}]]", parts.join(","));
-            }
-            if parts.len() == 1 {
-                return parts.into_iter().next().unwrap();
-            }
-            return format!("[\"m\",[{}]]", parts.join(","));
-        }
-        if self.facts.tag == "ERL" && kind == "fun_expression" {
-            let line = self.line(id);
-            let idx = self.push_call("fun".to_string(), line);
-            let mut parts = Vec::new();
-            for c in self.children(id) {
-                if !self.is_layout(c) && !matches!(self.kind(c), "fun" | "end") {
-                    let v = self.form(c);
-                    if !v.is_empty() && v != "0" {
-                        parts.push(v);
-                    }
-                }
-            }
-            return format!("[\"c\",{idx},0,[{}]]", parts.join(","));
         }
         if self.facts.tag == "LUA" && matches!(kind, "true" | "false" | "nil") {
             return format!("[\"n\",\"{kind}\"]");
@@ -12070,9 +11896,6 @@ fn dotted_piece(text: &str) -> bool {
 
 
     pub(crate) fn recovered_calls(&mut self, id: u32) -> Vec<usize> {
-        if self.facts.tag == "ERL" {
-            return self.erl_recovered_calls(id);
-        }
         let mut calls = Vec::new();
         let tokens: Vec<u32> = self.children(id);
         let mut at = 0;
@@ -13618,12 +13441,6 @@ fn dotted_piece(text: &str) -> bool {
                 } else {
                     text.trim_start_matches('#').to_string()
                 }
-            }
-            "quoted_atom" if self.facts.tag == "ERL" => {
-                self.text_string(id).trim_matches('\'').to_string()
-            }
-            "macro_reference" if self.facts.tag == "ERL" => {
-                self.text_string(id).trim_start_matches('?').to_string()
             }
             // `JObject.Parse`: the C# grammar spells a member access with two
             // name leaves, and read as a leaf the whole receiver vanished -
