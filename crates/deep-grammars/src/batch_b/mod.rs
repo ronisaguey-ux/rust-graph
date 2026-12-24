@@ -12,7 +12,6 @@
 //! languages' files in the shared `fixtures/malformed/` folder.
 
 pub mod php;
-#[path = "ruby_syntax.rs"]
 pub mod ruby;
 pub mod ruby_scan;
 pub mod ruby_tokens;
