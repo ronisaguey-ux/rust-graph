@@ -774,7 +774,9 @@ impl<'a> Parser<'a> {
                     || (self.stmt.len() == 2 && self.stmt[0].kind == Kind::Ident)
                     || self.is_op(&self.stmt[0], b".")
                     || matches!(self.stmt[0].kind, Kind::Str | Kind::Num)
-                    || (self.is_op(&self.stmt[0], b"@") && self.stmt.get(1).is_some_and(|t| t.kind == Kind::Str)))
+                    || (self.is_op(&self.stmt[0], b"@") && self.stmt.get(1).is_some_and(|t| t.kind == Kind::Str))
+                    || (self.stmt.iter().any(|t| self.is_op(t, b"."))
+                        && !self.stmt.iter().any(|t| self.is_op(t, b"("))))
             {
                 self.end_statement();
             }
@@ -2099,6 +2101,8 @@ impl<'a> Parser<'a> {
         if last.kind == Kind::Ident
             && !BLOCK_WORDS.contains(&self.raw(&last))
             && !(self.lang.tag == "GO" && self.raw(&last) == b"else")
+            && !(self.lang.tag == "ZIG"
+                && matches!(self.raw(&last), b"comptime" | b"else" | b"defer" | b"errdefer" | b"nosuspend"))
             && self.field_key_ahead()
         {
             return false;
@@ -2131,10 +2135,12 @@ impl<'a> Parser<'a> {
             return false;
         }
         // Zig `T{ ... }` after a type identifier (when not a `fn` return type,
-        // already handled above by `has_def_word`, and not a block keyword) is
-        // a struct/array literal initializer, not a statement block.
+        // `test name {`, error-union `!T {`, or block keyword) is a struct/array
+        // literal initializer, not a statement block.
         if self.lang.tag == "ZIG"
             && last.kind == Kind::Ident
+            && self.word_at(&self.stmt, 0).as_deref() != Some("test")
+            && !self.stmt.iter().any(|t| self.is_op(t, b"!"))
             && !matches!(
                 self.raw(&last),
                 b"struct"
@@ -7928,21 +7934,26 @@ impl<'a> Parser<'a> {
                 .collect();
             unasserted.as_slice()
         } else if self.lang.tag == "ZIG"
-            && toks
-                .windows(2)
-                .any(|w| self.is_op(&w[0], b".") && (self.is_op(&w[1], b"*") || self.is_op(&w[1], b"?")))
+            && toks.windows(2).any(|w| {
+                self.is_op(&w[0], b".")
+                    && (self.is_op(&w[1], b"*") || self.is_op(&w[1], b"?") || self.is_op(&w[1], b"?."))
+            })
         {
             // Zig postfix dereference (`p.*`, `sect.*.index`) and optional unwrap
-            // (`p.?.field`) name the underlying target path.
+            // (`p.?.field`, lexed as `.` + `?.`) name the underlying target path.
             let mut stripped = Vec::with_capacity(toks.len());
             let mut i = 0;
             while i < toks.len() {
-                if i + 1 < toks.len()
-                    && self.is_op(&toks[i], b".")
-                    && (self.is_op(&toks[i + 1], b"*") || self.is_op(&toks[i + 1], b"?"))
-                {
-                    i += 2;
-                    continue;
+                if i + 1 < toks.len() && self.is_op(&toks[i], b".") {
+                    if self.is_op(&toks[i + 1], b"?.") {
+                        stripped.push(toks[i].clone());
+                        i += 2;
+                        continue;
+                    }
+                    if self.is_op(&toks[i + 1], b"*") || self.is_op(&toks[i + 1], b"?") {
+                        i += 2;
+                        continue;
+                    }
                 }
                 stripped.push(toks[i].clone());
                 i += 1;

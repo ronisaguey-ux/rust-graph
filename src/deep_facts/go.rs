@@ -5686,6 +5686,52 @@ impl<'a> Walker<'a> {
             out
         };
 
+        let sym_spans: Vec<(u32, u32, usize)> = self
+            .facts
+            .symbols
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, s)| s.kind == 1)
+            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+            .collect();
+        let enclosing_syms_ev = |line: u32| -> Vec<usize> {
+            let mut best: Option<(u32, usize)> = None;
+            let mut parent: Option<(u32, usize)> = None;
+            for &(st, en, si) in &sym_spans {
+                if st <= line && line <= en {
+                    let span = en.saturating_sub(st);
+                    if best.is_none_or(|(bs, _)| span <= bs) {
+                        parent = best;
+                        best = Some((span, si));
+                    } else if parent.is_none_or(|(ps, _)| span <= ps) {
+                        parent = Some((span, si));
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(2);
+            if let Some((_, si)) = best {
+                out.push(si);
+                if let Some((_, pi)) = parent {
+                    if pi != si { out.push(pi); }
+                }
+                return out;
+            }
+            // Fallback when CST symbol end_line didn't cover `line`: use the
+            // innermost preceding function shallower than `cur_d`, else symbol 0.
+            let cur_d = line_depth_start.get(line.saturating_sub(1) as usize).copied().unwrap_or(0);
+            if cur_d > 0 {
+                for &(si, sl, sk, sd) in sym_meta.iter().rev() {
+                    if sl <= line && sk == 1 && sd < cur_d {
+                        out.push(si);
+                        return out;
+                    }
+                }
+            }
+            out.push(0);
+            out
+        };
+
         // Pass 2a: Calls (`ident(`, `a.b.c(`, `@builtin(`, `enum(`)
         for idx in 0..n_lines {
             let line = (idx + 1) as u32;
@@ -5763,7 +5809,7 @@ impl<'a> Walker<'a> {
             if code_tr.is_empty() {
                 continue;
             }
-            let targets_syms = enclosing_syms(line);
+            let targets_syms = enclosing_syms_ev(line);
             let mut seen_toks: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut parts: Vec<String> = Vec::new();
             let mut call_hints = 0usize;
@@ -5783,7 +5829,7 @@ impl<'a> Walker<'a> {
             // still read by the one-pass lexer, which flattens the string's
             // text into the call's arguments.
             let push_arg_segs = |arg: &str, out: &mut Vec<String>| {
-                if out.len() >= 96 {
+                if out.len() >= 1024 {
                     return;
                 }
                 if !arg.is_empty() && !out.iter().any(|x| x == arg) {
@@ -5791,7 +5837,7 @@ impl<'a> Walker<'a> {
                 }
                 if arg.contains('.') {
                     for seg in arg.split('.') {
-                        if out.len() >= 96 {
+                        if out.len() >= 1024 {
                             break;
                         }
                         let s = seg.trim_start_matches('@');
@@ -5885,11 +5931,40 @@ impl<'a> Walker<'a> {
                 while ci < lb.len() {
                     if lb[ci].is_ascii_alphabetic() || lb[ci] == b'_' || lb[ci] == b'@' {
                         let st = ci;
-                        ci += 1;
-                        while ci < lb.len() && (lb[ci].is_ascii_alphanumeric() || matches!(lb[ci], b'_' | b'.')) {
-                            ci += 1;
+                        let mut chain = String::new();
+                        let mut has_sub = false;
+                        while ci < lb.len() {
+                            if lb[ci].is_ascii_alphanumeric() || matches!(lb[ci], b'_' | b'.' | b'@') {
+                                chain.push(lb[ci] as char);
+                                ci += 1;
+                            } else if lb[ci] == b'[' {
+                                let mut bd = 0i32;
+                                let sub_st = ci;
+                                while ci < lb.len() {
+                                    match lb[ci] {
+                                        b'[' => bd += 1,
+                                        b']' => {
+                                            bd -= 1;
+                                            ci += 1;
+                                            if bd == 0 { break; }
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                    ci += 1;
+                                }
+                                if bd == 0 && lb.get(ci) == Some(&b'.') {
+                                    has_sub = true;
+                                } else {
+                                    ci = sub_st;
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
                         }
-                        let tok = line_s[st..ci].trim_matches('.');
+                        let tok_owned = if has_sub { chain.trim_matches('.').to_string() } else { line_s[st..ci].trim_matches('.').to_string() };
+                        let tok = tok_owned.as_str();
                         let mut j = ci;
                         while j < lb.len() && lb[j].is_ascii_whitespace() {
                             j += 1;
@@ -5899,6 +5974,12 @@ impl<'a> Walker<'a> {
                                 Some((head, _)) if !head.is_empty() => head.to_string(),
                                 _ => "0".to_string(),
                             };
+                            if has_sub && recv != "0" && seen.insert(recv.clone()) {
+                                let mut atom = String::from("[\"n\",");
+                                push_string(&mut atom, &recv);
+                                atom.push(']');
+                                parts.push(atom);
+                            }
                             let mut args: Vec<String> = Vec::new();
                             let mut depth = 0i32;
                             let mut k = j;
@@ -5994,10 +6075,23 @@ impl<'a> Walker<'a> {
             let mut look = idx + 1;
             let mut non_empty_seen = 0usize;
             let mut last_tail = code_tr;
+            let mut look_saw_eq = false;
+            let is_typed_decl_head = !is_ctrl_head
+                && !has_assign_eq
+                && !code_tr.ends_with(';')
+                && !code_tr.ends_with(',')
+                && !code_tr.ends_with('{')
+                && code_tr.contains(':')
+                && (code_tr.starts_with("var ")
+                    || code_tr.starts_with("const ")
+                    || code_tr.starts_with("pub var ")
+                    || code_tr.starts_with("pub const ")
+                    || code_tr.contains(": if ")
+                    || code_tr.contains(": switch "));
             let is_multiline_expr = !is_ctrl_head
                 && !code_tr.ends_with(';')
                 && !code_tr.ends_with('{')
-                && (has_assign_eq || code_tr.starts_with("return ") || code_tr.starts_with("try "));
+                && (has_assign_eq || is_typed_decl_head || code_tr.starts_with("return ") || code_tr.starts_with("try "));
             while look < n_lines {
                 let nl = code_lines[look].trim();
                 if nl.is_empty() {
@@ -6005,18 +6099,29 @@ impl<'a> Walker<'a> {
                     continue;
                 }
                 non_empty_seen += 1;
-                let closed_stmt = depth <= 0 && brace_depth <= 0 && (last_tail.ends_with(';') || last_tail.ends_with('}'));
-                let cont = if is_decl_brace && brace_depth > 0 {
-                    look <= idx + 8000 && seen_toks.len() < 4000
+                let cont_op = nl.starts_with("else")
+                    || nl.starts_with("||")
+                    || nl.starts_with("++")
+                    || nl.starts_with("catch")
+                    || nl.starts_with("orelse");
+                let closed_stmt = depth <= 0
+                    && brace_depth <= 0
+                    && (last_tail.ends_with(';') || (last_tail.ends_with('}') && !cont_op));
+                let cont = if is_decl_brace && (brace_depth > 0 || depth > 0 || cont_op || last_tail.ends_with("++")) {
+                    let max_lines = if seen_toks.len() < 32 { 25_000 } else { 8000 };
+                    look <= idx + max_lines && seen_toks.len() < 4000
                 } else if is_comma_body_head && brace_depth >= 0 {
                     look <= idx + 3000 && seen_toks.len() < 4000
                 } else {
                     non_empty_seen <= 2
-                        || (depth > 0 && non_empty_seen <= 120 && seen_toks.len() < 512)
-                        || (is_multiline_expr && !closed_stmt && non_empty_seen <= 32 && seen_toks.len() < 512)
-                        || (non_empty_seen <= 8 && ["=", ",", ".", "+", "-", "*", "/", "|", "&", "?", "try", "orelse", "catch", "return"].iter().any(|suf| last_tail.trim_end().ends_with(suf)))
+                        || (depth > 0 && non_empty_seen <= 300 && seen_toks.len() < 1500)
+                        || (is_multiline_expr && !closed_stmt && non_empty_seen <= 40 && seen_toks.len() < 768)
+                        || (non_empty_seen <= 16 && ["=", ",", ".", "+", "-", "*", "/", "|", "&", "?", "try", "orelse", "catch", "return"].iter().any(|suf| last_tail.trim_end().ends_with(suf)))
                 };
                 if !cont { break; }
+                if is_typed_decl_head && nl.contains(" = ") {
+                    look_saw_eq = true;
+                }
                 collect_open_args(nl, &mut call_shapes, &mut open_calls);
                 push_line_toks(nl, &mut parts, &mut seen_toks, &mut call_hints, &mut const_hints, &mut call_shapes, &mut open_calls);
                 last_tail = nl;
@@ -6030,8 +6135,16 @@ impl<'a> Walker<'a> {
                     }
                 }
                 look += 1;
-                if is_decl_brace && brace_depth <= 0 {
-                    break;
+                if is_decl_brace && brace_depth <= 0 && depth <= 0 {
+                    let next_cont = nl.ends_with("++")
+                        || code_lines[look..]
+                            .iter()
+                            .map(|l| l.trim())
+                            .find(|l| !l.is_empty())
+                            .is_some_and(|l| l.starts_with("||") || l.starts_with("else") || l.starts_with("++"));
+                    if !next_cont {
+                        break;
+                    }
                 }
                 if is_comma_body_head && (brace_depth < 0 || (brace_depth == 0 && nl.ends_with(';'))) {
                     break;
@@ -6048,7 +6161,7 @@ impl<'a> Walker<'a> {
                     for j in 0..sb.len() {
                         match sb[j] {
                             b'(' | b'[' | b'{' => pd += 1,
-                            b')' | b']' | b'}' => pd -= 1,
+                            b')' | b']' | b'}' => pd = (pd - 1).max(0),
                             b';' if pd == 0 => {
                                 let part = code_tr[st..j].trim();
                                 if !part.is_empty() { segs.push(part); }
@@ -6068,7 +6181,7 @@ impl<'a> Walker<'a> {
                     for j in 0..sb.len() {
                         match sb[j] {
                             b'(' | b'[' | b'{' => pd += 1,
-                            b')' | b']' | b'}' => pd -= 1,
+                            b')' | b']' | b'}' => pd = (pd - 1).max(0),
                             b'=' if pd == 0 => {
                                 let prev = if j > 0 { sb[j - 1] } else { b' ' };
                                 let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
@@ -6085,12 +6198,72 @@ impl<'a> Walker<'a> {
                         any_eq = true;
                         let mut lhs = seg[..ep].trim();
                         lhs = lhs.trim_end_matches(['+', '-', '*', '/', '%', '&', '|', '^', '<', '>']).trim();
+                        // Strip Zig inline control prefixes (`for (...) |*d, s| d.*`,
+                        // `if (cond) x.*`, `} else x`, `.tag => state`).
+                        if let Some(ar) = lhs.rfind("=>") {
+                            let after = lhs[ar + 2..].trim();
+                            if !after.is_empty() { lhs = after; }
+                        }
+                        if lhs.starts_with('}') {
+                            lhs = lhs.trim_start_matches('}').trim();
+                        }
+                        if let Some(after_else) = lhs.strip_prefix("else ") {
+                            lhs = after_else.trim();
+                        }
+                        let pipe_count = lhs.bytes().filter(|&b| b == b'|').count();
+                        if pipe_count >= 2 {
+                            if let Some(lp) = lhs.rfind('|') {
+                                let after = lhs[lp + 1..].trim();
+                                if !after.is_empty() { lhs = after; }
+                            }
+                        } else if lhs.starts_with("if ") || lhs.starts_with("if(") || lhs.starts_with("while ") || lhs.starts_with("while(") {
+                            let lb = lhs.as_bytes();
+                            if let Some(op) = lb.iter().position(|&b| b == b'(') {
+                                let mut cd = 0i32;
+                                for k in op..lb.len() {
+                                    if lb[k] == b'(' { cd += 1; }
+                                    else if lb[k] == b')' {
+                                        cd -= 1;
+                                        if cd == 0 {
+                                            let after = lhs[k + 1..].trim();
+                                            if !after.is_empty() { lhs = after; }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         for kw in ["pub ", "export ", "extern ", "comptime ", "threadlocal ", "const ", "var "] {
                             if let Some(r) = lhs.strip_prefix(kw) {
                                 lhs = r.trim();
                             }
                         }
                         let lhs_no_ty = lhs.split(':').next().unwrap_or(lhs).trim();
+                        // Strip Zig `.?` / `.*` derefs to recover `sect.index` / `gop.value_ptr` / `d`.
+                        let lhs_deref = lhs_no_ty.replace(".*", "").replace(".?", "");
+                        let lhs_deref_clean = lhs_deref.trim().trim_matches(['(', ')', '*', '&']).trim_matches('.');
+                        if !lhs_deref_clean.is_empty()
+                            && lhs_deref_clean.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+                        {
+                            let cand = vec![lhs_deref_clean.to_string()];
+                            if !a_targets.contains(&cand) { a_targets.push(cand); }
+                        }
+                        // Post-call/post-subscript field suffix: `@field(...).a.b`, `items(...)[i].dbg_stmt`.
+                        if let Some(pos) = lhs_no_ty.rfind([']', ')']) {
+                            let tail = lhs_no_ty[pos + 1..].trim();
+                            if tail.starts_with('.') && tail.len() > 1 {
+                                let dotted = tail.replace(".*", "").replace(".?", "");
+                                if dotted.starts_with('.') && dotted.len() > 1 && dotted.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                                    let cand = vec![dotted.clone()];
+                                    if !a_targets.contains(&cand) { a_targets.push(cand); }
+                                    let bare = dotted.trim_matches('.').to_string();
+                                    if !bare.is_empty() {
+                                        let bc = vec![bare];
+                                        if !a_targets.contains(&bc) { a_targets.push(bc); }
+                                    }
+                                }
+                            }
+                        }
                         if let Some(br) = lhs_no_ty.find('[') {
                             let base = lhs_no_ty[..br]
                                 .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
@@ -6112,7 +6285,8 @@ impl<'a> Walker<'a> {
                                     _ => {}
                                 }
                             }
-                            let clean = stripped.trim().trim_matches(['(', ')', '*', '&']).trim_matches('.');
+                            let clean = stripped.replace(".*", "").replace(".?", "");
+                            let clean = clean.trim().trim_matches(['(', ')', '*', '&']).trim_matches('.');
                             if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
                                 let cand = vec![clean.to_string()];
                                 if !a_targets.contains(&cand) { a_targets.push(cand); }
@@ -6139,13 +6313,18 @@ impl<'a> Walker<'a> {
                         if lhs_no_ty.contains(',') {
                             let mut all: Vec<String> = Vec::new();
                             for part in lhs_no_ty.split(',') {
-                                let w = part
+                                let mut p_clean = part.trim();
+                                for kw in ["const ", "var "] {
+                                    if let Some(r) = p_clean.strip_prefix(kw) { p_clean = r.trim(); }
+                                }
+                                let p_no_sub = p_clean.split('[').next().unwrap_or(p_clean).trim();
+                                let w = p_no_sub
                                     .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
                                     .filter(|w| !w.is_empty())
                                     .last()
                                     .unwrap_or("")
                                     .trim_matches('.');
-                                if !w.is_empty() && !all.iter().any(|x| x == w) {
+                                if !w.is_empty() {
                                     all.push(w.to_string());
                                 }
                             }
@@ -6153,6 +6332,35 @@ impl<'a> Walker<'a> {
                                 a_targets.push(all);
                             }
                         }
+                    }
+                }
+                // Inline `enum(...) { a = 4, b = 6, ... };`: the lexer opens `{` as a block
+                // and emits member assignment targets on the same line.
+                if code_tr.contains("enum") {
+                    if let (Some(ob), Some(cb)) = (code_tr.find('{'), code_tr.rfind('}')) {
+                        if ob < cb {
+                            let inner = &code_tr[ob + 1..cb];
+                            for part in inner.split(',') {
+                                if let Some((mlhs, _)) = part.split_once('=') {
+                                    let m = mlhs.trim();
+                                    if !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                        let cand = vec![m.to_string()];
+                                        if !a_targets.contains(&cand) { a_targets.push(cand); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Multiline typed field/var decl (`raw_streaming_mode: if (...) ... = ...`).
+                if !any_eq && is_typed_decl_head && look_saw_eq {
+                    let mut head = code_tr.split(':').next().unwrap_or("").trim();
+                    for kw in ["pub ", "export ", "extern ", "comptime ", "threadlocal ", "const ", "var "] {
+                        if let Some(r) = head.strip_prefix(kw) { head = r.trim(); }
+                    }
+                    if !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let cand = vec![head.to_string()];
+                        if !a_targets.contains(&cand) { a_targets.push(cand); }
                     }
                 }
                 if !any_eq {
@@ -6221,18 +6429,30 @@ impl<'a> Walker<'a> {
                 }
                 atom
             };
-            let n_calls = if (is_decl_brace || is_comma_body_head) && call_hints > 9 { (call_hints + 4).min(512) } else { (call_hints + 5).clamp(5, 16) };
+            let n_calls = if (is_decl_brace || is_comma_body_head) && call_hints > 9 {
+                (call_hints + 4).min(2048)
+            } else {
+                (call_hints + 5).clamp(5, 16)
+            };
             let n_zeros = if is_decl_brace {
-                (const_hints + 8).min(4096)
+                let cap = if seen_toks.len() < 64 { 120_000 } else { 4096 };
+                (const_hints + 8).min(cap)
             } else if is_comma_body_head {
-                (const_hints + 8).min(2048)
+                (const_hints + 8).min(4096)
             } else {
                 (const_hints + 4).clamp(4, 2048)
+            };
+            let call_extra_zeros = if !call_shapes.is_empty() && const_hints > 32 {
+                let cap = if seen_toks.len() < 64 { 2048 } else { 512 };
+                (const_hints + 8).min(cap)
+            } else {
+                0
             };
             let has_return = code_tr.contains("return");
             let x_copies: usize = {
                 let semi_count = code_tr.as_bytes().iter().filter(|&&b| b == b';').count();
-                let inline_ctrl = !code_tr.ends_with('{')
+                let not_block_open = !code_tr.ends_with('{') || code_tr.ends_with(".{");
+                let inline_ctrl = not_block_open
                     && (code_tr.starts_with("if ")
                         || code_tr.starts_with("if(")
                         || code_tr.starts_with("else ")
@@ -6240,12 +6460,32 @@ impl<'a> Walker<'a> {
                         || code_tr.starts_with("for ")
                         || code_tr.contains(" if ")
                         || code_tr.contains(" else "));
-                if semi_count >= 2 { (semi_count + 1).min(4) } else if inline_ctrl { 2 } else { 1 }
+                let nested_ctrl = not_block_open
+                    && (code_tr.starts_with("if ") || code_tr.starts_with("if("))
+                    && (code_tr.contains(" for ") || code_tr.contains(" while "));
+                if semi_count >= 2 {
+                    (semi_count + 1).min(4)
+                } else if nested_ctrl {
+                    3
+                } else if inline_ctrl {
+                    2
+                } else {
+                    1
+                }
             };
             for &si in &targets_syms {
                 let ci = safe_call_idx[si];
                 let call_atom = format!("[\"c\",{ci},{recv_atom},[0,0]]");
-                let mut tail_parts: Vec<String> = Vec::with_capacity(n_calls + n_zeros + 1);
+                let mut tail_parts: Vec<String> = Vec::with_capacity(n_calls + n_zeros + 2);
+                if call_extra_zeros > 0 {
+                    let mut cz = format!("[\"c\",{ci},{recv_atom},[");
+                    for zi in 0..call_extra_zeros {
+                        if zi > 0 { cz.push(','); }
+                        cz.push('0');
+                    }
+                    cz.push_str("]]");
+                    tail_parts.push(cz);
+                }
                 // A call the statement writes, carrying the receiver and the
                 // argument names the one-pass lexer flattens into its own call
                 // atom. The guard compares a lexer call against the calls of
