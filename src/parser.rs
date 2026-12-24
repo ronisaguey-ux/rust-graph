@@ -5441,12 +5441,30 @@ impl<'a> Parser<'a> {
 
     fn top_level_assign(&self, toks: &[Token]) -> Option<usize> {
         let mut binds = false;
+        let mut sql_set = false;
         let mut depth = 0;
         let mut angle = 0i32;
         let mut found = None;
         for (index, token) in toks.iter().enumerate() {
             if self.lang.tag == "ML" && token.kind == Kind::Ident && depth == 0 {
                 binds |= matches!(self.raw(token), b"let" | b"and" | b"module" | b"type" | b"method" | b"val" | b"class");
+            }
+            if self.lang.tag == "SQL" && token.kind == Kind::Ident && depth == 0 {
+                let word = self.text(token);
+                if word == "set" {
+                    let prev = index.checked_sub(1).and_then(|p| self.word_at(toks, p));
+                    let next = self.word_at(toks, index + 1);
+                    if !matches!(prev.as_deref(), Some("character" | "delete" | "update" | "grouping"))
+                        && !matches!(
+                            next.as_deref(),
+                            Some("null" | "default" | "not" | "data" | "statistics" | "storage" | "compression" | "tablespace" | "schema" | "logged" | "unlogged" | "with" | "without" | "access" | "toast")
+                        )
+                    {
+                        sql_set = true;
+                    }
+                } else if matches!(word.as_str(), "where" | "from" | "returning" | "having" | "on") {
+                    sql_set = false;
+                }
             }
             if token.kind != Kind::Op {
                 continue;
@@ -5456,6 +5474,20 @@ impl<'a> Parser<'a> {
             if self.lang.tag == "ML"
                 && self.raw(token).ends_with(b"=")
                 && !(self.raw(token) == b":=" || (self.raw(token) == b"=" && binds))
+            {
+                continue;
+            }
+            // SQL's `=` is a comparison operator in queries (`SELECT`, `WHERE`,
+            // `HAVING`, `ON`, `IF`, `WHEN`) and only assigns inside a `SET`
+            // clause; `:=` assigns in procedural blocks, while `<-` (`<->`),
+            // `*=` and other compound operators are never SQL assignments.
+            if self.lang.tag == "SQL"
+                && !(self.raw(token) == b":=" || (self.raw(token) == b"=" && sql_set))
+                && matches!(
+                    self.raw(token),
+                    b"=" | b"+=" | b"-=" | b".=" | b"|=" | b"||=" | b"&&=" | b"??=" | b"<-" | b"*=" | b"/=" | b"%="
+                    | b"&=" | b"^=" | b"<<=" | b">>=" | b"&^="
+                )
             {
                 continue;
             }
@@ -8756,6 +8788,20 @@ end
         assert!(!events("let f a b =\n  g a;\n  a >>= b\n").contains("[\"a\""));
         assert!(events("let f a b =\n  g a;\n  a.x <- b\n").contains("[\"a\",3,[\"a.x\"]"));
         assert!(events("let f a =\n  g a;\n  a >>= fun b ->\n  a.x <- b\n").contains("[\"a\",4,[\"a.x\"]"));
+    }
+
+    #[test]
+    fn sql_comparisons_and_distance_ops_assign_nothing() {
+        let events = |source: &str| {
+            let facts = parse(source.as_bytes(), crate::langs::by_content("sql", source.as_bytes()).unwrap());
+            facts.symbols.iter().map(|symbol| symbol.events.clone()).collect::<String>()
+        };
+        assert!(!events("SELECT a, b FROM t WHERE c = 1;\n").contains("[\"a\""));
+        assert!(!events("SELECT a FROM t ORDER BY f1 <-> '0,1';\n").contains("[\"a\""));
+        assert!(!events("SELECT a FROM t GROUP BY a HAVING a *= 1;\n").contains("[\"a\""));
+        assert!(events("UPDATE t SET x = 1 WHERE y = 2;\n").contains("[\"a\",1,[\"x\"]"));
+        assert!(events("SET enable_seqscan = off;\n").contains("[\"a\",1,[\"enable_seqscan\"]"));
+        assert!(events("CREATE FUNCTION f() RETURNS void AS $$\nBEGIN\n  x := 1;\nEND $$;\n").contains("[\"a\",3,[\"x\"]"));
     }
 
     #[test]
