@@ -92,10 +92,13 @@ rust_graph_deep::grammar! { NIM {
         KW_FROM = "from",
         KW_INCLUDE = "include",
         KW_EXPORT = "export",
+        KW_MIXIN = "mixin",
+        KW_BIND = "bind",
         KW_TYPE = "type",
         KW_CONST = "const",
         KW_LET = "let",
         KW_VAR = "var",
+        KW_USING = "using",
         KW_IF = "if",
         KW_WHEN = "when",
         KW_ELIF = "elif",
@@ -109,6 +112,8 @@ rust_graph_deep::grammar! { NIM {
         KW_EXCEPT = "except",
         KW_FINALLY = "finally",
         KW_BLOCK = "block",
+        KW_DEFER = "defer",
+        KW_STATIC = "static",
         KW_DO = "do",
         KW_DISCARD = "discard",
         KW_RETURN = "return",
@@ -117,6 +122,11 @@ rust_graph_deep::grammar! { NIM {
         KW_BREAK = "break",
         KW_CONTINUE = "continue",
         KW_ASM = "asm",
+        KW_CAST = "cast",
+        KW_OBJECT = "object",
+        KW_ENUM = "enum",
+        KW_TUPLE = "tuple",
+        KW_CONCEPT = "concept",
         INHERIT = "inherit",
     }
 
@@ -129,10 +139,13 @@ rust_graph_deep::grammar! { NIM {
         | "from"
         | "include"
         | "export"
+        | "mixin"
+        | "bind"
         | "type"
         | "const"
         | "let"
         | "var"
+        | "using"
         | "if"
         | "when"
         | "while"
@@ -140,6 +153,8 @@ rust_graph_deep::grammar! { NIM {
         | "case"
         | "try"
         | "block"
+        | "defer"
+        | "static"
         | "discard"
         | "return"
         | "raise"
@@ -157,10 +172,13 @@ rust_graph_deep::grammar! { NIM {
         | from_statement
         | include_statement
         | export_statement
+        | mixin_statement
+        | bind_statement
         | type_section
         | const_section
         | let_section
         | var_section
+        | using_section
         | if_statement
         | when_statement
         | while_statement
@@ -168,6 +186,8 @@ rust_graph_deep::grammar! { NIM {
         | case_statement
         | try_statement
         | block_statement
+        | defer_statement
+        | static_statement
         | discard_statement
         | return_statement
         | raise_statement
@@ -190,11 +210,14 @@ rust_graph_deep::grammar! { NIM {
     from_statement: "from" _expression "import" _list,
     include_statement: "include" _list,
     export_statement: "export" _list ["except" _list],
+    mixin_statement: "mixin" _list,
+    bind_statement: "bind" _list,
 
     type_section: "type" [suite | _list],
     const_section: "const" [suite | _list],
     let_section: "let" [suite | _list],
     var_section: "var" [suite | _list],
+    using_section: "using" [suite | _list],
 
     if_statement: "if" _expression THEN [_body] elif_clause* [else_clause],
     when_statement: "when" _expression THEN [_body] elif_clause* [else_clause],
@@ -208,6 +231,8 @@ rust_graph_deep::grammar! { NIM {
     except_clause: "except" [_list] THEN [_body],
     finally_clause: "finally" THEN [_body],
     block_statement: "block" [_expression] THEN [_body],
+    defer_statement: "defer" THEN [_body],
+    static_statement: "static" THEN [_body],
 
     discard_statement: "discard" [_expression@value],
     return_statement: "return" [_expression@value],
@@ -260,6 +285,11 @@ rust_graph_deep::grammar! { NIM {
     pragma: PRAGMA_OPEN _items PRAGMA_CLOSE,
     _items: (_expression | "," | LIST_COMMA | ";")*,
 
+    cast_expression: "cast" [index_arguments] [call_arguments],
+    object_type: "object" [pragma] [INHERIT _expression@value] [suite],
+    enum_type: "enum" [pragma] [suite | _list],
+    tuple_type: "tuple" [index_arguments | suite],
+    concept_type: "concept" [_list] [suite],
 
     _primary:
         IDENT
@@ -269,6 +299,11 @@ rust_graph_deep::grammar! { NIM {
         | array
         | table
         | pragma
+        | cast_expression
+        | object_type
+        | enum_type
+        | tuple_type
+        | concept_type
         | _keyworded,
 } }
 
@@ -359,10 +394,13 @@ fn keyword(text: &[u8]) -> Kind {
         b"from" => KW_FROM,
         b"include" => KW_INCLUDE,
         b"export" => KW_EXPORT,
+        b"mixin" => KW_MIXIN,
+        b"bind" => KW_BIND,
         b"type" => KW_TYPE,
         b"const" => KW_CONST,
         b"let" => KW_LET,
         b"var" => KW_VAR,
+        b"using" => KW_USING,
         b"if" => KW_IF,
         b"when" => KW_WHEN,
         b"elif" => KW_ELIF,
@@ -376,6 +414,8 @@ fn keyword(text: &[u8]) -> Kind {
         b"except" => KW_EXCEPT,
         b"finally" => KW_FINALLY,
         b"block" => KW_BLOCK,
+        b"defer" => KW_DEFER,
+        b"static" => KW_STATIC,
         b"do" => KW_DO,
         b"discard" => KW_DISCARD,
         b"return" => KW_RETURN,
@@ -384,6 +424,11 @@ fn keyword(text: &[u8]) -> Kind {
         b"break" => KW_BREAK,
         b"continue" => KW_CONTINUE,
         b"asm" => KW_ASM,
+        b"cast" => KW_CAST,
+        b"object" => KW_OBJECT,
+        b"enum" => KW_ENUM,
+        b"tuple" => KW_TUPLE,
+        b"concept" => KW_CONCEPT,
         _ => KW_ROUTINE,
     }
 }
