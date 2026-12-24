@@ -278,12 +278,29 @@ impl Expr {
         Node::Body(vec![of, Expr::new(Node::Branch(arms), line, end)])
     }
 
+    /// `for target in list: body`
+    pub(crate) fn walked(target: Expr, list: Expr, body: Expr) -> Node {
+        let (line, end, last) = (target.line, list.end, body.end);
+        let test = Expr::nothing(line, line);
+        let bound = Expr::new(Node::Assign(Box::new(target), Box::new(list), false), line, end);
+        Node::Body(vec![bound, Expr::new(Node::While(Box::new(test), Box::new(body)), line, last)])
+    }
+
     /// The items of a list, or the one thing it is.
     pub(crate) fn items(self) -> Vec<Expr> {
         match self.node {
             Node::List(items) => items,
             Node::Constant => Vec::new(),
             node => vec![Expr { node, ..self }],
+        }
+    }
+
+    /// The name the error gets in `except IOError as error`.
+    pub(crate) fn rescued(&self) -> Option<String> {
+        match &self.node {
+            Node::Alias(_, name) => name.path(),
+            Node::List(items) => items.last()?.rescued(),
+            _ => None,
         }
     }
 
@@ -295,6 +312,83 @@ impl Expr {
             _ => None,
         }
     }
+
+    /// The names a parameter or a target declares.
+    pub(crate) fn declared(&self, names: &mut Vec<String>) {
+        match &self.node {
+            Node::Name(name) if name != "_" => names.push(name.clone()),
+            Node::Pair(inner, _) | Node::Assign(inner, ..) | Node::Exported(inner) => inner.declared(names),
+            Node::List(items) => items.iter().for_each(|item| item.declared(names)),
+            _ => {}
+        }
+    }
+
+    /// The names of the routines in it that have a body.
+    pub(crate) fn defines(&self, names: &mut std::collections::HashSet<String>) {
+        if let Node::Routine(routine) = &self.node {
+            names.extend(routine.name.iter().filter(|_| routine.body.is_some()).cloned());
+        }
+        self.node.each(&mut |inner| inner.defines(names));
+    }
+}
+
+/// `import a, b/[c, d as e]`, `include a`
+pub(crate) fn imported(items: &[Expr], kind: Bound) -> Node {
+    let mut found = Vec::new();
+    items.iter().for_each(|item| modules(item, &mut found));
+    found.iter_mut().for_each(|module| module.kind = kind);
+    Node::Import(found)
+}
+
+/// `from a import b, c as d`, and `from a import nil`, after which only `a.b`
+/// names something.
+pub(crate) fn imported_from(module: &Expr, items: &[Expr]) -> Node {
+    let mut found = Vec::new();
+    modules(module, &mut found);
+    let names = items.iter().filter_map(|item| match &item.node {
+        Node::Alias(name, alias) => Some((name.path()?, alias.path()?)),
+        _ => item.path().map(|name| (name.clone(), name)),
+    });
+    let only: Vec<(String, String)> = names.collect();
+    let named = found.iter().flat_map(|module| only.iter().map(|(name, alias)| Module { name: name.clone(), alias: alias.clone(), ..module.clone() }));
+    let named: Vec<Module> = named.collect();
+    found.extend(named);
+    Node::Import(found)
+}
+
+/// The modules a path names: `a`, `../a`, `"a"`, `a/[b, c]`, `a as b`.
+fn modules(expr: &Expr, found: &mut Vec<Module>) {
+    match &expr.node {
+        Node::Text(path) => found.push(module(path.strip_suffix(".nim").unwrap_or(path))),
+        Node::Name(_) | Node::Member(..) => found.extend(expr.path().map(|path| module(&path.replace('.', "/")))),
+        Node::List(items) => items.iter().for_each(|item| modules(item, found)),
+        Node::Alias(of, alias) => {
+            let from = found.len();
+            modules(of, found);
+            if let Some(alias) = alias.path() {
+                found[from..].iter_mut().for_each(|module| module.alias.clone_from(&alias));
+            }
+        }
+        Node::Slash(folder, inner) => {
+            let (mut folders, mut within) = (Vec::new(), Vec::new());
+            modules(folder, &mut folders);
+            modules(inner, &mut within);
+            for folder in &folders {
+                // `pkg/a` is `a` of an installed package.
+                let join = |module: Module| match folder.path.as_str() {
+                    "pkg" => module,
+                    path => Module { path: format!("{path}/{}", module.path), ..module },
+                };
+                found.extend(within.iter().cloned().map(join));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn module(path: &str) -> Module {
+    let alias = path.rsplit('/').next().unwrap_or(path).to_string();
+    Module { path: path.to_string(), alias, ..Module::default() }
 }
 
 /// A name without its backticks.
