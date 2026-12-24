@@ -452,6 +452,10 @@ impl<'a> Parser<'a> {
             self.run_d();
             return self.facts;
         }
+        if self.lang.tag == "HS" {
+            self.run_haskell();
+            return self.facts;
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;
@@ -5485,14 +5489,6 @@ impl<'a> Parser<'a> {
                         && self.lang.tag == "SWIFT"
                         && matches!(self.text(token).as_str(), "var" | "let" | "func" | "class" | "struct" | "enum" | "protocol" | "typealias") =>
                 {}
-                Kind::Ident
-                    if self.lang.tag == "HS" && matches!(self.text(token).as_str(), "qualified" | "safe") =>
-                {}
-                Kind::Ident
-                    if self.lang.tag == "HS" && self.text(token) == "hiding" =>
-                {
-                    break;
-                }
                 // Perl `require DBI unless $is_dbi;`: a bareword module name is
                 // `Ident (:: Ident)*`; a following identifier without `::` starts
                 // a statement modifier or argument list, not part of the name.

@@ -27,6 +27,30 @@ struct Reader<'a> {
     line: u32,
 }
 
+impl Parser<'_> {
+    pub(super) fn run_haskell(&mut self) {
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut start, mut line) = (0, 1);
+        while start < self.src.len() || cutter.owes() > 0 {
+            let (class, end) = cutter.next(self.src, start);
+            if !matches!(class, Class::Blank | Class::Comment) {
+                toks.push(Token { class, start, end, line });
+            }
+            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            start = end;
+        }
+        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
+        let mut items = Vec::new();
+        while reader.at < reader.toks.len() {
+            items.append(&mut reader.lines());
+            reader.at += 1;
+        }
+        self.facts.symbols[0].end_line = line;
+        self.facts.lines = line;
+        Writer::write(self, &items);
+    }
+}
+
 impl<'a> Reader<'a> {
     fn class(&self) -> Option<Class> {
         self.toks.get(self.at).map(|token| token.class)
@@ -123,9 +147,139 @@ impl<'a> Reader<'a> {
             return Expr::nothing(line, line);
         }
         self.depth += 1;
-        let found = self.equation(line);
+        let found = self.declared(line);
         self.depth -= 1;
         found
+    }
+
+    fn declared(&mut self, line: u32) -> Expr {
+        if self.class() != Some(Class::Keyword) {
+            return self.equation(line);
+        }
+        let node = match self.text() {
+            b"module" => {
+                self.bump();
+                self.accept(Class::Constructor);
+                let names = self.opens(Bracket::Group).then(|| Box::new(self.bracket()));
+                self.accept_word(b"where");
+                Node::Module(names)
+            }
+            b"import" => self.import(),
+            b"data" | b"newtype" | b"type" => {
+                let mut makes = self.bump() != b"type";
+                while matches!(self.text(), b"instance" | b"data") && self.class() == Some(Class::Keyword) {
+                    makes |= self.bump() == b"data";
+                }
+                let (head, mut made) = (self.kind(), Vec::new());
+                if self.accept(Class::Equals) {
+                    made.push(self.kind());
+                    while self.accept(Class::Bar) {
+                        made.push(self.kind());
+                    }
+                }
+                let body = self.inner();
+                while self.is_word(b"deriving") {
+                    self.deriving();
+                }
+                // `type A = B` is a name for what is there.
+                made.retain(|_| makes);
+                return Expr::data(&head, &made, &body, line, self.line);
+            }
+            b"class" => {
+                self.bump();
+                let head = self.kind();
+                if self.accept(Class::Bar) {
+                    while self.starts_type() || self.accept(Class::Comma) {
+                        self.kind();
+                    }
+                }
+                let body = self.inner();
+                return Expr::class(&head, body, line, self.line);
+            }
+            b"instance" => {
+                self.bump();
+                let (head, body) = (self.kind(), self.inner());
+                return Expr::instance(&head, body, line, self.line);
+            }
+            b"deriving" => {
+                self.deriving();
+                Node::Constant
+            }
+            b"default" => {
+                self.bump();
+                self.typed();
+                Node::Constant
+            }
+            b"foreign" => {
+                self.bump();
+                self.accept_word(b"import");
+                let mut names = Vec::new();
+                while matches!(self.class(), Some(Class::Name | Class::Constant)) {
+                    let named = self.class() == Some(Class::Name);
+                    let at = self.here();
+                    let text = self.bump();
+                    names.extend(named.then(|| Expr::name(text, at)));
+                }
+                self.annotation();
+                return Expr::foreign(names, line, self.line);
+            }
+            b"pattern" => {
+                self.bump();
+                let head = self.heads().into_iter().next();
+                self.annotation();
+                let matches = self.class() == Some(Class::LeftArrow);
+                let mut arms = Vec::new();
+                if matches || self.class() == Some(Class::Equals) {
+                    self.bump();
+                    arms.push(Arm { tests: Vec::new(), value: self.typed() });
+                }
+                let inner = self.inner();
+                Node::Synonym(Box::new(Clause { head, arms, inner }), matches)
+            }
+            b"infix" | b"infixl" | b"infixr" => {
+                self.bump();
+                while !matches!(self.class(), None | Some(Class::Semicolon | Class::Close(_))) {
+                    self.bump();
+                }
+                Node::Constant
+            }
+            _ => return self.equation(line),
+        };
+        Expr::new(node, line, self.line)
+    }
+
+    fn import(&mut self) -> Node {
+        self.bump();
+        let mut import = Imported::default();
+        loop {
+            match (self.class(), self.text()) {
+                (Some(Class::Keyword), b"qualified") => import.qualified = true,
+                (Some(Class::Keyword), b"hiding") => import.hiding = true,
+                (Some(Class::Keyword), b"safe" | b"as") | (Some(Class::Constant | Class::Name), _) => {}
+                (Some(Class::Constructor), name) => {
+                    let name = String::from_utf8_lossy(name).into_owned();
+                    match import.module.is_empty() {
+                        true => import.module = name,
+                        false => import.alias = Some(name),
+                    }
+                }
+                _ => break,
+            }
+            self.bump();
+        }
+        import.names = self.opens(Bracket::Group).then(|| self.bracket());
+        Node::Import(Box::new(import))
+    }
+
+    fn deriving(&mut self) {
+        self.bump();
+        loop {
+            if self.starts_type() {
+                self.kind();
+            } else if !self.accept_word(b"newtype") && !self.accept_word(b"instance") {
+                break;
+            }
+        }
     }
 
     /// `a, b`
