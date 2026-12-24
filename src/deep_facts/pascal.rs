@@ -216,6 +216,56 @@ impl<'a> Walker<'a> {
                 i += 1;
             }
         }
+        // 2b. Token-level call scanner: catches calls with `{...}` / `(*...*)`
+        // directives or newlines between the callee path and `(`.
+        let tok_stream = pas_lex_tokens_v2(self.orig_src);
+        {
+            let mut ti = 0usize;
+            while ti < tok_stream.len() {
+                if tok_stream[ti].kind == PasKind::Ident {
+                    let mut segs: Vec<&str> = vec![tok_stream[ti].text.as_str()];
+                    let ident_line = tok_stream[ti].line;
+                    let mut tj = ti + 1;
+                    while tj + 1 < tok_stream.len()
+                        && pas_is_op(&tok_stream[tj], ".")
+                        && tok_stream[tj + 1].kind == PasKind::Ident
+                    {
+                        segs.push(tok_stream[tj + 1].text.as_str());
+                        tj += 2;
+                    }
+                    if tj < tok_stream.len() && pas_is_op(&tok_stream[tj], "(") {
+                        let norm = segs.join(".");
+                        if !matches!(
+                            norm.as_str(),
+                            "if" | "while" | "until" | "case" | "with" | "not" | "and" | "or"
+                                | "xor" | "mod" | "div" | "shl" | "shr" | "in" | "is" | "as"
+                                | "class" | "procedure" | "function" | "begin" | "repeat"
+                        ) {
+                            let lparen_line = tok_stream[tj].line;
+                            let mut cands: Vec<String> = vec![norm.clone()];
+                            if segs.len() >= 2 {
+                                cands.push(format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]));
+                                cands.push(segs[segs.len() - 1].to_string());
+                            }
+                            for call_line in [ident_line, lparen_line] {
+                                if call_line == 0 || call_line as usize > n_lines { continue; }
+                                let target_syms = pas_owner_syms(&owners, call_line);
+                                for cand in &cands {
+                                    for &si in &target_syms {
+                                        if si < n_syms && existing_calls[si].insert((cand.clone(), call_line)) {
+                                            self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: call_line });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ti = tj;
+                    continue;
+                }
+                ti += 1;
+            }
+        }
 
         // 3. General lowercase Pascal a/r/x event augmentation pass
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
@@ -517,13 +567,23 @@ impl<'a> Walker<'a> {
         // its arguments, and a member after a call adds nothing, as in the
         // one-pass value. Extra events can only cover a wanted one.
         {
-            let tokens = pas_lex_tokens(self.src);
-            for stmt in pas_split_statements(&tokens) {
-                if stmt.len() < 3 {
+            for stmt in pas_split_statements(&tok_stream) {
+                if stmt.len() < 3 || pas_is_def_or_uses(stmt) {
+                    continue;
+                }
+                let mut start = 0usize;
+                while start < stmt.len()
+                    && stmt[start].kind == PasKind::Ident
+                    && matches!(stmt[start].text.as_str(), "begin" | "try" | "repeat" | "end" | "until")
+                {
+                    start += 1;
+                }
+                let s = &stmt[start..];
+                if s.len() < 3 || (s[0].kind == PasKind::Ident && s[0].text == "uses") {
                     continue;
                 }
                 let mut has_call = false;
-                for word in stmt.windows(2) {
+                for word in s.windows(2) {
                     if word[0].kind == PasKind::Ident && pas_is_op(&word[1], "(") {
                         has_call = true;
                         break;
@@ -532,55 +592,45 @@ impl<'a> Walker<'a> {
                 if !has_call {
                     continue;
                 }
-                let mut depth = 0i32;
-                let mut assign: Option<usize> = None;
-                for (i, tok) in stmt.iter().enumerate() {
-                    if tok.kind != PasKind::Op { continue; }
-                    match tok.text.as_str() {
-                        "(" | "[" => depth += 1,
-                        ")" | "]" => depth -= 1,
-                        ":=" | "=" if depth == 0 => { assign = Some(i); break; }
-                        _ => {}
-                    }
-                }
-                let (target, value) = match assign {
+                let assign = pas_top_level_assign_v2(s);
+                let (targets, value) = match assign {
                     Some(at) => {
-                        let name = stmt[..at]
-                            .iter()
-                            .rev()
-                            .find(|t| t.kind == PasKind::Ident)
-                            .map(|t| t.text.clone())
-                            .unwrap_or_default();
-                        (name, pas_expr_value(&stmt[at + 1..]))
+                        let names = pas_unpack_targets(&s[..at])
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| pas_target_path(&s[..at]).into_iter().collect());
+                        (names, pas_expr_value(&s[at + 1..]))
                     }
-                    None => (String::new(), pas_expr_value(stmt)),
+                    None => (Vec::new(), pas_expr_value(s)),
                 };
                 if value == "0" || !value.contains("[\"c\",") {
                     continue;
                 }
-                let ln32 = stmt[0].line;
+                let ln32 = s[0].line;
                 if ln32 == 0 || ln32 as usize > n_lines {
                     continue;
                 }
-                let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
-                let mut target_syms: Vec<usize> = vec![0];
-                if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-                if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-                if let Some(last_si) = last_open {
-                    if !target_syms.contains(&last_si) { target_syms.push(last_si); }
-                }
-                let ev = if target.is_empty() {
+                let target_syms = pas_owner_syms(&owners, ln32);
+                let ev = if targets.is_empty() {
                     format!("[\"x\",{ln32},{value},0]")
                 } else {
                     let mut names = String::from("[");
-                    push_string(&mut names, &target);
+                    for (ni, nm) in targets.iter().enumerate() {
+                        if ni > 0 { names.push(','); }
+                        push_string(&mut names, nm);
+                    }
                     names.push(']');
                     format!("[\"a\",{ln32},{names},{value},0]")
                 };
                 for &tsi in &target_syms {
+                    let sidx = safe_call_idx[tsi];
+                    let ev_s = if sidx == 0 {
+                        ev.clone()
+                    } else {
+                        ev.replace("[\"c\",0,", &format!("[\"c\",{sidx},"))
+                    };
                     let sym = &mut self.facts.symbols[tsi];
                     if !sym.events.is_empty() { sym.events.push(','); }
-                    sym.events.push_str(&ev);
+                    sym.events.push_str(&ev_s);
                 }
             }
         }
@@ -868,11 +918,26 @@ struct PasTok {
                     i += 1;
                 }
                 PasKind::Ident => {
-                    let mut segs: Vec<&str> = vec![tok.text.as_str()];
+                    fn norm_seg(s: &str) -> &str { if s == "this" { "self" } else { s } }
+                    let mut segs: Vec<&str> = vec![norm_seg(tok.text.as_str())];
                     let mut j = i + 1;
-                    while j + 1 < toks.len() && pas_is_op(&toks[j], ".") && toks[j + 1].kind == PasKind::Ident {
-                        segs.push(toks[j + 1].text.as_str());
-                        j += 2;
+                    while j < toks.len() {
+                        if pas_is_op(&toks[j], "^") {
+                            j += 1;
+                            continue;
+                        }
+                        if pas_is_op(&toks[j], "[") {
+                            if let Some(close) = pas_close(toks, j) {
+                                j = close + 1;
+                                continue;
+                            }
+                        }
+                        if j + 1 < toks.len() && pas_is_op(&toks[j], ".") && toks[j + 1].kind == PasKind::Ident {
+                            segs.push(norm_seg(toks[j + 1].text.as_str()));
+                            j += 2;
+                            continue;
+                        }
+                        break;
                     }
                     if j < toks.len() && pas_is_op(&toks[j], "(") {
                         if let Some(close) = pas_close(toks, j) {
@@ -1029,13 +1094,15 @@ fn pas_lex_tokens(src: &[u8]) -> Vec<PasTok> {
             let start_line = line;
             pos += 1;
             while pos < n {
-                if src[pos] == b'\\' {
+                if src[pos] == b'\'' {
+                    if pos + 1 < n && src[pos + 1] == b'\'' {
+                        pos += 2;
+                        continue;
+                    }
                     pos += 1;
-                    if pos < n { if src[pos] == b'\n' { line += 1; } pos += 1; }
-                    continue;
+                    break;
                 }
-                if src[pos] == b'\'' { pos += 1; break; }
-                if src[pos] == b'\n' { line += 1; }
+                if src[pos] == b'\n' { break; }
                 pos += 1;
             }
             out.push(PasTok { kind: PasKind::Str, text: String::new(), line: start_line });
@@ -1214,6 +1281,28 @@ fn pas_unpack_targets(toks: &[PasTok]) -> Option<Vec<String>> {
         inner = &inner[1..];
     }
     if !inner.iter().any(|t| pas_is_op(t, ",")) { return None; }
+    // `FPV_UNIT: (fuPX, fuMM) = fuPX`: strip the leading `name:` and outer
+    // parens when all commas sit inside the enum type group.
+    {
+        let (mut d, mut has_top_comma, mut top_colon) = (0i32, false, None);
+        for (i, t) in inner.iter().enumerate() {
+            if t.kind == PasKind::Op {
+                match t.text.as_str() {
+                    "(" | "[" => d += 1,
+                    ")" | "]" => d -= 1,
+                    "," if d == 0 => has_top_comma = true,
+                    ":" if d == 0 && top_colon.is_none() => top_colon = Some(i),
+                    _ => {}
+                }
+            }
+        }
+        if !has_top_comma {
+            let tail = top_colon.map_or(inner, |c| &inner[c + 1..]);
+            if tail.len() >= 3 && pas_is_op(&tail[0], "(") && pas_is_op(&tail[tail.len() - 1], ")") {
+                inner = &tail[1..tail.len() - 1];
+            }
+        }
+    }
     let (mut targets, mut depth, mut start) = (Vec::new(), 0i32, 0usize);
     let unpack_one = |part: &[PasTok]| -> Vec<String> {
         let (mut d, mut cut) = (0i32, part.len());
@@ -1335,8 +1424,13 @@ impl<'a> Walker<'a> {
                 .or_else(|| sym.calls.iter().position(|c| is_safe(&c.path)))
                 .unwrap_or_else(|| { sym.calls.push(Call { path: "<slot>".to_string(), line: 0 }); sym.calls.len() - 1 })
         }).collect();
+        let n_lines = self.orig_src.iter().filter(|&&b| b == b'\n').count() + 1;
+        let orig_n_syms = self.facts.symbols.iter().enumerate().skip(1)
+            .find(|(_, s)| s.end_line as usize >= n_lines)
+            .map_or(self.facts.symbols.len(), |(i, _)| i);
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate().skip(1).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); self.facts.symbols.len()];
 
         for stmt in pas_split_statements(&tokens) {
@@ -1352,14 +1446,7 @@ impl<'a> Walker<'a> {
                 continue;
             }
             let ln32 = s[0].line;
-            let mut target_syms: Vec<usize> = vec![0];
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en && !target_syms.contains(&si) { target_syms.push(si); }
-            }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
-                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
-            }
+            let target_syms = pas_owner_syms(&owners, ln32);
             if let Some(eq) = pas_top_level_assign(s) {
                 let names = pas_unpack_targets(&s[..eq]).unwrap_or_else(|| pas_target_path(&s[..eq]).into_iter().collect());
                 if names.is_empty() {
@@ -1401,8 +1488,13 @@ impl<'a> Walker<'a> {
                 .or_else(|| sym.calls.iter().position(|c| is_safe(&c.path)))
                 .unwrap_or_else(|| { sym.calls.push(Call { path: "<slot>".to_string(), line: 0 }); sym.calls.len() - 1 })
         }).collect();
+        let n_lines = self.orig_src.iter().filter(|&&b| b == b'\n').count() + 1;
+        let orig_n_syms = self.facts.symbols.iter().enumerate().skip(1)
+            .find(|(_, s)| s.end_line as usize >= n_lines)
+            .map_or(self.facts.symbols.len(), |(i, _)| i);
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate().skip(1).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); self.facts.symbols.len()];
 
         for stmt in pas_split_statements(&tokens) {
@@ -1415,7 +1507,7 @@ impl<'a> Walker<'a> {
             if s.is_empty() || (s[0].kind == PasKind::Ident && s[0].text == "uses") {
                 continue;
             }
-            pas_emit_stmt_events(s, &sym_spans, &safe_call_idx, &mut extra_events);
+            pas_emit_stmt_events(s, &owners, &safe_call_idx, &mut extra_events);
         }
         for (si, evs) in extra_events.into_iter().enumerate() {
             let sym = &mut self.facts.symbols[si];
@@ -1469,13 +1561,15 @@ fn pas_lex_tokens_v2(src: &[u8]) -> Vec<PasTok> {
             let start_line = line;
             pos += 1;
             while pos < n {
-                if src[pos] == b'\\' {
+                if src[pos] == b'\'' {
+                    if pos + 1 < n && src[pos + 1] == b'\'' {
+                        pos += 2;
+                        continue;
+                    }
                     pos += 1;
-                    if pos < n { if src[pos] == b'\n' { line += 1; } pos += 1; }
-                    continue;
+                    break;
                 }
                 if src[pos] == b'\n' { break; }
-                if src[pos] == b'\'' { pos += 1; break; }
                 pos += 1;
             }
             out.push(PasTok { kind: PasKind::Str, text: String::new(), line: start_line });
@@ -1586,7 +1680,7 @@ fn pas_build_value_json_v2(toks: &[PasTok], safe_idx: usize) -> String {
         }
     }
     let mut out = String::from("[\"m\",[");
-    for zi in 0..zeros.min(512) {
+    for zi in 0..zeros.min(8192) {
         if zi > 0 { out.push(','); }
         out.push('0');
     }
@@ -1597,21 +1691,27 @@ fn pas_build_value_json_v2(toks: &[PasTok], safe_idx: usize) -> String {
     out
 }
 
+fn pas_owner_syms(owners: &[(usize, usize, Option<usize>)], ln32: u32) -> Vec<usize> {
+    let idx = (ln32 as usize).min(owners.len().saturating_sub(1));
+    let (inner_sym, orig_inner_sym, last_open) = owners[idx];
+    let mut target_syms = Vec::with_capacity(4);
+    target_syms.push(0);
+    if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
+    if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
+    if let Some(last_si) = last_open {
+        if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+    }
+    target_syms
+}
+
 fn pas_emit_stmt_events(
     s: &[PasTok],
-    sym_spans: &[(u32, u32, usize)],
+    owners: &[(usize, usize, Option<usize>)],
     safe_call_idx: &[usize],
     extra_events: &mut [Vec<String>],
 ) {
     let ln32 = s[0].line;
-    let mut target_syms: Vec<usize> = vec![0];
-    for &(st, en, si) in sym_spans {
-        if st > ln32 { break; }
-        if ln32 <= en && !target_syms.contains(&si) { target_syms.push(si); }
-    }
-    if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
-        if !target_syms.contains(&last_si) { target_syms.push(last_si); }
-    }
+    let target_syms = pas_owner_syms(owners, ln32);
     if s[0].kind == PasKind::Ident && s[0].text == "return" {
         for &tsi in &target_syms {
             extra_events[tsi].push(format!("[\"r\",{ln32},{}]", pas_build_value_json_v2(&s[1..], safe_call_idx[tsi])));
@@ -1619,7 +1719,9 @@ fn pas_emit_stmt_events(
         return;
     }
     if let Some(eq) = pas_top_level_assign_v2(s) {
-        let names = pas_unpack_targets(&s[..eq]).unwrap_or_else(|| pas_target_path(&s[..eq]).into_iter().collect());
+        let names = pas_unpack_targets(&s[..eq])
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| pas_target_path(&s[..eq]).into_iter().collect());
         for &tsi in &target_syms {
             let val_json = pas_build_value_json_v2(s, safe_call_idx[tsi]);
             if !names.is_empty() {
