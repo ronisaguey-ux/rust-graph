@@ -19,10 +19,29 @@ impl Sink for Walker<'_> {
         self.push_call(path, line)
     }
 
-    fn open(&mut self, name: String, params: Vec<String>, line: u32) {
-        let symbol = self.add_symbol(name, String::new(), KIND_FUNCTION, line, params);
+    fn open_in(&mut self, name: String, owner: String, params: Vec<String>, line: u32) {
+        let symbol = self.add_symbol(name, owner, KIND_FUNCTION, line, params);
         let (class, receiver) = (String::new(), String::new());
         self.stack.push(Frame { node: 0, symbol, class, receiver, container: false, defines: Some(symbol) });
+    }
+
+    fn contain(&mut self, name: String, bases: Vec<String>, line: u32) {
+        let owner = self.owner();
+        let around = self.stack.last().map_or(0, |frame| frame.symbol);
+        let symbol = self.add_symbol(name.clone(), owner, KIND_CLASS, line, Vec::new());
+        self.facts.symbols[symbol].bases = bases;
+        self.stack.push(Frame {
+            node: 0,
+            symbol: around,
+            class: name,
+            receiver: String::new(),
+            container: true,
+            defines: Some(symbol),
+        });
+    }
+
+    fn owner(&self) -> String {
+        self.stack.last().map_or_else(String::new, |frame| frame.class.clone())
     }
 
     fn close(&mut self, end: u32) {

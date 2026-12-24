@@ -57,17 +57,12 @@ pub(crate) trait Sink {
         self.open_in(name, String::new(), params, line);
     }
     /// Opens a function of the type or the module `owner`.
-    fn open_in(&mut self, name: String, owner: String, params: Vec<String>, line: u32) {
-        let _ = owner;
-        self.open(name, params, line);
-    }
+    fn open_in(&mut self, name: String, owner: String, params: Vec<String>, line: u32);
     /// Opens a type or a module: what follows is written around it, and the
     /// functions in it are its members.
-    fn contain(&mut self, _name: String, _bases: Vec<String>, _line: u32) {}
+    fn contain(&mut self, name: String, bases: Vec<String>, line: u32);
     /// The type or the module whose body is being read.
-    fn owner(&self) -> String {
-        String::new()
-    }
+    fn owner(&self) -> String;
     fn close(&mut self, end: u32);
 }
 
