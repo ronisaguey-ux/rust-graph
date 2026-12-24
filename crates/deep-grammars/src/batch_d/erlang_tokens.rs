@@ -166,6 +166,154 @@ pub struct Cutter {
 }
 
 impl Cutter {
+    /// The class of the token at `start` and where it ends.
+    pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let first = src[start];
+        if is_blank(first) {
+            return (Class::Blank, run(src, start, is_blank));
+        }
+        if character_at(src, start) == Some('\u{a0}') {
+            return (Class::Blank, start + width(src, start));
+        }
+        if first == b'%' || (start == 0 && src.starts_with(b"#!")) {
+            return (Class::Comment, run(src, start, |byte| byte != b'\n'));
+        }
+        if !self.within {
+            self.open.clear();
+        }
+        let opens_form = !std::mem::replace(&mut self.within, true);
+        if first == b'-' && opens_form {
+            let name = run(src, start + 1, is_blank);
+            if is_atom(src, name) {
+                let end = run(src, name, is_word);
+                if &src[name..end] == b"define" {
+                    self.unclosed = self.never_closed(src, end);
+                }
+                return (Class::Attribute, end);
+            }
+        }
+        if self.unclosed.last() == Some(&start) {
+            self.unclosed.pop();
+            return (Class::Unclosed, self.token(src, start).1);
+        }
+        let named = std::mem::take(&mut self.named);
+        let (class, end) = match named {
+            Named::Next if is_atom(src, start) => (Class::Atom, run(src, start, is_word)),
+            _ => self.token(src, start),
+        };
+        self.named = match class {
+            Class::Hash | Class::Dot => Named::Next,
+            Class::Colon if named == Named::Read => Named::Next,
+            Class::Atom | Class::Variable | Class::Macro if named == Named::Next => Named::Read,
+            _ => Named::Not,
+        };
+        match class {
+            Class::Open(_) => self.open.push(Opened::Bracket),
+            Class::Close(_) if self.open.last() == Some(&Opened::Bracket) => drop(self.open.pop()),
+            _ => {}
+        }
+        self.valued = match class {
+            Class::Atom | Class::Variable | Class::Macro | Class::Constant | Class::Text | Class::Close(_) => true,
+            _ => class == Class::Keyword && &src[start..end] == b"end",
+        };
+        (class, end)
+    }
+
+    /// Where the form that goes on at `at` opens brackets that are still open at
+    /// its stop. A macro that no build uses is cut into tokens and never parsed.
+    fn never_closed(&mut self, src: &[u8], mut at: usize) -> Vec<usize> {
+        let mut form = Cutter { within: true, endless: std::mem::take(&mut self.endless), ..Cutter::default() };
+        let (mut open, mut unclosed) = (Vec::new(), Vec::new());
+        // How many of each kind are open, so that a bracket without a partner
+        // is not searched for.
+        let mut count = [0u32; 4];
+        while form.within && at < src.len() {
+            let (class, end) = form.next(src, at);
+            match class {
+                Class::Open(bracket) => {
+                    count[bracket as usize] += 1;
+                    open.push((bracket, at));
+                }
+                Class::Close(bracket) if count[bracket as usize] > 0 => {
+                    while let Some((other, place)) = open.pop() {
+                        count[other as usize] -= 1;
+                        if other == bracket {
+                            break;
+                        }
+                        unclosed.push(place);
+                    }
+                }
+                _ => {}
+            }
+            at = end;
+        }
+        self.endless = form.endless;
+        unclosed.extend(open.into_iter().map(|(_, place)| place));
+        unclosed.sort_unstable_by(|one, other| other.cmp(one));
+        unclosed
+    }
+
+    fn token(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        match byte(src, start) {
+            b'.' if is_blank(byte(src, start + 1)) || byte(src, start + 1) == b'%' => {
+                self.within = false;
+                (Class::Stop, start + 1)
+            }
+            b'0'..=b'9' => (Class::Constant, number(src, start)),
+            b'$' => (Class::Constant, character(src, start + 1)),
+            b'"' => self.text(src, start, Class::Text),
+            b'\'' => self.text(src, start, Class::Atom),
+            b'~' => self.sigil(src, start),
+            b'?' if byte(src, start + 1) != b'=' => {
+                let name = run(src, run(src, start, |byte| byte == b'?'), is_blank);
+                match byte(src, name) {
+                    b'\'' => (Class::Macro, self.text(src, name, Class::Atom).1),
+                    _ if is_name(src, name) => (Class::Macro, run(src, name, is_word)),
+                    _ => (Class::Other, start + 1),
+                }
+            }
+            _ if is_name(src, start) => {
+                let end = run(src, start, is_word);
+                (if is_atom(src, start) { self.word(src, start, end) } else { Class::Variable }, end)
+            }
+            _ => match OPERATORS.iter().find(|(text, _)| src[start..].starts_with(text)) {
+                Some((text, class)) => (*class, start + text.len()),
+                None if src[start] == b'.' => (Class::Dot, start + 1),
+                None => (Class::Other, start + width(src, start)),
+            },
+        }
+    }
+
+    fn word(&mut self, src: &[u8], start: usize, end: usize) -> Class {
+        let next = || significant(src, end);
+        let class = match &src[start..end] {
+            b"fun" => starts_function(src, next()),
+            b"maybe" if !takes_body(src, next()) => Class::Atom,
+            b"else" if self.open.last() != Some(&Opened::Maybe) => Class::Atom,
+            b"catch" if self.valued && self.open.last() == Some(&Opened::Try) => {
+                self.open.pop();
+                self.open.push(Opened::Block);
+                Class::Handlers
+            }
+            b"not" | b"bnot" => Class::Not,
+            b"orelse" => Class::Infix(Level::OrElse),
+            b"andalso" => Class::Infix(Level::AndAlso),
+            b"bor" | b"bxor" | b"bsl" | b"bsr" | b"or" | b"xor" => Class::Infix(Level::Plus),
+            b"div" | b"rem" | b"band" | b"and" => Class::Infix(Level::Times),
+            word if is_keyword(word) => Class::Keyword,
+            _ => Class::Atom,
+        };
+        match &src[start..end] {
+            b"end" => while self.open.pop() == Some(Opened::Bracket) {},
+            _ if class != Class::Keyword => {}
+            b"maybe" => self.open.push(Opened::Maybe),
+            b"try" => self.open.push(Opened::Try),
+            b"case" | b"if" | b"receive" | b"begin" | b"fun" => self.open.push(Opened::Block),
+            _ => {}
+        }
+        class
+    }
+
     /// `"a"`, `'a'`, and from OTP 27 on what stands between lines of `"""`.
     fn text(&mut self, src: &[u8], start: usize, class: Class) -> (Class, usize) {
         let quote = src[start];
