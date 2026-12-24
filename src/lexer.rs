@@ -1569,30 +1569,6 @@ impl<'a> Lexer<'a> {
                 return self.token(Kind::Num, start, line, col);
             }
         }
-        // Erlang's character literal is one value: `$a`, `$\\n`, `$ `, `$\\x{1F600}`.
-        // Read as a `$` operator plus a name it wrote a name the CST never has.
-        if self.lang.tag == "ERL" && byte == b'$' {
-            self.pos += 1;
-            if self.peek(0) == b'\\' {
-                self.pos += 1;
-                if self.peek(0) == b'x' {
-                    self.pos += 1;
-                }
-                if self.peek(0) == b'{' {
-                    while self.pos < self.src.len() && self.peek(0) != b'}' {
-                        self.pos += 1;
-                    }
-                    if self.peek(0) == b'}' {
-                        self.pos += 1;
-                    }
-                } else if self.pos < self.src.len() {
-                    self.pos += 1;
-                }
-            } else if self.pos < self.src.len() && self.peek(0) != b'\n' {
-                self.pos += 1;
-            }
-            return self.token(Kind::Num, start, line, col);
-        }
         if self.lang.sigils && matches!(byte, b'$' | b'@') {
             let next = self.peek(1);
             if is_ident_start(next) || (byte == b'$' && next.is_ascii_digit()) {
@@ -1678,14 +1654,6 @@ impl<'a> Lexer<'a> {
         if byte.is_ascii_digit() {
             while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' || (self.peek(0) == b'.' && self.peek(1).is_ascii_digit()) {
                 self.pos += 1;
-            }
-            // `16#FF`: Erlang writes a base as `Base#Digits`, and the digits are
-            // a value, not a name the CST has.
-            if self.lang.tag == "ERL" && self.peek(0) == b'#' {
-                self.pos += 1;
-                while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
-                    self.pos += 1;
-                }
             }
             return self.token(Kind::Num, start, line, col);
         }

@@ -2778,56 +2778,9 @@ impl Emit<'_> {
             out.push(']');
             return;
         }
-        // Erlang's attributes: `-module(cowboy_app).`, `-export([start/2]).`,
-        // `-record(state, {..}).` Every form that opens with `-` is an
-        // attribute, and reading its name as a callee made one call the CST
-        // never writes on the first form of nearly every file. The CST records
-        // the parenthesised body as an anonymous call, so that is what is
-        // written here: no callee, the group as its arguments.
-        if self.lang.tag == "ERL" && self.erlang_attribute() {
-            if self.op_byte(0) == b'(' {
-                let mut args = String::new();
-                self.list(&mut args, b')', false);
-                return;
-            }
-            // `-moduledoc false.`, `-doc "text".`: an attribute whose value is
-            // not parenthesised runs to the form's terminating dot. Left in the
-            // statement it became a merge of names (`m:[n:moduledoc,n:false]`)
-            // the CST never writes, one loss per file that has one.
-            let mut depth = 0i32;
-            while let Some(token) = self.tok(0) {
-                if token.kind == Kind::Op {
-                    match &self.src[token.start as usize..token.end as usize] {
-                        b"(" | b"[" | b"{" => depth += 1,
-                        b")" | b"]" | b"}" => depth -= 1,
-                        b"." if depth <= 0 => break,
-                        _ => {}
-                    }
-                }
-                self.pos += 1;
-            }
-            return;
-        }
         self.chain(out, String::new(), head, line);
         if self.lang.command_calls || self.lang.apply_calls {
             self.juxtaposed(out, close, line, ident_start);
-        }
-    }
-
-    /// Whether the name just read opens an Erlang attribute rather than a call:
-    /// a `-` that itself opens the form (`-module(..)`), not a subtraction in
-    /// front of a call (`X = a - b(c)`), whose `-` follows an expression.
-    fn erlang_attribute(&self) -> bool {
-        if self.pos < 2 {
-            return false;
-        }
-        let dash = &self.toks[self.pos - 2];
-        if dash.kind != Kind::Op || &self.src[dash.start as usize..dash.end as usize] != b"-" {
-            return false;
-        }
-        self.pos == 2 || {
-            let prev = &self.toks[self.pos - 3];
-            prev.kind == Kind::Op && &self.src[prev.start as usize..prev.end as usize] == b"."
         }
     }
 
@@ -3500,9 +3453,9 @@ impl Emit<'_> {
                 // Lua has no `::` scope operator: `::name::` is a goto label,
                 // and chaining through it glued the next statement's call onto
                 // the label's name (`err::post_rpc_event(...)`).
-                // Erlang and Elixir use `::` for type and bitstring annotations
+                // Elixir uses `::` for type and bitstring annotations
                 // (`day :: non_neg_integer()`, `<<v::binary>>`), never member access.
-                || (self.is_op(0, b"::") && !matches!(self.lang.tag, "SH" | "LUA" | "ERL" | "EX"))
+                || (self.is_op(0, b"::") && !matches!(self.lang.tag, "SH" | "LUA" | "EX"))
                 || self.is_op(0, b"?.")
                 || (self.is_op(0, b":") && self.op_byte(2) == b'(' && self.lang.tag == "LUA");
             if separator {
