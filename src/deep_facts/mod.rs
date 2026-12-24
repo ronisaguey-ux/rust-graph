@@ -38,6 +38,7 @@ mod awk;
 mod bash;
 mod c;
 mod clojure;
+mod crystal;
 mod cobol;
 mod cpp;
 mod csharp;
