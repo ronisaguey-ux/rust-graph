@@ -11958,13 +11958,6 @@ fn dotted_piece(text: &str) -> bool {
                 let value = self.form(child);
                 if !value.is_empty() && value != "0" {
                     parts.push(value);
-                } else if self.language.name == "csharp" {
-                    if let Some(word) = self.leaf_name(child) {
-                        let mut out = "[\"n\",".to_string();
-                        push_string(&mut out, &word);
-                        out.push(']');
-                        parts.push(out);
-                    }
                 }
             }
             parts.push(format!("[\"c\",{index},0,{arg_list}]"));
@@ -12026,29 +12019,6 @@ fn dotted_piece(text: &str) -> bool {
                 // base, so every type argument was lost (Vector_1.cs, the four
                 // Vector* files; `n:T` missing on each line).
                 let mut type_arg_names: Vec<String> = Vec::new();
-                if self.language.name == "csharp" {
-                    // The whole callee, not only its head: `Unsafe.NullRef<T>()` keeps
-                    // the type arguments on the last segment (`NullRef<T>`), and
-                    // `Scalar<T>.Convert` on the first.
-                    let mut stack = vec![callee];
-                    while let Some(node) = stack.pop() {
-                        for child in self.children(node) {
-                            if self.kind(child) == "type_arguments" {
-                                for arg in self.children(child) {
-                                    if self.is_layout(arg) {
-                                        continue;
-                                    }
-                                    let arg_name = self.path_of(arg);
-                                    if !arg_name.is_empty() && !type_arg_names.iter().any(|n| n == &arg_name) {
-                                        type_arg_names.push(arg_name);
-                                    }
-                                }
-                            } else {
-                                stack.push(child);
-                            }
-                        }
-                    }
-                }
                 let receiver = if !receiver_path.is_empty() && !receiver_path.starts_with('.') {
                     let mut out = "[\"n\",".to_string();
                     push_string(&mut out, &receiver_path);
@@ -12128,35 +12098,6 @@ fn dotted_piece(text: &str) -> bool {
             }
             _ => {
                 let mut path = self.path_of(callee);
-                // Recovery may wrap tokens before `(` (e.g. `_focus is object ? GetOrCreate`)
-                // into an `ERROR` or expression callee of an `invocation_expression`;
-                // the rightmost name before the argument list is the callee.
-                if path.is_empty() && self.language.name == "csharp" {
-                    let mut cur = callee;
-                    loop {
-                        let Some(last) = self
-                            .children(cur)
-                            .into_iter()
-                            .rev()
-                            .find(|&child| !self.is_layout(child))
-                        else {
-                            break;
-                        };
-                        let p = self.path_of(last);
-                        if !p.is_empty() {
-                            path = p;
-                            break;
-                        }
-                        if matches!(
-                            self.kind(last),
-                            "ERROR" | "conditional_expression" | "binary_expression" | "is_expression"
-                        ) {
-                            cur = last;
-                        } else {
-                            break;
-                        }
-                    }
-                }
                 let receiver = if path.is_empty() {
                     receiver_call.unwrap_or_else(|| "0".to_string())
                 } else {
@@ -12487,42 +12428,6 @@ fn dotted_piece(text: &str) -> bool {
         out.push(']');
         self.delim_depth -= 1;
         out
-    }
-
-    /// A dotted name off the source: `a . b` and `a.b` are the same path, and
-    /// `this` becomes `self` as the flow form spells it.
-    /// Formats a C# pattern child (`{ BoolValue: true }`, `{ } x`) when
-    /// `form` has no dedicated arm for its node kind.
-    fn cs_pattern_form(&mut self, id: u32) -> Option<String> {
-        let node = self.node(id);
-        if node.first_child == NONE {
-            if let Some(name) = self.leaf_name(id) {
-                let mut out = "[\"n\",".to_string();
-                push_string(&mut out, &name);
-                out.push(']');
-                return Some(out);
-            }
-            return None;
-        }
-        let mut parts = Vec::new();
-        for child in self.children(id) {
-            if matches!(self.kind(child), "{" | "}" | "(" | ")" | "," | ":")
-                || (self.is_layout(child) && self.leaf_name(child).is_none())
-            {
-                continue;
-            }
-            let form = self.form(child);
-            if form != "0" {
-                parts.push(form);
-            } else if let Some(pat) = self.cs_pattern_form(child) {
-                parts.push(pat);
-            }
-        }
-        match parts.len() {
-            0 => None,
-            1 => Some(parts.remove(0)),
-            _ => Some(format!("[\"m\",[{}]]", parts.join(","))),
-        }
     }
 
     pub(crate) fn path_of(&self, id: u32) -> String {
