@@ -127,6 +127,35 @@ pub fn resumed(src: &[u8], mark: usize) -> Option<usize> {
     Some(if at(src, code) == b'&' { code + 1 } else { code })
 }
 
+/// The next byte of the statement at or after `start`, past blanks and
+/// continued lines. It rests on the line break, `!` or `;` that ends it.
+pub fn next_code(src: &[u8], mut start: usize) -> usize {
+    loop {
+        match at(src, start) {
+            byte if blank(byte) => start += 1,
+            b'\n' => match joined(src, start) {
+                Some(next) => start = next,
+                None => return start,
+            },
+            b'!' => match joined(src, line_end(src, start)) {
+                Some(next) => start = next,
+                None => return start,
+            },
+            b'&' => match resumed(src, start) {
+                Some(next) => start = next,
+                None => return start,
+            },
+            _ => return start.min(src.len()),
+        }
+    }
+}
+
+/// True when the statement ends at `start`.
+pub fn ends(src: &[u8], start: usize) -> bool {
+    let next = next_code(src, start);
+    next >= src.len() || matches!(at(src, next), b'\n' | b'!' | b';')
+}
+
 /// One past the closing quote of the string that opens at `open`. A quote is
 /// written twice to stand for itself and a backslash is an ordinary byte. The
 /// literal may run on over a continued line; `Err` holds where it stops when
@@ -157,6 +186,122 @@ fn ends_line(src: &[u8], mut start: usize) -> bool {
         start += 1;
     }
     start >= src.len() || at(src, start) == b'\n'
+}
+
+/// Walks the statement from `start`, handing `visit` each byte that is not in a
+/// string with its depth in brackets, until it returns true or the statement
+/// ends. Returns where it stopped.
+fn walk(src: &[u8], start: usize, mut visit: impl FnMut(usize, u8, usize) -> bool) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut next = next_code(src, start);
+    while next < src.len() {
+        let byte = at(src, next);
+        match byte {
+            b'\n' | b'!' | b';' => return None,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if visit(next, byte, depth) {
+            return Some(next);
+        }
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b'"' | b'\'' => {
+                next = next_code(src, string_end(src, next).ok()?);
+                continue;
+            }
+            _ => {}
+        }
+        next = next_code(src, next + 1);
+    }
+    None
+}
+
+/// The bracket that closes the one at `open`.
+pub fn closing(src: &[u8], open: usize) -> Option<usize> {
+    walk(src, open, |_, byte, depth| depth == 0 && matches!(byte, b')' | b']'))
+}
+
+/// True when `::` stands outside brackets later in the statement: what comes
+/// before it declares.
+pub fn declares(src: &[u8], start: usize) -> bool {
+    let mut found = false;
+    walk(src, start, |next, byte, depth| {
+        found = depth == 0 && byte == b':' && at(src, next + 1) == b':';
+        found || depth == 0 && byte == b'='
+    });
+    found
+}
+
+/// True when the name that ends at `end` is what the statement assigns to:
+/// `IF = 1`, `DATA( I ) = 0`, `TYPE%X = Y`. No keyword is written so.
+pub fn assigned(src: &[u8], end: usize) -> bool {
+    let mut next = next_code(src, end);
+    while at(src, next) == b'(' {
+        let Some(close) = closing(src, next) else { return false };
+        next = next_code(src, close + 1);
+    }
+    at(src, next) == b'%' || at(src, next) == b'=' && at(src, next + 1) != b'='
+}
+
+/// Where the statement that holds `start` begins, past its label.
+pub fn statement_start(src: &[u8], start: usize) -> usize {
+    let line_of = |index: usize| src[..index].iter().rposition(|byte| *byte == b'\n').map_or(0, |found| found + 1);
+    let mut line = line_of(start.min(src.len()));
+    let mut above = line;
+    while above > 0 {
+        let previous = line_of(above - 1);
+        if code_line(src, previous) == Some(previous) {
+            if !continues_into(src, previous, line) {
+                break;
+            }
+            line = previous;
+        }
+        above = previous;
+    }
+    let mut first = next_code(src, line + continuation(src, line));
+    walk(src, first, |next, byte, _| {
+        if byte == b';' && next < start {
+            first = next + 1;
+        }
+        next >= start
+    });
+    while at(src, first).is_ascii_digit() || blank(at(src, first)) {
+        first += 1;
+    }
+    first
+}
+
+/// True when the statement on the line at `above` runs into the line at `line`.
+fn continues_into(src: &[u8], above: usize, line: usize) -> bool {
+    if continuation(src, line) > 0 {
+        return true;
+    }
+    let mut next = above;
+    while next < line {
+        match at(src, next) {
+            b'\n' | b'!' => return false,
+            b'&' if resumed(src, next).is_some() => return true,
+            b'"' | b'\'' => match string_end(src, next) {
+                Ok(end) => next = end,
+                Err(_) => return false,
+            },
+            _ => next += 1,
+        }
+    }
+    true
+}
+
+/// True when the closing parenthesis just before `start` ends the condition of
+/// an `IF`, `WHERE` or `FORALL`, so a statement of its own starts here.
+pub fn after_condition(src: &[u8], start: usize) -> bool {
+    let first = statement_start(src, start);
+    let name = word(src, first);
+    if !matches!(&name[..], b"IF" | b"WHERE" | b"FORALL") {
+        return false;
+    }
+    let open = next_code(src, first + name.len());
+    at(src, open) == b'(' && closing(src, open).is_some_and(|close| next_code(src, close + 1) == start)
 }
 
 /// The dotted word at `start` (`.AND.`, `. and .`): its width and its letters in
@@ -212,6 +357,57 @@ pub fn number_len(src: &[u8], start: usize) -> usize {
     next - start
 }
 
+/// The type words that may stand in front of `FUNCTION`.
+pub fn type_word(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"INTEGER" | b"REAL" | b"DOUBLE" | b"DOUBLEPRECISION" | b"CHARACTER" | b"LOGICAL" | b"COMPLEX" | b"TYPE" | b"CLASS"
+    )
+}
+
+/// `PURE REAL( WP ) FUNCTION F( X )`: where the words in front of `FUNCTION` or
+/// `SUBROUTINE` end, `None` when the statement at `start` defines no procedure
+/// or has nothing in front of the word.
+pub fn procedure_prefix(src: &[u8], start: usize) -> Option<usize> {
+    let mut next = start;
+    let mut end = start;
+    loop {
+        let name = word(src, next);
+        let mut after = next + name.len();
+        match &name[..] {
+            b"FUNCTION" | b"SUBROUTINE" => {
+                let named = word_len(src, next_code(src, after)) > 0;
+                return (next > start && named).then_some(end);
+            }
+            b"PURE" | b"IMPURE" | b"ELEMENTAL" | b"RECURSIVE" | b"MODULE" => {}
+            kind if type_word(kind) => {
+                if kind == b"DOUBLE" {
+                    let second = next_code(src, after);
+                    if !matches!(&word(src, second)[..], b"PRECISION" | b"COMPLEX") {
+                        return None;
+                    }
+                    after = second + word_len(src, second);
+                }
+                let mut length = next_code(src, after);
+                if at(src, length) == b'*' {
+                    length = next_code(src, length + 1);
+                    while at(src, length).is_ascii_digit() {
+                        length += 1;
+                        after = length;
+                    }
+                    length = next_code(src, length);
+                }
+                if at(src, length) == b'(' {
+                    after = closing(src, length)? + 1;
+                }
+            }
+            _ => return None,
+        }
+        end = after;
+        next = next_code(src, after);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +420,20 @@ mod tests {
         for line in ["call f(x)", "contains", "count = 0", "cache(i) = 1", "real x", "      N = 0"] {
             assert!(!comment_line(line.as_bytes(), 0), "{line}");
         }
+    }
+
+    #[test]
+    fn a_statement_starts_above_its_continuations() {
+        let src = b"      Y = 1\n   10 IF( A .AND.\nC     note\n     $    B ) CALL F\n";
+        let call = src.windows(4).position(|text| text == b"CALL").unwrap();
+        assert_eq!(&src[statement_start(src, call)..][..2], b"IF");
+        assert!(after_condition(src, call));
+        let src = b"x = 1\nif (a .and. & ! why\n   b) call f\n";
+        let call = src.windows(4).position(|text| text == b"call").unwrap();
+        assert!(after_condition(src, call));
+        let src = b"      IF( A ) WRITE( *, * ) DATA\n";
+        let data = src.windows(4).position(|text| text == b"DATA").unwrap();
+        assert!(!after_condition(src, data));
     }
 
     #[test]
@@ -240,5 +450,16 @@ mod tests {
         assert_eq!(string_end(b"'ab\n     $cd' ", 0), Ok(13));
         assert_eq!(string_end(b"'ab &\n  & cd' ", 0), Ok(13));
         assert_eq!(string_end(b"'ab\n", 0), Err(3));
+    }
+
+    #[test]
+    fn what_stands_before_function_is_its_prefix() {
+        let prefix = |text: &str| procedure_prefix(text.as_bytes(), 0).map(|end| text[..end].to_string());
+        assert_eq!(prefix("COMPLEX*16 FUNCTION F( X )").as_deref(), Some("COMPLEX*16"));
+        assert_eq!(prefix("pure real(kind=wp) function f(x)").as_deref(), Some("pure real(kind=wp)"));
+        assert_eq!(prefix("DOUBLE PRECISION FUNCTION F( X )").as_deref(), Some("DOUBLE PRECISION"));
+        assert_eq!(prefix("FUNCTION F( X )"), None);
+        assert_eq!(prefix("REAL FUNCTION"), None);
+        assert_eq!(prefix("REAL X, Y"), None);
     }
 }
