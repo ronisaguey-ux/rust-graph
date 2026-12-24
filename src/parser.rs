@@ -4973,6 +4973,16 @@ impl<'a> Parser<'a> {
         }
         let line = stmt[0].line;
         let rest = &stmt[start + 1..];
+        // In Elixir, `alias = expr`, `alias: val`, and `use(...)` are variable
+        // bindings, keyword pairs, or function calls, never import directives.
+        if self.lang.tag == "EX"
+            && (rest.is_empty()
+                || self.is_op(&rest[0], b"=")
+                || self.is_op(&rest[0], b"(")
+                || (self.is_op(&rest[0], b":") && stmt[start].end == rest[0].start))
+        {
+            return false;
+        }
         // `using var ms = new MemoryStream();` and `using Socket s = …` are
         // using *statements*, not directives, and `using (…)` is a scope. Read
         // as an import they produced a module nothing could mean
@@ -5029,8 +5039,11 @@ impl<'a> Parser<'a> {
         // In Perl, `use vars qw(...)` and `use Foo 'sym'` name a bareword
         // module followed by string/qw import arguments — only `require 'file'`
         // (starting with a string) imports a quoted path.
-        let perl_bareword = self.lang.tag == "PL" && rest.first().is_some_and(|t| t.kind == Kind::Ident);
-        let strings: Vec<&Token> = if perl_bareword {
+        // In Elixir, `import`/`use`/`alias`/`require` always name a module or
+        // atom, never a string path (any string is an option value).
+        let bareword_import = self.lang.tag == "EX"
+            || (self.lang.tag == "PL" && rest.first().is_some_and(|t| t.kind == Kind::Ident));
+        let strings: Vec<&Token> = if bareword_import {
             Vec::new()
         } else {
             rest.iter().filter(|token| token.kind == Kind::Str).collect()
@@ -5116,6 +5129,28 @@ impl<'a> Parser<'a> {
                     self.path_use_list(&rest[index + 1..], &prefix, line);
                     return self.facts.imports.len() > before || !prefix.is_empty();
                 }
+                Kind::Op if self.lang.tag == "EX" && self.is_op(token, b",") => {
+                    if let Some(pos) = rest[index + 1..].windows(3).position(|w| {
+                        w[0].kind == Kind::Ident
+                            && self.raw(&w[0]) == b"as"
+                            && self.is_op(&w[1], b":")
+                            && w[2].kind == Kind::Ident
+                    }) {
+                        let mut a_idx = index + 1 + pos + 2;
+                        let mut custom = self.text(&rest[a_idx]);
+                        while a_idx + 2 < rest.len()
+                            && self.is_op(&rest[a_idx + 1], b".")
+                            && rest[a_idx + 2].kind == Kind::Ident
+                        {
+                            custom.push('.');
+                            custom.push_str(&self.text(&rest[a_idx + 2]));
+                            a_idx += 2;
+                        }
+                        alias = custom;
+                    }
+                    break;
+                }
+                Kind::Op if self.lang.tag == "EX" && module.is_empty() && self.is_op(token, b":") => {}
                 Kind::Op if matches!(self.raw(token), b"." | b"::" | b"\\" | b"/" | b":") => module.push('.'),
                 Kind::Op if self.is_op(token, b"*") => {
                     self.facts.imports.push(Import {

@@ -48,24 +48,43 @@ impl<'a> Walker<'a> {
             for kw in ["import ", "use ", "alias ", "require "] {
                 if let Some(rest) = tr.strip_prefix(kw) {
                     let rest = rest.trim_start();
+                    if rest.starts_with('=') || rest.starts_with('(') { continue; }
                     if let Some(brace) = rest.find(".{") {
-                        let base = rest[..brace].trim();
-                        if let Some(end_b) = rest[brace + 2..].find('}') {
-                            for sub in rest[brace + 2..brace + 2 + end_b].split(',') {
+                        let base = rest[..brace].trim().trim_start_matches(':');
+                        let mut group_buf = rest[brace + 2..].to_string();
+                        let mut end_b = group_buf.find('}');
+                        let mut next_ln = idx + 1;
+                        while end_b.is_none() && next_ln < n_lines && next_ln <= idx + 32 {
+                            group_buf.push(' ');
+                            group_buf.push_str(&strip_ex_comment(lines[next_ln]));
+                            end_b = group_buf.find('}');
+                            next_ln += 1;
+                        }
+                        if let Some(end_b) = end_b {
+                            for sub in group_buf[..end_b].split(',') {
                                 let sub = sub.trim();
                                 if sub.is_empty() { continue; }
-                                let full_mod = format!("{base}.{sub}");
-                                let alias_nm = sub.rsplit('.').next().unwrap_or(sub).to_string();
-                                if existing_imports.insert((full_mod.clone(), String::new(), alias_nm.clone(), 0)) {
+                                let (sub_prefix, leaf) = match sub.rsplit_once('.') {
+                                    Some((p, l)) => (p.trim(), l.trim()),
+                                    None => ("", sub),
+                                };
+                                if leaf.is_empty() || !is_id_start(leaf.as_bytes()[0]) { continue; }
+                                let item_mod = if sub_prefix.is_empty() {
+                                    base.to_string()
+                                } else {
+                                    format!("{base}.{sub_prefix}")
+                                };
+                                if existing_imports.insert((item_mod.clone(), leaf.to_string(), leaf.to_string(), 0)) {
                                     self.facts.imports.push(Import {
-                                        module: full_mod, name: String::new(), alias: alias_nm, kind: 0, line: ln32,
+                                        module: item_mod, name: leaf.to_string(), alias: leaf.to_string(), kind: 0, line: ln32,
                                     });
                                 }
                             }
                             continue;
                         }
                     }
-                    let mod_path: String = rest
+                    let rest_mod = rest.strip_prefix(':').unwrap_or(rest);
+                    let mod_path: String = rest_mod
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
                         .collect();
