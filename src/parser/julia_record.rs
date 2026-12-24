@@ -4,8 +4,9 @@
 //! for its events, or for the value it hands on.
 
 use super::fortran::merged;
-use super::julia_tree::{declared, definition, head, signature, Definition, Expr, Node, Try};
+use super::julia_tree::{declared, definition, head, signature, Definition, Expr, Node, Path, Try};
 use super::r_record::{atom, quoted, Sink};
+use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR};
 
 pub(crate) struct Writer<'s, S: Sink>(pub &'s mut S);
 
@@ -74,6 +75,7 @@ impl<S: Sink> Writer<'_, S> {
                 self.contain(expr, head(of), bases, |writer| writer.field(body));
             }
             Node::Module(name, body) => self.contain(expr, head(name), Vec::new(), |writer| writer.statement(body)),
+            Node::Import(paths) => self.import(paths, expr.line),
             // `global x` reads nothing.
             Node::Declare(inner) => {
                 if structured(inner) {
@@ -298,12 +300,34 @@ impl<S: Sink> Writer<'_, S> {
         let mut names = Vec::new();
         params.iter().for_each(|param| declared(param, &mut names));
         self.0.open_in(name, owner, names, span.0);
+        params.iter().for_each(|param| self.default(param));
         self.statement(body);
         self.0.close(span.1);
     }
 
+    /// What a parameter holds when nothing is passed.
+    fn default(&mut self, param: &Expr) {
+        match &param.node {
+            Node::Macro(_, args) | Node::Tuple(args) => args.iter().for_each(|arg| self.default(arg)),
+            Node::Assign(param, value, _) => {
+                let value = self.merge(value);
+                if value != "0" {
+                    let mut names = Vec::new();
+                    declared(param, &mut names);
+                    self.bind(&names, &value, param.line, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn called(&mut self, callee: &Expr, input: Option<String>, args: &[Expr], atoms: &mut Vec<String>) {
         let callee = callee.bare();
+        if let ([Expr { node: Node::Text(file), .. }], Some("include")) = (args, callee.path().as_deref()) {
+            let (module, alias) = (file.clone(), file.clone());
+            let import = Import { line: callee.line, module, alias, kind: IMPORT_STAR, ..Import::default() };
+            return self.0.facts().imports.push(import);
+        }
         let (path, receiver, line) = match &callee.node {
             Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
             Node::Member(base, field, line) => match callee.path() {
@@ -338,6 +362,23 @@ impl<S: Sink> Writer<'_, S> {
             });
         }
         out
+    }
+
+    fn import(&mut self, paths: &[Path], line: u32) {
+        let from = paths.first().filter(|path| path.from);
+        for path in &paths[usize::from(from.is_some())..] {
+            let module = match from {
+                Some(from) if from.module.ends_with('.') => format!("{}{}", from.module, path.module),
+                Some(from) => format!("{}.{}", from.module, path.module),
+                None => path.module.clone(),
+            };
+            let alias = match (&path.alias, from) {
+                (Some(alias), _) => alias.clone(),
+                (None, Some(_)) => path.module.clone(),
+                (None, None) => module.rsplit('.').next().unwrap_or_default().to_string(),
+            };
+            self.0.facts().imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
+        }
     }
 
     fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {
