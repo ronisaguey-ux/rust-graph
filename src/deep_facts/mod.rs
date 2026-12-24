@@ -56,7 +56,6 @@ mod julia;
 mod kotlin;
 mod lua;
 mod matlab;
-#[path = "nim_walk.rs"]
 mod nim;
 mod objc;
 mod ocaml;
