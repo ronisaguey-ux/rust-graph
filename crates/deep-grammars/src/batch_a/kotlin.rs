@@ -1438,6 +1438,95 @@ mod tests {
         assert!(!fixtures::clean(&KOTLIN, "fun f( { }\n"));
     }
 
+    /// How many statements the lines are: a break ends one only where the line
+    /// is complete and the next one cannot go on from it.
+    #[test]
+    fn a_line_break_ends_a_complete_statement_only() {
+        let rows = [
+            ("a\n-b", 2),
+            ("a {}\n-b {}", 2),
+            ("a\n!b", 2),
+            ("a\n++b", 2),
+            ("a\n// why\n.b()", 1),
+            ("a\n/* why */ ?: b", 1),
+            ("a\nas B", 1),
+            ("a\n&& b", 1),
+            ("a or\nb", 1),
+            ("a!!\nb", 2),
+            ("Number::class\nb", 2),
+            ("a to b\nc", 2),
+        ];
+        for (body, statements) in rows {
+            let source = format!("fun f() {{\n{body}\n}}\n");
+            assert!(fixtures::clean(&KOTLIN, &source), "{source:?}");
+            // The last statement ends with its block, the function with a break.
+            let ends = fixtures::tokens(&KOTLIN, &source).iter().filter(|kind| **kind == "line_end").count();
+            assert_eq!(ends, statements, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn declarations_parse_in_every_form() {
+        let rows = [
+            "class A {\n    constructor(a: Int) :\n        this(a, 1)\n}\n",
+            "class A internal constructor\n(val out: Int)\n",
+            "class V {\n    companion {\n        fun of(x: Int) = V(x)\n    }\n}\n",
+            "companion fun V.mark() = 1\n",
+            "class C {\n    val items: List<R>\n        field = ArrayList()\n}\n",
+            "class C {\n    val e: Env\n        get() = key?.let { it as Env } ?: other\n}\n",
+            "fun <T, E> get(point: E): List<T>\n    where T : Any, E : P<T> = f()\n",
+            "fun send(out: Writer, suspend: Int) = 1\n",
+            "typealias H = suspend context(A, B)\n    Route.() -> Unit\n",
+            "val f: @Composable () -> Unit = {}\n",
+            "val l = object : Logger by Factory.get(\"x\") {}\n",
+            "context(log: Logger) fun f() = 1\n",
+            "#!/usr/bin/env kotlin\nval a = 1\n",
+        ];
+        for source in rows {
+            assert!(fixtures::clean(&KOTLIN, source), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn statements_and_expressions_parse_in_every_form() {
+        let rows = [
+            "for (n in names)\n    use(n)",
+            "while (more())\n    ++count",
+            "while (more());",
+            "for ((a, b: Int) in pairs) use(a)",
+            "@Suppress(\"X\")\nfor (n in names) use(n)",
+            "(val name, val size = length) = file",
+            "val [a, b] = pair",
+            "val x = look(n) ?: continue",
+            "val y = f(x) ?: break",
+            "if (a) b\n;else c",
+            "if (c !is Base) wrap(c)\nelse (this as F<T, Any?>).invoke(c)",
+            "when (@A val x = f()) {\n    is A if x.ok -> 1\n    B, C,\n        -> 2\n    else -> 3\n}",
+            "try {} catch (@A e: E) {} finally {}",
+            "flow.catch { }",
+            "super<Base>.run()",
+            "dsl.(extension.block)()",
+            "check(List<*>::size, Any?::toString, Array<Any?>::class)",
+            "run(suspend { 1 })",
+        ];
+        for body in rows {
+            let source = format!("fun f() {{\n{body}\n}}\n");
+            assert!(fixtures::clean(&KOTLIN, &source), "{source:?}");
+        }
+    }
+
+    /// `$$"…"`: two dollars start a template and one is text. A raw string has
+    /// no escapes, and may end in quotes of its own.
+    #[test]
+    fn a_string_says_what_starts_a_template_in_it() {
+        let count = |source: &str, kind: &str| fixtures::tokens(&KOTLIN, source).iter().filter(|name| **name == kind).count();
+        assert_eq!(count("$$\"\"\"{\"$ref\": $$name}\"\"\"\n", "template_name"), 1);
+        assert_eq!(count("$$\"$${a.b} ${c}\"\n", "template_open"), 1);
+        assert_eq!(count("\"$5 and $a\"\n", "template_name"), 1);
+        assert!(fixtures::clean(&KOTLIN, "val a = \"\"\"C:\\dir\\\"\"\"\nval b = 1\n"));
+        assert!(fixtures::clean(&KOTLIN, "val a = \"\"\"src=\"x\"\"\"\"\nval b = 1\n"));
+    }
+
     /// The bytes of each template field, as the tokens the string mode split
     /// them into. A field that is code again is `template_open`, the expression
     /// tokens, then `template_close`.
