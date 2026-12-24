@@ -50,6 +50,7 @@ mod erlang;
 mod fortran;
 mod fsharp;
 mod groovy;
+#[path = "haskell_walk.rs"]
 mod haskell;
 mod javascript;
 mod julia;
@@ -886,6 +887,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_erlang();
     } else if lang == Lang::D {
         walker.run_d();
+    } else if lang == Lang::Haskell {
+        walker.run_haskell();
     } else {
         walker.run();
     }
@@ -908,9 +911,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Perl {
         walker.augment_perl_r36();
-    }
-    if lang == Lang::Haskell {
-        walker.augment_haskell_r36();
     }
     if lang == Lang::Cpp {
         walker.augment_cpp_r37();
@@ -1052,10 +1052,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Matlab {
         walker.augment_matlab();
-    }
-    if lang == Lang::Haskell {
-        walker.augment_haskell();
-        if lang == Lang::Haskell { walker.augment_haskell_r45(); }
     }
     if lang == Lang::ObjC {
         walker.augment_objc_full();
