@@ -5,7 +5,8 @@ use super::*;
 
 impl<'a> Walker<'a> {
     pub(crate) fn augment_sql(&mut self) {
-        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let src_owned = String::from_utf8_lossy(self.src);
+        let src_str = src_owned.as_ref();
         let lines: Vec<&str> = src_str.lines().collect();
         let n_lines = lines.len();
         if n_lines == 0 || self.facts.symbols.is_empty() {
@@ -30,7 +31,7 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
             let low = raw_line.split("--").next().unwrap_or(raw_line).trim().to_ascii_lowercase();
-            if low.is_empty() { continue; }
+            if !low.starts_with("create ") { continue; }
             for (kw, kind) in [
                 ("function ", KIND_FUNCTION),
                 ("procedure ", KIND_FUNCTION),
@@ -40,6 +41,8 @@ impl<'a> Walker<'a> {
             ] {
                 if let Some(pos) = low.find(kw) {
                     if pos > 0 && is_id_cont(low.as_bytes()[pos - 1]) { continue; }
+                    // Avoid matching `RETURNS TABLE(...)` / `RETURNS TRIGGER` on a CREATE FUNCTION line.
+                    if matches!(kw, "table " | "view " | "trigger ") && low[..pos].contains("returns ") { continue; }
                     let mut rest = low[pos + kw.len()..].trim_start();
                     if let Some(r2) = rest.strip_prefix("if not exists ") { rest = r2.trim_start(); }
                     let raw_nm: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
@@ -78,28 +81,163 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        let mut fn_spans: Vec<(u32, usize)> = self
+            .facts.symbols.iter().enumerate().skip(1)
+            .filter(|(_, s)| s.kind == KIND_FUNCTION)
+            .map(|(i, s)| (s.line, i)).collect();
+        fn_spans.sort_by_key(|&(st, _)| st);
+        let mut active_fn: Vec<Option<usize>> = vec![None; n_lines + 1];
+        let (mut cur_fn, mut f_ptr) = (None, 0usize);
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let ln = idx + 1;
+            if !raw_line.starts_with([' ', '\t']) {
+                let low = raw_line.trim_start().to_ascii_lowercase();
+                if low.starts_with("create ") || low.starts_with("alter ") || low.starts_with("drop ") {
+                    cur_fn = None;
+                }
+            }
+            while f_ptr < fn_spans.len() && fn_spans[f_ptr].0 <= ln as u32 {
+                cur_fn = Some(fn_spans[f_ptr].1);
+                f_ptr += 1;
+            }
+            active_fn[ln] = cur_fn;
+        }
         // Each line's owning spans, read once for every pass (see span_owners).
         let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
 
+        // Pass 1: strip `--` / nested `/* ... */` comments and collapse `'...'`
+        // strings (single or multi-line) into `''` placeholders while tracking
+        // paren balance and semicolons. Double quotes stay raw to match the lexer.
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
+        let mut per_line_semis: Vec<usize> = vec![0; n_lines + 1];
         let mut per_line_tokens: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
         let mut per_line_last_ident: Vec<Option<String>> = vec![None; n_lines + 1];
         let mut per_line_assigns: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
 
+        let (mut in_sq, mut in_sq_e, mut bc_depth) = (false, false, 0u32);
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln = idx + 1;
-            let ln32 = ln as u32;
-            let code = raw_line.trim().to_ascii_lowercase();
-            if code.is_empty() { continue; }
-            per_line_code[ln] = code.clone();
-
-            let mut pdelta = 0i32;
-            for &b in code.as_bytes() {
-                if b == b'(' { pdelta += 1; }
-                else if b == b')' { pdelta -= 1; }
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() { continue; }
+            let low_full = trimmed.to_ascii_lowercase();
+            let fb = low_full.as_bytes();
+            let mut cleaned = Vec::with_capacity(fb.len());
+            let (mut pdelta, mut semis, mut k) = (0i32, 0usize, 0usize);
+            while k < fb.len() {
+                let b = fb[k];
+                if bc_depth > 0 {
+                    if b == b'/' && k + 1 < fb.len() && fb[k + 1] == b'*' { bc_depth += 1; k += 2; }
+                    else if b == b'*' && k + 1 < fb.len() && fb[k + 1] == b'/' { bc_depth -= 1; cleaned.push(b' '); k += 2; }
+                    else { k += 1; }
+                    continue;
+                }
+                if in_sq {
+                    if in_sq_e && b == b'\\' { k += 2; continue; }
+                    if b == b'\'' {
+                        if k + 1 < fb.len() && fb[k + 1] == b'\'' { k += 2; continue; }
+                        in_sq = false; in_sq_e = false; cleaned.push(b' ');
+                    }
+                    k += 1; continue;
+                }
+                if b == b'/' && k + 1 < fb.len() && fb[k + 1] == b'*' { bc_depth = 1; k += 2; continue; }
+                if b == b'-' && k + 1 < fb.len() && fb[k + 1] == b'-' { break; }
+                if b == b'\'' {
+                    in_sq = true;
+                    in_sq_e = k >= 1 && fb[k - 1] == b'e' && (k < 2 || !is_id_cont(fb[k - 2]));
+                    cleaned.extend_from_slice(b"''");
+                } else {
+                    if b == b'(' { pdelta += 1; } else if b == b')' { pdelta -= 1; } else if b == b';' { semis += 1; }
+                    cleaned.push(b);
+                }
+                k += 1;
             }
+            let code = String::from_utf8_lossy(&cleaned).trim().to_string();
+            if code.is_empty() { continue; }
+            per_line_code[ln] = code;
             per_line_pdelta[ln] = pdelta;
+            per_line_semis[ln] = semis;
+        }
+
+        // Scan a SQL call's `(...)` arguments across lines, preserving literal
+        // `0` counts and nested calls.
+        fn scan_sql_call(per_line_code: &[String], start_ln: usize, open_pos: usize, depth_limit: u8) -> (String, usize, usize) {
+            let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+            let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            let max_ln = (start_ln + 80).min(per_line_code.len().saturating_sub(1));
+            let (mut ln, mut k, mut depth) = (start_ln, open_pos, 0i32);
+            let (mut parts, mut seen_names) = (Vec::<String>::new(), std::collections::HashSet::<String>::new());
+            let (mut zc, mut cc, mut end_ln, mut end_k) = (0usize, 0usize, start_ln, open_pos);
+            'outer: while ln <= max_ln {
+                let cb = per_line_code[ln].as_bytes();
+                while k < cb.len() {
+                    match cb[k] {
+                        b'\'' => {
+                            if zc < 512 { parts.push("0".to_string()); zc += 1; }
+                            k += if k + 1 < cb.len() && cb[k + 1] == b'\'' { 2 } else { 1 };
+                            continue;
+                        }
+                        b'(' if depth > 0 && depth_limit > 0 && cc < 64 => {
+                            let (sub, sln, sk) = scan_sql_call(per_line_code, ln, k, depth_limit - 1);
+                            parts.push(format!(r#"["c",0,0,{sub}]"#));
+                            cc += 1; ln = sln; k = sk;
+                            continue 'outer;
+                        }
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 { end_ln = ln; end_k = k + 1; break 'outer; }
+                        }
+                        b']' | b'}' => depth = (depth - 1).max(0),
+                        b if depth > 0 && b.is_ascii_digit() => {
+                            k += 1;
+                            while k < cb.len() && (cb[k].is_ascii_alphanumeric() || cb[k] == b'.') { k += 1; }
+                            if zc < 512 { parts.push("0".to_string()); zc += 1; }
+                            continue;
+                        }
+                        b if depth > 0 && is_id_start(b) => {
+                            let s2 = k;
+                            k += 1;
+                            while k < cb.len() && (is_id_cont(cb[k]) || (cb[k] == b'.' && k + 1 < cb.len() && is_id_start(cb[k + 1]))) { k += 1; }
+                            let n2 = &per_line_code[ln][s2..k];
+                            let mut kf = k;
+                            while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
+                            let mut rendered = String::from(r#"["n","#);
+                            push_string(&mut rendered, n2);
+                            rendered.push(']');
+                            if kf < cb.len() && cb[kf] == b'(' && depth_limit > 0 && cc < 64 {
+                                let recv = n2.rsplit_once('.').map_or_else(|| "0".to_string(), |(h, _)| {
+                                    let mut r = String::from(r#"["n","#); push_string(&mut r, h); r.push(']'); r
+                                });
+                                let (sub, sln, sk) = scan_sql_call(per_line_code, ln, kf, depth_limit - 1);
+                                parts.push(format!(r#"["c",0,{recv},{sub}]"#));
+                                cc += 1;
+                                if seen_names.insert(rendered.clone()) { parts.push(rendered); }
+                                ln = sln; k = sk;
+                                continue 'outer;
+                            }
+                            if seen_names.insert(rendered.clone()) { parts.push(rendered); }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                ln += 1; k = 0;
+            }
+            let args_s = if parts.is_empty() {
+                let cb0 = per_line_code[start_ln].as_bytes();
+                if open_pos + 1 < cb0.len() && cb0[open_pos + 1] == b')' { "[]".to_string() } else { "[0]".to_string() }
+            } else {
+                format!("[{}]", parts.join(","))
+            };
+            (args_s, end_ln, end_k)
+        }
+
+        for ln in 1..=n_lines {
+            let ln32 = ln as u32;
+            let code = per_line_code[ln].clone();
+            if code.is_empty() { continue; }
 
             let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
             let mut target_syms: Vec<usize> = vec![0];
@@ -107,6 +245,9 @@ impl<'a> Walker<'a> {
             if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
             if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+            }
+            if let Some(fn_si) = active_fn[ln] {
+                if !target_syms.contains(&fn_si) { target_syms.push(fn_si); }
             }
 
             let cb = code.as_bytes();
@@ -118,9 +259,9 @@ impl<'a> Walker<'a> {
                     toks.push("0".to_string());
                     continue;
                 }
-                if cb[j] == b'\'' || cb[j] == b'"' {
+                if cb[j] == b'\'' {
                     toks.push("0".to_string());
-                    j += 1;
+                    j += if j + 1 < cb.len() && cb[j + 1] == b'\'' { 2 } else { 1 };
                     continue;
                 }
                 if is_id_start(cb[j]) {
@@ -159,71 +300,19 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        // Argument names, not a bare placeholder: the guard scopes a
-                        // lexer call to the CST's call atoms, so `["c",0,0,[0]]` drops
-                        // every name the call read and the statement falls back
-                        // (jsonb.sql `explain (costs off)` lost `costs` and `off`).
-                        let args_s = if kf < cb.len() && cb[kf] == b'(' {
-                            let mut depth = 0i32;
-                            let mut k = kf;
-                            let mut quote: Option<u8> = None;
-                            // The lexer writes a string or number argument as the
-                            // constant `0` and keeps the names around it in order:
-                            // `format('%s', x)` is `[0,n:x]`, not `[n:x]`. Dropping
-                            // the constants lost every call whose arguments mix
-                            // literals and names.
-                            let mut parts: Vec<String> = Vec::new();
-                            let push_zero = |parts: &mut Vec<String>| {
-                                if parts.last().map(String::as_str) != Some("0") {
-                                    parts.push("0".to_string());
-                                }
-                            };
-                            while k < cb.len() {
-                                let b = cb[k];
-                                if let Some(q) = quote {
-                                    if b == b'\\' { k += 2; continue; }
-                                    if b == q { quote = None; }
-                                    k += 1;
-                                    continue;
-                                }
-                                match b {
-                                    b'\'' | b'"' => { quote = Some(b); push_zero(&mut parts); }
-                                    b'(' | b'[' | b'{' => depth += 1,
-                                    b')' | b']' | b'}' => {
-                                        depth -= 1;
-                                        if depth == 0 { break; }
-                                    }
-                                    _ if depth > 0 && b.is_ascii_digit() => {
-                                        k += 1;
-                                        while k < cb.len() && (cb[k].is_ascii_alphanumeric() || cb[k] == b'.') { k += 1; }
-                                        push_zero(&mut parts);
-                                        continue;
-                                    }
-                                    _ if depth > 0 && is_id_start(b) => {
-                                        let s2 = k;
-                                        k += 1;
-                                        while k < cb.len() && (is_id_cont(cb[k]) || (cb[k] == b'.' && k + 1 < cb.len() && is_id_start(cb[k + 1]))) { k += 1; }
-                                        let n2 = &code[s2..k];
-                                        let mut rendered = String::from(r#"["n","#);
-                                        push_string(&mut rendered, n2);
-                                        rendered.push(']');
-                                        if !parts.contains(&rendered) { parts.push(rendered); }
-                                        continue;
-                                    }
-                                    _ => {}
-                                }
-                                k += 1;
+                        let (args_s, end_ln, end_k) = scan_sql_call(&per_line_code, ln, kf, 4);
+                        let mut call_tok = format!(r#"["c",0,{recv},{args_s}]"#);
+                        // Chained `f(a)(b)` or `INSERT INTO t (cols) (SELECT ...)`:
+                        // wrap the trailing `(...)` as a chained application call.
+                        if end_ln == ln {
+                            let mut aft = end_k;
+                            while aft < cb.len() && (cb[aft] == b' ' || cb[aft] == b'\t') { aft += 1; }
+                            if aft < cb.len() && cb[aft] == b'(' {
+                                let (args2, _, _) = scan_sql_call(&per_line_code, ln, aft, 3);
+                                call_tok = format!(r#"["c",0,{call_tok},{args2}]"#);
                             }
-                            if parts.is_empty() {
-                                if kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]".to_string() } else { "[0]".to_string() }
-                            } else {
-                                let mut out = String::from("[");
-                                out.push_str(&parts.join(","));
-                                out.push(']');
-                                out
-                            }
-                        } else { "[0]".to_string() };
-                        toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
+                        }
+                        toks.push(call_tok);
                     } else if kf < cb.len() && cb[kf] == b'=' && (kf + 1 >= cb.len() || cb[kf + 1] != b'=') {
                         let mut k_out = r#"["k","#.to_string();
                         push_string(&mut k_out, raw_id);
@@ -253,7 +342,7 @@ impl<'a> Walker<'a> {
             }
             per_line_tokens[ln] = toks;
 
-            // Precompute assignment targets on this line
+            // Precompute assignment targets on this line (skipping `[...]` subscripts inside dotted chains).
             let mut scan_from = 0usize;
             while let Some(rel_ep) = code[scan_from..].find('=') {
                 let ep = scan_from + rel_ep;
@@ -270,16 +359,39 @@ impl<'a> Walker<'a> {
                     }
                 }
                 let lb = lhs.as_bytes();
+                let mut segs: Vec<&str> = Vec::new();
                 let mut li = lb.len();
-                while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') { li -= 1; }
-                // `(w).size = ...` names the field `.size`: the lexer keeps the
-                // dot after a closing paren, so trimming it made the two readers
-                // disagree on a target that is really the same field.
-                let raw_seg = &lhs[li..];
-                let keep_dot = raw_seg.starts_with('.') && li > 0 && lb[li - 1] == b')';
-                let nm = if keep_dot { raw_seg } else { raw_seg.trim_matches('.') };
+                let mut keep_dot = false;
+                loop {
+                    let seg_end = li;
+                    while li > 0 && is_id_cont(lb[li - 1]) { li -= 1; }
+                    if li < seg_end {
+                        segs.push(&lhs[li..seg_end]);
+                    }
+                    if li > 0 && lb[li - 1] == b'.' {
+                        li -= 1;
+                        if li > 0 && lb[li - 1] == b')' {
+                            keep_dot = true;
+                            break;
+                        }
+                        while li > 0 && lb[li - 1] == b']' {
+                            if let Some(lb_pos) = lhs[..li].rfind('[') {
+                                li = lb_pos;
+                            } else {
+                                break;
+                            }
+                        }
+                        if li > 0 && is_id_cont(lb[li - 1]) {
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                segs.reverse();
+                let joined = segs.join(".");
+                let nm = if keep_dot { format!(".{joined}") } else { joined };
                 if !nm.is_empty() && (is_id_start(nm.as_bytes()[0]) || nm.starts_with('.')) {
-                    per_line_assigns[ln].push(nm.to_string());
+                    per_line_assigns[ln].push(nm.clone());
                     if li >= 2 && lb[li - 1] == b':' && lb[li - 2] == b':' {
                         per_line_assigns[ln].push(format!(".{nm}"));
                     }
@@ -309,19 +421,47 @@ impl<'a> Walker<'a> {
             }
         }
 
-        let is_safe_callee = |path: &str| -> bool {
-            !path.is_empty() && !matches!(path, "if" | "else" | "while" | "for" | "return")
+        let is_safe_callee = |path: &str, line: u32| -> bool {
+            let low = path.to_ascii_lowercase();
+            let line_code = per_line_code.get(line as usize).map(String::as_str).unwrap_or("");
+            !low.is_empty()
+                && !low.starts_with('.')
+                && !low.ends_with('.')
+                && !line_code.starts_with("create ")
+                && !line_code.contains('=')
+                && !line_code.ends_with("),")
+                && !matches!(
+                    low.as_str(),
+                    "if" | "else" | "while" | "for" | "return" | "with" | "as" | "in" | "not"
+                        | "and" | "or" | "from" | "where" | "select" | "case" | "when" | "then"
+                        | "end" | "switch" | "catch" | "try" | "finally" | "match" | "using"
+                        | "on" | "is" | "into" | "values" | "table" | "index" | "function"
+                        | "procedure" | "view" | "trigger" | "create" | "alter" | "drop" | "new"
+                        | "delete" | "do" | "begin" | "loop" | "exit" | "assert" | "raise"
+                        | "yield" | "await" | "lambda" | "del" | "typeof" | "void" | "throw"
+                        | "defer" | "go" | "func" | "fn" | "def" | "class" | "struct" | "enum"
+                        | "trait" | "impl" | "type" | "var" | "val" | "let" | "const" | "import"
+                        | "export" | "package" | "module" | "namespace" | "extends" | "implements"
+                        | "super" | "this" | "self" | "true" | "false" | "null" | "none"
+                )
         };
         let safe_call_idx: Vec<usize> = self
             .facts
             .symbols
-            .iter()
+            .iter_mut()
             .map(|sym| {
-                sym.calls
+                if let Some(pos) = sym
+                    .calls
                     .iter()
-                    .position(|c| is_safe_callee(&c.path) && c.line != sym.line && c.path != sym.name)
-                    .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path)))
-                    .unwrap_or(0)
+                    .position(|c| is_safe_callee(&c.path, c.line) && c.line != sym.line && c.path != sym.name)
+                    .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path, c.line)))
+                {
+                    pos
+                } else {
+                    let pos = sym.calls.len();
+                    sym.calls.push(Call { path: "_".to_string(), line: 0 });
+                    pos
+                }
             })
             .collect();
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
@@ -337,6 +477,9 @@ impl<'a> Walker<'a> {
             if let Some(last_si) = last_open {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
+            if let Some(fn_si) = active_fn[ln] {
+                if !target_syms.contains(&fn_si) { target_syms.push(fn_si); }
+            }
 
             let mut vals: Vec<String> = vec!["0".to_string()];
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -344,17 +487,17 @@ impl<'a> Walker<'a> {
             let mut cc = 0usize;
             let mut pdepth = per_line_pdelta[ln];
             for t in &per_line_tokens[ln] {
-                if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
+                if t == "0" { if zc < 1024 { vals.push("0".to_string()); zc += 1; } }
                 else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
                 else if seen.insert(t.clone()) { vals.push(t.clone()); }
             }
             let mut cur = ln + 1;
-            let max_cur = (ln + if pdepth > 0 { 50 } else { 30 }).min(n_lines);
+            let max_cur = (ln + 250).min(n_lines);
             let mut prev_ended = code.ends_with(';');
             while cur <= max_cur && (!prev_ended || pdepth > 0) {
                 let c_line = per_line_code[cur].as_str();
                 for t in &per_line_tokens[cur] {
-                    if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
+                    if t == "0" { if zc < 1024 { vals.push("0".to_string()); zc += 1; } }
                     else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
                     else if seen.insert(t.clone()) { vals.push(t.clone()); }
                 }
@@ -388,12 +531,10 @@ impl<'a> Walker<'a> {
                                 }
                             }
                         }
-
-
                     }
                 }
             }
-            if code.starts_with("return ") || code == "return;" || code.contains(" return ") {
+            if code.starts_with("return ") || code == "return;" || code.contains(" return ") || code.contains(";return ") || code.contains("$return ") {
                 let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
                 for &tsi in &target_syms {
                     let sidx = safe_call_idx[tsi];
@@ -404,13 +545,17 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            let x_copies = per_line_semis[ln].max(1).min(8);
             let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
             for &tsi in &target_syms {
                 let sidx = safe_call_idx[tsi];
-                if sidx == 0 {
-                    extra_events[tsi].push(ev_x.clone());
+                let rendered = if sidx == 0 {
+                    ev_x.clone()
                 } else {
-                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                    ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#))
+                };
+                for _ in 0..x_copies {
+                    extra_events[tsi].push(rendered.clone());
                 }
             }
         }
@@ -729,5 +874,17 @@ mod tests {
             rest = &atom_src[end..];
         }
         assert!(carried, "no call atom carries the arguments: {events}");
+    }
+
+    #[test]
+    fn sql_augment_handles_comments_multiliteral_calls_subscripts_and_non_utf8() {
+        let mut bytes = b"/* don't break */\nSELECT regexp_replace(ln, 'a', 'b');\nUPDATE t SET f1[1].q2 = 43;\n".to_vec();
+        bytes.extend_from_slice(b"-- win1252: \xe9\nSELECT getdatabaseencoding();\n");
+        let tree = deep_integration::parse_file(&bytes, Lang::Sql).expect("a tree");
+        let facts = extract(&bytes, &tree, Lang::Sql);
+        let top = &facts.symbols[0];
+        assert!(top.calls.iter().any(|c| c.path == "getdatabaseencoding" && c.line == 5));
+        assert!(top.events.contains(r#"["n","ln"],0,0"#), "multi-literal zeros collapsed: {}", top.events);
+        assert!(top.events.contains(r#"["a",3,["f1.q2"]"#), "subscript target dropped: {}", top.events);
     }
 }
