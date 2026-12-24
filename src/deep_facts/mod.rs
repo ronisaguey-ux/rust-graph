@@ -1120,7 +1120,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Julia {
         walker.augment_julia();
-        walker.augment_julia_r48();
     }
     if lang == Lang::Elm {
         walker.augment_elm();
