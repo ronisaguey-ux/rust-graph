@@ -11,6 +11,8 @@ use crate::lexer::{Kind, Lexer, Token};
 
 #[path = "parser/fortran.rs"]
 pub(crate) mod fortran;
+#[path = "parser/julia.rs"]
+mod julia;
 #[path = "parser/julia_record.rs"]
 pub(crate) mod julia_record;
 #[path = "parser/julia_tree.rs"]
