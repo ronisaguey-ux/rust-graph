@@ -493,6 +493,7 @@ pub const LANGUAGES: &[Language] = &[
         extensions: &["sql", "ddl"],
         blocks: Blocks::Column,
         line_comments: &["--"],
+        nested_comments: true,
         quotes: b"'",
         case_insensitive: true,
         semicolons: false,

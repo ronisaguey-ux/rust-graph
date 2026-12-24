@@ -1142,6 +1142,38 @@ impl<'a> Lexer<'a> {
                 self.pos += close.len();
             }
             Vec::new()
+        } else if self.lang.tag == "SQL" && quote == b'\'' {
+            // SQL single-quoted strings span lines and escape quotes by
+            // doubling (`''`); backslashes are literal except inside PostgreSQL
+            // `E'...'` / `e'...'` escape strings.
+            let is_escape_str = start >= 1
+                && matches!(self.src[start - 1], b'e' | b'E')
+                && (start < 2 || !(self.src[start - 2].is_ascii_alphanumeric() || self.src[start - 2] == b'_'));
+            while self.pos < self.src.len() {
+                match self.src[self.pos] {
+                    b'\\' if is_escape_str => {
+                        self.pos += 1;
+                        if self.pos < self.src.len() {
+                            if self.src[self.pos] == b'\n' {
+                                self.newline();
+                            } else {
+                                self.pos += 1;
+                            }
+                        }
+                    }
+                    b'\'' => {
+                        if self.src.get(self.pos + 1) == Some(&b'\'') {
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                    b'\n' => self.newline(),
+                    _ => self.pos += 1,
+                }
+            }
+            Vec::new()
         } else if self.lang.tag == "GO" && quote == b'`' {
             while self.pos < self.src.len() && self.src[self.pos] != b'`' {
                 if self.src[self.pos] == b'\n' {
@@ -2030,5 +2062,11 @@ mod tests {
             }
         }
         assert_eq!(interp_spans, ["host", "uri"]);
+    }
+
+    #[test]
+    fn sql_single_quoted_strings_span_lines_and_double_quotes() {
+        let src_text = "SELECT /* outer /* don't */ still */ f('line1 ''still''\nline2 fake_call(x)'), 'slash\\', E'esc\\'more', after_ok;\n";
+        assert_eq!(words("sql", src_text), ["SELECT", "f", "E", "after_ok"]);
     }
 }
