@@ -158,17 +158,86 @@ rust_graph_deep::grammar! { CRYSTAL {
 
     program: _line*,
     _line: NEWLINE | ";" | "then" | macro_tag | annotation_use | _statement,
-    _statement: expression_statement,
+    _statement: &_definition_word _definition | expression_statement,
+    _definition_word:
+        "require"
+        | "module"
+        | "class"
+        | "struct"
+        | "union"
+        | "enum"
+        | "lib"
+        | "annotation"
+        | "alias"
+        | "type"
+        | "def"
+        | "macro"
+        | "fun"
+        | DECLARE_DEF
+        | DECLARE_FUN
+        | VISIBILITY,
     expression_statement: _expression,
+
+    _definition:
+        require_statement
+        | module_definition
+        | class_definition
+        | struct_definition
+        | union_definition
+        | enum_definition
+        | lib_definition
+        | annotation_definition
+        | alias_declaration
+        | type_declaration
+        | method_definition
+        | method_declaration
+        | macro_definition
+        | fun_definition
+        | fun_declaration
+        | visible_definition,
+
+    require_statement: "require" _expression,
+    module_definition: "module" _expression _line* "end",
+    class_definition: "class" _expression _line* "end",
+    struct_definition: "struct" _expression _line* "end",
+    union_definition: "union" _expression _line* "end",
+    enum_definition: "enum" _expression _line* "end",
+    lib_definition: "lib" _expression _line* "end",
+    annotation_definition: "annotation" _expression _line* "end",
+    alias_declaration: "alias" _expression,
+    type_declaration: "type" _expression,
+
+    method_definition: "def" _signature _body "end",
+    method_declaration: DECLARE_DEF _signature,
+    macro_definition: "macro" _signature _body "end",
+    fun_definition: "fun" _signature _body "end",
+    fun_declaration: DECLARE_FUN _expression,
+    visible_definition: VISIBILITY _expression,
+    _signature: _expression@argument [bounds],
+    bounds: "forall" _expression@argument ((BARE_COMMA | ",") _expression@argument)*,
 
     _body: _line* rescue_clause* [else_clause] [ensure_clause],
     rescue_clause: "rescue" _line*,
     ensure_clause: "ensure" _line*,
     else_clause: "else" _line*,
 
+    if_statement: "if" _expression _line* elsif_clause* [else_clause] "end",
+    unless_statement: "unless" _expression _line* [else_clause] "end",
+    elsif_clause: "elsif" _expression _line*,
+    while_statement: "while" _expression _line* "end",
+    until_statement: "until" _expression _line* "end",
+    case_statement: "case" [_expression] _line* when_clause* [else_clause] "end",
+    select_statement: "select" _line* when_clause* [else_clause] "end",
+    when_clause: ("when" | "in") _expression _line*,
+    begin_statement: "begin" _body "end",
     do_block: "do" [block_parameters] _body "end",
     brace_block: BLOCK_OPEN [block_parameters] _line* BLOCK_CLOSE,
     block_parameters: PARAMS_OPEN _items PARAMS_CLOSE,
+
+    return_statement: "return" [_expression@sequence],
+    break_statement: "break" [_expression@sequence],
+    next_statement: "next" [_expression@sequence],
+    with_expression: "with" _expression@argument "yield" [_expression@sequence],
 
     _expression: precedence _primary {
         postfix modifier_clause => modified,
@@ -204,6 +273,7 @@ rust_graph_deep::grammar! { CRYSTAL {
         postfix interpolated_string => joined,
         postfix tuple => typed_literal,
         postfix glued_expression => joined,
+        postfix inner_tag => tagged,
     },
 
     modifier_clause: MODIFIER _value,
@@ -223,6 +293,8 @@ rust_graph_deep::grammar! { CRYSTAL {
     annotation_use: NOTE_OPEN _items NOTE_CLOSE,
     _items: (_expression | "," | NEWLINE | ";" | macro_tag | annotation_use)*,
 
+    proc_literal: PROC [parenthesized_expression] [":" _expression@value] (proc_body | do_block),
+    proc_body: BODY_OPEN _line* BODY_CLOSE,
     implicit_call: IMPLICIT _field,
     global_name: GLOBAL _field,
 
@@ -234,6 +306,11 @@ rust_graph_deep::grammar! { CRYSTAL {
     written_name: (STEM | macro_expression) (glued_expression | TAIL)*,
     macro_tag: "{%" _tag "%}",
     _tag: (CONTROL | "in" | _expression | "," | NEWLINE | ";")*,
+    macro_choice: choice_tag (_line | "," | BARE_COMMA)* chosen_tag,
+    choice_tag: CHOICE_OPEN _tag CHOICE_CLOSE,
+    chosen_tag: CHOSEN_OPEN _tag CHOSEN_CLOSE,
+    inner_tag: INNER_OPEN _tag INNER_CLOSE,
+    tagged_value: inner_tag _primary,
 
     _primary:
         IDENT
@@ -246,11 +323,26 @@ rust_graph_deep::grammar! { CRYSTAL {
         | REGEX
         | interpolated_string
         | written_name
+        | macro_choice
+        | tagged_value
         | implicit_call
         | global_name
         | parenthesized_expression
         | array
-        | tuple,
+        | tuple
+        | proc_literal
+        | if_statement
+        | unless_statement
+        | while_statement
+        | until_statement
+        | case_statement
+        | select_statement
+        | begin_statement
+        | return_statement
+        | break_statement
+        | next_statement
+        | with_expression
+        | _definition,
 } }
 
 thread_local! {
