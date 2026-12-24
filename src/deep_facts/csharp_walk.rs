@@ -298,4 +298,337 @@ impl<'a> Walker<'a> {
             self.csharp_header_event(id);
         }
     }
+
+    /// `store = new Data.Store<Row>(path)` binds the class it makes.
+    fn csharp_bind(&mut self, target: String, value: u32) {
+        let mut value = value;
+        while !self.csharp_is_call(value) {
+            let Some(&first) = self.csharp_operands(value).first() else { return };
+            value = first;
+        }
+        if self.kind(value) != "object_creation" {
+            return;
+        }
+        let path = self.csharp_operands(value).first().map(|&made| self.path_of(made)).unwrap_or_default();
+        let class = path.rsplit('.').next().unwrap_or("");
+        if class.starts_with(|ch: char| ch.is_uppercase()) {
+            self.facts.vars.push((target, class.to_string()));
+        }
+    }
+
+    /// Append a C# declaration's attribute list to its header event. Only the
+    /// first section is written; every later one is record-only, because that
+    /// is where the one-pass reader puts it.
+    fn csharp_attributes(&mut self, id: u32, attributed: &mut bool, parts: &mut Vec<String>) {
+        if matches!(self.kind(id), "attribute_section" | "attribute_list") {
+            let value = self.csharp_attribute_section(id, *attributed);
+            *attributed = true;
+            if !value.is_empty() {
+                parts.push(value);
+            }
+            return;
+        }
+        for section in self.children(id) {
+            if matches!(self.kind(section), "attributes" | "attribute_section" | "attribute_list") {
+                self.csharp_attributes(section, attributed, parts);
+            }
+        }
+    }
+
+    /// One C# attribute section as the lexer writes it: `["t",[ … ]]` with a
+    /// call per attribute that has arguments and a name per attribute that has
+    /// none. `record_only` writes the calls and no value, which is what a
+    /// second section on one declaration does: the lexer keeps its calls and
+    /// never puts it in the header event.
+    fn csharp_attribute_section(&mut self, id: u32, record_only: bool) -> String {
+        if let Some(text) = self.call_texts.get(&id) {
+            return if record_only { String::new() } else { text.clone() };
+        }
+        let mut pieces: Vec<String> = Vec::new();
+        for child in self.children(id) {
+            if self.kind(child) != "attribute" {
+                continue;
+            }
+            // `[return: NotNull]`, `[assembly: X]`: the target is part of the
+            // section, not part of the attribute's name.
+            let mut members = self.children(child);
+            if let Some(at) = members.iter().position(|&node| self.kind(node) == ":") {
+                members = members[(at + 1)..].to_vec();
+            }
+            let list = members.iter().copied().find(|&node| {
+                matches!(self.kind(node), "attribute_arguments" | "arguments" | "argument_list")
+            });
+            let mut words: Vec<String> = Vec::new();
+            for node in members.iter().copied() {
+                if Some(node) == list || matches!(self.kind(node), "." | "(") {
+                    continue;
+                }
+                if let Some(word) = self.leaf_name(node) {
+                    words.push(word);
+                }
+            }
+            let path = words.join(".");
+            let mut items: Vec<u32> = Vec::new();
+            if let Some(list) = list {
+                for node in self.children(list) {
+                    if self.is_layout(node) || matches!(self.kind(node), "(" | ")" | ",") {
+                        continue;
+                    }
+                    items.push(node);
+                }
+            }
+            if list.is_none() {
+                // `[Obsolete]` is a name to the lexer and never a call.
+                if !record_only && !path.is_empty() {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &path);
+                    out.push(']');
+                    pieces.push(out);
+                }
+                continue;
+            }
+            let line = self.line(child);
+            let index = self.push_call(path.clone(), line);
+            let mut args = String::from("[");
+            for (nth, node) in items.iter().copied().enumerate() {
+                if nth > 0 {
+                    args.push(',');
+                }
+                // `Value = "a"`: a named attribute argument is the lexer's
+                // keyword form `["k",name,value]`.
+                let inner = self.children(node);
+                // `EntryPoint = "getppid"`: the C# grammar keeps a named
+                // attribute argument as an assignment, and the lexer reads it
+                // as a keyword argument, so the name is part of the value.
+                let named = matches!(self.kind(node), "assignment" | "assignment_expression" | "named_attribute_argument")
+                    || inner.iter().any(|&row| self.kind(row) == ":");
+                let value = if named {
+                    let name = inner
+                        .iter()
+                        .copied()
+                        .filter(|&row| self.kind(row) != ":" && self.leaf_name(row).is_some())
+                        .next()
+                        .and_then(|row| self.leaf_name(row))
+                        .unwrap_or_default();
+                    let value = inner
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|&row| self.kind(row) != ":" && !self.is_layout(row) && Some(row) != inner.first().copied())
+                        .map(|row| self.form(row))
+                        .unwrap_or_else(|| "0".to_string());
+                    // The one-pass reader writes a named attribute argument
+                    // as the merge of the name and the value
+                    // (`m:[n:DiagnosticId,n:Obsoletions.LegacyFormatterDiagId]`),
+                    // never as a call's keyed argument, so the keyed form it
+                    // wrote here drifted on every attributed enum member
+                    // (TypeAttributes.cs, IStream.cs, ITypeInfo.cs).
+                    if self.kind(node) == "named_attribute_argument" {
+                        let mut keyed = "[\"k\",".to_string();
+                        push_string(&mut keyed, &name);
+                        format!("{keyed},{value}]")
+                    } else {
+                        let mut head = "[\"n\",".to_string();
+                        push_string(&mut head, &name);
+                        head.push(']');
+                        format!("[\"m\",[{head},{value}]]")
+                    }
+                } else {
+                    self.form(node)
+                };
+                args.push_str(&value);
+            }
+            args.push(']');
+            let receiver = match path.rsplit_once('.') {
+                Some((head, _)) if !head.is_empty() => {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, head);
+                    out.push(']');
+                    out
+                }
+                _ => "0".to_string(),
+            };
+            pieces.push(format!("[\"c\",{index},{receiver},{args}]"));
+        }
+        let text = if pieces.is_empty() { String::new() } else { format!("[\"t\",[{}]]", pieces.join(",")) };
+        self.call_texts.insert(id, text.clone());
+        if record_only { String::new() } else { text }
+    }
+
+    /// `(var a, b) = Load(x)` binds every name of the tuple, a function takes
+    /// the name it is assigned to, and `a = new A(x) with { B = y }` binds the
+    /// class at the head of its value.
+    fn csharp_binding(&mut self, id: u32, line: u32) -> bool {
+        if self.kind(id) != "assignment_expression" {
+            return false;
+        }
+        let children = self.children(id);
+        let (Some(&target), Some(&value)) = (children.first(), children.last()) else { return false };
+        if self.csharp_is_tuple(target) {
+            let targets = self.csharp_targets(target);
+            let form = self.form(value);
+            self.lexer_event(b'a', line, &targets, &form, false);
+            return true;
+        }
+        let path = self.path_of(target);
+        let name = path.rsplit('.').next().unwrap_or("");
+        if self.kind(target) != "element_access" && !name.is_empty() && self.csharp_is_function(value) {
+            self.form(target);
+            self.bound.push((value, name.to_string()));
+            return true;
+        }
+        if self.kind(value) == "with_expression" && !path.contains('.') {
+            self.csharp_bind(path, value);
+        }
+        self.assignment_at(id, self.child_of_kind(id, "=").is_none(), line);
+        true
+    }
+
+    fn csharp_split(&self, nodes: &[u32], marks: &[&str]) -> Vec<Vec<u32>> {
+        nodes.split(|&node| marks.contains(&self.kind(node))).map(<[u32]>::to_vec).collect()
+    }
+
+    /// The names `a`, `int a` or `(a, var b)` binds.
+    pub(super) fn csharp_targets(&self, id: u32) -> Vec<String> {
+        match self.kind(id) {
+            "var" => Vec::new(),
+            _ if self.csharp_is_tuple(id) => self.csharp_operands(id).into_iter().flat_map(|child| self.csharp_targets(child)).collect(),
+            "declaration_expression" => self.children(id).last().and_then(|&name| self.leaf_name(name)).into_iter().collect(),
+            _ => Some(self.path_of(id)).filter(|path| !path.is_empty()).into_iter().collect(),
+        }
+    }
+
+    /// `(a, b)` is a tuple, `(a)` its value in parentheses.
+    fn csharp_is_tuple(&self, id: u32) -> bool {
+        self.kind(id) == "tuple_designation" || (self.kind(id) == "parenthesized_expression" && self.child_of_kind(id, ",").is_some())
+    }
+
+    fn csharp_is_function(&self, id: u32) -> bool {
+        matches!(self.kind(id), "lambda_expression" | "typed_lambda_expression" | "anonymous_method")
+    }
+
+    /// `Func<int, int> twice = x => x * 2;`: a function bound to a name is a
+    /// symbol under that name. One that is passed along stays part of the
+    /// statement it is written in.
+    fn csharp_lambda(&mut self, id: u32) {
+        let Some(at) = self.bound.iter().position(|&(node, _)| node == id) else { return };
+        let (_, name) = self.bound.remove(at);
+        let operands = self.csharp_operands(id);
+        let Some((&body, heads)) = operands.split_last() else { return };
+        let mut params = Vec::new();
+        for &head in heads.iter().filter(|&&head| self.kind(head) != "async") {
+            self.csharp_parameters(head, &mut params);
+        }
+        let class = self.frame().class.clone();
+        let index = self.add_symbol(name, String::new(), KIND_FUNCTION, self.line(id), params);
+        self.stack.push(Frame { node: id, symbol: index, class, receiver: String::new(), container: false, defines: Some(index) });
+        if self.kind(body) != "block" {
+            let value = self.form(body);
+            self.lexer_event(b'r', self.line(body), &[], &value, false);
+        }
+    }
+
+    fn csharp_parameters(&self, id: u32, params: &mut Vec<String>) {
+        match self.kind(id) {
+            "lambda_parameters" | "lambda_parameter_clause" | "lambda_parameter_list" | "formal_parameters" => {
+                for child in self.csharp_operands(id) {
+                    self.csharp_parameters(child, params);
+                }
+            }
+            "lambda_parameter" | "parameter" => params.extend(self.csharp_parameter_name(id)),
+            _ => params.extend(self.csharp_word(id)),
+        }
+    }
+
+    /// `ref List<Row> rows = null` names `rows`.
+    pub(super) fn csharp_parameter_name(&self, id: u32) -> Option<String> {
+        let children = self.children(id);
+        let end = children.iter().position(|&child| self.kind(child) == "=").unwrap_or(children.len());
+        children[..end].iter().rev().find_map(|&child| self.leaf_name(child))
+    }
+
+    /// The words, types, attributes and base calls a declaration writes in front
+    /// of its body.
+    pub(super) fn csharp_header_event(&mut self, id: u32) {
+        let call = self.csharp_header_call(id);
+        let mut parts = Vec::new();
+        let mut attributed = false;
+        for child in self.children(id) {
+            match self.kind(child) {
+                "class_body" | "enum_body" | "property_body" | "property_tail" | "event_tail" | "block" => {}
+                "attributes" | "attribute_section" => self.csharp_attributes(child, &mut attributed, &mut parts),
+                "modifiers" | "type_parameter_constraints" => parts.extend(self.c_words_of(child).into_iter().map(|word| names_value(&[word]))),
+                "base_list" => {
+                    let bases = self.csharp_operands(child);
+                    for (at, &base) in bases.iter().enumerate() {
+                        match bases.get(at + 1).filter(|&&list| self.kind(list) == "arguments") {
+                            _ if self.kind(base) == "arguments" => {}
+                            Some(&list) => {
+                                let index = self.push_call(self.path_of(base), self.line(base));
+                                let arguments = self.csharp_arguments(list);
+                                parts.push(self.form(base));
+                                parts.push(format!("[\"c\",{index},0,{arguments}]"));
+                            }
+                            None => parts.push(self.form(base)),
+                        }
+                    }
+                }
+                "this" => parts.push(names_value(&["self".to_string()])),
+                "formal_parameters" if call.is_some() => {
+                    let parameters: Vec<String> = self.csharp_operands(child).into_iter().map(|parameter| self.form(parameter)).collect();
+                    parts.extend(call.iter().map(|call| format!("{call},[{}]]", parameters.join(","))));
+                }
+                _ => match self.leaf_name(child) {
+                    Some(word) => parts.push(names_value(&[word])),
+                    None if self.csharp_carries_value(child) => parts.push(self.form(child)),
+                    None => {}
+                },
+            }
+        }
+        if !parts.is_empty() {
+            self.lexer_event(b'x', self.line(id), &[], &merged(parts), false);
+        }
+    }
+
+    /// `void Run(int x);`, `static abstract T IShape<T>.Make();`: a member with
+    /// no body reads as a call of its name, behind the interface it implements.
+    fn csharp_header_call(&mut self, id: u32) -> Option<String> {
+        let children = self.children(id);
+        if !matches!(self.kind(id), "method_declaration" | "constructor_declaration" | "delegate_declaration") {
+            return None;
+        }
+        let end = children.iter().position(|&child| self.kind(child) == "formal_parameters")?;
+        let mut pieces = children[..end].iter().rev().filter(|&&child| !matches!(self.kind(child), "type_arguments" | "type_parameters"));
+        let &named = pieces.next()?;
+        let name = self.leaf_name(named)?;
+        let mut owner = Vec::new();
+        while pieces.next().is_some_and(|&mark| matches!(self.kind(mark), "." | "::")) {
+            owner.insert(0, self.path_of(*pieces.next()?));
+        }
+        let receiver = if owner.is_empty() { "0".to_string() } else { names_value(&[owner.join(".")]) };
+        owner.push(name);
+        let index = self.push_call(owner.join("."), self.line(named));
+        Some(format!("[\"c\",{index},{receiver}"))
+    }
+
+    /// The path a C# value or type is written as, empty when it is none:
+    /// `node!.Next` and `rows[i].Next` are members of what they are read from,
+    /// `Load(x).Next` is `.Next`.
+    pub(super) fn csharp_path(&self, id: u32) -> Option<String> {
+        if self.node(id).first_child == NONE {
+            return Some(self.csharp_word(id).unwrap_or_default());
+        }
+        let operands = self.csharp_operands(id);
+        Some(match (self.kind(id), &operands[..]) {
+            (
+                "member_access" | "conditional_member_access" | "alias_qualified_expression" | "qualified_type"
+                | "alias_qualified_type",
+                &[object, .., name],
+            ) => format!("{}.{}", self.path_of(object), self.path_of(name)),
+            ("element_access" | "generic_type" | "alternative_type" | "null_forgiving" | "nullable_type", &[object, ..])
+            | ("parenthesized_expression" | "parenthesized_type" | "typeof_expression", &[object])
+            | ("stackalloc_expression", &[_, object, ..]) => self.path_of(object),
+            _ => String::new(),
+        })
+    }
 }
