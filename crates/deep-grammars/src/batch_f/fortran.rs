@@ -5,8 +5,12 @@
 //! `newline` token when the next line of code starts a statement and
 //! whitespace when it continues one; `;` is a `newline` too.
 //!
-//! Keywords are matched after folding to upper case; Fortran itself is
-//! case-insensitive and the tree keeps the tokens as written.
+//! Fortran reserves no word, so a keyword is one by where it stands: a word is
+//! read as a keyword at the start of a statement that does not assign to it,
+//! and after the few tokens that ask for one (`END`, `GO`, `ELSE`, `)`).
+//! Everywhere else it is a name, so `REAL( X )` is a call and `IF = 1` an
+//! assignment. The one-word spellings (`ENDIF`, `ELSEIF`, `GOTO`) are lexed as
+//! the two words they are.
 //!
 //! What is missing, named here rather than accepted silently:
 //!
@@ -27,14 +31,18 @@ rust_graph_deep::grammar! { FORTRAN {
 
     tokens {
         NEWLINE = "newline",
+        LABEL = "label",
         LPAREN = "(" open parens,
         RPAREN = ")" close parens,
         LBRACKET = "[" open brackets,
         RBRACKET = "]" close brackets,
+        LARRAY = "(/" open arrays,
+        RARRAY = "/)" close arrays,
         COMMA = ",",
         COLON = ":",
         DOUBLE_COLON = "::",
         ASSIGN = "=",
+        ARROW = "=>",
         EQ = "==",
         NE = "/=",
         LT = "<",
@@ -55,20 +63,25 @@ rust_graph_deep::grammar! { FORTRAN {
         DOT_AND = ".and.",
         DOT_OR = ".or.",
         DOT_NOT = ".not.",
-        DOT_EQ = ".eq.",
-        DOT_NE = ".ne.",
-        DOT_LT = ".lt.",
-        DOT_GT = ".gt.",
-        DOT_LE = ".le.",
-        DOT_GE = ".ge.",
+        DOT_EQV = ".eqv.",
+        DOT_COMPARE = ".eq.",
+        DOT_USER = "dotted_operator",
 
+        PREFIX = "procedure_prefix",
+        ATTR = "attribute_name",
+        FORMAT = "format",
         KW_PROGRAM = "program",
         KW_MODULE = "module",
+        KW_BLOCK = "block",
         KW_SUBROUTINE = "subroutine",
         KW_FUNCTION = "function",
+        KW_ENTRY = "entry",
+        KW_INTERFACE = "interface",
+        KW_ABSTRACT = "abstract",
         KW_END = "end",
         KW_USE = "use",
         KW_ONLY = "only",
+        KW_INCLUDE = "include",
         KW_IMPLICIT = "implicit",
         KW_NONE = "none",
         KW_INTEGER = "integer",
@@ -78,68 +91,53 @@ rust_graph_deep::grammar! { FORTRAN {
         KW_CHARACTER = "character",
         KW_LOGICAL = "logical",
         KW_COMPLEX = "complex",
-        KW_DIMENSION = "dimension",
-        KW_PARAMETER = "parameter",
-        KW_INTENT = "intent",
-        KW_IN = "in",
-        KW_OUT = "out",
-        KW_INOUT = "inout",
-        KW_ALLOCATABLE = "allocatable",
-        KW_SAVE = "save",
         KW_TYPE = "type",
+        KW_CLASS = "class",
+        KW_PARAMETER = "parameter",
+        KW_SAVE = "save",
+        KW_EXTERNAL = "external",
+        KW_INTRINSIC = "intrinsic",
+        KW_COMMON = "common",
+        KW_EQUIVALENCE = "equivalence",
+        KW_DATA = "data",
         KW_CALL = "call",
         KW_PRINT = "print",
         KW_WRITE = "write",
         KW_READ = "read",
+        KW_REWIND = "rewind",
         KW_IF = "if",
         KW_THEN = "then",
         KW_ELSE = "else",
-        KW_ELSEIF = "elseif",
-        KW_ELSEIF_SPELLED = "else if",
         KW_DO = "do",
         KW_WHILE = "while",
         KW_SELECT = "select",
         KW_CASE = "case",
         KW_DEFAULT = "default",
+        KW_WHERE = "where",
+        KW_ELSEWHERE = "elsewhere",
+        KW_ASSOCIATE = "associate",
         KW_RETURN = "return",
+        KW_ERROR = "error",
         KW_STOP = "stop",
         KW_CONTINUE = "continue",
         KW_CONTAINS = "contains",
         KW_RESULT = "result",
-        KW_EXTERNAL = "external",
-        KW_INTRINSIC = "intrinsic",
+        KW_BIND = "bind",
         KW_GO = "go",
         KW_TO = "to",
-        KW_GOTO = "goto",
         KW_CYCLE = "cycle",
         KW_EXIT = "exit",
-        KW_ALLOCATE = "allocate",
-        KW_DEALLOCATE = "deallocate",
         KW_TRUE = ".true.",
         KW_FALSE = ".false.",
-        ENDIF = "endif",
-        ENDDO = "enddo",
-        KW_DATA = "data",
         KW_PROCEDURE = "procedure",
-        KW_PURE = "pure",
-        KW_RECURSIVE = "recursive",
-        KW_ELEMENTAL = "elemental",
     }
 
     program: _item*,
 
-    _item: NEWLINE | _statement,
-
-    /// The line break is reported at the start of the next line, so a file may
-    /// end without one: the terminator is optional and the next statement
-    /// begins after it.
-    _statement: _statement_kind [NEWLINE] | end_statement [NEWLINE],
-    /// The items of a `then`/`else`/`do` body: an `END` there closes the block,
-    /// so it is not one of them.
-    /// `ENDDO` closes a loop without owning it: a bare end token is a body
-    /// item so a loop nested in a block cannot leave it to the block's end.
-    _body_item: NEWLINE | "enddo" | _body_statement,
-    _body_statement: _statement_kind [NEWLINE],
+    _item: NEWLINE | LABEL | _statement_kind | end_statement,
+    /// The items of a block's body: an `END` there closes the block, so it is
+    /// not one of them.
+    _body_item: NEWLINE | LABEL | _statement_kind,
 
     _statement_kind:
         program_statement
@@ -153,6 +151,9 @@ rust_graph_deep::grammar! { FORTRAN {
         | io_statement
         | if_statement
         | do_statement
+        | labeled_do_statement
+        | format_statement
+        | attribute_statement
         | return_statement
         | stop_statement
         | continue_statement
@@ -169,28 +170,14 @@ rust_graph_deep::grammar! { FORTRAN {
 
     program_statement: "program" _name,
     module_statement: "module" _name,
-    /// `PURE`, `RECURSIVE` and `ELEMENTAL` prefix a procedure statement.
-    /// One prefix: a run of them is what the next token could not tell from a
-    /// second `_prefix` in the alternative beside it.
-    _prefix: ("pure" | "recursive" | "elemental")?,
-    subroutine_statement: _prefix "subroutine" _name [parameter_list],
-    /// A function may carry a type before `FUNCTION`: `DOUBLE PRECISION
-    /// FUNCTION ZLANSP( ... )` defines a double precision function, and the
-    /// type is part of the definition, not a declaration in front of it. The
-    /// type here is the bare one: `INTEGER(KIND=4)` or `REAL*8` before
-    /// `FUNCTION` is indistinguishable from a declaration for three tokens,
-    /// and the declaration form is the one the corpus writes.
-    function_statement:
-        _prefix "function" _name [parameter_list] ["result" paren_name]
-        | _prefix function_type "function" _name [parameter_list] ["result" paren_name],
-    function_type:
-        "integer" | "real" | "character" | "logical" | "complex" | "double" "precision",
-    /// `END`, `END IF`, `ENDIF`, `END SUBROUTINE NAME`: the kind and the
-    /// name after it are optional and the single-word forms are their own
-    /// tokens.
-    end_statement: "end" [end_kind] [_name] | "endif" | "enddo",
+    /// What stands before the word is one token: `PURE`, `RECURSIVE`, and the
+    /// type of a function (`DOUBLE PRECISION`, `REAL( WP )`), which is part of
+    /// the definition and not a declaration in front of it.
+    subroutine_statement: [PREFIX] "subroutine" _name [parameter_list],
+    function_statement: [PREFIX] "function" _name [parameter_list] ["result" paren_name],
+    end_statement: "end" [end_kind] [_name],
     end_kind:
-        "program" | "module" | "subroutine" | "function" | "do" | "if" | "select" | "type" | "while",
+        "program" | "module" | "subroutine" | "function" | "do" | "if" | "select" | "type",
 
     use_statement: "use" _name [use_only_list],
     use_only_list: "," "only" ":" _name ("," _name)*,
@@ -208,16 +195,10 @@ rust_graph_deep::grammar! { FORTRAN {
         | "procedure" paren_name,
     /// `COMPLEX*16`, `REAL*8`, `CHARACTER*(*)`: the byte length after the type.
     type_length: "*" (NUMBER | paren_expression),
-    attribute:
-        "dimension" paren_expression
-        | "intent" paren_expression
-        | "parameter"
-        | "allocatable"
-        | "save"
-        | "external"
-        | "in"
-        | "out"
-        | "inout",
+    attribute: ATTR [paren_expression],
+    /// `DIMENSION A( 3 )`, `INTENT( IN ) :: X`, `PRIVATE`: an attribute given
+    /// by a statement of its own.
+    attribute_statement: ATTR [paren_expression] ["::"] [entity_list],
     declaration_separator: "," | "::",
     entity_list: entity ("," entity)*,
     entity: _name [paren_expression] ["=" _expression],
@@ -232,28 +213,20 @@ rust_graph_deep::grammar! { FORTRAN {
     io_control_item: _expression,
     io_items: _expression_list,
 
-    if_statement: "if" paren_expression if_rest,
+    if_statement: "if" paren_expression _if_rest,
     /// After the condition: a block `THEN ... END IF`, or the one-line form
-    /// (`IF (x) RETURN`) that has no `THEN` and no `END IF` of its own.
-    if_rest:
-        "then" NEWLINE _body_item* else_clause* _if_end
-        | _statement_kind [NEWLINE],
-    /// `END IF` and the one-word `ENDIF` close the same block.
-    _if_end: "end" "if" | "endif",
-    /// `ELSE`, `ELSE IF (...)` and `ELSEIF (...)`: all three continue the same
-    /// `END IF`, so each is one clause of the open if, not a nested if.
-    else_clause: ("else" [if_then] | "elseif" paren_expression "then") NEWLINE _body_item*,
+    /// (`IF (x) RETURN`) that has neither.
+    _if_rest:
+        "then" NEWLINE _body_item* else_clause* "end" "if" [_name]
+        | _statement_kind,
+    /// `ELSE` and `ELSE IF (...) THEN` continue the same `END IF`, so each is
+    /// one clause of the open if, not a nested if.
+    else_clause: "else" [if_then] [_name] NEWLINE _body_item*,
     if_then: "if" paren_expression "then",
-    do_statement: "do" [do_header] NEWLINE _body_item* [end_do],
-    /// A labeled loop (`DO 10 I = 1, N`) ends at its label's `CONTINUE`, not at
-    /// `END DO`, so the terminator is optional: the body stops at the first
-    /// `END` that is not `END DO` and the enclosing statement resumes there.
-    /// Only `END DO` here, and no choice: an optional rule is entered on a
-    /// guard that reads one token of a choice but the whole of a sequence, and
-    /// `END` alone would then commit to a missing `DO` instead of declining.
-    end_do: "end" "do",
+    do_statement: "do" [do_header] NEWLINE _body_item* "end" "do" [_name],
     /// The label of a labeled loop may be followed by a comma (`DO 40, J = 1, N`).
-    do_header: [NUMBER [","]] _name "=" _expression "," _expression ["," _expression] | "while" paren_expression,
+    labeled_do_statement: "do" NUMBER [","] do_header,
+    do_header: _name "=" _expression "," _expression ["," _expression] | "while" paren_expression,
 
     return_statement: "return",
     stop_statement: "stop",
@@ -264,9 +237,7 @@ rust_graph_deep::grammar! { FORTRAN {
     /// `EXTERNAL`/`INTRINSIC` name procedures the linker resolves; they are
     /// specification statements with no type spec in front of them.
     external_statement: "external" _name ("," _name)*,
-    // `REAL` is both a type keyword and an intrinsic function name.
-    intrinsic_statement: "intrinsic" intrinsic_name ("," intrinsic_name)*,
-    intrinsic_name: _name | "real",
+    intrinsic_statement: "intrinsic" _name ("," _name)*,
     /// `PARAMETER ( NAME = value, ... )`: the type-less form. Each item is an
     /// expression, so `NAME = value` reads as its assignment.
     parameter_statement: "parameter" parameter_block,
@@ -275,8 +246,7 @@ rust_graph_deep::grammar! { FORTRAN {
     /// `GO TO n`, computed `GO TO ( n, ... ), i`, and the one-word `GOTO n`.
     go_statement:
         "go" "to" label_ref
-        | "go" "to" label_group ["," _name]
-        | "goto" label_ref,
+        | "go" "to" label_group ["," _name],
     label_group: "(" label_ref ("," label_ref)* ")",
     label_ref: NUMBER | _name,
     contains_statement: "contains",
@@ -295,6 +265,8 @@ rust_graph_deep::grammar! { FORTRAN {
     save_statement: "save" [_save_list],
     _save_list: _save_item ("," _save_item)*,
     _save_item: "/" _name "/" | _name,
+    /// The edit descriptors are not code: the whole statement is one token.
+    format_statement: FORMAT,
 
     assignment_statement: _expression,
 
@@ -306,7 +278,7 @@ rust_graph_deep::grammar! { FORTRAN {
         right "=" => assignment,
         left ".or." => logical_or,
         left ".and." => logical_and,
-        left "==" | "/=" | "<" | ">" | "<=" | ">=" | ".eq." | ".ne." | ".lt." | ".gt." | ".le." | ".ge." => comparison,
+        left "==" | "/=" | "<" | ">" | "<=" | ">=" | ".eq." => comparison,
         left "//" => concatenation,
         left "+" | "-" => additive,
         left "*" | "/" => multiplicative,
@@ -328,10 +300,7 @@ rust_graph_deep::grammar! { FORTRAN {
         | "*"
         | parenthesized_expression,
 
-    /// `RESULT` is a keyword only in `function f(...) result(r)`, `SELECT` only
-    /// in a `select case`, and `IN` only in `intent(in)`: a program is free to
-    /// call a variable any of them, and the corpus does.
-    _name: IDENT | "result" | "select" | "in",
+    _name: IDENT,
     /// A parenthesised list: `A( LDA, M )` is one dimension list, and an
     /// attribute like `DIMENSION(3,3)` or a type like `INTEGER(KIND=4)` reads
     /// the same way.
@@ -379,17 +348,14 @@ pub fn lex_fortran(c: &mut Cursor) -> Kind {
         b'"' | b'\'' => string(c),
         b'0'..=b'9' => {
             c.bump_n(lines::number_len(src, at));
-            // A label is skipped with the blanks around it.
-            if matches!(c.previous(), NEWLINE | UNKNOWN) { WHITESPACE } else { NUMBER }
+            if matches!(c.previous(), NEWLINE | UNKNOWN) { LABEL } else { NUMBER }
         }
         b'.' if c.peek_at(1).is_ascii_digit() => { c.bump_n(lines::number_len(src, at)); NUMBER }
         b'.' => dotted_word(c),
-        b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-            let text = lines::word(src, at);
-            c.bump_n(text.len());
-            keyword(&text)
-        }
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' => word(c),
         b';' => { c.bump(); NEWLINE }
+        // `(/` opens an array, but not in `OPERATOR( /= )` or `( // )`.
+        b'(' if c.peek_at(1) == b'/' && !matches!(c.peek_at(2), b'/' | b'=') => { c.bump_n(2); LARRAY }
         b'(' => { c.bump(); LPAREN }
         b')' => { c.bump(); RPAREN }
         b'[' => { c.bump(); LBRACKET }
@@ -398,7 +364,9 @@ pub fn lex_fortran(c: &mut Cursor) -> Kind {
         b':' if c.peek_at(1) == b':' => { c.bump_n(2); DOUBLE_COLON }
         b':' => { c.bump(); COLON }
         b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
+        b'=' if c.peek_at(1) == b'>' => { c.bump_n(2); ARROW }
         b'=' => { c.bump(); ASSIGN }
+        b'/' if c.peek_at(1) == b')' => { c.bump_n(2); RARRAY }
         b'/' if c.peek_at(1) == b'/' => { c.bump_n(2); SLASHSLASH }
         b'/' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
         b'/' => { c.bump(); SLASH }
@@ -433,83 +401,207 @@ fn dotted_word(c: &mut Cursor) -> Kind {
         b"AND" => DOT_AND,
         b"OR" => DOT_OR,
         b"NOT" => DOT_NOT,
-        b"EQ" => DOT_EQ,
-        b"NE" => DOT_NE,
-        b"LT" => DOT_LT,
-        b"GT" => DOT_GT,
-        b"LE" => DOT_LE,
-        b"GE" => DOT_GE,
+        b"EQV" | b"NEQV" => DOT_EQV,
+        b"EQ" | b"NE" | b"LT" | b"GT" | b"LE" | b"GE" => DOT_COMPARE,
         b"TRUE" | b"FALSE" => {
             if c.peek() == b'_' {
                 c.eat_while(lines::is_word);
             }
             if text == b"TRUE" { KW_TRUE } else { KW_FALSE }
         }
-        _ => UNKNOWN,
+        _ => DOT_USER,
     }
 }
 
-fn keyword(text: &[u8]) -> Kind {
-    match text {
+/// The attributes of a declaration, which are also statements of their own.
+const ATTRIBUTES: &[&[u8]] = &[
+    b"ABSTRACT", b"ALLOCATABLE", b"ASYNCHRONOUS", b"BIND", b"CONTIGUOUS", b"DEFERRED", b"DIMENSION", b"EXTENDS",
+    b"EXTERNAL", b"INTENT", b"INTRINSIC", b"NON_INTRINSIC", b"NOPASS", b"NON_OVERRIDABLE", b"OPTIONAL", b"PARAMETER",
+    b"PASS", b"POINTER", b"PRIVATE", b"PROTECTED", b"PUBLIC", b"SAVE", b"SEQUENCE", b"TARGET", b"VALUE", b"VOLATILE",
+];
+
+/// A word: a keyword where the statement asks for one, a name elsewhere.
+fn word(c: &mut Cursor) -> Kind {
+    let src = c.source();
+    let start = c.pos();
+    let text = lines::word(src, start);
+    let end = start + text.len();
+    // `Z'FF'`: a constant in another base.
+    if matches!(&text[..], b"B" | b"O" | b"Z" | b"X") && matches!(c.peek_at(1), b'"' | b'\'') {
+        c.bump();
+        return if string(c) == STRING { NUMBER } else { BAD_STRING };
+    }
+    let next = lines::next_code(src, end);
+    // `OPERATOR( + )`, `ASSIGNMENT( = )`: the name of a generic.
+    if matches!(&text[..], b"OPERATOR" | b"ASSIGNMENT") && src.get(next) == Some(&b'(') {
+        if let Some(close) = lines::closing(src, next) {
+            if !src[next..close].iter().any(|byte| lines::is_word(*byte)) || src[next..close].contains(&b'.') {
+                c.bump_n(close + 1 - start);
+                return IDENT;
+            }
+        }
+    }
+    if c.previous() == RPAREN && text == b"THEN" && lines::ends(src, end) {
+        c.bump_n(text.len());
+        return KW_THEN;
+    }
+    let opens = match c.previous() {
+        UNKNOWN | NEWLINE | LABEL => true,
+        RPAREN => lines::after_condition(src, start),
+        COLON => matches!(&text[..], b"DO" | b"IF" | b"SELECT" | b"WHERE" | b"BLOCK" | b"ASSOCIATE" | b"FORALL") && {
+            let first = lines::statement_start(src, start);
+            let colon = lines::next_code(src, first + lines::word_len(src, first));
+            src.get(colon) == Some(&b':') && lines::next_code(src, colon + 1) == start
+        },
+        _ => false,
+    };
+    let (width, kind) = if !opens {
+        (text.len(), inner_word(c, &text, next))
+    } else if lines::assigned(src, end) {
+        (text.len(), IDENT)
+    } else {
+        opening_word(c, &text, next)
+    };
+    c.bump_n(width);
+    kind
+}
+
+/// The word that opens a statement, with the bytes it takes: the one-word
+/// spellings give up their first half and leave the rest to [`inner_word`].
+fn opening_word(c: &Cursor, text: &[u8], next: usize) -> (usize, Kind) {
+    let src = c.source();
+    if let Some(end) = lines::procedure_prefix(src, c.pos()) {
+        return (end - c.pos(), PREFIX);
+    }
+    let paren = src.get(next) == Some(&b'(');
+    let kind = match text {
         b"PROGRAM" => KW_PROGRAM,
         b"MODULE" => KW_MODULE,
+        b"BLOCK" => KW_BLOCK,
+        b"BLOCKDATA" => return (5, KW_BLOCK),
         b"SUBROUTINE" => KW_SUBROUTINE,
         b"FUNCTION" => KW_FUNCTION,
-        b"END" => KW_END,
+        b"ENTRY" => KW_ENTRY,
+        b"INTERFACE" => KW_INTERFACE,
+        b"ABSTRACT" => KW_ABSTRACT,
+        b"PROCEDURE" | b"GENERIC" | b"FINAL" => KW_PROCEDURE,
         b"USE" => KW_USE,
-        b"ONLY" => KW_ONLY,
+        b"INCLUDE" => KW_INCLUDE,
         b"IMPLICIT" => KW_IMPLICIT,
-        b"NONE" => KW_NONE,
-        b"INTEGER" => KW_INTEGER,
-        b"REAL" => KW_REAL,
-        b"DOUBLE" => KW_DOUBLE,
-        b"PRECISION" => KW_PRECISION,
-        b"CHARACTER" => KW_CHARACTER,
-        b"LOGICAL" => KW_LOGICAL,
-        b"COMPLEX" => KW_COMPLEX,
-        b"DIMENSION" => KW_DIMENSION,
-        b"PARAMETER" => KW_PARAMETER,
-        b"INTENT" => KW_INTENT,
-        b"IN" => KW_IN,
-        b"OUT" => KW_OUT,
-        b"INOUT" => KW_INOUT,
-        b"ALLOCATABLE" => KW_ALLOCATABLE,
-        b"SAVE" => KW_SAVE,
+        b"DOUBLEPRECISION" => return (6, KW_DOUBLE),
+        b"TYPE" | b"CLASS" if matches!(&lines::word(src, next)[..], b"IS" | b"DEFAULT") => {
+            let is = lines::word(src, next).len();
+            return if is == 2 { (next + is - c.pos(), KW_CASE) } else { (text.len(), KW_CASE) };
+        }
         b"TYPE" => KW_TYPE,
+        b"CLASS" if paren => KW_CLASS,
+        b"PARAMETER" => KW_PARAMETER,
+        b"SAVE" => KW_SAVE,
+        b"EXTERNAL" => KW_EXTERNAL,
+        b"INTRINSIC" => KW_INTRINSIC,
+        b"COMMON" | b"NAMELIST" => KW_COMMON,
+        b"EQUIVALENCE" if paren => KW_EQUIVALENCE,
+        b"DATA" => KW_DATA,
         b"CALL" => KW_CALL,
         b"PRINT" => KW_PRINT,
-        b"WRITE" => KW_WRITE,
+        b"WRITE" if paren => KW_WRITE,
         b"READ" => KW_READ,
-        b"IF" => KW_IF,
-        b"THEN" => KW_THEN,
+        b"REWIND" | b"BACKSPACE" | b"ENDFILE" if !paren => KW_REWIND,
+        b"IF" if paren => KW_IF,
         b"ELSE" => KW_ELSE,
-        b"ELSEIF" => KW_ELSEIF,
+        b"ELSEIF" => return (4, KW_ELSE),
         b"DO" => KW_DO,
-        b"WHILE" => KW_WHILE,
         b"SELECT" => KW_SELECT,
+        b"SELECTCASE" => return (6, KW_SELECT),
         b"CASE" => KW_CASE,
-        b"DEFAULT" => KW_DEFAULT,
+        b"WHERE" | b"FORALL" if paren => KW_WHERE,
+        b"ELSEWHERE" => KW_ELSEWHERE,
+        b"ASSOCIATE" if paren => KW_ASSOCIATE,
         b"RETURN" => KW_RETURN,
+        b"ERROR" => KW_ERROR,
         b"STOP" => KW_STOP,
         b"CONTINUE" => KW_CONTINUE,
         b"CONTAINS" => KW_CONTAINS,
-        b"RESULT" => KW_RESULT,
-        b"EXTERNAL" => KW_EXTERNAL,
-        b"INTRINSIC" => KW_INTRINSIC,
         b"GO" => KW_GO,
-        b"TO" => KW_TO,
-        b"GOTO" => KW_GOTO,
+        b"GOTO" => return (2, KW_GO),
         b"CYCLE" => KW_CYCLE,
         b"EXIT" => KW_EXIT,
-        b"ALLOCATE" => KW_ALLOCATE,
-        b"DEALLOCATE" => KW_DEALLOCATE,
-        b"ENDIF" => ENDIF,
-        b"ENDDO" => ENDDO,
-        b"DATA" => KW_DATA,
+        b"END" => KW_END,
+        b"FORMAT" if paren && c.previous() == LABEL => {
+            // An edit descriptor list is not tokens: `2F10.3` is no number.
+            let end = lines::closing(src, next).map_or(next, |close| close + 1);
+            return (end - c.pos(), FORMAT);
+        }
+        _ if text.starts_with(b"END") && end_word(&text[3..]) != IDENT => return (3, KW_END),
+        _ if ATTRIBUTES.contains(&text) => ATTR,
+        _ => type_kind(text),
+    };
+    (text.len(), kind)
+}
+
+/// A word inside a statement: a keyword only after the token that asks for it.
+fn inner_word(c: &Cursor, text: &[u8], next: usize) -> Kind {
+    let src = c.source();
+    let paren = src.get(next) == Some(&b'(');
+    match (c.previous(), text) {
+        (KW_END, _) => end_word(text),
+        (PREFIX, b"FUNCTION") => KW_FUNCTION,
+        (PREFIX, b"SUBROUTINE") => KW_SUBROUTINE,
+        (KW_MODULE, b"PROCEDURE") => KW_PROCEDURE,
+        (KW_BLOCK, b"DATA") => KW_DATA,
+        (KW_ABSTRACT, b"INTERFACE") => KW_INTERFACE,
+        (KW_DOUBLE, b"PRECISION") => KW_PRECISION,
+        (KW_DOUBLE, b"COMPLEX") => KW_COMPLEX,
+        (KW_IMPLICIT, b"NONE") => KW_NONE,
+        (KW_IMPLICIT, _) => type_kind(text),
+        (KW_ELSE, b"IF") if paren => KW_IF,
+        (KW_SELECT, b"CASE") => KW_CASE,
+        (KW_SELECT, b"TYPE") => KW_TYPE,
+        (KW_CASE, b"DEFAULT") => KW_DEFAULT,
+        (KW_ERROR, b"STOP") => KW_STOP,
+        (KW_GO, b"TO") => KW_TO,
+        (KW_DO | NUMBER | COMMA, b"WHILE") if paren => KW_WHILE,
+        (RPAREN, b"RESULT") if paren => KW_RESULT,
+        (RPAREN | IDENT, b"BIND") if paren => KW_BIND,
+        (COMMA, b"ONLY") if src.get(next) == Some(&b':') && src.get(next + 1) != Some(&b':') => KW_ONLY,
+        (COMMA, _) if ATTRIBUTES.contains(&text) && lines::declares(src, c.pos()) => ATTR,
+        (COMMA, _) if lines::type_word(text) && paren => {
+            let first = lines::statement_start(src, c.pos());
+            if lines::word(src, first) == b"IMPLICIT" { type_kind(text) } else { IDENT }
+        }
+        _ => IDENT,
+    }
+}
+
+fn type_kind(text: &[u8]) -> Kind {
+    match text {
+        b"INTEGER" => KW_INTEGER,
+        b"REAL" => KW_REAL,
+        b"DOUBLE" => KW_DOUBLE,
+        b"CHARACTER" => KW_CHARACTER,
+        b"LOGICAL" => KW_LOGICAL,
+        b"COMPLEX" => KW_COMPLEX,
+        _ => IDENT,
+    }
+}
+
+/// What an `END` ends.
+fn end_word(text: &[u8]) -> Kind {
+    match text {
+        b"PROGRAM" => KW_PROGRAM,
+        b"MODULE" | b"SUBMODULE" => KW_MODULE,
+        b"SUBROUTINE" => KW_SUBROUTINE,
+        b"FUNCTION" => KW_FUNCTION,
         b"PROCEDURE" => KW_PROCEDURE,
-        b"PURE" => KW_PURE,
-        b"RECURSIVE" => KW_RECURSIVE,
-        b"ELEMENTAL" => KW_ELEMENTAL,
+        b"INTERFACE" => KW_INTERFACE,
+        b"TYPE" => KW_TYPE,
+        b"BLOCK" => KW_BLOCK,
+        b"DATA" => KW_DATA,
+        b"DO" => KW_DO,
+        b"IF" => KW_IF,
+        b"SELECT" => KW_SELECT,
+        b"WHERE" | b"FORALL" => KW_WHERE,
+        b"ASSOCIATE" => KW_ASSOCIATE,
         _ => IDENT,
     }
 }
@@ -642,6 +734,9 @@ mod tests {
                 "program_statement",
                 "declaration",
                 "assignment_statement",
+                "labeled_do_statement",
+                "assignment_statement",
+                "continue_statement",
                 "do_statement",
                 "end_statement",
             ],
