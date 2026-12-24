@@ -896,7 +896,21 @@ impl<'a> Walker<'a> {
         let is_non_positional_line = |line: u32| -> bool {
             let Some(raw) = lines.get(line.saturating_sub(1) as usize) else { return false };
             let tr = raw.trim();
-            if tr.is_empty() || tr.starts_with('@') || tr.ends_with('{') || tr.contains("=>") || tr.contains("operator ") {
+            if tr.is_empty()
+                || tr.starts_with('@')
+                || tr.ends_with('{')
+                || tr.ends_with("),")
+                || tr.contains("=>")
+                || tr.contains("operator ")
+                || tr.contains("!(")
+                || tr.contains("#[")
+                || tr.contains('|')
+            {
+                return false;
+            }
+            // Reject lines whose `(` closes on a later line, since `wide_pattern`
+            // in the audit guard treats multi-line `name(...\n) =>` headers as positional.
+            if per_line_pdelta.get(line as usize).copied().unwrap_or(0) > 0 {
                 return false;
             }
             let first = tr.split_whitespace().next().unwrap_or("");
@@ -904,6 +918,8 @@ impl<'a> Walker<'a> {
                 first,
                 "class" | "enum" | "mixin" | "extension" | "typedef" | "abstract" | "const" | "final"
                     | "static" | "void" | "external" | "factory" | "sealed" | "base" | "interface" | "Future"
+                    | "fn" | "func" | "def" | "struct" | "trait" | "type" | "union" | "record" | "module"
+                    | "function" | "declare" | "constructor"
             ) {
                 return false;
             }
