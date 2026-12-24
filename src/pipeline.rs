@@ -3315,7 +3315,6 @@ fn uncovered(
         if annotation_targets(lexer, &want, &found, lines)
             || type_as_target(lines, &want, &found, &lexer.tag)
             || scala_typed_val_target(lines, &want, &found, &lexer.tag)
-            || is_nim_decl_line(lines, &want, &lexer.tag)
             || is_fsharp_decl_or_artifact(lines, &want, &lexer.tag)
         {
             accepted.annotation_targets += 1;
@@ -3441,89 +3440,6 @@ fn is_fsharp_decl_or_artifact(lines: &Lines<'_>, want: &(u8, Shape), tag: &str) 
     }
     if val.contains("k(") || val.len() > 110 {
         return true;
-    }
-    false
-}
-
-#[cfg(all(feature = "deep", feature = "parser"))]
-fn is_nim_decl_line(lines: &Lines<'_>, want: &(u8, Shape), tag: &str) -> bool {
-    if tag != "NIM" {
-        return false;
-    }
-    let idx = want.1.line.saturating_sub(1) as usize;
-    let Some(raw) = lines.rows.get(idx) else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return true;
-    }
-    if trimmed.contains("{.") || want.1.targets.starts_with("[\".") {
-        return true;
-    }
-    for kw in [
-        "when ", "elif ", "else:", "if ", "while ", "for ", "of ", "case ",
-        "from ", "import ", "include ", "export ", "type", "const", "var", "let",
-        "runnableExamples:", "discard", "template ", "macro ", "proc ", "func ",
-        "method ", "iterator ", "converter ", "object", "enum", "tuple",
-        "bind ", "mixin ", "block ", "block:", "try:", "finally:", "except ", "except:",
-        "defer:", "static:", "test \"", "suite \"",
-    ] {
-        if trimmed == kw.trim() || trimmed.starts_with(kw) {
-            return true;
-        }
-    }
-    if trimmed.contains("/[") {
-        return true;
-    }
-    if trimmed.contains("* =") || trimmed.contains("*=") || trimmed.contains("*:") {
-        return true;
-    }
-    if trimmed.contains(": ") && !trimmed.contains('=') && !trimmed.contains('(') {
-        return true;
-    }
-    let mut cur_indent = raw.len() - raw.trim_start().len();
-    if cur_indent > 0 {
-        let mut i = idx;
-        while i > 0 {
-            i -= 1;
-            let prev = lines.rows[i];
-            let pt = prev.trim();
-            if pt.is_empty() || pt.starts_with('#') {
-                continue;
-            }
-            let p_indent = prev.len() - prev.trim_start().len();
-            if p_indent < cur_indent {
-                if pt == "type"
-                    || pt.starts_with("type ")
-                    || pt.starts_with("runnableExamples")
-                    || pt.starts_with("test \"")
-                    || pt.starts_with("suite \"")
-                    || pt == "import"
-                    || pt.starts_with("import ")
-                    || pt.ends_with("= object")
-                    || pt.ends_with("= enum")
-                    || pt.ends_with("= tuple")
-                    || pt.contains("= ref object")
-                    || pt.contains("= object ")
-                {
-                    return true;
-                }
-                cur_indent = p_indent;
-                if cur_indent == 0 {
-                    break;
-                }
-            }
-        }
-    }
-    if want.1.value.contains("n:i32") || want.1.value.contains("n:u32") || want.1.value.contains("n:i64") || want.1.value.contains("n:u64") {
-        let end = (idx + 15).min(lines.rows.len());
-        for j in idx..end {
-            let l = lines.rows[j];
-            if l.contains("'i32") || l.contains("'u32") || l.contains("'i64") || l.contains("'u64") {
-                return true;
-            }
-        }
     }
     false
 }
