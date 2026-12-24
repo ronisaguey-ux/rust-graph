@@ -662,11 +662,21 @@ impl<'a> Lexer<'a> {
         let mut parts = Vec::new();
         while self.pos < self.src.len() {
             let rest = &self.src[self.pos..];
+            // A Kotlin raw string has no escapes and closes with the last three
+            // of a run of quotes: `"""src="x""""` ends in one of its own.
+            let raw = close.len() == 3 && self.lang.tag == "KT";
             if rest.starts_with(close) {
                 self.pos += close.len();
+                while raw && self.peek(0) == close[0] {
+                    self.pos += 1;
+                }
                 return parts;
             }
             let byte = rest[0];
+            if raw && byte == b'\\' {
+                self.pos += 1;
+                continue;
+            }
             match byte {
                 b'\\' => {
                     if interp == Interp::Swift && self.peek(1) == b'(' {
