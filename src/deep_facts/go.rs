@@ -4753,11 +4753,6 @@ impl<'a> Walker<'a> {
 
     // -- imports ------------------------------------------------------------
 
-    fn nim_source_line(&self, line: u32) -> &str {
-        let target = line.saturating_sub(1) as usize;
-        std::str::from_utf8(self.src).unwrap_or("").lines().nth(target).unwrap_or("")
-    }
-
     pub(crate) fn augment_fsharp(&mut self) {
         let src = std::str::from_utf8(self.src).unwrap_or("").to_string();
         let raw_lines: Vec<&str> = src.lines().collect();
@@ -7770,134 +7765,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    pub(crate) fn nim_emit_import_line(&mut self, line: u32, raw_line: &str) {
-        let code = raw_line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = code.strip_prefix("from ") {
-            if let Some((mod_part, _)) = rest.split_once(" import ") {
-                let m = mod_part.trim().replace('/', ".");
-                let m = m.trim_end_matches('.').to_string();
-                if !m.is_empty() {
-                    let alias = m.rsplit('.').next().unwrap_or("").to_string();
-                    self.facts.imports.push(Import { line, module: m, alias, kind: IMPORT_MODULE, ..Import::default() });
-                }
-            }
-            return;
-        }
-        let rest = if let Some(r) = code.strip_prefix("import ") {
-            r.trim()
-        } else if let Some(r) = code.strip_prefix("include ") {
-            r.trim()
-        } else {
-            return;
-        };
-        // Handle `import a/b except c, d`
-        let (main_part, except_first) = if let Some((l, r)) = rest.split_once(" except ") {
-            let first = r.trim().split(|c: char| c == ',' || c.is_whitespace()).next().unwrap_or("").to_string();
-            (l.trim(), first)
-        } else {
-            (rest, String::new())
-        };
-        // Split top-level commas (outside `[...]`).
-        let mut items: Vec<&str> = Vec::new();
-        let mut depth = 0i32;
-        let mut start = 0usize;
-        for (idx, ch) in main_part.char_indices() {
-            match ch {
-                '[' => depth += 1,
-                ']' => depth = (depth - 1).max(0),
-                ',' if depth == 0 => {
-                    items.push(main_part[start..idx].trim());
-                    start = idx + 1;
-                }
-                _ => {}
-            }
-        }
-        items.push(main_part[start..].trim());
-        for item in items {
-            if item.is_empty() {
-                continue;
-            }
-            // String import/include: `include "system/timers"`
-            if item.starts_with('"') && item.ends_with('"') && item.len() >= 2 {
-                let inner = item[1..item.len() - 1].to_string();
-                if !inner.is_empty() {
-                    let alias = inner.rsplit('/').next().unwrap_or(&inner).rsplit('.').next().unwrap_or(&inner).to_string();
-                    self.facts.imports.push(Import { line, module: inner, alias, kind: IMPORT_MODULE, ..Import::default() });
-                }
-                continue;
-            }
-            // Bracket list: `std/[strtabs, times]`
-            if let Some(br) = item.find('[') {
-                let prefix = item[..br].trim().trim_end_matches('/').replace('/', ".");
-                let prefix = prefix.trim_end_matches('.').to_string();
-                if !prefix.is_empty() {
-                    let pal = prefix.rsplit('.').next().unwrap_or("").to_string();
-                    self.facts.imports.push(Import { line, module: prefix.clone(), alias: pal, kind: IMPORT_MODULE, ..Import::default() });
-                }
-                if let Some(end_br) = item.rfind(']') {
-                    for sub in item[br + 1..end_br].split(',') {
-                        let sub = sub.trim();
-                        if sub.is_empty() {
-                            continue;
-                        }
-                        let (sm, sal) = if let Some((a, b)) = sub.split_once(" as ") {
-                            (a.trim().replace('/', "."), b.trim().to_string())
-                        } else {
-                            (sub.replace('/', "."), String::new())
-                        };
-                        let full = if prefix.is_empty() { sm } else { format!("{prefix}.{sm}") };
-                        let al = if sal.is_empty() { full.rsplit('.').next().unwrap_or("").to_string() } else { sal };
-                        self.facts.imports.push(Import { line, module: full, alias: al, kind: IMPORT_MODULE, ..Import::default() });
-                    }
-                }
-                continue;
-            }
-            let (mod_raw, alias) = if let Some((a, b)) = item.split_once(" as ") {
-                (a.trim(), b.trim().to_string())
-            } else {
-                (item, String::new())
-            };
-            let module = mod_raw.replace('/', ".").trim_end_matches('.').to_string();
-            if module.is_empty() {
-                continue;
-            }
-            let al = if alias.is_empty() {
-                module.rsplit('.').next().unwrap_or("").to_string()
-            } else {
-                alias
-            };
-            self.facts.imports.push(Import { line, module: module.clone(), alias: al, kind: IMPORT_MODULE, ..Import::default() });
-            if !except_first.is_empty() {
-                let concat = format!("{module}except{except_first}");
-                let cal = concat.rsplit('.').next().unwrap_or("").to_string();
-                self.facts.imports.push(Import { line, module: concat, alias: cal, kind: IMPORT_MODULE, ..Import::default() });
-            }
-        }
-    }
-
-    pub(crate) fn nim_import(&mut self, id: u32) {
-        let line = self.line(id);
-        let raw = self.nim_source_line(line).to_string();
-        self.nim_emit_import_line(line, &raw);
-    }
-
-    pub(crate) fn nim_recovered_imports(&mut self, id: u32) {
-        let mut leaves = Vec::new();
-        self.cs_collect_leaves(id, &mut leaves);
-        let mut seen_lines = Vec::new();
-        for tok in leaves {
-            let txt = self.text_string(tok);
-            if matches!(txt.as_str(), "import" | "include" | "from") {
-                let line = self.line(tok);
-                if !seen_lines.contains(&line) {
-                    seen_lines.push(line);
-                    let raw = self.nim_source_line(line).to_string();
-                    self.nim_emit_import_line(line, &raw);
-                }
-            }
-        }
-    }
-
     pub(crate) fn nim_recovered_events(&mut self, id: u32) {
         let mut leaves = Vec::new();
         self.cs_collect_leaves(id, &mut leaves);
@@ -8057,9 +7924,7 @@ impl<'a> Walker<'a> {
                 self.generic_path_import(id);
             }
             "import_statement" | "import_from_statement" => {
-                if self.facts.tag == "NIM" {
-                    self.nim_import(id);
-                } else if self.is_js() {
+                if self.is_js() {
                     self.js_import(id);
                 } else {
                     self.python_import(id);
