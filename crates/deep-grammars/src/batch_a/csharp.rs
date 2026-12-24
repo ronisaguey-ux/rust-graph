@@ -25,17 +25,15 @@
 //! element access, the null-forgiving `!`, postfix `++`/`--`, `typeof`,
 //! `sizeof`, `default`, `nameof`, `new` and target-typed `new()`.
 //!
-//! **Not modelled.** Interpolated strings are single tokens: their `{...}`
-//! holes are not parsed (the same choice as Python's f-strings and
-//! TypeScript's template literals). Raw string literals are single tokens.
-//! LINQ query syntax (`from x in xs where ... select`) is not modelled; the
-//! method form (`xs.Where(...)`) is. Switch expressions (`x switch { ... }`)
-//! are a postfix on their subject. Pattern combinators are modelled for `is` and
-//! `case` (`and`, `or`, `not` between patterns), but property patterns are
-//! reduced to an `is` type/constant test. Preprocessor
-//! directives are comments. XML documentation comments are ordinary comments. Local
-//! functions are not modelled (a local declaration shape is tried first and
-//! reports the error inside the block).
+//! Queries (`from x in xs where .. select ..`), switch expressions, tuples,
+//! ranges, collection expressions, patterns, local functions, `unsafe` types,
+//! `extension` blocks and unions.
+//!
+//! **Not modelled.** String literals are single tokens: the walk reads the
+//! `{...}` holes of an interpolated one. Preprocessor directives are comments,
+//! and both sides of an `#if` are read as code, except `#if false`; an `#else`
+//! that cuts a construct in half is the token `BRANCH`, which only the rules
+//! that name it accept.
 //!
 //! **DSL gaps.** (1) Nested generic closers `>>` cannot be split by the
 //! grammar, so the lexer emits `GT_JOINED` before a second `>` and both type
@@ -73,6 +71,7 @@ rust_graph_deep::grammar! { CSHARP {
         BAD_LITERAL = "bad_literal" bad,
 
         KW_ABSTRACT = "abstract",
+        KW_ARGLIST = "__arglist",
         KW_AS = "as",
         KW_BASE = "base",
         KW_BOOL = "bool",
@@ -146,6 +145,8 @@ rust_graph_deep::grammar! { CSHARP {
         KW_ULONG = "ulong",
         KW_UNCHECKED = "unchecked",
         KW_UNSAFE = "unsafe",
+        KW_SAFE = "safe",
+        KW_UNION = "union",
         KW_USHORT = "ushort",
         KW_USING = "using",
         KW_VIRTUAL = "virtual",
@@ -183,6 +184,19 @@ rust_graph_deep::grammar! { CSHARP {
         KW_OR = "or",
         KW_NOTNULL = "notnull",
         KW_UNMANAGED = "unmanaged",
+        /// The words of a query expression, keywords only inside one.
+        KW_FROM = "from",
+        KW_LET = "let",
+        KW_JOIN = "join",
+        KW_ON = "on",
+        KW_EQUALS = "equals",
+        KW_INTO = "into",
+        KW_ORDERBY = "orderby",
+        KW_ASCENDING = "ascending",
+        KW_DESCENDING = "descending",
+        KW_SELECT = "select",
+        KW_GROUP = "group",
+        KW_BY = "by",
 
         SEMI = ";",
         COMMA = ",",
@@ -192,10 +206,20 @@ rust_graph_deep::grammar! { CSHARP {
         COLONCOLON = "::",
         COLON = ":",
         QUESTION = "?",
+        /// A `?` that no operand follows: it ends a nullable type, never a
+        /// conditional's test.
+        NULLABLE = "?nullable",
+        /// The `?` of `a?[i]`, or of the type `int?[]`.
+        QUESTION_INDEX = "?index",
         NULLISH = "??",
         NULLISH_EQ = "??=",
         CONDITIONAL_ACCESS = "?.",
         ARROW = "=>",
+        /// The `=>` after a switch arm's `when` guard, which would otherwise make a
+        /// lambda of a guard that ends in a name.
+        ARM_ARROW = "=>arm",
+        // `#else` between two unfinished fragments of one construct.
+        BRANCH = "#else",
         SPREAD = "..",
         ASSIGN = "=",
         EQ = "==",
@@ -204,10 +228,15 @@ rust_graph_deep::grammar! { CSHARP {
         LE = "<=",
         GT = ">",
         GE = ">=",
+        /// A `>` no operand can follow, so it closes a type argument list:
+        /// `Foo<T>)`, `Foo<T>.Bar`.
+        GT_END = ">end",
         /// A `>` right before another `>`: the first half of `>>`, `>>>`, or a
         /// type argument list closing right before another.
         GT_JOINED = ">joined",
         BANG = "!",
+        /// A `!` no operand follows: the null-forgiving operator.
+        FORGIVE = "!forgiving",
         TILDE = "~",
         PLUS = "+",
         MINUS = "-",
@@ -236,18 +265,27 @@ rust_graph_deep::grammar! { CSHARP {
 
     compilation_unit: _top*,
     _top:
-        using_directive
+        &(["global"] "using" (_name "=" | "static" | _type ";")) using_directive
         | &([attributes] [modifiers] "namespace") namespace_declaration
         | &("extension") extension_declaration
+        | extern_alias_directive
         // The predicate names the declaration keyword so a standalone attribute
         // section below can be told apart from a declaration's own attributes.
-        | &([attributes] [modifiers] ("class" | "struct" | "interface" | "enum" | "record" | "delegate")) _type_declaration
+        | &([attributes] [modifiers] ("class" | "struct" | "interface" | "enum" | "record" | "delegate" | KW_UNION)) _type_declaration
         // `[assembly: CLSCompliant(true)]`: a global attribute stands alone, and the
         // only attribute-led alternative was a type declaration, so a file of
         // them was recovered as ERRORs at the top (AssemblyAttributes.cs).
-        | attributes
-        | ";",
+        | &(attributes) attributes
+        // A program's top-level statements.
+        | &([attributes] _local_modifiers _type _name [type_parameters] formal_parameters) local_function
+        | &(_local_modifiers _type _name ["="]) local_variable_declaration
+        | &("using" _local_modifiers _type _name "=") using_declaration
+        | &("using" using_header _statement) using_statement
+        | &("await" "using" _local_modifiers _type _name "=") await_using_declaration
+        | &(_name ":") labeled_statement
+        | _plain_statement,
 
+    extern_alias_directive: "extern" "alias" _name ";",
     using_directive: ["global"] "using" (using_static | _alias_directive | &(using_group) using_group | using_plain),
     using_static: "static" _type ";",
     using_plain: _type ";",
@@ -256,7 +294,12 @@ rust_graph_deep::grammar! { CSHARP {
     _using_item: ["static"] _type,
     _alias_directive: _name "=" _type ";",
 
-    namespace_declaration: [attributes] [modifiers] "namespace" _qualified_name namespace_tail,
+    namespace_declaration: [attributes] [modifiers] "namespace" _qualified_name (BRANCH "namespace" namespace_alternative)* namespace_tail,
+    // The head another branch of a conditional writes.
+    namespace_alternative: _qualified_name,
+    type_alternative: [modifiers] ["class"] _name [type_parameters] [base_list],
+    member_alternative: [modifiers] _member_head formal_parameters,
+    _member_head: &(_type _name) _type _name | _name,
     namespace_tail: ";" _top* | namespace_block,
     namespace_block: "{" _top* "}",
     // `[global::System.Serializable()]`: a generated file writes every attribute
@@ -279,8 +322,8 @@ rust_graph_deep::grammar! { CSHARP {
     // [Foo<int>], [JSMarshalAs<JSType.Array<JSType.Number>>]: a generic attribute
     // names its type arguments after the attribute name, and the rule only knew
     // a qualified name (40 files carry one).
-    attribute: &((IDENT | "return") ":") _targeted_attribute | _qualified_name [type_arguments] [attribute_arguments],
-    _targeted_attribute: (IDENT | "return") ":" _qualified_name [type_arguments] [attribute_arguments],
+    attribute: &((IDENT | "return" | "event") ":") _targeted_attribute | _qualified_name [type_arguments] [attribute_arguments],
+    _targeted_attribute: (IDENT | "return" | "event") ":" _qualified_name [type_arguments] [attribute_arguments],
     attribute_arguments: "(" (_attribute_argument %? ",") ")",
     _attribute_argument: &(_name ":") named_attribute_argument | _expression,
     named_attribute_argument: _name ":" _expression,
@@ -294,7 +337,7 @@ rust_graph_deep::grammar! { CSHARP {
     // two never stand in the same place.
     _modifier:
         "public" | "private" | "protected" | "internal" | "static" | "abstract" | "sealed"
-        | "partial" | "readonly" | "unsafe" | "virtual" | "override" | "new" | "extern"
+        | "partial" | "readonly" | "unsafe" | "safe" | "virtual" | "override" | "new" | "extern"
         | "async" | "const" | "volatile" | "fixed" | "required" | KW_FILE
         // `internal ref struct NumberBuffer`, `readonly ref struct Span<T>`:
         // C# 7.2 spells a by-ref type with `ref` in front of the keyword, and
@@ -314,6 +357,7 @@ rust_graph_deep::grammar! { CSHARP {
         | &([attributes] [modifiers] "struct") struct_declaration
         | &([attributes] [modifiers] "interface") interface_declaration
         | &([attributes] [modifiers] "enum") enum_declaration
+        | &([attributes] [modifiers] KW_UNION) union_declaration
         | &([attributes] [modifiers] "record") record_declaration
         | &([attributes] [modifiers] "delegate") delegate_declaration,
 
@@ -321,29 +365,34 @@ rust_graph_deep::grammar! { CSHARP {
     // C# 12 put a primary constructor on ordinary classes and structs, and the
     // rule only knew the record form, so every such type was an ERROR and the
     // whole file fell back to the lexer.
-    class_declaration: [attributes] [modifiers] "class" _name [type_parameters] [class_parameters] [base_list] [type_parameter_constraints] class_body [";"],
+    class_declaration: [attributes] [modifiers] "class" _name (BRANCH type_alternative)* [type_parameters] [class_parameters] [base_list] (BRANCH type_alternative)* [type_parameter_constraints] _type_body,
     class_parameters: "(" (parameter %? ",") ")",
     struct_parameters: "(" (parameter %? ",") ")",
 
-    struct_declaration: [attributes] [modifiers] "struct" _name [type_parameters] [struct_parameters] [base_list] [type_parameter_constraints] class_body [";"],
-    interface_declaration: [attributes] [modifiers] "interface" _name [type_parameters] [base_list] [type_parameter_constraints] class_body [";"],
-    record_declaration: [attributes] [modifiers] "record" ["class" | "struct"] _name [type_parameters] [record_parameters] [base_list] [type_parameter_constraints] (class_body | ";"),
+    struct_declaration: [attributes] [modifiers] "struct" _name [type_parameters] [struct_parameters] [base_list] [type_parameter_constraints] _type_body,
+    interface_declaration: [attributes] [modifiers] "interface" _name [type_parameters] [base_list] [type_parameter_constraints] _type_body,
+    record_declaration: [attributes] [modifiers] "record" ["class" | "struct"] _name [type_parameters] [record_parameters] [base_list] [type_parameter_constraints] _type_body,
+    // `partial class A(int x);`, `class E : Exception;`: a type may have no body.
+    _type_body: class_body [";"] | ";",
     record_parameters: "(" (parameter %? ",") ")",
-    enum_declaration: [attributes] [modifiers] "enum" _name [":" _type] enum_body [";"],
+    enum_declaration: [attributes] [modifiers] "enum" _name [":" _type] (enum_body [";"] | ";"),
+    union_declaration: [attributes] [modifiers] KW_UNION _name [type_parameters] union_cases [base_list] [type_parameter_constraints] _type_body,
+    union_cases: "(" (_type %? ",") ")",
     enum_body: "{" (enum_member %? ",") "}",
     enum_member: [attributes] _name ["=" _expression],
-    delegate_declaration: [attributes] [modifiers] "delegate" _type _name [type_parameters] formal_parameters [type_parameter_constraints] ";",
-    // The receiver list is a parameter list whose name is optional
-    // (extension(ReadOnlyTensorSpan<T> span), extension(ref TensorSpan<T> t)),
-    // and the body is an ordinary class body.
+    delegate_declaration: [attributes] [modifiers] "delegate" ["ref" ["readonly"]] _type _name [type_parameters] formal_parameters [type_parameter_constraints] ";",
     // The receiver list is a parameter list whose name is optional
     // (extension(int), extension(BitArray bitArray)), and the body is an
     // ordinary class body.
     extension_declaration: "extension" [type_parameters] extension_receiver [type_parameter_constraints] class_body,
     extension_receiver: "(" (_extension_parameter %? ",") ")",
-    _extension_parameter: [attributes] _parameter_modifier* _type ["?"] [_name],
+    _extension_parameter: [attributes] _parameter_modifier* _type [_name],
 
-    base_list: ":" _type ("," _type)*,
+    // `class B(int x) : A(x), I`: a primary constructor passes its base arguments
+    // in the base list.
+    base_list: ":" _base_type ("," _base_type)*,
+    _base_type: _type [arguments],
+    _nullable_mark: "?" | NULLABLE | QUESTION_INDEX,
     // `where T : class, new() where U : struct`: C# opens a fresh `where` for
     // every type parameter, and the rule held one clause whose commas were
     // misread as more constraints — so a second clause was an ERROR on the
@@ -353,7 +402,7 @@ rust_graph_deep::grammar! { CSHARP {
     // where T : allows ref struct: C# 13's anti-constraint says a type argument
     // may be a ref struct. It starts with an identifier, so _type took "allows"
     // and left ref struct as an ERROR (21 files).
-    _constraint_item: "class" | "struct" | KW_NOTNULL | KW_UNMANAGED | new_constraint | allows_constraint | _type,
+    _constraint_item: "class" [_nullable_mark] | "struct" | "default" | &(KW_NOTNULL) KW_NOTNULL | &(KW_UNMANAGED) KW_UNMANAGED | new_constraint | &(_name "ref") allows_constraint | _type,
     // "allows" is a contextual keyword, so the lexer gives it IDENT and the DSL
     // has no literal for that text: _name matches it, then the two keywords.
     allows_constraint: _name "ref" "struct",
@@ -363,8 +412,14 @@ rust_graph_deep::grammar! { CSHARP {
     type_parameter: [attributes] ["in" | "out"] _name,
 
     class_body: "{" _class_member* "}",
+    // Every predicate reads the attributes again, so the common members come
+    // first; `record R(int x)` would read as a method that returns `record`.
     _class_member:
-        &([attributes] [modifiers] "~" _name) destructor_declaration
+        &([attributes] [modifiers] "record" ["class" | "struct"] _name) record_declaration
+        | &([attributes] [modifiers] _type _member_name [type_parameters] formal_parameters) method_declaration
+        | &([attributes] [modifiers] _type _member_name "=>") expression_bodied_member
+        | &([attributes] [modifiers] _type _member_name property_body) property_declaration
+        | &([attributes] [modifiers] "~" _name) destructor_declaration
         // extension(BitArray bitArray) { ... }, extension<T>(List<T> list) { ... }:
         // C# 14's extension block is a member of a static class. The lexer mints
         // the keyword only where a receiver list can start, so no constructor or
@@ -376,32 +431,29 @@ rust_graph_deep::grammar! { CSHARP {
         | &([attributes] [modifiers] "struct") struct_declaration
         | &([attributes] [modifiers] "interface") interface_declaration
         | &([attributes] [modifiers] "enum") enum_declaration
-        | &([attributes] [modifiers] "record" ["class" | "struct"] _name) record_declaration
+        | &([attributes] [modifiers] KW_UNION) union_declaration
         // public delegate void F(int x): a nested delegate is a type declaration,
         // and the member list had no alternative for one, so the type parsed as
         // a function pointer that was missing its star and the declaration was
         // an ERROR (23 files). The predicate asks for a return type after
         // delegate, so delegate*<...> stays a function pointer field.
-        | &([attributes] [modifiers] "delegate" _type _name [type_parameters] formal_parameters) delegate_declaration
-        | &([attributes] [modifiers] ["implicit" | "explicit"] "operator" _type formal_parameters) conversion_operator_declaration
+        | &([attributes] [modifiers] "delegate" ["ref" ["readonly"]] _type _name [type_parameters] formal_parameters) delegate_declaration
+        | &([attributes] [modifiers] ["implicit" | "explicit"] [_explicit_interface] "operator" ["checked"] _type formal_parameters) conversion_operator_declaration
         // static byte IAdditionOperators<byte, byte, byte>.operator +(byte, byte):
         // an explicit interface implementation names the interface before
         // operator. The interface is read as a name and its type arguments,
         // never through _type, which would take the "." for a qualified type.
-        | &([attributes] [modifiers] _type_head _type_name "." "operator") operator_declaration
-        | &([attributes] [modifiers] _type_head _type_name type_arguments "." "operator") operator_declaration
+        | &([attributes] [modifiers] _type _explicit_interface "operator") operator_declaration
         | &([attributes] [modifiers] _type "operator") operator_declaration
         // `public static implicit operator T(Source s)`: a conversion writes no
         // return type and puts the target type after `operator`, so the
         // shape the rule above expects (`_type "operator"`) never held one and
         // every converting operator was an ERROR in its own member.
         | &([attributes] [modifiers] ("implicit" | "explicit") "operator") conversion_operator_declaration
-        | &([attributes] [modifiers] _type "this") indexer_declaration
+        | &([attributes] [modifiers] _type [_explicit_interface] "this") indexer_declaration
         | &([attributes] [modifiers] "event") event_declaration
-        | &([attributes] [modifiers] _type _member_name [type_parameters] formal_parameters) method_declaration
-        | &([attributes] [modifiers] _type _member_name "=>") expression_bodied_member
-        | &([attributes] [modifiers] _type _member_name property_body) property_declaration
-        | field_declaration
+        // `List<int> rows = null;` compares, read as an expression.
+        | &([attributes] [modifiers] _type _name ("=" | "," | ";" | dimensions)) field_declaration
         // A preprocessor conditional can split a member in two: `bool X =>`
         // above `#if`, `true;` in one branch and a whole statement in the other.
         // The second branch is then code where a member is expected, and with no
@@ -411,11 +463,11 @@ rust_graph_deep::grammar! { CSHARP {
         | &(_expression ";") expression_statement
         | ";",
 
-    method_declaration: [attributes] [modifiers] _type _member_name [type_parameters] formal_parameters [type_parameter_constraints] (block | "=>" _expression ";" | ";"),
-    expression_bodied_member: [attributes] [modifiers] _type _member_name "=>" _expression ";",
-    constructor_declaration: [attributes] [modifiers] _name formal_parameters [constructor_initializer] (block | "=>" _expression ";"),
+    method_declaration: [attributes] [modifiers] _type _member_name [type_parameters] formal_parameters (BRANCH member_alternative)* [type_parameter_constraints] (block | "=>" _ref_expression ";" | ";"),
+    expression_bodied_member: [attributes] [modifiers] _type _member_name "=>" _ref_expression ";",
+    constructor_declaration: [attributes] [modifiers] _name formal_parameters (BRANCH member_alternative)* [constructor_initializer] (block | "=>" _expression ";" | ";"),
     constructor_initializer: ":" ("base" | "this") arguments,
-    destructor_declaration: [attributes] [modifiers] "~" _name empty_arguments block,
+    destructor_declaration: [attributes] [modifiers] "~" _name empty_arguments (block | "=>" _expression ";" | ";"),
     property_declaration: [attributes] [modifiers] _type _member_name property_body [property_tail],
     property_tail: "=" _declared_value ";" | ";",
     property_body: "{" accessor_declaration* "}",
@@ -423,16 +475,17 @@ rust_graph_deep::grammar! { CSHARP {
     // accessor is written with `=>` and no block, and the grammar only knew the
     // block and the `;`, so every property with one failed to parse and took the
     // whole file's record with it.
-    accessor_declaration: [attributes] [modifiers] ("get" | "set" | "init" | "add" | "remove") (block | "=>" _expression ";" | ";"),
+    accessor_declaration: [attributes] [modifiers] ("get" | "set" | "init" | "add" | "remove") (block | "=>" _ref_expression ";" | ";"),
     // `set => _f = value;` is the same rule's third alternative: the arrow body
     // is a value, and a rule that knew only the block and the `;` made every
     // arrow accessor one ERROR.
     // `public object this[int i] => GetItem(i);`: an indexer may be
     // expression-bodied, and only the accessor form was in the rule.
-    indexer_declaration: [attributes] [modifiers] _type "this" indexer_parameters (property_body [property_tail] | "=>" _expression ";"),
+    indexer_declaration: [attributes] [modifiers] _type [_explicit_interface] "this" indexer_parameters (property_body [property_tail] | "=>" _ref_expression ";"),
     indexer_parameters: "[" (parameter %? ",") "]",
     event_declaration: [attributes] [modifiers] "event" _type _member_name event_tail,
-    event_tail: event_accessors | ";" | "=" _expression ";",
+    // `event A Added, Removed;`: one declaration may name several events.
+    event_tail: event_accessors | ["=" _expression] ("," _variable_declarator)* ";",
     event_accessors: "{" accessor_declaration* "}",
     // static abstract T operator +(T left, T right);: an interface operator
     // has no body, and only the block and arrow forms were in the rule, so the
@@ -440,14 +493,18 @@ rust_graph_deep::grammar! { CSHARP {
     // checked operators write checked between operator and its token.
     operator_declaration: [attributes] [modifiers] ["implicit" | "explicit"] _type _operator_name formal_parameters (block | "=>" _expression ";" | ";"),
     _operator_name: _explicit_operator_name | "operator" ["checked"] _operator_token,
-    _explicit_operator_name: _type_name [type_arguments] "." "operator" ["checked"] _operator_token,
+    _explicit_operator_name: _explicit_interface "operator" ["checked"] _operator_token,
+    // `IList<T>.`, `global::System.IFoo.`: the interface a member implements,
+    // through the dot before `this` or `operator`.
+    _explicit_interface: (_type_name [type_arguments] ("." | "::"))+,
     // `public static explicit operator System.Reflection.Metadata.AssemblyDefinitionHandle
     // (System.Reflection.Metadata.EntityHandle handle)`: a conversion operator names
     // its target type AFTER `operator`, so the type the arm expected in front of
     // the keyword was `explicit` itself and every conversion operator - 180 corpus
     // files, and the whole body of each ref assembly - failed to parse.
-    conversion_operator_declaration: [attributes] [modifiers] ["implicit" | "explicit"] "operator" _type formal_parameters (block | "=>" _expression ";" | ";"),
-    _operator_token: PLUS | MINUS | STAR | SLASH | PERCENT | AMP | PIPE | CARET | BANG | TILDE | EQ | NE | LT | GT | LE | GE | INCREMENT | DECREMENT | "true" | "false",
+    conversion_operator_declaration: [attributes] [modifiers] ["implicit" | "explicit"] [_explicit_interface] "operator" ["checked"] _type formal_parameters (block | "=>" _expression ";" | ";"),
+    _operator_token: PLUS | MINUS | STAR | SLASH | PERCENT | AMP | PIPE | CARET | BANG | TILDE | EQ | NE | LT | GT | LE | GE | INCREMENT | DECREMENT | "true" | "false"
+        | "<<" | GT_JOINED [GT_JOINED] (">" | ">=") | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=",
     field_declaration: [attributes] [modifiers] _type _variable_declarator ("," _variable_declarator)* ";",
     // `bool[] values = { true, false };`: a declaration may initialise from a bare
     // array initialiser, which is not an expression, so the declarator held no
@@ -466,22 +523,34 @@ rust_graph_deep::grammar! { CSHARP {
         // declaration was one ERROR and the file fell back (C# corpus: 26 files
         // carry a pointer declarator). `**` is the same operator twice.
         postfix "*" => pointer_type,
-        prefix "*" => pointer_type,
-        postfix "?" => nullable_type,
+        postfix _nullable_mark => nullable_type,
         postfix type_arguments => generic_type,
         postfix "." _type_name => qualified_type,
         postfix "::" _type_name => alias_qualified_type,
         postfix dimensions => array_type,
+        postfix BRANCH _type => alternative_type,
     },
+    // The type after `is` and `as`: a `?` there ends a nullable type only where no
+    // operand follows, or `x is T ? a : b` would lose its conditional.
+    _tested_type: precedence _type_head {
+        postfix NULLABLE | QUESTION_INDEX => nullable_type,
+        postfix &(type_arguments) type_arguments => generic_type,
+        postfix "." _type_name => qualified_type,
+        postfix "::" _type_name => alias_qualified_type,
+        postfix &(rank_specifier) rank_specifier => array_type,
+    },
+    rank_specifier: "[" ","* "]",
     // `delegate* unmanaged<void*, void*, int> callback`: a function pointer type —
     // the shape every interop binding writes — had no rule at all, so each one
     // was an ERROR in the member that held it (119 corpus files). The calling
     // convention is a name (`unmanaged`, `managed`) with an optional ABI
     // (`unmanaged[Cdecl]`), and `delegate*<int, void>` writes none.
     _type_head: _type_name | _predefined_type | tuple_type | function_pointer_type,
-    function_pointer_type: "delegate" "*" [function_pointer_convention] type_arguments,
+    function_pointer_type: "delegate" "*" [function_pointer_convention] _pointed_signature,
+    _pointed_signature: "<" (_pointed_parameter % ",") _gt,
+    _pointed_parameter: ["ref" ["readonly"] | "in" | "out"] _type,
     function_pointer_convention: (KW_UNMANAGED | IDENT) [abi_specifier],
-    abi_specifier: "[" _name "]",
+    abi_specifier: "[" (_name % ",") "]",
     _predefined_type:
         "bool" | "byte" | "sbyte" | "short" | "ushort" | "int" | "uint" | "long" | "ulong"
         | "char" | "float" | "double" | "decimal" | "object" | "string" | "void",
@@ -498,7 +567,7 @@ rust_graph_deep::grammar! { CSHARP {
     // its arguments empty, and the list required a type in every slot, so each
     // comma was an ERROR (24 files).
     type_arguments: "<" _type? ("," _type?)* _gt,
-    _gt: ">" | GT_JOINED,
+    _gt: ">" | GT_END | GT_JOINED,
     formal_parameters: "(" (parameter %? ",") ")",
     // `scoped ref int d`, `ref readonly int e`: a parameter writes two of these
     // and the rule allowed one, so every such signature was one ERROR (62 corpus
@@ -508,12 +577,8 @@ rust_graph_deep::grammar! { CSHARP {
     // a switch section), so the parameter rule names `default_expression`
     // itself. Without it every signature with a defaulted parameter was one
     // ERROR and the whole file fell back to the lexer (180 rows in the corpus).
-    // Native unmanaged: unmanaged is a contextual keyword (a constraint, a
-    // function-pointer convention) and a legal parameter name. It cannot join
-    // _name, where it would stand in the same place as the constraint, so the
-    // parameter names it locally (12 files, all interop marshallers).
-    parameter: [attributes] _parameter_modifier* _type ["?"] _parameter_name ["=" _expression@assign],
-    _parameter_name: _name | "unmanaged",
+    // `string key!!` is the null check .NET wrote before `ThrowIfNull`.
+    parameter: &(KW_ARGLIST) KW_ARGLIST | [attributes] _parameter_modifier* _type _name ["!" FORGIVE] ["=" _expression@assign],
     _parameter_modifier: "this" | "ref" | "out" | "in" | "params" | "scoped" | "readonly",
     arguments: "(" (_argument %? ",") ")",
     // `f(timeout: 5, default)` and `new Foo(reader, path: null)`: a named
@@ -525,7 +590,9 @@ rust_graph_deep::grammar! { CSHARP {
         | &(("ref" | "out" | "in") _type _name) out_declaration
         | ("ref" | "out" | "in") _expression
         | _expression,
-    named_argument: _name ":" _expression,
+    named_argument: _name ":" _argument_value,
+    // `Read(count: out _)`: a named argument may be passed by reference too.
+    _argument_value: &(("ref" | "out" | "in") _type _name) out_declaration | ["ref" | "out" | "in"] _expression,
     out_declaration: ("ref" | "out" | "in") _type _name,
 
     // ---- statements ----
@@ -550,7 +617,11 @@ rust_graph_deep::grammar! { CSHARP {
         | &([attributes] [modifiers] "record" ["class" | "struct"] _name) record_declaration
         | &(_name ":") labeled_statement
         | &("default" ":") switch_default_label
-        | block
+        | using_statement
+        | _plain_statement,
+    _plain_statement:
+        block
+        | BRANCH _statement
         | ";"
         | if_statement
         | while_statement
@@ -559,7 +630,6 @@ rust_graph_deep::grammar! { CSHARP {
         | foreach_statement
         | switch_statement
         | try_statement
-        | using_statement
         | lock_statement
         | return_statement
         | &("throw") throw_statement
@@ -573,8 +643,8 @@ rust_graph_deep::grammar! { CSHARP {
         | expression_statement,
 
     local_variable_declaration: _local_modifiers _type _variable_declarator ("," _variable_declarator)* ";",
-    local_function: [attributes] _local_modifiers _type _name [type_parameters] formal_parameters [type_parameter_constraints] (block | "=>" _expression ";"),
-    using_declaration: "using" _local_modifiers _type _name "=" _expression ";",
+    local_function: [attributes] _local_modifiers _type _name [type_parameters] formal_parameters [type_parameter_constraints] (block | "=>" _ref_expression ";" | ";"),
+    using_declaration: "using" _local_modifiers _type _variable_declarator ("," _variable_declarator)* ";",
     await_using_declaration: "await" using_declaration,
     labeled_statement: _name ":" _statement,
     switch_default_label: "default" ":",
@@ -584,11 +654,14 @@ rust_graph_deep::grammar! { CSHARP {
     for_statement: "for" for_header _statement,
     for_header: "(" [_for_init] ";" [_expression] ";" [_expression ("," _expression)*] ")",
     _for_init:
-        &(_local_modifiers _type _name "=") _local_modifiers _type _variable_declarator ("," _variable_declarator)*
+        &(_local_modifiers _type _name) _local_modifiers _type _variable_declarator ("," _variable_declarator)*
         | _expression ("," _expression)*,
     // await foreach (var x in source): the async form writes await in front.
     foreach_statement: ["await"] "foreach" foreach_header _statement,
-    foreach_header: "(" _local_modifiers _type _name "in" _expression ")",
+    // `foreach ((A a, B b) in pairs)`, `foreach (var (k, v) in map)`: the loop
+    // may take its element apart.
+    foreach_header: "(" _foreach_target "in" _expression ")",
+    _foreach_target: &(_local_modifiers _type _name "in") _local_modifiers _type _name | _expression@cond,
     switch_statement: "switch" parenthesized_expression switch_body,
     switch_body: "{" switch_section* "}",
     // `x switch { Pattern when guard => value, ... }`: each arm is a pattern,
@@ -597,41 +670,56 @@ rust_graph_deep::grammar! { CSHARP {
     switch_expr_body: "{" (switch_expr_arm %? ",") "}",
     switch_expr_arm: _pattern_chain ["when" _expression@assign] "=>" _expression,
     switch_section: (switch_label ":" | "default" ":") _statement*,
-    switch_label: "case" _pattern_chain ["when" _expression],
-    // A pattern is what `is` and `case` take: `int n`, `string`, `not null`,
-    // `3`, `{ Length: 0 }`. A designator names the value the test binds.
-    // `DirectoryInfo { Exists: false }`: a type may carry a property pattern,
-    // then a designator, as in `Point { X: 1 } p`.
-    // `a is [1, ..]`, `case [var first, ..]:` - C# 11 list patterns. The rule
-    // only knew object patterns, so every list pattern was an ERROR.
-    _pattern: pattern_object | list_pattern | _type [pattern_object] [_pattern_designator] | _literal,
-    list_pattern: "[" [list_pattern_items] "]",
-    list_pattern_items: list_pattern_item ("," list_pattern_item)* [","],
-    list_pattern_item: spread_element | _pattern,
+    switch_label: "case" _case_pattern ["when" _expression],
+    // A pattern is what `is`, `case` and a switch arm take: a type with an
+    // optional shape and name (`Point { X: 1 } p`), a shape alone, a list, a
+    // comparison (`> 4`), a constant, or patterns joined by `and`, `or`, `not`.
+    _pattern_chain: _pattern ((KW_AND | KW_OR) _pattern)*,
+    _pattern:
+        &(KW_NOT) KW_NOT _pattern
+        | &("var" positional_pattern) "var" positional_pattern
+        // `case (char)0x9:` is a cast, `(> 1 and < 5)` and `(var a, 0)` are not.
+        | &(cast_type _pattern_cast_operand) _expression@shift
+        | &(positional_pattern) positional_pattern [pattern_object] [_designator_name]
+        | &(list_pattern) list_pattern [_designator_name]
+        // `Max - 1`: an operator after the name makes it a constant, not a type.
+        | &(_dotted_name ("+" | "-" | "/" | "%" | "<<" | GT_JOINED)) _expression@shift
+        | &(_dotted_name ("|" | "&" | "^")) _expression@bor
+        | &(_tested_type) _tested_type [positional_pattern] [pattern_object] [_designator_name]
+        | pattern_object [_designator_name]
+        | relational_pattern
+        | _expression@shift,
+    _pattern_cast_operand: &(cast_type) cast_type | _literal | IDENT | "-" | "~" | "unchecked" | _predefined_type,
+    // `case A | B:`: a label may be a constant expression no pattern can hold.
+    _case_pattern: &(_literal ("|" | "&" | "^")) _expression@bor | _pattern_chain,
+    relational_pattern: ("<" | "<=" | ">" | ">=") _expression@shift,
+    positional_pattern: "(" (_pattern_member %? ",") ")",
+    list_pattern: "[" (_list_pattern_item %? ",") "]",
+    _list_pattern_item: &(SPREAD) slice_pattern | _pattern_chain,
+    slice_pattern: SPREAD [_pattern_chain],
     spread_element: SPREAD [_expression],
     // `_items = [];`, `return [a, ..rest];`: C# 12's collection expression. The
     // expression table had no `[` at all, so every one was an error node, and
     // the recovery after it filed the next `_items[index] = value` under the
     // target `index`.
     collection_expression: "[" [collection_items] "]",
-    collection_items: _collection_item ("," _collection_item)* [","],
+    collection_items: _collection_item %? ",",
     // A range element starts with `..` too (`[1..2]`), and a spread is what
     // `[..a]` means, so the spread is taken only when its token is there.
     _collection_item: &(SPREAD) spread_element | _expression,
     pattern_object: "{" [pattern_members] "}",
-    pattern_members: _pattern_member ("," _pattern_member)*,
-    _pattern_member: _name ":" _pattern,
+    pattern_members: _pattern_member %? ",",
+    // `{ Owner.Name: "x" }`: a member may be a path.
+    _pattern_member: &(_dotted_name ":") _dotted_name ":" _pattern_chain | _pattern_chain,
+    _dotted_name: (_name | _predefined_type) (("." | "::") _type_name)*,
     // A designator is a plain name: `o is string s` binds `s`, but in
     // `o is A or B` the `or` is a combinator, never a binder named `or`.
     // `when` is not a designator: `_ when flag => 1` is a discard with a guard,
     // and the designator would take `when` as its name and fail on `flag`.
-    _pattern_designator: "var" _name | _designator_name,
     _designator_name:
-        IDENT | "async" | "record" | "partial" | "where" | "get" | "set" | "init" | "add"
+        IDENT | "async" | "record" | "partial" | "get" | "set" | "init" | "add"
         | "remove" | "value" | "required" | "global" | "dynamic" | "scoped"
-        | "yield" | "alias" | "not",
-    // `A or B`, `A and not B`: combinators read left to right, each side a pattern.
-    _pattern_chain: _pattern ((KW_AND | KW_OR) [KW_NOT] _pattern)*,
+        | "yield" | "alias" | "file" | KW_VAR | KW_UNMANAGED | KW_NOTNULL,
     try_statement: "try" block catch_clause* [finally_clause],
     catch_clause: "catch" [catch_declaration] ["when" parenthesized_expression] block,
     // `catch (ArgumentException) { }` and `catch (FormatException) when (p)`: the
@@ -653,13 +741,13 @@ rust_graph_deep::grammar! { CSHARP {
     // statement rule tells a local function from a local variable.
     using_header: "(" _using_header_tail ")",
     _using_header_tail:
-        &(_local_modifiers _type _name "=") _local_modifiers _type _name "=" _expression
+        &(_local_modifiers _type _name "=") _local_modifiers _type _variable_declarator ("," _variable_declarator)*
         | _expression,
     lock_statement: "lock" parenthesized_expression _statement,
     checked_statement: ("checked" | "unchecked") block,
     unsafe_statement: "unsafe" block,
     fixed_statement: "fixed" fixed_header _statement,
-    fixed_header: "(" [_local_modifiers] _type _name "=" _expression ")",
+    fixed_header: "(" [_local_modifiers] _type _variable_declarator ("," _variable_declarator)* ")",
     return_statement: "return" [_declared_value] ";",
     throw_statement: "throw" [_expression] ";",
     break_statement: "break" ";",
@@ -667,14 +755,12 @@ rust_graph_deep::grammar! { CSHARP {
     goto_statement: "goto" ("case" _expression | "default" | _name) ";",
     yield_statement: "yield" ("return" _expression | "break") ";",
     expression_statement: _expression ";",
-    // `return (src, hexMap);`, `var pair = (a, b);`, `(a, b) = (b, a);`: C#'s
-    // tuple expression is the only parenthesised form with commas, and the
-    // one-expression rule made every tuple literal in a body an ERROR.
-    parenthesized_expression: "(" _tuple_item ("," _tuple_item)* ")",
-    // `(Hash: h, Seed: s)`: a tuple element may carry a name, and the name is
-    // part of the tuple's shape (`(x: 1)` is a one-element named tuple). The
-    // predicate keeps `(a ? b : c)` an expression: only `name :` is a name.
-    _tuple_item: &(_name ":") named_tuple_element | _expression,
+    // `(a + b)`, `return (src, hexMap);`, `(int a, var b) = pair;`: one rule, for a
+    // tuple is known only at its comma, and a predicate that looked for it read
+    // every nested parenthesis twice at each level.
+    parenthesized_expression: "(" _tuple_element_value ("," _tuple_element_value)* ")",
+    // `(Hash: h, Seed: s)`: a tuple element may carry a name. The predicate
+    // keeps `(a ? b : c)` an expression: only `name :` is a name.
     named_tuple_element: _name ":" _expression,
 
     // ---- expressions ----
@@ -685,11 +771,12 @@ rust_graph_deep::grammar! { CSHARP {
         // (a ref local or a ref field in a constructor), and only the plain
         // value was read, so every `= ref` was an ERROR (6 files).
         assign: right "=" ["ref"] | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | GT_JOINED ">=" | GT_JOINED GT_JOINED ">=" | "??=" => assignment_expression,
-        cond: postfix "?" _expression ":" _expression@cond => conditional_expression,
+        left BRANCH => alternative_expression,
+        cond: postfix "?" _ref_expression ":" _else_value => conditional_expression,
         // `arr[1..^1]`, `Take(0..5)`, `[..]`: C# 8's range operator, with an
         // omitted operand on either side. `..` was only a spread inside a
         // collection or a list pattern, so a range anywhere else was an ERROR.
-        range: left ".." => range_expression,
+        range: postfix ".." [_expression@nullish] => range_expression,
         nullish: left "??" => binary_expression,
         left "||" => binary_expression,
         left "&&" => binary_expression,
@@ -708,7 +795,7 @@ rust_graph_deep::grammar! { CSHARP {
         // constant, or a property pattern), not an expression. Read as a
         // binary operand, the designator after the type was one MISSING per
         // line and the whole file fell back (C# corpus: 15 files).
-        type_test: postfix "is" [KW_NOT] _pattern_chain => is_pattern,
+        type_test: postfix "is" _pattern_chain => is_pattern,
         shift: left "<<" | GT_JOINED ">" | GT_JOINED GT_JOINED ">" => binary_expression,
         add: left "+" | "-" => binary_expression,
         mul: left "*" | "/" | "%" => binary_expression,
@@ -719,6 +806,8 @@ rust_graph_deep::grammar! { CSHARP {
         postfix "++" | "--" => postfix_expression,
         postfix arguments => invocation_expression,
         postfix "?." _name => conditional_member_access,
+        // `files?` with `.Skip(1)` on the next line.
+        postfix NULLABLE "." _name => conditional_member_access,
         postfix "?." arguments => conditional_invocation,
         postfix "." _name => member_access,
         // `p->field`: a pointer member access. `->` was a token with no rule,
@@ -730,7 +819,8 @@ rust_graph_deep::grammar! { CSHARP {
         postfix "::" _name => alias_qualified_expression,
         postfix "." type_arguments _name => member_access,
         postfix subscript => element_access,
-        postfix "!" => null_forgiving,
+        postfix QUESTION_INDEX subscript => element_access,
+        postfix "!" | FORGIVE => null_forgiving,
         with_expr: postfix "with" object_initializer => with_expression,
         // `x switch { null => 0, _ => x }`: a switch expression is a postfix on
         // the value it switches on. Without it the whole initialiser was an
@@ -740,10 +830,13 @@ rust_graph_deep::grammar! { CSHARP {
         postfix &(type_arguments arguments) type_arguments arguments => generic_invocation,
     },
 
+    _else_value: ["ref"] _expression@cond,
+
     _primary:
         &(lambda_parameters "=>") lambda_parameters
         | &("@" _name) _name
         | &(cast_type _cast_operand) cast_expression
+        | &("var" tuple_designation) "var" tuple_designation
         | parenthesized_expression
         | collection_expression
         // `a[..5]`, `a[..]`: a range that starts the expression. Read here and
@@ -755,20 +848,25 @@ rust_graph_deep::grammar! { CSHARP {
         | "this"
         | "base"
         | &("new" array_specifier) implicit_array_creation
+        | &("new" tuple_type dimensions) object_creation
         | &("new" arguments) implicit_creation
         // `Error = delegate(object sender, ErrorEventArgs args) { ... }`: C# 2's
         // anonymous method is a value, and the grammar only knew `delegate`
         // as the head of a type declaration, so every handler written that
         // way failed inside its initialiser.
-        | &("delegate") anonymous_method
-        | &("new" anonymous_body) anonymous_object
-        | object_creation
+        | anonymous_method
+        | &(("async" | "static") "delegate") ("async" | "static") anonymous_method
+        | &("new" _type) object_creation
+        // Last, so no predicate reads its body: one that did would read it
+        // twice a level, and test data nests anonymous objects a dozen deep.
+        | anonymous_object
         // `x ?? throw new ArgumentNullException(nameof(x))`, `=> throw new
         // NotImplementedException()`: C# 7 put `throw` in expression position,
         // and the grammar only knew it as a statement, so every null-coalescing
         // guard and every throw-bodied member failed (NotImplementedException
         // alone: 58 files).
-        | &("throw") throw_expression
+        | throw_expression
+        | query_expression
         | typeof_expression
         | sizeof_expression
         | nameof_expression
@@ -803,7 +901,8 @@ rust_graph_deep::grammar! { CSHARP {
     lambda_parameter_clause: lambda_parameter_list | _name,
     lambda_parameter_list: "(" (lambda_parameter %? ",") ")",
     _lambda_modifier: "static" | "async",
-    lambda_parameter: [attributes] [_local_modifiers] _type _name | _name,
+    lambda_parameter: [attributes] _parameter_modifier* _lambda_name ["=" _expression@cond],
+    _lambda_name: &(_type _name) _type _name | _name,
     cast_type: "(" _type ")",
     cast_expression: cast_type _expression@unary,
     // `(OverrideMode)(_mode & ModeMask)`, `(ExpressionType)(-1)`: the spec reads
@@ -834,25 +933,63 @@ rust_graph_deep::grammar! { CSHARP {
     array_rank_specifier: "[" ","+ "]",
     anonymous_object: "new" anonymous_body,
     anonymous_body: "{" (_anonymous_member %? ",") "}",
-    _anonymous_member: _name "=" _expression,
+    _anonymous_member: &(_name "=") _name "=" _expression | _expression,
     object_initializer: "{" (_initializer_item %? ",") "}",
     // `int[,] table = { { 00, 02 }, { 06, 01 } }`: a multidimensional initialiser
     // nests its rows, and an item could only be an expression - a brace is
     // not one - so every row was an ERROR of its own (the four Lunisolar
     // calendars: 1,562 error nodes in KoreanLunisolarCalendar.cs alone).
-    _initializer_item: &(_name "=") _name "=" _expression | array_initializer | _expression,
+    _initializer_item:
+        &(_name "=") _name "=" _member_value
+        // `[key] = value`: an indexer entry, not a collection expression.
+        | &(subscript "=") subscript "=" _member_value
+        | array_initializer
+        | _expression,
+    // `Converters = { a, b }`: a member's own initialiser has no `new`.
+    _member_value: array_initializer | _ref_expression,
     array_initializer: "{" (_initializer_item %? ",") "}",
-    subscript: "[" _expression ("," _expression)* "]",
+    subscript: "[" (_argument %? ",") "]",
     range_prefix: SPREAD [_expression@assign],
     throw_expression: "throw" _expression,
     typeof_expression: "typeof" parenthesized_type,
     sizeof_expression: "sizeof" parenthesized_type,
     nameof_expression: "nameof" nameof_arguments,
-    nameof_arguments: "(" _expression ")",
+    nameof_arguments: "(" (&(_dotted_name type_arguments) _type | _expression) ")",
     parenthesized_type: "(" _type ")",
-    checked_expression: ("checked" | "unchecked") checked_arguments,
+    checked_expression: ("checked" | "unchecked" | "unsafe") checked_arguments,
     checked_arguments: "(" _expression ")",
-    stackalloc_expression: "stackalloc" _type [array_initializer],
+    // `stackalloc char[64].Slice(0, n)` slices what it allocates.
+    stackalloc_expression: "stackalloc" (_allocated_type dimensions | rank_specifier) [array_initializer],
+    _allocated_type: precedence _type_head {
+        postfix "*" => pointer_type,
+        postfix type_arguments => generic_type,
+        postfix "." _type_name => qualified_type,
+        postfix "::" _type_name => alias_qualified_type,
+    },
+
+    // `(int a, var b) = pair;`, `var (a, b) = pair;`: a deconstruction declares
+    // its names inside the tuple.
+    _tuple_element_value: &(_tested_type _name) declaration_expression | &("var" tuple_designation) "var" tuple_designation | &(_name ":") named_tuple_element | _expression,
+    declaration_expression: _type _name,
+    tuple_designation: "(" (_designation % ",") ")",
+    _designation: _name | tuple_designation,
+
+    // ---- queries ----
+
+    // `from x in xs where x.Ok orderby x.Name select x`.
+    query_expression: from_clause _query_body,
+    _query_body: _query_clause* (select_clause | group_clause) [query_continuation],
+    query_continuation: "into" _name _query_body,
+    _query_clause: from_clause | let_clause | where_clause | join_clause | orderby_clause,
+    from_clause: "from" _range_variable "in" _expression,
+    _range_variable: &(_type _name) _type _name | _name,
+    let_clause: "let" _name "=" _expression,
+    where_clause: "where" _expression,
+    join_clause: "join" _range_variable "in" _expression "on" _expression "equals" _expression ["into" _name],
+    orderby_clause: "orderby" _ordering ("," _ordering)*,
+    _ordering: _expression ["ascending" | "descending"],
+    select_clause: "select" _expression,
+    group_clause: "group" _expression "by" _expression,
 
     // `object IEnumerator.Current { get { … } }`, `void IDisposable.Dispose()`:
     // an explicit interface implementation names its member with a dotted
@@ -864,7 +1001,7 @@ rust_graph_deep::grammar! { CSHARP {
     // `ICollection`, and that form failed to parse and took the class body
     // with it. The predicate asks for a dot after the segment, so a generic
     // method's `Foo<T>(` - no dot - keeps its own `type_parameters`.
-    _member_name: &(_member_segment ".") _member_segment ("." _member_segment)* | _name ("." _member_segment)*,
+    _member_name: &(_member_segment ("." | "::")) _member_segment (("." | "::") _member_segment)* | _name,
     // `int IOptions<CacheOptions>.Value { get; }`: an explicit interface
     // implementation may name a generic interface, and a type argument
     // between the dots is not a name, so that member did not parse and took
@@ -877,8 +1014,8 @@ rust_graph_deep::grammar! { CSHARP {
     _plain_name:
         IDENT | "async" | "record" | "partial" | "where" | "get" | "set" | "init" | "add"
         | "remove" | "value" | "when" | "required" | "global" | "dynamic" | "scoped"
-        | "yield" | "alias" | "not" | "file" | "extension",
-    _type_name: _name | KW_VAR,
+        | "yield" | "alias" | "not" | "file" | "extension" | "__arglist" | "var" | "unmanaged" | "notnull",
+    _type_name: _name,
 } }
 
 /// One token at the cursor.
