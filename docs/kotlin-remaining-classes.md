@@ -1,34 +1,38 @@
 # Kotlin: the remaining loss classes
 
-State after `748313ad`: **98 loss rows** on `corpus45/kotlin` (8,138 `.kt`/`.kts`
-files), 20 of them Kotlin rows over 19 files; the Kotlin FRCE table is 19
-fallbacks, leading reason `DifferentialNameValue` (2,232 LOC). Measured with the
-pinned corpus on the rented box:
+State of 2026-12-24 on `corpus45/kotlin` (8,138 `.kt`/`.kts` files, 7,984 of them
+read): **31 fallbacks**, 90 before. 13 loss rows over 12 files, 68 over 46 before.
 
-    RG_LOSSES=1 RG_AUDIT=1 rust-graph build /root/corpus45/kotlin --no-cache --frce-report
+    RG_LOSSES=1 RG_AUDIT=1 rust-graph build corpus45/kotlin --no-cache --frce-report
 
-## Ranking
+## What remains
 
-| class | rows | what disagrees | examples |
-| --- | ---: | --- | --- |
-| continued statement | 10 | The one-pass reader keeps a whole statement in one event at its head line; the CST writes one event per line and the guard pairs by line, so the names written on the following lines are missing: `it`, `objectFactory`, `try`/`cause`/`Throwable`, `override`/`Entry`. | `CommonizerTasks.kt:58`, `KotlinJsIrLinkConfig.kt:39`, `ProcessedFilesCache.kt:162`, `TestApplicationEngine.kt:108` |
-| no parsed value | 5 | A `call`, `var` or `symbol` the lexer records has no counterpart: `jClass`, `field = ArrayList`, `get`, `properties`. | `TypesJVM.kt:52`, `ArtifactRequestBuilder.kt`, `CInteropCommonizerTask.kt:177` |
-| head-line value | 4 | The head line's value differs by one name (`m:[m:[0,0]]` against the lexer's calls). | `build.gradle.kts:434`, `MapJsTest.kt:467` |
-| name / tuple | 1 | A merged chain where the lexer writes a tuple. | `configurationFromTemplate.kt:174` |
+| class | files | what they are |
+| --- | ---: | --- |
+| `CST_DEGRADED:recovery` | 19 | Files that are no Kotlin yet: test templates of the Gradle plugin with placeholders between the statements, the Maven archetype (`package ${package}`), and two `DontCompile.kt` that are wrong on purpose. |
+| `CST_MISSING_KIND:call`, `PAIR_AMBIGUOUS:1` in a template | 11 | `build.gradle.kts` with a placeholder where a name or a value belongs (`<targetA>`, `<is_static>`, `<JsEngine>`). Each reader makes its own sense of the brackets. |
+| the same in Kotlin | 1 | `SymbolsAnalysisPlugin.kt:80`, below. |
 
-## Tried and flat
+`SymbolsAnalysisPlugin.kt:80` is `} override x.y applyIf { … }`: a chain of infix
+calls behind a lambda of several lines. The one-pass reader has closed the
+statement with the lambda, so it reads the chain as one of its own and pairs its
+words differently. Leaving a word out would end the fallback and lose a true name.
 
-- 99 -> 99: extending the continued-statement scan past the call and joining `::`
-  chains (reverted).
-- 99 -> 98: the same scan emitting a merge when the head call is unnamed and keeping
-  every name it sees (`748313ad`, kept).
-- 98 -> 98: naming each member's last segment as well (`Map.Entry` also `Entry`) in the
-  K27/K28 scans (reverted).
+## What the 90 were
+
+- The one-pass reader skipped the value of every property: `val x = f()` left no
+  event and no call. It also opened a function for every call with a block
+  (`tasks.register("x") {`), 12,594 of them on this corpus.
+- The CST side did not walk the tree for its values. It scanned the text again,
+  line by line, to imitate the other reader (2,100 lines). The forms are read from
+  the tree now, and each call is recorded once.
+- A line break ended a statement by the next character alone. It takes the state of
+  the line: an infix name, an annotation or an open list of type arguments goes on,
+  a leading sign does not.
+- Forms the grammar had no rule for: loops without a block, `companion { }`, backing
+  fields, context types, named destructuring, guards in `when`, `$$"…"`.
 
 ## Where the next attempt should start
 
-The continued-statement class is not one bug: each row's best CST candidate misses
-one or two names that the lexer writes inside a nested lambda or a `try` body after
-the call. A wider scan has now been tried twice with no net move; the next attempt
-should debug one row's event ownership (`RG_GUARD_DEBUG=1` on the single file)
-instead of widening the scan again.
+Not at the count: 30 of the 31 files are no Kotlin. Open are facts neither reader
+writes, such as the types of properties and the operators behind an infix name.
