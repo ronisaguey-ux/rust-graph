@@ -40,6 +40,107 @@ pub(super) fn code_text(src: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// OCaml's reserved words, none of which is a callee or an argument.
+pub(super) fn is_reserved(word: &str) -> bool {
+    matches!(
+        word,
+        "and" | "as" | "assert" | "asr" | "begin" | "class" | "constraint" | "do" | "done" | "downto" | "else" | "end"
+            | "exception" | "external" | "for" | "fun" | "function" | "functor" | "if" | "in" | "include" | "inherit"
+            | "initializer" | "land" | "lazy" | "let" | "lor" | "lsl" | "lsr" | "lxor" | "match" | "method" | "mod"
+            | "module" | "mutable" | "new" | "nonrec" | "object" | "of" | "open" | "or" | "private" | "rec" | "sig"
+            | "struct" | "then" | "to" | "try" | "type" | "val" | "virtual" | "when" | "while" | "with"
+    )
+}
+
+/// What one call's argument list may name before the reader stops.
+const MAX_ARGUMENT_ATOMS: usize = 64;
+
+/// The atoms applied to the callee that ends at `at` in `code`: `f x (g 1) ~y`
+/// gives `x g 0 y`, a name as written and a constant as `0`. An application
+/// runs over line ends and stops at an operator, a separator, a reserved word
+/// or the bracket that holds it; inside a bracketed argument everything counts.
+pub(super) fn argument_atoms(code: &str, at: usize) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let mut atoms = Vec::new();
+    let mut depth = 0usize;
+    let mut at = at;
+    while at < bytes.len() && atoms.len() < MAX_ARGUMENT_ATOMS {
+        let byte = bytes[at];
+        if byte.is_ascii_digit() || byte == b'"' {
+            let quote = byte == b'"';
+            at += 1;
+            while at < bytes.len() && if quote { bytes[at] != b'"' } else { is_word(bytes[at]) || bytes[at] == b'.' } {
+                at += 1;
+            }
+            at += usize::from(quote);
+            atoms.push("0");
+        } else if is_word(byte) {
+            let start = at;
+            while at < bytes.len()
+                && (is_word(bytes[at])
+                    || bytes[at] == b'\''
+                    || (bytes[at] == b'.' && bytes.get(at + 1).is_some_and(|next| is_word(*next))))
+            {
+                at += 1;
+            }
+            let word = &code[start..at];
+            if !is_reserved(word) {
+                atoms.push(word);
+            } else if depth == 0 {
+                break;
+            }
+        } else {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth == 0 => break,
+                b')' | b']' | b'}' => depth -= 1,
+                // `~f`, `~f:x`, `?x`, `!r` and `` `Tag `` are arguments too.
+                b'~' | b'?' | b'!' | b'`' => {}
+                b':' if atoms.last().is_some_and(|_| labels(bytes, at)) => {}
+                _ if byte.is_ascii_whitespace() || depth > 0 => {}
+                _ => break,
+            }
+            at += 1;
+        }
+    }
+    atoms
+}
+
+/// Whether the name at `at` can be a callee: it is neither an argument of the
+/// application before it (`x` in `f x (g y)`) nor the name of an attribute or
+/// extension node (`[@@deprecated "..."]`, `match%lwt e with`).
+pub(super) fn is_callee(code: &str, at: usize) -> bool {
+    let bytes = code.as_bytes();
+    if at > 0 && matches!(bytes[at - 1], b'@' | b'%') {
+        let sigils = bytes[..at].iter().rev().take_while(|byte| matches!(**byte, b'@' | b'%')).count();
+        let before = bytes[..at - sigils].last().copied().unwrap_or(b' ');
+        return before != b'[' && !is_reserved(word_before(code, at - sigils));
+    }
+    let mut end = at;
+    while end > 0 && (bytes[end - 1].is_ascii_whitespace() || matches!(bytes[end - 1], b'~' | b'?' | b'!' | b'`')) {
+        end -= 1;
+    }
+    match bytes[..end].last() {
+        None => true,
+        Some(b')' | b']' | b'}' | b'"') => false,
+        Some(b':') => !labels(bytes, end - 1),
+        Some(byte) if is_word(*byte) || *byte == b'\'' => is_reserved(word_before(code, end)),
+        Some(_) => true,
+    }
+}
+
+/// The word that ends at `end`, empty when none does.
+fn word_before(code: &str, end: usize) -> &str {
+    let start = code.as_bytes()[..end].iter().rposition(|byte| !is_word(*byte) && *byte != b'\'');
+    &code[start.map_or(0, |start| start + 1)..end]
+}
+
+/// Whether the `:` at `at` closes a label, `~name:` or `?name:`.
+fn labels(bytes: &[u8], at: usize) -> bool {
+    let name = bytes[..at].iter().rposition(|byte| !is_word(*byte) && *byte != b'\'');
+    name.is_some_and(|sigil| sigil + 1 < at && matches!(bytes[sigil], b'~' | b'?'))
+}
+
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
@@ -129,7 +230,7 @@ fn character_end(bytes: &[u8], at: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::code_text;
+    use super::{argument_atoms, code_text, is_callee};
 
     #[test]
     fn comments_are_blank_and_positions_hold() {
@@ -160,5 +261,34 @@ mod tests {
     fn a_character_is_a_constant_and_a_prime_is_a_name() {
         assert_eq!(code_text(r#"f '"' '\'' '\xff' 'é' c"#), "f 0   0    0      0    c");
         assert_eq!(code_text("let x' = g x'' (y : 'a) (z : 'b)"), "let x' = g x'' (y : 'a) (z : 'b)");
+    }
+
+    fn arguments(code: &str) -> Vec<&str> {
+        argument_atoms(code, code.find(' ').unwrap_or(code.len()))
+    }
+
+    #[test]
+    fn arguments_are_the_atoms_applied_to_the_callee() {
+        assert_eq!(arguments("ref true"), ["true"]);
+        assert_eq!(arguments("f x (g 1 y) M.z ; h"), ["x", "g", "0", "y", "M.z"]);
+        assert_eq!(arguments("f ~cmp ~key:k ?limit:3 !r `Tag -> e"), ["cmp", "key", "k", "limit", "0", "r", "Tag"]);
+        assert_eq!(arguments("f \"   \" a' |> g"), ["0", "a'"]);
+    }
+
+    #[test]
+    fn an_application_ends_where_ocaml_ends_it() {
+        assert_eq!(arguments("room a x then ()"), ["a", "x"]);
+        assert_eq!(arguments("split l in (x, y)"), ["l"]);
+        assert_eq!(arguments("f a\n  b + c"), ["a", "b"]);
+        assert_eq!(arguments("f (fun x -> x :: l) y) z"), ["x", "x", "l", "y"]);
+        assert_eq!(arguments("f : int"), [""; 0]);
+    }
+
+    #[test]
+    fn an_argument_is_no_callee() {
+        let callee = |code: &str| is_callee(code, code.find("it ").unwrap_or(0));
+        assert!(callee("it x") && callee("then it x") && callee("(it x)") && callee("a + it x"));
+        assert!(!callee("f it (g y)") && !callee("f (a) it (b)") && !callee("f ~key:it (b)") && !callee("f !it (b)"));
+        assert!(!callee("[@@it \" \"]") && !callee("match%it e with"));
     }
 }

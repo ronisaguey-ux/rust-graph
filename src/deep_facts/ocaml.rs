@@ -3,12 +3,12 @@
 use super::*;
 
 mod code_text;
-use code_text::code_text;
+use code_text::{argument_atoms, code_text, is_callee, is_reserved};
 
 impl<'a> Walker<'a> {
     pub(crate) fn augment_ocaml(&mut self) {
-        let code = code_text(std::str::from_utf8(self.src).unwrap_or(""));
-        let lines: Vec<&str> = code.lines().collect();
+        let source_code = code_text(std::str::from_utf8(self.src).unwrap_or(""));
+        let lines: Vec<&str> = source_code.lines().collect();
         let n_lines = lines.len();
         if n_lines == 0 || self.facts.symbols.is_empty() {
             return;
@@ -97,6 +97,9 @@ impl<'a> Walker<'a> {
         let mut per_line_tokens: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
         let mut prev_last_id: Option<String> = None;
         let mut prev_arrow_id: Option<String> = None;
+        // The byte that ends the binding head being read: in `let f x y =` and
+        // `fun x y ->` the names are bound, not applied.
+        let mut head_end: Option<u8> = None;
 
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln = idx + 1;
@@ -121,8 +124,12 @@ impl<'a> Walker<'a> {
             }
 
             let cb = code.as_bytes();
+            // Where this line's code starts in the file, for the arguments a
+            // call takes from the lines below it.
+            let code_at = raw_line.as_ptr() as usize - source_code.as_ptr() as usize
+                + (raw_line.len() - raw_line.trim_start().len());
             if code.starts_with('(') && !code.starts_with("(*") {
-                if let Some(ref callee) = prev_last_id {
+                if let Some(callee) = prev_last_id.as_ref().filter(|callee| !is_reserved(callee)) {
                     let mut mcands: Vec<String> = vec![callee.clone()];
                     if let Some((_, tail)) = callee.rsplit_once('.') {
                         mcands.push(tail.to_string());
@@ -170,11 +177,18 @@ impl<'a> Walker<'a> {
                         || matches!(cb[kf], b'"' | b'\'' | b'[' | b'{' | b'`' | b'~' | b'?' | b'!' | b'(')
                     );
                     last_id_on_line = Some(raw_id.to_string());
+                    match raw_id {
+                        "let" | "and" | "method" => head_end = Some(b'='),
+                        "fun" => head_end = Some(b'>'),
+                        "in" => head_end = None,
+                        _ => {}
+                    }
+                    let next_word_end = code[kf..].bytes().position(|b| !is_id_cont(b)).map_or(code.len(), |length| kf + length);
                     if (is_paren_call || is_juxt_call)
-                        && !matches!(
-                            raw_id,
-                            "let" | "and" | "in" | "end" | "then" | "else"
-                        )
+                        && head_end.is_none()
+                        && !is_reserved(raw_id)
+                        && is_callee(&source_code, code_at + st)
+                        && !is_reserved(&code[kf..next_word_end])
                     {
                         let mut cands: Vec<String> = vec![raw_id.to_string()];
                         if let Some((_, tail)) = raw_id.rsplit_once('.') {
@@ -195,8 +209,20 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        let args_s = if is_paren_call && kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]" } else { "[0]" };
-                        toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
+                        let mut args = String::new();
+                        if !code[kf..].starts_with("()") {
+                            for atom in argument_atoms(&source_code, code_at + j) {
+                                if !args.is_empty() { args.push(','); }
+                                if atom == "0" {
+                                    args.push('0');
+                                } else {
+                                    args.push_str(r#"["n","#);
+                                    push_string(&mut args, atom);
+                                    args.push(']');
+                                }
+                            }
+                        }
+                        toks.push(format!(r#"["c",0,{recv},[{args}]]"#));
                     }
                     let mut n_out = r#"["n","#.to_string();
                     push_string(&mut n_out, raw_id);
@@ -213,6 +239,11 @@ impl<'a> Walker<'a> {
                         }
                     }
                     continue;
+                }
+                // `=` ends a `let` head and the `>` of `->` a `fun` head; a
+                // `:` ends a method's, which a class type gives no body.
+                if head_end == Some(cb[j]) || (cb[j] == b':' && code.starts_with("method ")) {
+                    head_end = None;
                 }
                 j += 1;
             }
@@ -245,6 +276,8 @@ impl<'a> Walker<'a> {
             })
             .collect();
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        // Inside an `external`, whose `=` names a primitive and binds no value.
+        let mut in_external = false;
 
         for ln in 1..=n_lines {
             let code = per_line_code[ln].as_str();
@@ -270,8 +303,11 @@ impl<'a> Walker<'a> {
             }
             let mut cur = ln + 1;
             let max_cur = (ln + if pdepth > 0 { 40 } else { 15 }).min(n_lines);
+            // Two lines of code beyond this one, whatever comments stand between.
+            let mut code_lines = 0;
             while cur <= max_cur {
-                if pdepth <= 0 && cur > ln + 2 { break; }
+                if pdepth <= 0 && code_lines == 2 { break; }
+                code_lines += usize::from(!per_line_code[cur].is_empty());
                 for t in &per_line_tokens[cur] {
                     if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
                     else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
@@ -289,7 +325,25 @@ impl<'a> Walker<'a> {
 
             let mut emitted_a: std::collections::HashSet<String> = std::collections::HashSet::new();
             let cb = code.as_bytes();
-            let mut scan_from = 0usize;
+            in_external |= code.starts_with("external ");
+            let mut scan_from = if in_external { code.len() } else { 0 };
+            if in_external && code.contains('=') { in_external = false; }
+            // `info.size <- e` assigns the field it names.
+            for (arrow, _) in code.match_indices("<-") {
+                let lhs = code[..arrow].trim_end();
+                let start = lhs.bytes().rposition(|b| !is_id_cont(b) && b != b'.').map_or(0, |at| at + 1);
+                let target = &lhs[start..];
+                if target.is_empty() || !is_id_start(target.as_bytes()[0]) || !emitted_a.insert(target.to_string()) { continue; }
+                let mut ev = format!(r#"["a",{ln32},["#);
+                push_string(&mut ev, target);
+                ev.push_str("],");
+                ev.push_str(&val_json);
+                ev.push_str(",0]");
+                for &tsi in &target_syms {
+                    let call = format!(r#"["c",{},"#, safe_call_idx[tsi]);
+                    extra_events[tsi].push(ev.replace(r#"["c",0,"#, &call));
+                }
+            }
             while let Some(rel_ep) = code[scan_from..].find('=') {
                 let ep = scan_from + rel_ep;
                 scan_from = ep + 1;
