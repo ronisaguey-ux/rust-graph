@@ -1,16 +1,17 @@
-//! Crystal from tokens: one expression parser over the precedence table of
-//! Crystal's own parser.
+//! Crystal and Ruby from tokens: one expression parser over the precedence
+//! table that both languages have.
 //!
-//! `crystal_tokens` has decided what every token is where it stands, so nothing
-//! here looks at a blank. What the tree means is in `crystal_record.rs`;
+//! `crystal_tokens` and `ruby_tokens` have decided what every token is where it
+//! stands, so nothing here looks at a blank. What the tree means is in `crystal_record.rs`;
 //! `src/deep_facts/crystal.rs` builds the same tree off the CST.
 
 use super::crystal_record::Writer;
-use super::crystal_tree::{field, hole, label, unquoted, Control, Expr, Node, Try};
+use super::crystal_tree::{field, hole, label, omitted, symbol, unquoted, Control, Expr, Node, Try};
 use super::fortran::MAX_DEPTH;
 use super::Parser;
 use crate::lexer::crystal_scan::Level;
 use crate::lexer::crystal_tokens::{Bracket, Class, Cutter};
+use crate::lexer::ruby_tokens;
 
 /// How tightly what is no infix operator holds, among the levels of `power`.
 const MODIFIER: u8 = 0;
@@ -58,29 +59,42 @@ struct Reader<'a> {
     depth: u32,
     /// The last line read.
     line: u32,
+    ruby: bool,
 }
 
 impl Parser<'_> {
     pub(super) fn run_crystal(&mut self) {
-        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let mut cutter = Cutter::default();
+        let program = self.crystal_program(false, |src, start| cutter.next(src, start));
+        Writer::new(self).statement(&program);
+    }
+
+    pub(super) fn run_ruby(&mut self) {
+        let mut cutter = ruby_tokens::Cutter::default();
+        let program = self.crystal_program(true, |src, start| cutter.next(src, start));
+        Writer::ruby(self, &program);
+    }
+
+    fn crystal_program(&mut self, ruby: bool, mut cut: impl FnMut(&[u8], usize) -> (Class, usize)) -> Expr {
+        let mut toks = Vec::new();
         let (mut start, mut line) = (0, 1);
         while start < self.src.len() {
-            let (class, end) = cutter.next(self.src, start);
+            let (class, end) = cut(self.src, start);
             if !matches!(class, Class::Blank | Class::Comment) {
                 toks.push(Token { class, start, end, line });
             }
             line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
             start = end;
         }
-        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
+        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1, ruby };
         let mut items = Vec::new();
         while reader.at < reader.toks.len() {
             items.append(&mut reader.list());
             reader.at += 1;
         }
-        Writer::new(self).statement(&Expr::new(Node::Body(items), 1, line));
         self.facts.symbols[0].end_line = line;
         self.facts.lines = line;
+        Expr::new(Node::Body(items), 1, line)
     }
 }
 
@@ -140,6 +154,7 @@ impl<'a> Reader<'a> {
             Some(Class::Name | Class::Constant | Class::Number | Class::Instance | Class::Shared | Class::Symbol) => true,
             Some(Class::Text | Class::Regex | Class::Broken | Class::StringOpen | Class::Stem | Class::Label) => true,
             Some(Class::Implicit | Class::Global | Class::Prefix | Class::Proc | Class::Declare) => true,
+            Some(Class::Omitted | Class::Not | Class::HeredocOpen | Class::LeadOpen) => true,
             Some(Class::Open(bracket)) => matches!(
                 bracket,
                 Bracket::Group | Bracket::Array | Bracket::Tuple | Bracket::Macro | Bracket::Choice | Bracket::Inner
@@ -209,7 +224,7 @@ impl<'a> Reader<'a> {
             left = match class {
                 Class::Modifier if least == MODIFIER => {
                     let word = self.bump();
-                    let test = self.value();
+                    let test = if self.ruby { self.condition() } else { self.value() };
                     Expr::modified(left, word, test)
                 }
                 Class::Infix(level) if power(level).0 >= least => {
@@ -261,6 +276,13 @@ impl<'a> Reader<'a> {
                 }
                 Class::Dot => {
                     let path = self.bump() == b"::";
+                    // `a.(b)` is `a.call(b)`.
+                    if self.ruby && self.class() == Some(Class::Open(Bracket::Group)) {
+                        let name = self.expr(Node::Name("call".to_string()), self.here());
+                        let args = self.items(Bracket::Group);
+                        left = Expr::call(Expr::member(left, name, false), args, self.line);
+                        continue;
+                    }
                     let field = self.field();
                     Expr::member(left, field, path)
                 }
@@ -289,7 +311,7 @@ impl<'a> Reader<'a> {
                     items.insert(0, left);
                     self.expr(Node::Merge(items), line)
                 }
-                Class::StringOpen => {
+                Class::StringOpen | Class::HeredocOpen => {
                     let mut items = self.string();
                     items.insert(0, left);
                     self.expr(Node::Merge(items), line)
@@ -318,6 +340,27 @@ impl<'a> Reader<'a> {
         }
         let op = self.bump();
         let right = self.nested(Self::value);
+        Expr::infix(op, left, right)
+    }
+
+    /// `a and b` after an `if` that ends a statement.
+    fn condition(&mut self) -> Expr {
+        let mut left = self.nested(Self::side);
+        while self.class() == Some(Class::Infix(Level::Words)) {
+            let op = self.bump();
+            let right = self.nested(Self::side);
+            left = Expr::infix(op, left, right);
+        }
+        left
+    }
+
+    fn side(&mut self) -> Expr {
+        let left = self.expression(DO);
+        if self.class() != Some(Class::Infix(Level::Assign)) {
+            return left;
+        }
+        let op = self.bump();
+        let right = self.nested(Self::side);
         Expr::infix(op, left, right)
     }
 
@@ -373,8 +416,14 @@ impl<'a> Reader<'a> {
                 let name = self.expr(Node::Written(hole(&items), items), line);
                 return self.written(name);
             }
-            Class::StringOpen => {
+            Class::StringOpen | Class::HeredocOpen => {
                 let items = self.string();
+                return self.expr(Node::Merge(items), line);
+            }
+            // The body of a heredoc before the value it is not part of.
+            Class::LeadOpen => {
+                let mut items = self.string();
+                items.push(self.nested(Self::operand));
                 return self.expr(Node::Merge(items), line);
             }
             _ => {}
@@ -393,7 +442,10 @@ impl<'a> Reader<'a> {
                 let target = self.expression(PREFIX);
                 Node::Assign(Box::new(target), Box::new(Expr::nothing(line, line)), false)
             }
-            Class::Prefix => Node::Merge(vec![self.expression(PREFIX)]),
+            Class::Prefix => Expr::prefixed(text, self.expression(PREFIX)),
+            Class::Symbol if self.ruby => symbol(text),
+            Class::Omitted => omitted(text, line),
+            Class::Not => Node::Merge(vec![self.nested(Self::value)]),
             Class::Label => Node::Label(label(text), Box::new(self.expression(ARGUMENT))),
             Class::Implicit => {
                 let field = self.nested(Self::field);
@@ -401,8 +453,11 @@ impl<'a> Reader<'a> {
             }
             Class::Global => return self.nested(Self::field),
             Class::Proc => {
-                let given = self.class() == Some(Class::Open(Bracket::Group));
-                let params = if given { self.items(Bracket::Group) } else { Vec::new() };
+                let params = match self.class() {
+                    Some(Class::Open(Bracket::Group)) => self.items(Bracket::Group),
+                    _ if self.ruby && self.starts() => self.arguments(),
+                    _ => Vec::new(),
+                };
                 if self.accept(Class::Typed) {
                     self.expression(VALUE);
                 }
@@ -419,7 +474,9 @@ impl<'a> Reader<'a> {
             Class::Declare => {
                 let signature = self.expression(if text == b"def" { ARGUMENT } else { MODIFIER });
                 self.bounds();
-                Node::Method(Box::new(signature), Box::new(Expr::nothing(line, line)))
+                // `def size = @size`
+                let body = if self.accept(Class::Infix(Level::Assign)) { self.nested(Self::value) } else { Expr::nothing(line, line) };
+                Node::Method(Box::new(signature), Box::new(body))
             }
             Class::Keyword => return self.keyword(text, line),
             _ => Node::Constant,
@@ -511,9 +568,25 @@ impl<'a> Reader<'a> {
             },
             b"module" | b"class" | b"struct" | b"union" | b"enum" | b"lib" | b"annotation" => {
                 let of = self.expression(MODIFIER);
+                let body = self.attempt(line);
+                self.accept_word(b"end");
+                Expr::opened(of, body)
+            }
+            b"alias" if self.ruby => {
+                let name = self.nested(Self::operand);
+                Expr::alias(name, self.nested(Self::operand))
+            }
+            b"undef" => {
+                self.expression(SEQUENCE);
+                Node::Constant
+            }
+            b"for" => {
+                let target = self.expression(SEQUENCE);
+                self.accept_word(b"in");
+                let list = self.expression(MODIFIER);
                 let body = self.body(line);
                 self.accept_word(b"end");
-                Node::Type(Box::new(of), Box::new(body))
+                Expr::walked(target, list, body)
             }
             b"alias" | b"type" | b"private" | b"protected" | b"abstract" => return self.expression(MODIFIER),
             b"def" | b"macro" | b"fun" => {
@@ -582,8 +655,10 @@ impl<'a> Reader<'a> {
         let mut arms = Vec::new();
         loop {
             let line = self.here();
+            let matches = self.ruby && self.is_keyword(b"in");
             if self.accept_word(b"when") || self.accept_word(b"in") {
                 let test = self.expression(MODIFIER);
+                let test = if matches { test.pattern() } else { test };
                 arms.push((Some(test), self.body(line)));
             } else if self.accept_word(b"else") {
                 arms.push((None, self.body(line)));

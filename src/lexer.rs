@@ -29,6 +29,12 @@ pub(crate) mod crystal_scan;
 #[path = "../crates/deep-grammars/src/batch_e/crystal_tokens.rs"]
 pub(crate) mod crystal_tokens;
 
+/// The Ruby cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_b/ruby_scan.rs"]
+mod ruby_scan;
+#[path = "../crates/deep-grammars/src/batch_b/ruby_tokens.rs"]
+pub(crate) mod ruby_tokens;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Ident,
