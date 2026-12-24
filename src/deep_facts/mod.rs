@@ -997,8 +997,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_clojure_r40();
     }
     if lang == Lang::Crystal {
-        walker.augment_crystal_r51();
-        walker.augment_crystal_r52();
         walker.augment_crystal_r54();
     }
     if lang == Lang::Java {
