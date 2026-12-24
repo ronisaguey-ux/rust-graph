@@ -12,7 +12,7 @@ const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
 const MAX_DEAD_ENDS: usize = 1 << 16;
 const CONSTRUCTORS: [&str; 5] = ["__init__", "constructor", "initialize", "init", "new"];
-const EXTENSIONS: [&str; 17] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim"];
+const EXTENSIONS: [&str; 18] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl"];
 
 /// The flow encoding, read back. A symbol's `events` is a comma-separated list
 /// of forms (`["c",index,receiver,args]`, `["r",line,value]`, `["n","a.b"]`,
@@ -415,7 +415,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 continue;
             }
             let path = self.index.paths[*candidate as usize].as_str();
-            let stem = path.rsplit_once('.').map_or(path, |pair| pair.0);
+            // A header of Erlang is no module: only its whole name finds it.
+            let stem = path.rsplit_once('.').filter(|pair| pair.1 != "hrl").map_or(path, |pair| pair.0);
             let package = stem.rsplit_once('/').filter(|pair| matches!(pair.1, "__init__" | "index" | "mod")).map_or(stem, |pair| pair.0);
             if stem.ends_with(&wanted) || package.ends_with(&wanted) || path.ends_with(&wanted) {
                 if found.is_some() {
@@ -518,7 +519,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             return if target.is_empty() { None } else { self.exact(&target, from) };
         }
         let is_c_family = self.index.families[from as usize] == family("C");
-        if module.contains('/') || is_c_family || module.ends_with(".rb") || module.ends_with(".php") {
+        // A header is included as `"a.hrl"`, a module is called as `a`.
+        let is_header = module.ends_with(".hrl");
+        if module.contains('/') || is_c_family || is_header || module.ends_with(".rb") || module.ends_with(".php") {
             if let Some(hit) = join(dir, module).and_then(|path| self.exact(&path, from)) {
                 return Some(hit);
             }
