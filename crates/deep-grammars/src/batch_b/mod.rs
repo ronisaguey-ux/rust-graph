@@ -14,6 +14,7 @@
 pub mod php;
 pub mod ruby;
 pub mod ruby_scan;
+pub mod ruby_syntax;
 pub mod ruby_tokens;
 pub mod scala;
 pub mod swift;
