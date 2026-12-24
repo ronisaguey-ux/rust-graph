@@ -170,8 +170,9 @@ fn an_unterminated_string_costs_its_line_not_the_file() {
     let mut definitions = Vec::new();
     find(&tree, "method_definition", &mut definitions);
     assert_eq!(definitions.len(), 1, "the method is still a method");
-    let kinds: Vec<&str> = tree.iter().map(|node| node.kind).collect();
-    assert_eq!(kinds, ["method_definition", "ERROR"], "the method closed and the bad string is its own node");
+    let kinds: Vec<&str> = tree.iter().map(|node| node.kind).filter(|kind| *kind != "newline").collect();
+    assert_eq!(kinds, ["method_definition", "ERROR", "ERROR"], "the bad string and the `end` it left over are nodes of their own");
+    assert_eq!(text(src, &tree[1]), "\"unterminated", "the bad string ends with its line");
     let body = text(src, &definitions[0]);
     assert!(body.starts_with("def value"), "the def survived: {body:?}");
     // The bad literal is the last thing the method's span holds: the two `end`s

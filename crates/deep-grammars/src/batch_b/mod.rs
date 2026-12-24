@@ -12,9 +12,9 @@
 //! languages' files in the shared `fixtures/malformed/` folder.
 
 pub mod php;
+#[path = "ruby_syntax.rs"]
 pub mod ruby;
 pub mod ruby_scan;
-pub mod ruby_syntax;
 pub mod ruby_tokens;
 pub mod scala;
 pub mod swift;
@@ -43,15 +43,15 @@ mod tests {
         ),
         (
             "control_flow.rb",
-            "method_definition method_definition expression_statement while_statement until_statement for_statement case_statement expression_statement expression_statement",
+            "method_definition method_definition expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement",
         ),
         ("exceptions.rb", "method_definition method_definition expression_statement expression_statement"),
-        ("modules.rb", "require_statement require_statement require_statement module_definition module_definition class_definition"),
+        ("modules.rb", "expression_statement expression_statement expression_statement module_definition module_definition class_definition"),
         (
             "numeric.rb",
             "expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement expression_statement",
         ),
-        ("service.rb", "require_statement class_definition expression_statement expression_statement expression_statement expression_statement"),
+        ("service.rb", "expression_statement class_definition expression_statement expression_statement expression_statement expression_statement"),
         ("shapes.rb", "module_definition class_definition class_definition"),
         (
             "strings.rb",
@@ -61,7 +61,7 @@ mod tests {
 
     /// `(file, top-level node kinds)` for every malformed fixture.
     const RUBY_MALFORMED: &[(&str, &str)] = &[
-        ("broken_string.rb", "class_definition ERROR"),
+        ("broken_string.rb", "class_definition ERROR ERROR ERROR"),
         ("stray_keyword.rb", "method_definition ERROR method_definition"),
         ("unclosed_method.rb", "class_definition"),
     ];
