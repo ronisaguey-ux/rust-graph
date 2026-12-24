@@ -4675,7 +4675,13 @@ impl<'a> Parser<'a> {
             return Some(Head { name, params, body: Some(close + 1), ..Head::default() });
         }
         if self.lang.tag == "SQL" {
-            let keyword = (0..stmt.len().min(5)).find(|at| self.word_at(stmt, *at).is_some_and(|word| self.lang.defs.contains(&word.as_str())))?;
+            // Only `CREATE [OR REPLACE] FUNCTION|PROCEDURE` defines a routine;
+            // `DROP FUNCTION` and `ALTER FUNCTION` end any previous routine
+            // frame (via `SQL_DDL`) without opening a new one.
+            if self.word_at(stmt, 0).as_deref() != Some("create") {
+                return None;
+            }
+            let keyword = (1..stmt.len().min(5)).find(|at| self.word_at(stmt, *at).is_some_and(|word| self.lang.defs.contains(&word.as_str())))?;
             let (name, owner, open) = self.name_chain(stmt, keyword + 1);
             let params = self.group_at(stmt, open).map_or_else(Vec::new, |(first, close)| self.params(&stmt[first..close]));
             return Some(Head { name, owner, params, ..Head::default() });
@@ -8802,6 +8808,10 @@ end
         assert!(events("UPDATE t SET x = 1 WHERE y = 2;\n").contains("[\"a\",1,[\"x\"]"));
         assert!(events("SET enable_seqscan = off;\n").contains("[\"a\",1,[\"enable_seqscan\"]"));
         assert!(events("CREATE FUNCTION f() RETURNS void AS $$\nBEGIN\n  x := 1;\nEND $$;\n").contains("[\"a\",3,[\"x\"]"));
+        let drop_src = "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$;\nDROP FUNCTION f();\nALTER FUNCTION f() IMMUTABLE;\nSELECT 2;\n";
+        let facts = parse(drop_src.as_bytes(), crate::langs::by_content("sql", drop_src.as_bytes()).unwrap());
+        let fn_lines: Vec<(&str, u32)> = facts.symbols.iter().filter(|s| !s.name.is_empty()).map(|s| (s.name.as_str(), s.line)).collect();
+        assert_eq!(fn_lines, [("f", 1)]);
     }
 
     #[test]

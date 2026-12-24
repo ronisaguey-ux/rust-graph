@@ -2485,7 +2485,10 @@ impl Emit<'_> {
                 // `&ref x`). Dropped as noise, `in.length` read as `length` and
                 // `ref.discovered` as `discovered`, so a file that used either
                 // as a variable lost its receiver (11 rows, 7 files).
-                && !(self.lang.tag == "JAVA" && matches!(word.as_str(), "in" | "ref")))
+                && !(self.lang.tag == "JAVA" && matches!(word.as_str(), "in" | "ref"))
+                // SQL trigger conditions reference the transition row via
+                // `NEW.col`: `new` is a record receiver here, not a constructor.
+                && !(self.lang.tag == "SQL" && word == "new" && self.op_byte(1) == b'.'))
                 || (self.lang.tag == "SWIFT" && word == "try")
                 || (self.lang.tag == "CS" && matches!(word.as_str(), "checked" | "unchecked"))
                 // `public static X operator !(X b) { … }`: `operator` is the keyword
@@ -3952,5 +3955,12 @@ mod tests {
         let (out, calls) = form("java", "gen.push(var.ns.name.toString())");
         assert_eq!(calls, ["gen.push", "var.ns.name.toString"]);
         assert!(out.contains(r#"["n","var.ns.name"]"#) || out.contains("var.ns.name"), "{out}");
+    }
+
+    #[test]
+    fn sql_new_trigger_record_keeps_its_receiver() {
+        let (out, _) = form("sql", "WHEN (NEW.b < 0 AND OLD.b <> NEW.a)");
+        assert!(out.contains(r#"["n","new.b"]"#), "{out}");
+        assert!(out.contains(r#"["n","new.a"]"#), "{out}");
     }
 }
