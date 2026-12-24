@@ -1707,6 +1707,15 @@ impl<'a> Lexer<'a> {
                 return self.token(Kind::Str, start, line, col);
             }
         }
+        // Zig multiline string literals (`\\...`) run to end of line as string
+        // data rather than code tokens, matching `lex_zig` in `batch_d/zig.rs`.
+        if self.lang.tag == "ZIG" && byte == b'\\' && self.peek(1) == b'\\' {
+            self.pos += 2;
+            while self.pos < self.src.len() && !matches!(self.src[self.pos], b'\n' | b'\r') {
+                self.pos += 1;
+            }
+            return self.token(Kind::Str, start, line, col);
+        }
         // A C# verbatim string (`@"..."`, `$@"..."`, `@$"..."`) spans lines,
         // treats `\` as literal, and escapes a quote by doubling it (`""`).
         if self.lang.tag == "CS" {
@@ -2046,5 +2055,11 @@ mod tests {
     fn sql_single_quoted_strings_span_lines_and_double_quotes() {
         let src_text = "SELECT /* outer /* don't */ still */ f('line1 ''still''\nline2 fake_call(x)'), 'slash\\', E'esc\\'more', after_ok;\n";
         assert_eq!(words("sql", src_text), ["SELECT", "f", "E", "after_ok"]);
+    }
+
+    #[test]
+    fn zig_multiline_strings_lex_as_strings() {
+        let src_text = "const s =\n    \\\\fn fake(x: u8) noreturn {}\n    \\\\mov %sp, %fp\n;\nconst after_ok = 1;\n";
+        assert_eq!(words("zig", src_text), ["const", "s", "const", "after_ok"]);
     }
 }

@@ -2489,7 +2489,7 @@ impl Emit<'_> {
                 // SQL trigger conditions reference the transition row via
                 // `NEW.col`: `new` is a record receiver here, not a constructor.
                 && !(self.lang.tag == "SQL" && word == "new" && self.op_byte(1) == b'.'))
-                || (self.lang.tag == "SWIFT" && word == "try")
+                || (matches!(self.lang.tag, "SWIFT" | "ZIG") && word == "try")
                 || (self.lang.tag == "CS" && matches!(word.as_str(), "checked" | "unchecked"))
                 // `public static X operator !(X b) { … }`: `operator` is the keyword
                 // that introduces an operator overload, and the operator after it is
@@ -3910,5 +3910,12 @@ mod tests {
         let (out, _) = form("sql", "WHEN (NEW.b < 0 AND OLD.b <> NEW.a)");
         assert!(out.contains(r#"["n","new.b"]"#), "{out}");
         assert!(out.contains(r#"["n","new.a"]"#), "{out}");
+    }
+
+    #[test]
+    fn zig_try_decl_literal_does_not_bind_try_as_receiver() {
+        let (out, calls) = form("zig", r#"try .init("127.0.0.1")"#);
+        assert_eq!(calls, ["init"]);
+        assert_eq!(out, r#"["c",0,0,[0]]"#);
     }
 }
