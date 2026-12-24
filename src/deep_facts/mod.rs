@@ -46,7 +46,6 @@ mod d;
 mod dart;
 mod elixir;
 mod elm;
-mod erlang;
 mod erlang_walk;
 mod fortran;
 mod fsharp;
@@ -305,20 +304,6 @@ const SC_DEFS: &[Def] = &[
 const SC_CALLS: &[&str] = &["call", "call_expression", "new_expression"];
 const SC_IMPORTS: &[&str] = &["import_declaration"];
 
-/// Erlang functions: every clause of a function shares one `function_definition`
-/// and its name is the atom inside the head. The language had no table at all,
-/// so the walk returned a record with nothing in it.
-const ERL_DEFS: &[Def] = &[Def {
-    kind: "function_definition",
-    name: &["function_head"],
-    params: Some("parameter_group"),
-    params_nth: 0,
-    name_last: false,
-    receiver: false,
-    container: false,
-}];
-/// `f(x)` and `mod:f(x)`: the grammar keeps the remote form as its own node.
-const ERL_CALLS: &[&str] = &["call", "remote_call"];
 
 const SW_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -592,9 +577,6 @@ fn kinds(lang: Lang) -> Kinds {
         }
         Lang::Scala => Kinds { definitions: SC_DEFS, calls: SC_CALLS, imports: SC_IMPORTS, soft: &[], family: Family::Plain },
         Lang::Swift => Kinds { definitions: SW_DEFS, calls: SW_CALLS, imports: SW_IMPORTS, soft: &[], family: Family::Plain },
-        Lang::Erlang => {
-            Kinds { definitions: ERL_DEFS, calls: ERL_CALLS, imports: &[], soft: &[], family: Family::Plain }
-        }
         Lang::Dart => {
             Kinds { definitions: DART_DEFS, calls: DART_CALLS, imports: DART_IMPORTS, soft: &[], family: Family::Plain }
         }
@@ -4767,10 +4749,6 @@ impl<'a> Walker<'a> {
                 }
             }
             "ERROR" if self.language.name == "csharp" => self.cs_error(id),
-            "ERROR" if self.facts.tag == "ERL" => {
-                let _ = self.erl_recovered_calls(id);
-                self.erl_recovered_events(id);
-            }
             "expression_statement" if self.facts.tag == "LUA" => {
                 let children = self.children(id);
                 if let Some(atail) = children.iter().copied().find(|&c| self.kind(c) == "assignment_tail") {
@@ -8132,128 +8110,6 @@ impl<'a> Walker<'a> {
             // child is the expression itself. Nothing read that node, so a call
             // in an expression-bodied def never reached the record.
             "def_body" => self.expression_statement(id),
-            // Erlang writes a function's expressions under one `body`, separated
-            // by commas. Reading only the first left every later call out of the
-            // record (`A = f(), B:g().` recorded `f` and neither remote call).
-            "body" if self.facts.tag == "ERL" => {
-                let kids: Vec<u32> = self.children(id).into_iter().filter(|&c| !self.is_layout(c) && !matches!(self.kind(c), "," | ".")).collect();
-                for (ki, &child) in kids.iter().enumerate() {
-                    if self.kind(child) == "ERROR" {
-                        if let Some(&next) = kids.get(ki + 1) {
-                            if matches!(self.kind(next), "paren_expression" | "call_arguments" | "parameter_group" | "(") {
-                                let mut leaves = Vec::new();
-                                self.cs_collect_leaves(child, &mut leaves);
-                                if let Some(&last_tok) = leaves.iter().rev().find(|&&t| self.erl_leaf_name(t).is_some()) {
-                                    if let Some(nm) = self.erl_leaf_name(last_tok) {
-                                        let _ = self.push_call(nm, self.line(last_tok));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    self.statement_node(child, child);
-                }
-            }
-            "attribute" if self.facts.tag == "ERL" => {
-                let attr_name = self
-                    .child_of_kind(id, "attribute_name")
-                    .map(|c| self.text_string(c))
-                    .unwrap_or_default();
-                if matches!(attr_name.as_str(), "define" | "if" | "elif" | "record") {
-                    if let Some(grp) = self.child_of_kind(id, "attribute_group") {
-                        if let Some(args) = self.child_of_kind(grp, "attribute_arguments") {
-                            let exprs: Vec<u32> = self
-                                .children(args)
-                                .into_iter()
-                                .filter(|&c| !self.is_layout(c) && self.kind(c) != ",")
-                                .collect();
-                            for &expr in &exprs {
-                                let _ = self.form(expr);
-                            }
-                        }
-                    }
-                }
-            }
-            // After a parse error inside an Erlang function body, recovery pops back to `forms`
-            // and parses the next call `foo(Args);` as a `function_head` with `function_name`
-            // and `parameter_group` followed by `ERROR MISSING` for `->` and `body`. When there
-            // is no `->` / `body`, it is a call, not a function clause header.
-            "function_head" if self.facts.tag == "ERL" => {
-                let has_arrow = self.children(id).into_iter().any(|c| matches!(self.kind(c), "->" | "body"));
-                if !has_arrow {
-                    if let (Some(fname), Some(_pg)) = (
-                        self.child_of_kind(id, "function_name"),
-                        self.child_of_kind(id, "parameter_group"),
-                    ) {
-                        let name = self.text_string(fname).trim_matches('\'').to_string();
-                        if !name.is_empty() {
-                            self.push_call(name, self.line(fname));
-                        }
-                    }
-                }
-            }
-            "parameter_group" if self.facts.tag == "ERL" => {
-                let pline = self.line(id);
-                let mut parts = Vec::new();
-                if let Some(params) = self.child_of_kind(id, "parameters") {
-                    for expr in self.children(params) {
-                        if !self.is_layout(expr) && self.kind(expr) != "," {
-                            let v = self.form(expr);
-                            if !v.is_empty() && v != "0" {
-                                parts.push(v);
-                            }
-                        }
-                    }
-                }
-                if !parts.is_empty() {
-                    let val = if parts.len() == 1 {
-                        parts.remove(0)
-                    } else {
-                        format!("[\"m\",[{}]]", parts.join(","))
-                    };
-                    self.lexer_event(b'x', pline, &[], &val, false);
-                }
-            }
-            "guard" if self.facts.tag == "ERL" => {
-                let gline = self.line(id);
-                let mut first_checked = false;
-                let mut parts = vec!["[\"n\",\"when\"]".to_string()];
-                for child in self.children(id) {
-                    if self.kind(child) == "guard_sequence" {
-                        for expr in self.children(child) {
-                            if !self.is_layout(expr) && !matches!(self.kind(expr), ";" | ",") {
-                                if !first_checked {
-                                    first_checked = true;
-                                    if self.kind(expr) == "paren_expression" {
-                                        self.push_call("when".to_string(), gline);
-                                    }
-                                }
-                                let eline = self.line(expr);
-                                let v = self.form(expr);
-                                if !v.is_empty() && v != "0" {
-                                    parts.push(v.clone());
-                                    self.lexer_event(b'x', eline, &[], &v, false);
-                                }
-                                // Erlang guards with `=:=` or `=` can be read by the one-pass
-                                // lexer as assignment events (`Alt =:= alt` -> target `Alt`).
-                                if self.kind(expr) == "comparison" {
-                                    let kids: Vec<u32> = self.children(expr).into_iter().filter(|&c| !self.is_layout(c)).collect();
-                                    if kids.len() >= 3 && matches!(self.kind(kids[1]), "=:=" | "=/=" | "==" | "/=" | "=<") {
-                                        if let Some(lhs_name) = self.leaf_name(kids[0]) {
-                                            let rhs_v = self.form(kids[2]);
-                                            self.lexer_event(b'a', eline, &[lhs_name], &rhs_v, false);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if parts.len() > 1 {
-                    let val = format!("[\"m\",[{}]]", parts.join(","));
-                    self.lexer_event(b'x', gline, &[], &val, false);
-                }
-            }
             // `companion object { … }`: the one-pass lexer files the introducer
             // as a header statement (`m:[n:companion,n:object,n:Name]`), and no
             // arm wrote an event for the tree's `companion_object`, so every
@@ -9868,11 +9724,6 @@ impl<'a> Walker<'a> {
             // `fun A.B.load()`: a Kotlin extension's head is its receiver and
             // its name, and the name is the last segment — the lexer files the
             // symbol under that alone.
-            if self.facts.tag == "ERL" && self.kind(node) == "function_head" {
-                if let Some(name) = self.child_of_kind(node, "function_name") {
-                    return Some(self.text_string(name));
-                }
-            }
             if self.facts.tag == "KT" && self.kind(node) == "function_head" {
                 if let Some((_, name)) = text.rsplit_once('.') {
                     return Some(name.to_string());
