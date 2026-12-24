@@ -77,8 +77,7 @@ impl Sink for Parser<'_> {
         self.record_frame(FrameKind::Function, symbol, String::new(), symbol);
     }
 
-    fn contain(&mut self, name: String, bases: Vec<String>, line: u32) {
-        let owner = self.owner();
+    fn contain_in(&mut self, name: String, owner: String, bases: Vec<String>, line: u32) {
         let around = self.top().symbol;
         let symbol = self.add_symbol(name.clone(), owner, KIND_CLASS, line, Vec::new());
         self.facts.symbols[symbol].bases = bases;
