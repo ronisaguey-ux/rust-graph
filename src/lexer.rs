@@ -15,6 +15,14 @@ mod fortran_lines;
 #[path = "../crates/deep-grammars/src/batch_d/r_tokens.rs"]
 pub(crate) mod r_tokens;
 
+/// The Julia cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_d/julia_operators.rs"]
+pub(crate) mod julia_operators;
+#[path = "../crates/deep-grammars/src/batch_d/julia_scan.rs"]
+mod julia_scan;
+#[path = "../crates/deep-grammars/src/batch_d/julia_tokens.rs"]
+pub(crate) mod julia_tokens;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Ident,
