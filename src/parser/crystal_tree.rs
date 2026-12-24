@@ -1,6 +1,6 @@
-//! The tree both Crystal readers build: `src/parser/crystal.rs` from tokens and
-//! `src/deep_facts/crystal.rs` from the CST. What it records is in
-//! `crystal_record.rs`.
+//! The tree both readers of Crystal and of Ruby build: `src/parser/crystal.rs`
+//! from tokens and `src/deep_facts/crystal.rs` from the CST. What it records is
+//! in `crystal_record.rs`.
 
 use super::fortran::MAX_DEPTH;
 
@@ -16,6 +16,11 @@ pub(crate) enum Node {
     /// A number, a symbol, `nil`, a type that is only declared: names nothing.
     Constant,
     Text(String),
+    /// `:name` in Ruby, where it may name a method.
+    Symbol(String),
+    /// `&:name`, and the `:name` of `{"key" => :name}`: a method when there is
+    /// one of that name.
+    Refer(String),
     /// `a`, `A`, and `A.B` for `A::B`.
     Name(String),
     /// `@a`, `@@a`
@@ -92,9 +97,10 @@ pub(crate) struct Try {
 }
 
 impl Node {
-    fn each(&self, see: &mut dyn FnMut(&Expr)) {
+    pub(crate) fn each(&self, see: &mut dyn FnMut(&Expr)) {
         match self {
             Node::Constant | Node::Text(_) | Node::Name(_) | Node::Field(_) | Node::Require(_) | Node::Return(None) => {}
+            Node::Symbol(_) | Node::Refer(_) => {}
             Node::Written(_, items) | Node::Merge(items) | Node::Sequence(items) | Node::Body(items) => items.iter().for_each(see),
             Node::Tag(_, items) | Node::Choice(items) => items.iter().for_each(see),
             Node::Member(inner, ..) | Node::Label(_, inner) | Node::Typed(inner) | Node::Return(Some(inner)) => see(inner),
@@ -152,7 +158,8 @@ impl Expr {
     pub(crate) fn infix(op: &[u8], left: Expr, right: Expr) -> Expr {
         let (line, end) = (left.line, right.end);
         match (op, left.node) {
-            (b"=>" | b"->" | b"<=" | b">=" | b"==" | b"!=" | b"===", node) => Expr::merge(Expr { node, ..left }, right),
+            (b"=>", node) => Expr::merge(Expr { node, ..left }, right.referring()),
+            (b"->" | b"<=" | b">=" | b"==" | b"!=" | b"===", node) => Expr::merge(Expr { node, ..left }, right),
             // `a && b = c` assigns to `b`.
             ([.., b'='], Node::Merge(mut sides)) if sides.len() > 1 => {
                 let target = sides.pop().unwrap_or_else(|| Expr::nothing(line, line));
@@ -196,7 +203,7 @@ impl Expr {
     pub(crate) fn member(base: Expr, field: Expr, path: bool) -> Expr {
         let (line, end, at) = (base.line, field.end, field.line);
         let node = match (field.node, &base.node) {
-            (Node::Name(name), Node::Name(before)) if path => Node::Name(format!("{before}.{name}")),
+            (Node::Name(name), Node::Name(before)) if path && !name.starts_with(|first: char| first.is_lowercase()) => Node::Name(format!("{before}.{name}")),
             (Node::Name(name) | Node::Field(name), _) => Node::Member(Box::new(base), name, at),
             // `a.{{name}}`, `&.[0]`: what is named is not known.
             (node, _) => Node::Index(Box::new(base), vec![Expr { node, line: at, end, height: field.height }]),
@@ -234,6 +241,71 @@ impl Expr {
             Node::Written(name, _) => Expr::new(Node::Label(name, Box::new(value)), line, end),
             node => Expr::merge(Expr { node, ..left }, value),
         }
+    }
+
+    /// A `:name` that stands for the method.
+    fn referring(self) -> Expr {
+        match self.node {
+            Node::Symbol(name) => Expr { node: Node::Refer(name), ..self },
+            node => Expr { node, ..self },
+        }
+    }
+
+    /// `op inner`
+    pub(crate) fn prefixed(op: &[u8], inner: Expr) -> Node {
+        match op {
+            b"&" => Node::Merge(vec![inner.referring()]),
+            // `in ^limit` compares with a variable and binds none.
+            b"^" => Node::Constant,
+            _ => Node::Merge(vec![inner]),
+        }
+    }
+
+    /// `alias name of`
+    pub(crate) fn alias(name: Expr, of: Expr) -> Node {
+        let line = name.line;
+        let symbol = |name: Expr| match name.node {
+            Node::Name(text) => Expr { node: Node::Symbol(text), ..name },
+            node => Expr { node, ..name },
+        };
+        let method = Expr::new(Node::Name("alias_method".to_string()), line, line);
+        Node::Call(Box::new(method), vec![symbol(name), symbol(of)])
+    }
+
+    /// `class A ... end`. `class << self` only goes on with the type around it.
+    pub(crate) fn opened(of: Expr, body: Expr) -> Node {
+        match &of.node {
+            Node::Merge(sides) if sides.len() == 1 => body.node,
+            _ => Node::Type(Box::new(of), Box::new(body)),
+        }
+    }
+
+    /// `for target in list ... end`
+    pub(crate) fn walked(target: Expr, list: Expr, body: Expr) -> Node {
+        let (line, end) = (target.line, list.end);
+        let bound = Expr::new(Node::Assign(Box::new(target), Box::new(list), false), line, end);
+        let test = Expr::nothing(line, line);
+        let end = body.end;
+        Node::Body(vec![bound, Expr::new(Node::While(Box::new(test), Box::new(body)), line, end)])
+    }
+
+    /// The test of `in pattern if guard`: it stores into the names it holds.
+    pub(crate) fn pattern(self) -> Expr {
+        let (line, end) = (self.line, self.end);
+        let (inner, guard) = match self.node {
+            Node::Branch(mut arms) if arms.len() == 1 => {
+                let (guard, inner) = arms.remove(0);
+                (inner, guard)
+            }
+            node => (Expr { node, ..self }, None),
+        };
+        let mut names = Vec::new();
+        bound(&inner, &mut names);
+        let names = names.into_iter().map(|name| Expr::new(Node::Name(name), line, end)).collect();
+        let target = Expr::new(Node::Sequence(names), line, end);
+        let stored = Node::Assign(Box::new(target), Box::new(Expr::nothing(line, line)), false);
+        let guard = guard.unwrap_or_else(|| Expr::nothing(line, line));
+        Expr::new(Node::Body(vec![Expr::new(stored, line, end), guard]), line, end)
     }
 
     /// The name the error gets in `rescue error : Type`.
@@ -358,6 +430,23 @@ fn last(path: &str) -> String {
     path.rsplit('.').next().unwrap_or(path).to_string()
 }
 
+/// The names a pattern binds: `[first, *rest]`, `{name:, age: Integer => age}`.
+fn bound(expr: &Expr, names: &mut Vec<String>) {
+    match &expr.node {
+        Node::Name(name) if name != "_" && !expr.is_type() => names.push(name.clone()),
+        Node::Member(..) => {}
+        node => node.each(&mut |inner| bound(inner, names)),
+    }
+}
+
+/// The names a parameter declares: `unit:` and `scale: 2` are Ruby's.
+pub(crate) fn parameter(expr: &Expr, names: &mut Vec<String>) {
+    match &expr.node {
+        Node::Label(name, _) => names.push(name.clone()),
+        _ => declared(expr, names),
+    }
+}
+
 /// The names a parameter or a target declares. A constant there is a type.
 pub(crate) fn declared(expr: &Expr, names: &mut Vec<String>) {
     match &expr.node {
@@ -373,15 +462,33 @@ pub(crate) fn declared(expr: &Expr, names: &mut Vec<String>) {
 
 /// What a string says, without its quotes.
 pub(crate) fn unquoted(text: &[u8]) -> Node {
-    let inner = text.strip_prefix(b"\"").and_then(|rest| rest.strip_suffix(b"\"")).unwrap_or_default();
+    let quoted = |quote: &[u8]| text.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote));
+    let inner = quoted(b"\"").or_else(|| quoted(b"'")).unwrap_or_default();
     Node::Text(String::from_utf8_lossy(inner).into_owned())
+}
+
+/// The name in `:name`, `:"name"`.
+pub(crate) fn symbol(text: &[u8]) -> Node {
+    let name = text.strip_prefix(b":").unwrap_or(text);
+    match unquoted(name) {
+        Node::Text(name) if !name.is_empty() => Node::Symbol(name),
+        _ => Node::Symbol(String::from_utf8_lossy(name).into_owned()),
+    }
+}
+
+/// `name:` with no value after it: what is named so is meant.
+pub(crate) fn omitted(text: &[u8], line: u32) -> Node {
+    let name = label(text);
+    Node::Label(name.clone(), Box::new(Expr::new(Node::Name(name), line, line)))
 }
 
 /// The name of `name:` or `"name":`.
 pub(crate) fn label(text: &[u8]) -> String {
     let name = text.strip_suffix(b":").unwrap_or(text);
-    let name = name.strip_prefix(b"\"").and_then(|rest| rest.strip_suffix(b"\"")).unwrap_or(name);
-    String::from_utf8_lossy(name).into_owned()
+    match unquoted(name) {
+        Node::Text(name) if !name.is_empty() => name,
+        _ => String::from_utf8_lossy(name).into_owned(),
+    }
 }
 
 /// `@a` and `@@a` without the `@`.

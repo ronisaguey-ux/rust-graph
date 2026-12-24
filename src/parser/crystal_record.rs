@@ -229,7 +229,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// on the way there is written first.
     fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
         match &expr.node {
-            Node::Constant | Node::Text(_) => {}
+            Node::Constant | Node::Text(_) | Node::Symbol(_) | Node::Refer(_) => {}
             Node::Name(name) if matches!(name.as_str(), "_" | "yield") => {}
             Node::Name(name) if self.calls(expr) => {
                 let index = self.sink.call(name.clone(), expr.line);
