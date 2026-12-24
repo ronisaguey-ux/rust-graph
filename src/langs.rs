@@ -569,6 +569,7 @@ pub const LANGUAGES: &[Language] = &[
         inline_openers: &["do"],
         imports: Imports::Path,
         import_words: &["using", "import", "include"],
+        member_calls: true,
         ..BASE
     },
     Language {
