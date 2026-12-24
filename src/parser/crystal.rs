@@ -5,15 +5,18 @@
 //! here looks at a blank. What the tree means is in `crystal_record.rs`;
 //! `src/deep_facts/crystal.rs` builds the same tree off the CST.
 
-use super::crystal_tree::{field, hole, label, unquoted, Expr, Node};
+use super::crystal_record::Writer;
+use super::crystal_tree::{field, hole, label, unquoted, Control, Expr, Node, Try};
 use super::fortran::MAX_DEPTH;
+use super::Parser;
 use crate::lexer::crystal_scan::Level;
-use crate::lexer::crystal_tokens::{Bracket, Class};
+use crate::lexer::crystal_tokens::{Bracket, Class, Cutter};
 
 /// How tightly what is no infix operator holds, among the levels of `power`.
 const MODIFIER: u8 = 0;
 const ASSIGN: u8 = 1;
 const SEQUENCE: u8 = 2;
+const DO: u8 = 3;
 const ARGUMENT: u8 = 4;
 const TYPED: u8 = 6;
 const VALUE: u8 = 7;
@@ -54,6 +57,30 @@ struct Reader<'a> {
     depth: u32,
     /// The last line read.
     line: u32,
+}
+
+impl Parser<'_> {
+    pub(super) fn run_crystal(&mut self) {
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut start, mut line) = (0, 1);
+        while start < self.src.len() {
+            let (class, end) = cutter.next(self.src, start);
+            if !matches!(class, Class::Blank | Class::Comment) {
+                toks.push(Token { class, start, end, line });
+            }
+            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            start = end;
+        }
+        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
+        let mut items = Vec::new();
+        while reader.at < reader.toks.len() {
+            items.append(&mut reader.list());
+            reader.at += 1;
+        }
+        Writer::new(self).statement(&Expr::new(Node::Body(items), 1, line));
+        self.facts.symbols[0].end_line = line;
+        self.facts.lines = line;
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -126,6 +153,7 @@ impl<'a> Reader<'a> {
         let mut items = Vec::new();
         loop {
             match self.class() {
+                Some(Class::Open(Bracket::Tag)) => items.push(self.nested(|reader| reader.tag(Bracket::Tag))),
                 Some(Class::Open(Bracket::Annotation)) => {
                     self.nested(|reader| {
                         reader.items(Bracket::Annotation);
@@ -153,6 +181,21 @@ impl<'a> Reader<'a> {
         self.expr(Node::Body(items), line)
     }
 
+    /// `{% if a %}`: what it does, and the code in it.
+    fn tag(&mut self, bracket: Bracket) -> Expr {
+        let line = self.here();
+        self.bump();
+        let word = if self.class() == Some(Class::Control) { self.bump() } else { b"" };
+        let mut items = self.list();
+        // `for a, b in c` names what it runs over last.
+        while self.class() == Some(Class::Keyword) {
+            self.bump();
+            items = self.list();
+        }
+        self.accept(Class::Close(bracket));
+        self.expr(Node::Tag(Control::of(word), items), line)
+    }
+
     fn expression(&mut self, least: u8) -> Expr {
         let line = self.here();
         if self.depth >= MAX_DEPTH {
@@ -178,6 +221,13 @@ impl<'a> Reader<'a> {
                     self.bump();
                     let side = self.expression(SEQUENCE + 1);
                     Expr::comma(left, side)
+                }
+                Class::Keyword if DO >= least && self.text() == b"do" => {
+                    self.bump();
+                    let params = self.params();
+                    let body = self.attempt(line);
+                    self.accept_word(b"end");
+                    Expr::block(left, params, body, self.line)
                 }
                 Class::Named if ARGUMENT >= least => {
                     self.bump();
@@ -238,9 +288,19 @@ impl<'a> Reader<'a> {
                     items.insert(0, left);
                     self.expr(Node::Merge(items), line)
                 }
+                Class::StringOpen => {
+                    let mut items = self.string();
+                    items.insert(0, left);
+                    self.expr(Node::Merge(items), line)
+                }
                 Class::Open(Bracket::Glued) => {
                     let items = self.items(Bracket::Glued);
                     Expr::glued(left, &hole(&items), items, self.line)
+                }
+                // A tag in the middle of a value only chooses parts of it.
+                Class::Open(Bracket::Inner) => {
+                    self.tag(Bracket::Inner);
+                    left
                 }
                 _ => break,
             };
@@ -302,10 +362,19 @@ impl<'a> Reader<'a> {
                 let items = self.items(bracket);
                 return self.expr(Node::Merge(items), line);
             }
+            Class::Open(Bracket::Choice) => return self.choice(line),
+            Class::Open(Bracket::Inner) => {
+                self.tag(Bracket::Inner);
+                return self.nested(Self::operand);
+            }
             Class::Open(_) => {
                 let items = self.items(Bracket::Macro);
                 let name = self.expr(Node::Written(hole(&items), items), line);
                 return self.written(name);
+            }
+            Class::StringOpen => {
+                let items = self.string();
+                return self.expr(Node::Merge(items), line);
             }
             _ => {}
         }
@@ -330,6 +399,28 @@ impl<'a> Reader<'a> {
                 return Expr::member(Expr::nothing(line, line), field, false);
             }
             Class::Global => return self.nested(Self::field),
+            Class::Proc => {
+                let given = self.class() == Some(Class::Open(Bracket::Group));
+                let params = if given { self.items(Bracket::Group) } else { Vec::new() };
+                if self.accept(Class::Typed) {
+                    self.expression(VALUE);
+                }
+                let body = if self.accept_word(b"do") {
+                    let body = self.attempt(line);
+                    self.accept_word(b"end");
+                    body
+                } else {
+                    let items = self.items(Bracket::Body);
+                    self.expr(Node::Body(items), line)
+                };
+                Node::Proc(params, Box::new(body))
+            }
+            Class::Declare => {
+                let signature = self.expression(if text == b"def" { ARGUMENT } else { MODIFIER });
+                self.bounds();
+                Node::Method(Box::new(signature), Box::new(Expr::nothing(line, line)))
+            }
+            Class::Keyword => return self.keyword(text, line),
             _ => Node::Constant,
         };
         self.expr(node, line)
@@ -363,5 +454,162 @@ impl<'a> Reader<'a> {
         let inner = read(self);
         self.depth -= 1;
         inner
+    }
+
+    /// `{% if a %} 1 {% else %} 2 {% end %}`
+    fn choice(&mut self, line: u32) -> Expr {
+        let mut items = vec![self.tag(Bracket::Choice)];
+        items.append(&mut self.list());
+        if self.class() == Some(Class::Open(Bracket::Chosen)) {
+            self.tag(Bracket::Chosen);
+        }
+        self.expr(Node::Choice(items), line)
+    }
+
+    /// The code in a string.
+    fn string(&mut self) -> Vec<Expr> {
+        self.bump();
+        let mut parts = Vec::new();
+        while let Some(class) = self.class() {
+            let line = self.here();
+            match class {
+                Class::Open(Bracket::Field) => parts.append(&mut self.items(Bracket::Field)),
+                Class::Open(Bracket::Macro) => {
+                    let items = self.items(Bracket::Macro);
+                    parts.push(self.expr(Node::Written(hole(&items), items), line));
+                }
+                Class::StringText => {
+                    self.bump();
+                }
+                Class::StringClose => {
+                    self.bump();
+                    break;
+                }
+                _ => break,
+            }
+        }
+        parts
+    }
+
+    /// `forall T, U`
+    fn bounds(&mut self) {
+        if self.accept_word(b"forall") {
+            self.expression(ARGUMENT);
+            while matches!(self.class(), Some(Class::Comma | Class::BareComma)) {
+                self.bump();
+                self.expression(ARGUMENT);
+            }
+        }
+    }
+
+    fn keyword(&mut self, word: &[u8], line: u32) -> Expr {
+        let node = match word {
+            b"require" => match self.expression(MODIFIER).node {
+                Node::Text(module) => Node::Require(module),
+                _ => Node::Constant,
+            },
+            b"module" | b"class" | b"struct" | b"union" | b"enum" | b"lib" | b"annotation" => {
+                let of = self.expression(MODIFIER);
+                let body = self.body(line);
+                self.accept_word(b"end");
+                Node::Type(Box::new(of), Box::new(body))
+            }
+            b"alias" | b"type" | b"private" | b"protected" | b"abstract" => return self.expression(MODIFIER),
+            b"def" | b"macro" | b"fun" => {
+                let signature = Box::new(self.expression(ARGUMENT));
+                self.bounds();
+                let body = Box::new(self.attempt(line));
+                self.accept_word(b"end");
+                if word == b"macro" { Node::Macro(signature, body) } else { Node::Method(signature, body) }
+            }
+            b"if" | b"unless" => self.branch(line),
+            b"while" | b"until" => {
+                let test = self.expression(MODIFIER);
+                let body = self.body(line);
+                self.accept_word(b"end");
+                Node::While(Box::new(test), Box::new(body))
+            }
+            b"case" | b"select" => {
+                let mut items = Vec::new();
+                if word == b"case" && self.starts() {
+                    items.push(self.expression(MODIFIER));
+                }
+                items.append(&mut self.list());
+                let node = self.cases();
+                items.push(self.expr(node, line));
+                self.accept_word(b"end");
+                Node::Body(items)
+            }
+            b"begin" => {
+                let body = self.attempt(line);
+                self.accept_word(b"end");
+                return body;
+            }
+            b"return" => Node::Return(self.starts().then(|| Box::new(self.expression(SEQUENCE)))),
+            b"break" | b"next" if self.starts() => Node::Merge(vec![self.expression(SEQUENCE)]),
+            b"with" => {
+                let mut items = vec![self.expression(ARGUMENT)];
+                self.accept_word(b"yield");
+                if self.starts() {
+                    items.push(self.expression(SEQUENCE));
+                }
+                Node::Merge(items)
+            }
+            _ => Node::Constant,
+        };
+        self.expr(node, line)
+    }
+
+    fn branch(&mut self, line: u32) -> Node {
+        let test = self.expression(MODIFIER);
+        let mut arms = vec![(Some(test), self.body(line))];
+        loop {
+            let line = self.here();
+            if self.accept_word(b"elsif") {
+                let test = self.expression(MODIFIER);
+                arms.push((Some(test), self.body(line)));
+            } else if self.accept_word(b"else") {
+                arms.push((None, self.body(line)));
+            } else {
+                self.accept_word(b"end");
+                return Node::Branch(arms);
+            }
+        }
+    }
+
+    fn cases(&mut self) -> Node {
+        let mut arms = Vec::new();
+        loop {
+            let line = self.here();
+            if self.accept_word(b"when") || self.accept_word(b"in") {
+                let test = self.expression(MODIFIER);
+                arms.push((Some(test), self.body(line)));
+            } else if self.accept_word(b"else") {
+                arms.push((None, self.body(line)));
+            } else {
+                return Node::Branch(arms);
+            }
+        }
+    }
+
+    /// Statements, and what happens when one of them raises.
+    fn attempt(&mut self, line: u32) -> Expr {
+        let body = self.body(line);
+        let mut found = Try { body, handlers: Vec::new(), other: None, last: None };
+        loop {
+            let at = self.here();
+            if self.accept_word(b"rescue") {
+                let of = self.starts().then(|| self.expression(MODIFIER));
+                found.handlers.push((of.and_then(|of| of.rescued()), self.body(at)));
+            } else if self.accept_word(b"else") {
+                found.other = Some(self.body(at));
+            } else if self.accept_word(b"ensure") {
+                found.last = Some(self.body(at));
+            } else if found.handlers.is_empty() && found.other.is_none() && found.last.is_none() {
+                return found.body;
+            } else {
+                return self.expr(Node::Try(Box::new(found)), line);
+            }
+        }
     }
 }

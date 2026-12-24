@@ -400,6 +400,10 @@ impl<'a> Parser<'a> {
             self.run_julia();
             return self.facts;
         }
+        if self.lang.tag == "CR" {
+            self.run_crystal();
+            return self.facts;
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;
