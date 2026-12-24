@@ -13,6 +13,7 @@ use super::crystal_scan::{
     operator_name, part_end, percent, starts_word, tag_end, text_stop, word_end, Level, Quotes, Stop,
 };
 
+/// What a token is. Ruby is cut into the same classes by `ruby_tokens`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     Blank,
@@ -78,6 +79,17 @@ pub enum Class {
     Stem,
     /// What stands after one: the `_name` of `{{prefix}}_name`.
     Tail,
+    /// Only in Ruby: `name:` with no value after it.
+    Omitted,
+    /// Only in Ruby: the word `not`.
+    Not,
+    /// Only in Ruby: the `do` of `while a do`.
+    LoopDo,
+    /// Only in Ruby: the line break before a heredoc with code in it, where a
+    /// value or a statement is complete.
+    HeredocOpen,
+    /// Only in Ruby: the same where a value is still to come.
+    LeadOpen,
     Other,
 }
 
@@ -118,7 +130,7 @@ pub enum Bracket {
 }
 
 impl Bracket {
-    fn closer(self) -> &'static [u8] {
+    pub fn closer(self) -> &'static [u8] {
         match self {
             Bracket::Group | Bracket::Call => b")",
             Bracket::Array | Bracket::Index | Bracket::Annotation => b"]",
