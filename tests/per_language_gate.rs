@@ -1,12 +1,13 @@
 //! Per-language isolation gate: one language's longtail fixtures, one report.
 //!
 //! A regression in a shared pass shows up as a failure in whichever language
-//! test happened to run it, so this gate walks each reader in
-//! `src/deep_facts/` against only that language's fixtures and names the
-//! language in every failure message. A reader with no longtail fixture
-//! directory has nothing to isolate and is skipped; a fixture directory with
-//! no `Lang` row fails here, so adding one is a line in this table rather than
-//! a silently skipped language.
+//! test happened to run it, so this gate walks each language of the table and
+//! each reader in `src/deep_facts/` against only that language's fixtures and
+//! names the language in every failure message. A reader with no longtail
+//! fixture directory has nothing to isolate and is skipped; a fixture directory
+//! with no `Lang` row fails here, so adding one is a line in this table rather
+//! than a silently skipped language. Ruby has a row and no file of its own:
+//! `crystal.rs` reads both.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
@@ -83,7 +84,9 @@ fn each_language_reads_its_own_longtail_fixtures() {
             (path.extension()? == "rs" && stem != "mod").then_some(stem)
         })
         .collect();
+    names.extend(LANGS.iter().map(|(stem, _)| stem.to_string()));
     names.sort();
+    names.dedup();
 
     let mut checked = 0usize;
     for name in &names {
@@ -187,7 +190,8 @@ fn language_readers_do_not_reach_into_each_other() {
         }
         for (line, raw) in text.lines().enumerate() {
             let trimmed = raw.trim_start();
-            if !trimmed.starts_with("use ") {
+            // `parser::fortran` is the token reader, not the sibling here.
+            if !trimmed.starts_with("use ") || trimmed.starts_with("use crate::parser::") {
                 continue;
             }
             for (other, _) in &sources {
