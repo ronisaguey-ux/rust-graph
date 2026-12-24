@@ -1,0 +1,364 @@
+//! What a Crystal program records: one writer for both readers.
+//!
+//! Everything in Crystal is an expression, so a tree is read in one of two
+//! ways: for its events, or for the value it hands on. A name alone is a local
+//! variable or a call, and which one it is depends on what the method has
+//! named before it, as in Crystal's own parser.
+
+use std::collections::HashSet;
+
+use super::crystal_tree::{declared, definition, Expr, Node, Try};
+use super::fortran::merged;
+use super::r_record::{atom, quoted, Sink};
+use crate::facts::{Import, IMPORT_STAR};
+
+pub(crate) struct Writer<'s, S: Sink> {
+    sink: &'s mut S,
+    /// What the method being read has named. Outside of one, and in the code of
+    /// a macro, it is not known what a name alone means.
+    known: Option<HashSet<String>>,
+    /// The statements of a macro tag are being read.
+    tagged: bool,
+}
+
+/// True for what a statement reads arm by arm instead of as one value.
+fn structured(expr: &Expr) -> bool {
+    match &expr.node {
+        Node::Method(..) | Node::Macro(..) | Node::Type(..) | Node::Require(_) | Node::Tag(..) => true,
+        Node::Branch(_) | Node::While(..) | Node::Try(_) | Node::Body(_) | Node::Return(_) | Node::Assign(..) => true,
+        Node::Block(_, _, body) => single(body).is_none(),
+        _ => false,
+    }
+}
+
+/// True for `self` and a type: what follows the dot is a method of it.
+fn of_type(base: &Expr) -> bool {
+    match &base.node {
+        Node::Name(name) => name == "self" || base.is_type(),
+        Node::Call(callee, _) => callee.is_type(),
+        _ => false,
+    }
+}
+
+/// The one expression a block consists of.
+fn single(body: &Expr) -> Option<&Expr> {
+    match &body.node {
+        Node::Body(items) => items.first().filter(|item| items.len() == 1 && !structured(item)),
+        _ => None,
+    }
+}
+
+impl<'s, S: Sink> Writer<'s, S> {
+    pub(crate) fn new(sink: &'s mut S) -> Self {
+        Writer { sink, known: None, tagged: false }
+    }
+
+    /// Reads an expression for its events.
+    pub(crate) fn statement(&mut self, expr: &Expr) {
+        match &expr.node {
+            Node::Body(items) => self.items(items),
+            Node::Block(call, params, body) if single(body).is_none() => {
+                self.statement(call);
+                self.block(call, params, body);
+            }
+            Node::While(test, body) => {
+                self.plain(test);
+                self.sink.event("[\"b\"]");
+                self.statement(body);
+                self.sink.event("[\"j\"]");
+            }
+            Node::Assign(target, value, reads) => self.assign(expr, target, value, *reads),
+            Node::Method(signature, body) => self.method(expr, signature, body),
+            Node::Macro(signature, body) => {
+                if let Some(defined) = definition(signature) {
+                    let owner = self.sink.owner();
+                    self.define((defined.name, owner), defined.params, body, (expr.line, expr.end), None);
+                }
+            }
+            // `x : T` and `Red` only declare.
+            Node::Typed(inner) => self.learn(inner),
+            Node::Name(name) if self.tagged && !expr.is_type() => {
+                let index = self.sink.call(name.clone(), expr.line);
+                self.effect(&format!("[\"c\",{index},0,[]]"), expr.line);
+            }
+            Node::Name(_) if expr.is_type() => {}
+            Node::Require(module) => {
+                let (module, alias) = (module.clone(), module.rsplit('/').next().unwrap_or(module).to_string());
+                let import = Import { line: expr.line, module, alias, kind: IMPORT_STAR, ..Import::default() };
+                self.sink.facts().imports.push(import);
+            }
+            _ => self.plain(expr),
+        }
+    }
+
+    fn items(&mut self, items: &[Expr]) {
+        items.iter().for_each(|item| self.statement(item));
+    }
+
+    /// Code the compiler runs: its names are not those of the method around it.
+    fn macros(&mut self, tagged: bool, read: impl FnOnce(&mut Self)) {
+        let known = self.known.take();
+        let before = std::mem::replace(&mut self.tagged, tagged);
+        read(self);
+        (self.known, self.tagged) = (known, before);
+    }
+
+    /// `{ |a| ... }` or `do |a| ... end` of more than one expression. What it is
+    /// handed comes from what the method is called on.
+    fn block(&mut self, call: &Expr, params: &[Expr], body: &Expr) {
+        self.sink.event("[\"b\"]");
+        self.given(call, params);
+        self.statement(body);
+        self.sink.event("[\"j\"]");
+    }
+
+    fn given(&mut self, call: &Expr, params: &[Expr]) {
+        let mut names = Vec::new();
+        params.iter().for_each(|param| declared(param, &mut names));
+        params.iter().for_each(|param| self.learn(param));
+        let from = match &call.node {
+            Node::Call(callee, _) => match &callee.node {
+                Node::Member(base, ..) => base.path(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(from), Some(first)) = (from, params.first()) {
+            self.bind(&names, &atom(&from), first.line, false);
+        }
+    }
+
+    fn learn(&mut self, target: &Expr) {
+        if let Some(known) = &mut self.known {
+            let mut names = Vec::new();
+            declared(target, &mut names);
+            known.extend(names);
+        }
+    }
+
+    fn plain(&mut self, expr: &Expr) {
+        let value = self.merge(expr);
+        self.effect(&value, expr.line);
+    }
+
+    fn effect(&mut self, value: &str, line: u32) {
+        if value != "0" {
+            self.sink.event(&format!("[\"x\",{line},{value}]"));
+        }
+    }
+
+    fn bind(&mut self, names: &[String], value: &str, line: u32, weak: bool) {
+        if names.is_empty() {
+            return self.effect(value, line);
+        }
+        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+    }
+
+    fn merge(&mut self, expr: &Expr) -> String {
+        let mut atoms = Vec::new();
+        self.value(expr, &mut atoms);
+        merged(atoms)
+    }
+
+    /// Reads an expression for its value: what it names, in order. What it does
+    /// on the way there is written first.
+    fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        match &expr.node {
+            Node::Constant | Node::Text(_) => {}
+            Node::Name(name) if matches!(name.as_str(), "_" | "yield") => {}
+            Node::Name(name) if self.calls(expr) => {
+                let index = self.sink.call(name.clone(), expr.line);
+                atoms.push(format!("[\"c\",{index},0,[]]"));
+            }
+            Node::Name(name) => atoms.push(atom(name)),
+            Node::Field(name) => atoms.push(atom(&format!("self.{name}"))),
+            Node::Written(_, items) => {
+                self.macros(false, |writer| items.iter().for_each(|item| writer.value(item, atoms)));
+            }
+            Node::Merge(items) | Node::Sequence(items) | Node::Choice(items) => {
+                items.iter().for_each(|item| self.value(item, atoms));
+            }
+            Node::Body(items) => {
+                if let Some((last, before)) = items.split_last() {
+                    self.items(before);
+                    self.value(last, atoms);
+                }
+            }
+            Node::Member(base, name, _) => match expr.path() {
+                Some(path) if !self.calls(expr) && !name.ends_with(['?', '!']) && !of_type(base) => {
+                    atoms.push(atom(&path));
+                }
+                _ => self.called(expr, &[], None, atoms),
+            },
+            Node::Call(callee, args) => self.called(callee, args, None, atoms),
+            Node::Label(_, value) => self.value(value, atoms),
+            Node::Block(call, params, body) => match (single(body), &call.node) {
+                (Some(result), Node::Call(callee, args)) => {
+                    self.given(call, params);
+                    self.called(callee, args, Some(result), atoms);
+                }
+                _ => {
+                    self.value(call, atoms);
+                    self.block(call, params, body);
+                }
+            },
+            // A subscript picks an element, so it is not the value read; the
+            // calls in it still run.
+            Node::Index(base, inner) => {
+                self.value(base, atoms);
+                inner.iter().for_each(|inner| self.calls_in(inner, atoms));
+            }
+            Node::Typed(inner) => {
+                self.learn(inner);
+                self.value(inner, atoms);
+            }
+            Node::Assign(target, value, reads) => {
+                self.assign(expr, target, value, *reads);
+                let mut names = Vec::new();
+                declared(target, &mut names);
+                atoms.extend(names.iter().map(|name| atom(name)));
+            }
+            // A body of statements is a function of its own; one expression
+            // belongs to the method around it.
+            Node::Proc(params, body) => {
+                params.iter().for_each(|param| self.learn(param));
+                match single(body) {
+                    Some(result) => self.value(result, atoms),
+                    None => {
+                        let name = (format!("<anonymous>@{}", expr.line), String::new());
+                        let known = self.known.clone();
+                        self.define(name, params, body, (expr.line, expr.end), known);
+                    }
+                }
+            }
+            Node::Return(value) => {
+                let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
+                self.sink.event(&format!("[\"r\",{},{value}]", expr.line));
+            }
+            _ => self.statement(expr),
+        }
+    }
+
+    /// True when a path starts with a call: the method has no such variable.
+    fn calls(&self, expr: &Expr) -> bool {
+        let named = |name: &str| name.starts_with(|first: char| first.is_lowercase() || first == '_') && name != "self";
+        match (&self.known, expr.root()) {
+            (Some(known), Some(root)) => named(root) && !root.starts_with("__") && !known.contains(root),
+            _ => false,
+        }
+    }
+
+    fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        let mut inner = Vec::new();
+        self.value(expr, &mut inner);
+        atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
+    }
+
+    fn method(&mut self, expr: &Expr, signature: &Expr, body: &Expr) {
+        let Some(defined) = definition(signature).filter(|defined| !defined.name.is_empty()) else {
+            return self.statement(body);
+        };
+        let owner = defined.owner.unwrap_or_else(|| self.sink.owner());
+        // A setter shares the name of its getter: `def a=(value)`.
+        let name = match defined.name.strip_suffix('=') {
+            Some(name) if name.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '}')) => name.to_string(),
+            _ => defined.name,
+        };
+        self.define((name, owner), defined.params, body, (expr.line, expr.end), Some(HashSet::new()));
+    }
+
+    fn define(
+        &mut self,
+        (name, owner): (String, String),
+        params: &[Expr],
+        body: &Expr,
+        span: (u32, u32),
+        known: Option<HashSet<String>>,
+    ) {
+        let mut names = Vec::new();
+        params.iter().for_each(|param| declared(param, &mut names));
+        self.sink.open_in(name, owner, names, span.0);
+        let before = std::mem::replace(&mut self.known, known);
+        for param in params {
+            self.learn(param);
+        }
+        self.statement(body);
+        self.known = before;
+        self.sink.close(span.1);
+    }
+
+    /// `callee(args)`, with what its block results in as the last argument.
+    fn called(&mut self, callee: &Expr, args: &[Expr], result: Option<&Expr>, atoms: &mut Vec<String>) {
+        let (path, receiver, line) = match &callee.node {
+            // `Array(Int32)` is a type.
+            _ if callee.is_type() => return atoms.extend(callee.path().as_deref().map(atom)),
+            Node::Name(name) if name == "yield" => {
+                args.iter().for_each(|arg| self.value(arg, atoms));
+                return;
+            }
+            Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
+            Node::Member(base, name, line) => match callee.path() {
+                Some(path) => (path, self.merge(base), *line),
+                None => (format!(".{name}"), self.merge(base), *line),
+            },
+            // `{{name}}(a)`, `f(x)(y)`: what is called has no name to follow.
+            _ => {
+                self.value(callee, atoms);
+                args.iter().chain(result).for_each(|arg| self.value(arg, atoms));
+                return;
+            }
+        };
+        let index = self.sink.call(path, line);
+        let mut values = self.arguments(args);
+        values.extend(result.map(|result| self.merge(result)));
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+    }
+
+    fn arguments(&mut self, args: &[Expr]) -> Vec<String> {
+        let mut out = Vec::new();
+        for arg in args {
+            match &arg.node {
+                Node::Tag(..) => self.statement(arg),
+                Node::Label(name, value) => {
+                    let value = self.merge(value);
+                    out.push(format!("[\"k\",{},{value}]", quoted(name)));
+                }
+                _ => out.push(self.merge(arg)),
+            }
+        }
+        out
+    }
+
+    fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {
+        let value = self.merge(value);
+        let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
+        self.targets(target, &mut names, &mut calls, &mut weak);
+        self.effect(&merged(calls), expr.line);
+        self.learn(target);
+        self.bind(&names, &value, expr.line, weak);
+    }
+
+    /// The names an assignment stores into, and the calls made to get there. It
+    /// is weak when what the name held before is still in it.
+    fn targets(&mut self, target: &Expr, names: &mut Vec<String>, calls: &mut Vec<String>, weak: &mut bool) {
+        match (&target.node, target.path()) {
+            (_, Some(path)) => names.extend((path != "_").then_some(path)),
+            (Node::Sequence(items) | Node::Merge(items) | Node::Body(items), _) => {
+                items.iter().for_each(|item| self.targets(item, names, calls, weak));
+            }
+            (Node::Typed(inner), _) => self.targets(inner, names, calls, weak),
+            (Node::Written(name, _), _) => names.push(name.clone()),
+            (Node::Index(base, inner), _) => {
+                inner.iter().for_each(|inner| self.calls_in(inner, calls));
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            (Node::Member(base, ..), _) => {
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            _ => self.calls_in(target, calls),
+        }
+    }
+}
