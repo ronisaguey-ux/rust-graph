@@ -12,9 +12,9 @@ pub mod crystal_scan;
 pub mod crystal_tokens;
 pub mod d;
 pub mod haskell;
+#[path = "nim_syntax.rs"]
 pub mod nim;
 pub mod nim_scan;
-pub mod nim_syntax;
 pub mod nim_tokens;
 pub mod ocaml;
 

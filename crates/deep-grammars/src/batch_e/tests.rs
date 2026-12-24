@@ -368,16 +368,46 @@ fn crystal_lexes_interpolation_symbols_and_regexes() {
 
 #[test]
 fn nim_lexes_pragmas_triple_strings_and_backtick_names() {
-    assert_eq!(
-        significant(&NIM, "proc f() {.inline.} = discard"),
-        ["proc", "identifier", "(", ")", "pragma", "=", "discard", "newline"]
-    );
-    assert_eq!(significant(&NIM, "let s = \"\"\"a\nb\"\"\""), ["let", "identifier", "=", "string", "newline"]);
-    assert_eq!(significant(&NIM, "let r = r\"c:\\temp\"  # note"), ["let", "identifier", "=", "string", "newline"]);
-    assert_eq!(
-        significant(&NIM, "proc `+`(a, b: int)"),
-        ["proc", "operator_name", "(", "identifier", ",", "identifier", ":", "identifier", ")", "newline"]
-    );
+    assert_eq!(significant(&NIM, "proc f() {.inline.} = discard"), ["routine", "identifier", "params_open", "params_close", "{.", "identifier", ".}", "body_equals", "discard"]);
+    assert_eq!(significant(&NIM, "let s = \"\"\"a\nb\"\"\""), ["let", "identifier", "=", "string"]);
+    assert_eq!(significant(&NIM, "let r = r\"c:\\temp\"  # note"), ["let", "identifier", "=", "string"]);
+    assert_eq!(significant(&NIM, "proc `+`(a, b: int)"), ["routine", "identifier", "params_open", "identifier", ",", "identifier", ":", "identifier", "params_close"]);
+}
+
+#[test]
+fn nim_reads_layout_and_spaces_as_tokens() {
+    assert_eq!(significant(&NIM, "if a:\n  b c, d\nelse: e"), ["if", "identifier", "then_colon", "indent", "identifier", "argument_space", "identifier", "argument_comma", "identifier", "dedent", "else", "then_colon", "identifier"]);
+    assert_eq!(significant(&NIM, "f(proc () =\n  g()\n)"), ["identifier", "call_open", "routine", "params_open", "params_close", "body_equals", "indent", "identifier", "call_open", "call_close", "dedent", "call_close"]);
+}
+
+#[test]
+fn nim_parses_every_construct_without_errors() {
+    for src in [
+        "let x = if a: 1 elif b: 2 else: 3\n",
+        "let x = case a\n  of 1, 2: \"b\"\n  of 3 .. 4: c(1)\n  else: d\n",
+        "let x = try: f() except ValueError: 2 finally: g()\n",
+        "let x = block:\n  f()\n  1\n",
+        "f(a, proc (x: int): int =\n  let y = x\n  y + 1\n, b)\n",
+        "f(if a: b else: c, when d: e else: g)\n",
+        "type\n  A* {.pure.} = ref object of B\n    x*, y: int\n    case k: K\n    of a, b:\n      z: int = 3\n    else: discard\n",
+        "type\n  E = enum\n    a = 1, b\n    c\n  T = tuple[a: int, b: string]\n  P = proc (a: int): int {.closure.}\n",
+        "type C = concept x, y\n  x < y is bool\n",
+        "template `[]=`*[T](a: var A[T], i: int, v: T) = a.b[i] = v\n",
+        "macro m(a: static[int], b: varargs[untyped]): untyped =\n  quote do:\n    `a` + 1\n",
+        "iterator i*(a: A): (int, string) {.inline.} =\n  for k, (x, y) in a.pairs: yield (k, x)\n",
+        "import std/[a, b as c], ../d except e\nfrom f/g import h, i\ninclude j\nexport a, b.c\n",
+        "echo a, b c, -d, @[1, 2], &e\nfoo.bar: baz\nx.y z do (a: int) -> int:\n  a\n",
+        "let (a, b) = (1, {c: 2, d: 3})\nvar e {.threadvar.}, g: set[char] = {'a' .. 'z', '\\''}\n",
+        "when defined(a) and not b:\n  discard\nelif c: discard\nelse:\n  {.push raises: [].}\n",
+        "x = a and\n  b or\n  c\ny = f(a,\nb)\nz = a\n  .b()\n  .c\n",
+        "a.b[c].d += e.f shl 0xFF'u8\ncast[ptr int](addr a)[] = 1e-3\n",
+        "#[ a #[ b ]# c ]#\nproc f() = ##[ d ]##\n  ## e\n  discard\n",
+        "asm \"\"\"\n  nop\n\"\"\"\nstatic: f()\ndefer: g()\ntry: a() except: b()\n",
+    ] {
+        let result = parse(&NIM, src.as_bytes());
+        assert!(result.complete, "incomplete parse: {src:?}");
+        assert_eq!(result.errors, 0, "error nodes in {src:?}");
+    }
 }
 
 #[test]
