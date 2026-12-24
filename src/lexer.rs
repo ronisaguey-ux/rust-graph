@@ -1075,7 +1075,8 @@ impl<'a> Lexer<'a> {
         let interp = match self.lang.interp {
             Interp::PyFormat if formatted => Interp::PyFormat,
             Interp::Template if quote == b'`' => Interp::Template,
-            Interp::Hash | Interp::Dollar | Interp::Swift if quote == b'"' => self.lang.interp,
+            Interp::Hash if quote == b'"' || (self.lang.tag == "EX" && quote == b'\'') => self.lang.interp,
+            Interp::Dollar | Interp::Swift if quote == b'"' => self.lang.interp,
             _ => Interp::None,
         };
         // A Rust string literal may carry a raw newline, and the CST reads one
@@ -1233,6 +1234,115 @@ impl<'a> Lexer<'a> {
             at += 1;
         }
         false
+    }
+
+    /// Elixir sigils (`~S"""..."""`, `~S'''...'''`, `~s(...)`, `~r/.../i`, `~N[...]`, etc.).
+    /// Lowercase sigils interpolate `#{...}`; uppercase sigils are raw.
+    fn try_elixir_sigil(&mut self, start: usize, line: u32, col: u32) -> Option<Token> {
+        let first = self.peek(1);
+        if !first.is_ascii_alphabetic() {
+            return None;
+        }
+        let interp = first.is_ascii_lowercase();
+        let mut at = self.pos + 1;
+        while self.src.get(at).is_some_and(|b| b.is_ascii_alphabetic()) {
+            at += 1;
+        }
+        let open = *self.src.get(at)?;
+        let triple = matches!(open, b'"' | b'\'')
+            && self.src.get(at + 1) == Some(&open)
+            && self.src.get(at + 2) == Some(&open);
+        if triple {
+            let closer = [open; 3];
+            self.pos = at + 3;
+            let mut parts = Vec::new();
+            if interp && self.interp_depth < Self::MAX_INTERP_DEPTH {
+                self.interp_depth += 1;
+                parts = self.scan_interpolated(&closer, Interp::Hash, true, false, 1);
+                self.interp_depth -= 1;
+            } else {
+                while self.pos < self.src.len() {
+                    if self.src[self.pos..].starts_with(&closer) {
+                        self.pos += 3;
+                        break;
+                    }
+                    if interp && self.src[self.pos] == b'\\' {
+                        self.pos += 1;
+                        if self.peek(0) == b'\n' {
+                            self.newline();
+                        } else if self.pos < self.src.len() {
+                            self.pos += 1;
+                        }
+                        continue;
+                    }
+                    if self.src[self.pos] == b'\n' {
+                        self.newline();
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+            }
+            while self.peek(0).is_ascii_alphabetic() {
+                self.pos += 1;
+            }
+            let mut token = self.token(Kind::Str, start, line, col);
+            if !parts.is_empty() {
+                token.interp = Some(Box::new(parts));
+            }
+            return Some(token);
+        }
+        let close = match open {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            b'<' => b'>',
+            b'/' | b'|' | b'"' | b'\'' => open,
+            _ => return None,
+        };
+        let nested = open != close;
+        self.pos = at + 1;
+        let mut depth = 1u32;
+        let mut parts = Vec::new();
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b == b'\\' {
+                self.pos += 1;
+                if self.peek(0) == b'\n' {
+                    self.newline();
+                } else if self.pos < self.src.len() {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if interp && b == b'#' && self.peek(1) == b'{' && self.interp_depth < Self::MAX_INTERP_DEPTH {
+                self.pos += 2;
+                self.interp_depth += 1;
+                parts.push(self.balanced_expr(b'{', b'}'));
+                self.interp_depth -= 1;
+                continue;
+            }
+            if b == b'\n' {
+                self.newline();
+                continue;
+            }
+            self.pos += 1;
+            if nested && b == open {
+                depth += 1;
+            } else if b == close {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        while self.peek(0).is_ascii_alphabetic() {
+            self.pos += 1;
+        }
+        let mut token = self.token(Kind::Str, start, line, col);
+        if !parts.is_empty() {
+            token.interp = Some(Box::new(parts));
+        }
+        Some(token)
     }
 
     /// Ruby percent literals (`%r{...}`, `%r(...)`, `%q[...]`, `%w(...)`, `%{...}`, etc.).
@@ -1450,6 +1560,44 @@ impl<'a> Lexer<'a> {
             self.pos += 2;
             return self.token(Kind::Op, start, line, col);
         }
+        // Elixir sigils (`~S"""..."""`, `~r/.../i`, `~N[...]`, `~s(...)`) and
+        // character codepoint literals (`?"`, `?'`, `?a`, `?\n`, `?\x41`).
+        if self.lang.tag == "EX" {
+            if byte == b'~' && self.peek(1).is_ascii_alphabetic() {
+                if let Some(tok) = self.try_elixir_sigil(start, line, col) {
+                    return tok;
+                }
+            }
+            if byte == b'?' && !matches!(self.peek(1), 0 | b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+                if self.peek(0) == b'\\' {
+                    self.pos += 1;
+                    let esc = self.peek(0);
+                    if self.pos < self.src.len() {
+                        self.pos += 1;
+                    }
+                    if matches!(esc, b'x' | b'u') {
+                        if self.peek(0) == b'{' {
+                            while self.pos < self.src.len() && self.peek(0) != b'}' {
+                                self.pos += 1;
+                            }
+                            if self.peek(0) == b'}' {
+                                self.pos += 1;
+                            }
+                        } else {
+                            while self.peek(0).is_ascii_hexdigit() {
+                                self.pos += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let lead = self.peek(0);
+                    let width = if lead >= 0xf0 { 4 } else if lead >= 0xe0 { 3 } else if lead >= 0xc0 { 2 } else { 1 };
+                    self.pos = (self.pos + width).min(self.src.len());
+                }
+                return self.token(Kind::Num, start, line, col);
+            }
+        }
         // Erlang's character literal is one value: `$a`, `$\\n`, `$ `, `$\\x{1F600}`.
         // Read as a `$` operator plus a name it wrote a name the CST never has.
         if self.lang.tag == "ERL" && byte == b'$' {
@@ -1570,7 +1718,7 @@ impl<'a> Lexer<'a> {
             }
             return self.token(Kind::Num, start, line, col);
         }
-        if self.lang.quotes.contains(&byte) {
+        if self.lang.quotes.contains(&byte) || (self.lang.tag == "EX" && byte == b'\'') {
             return self.string(start, line, col, false);
         }
         if self.lang.tag == "M" && byte == b'\'' && !self.after_value {
@@ -1937,5 +2085,11 @@ mod tests {
         assert_eq!(words("ml", "(* a (* b *) c *) d"), ["d"]);
         assert_eq!(words("ml", "f \"one\ntwo\" g"), ["f", "g"]);
         assert_eq!(words("ml", "f {|a \" b|} {id|a |} b|id} g"), ["f", "g"]);
+    }
+
+    #[test]
+    fn elixir_sigils_charlists_and_char_literals_stay_balanced() {
+        let src_text = "@doc ~S\"\"\"\nuse `~p\"/posts/#{post}\"` and \"unmatched\n\"\"\"\n@moduledoc ~S'''\nprose with \"quote\" and 'single'\n'''\na = ~N[2026-12-23 00:00:00]\nb = <<?\", ?\\', ?\\x41>>\nc = ~r/foo \"bar\"/i\nd = 'charlist \"ok\"'\nafter_all\n";
+        assert_eq!(words("ex", src_text), ["doc", "moduledoc", "a", "b", "c", "d", "after_all"]);
     }
 }

@@ -6027,6 +6027,9 @@ fn is_keyword_callee(tag: &str, name: &str) -> bool {
             "case", "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or",
             "orelse", "receive", "rem", "try", "when", "xor",
         ],
+        // Elixir control and block keywords are never callees: `case (if x do ...)`
+        // and `receive(do: ...)` put a keyword before `(`.
+        "EX" => &["case", "cond", "else", "end", "fn", "for", "if", "receive", "try", "unless", "when", "with"],
         // `iterator! {struct IterMut -> *mut T, …}`: inside a macro's token
         // tree the one-pass reader keeps `struct` as a word and the CST, which
         // names the tree's identifiers, does not. No value is called `struct`.
