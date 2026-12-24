@@ -319,7 +319,7 @@ rust_graph_deep::grammar! { KOTLIN {
     /// plain assignment — and never a bare block, so a broken declaration is
     /// recovered inside itself instead of being re-read as a top-level
     /// statement.
-    _top: package_header | import_header | &("@" _annotation_target) file_annotation | &("@" _name annotation_arguments LINE_END _name) annotated_script_statement | _declaration | &(accessor) accessor | if_statement | for_statement | while_statement | when_statement | try_statement | &(_script_head (type_arguments (arguments | lambda_literal) | (arguments | lambda_literal) ("." | "?.") | subscript)) expression_statement | script_statement | LINE_END | ";",
+    _top: package_header | import_header | &("@" _annotation_target) file_annotation | &([modifiers] ("get" | "set")) accessor | &("@" _name annotation_arguments LINE_END _name) annotated_script_statement | _declaration | &("field" ("=" | ":")) backing_field | if_statement | for_statement | while_statement | when_statement | try_statement | &(_script_head (type_arguments (arguments | lambda_literal) | (arguments | lambda_literal) ("." | "?.") | subscript | _script_operator)) expression_statement | &(_script_value) expression_statement | script_statement | LINE_END | ";",
     /// `@Suppress("…")` above a Gradle DSL block: the annotation is a modifier
     /// of the script statement, not of a declaration. The lookahead names the
     /// shape — an annotation with a parenthesised argument, a line break, then
@@ -331,6 +331,10 @@ rust_graph_deep::grammar! { KOTLIN {
     /// and every declaration in it is recovered inside an error. The guard is
     /// the use-site colon, which no declaration annotation has.
     file_annotation: "@" _annotation_target (annotation_list | annotation_item),
+    /// `total *= 2`, `System.out?.println()`: an operator after the head.
+    _script_operator: "?." | "+=" | "-=" | "*=" | "/=" | "%=" | "++" | "--" | "!!" | "?:",
+    /// What starts an expression and never a declaration.
+    _script_value: INTEGER | FLOAT | CHAR | STRING_START | "true" | "false" | "null" | "this" | parenthesized_expression | "!" | "++" | "--" | "throw",
     script_statement: _script_head [arguments] [lambda_literal] ["=" _expression],
     /// A plain identifier starts a script statement. A contextual keyword does
     /// not: `data class X` and `abstract class X` are declarations, and a start
@@ -351,7 +355,7 @@ rust_graph_deep::grammar! { KOTLIN {
     /// a call to a function named `context` is untouched.
     context_receivers: "context" context_parameters,
     context_parameters: "(" (context_parameter %? ",") ")",
-    context_parameter: [_name] ":" _type,
+    context_parameter: &(_name ":") _name ":" _type | _type,
     _modifier_word:
         "public" | "private" | "protected" | "internal" | "abstract" | "final" | "open"
         | "sealed" | "data" | "value" | "inner" | "override" | "lateinit" | "const" | "suspend"
@@ -383,9 +387,9 @@ rust_graph_deep::grammar! { KOTLIN {
         | &([modifiers] "class") class_declaration
         | &([modifiers] "interface") interface_declaration
         | &([modifiers] "object") object_declaration
+        | &([modifiers] [_companion] "fun") function_declaration
+        | &([modifiers] [_companion] ("val" | "var")) property_declaration
         | &([modifiers] "companion") companion_object
-        | &([modifiers] "fun") function_declaration
-        | &([modifiers] ("val" | "var")) property_declaration
         | &([modifiers] "constructor") secondary_constructor
         | &([modifiers] "init") init_block
         | typealias_declaration,
@@ -401,19 +405,24 @@ rust_graph_deep::grammar! { KOTLIN {
     interface_declaration: [modifiers] "interface" _name [type_parameters] [":" supertypes] [type_constraints] [class_body],
     enum_class_declaration:
         &([modifiers] ["enum"] "class" _name [type_parameters] LINE_END primary_constructor)
-            [modifiers] ["enum"] "class" _name [type_parameters] LINE_END primary_constructor [":" supertypes] [type_constraints] enum_body
-        | [modifiers] ["enum"] "class" _name [type_parameters] [primary_constructor] [":" supertypes] [type_constraints] enum_body,
+            [modifiers] ["enum"] "class" _name [type_parameters] LINE_END primary_constructor [":" supertypes] [type_constraints] [enum_body]
+        | [modifiers] ["enum"] "class" _name [type_parameters] [primary_constructor] [":" supertypes] [type_constraints] [enum_body],
     object_declaration: [modifiers] "object" _name [":" supertypes] [class_body],
-    companion_object: [modifiers] "companion" "object" [_name] [":" supertypes] [class_body],
+    /// `companion object` and the block without an object, `companion { }`.
+    companion_object: [modifiers] "companion" ["object" [_name] [":" supertypes]] [class_body],
+    /// `companion fun Vector.mark()`: an extension of the companion.
+    _companion: "companion" [modifiers],
     typealias_declaration: [modifiers] "typealias" _name [type_parameters] "=" _type,
 
-    primary_constructor: [modifiers] ["constructor"] class_parameters,
+    primary_constructor: [modifiers] ["constructor" [LINE_END]] class_parameters,
     class_parameters: "(" (class_parameter %? ",") ")",
     /// `actual val name: String` is a constructor property, but `actual` is
     /// also a legal parameter *name* (`actual: Any?`): the val/var after it is
     /// what tells the two apart, so the modifier form is entered by a
     /// predicate instead of adding `actual` to `parameter_modifiers`.
-    class_parameter: [class_parameter_modifiers] ["val" | "var"] _name ":" _type ["=" _expression],
+    class_parameter:
+        &(_member_name ":") _member_name ":" _type ["=" _expression]
+        | [class_parameter_modifiers] ["val" | "var"] _member_name ":" _type ["=" _expression],
     /// A constructor property may be `actual`/`expect` (`public actual val
     /// name: String`). The function-parameter list keeps its own modifiers:
     /// there a parameter *named* actual is legal and adding the word would
@@ -435,7 +444,7 @@ rust_graph_deep::grammar! { KOTLIN {
     superclass_constructor: _type arguments,
     supertype_delegation: _type "by" _delegate_expression,
     _delegate_expression:
-        _delegate_atom ("." _name | "?." _name | arguments | type_arguments arguments | subscript)*,
+        _delegate_atom ("." _name | "?." _name | arguments | type_arguments arguments | subscript | "as" ["?"] _type)*,
     _delegate_atom:
         _literal
         | _name
@@ -452,11 +461,11 @@ rust_graph_deep::grammar! { KOTLIN {
     class_body: "{" _member* "}",
     _member:
         &([modifiers] "fun" "interface") fun_interface_declaration
-        | &([modifiers] "fun") function_declaration
-        | &([modifiers] ("val" | "var")) property_declaration
+        | &([modifiers] [_companion] "fun") function_declaration
+        | &([modifiers] [_companion] ("val" | "var")) property_declaration
+        | &([modifiers] "companion") companion_object
         | &([modifiers] "constructor") secondary_constructor
         | &([modifiers] "init") init_block
-        | &([modifiers] "companion") companion_object
         | &([modifiers] "class") class_declaration
         | &([modifiers] "interface") interface_declaration
         | &([modifiers] "enum" "class") enum_class_declaration
@@ -466,14 +475,15 @@ rust_graph_deep::grammar! { KOTLIN {
         // predicate reads past them to the get/set that makes it an accessor.
         | &([modifiers] ("get" | "set")) accessor
         | &(accessor) accessor
+        | &("field" ("=" | ":")) backing_field
         | LINE_END
         | ";",
 
     function_declaration:
-        [modifiers] "fun" [type_parameters] function_head parameter_list [":" _type]
+        [modifiers] [_companion] "fun" [type_parameters] [annotations] function_head parameter_list [":" _type]
         [type_constraints] [function_body],
     function_body: block | "=" _expression,
-    function_head: &(receiver_head) receiver_head | _name,
+    function_head: &(receiver_head) receiver_head | _member_name,
     /// `JettyApplicationEngineBase.Configuration.loadConfiguration`: an
     /// extension can be declared on a qualified type, and the head is every
     /// segment — receiver and name alike — because the name is the last one and
@@ -487,14 +497,18 @@ rust_graph_deep::grammar! { KOTLIN {
         | _type_head [type_arguments] ((["?"] "." | "?.") _name [type_arguments])+,
     parenthesized_type: "(" _type ")",
     parameter_list: "(" (parameter %? ",") ")",
-    parameter: [parameter_modifiers] _name ":" _type ["=" _expression],
+    /// `(out: Writer)`: a word that could be a modifier is the name when the
+    /// colon follows it.
+    parameter:
+        &(_member_name ":") _member_name ":" _type ["=" _expression]
+        | [parameter_modifiers] _member_name ":" _type ["=" _expression],
     parameter_modifiers: (annotation | "public" | "private" | "protected" | "internal" | "final" | "open" | "vararg" | "noinline" | "crossinline" | "out" | "override")+,
     property_declaration:
         // `val (project, dsl) = …`: a destructuring declaration, told from a
         // parenthesised receiver by the `=` after the closing `)`.
         &([modifiers] ("val" | "var") destructuring_parameters "=")
             [modifiers] ("val" | "var") destructuring_parameters "=" _expression
-        | [modifiers] ("val" | "var") [type_parameters] property_head [":" _type]
+        | [modifiers] [_companion] ("val" | "var") [type_parameters] property_head [":" _type] [type_constraints]
         (["by" _expression | "=" _expression])?,
     destructuring_parameters: "(" (destructuring_entry %? ",") ")",
     destructuring_entry: annotation* _name [":" _type],
@@ -512,12 +526,14 @@ rust_graph_deep::grammar! { KOTLIN {
     /// body at all, and requiring one turned the whole property into a recovery
     /// (ArrayDeque.kt's every `private set`).
     accessor: [modifiers] ("get" | "set") [accessor_parameters] [":" _type] [("=" _expression | block)],
+    /// `field = ArrayList()` under a property: the field behind it.
+    backing_field: "field" [":" _type] "=" _expression,
     accessor_parameters: "(" [accessor_parameter] ")",
     accessor_parameter: [parameter_modifiers] _name [":" _type],
 
     enum_body: "{" (enum_entry %? ",") [";" _member*] "}",
     enum_entry: [annotations] _name [arguments] [class_body],
-    annotations: annotation+,
+    annotations: (annotation [LINE_END])+,
 
     type_parameters: "<" (type_parameter %? ",") _gt,
     /// Variance is its own alternative rather than a modifier: `out` is also a
@@ -548,38 +564,53 @@ rust_graph_deep::grammar! { KOTLIN {
     block: "{" _block_item* "}",
     _block_item: _statement | LINE_END | ";",
     _statement:
-        &_declaration _declaration
+        &(_declaration_head) _declaration
+        | &(annotations ("for" | "while" | "do")) annotated_loop
+        | &(named_destructuring "=") destructuring_statement
         | &(block) block
         | &(_name "@") labeled_statement
         | while_statement
         | do_statement
         | for_statement
-        | break_statement
-        | continue_statement
         | expression_statement,
+    /// `@Suppress("UNCHECKED_CAST")` above a loop, which is no expression.
+    annotated_loop: annotations (for_statement | while_statement | do_statement),
+    /// `(val name, val size = length) = file`: the components by their names.
+    destructuring_statement: named_destructuring "=" _expression,
+    named_destructuring: "(" (_named_component %? ",") ")",
+    _named_component: ("val" | "var") _name [":" _type] ["=" _name],
+    /// What tells a declaration from an expression that starts with the same
+    /// word (`open(x)`, `object : X {}`, `fun(x: Int) = x`). Only the head is
+    /// looked at: with the whole declaration in the lookahead, one error deep
+    /// in a local function turned the function itself into an error.
+    _declaration_head:
+        [modifiers] ("val" | "var" | "typealias" | "class" | "interface" | "enum" "class" | "companion"
+            | "object" _name | "fun" "interface" | "fun" [type_parameters] [annotations] function_head parameter_list),
 
     /// `return` and `throw` are primaries as well as statements: `a ?: return x`
     /// and `list.map { it ?: throw ... }` put them where an expression goes.
     labeled_statement: _name "@" _statement,
-    if_statement: "if" parenthesized_expression [LINE_END] _statement ["else" _statement],
-    while_statement: "while" parenthesized_expression _statement,
-    do_statement: "do" _statement "while" parenthesized_expression,
-    for_statement: "for" for_header _statement,
-    for_header: "(" _for_variable "in" _expression ")",
-    _for_variable: _name | destructuring_declaration,
+    if_statement: "if" parenthesized_expression [LINE_END] _statement (&(";" "else") ";" "else" _statement | "else" _statement)?,
+    while_statement: "while" parenthesized_expression [LINE_END] (_statement | ";"),
+    do_statement: "do" _statement [LINE_END] "while" parenthesized_expression,
+    for_statement: "for" for_header [LINE_END] (_statement | ";"),
+    for_header: "(" [annotations] _for_variable "in" _expression ")",
+    _for_variable: _name [":" _type] | destructuring_declaration,
     destructuring_declaration: bracket_destructuring | paren_destructuring,
-    bracket_destructuring: "[" (_name %? ",") "]",
-    paren_destructuring: "(" (_name %? ",") ")",
+    bracket_destructuring: "[" (_destructured %? ",") "]",
+    paren_destructuring: "(" (_destructured %? ",") ")",
+    /// `(a, b: Int)` takes by position, `(val message, val _ = code)` by name.
+    _destructured: ["val" | "var"] _name [":" _type] ["=" _name],
     when_statement: "when" [when_subject] when_body,
     when_subject: "(" _when_subject_body ")",
-    _when_subject_body: ("val" | "var") _name "=" _expression | _expression,
+    _when_subject_body: &([annotations] ("val" | "var")) [annotations] ("val" | "var") _name [":" _type] "=" _expression | _expression,
     when_body: "{" _when_item* "}",
     _when_item: when_entry | LINE_END | ";",
-    when_entry: [annotations] _when_condition ("," _when_condition)* "->" (&(block) block | _statement),
+    when_entry: [annotations] (_when_condition %? ",") ["if" _expression] "->" (&(block) block | _statement),
     _when_condition: "else" | "in" _expression | NOT_IN _expression | "is" _type | NOT_IS _type | _expression,
     try_statement: "try" block (catch_clause+ [finally_clause] | finally_clause),
     catch_clause: "catch" catch_parameter block,
-    catch_parameter: "(" _name ":" _type ")",
+    catch_parameter: "(" [annotations] _name ":" _type ")",
     finally_clause: "finally" block,
     return_statement: "return" ["@" _name] [_expression],
     throw_statement: "throw" _expression,
@@ -594,9 +625,9 @@ rust_graph_deep::grammar! { KOTLIN {
     /// name of its own. Without a rule the star was an ERROR inside the list.
     _argument: &(_name "=") named_argument | spread_argument | _expression,
     spread_argument: STAR _expression,
-    named_argument: _name "=" (collection_literal | _expression),
+    named_argument: _name "=" _expression,
     annotation_arguments: "(" (_annotation_argument %? ",") ")",
-    _annotation_argument: &(_name "=") named_argument | spread_argument | collection_literal | _expression,
+    _annotation_argument: &(_name "=") named_argument | spread_argument | _expression,
     collection_literal: "[" (_expression %? ",") "]",
 
     // ---- expressions ----
@@ -625,12 +656,19 @@ rust_graph_deep::grammar! { KOTLIN {
         postfix lambda_literal => call_expression,
         postfix &(_name "@" lambda_literal) labeled_lambda => call_expression,
         postfix subscript => index_expression,
-        postfix "." _name => navigation_expression,
-        postfix "?." _name => navigation_expression,
+        postfix "." _member_name => navigation_expression,
+        postfix "?." _member_name => navigation_expression,
+        // `dsl.(extension.block)()`: the callee is a value with a receiver.
+        postfix &("." parenthesized_expression) "." parenthesized_expression => navigation_expression,
         // `InternalAPI::class`: the class literal's word is the keyword
         // `class` and it is a node of its own, not a callable reference.
         postfix "::" "class" => class_literal,
         postfix "::" _name => callable_reference,
+        // `Iterable<*>::iterator`, `Array<Any?>::class`, `Any?::toString`: what
+        // is referred to is a type, not only a name.
+        postfix &(type_arguments ["?"] "::" "class") type_arguments ["?"] "::" "class" => class_literal,
+        postfix &(type_arguments ["?"] "::") type_arguments ["?"] "::" _name => callable_reference,
+        postfix &("?" "::") "?" "::" _name => callable_reference,
         postfix BANG_BANG => not_null_expression,
     },
 
@@ -640,6 +678,8 @@ rust_graph_deep::grammar! { KOTLIN {
     /// `this@toASCIITable`, `super@Outer`: a label on `this` or `super` names the
     /// enclosing lambda or class. Read as a bare `this` the label could not
     /// follow it, so every qualified labeled receiver recovered.
+    /// `super<Base>.run()`
+    qualified_super: "super" type_arguments ["@" _name],
     labeled_this: ("this" | "super") "@" _name,
 
     _primary:
@@ -657,12 +697,18 @@ rust_graph_deep::grammar! { KOTLIN {
         | absolute_reference
         | &("this" "@") labeled_this
         | &("super" "@") labeled_this
+        | &("super" type_arguments) qualified_super
         | object_expression
         | if_statement
         | when_statement
         | try_statement
         | return_statement
-        | throw_statement,
+        | throw_statement
+        // `f(x) ?: continue`
+        | break_statement
+        | continue_statement
+        | collection_literal
+        | &("suspend" (lambda_literal | arguments)) _package_segment,
     _literal: INTEGER | FLOAT | CHAR | string_literal | "true" | "false" | "null",
     string_literal: STRING_START _string_part* STRING_END,
     _string_part: STRING_TEXT | interpolation | SIMPLE_TEMPLATE,
@@ -708,19 +754,25 @@ rust_graph_deep::grammar! { KOTLIN {
         postfix &("?." function_parameters "->") "?." function_parameters "->" _type => receiver_function_type,
         postfix "." _name => qualified_type,
     },
-    /// A parenthesised type starts exactly like a function type, so what
-    /// follows the closing `)` decides: `(A) -> B` is a function type, while
+    /// A parenthesised type starts exactly like a function type, so the arrow
+    /// after the closing `)` decides: `(A) -> B` is a function type, while
     /// `((T) -> S)?` and `(A)` are the type in brackets.
     _type_head:
-        &(parenthesized_type _after_parenthesized_type) parenthesized_type
-        | function_type
+        &(function_parameters "->") function_type
+        | parenthesized_type
+        | &("context" context_types) context_function_type
         | suspend_function_type
         // `(): @kotlin.internal.NoInfer T`: an annotation may sit on the type
         // it decorates, in a return type or a parameter type.
         | annotated_type
         | _name,
-    annotated_type: annotation+ _type,
-    _after_parenthesized_type: "?" | "." | "," | ":" | "=",
+    /// `@Composable () -> Unit`: the brackets are the function type's, not the
+    /// annotation's arguments.
+    annotated_type: &(plain_annotation+ function_parameters "->") plain_annotation+ _type | annotations _type,
+    plain_annotation: "@" _qualified_name,
+    /// `context(T) () -> R`
+    context_function_type: "context" context_types [LINE_END] _type,
+    context_types: "(" (_type %? ",") ")",
     /// `suspend () -> Unit` and `suspend Config.() -> Unit`: the modifier is
     /// part of the type, so it is a head of its own rather than a modifier of
     /// whatever declares it — `block: suspend () -> Unit` has no function
@@ -736,6 +788,9 @@ rust_graph_deep::grammar! { KOTLIN {
     /// is not a name anywhere else (`Foo::class` in an annotation), so it is
     /// added here rather than to `_name`, where it would start a declaration.
     _reference_name: _name | "class",
+    /// Words that are keywords only where a clause can stand: `flow.catch { }`,
+    /// `fun suspend(block: () -> Unit)`.
+    _member_name: _name | "catch" | "finally" | "import" | "suspend",
     _name:
         IDENT | "abstract" | "actual" | "annotation" | "by" | "companion" | "const"
         | "constructor" | "context" | "crossinline" | "data" | "delegate" | "dynamic" | "enum"
