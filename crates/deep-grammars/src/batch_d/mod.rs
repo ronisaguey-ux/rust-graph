@@ -15,8 +15,8 @@ pub mod awk;
 pub mod clojure;
 pub mod css;
 pub mod elixir;
+#[path = "erlang_syntax.rs"]
 pub mod erlang;
-pub mod erlang_syntax;
 pub mod erlang_tokens;
 pub mod html;
 pub mod julia;
