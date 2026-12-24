@@ -402,6 +402,7 @@ pub const LANGUAGES: &[Language] = &[
         extensions: &["dart"],
         triple_quotes: true,
         interp: Interp::Dollar,
+        ident_extra: b"$",
         classes: &["class", "mixin", "extension"],
         imports: Imports::Path,
         import_words: &["import"],

@@ -769,7 +769,9 @@ impl<'a> Lexer<'a> {
                     } else if is_ident_start(self.peek(1)) || self.peek(1).is_ascii_digit() {
                         self.pos += 1;
                         let start = self.pos;
-                        while self.is_ident(self.peek(0)) {
+                        // Dart `$ident` interpolation uses IDENTIFIER_NO_DOLLAR so
+                        // `"$host$uri"` stops at the second `$` rather than merging.
+                        while self.is_ident(self.peek(0)) && !(self.lang.tag == "DART" && self.peek(0) == b'$') {
                             self.pos += 1;
                         }
                         parts.push((start as u32, self.pos as u32));
@@ -1090,6 +1092,7 @@ impl<'a> Lexer<'a> {
         let named_escapes = formatted
             && self.lang.tag == "PY"
             && !self.src[start..self.pos].iter().any(|b| matches!(b, b'r' | b'R'));
+        let is_dart_raw = self.lang.tag == "DART" && &self.src[start..self.pos] == b"r";
         let triple = self.lang.triple_quotes && self.peek(1) == quote && self.peek(2) == quote;
         let closer = [quote; 3];
         let close: &[u8] = if triple { &closer } else { &closer[..1] };
@@ -1098,7 +1101,7 @@ impl<'a> Lexer<'a> {
             Interp::PyFormat if formatted => Interp::PyFormat,
             Interp::Template if quote == b'`' => Interp::Template,
             Interp::Hash if quote == b'"' || (self.lang.tag == "EX" && quote == b'\'') => self.lang.interp,
-            Interp::Dollar | Interp::Swift if quote == b'"' => self.lang.interp,
+            Interp::Dollar | Interp::Swift if quote == b'"' && !is_dart_raw => self.lang.interp,
             _ => Interp::None,
         };
         // A Rust string literal may carry a raw newline, and the CST reads one
@@ -1122,7 +1125,24 @@ impl<'a> Lexer<'a> {
             || self.lang.tag == "RS";
         // A Go raw string has no escapes: a backslash is an ordinary byte, so
         // `\\?\` closes at its final backtick rather than swallowing it.
-        let parts = if self.lang.tag == "GO" && quote == b'`' {
+        let parts = if is_dart_raw {
+            // Dart raw strings (`r'\'`, `r"$tag"`, `r'''...'''`) disable both
+            // backslash escapes and `$` interpolation.
+            while self.pos < self.src.len() && !self.src[self.pos..].starts_with(close) {
+                if self.src[self.pos] == b'\n' {
+                    if !triple {
+                        break;
+                    }
+                    self.newline();
+                } else {
+                    self.pos += 1;
+                }
+            }
+            if self.src[self.pos..].starts_with(close) {
+                self.pos += close.len();
+            }
+            Vec::new()
+        } else if self.lang.tag == "GO" && quote == b'`' {
             while self.pos < self.src.len() && self.src[self.pos] != b'`' {
                 if self.src[self.pos] == b'\n' {
                     self.newline();
@@ -1566,7 +1586,7 @@ impl<'a> Lexer<'a> {
                 return self.token(Kind::Ident, start, line, col);
             }
         }
-        if is_ident_start(byte) || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA")) {
+        if is_ident_start(byte) || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA" | "DART")) {
             while self.is_ident(self.peek(0)) {
                 self.pos += 1;
             }
@@ -1987,5 +2007,28 @@ mod tests {
         .map(|tok| &src_text[tok.start as usize..tok.end as usize])
         .collect();
         assert_eq!(ops, [":", ":", "==", ",", ":", ":", "==="]);
+    }
+
+    #[test]
+    fn dart_raw_strings_and_dollar_identifiers() {
+        let src_text = "const a = r'\\';\nconst b = r\"$nativeTag\";\nconst c = _$add_event;\nconst d = \"$host$uri\";\n";
+        assert_eq!(words("dart", src_text), ["const", "a", "const", "b", "const", "c", "_$add_event", "const", "d"]);
+        let lang = by_content("dart", src_text.as_bytes()).unwrap();
+        let mut lexer = Lexer::new(src_text.as_bytes(), lang);
+        let mut interp_spans = Vec::new();
+        loop {
+            let tok = lexer.next();
+            if tok.kind == Kind::Eof {
+                break;
+            }
+            if tok.kind == Kind::Str {
+                if let Some(parts) = tok.interp {
+                    for &(s, e) in parts.iter() {
+                        interp_spans.push(&src_text[s as usize..e as usize]);
+                    }
+                }
+            }
+        }
+        assert_eq!(interp_spans, ["host", "uri"]);
     }
 }
