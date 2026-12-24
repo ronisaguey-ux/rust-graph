@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use super::crystal_tree::{declared, definition, Expr, Node, Try};
+use super::crystal_tree::{declared, definition, head, Control, Expr, Node, Try};
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_STAR};
@@ -48,6 +48,35 @@ fn single(body: &Expr) -> Option<&Expr> {
     }
 }
 
+/// True for each tag whose partners stand in the same list: together they make
+/// a branch. A tag may also close what another list has opened.
+fn paired(items: &[Expr]) -> Vec<bool> {
+    let (mut paired, mut open) = (vec![false; items.len()], Vec::<Vec<usize>>::new());
+    for (at, item) in items.iter().enumerate() {
+        match item.node {
+            Node::Tag(Control::Open, _) => open.push(vec![at]),
+            Node::Tag(Control::Middle | Control::Else, _) => open.iter_mut().last().into_iter().for_each(|tags| tags.push(at)),
+            Node::Tag(Control::End, _) => {
+                for tag in open.pop().into_iter().flatten().chain([at]) {
+                    paired[tag] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    paired
+}
+
+/// The modules the body of a type includes: their methods are its own.
+fn included(body: &Expr) -> Vec<String> {
+    let Node::Body(items) = &body.node else { return Vec::new() };
+    let of = |item: &Expr| match &item.node {
+        Node::Call(callee, args) if callee.path().as_deref() == Some("include") => args.first().and_then(head),
+        _ => None,
+    };
+    items.iter().filter_map(of).collect()
+}
+
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn new(sink: &'s mut S) -> Self {
         Writer { sink, known: None, tagged: false }
@@ -57,6 +86,8 @@ impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn statement(&mut self, expr: &Expr) {
         match &expr.node {
             Node::Body(items) => self.items(items),
+            Node::Branch(arms) => self.branch(arms, None),
+            Node::Try(parts) => self.attempt(parts, None),
             Node::Block(call, params, body) if single(body).is_none() => {
                 self.statement(call);
                 self.block(call, params, body);
@@ -75,6 +106,8 @@ impl<'s, S: Sink> Writer<'s, S> {
                     self.define((defined.name, owner), defined.params, body, (expr.line, expr.end), None);
                 }
             }
+            Node::Type(of, body) => self.contain(expr, of, body),
+            Node::Tag(control, items) => self.tag(*control, items),
             // `x : T` and `Red` only declare.
             Node::Typed(inner) => self.learn(inner),
             Node::Name(name) if self.tagged && !expr.is_type() => {
@@ -91,8 +124,21 @@ impl<'s, S: Sink> Writer<'s, S> {
         }
     }
 
+    /// Statements, and the macro tags that choose among them.
     fn items(&mut self, items: &[Expr]) {
-        items.iter().for_each(|item| self.statement(item));
+        for (item, paired) in items.iter().zip(paired(items)) {
+            self.statement(item);
+            match item.node {
+                Node::Tag(Control::Open, _) if paired => self.sink.event("[\"b\"]"),
+                Node::Tag(Control::Middle, _) if paired => self.sink.event("[\"e\"]"),
+                Node::Tag(Control::Else, _) if paired => {
+                    self.sink.event("[\"e\"]");
+                    self.sink.event("[\"f\"]");
+                }
+                Node::Tag(Control::End, _) if paired => self.sink.event("[\"j\"]"),
+                _ => {}
+            }
+        }
     }
 
     /// Code the compiler runs: its names are not those of the method around it.
@@ -101,6 +147,11 @@ impl<'s, S: Sink> Writer<'s, S> {
         let before = std::mem::replace(&mut self.tagged, tagged);
         read(self);
         (self.known, self.tagged) = (known, before);
+    }
+
+    /// `{% skip_file %}` calls a method; `{% if name %}` only reads a name.
+    fn tag(&mut self, control: Control, items: &[Expr]) {
+        self.macros(control == Control::Nothing, |writer| items.iter().for_each(|item| writer.statement(item)));
     }
 
     /// `{ |a| ... }` or `do |a| ... end` of more than one expression. What it is
@@ -133,6 +184,19 @@ impl<'s, S: Sink> Writer<'s, S> {
             let mut names = Vec::new();
             declared(target, &mut names);
             known.extend(names);
+        }
+    }
+
+    fn contain(&mut self, expr: &Expr, of: &Expr, body: &Expr) {
+        let (name, mut bases) = match &of.node {
+            Node::Merge(sides) => (head(&sides[0]), sides[1..].iter().filter_map(head).collect()),
+            _ => (head(of), Vec::new()),
+        };
+        bases.extend(included(body));
+        let named = name.map(|name| self.sink.contain_in(name, String::new(), bases, expr.line)).is_some();
+        self.statement(body);
+        if named {
+            self.sink.close(expr.end);
         }
     }
 
@@ -232,6 +296,8 @@ impl<'s, S: Sink> Writer<'s, S> {
                     }
                 }
             }
+            Node::Branch(arms) => self.branch(arms, Some(atoms)),
+            Node::Try(parts) => self.attempt(parts, Some(atoms)),
             Node::Return(value) => {
                 let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
                 self.sink.event(&format!("[\"r\",{},{value}]", expr.line));
@@ -253,6 +319,59 @@ impl<'s, S: Sink> Writer<'s, S> {
         let mut inner = Vec::new();
         self.value(expr, &mut inner);
         atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
+    }
+
+    /// The values of the arms go to `atoms`, or are events of their arm.
+    fn branch(&mut self, arms: &[(Option<Expr>, Expr)], mut atoms: Option<&mut Vec<String>>) {
+        for (at, (test, arm)) in arms.iter().enumerate() {
+            if at > 0 {
+                self.sink.event("[\"e\"]");
+            }
+            match test {
+                Some(test) => self.plain(test),
+                None if at > 0 => self.sink.event("[\"f\"]"),
+                None => {}
+            }
+            if at == 0 {
+                self.sink.event("[\"b\"]");
+            }
+            self.arm(arm, atoms.as_deref_mut());
+        }
+        if !arms.is_empty() {
+            self.sink.event("[\"j\"]");
+        }
+    }
+
+    fn attempt(&mut self, parts: &Try, mut atoms: Option<&mut Vec<String>>) {
+        self.sink.event("[\"b\"]");
+        self.arm(&parts.body, atoms.as_deref_mut());
+        for (name, handler) in &parts.handlers {
+            self.sink.event("[\"e\"]");
+            if let Some(name) = name {
+                self.known.iter_mut().for_each(|known| {
+                    known.insert(name.clone());
+                });
+                self.bind(std::slice::from_ref(name), "0", handler.line, false);
+            }
+            self.arm(handler, atoms.as_deref_mut());
+        }
+        if let Some(other) = &parts.other {
+            self.sink.event("[\"e\"]");
+            self.sink.event("[\"f\"]");
+            self.arm(other, atoms);
+        }
+        if let Some(last) = &parts.last {
+            self.sink.event("[\"e\"]");
+            self.statement(last);
+        }
+        self.sink.event("[\"j\"]");
+    }
+
+    fn arm(&mut self, arm: &Expr, atoms: Option<&mut Vec<String>>) {
+        match atoms {
+            Some(atoms) => self.value(arm, atoms),
+            None => self.statement(arm),
+        }
     }
 
     fn method(&mut self, expr: &Expr, signature: &Expr, body: &Expr) {
@@ -282,10 +401,37 @@ impl<'s, S: Sink> Writer<'s, S> {
         let before = std::mem::replace(&mut self.known, known);
         for param in params {
             self.learn(param);
+            self.param(param);
         }
         self.statement(body);
         self.known = before;
         self.sink.close(span.1);
+    }
+
+    /// What a parameter does before the body: it holds a value when nothing is
+    /// passed, and `@name` stores what is.
+    fn param(&mut self, param: &Expr) {
+        match &param.node {
+            Node::Assign(param, value, _) => {
+                let value = self.merge(value);
+                if value != "0" {
+                    let mut names = Vec::new();
+                    declared(param, &mut names);
+                    self.bind(&names, &value, param.line, true);
+                }
+                self.param(param);
+            }
+            Node::Field(name) => self.bind(&[format!("self.{name}")], &atom(name), param.line, false),
+            Node::Typed(inner) => self.param(inner),
+            Node::Call(_, args) => args.iter().for_each(|arg| self.param(arg)),
+            Node::Tag(control, items) => self.tag(*control, items),
+            Node::Written(..) => {
+                let mut calls = Vec::new();
+                self.calls_in(param, &mut calls);
+                self.effect(&merged(calls), param.line);
+            }
+            _ => {}
+        }
     }
 
     /// `callee(args)`, with what its block results in as the last argument.
