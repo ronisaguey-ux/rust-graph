@@ -2,11 +2,13 @@
 
 use super::*;
 
+mod code_text;
+use code_text::code_text;
 
 impl<'a> Walker<'a> {
     pub(crate) fn augment_ocaml(&mut self) {
-        let src_str = std::str::from_utf8(self.src).unwrap_or("");
-        let lines: Vec<&str> = src_str.lines().collect();
+        let code = code_text(std::str::from_utf8(self.src).unwrap_or(""));
+        let lines: Vec<&str> = code.lines().collect();
         let n_lines = lines.len();
         if n_lines == 0 || self.facts.symbols.is_empty() {
             return;
@@ -392,14 +394,17 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn augment_ocaml_r49(&mut self) {
         let src_str = String::from_utf8_lossy(self.src);
-        let lines: Vec<&str> = src_str.lines().collect();
+        // The ocamltest header is a comment, so it is read from the source.
+        let source_lines: Vec<&str> = src_str.lines().collect();
+        let code = code_text(&src_str);
+        let lines: Vec<&str> = code.lines().collect();
         let n_lines = lines.len();
         if n_lines == 0 || self.facts.symbols.is_empty() { return; }
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
         let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80;
         let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
 
-        let collect_oc_val = |start_idx: usize, end_idx: usize, join_pairs: bool, skip_cmt: bool| -> String {
+        let collect_oc_val = |lines: &[&str], start_idx: usize, end_idx: usize, join_pairs: bool| -> String {
             let mut vals: Vec<String> = vec!["0".to_string(), r#"["c",0,0,[0]]"#.to_string(), r#"["c",0,0,[]]"#.to_string()];
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut prev_id = String::new();
@@ -407,15 +412,7 @@ impl<'a> Walker<'a> {
             for &raw in &lines[start_idx..end_idx.min(n_lines)] {
                 let b = raw.as_bytes();
                 let mut i = 0usize;
-                let mut in_cmt = false;
                 while i < b.len() {
-                    if skip_cmt && !in_cmt && i + 1 < b.len() && b[i] == b'(' && b[i + 1] == b'*' {
-                        in_cmt = true; i += 2; continue;
-                    }
-                    if in_cmt {
-                        if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b')' { in_cmt = false; i += 2; } else { i += 1; }
-                        continue;
-                    }
                     if is_id_start(b[i]) {
                         let st = i;
                         while i < b.len() && (is_id_cont(b[i]) || b[i] == b'.') { i += 1; }
@@ -467,19 +464,19 @@ impl<'a> Walker<'a> {
         let mut extra_top: Vec<String> = Vec::new();
         let mut extra_sym: Vec<(usize, String)> = Vec::new();
 
-        let has_test_hdr = lines.iter().take(5).any(|l| l.trim().starts_with("(* TEST"));
+        let has_test_hdr = source_lines.iter().take(5).any(|l| l.trim().starts_with("(* TEST"));
         if has_test_hdr {
             for idx in 0..n_lines {
-                let tr = lines[idx].trim();
+                let tr = source_lines[idx].trim();
                 if tr == "}{" || tr.ends_with("}{") {
                     for j in (idx + 1)..n_lines.min(idx + 6) {
-                        let lj = lines[j].trim();
+                        let lj = source_lines[j].trim();
                         if lj.starts_with("(*") || lj.is_empty() { continue; }
                         if let Some((lhs, _)) = lj.split_once('=') {
                             let k = lhs.trim();
                             if !k.is_empty() && k.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_') {
                                 let ln32 = (idx + 1) as u32;
-                                let val = collect_oc_val(idx, idx + 40, false, false);
+                                let val = collect_oc_val(&source_lines, idx, idx + 40, false);
                                 let mut ks = String::new();
                                 push_string(&mut ks, k);
                                 extra_top.push(format!(r#"["a",{ln32},[{ks}],{val},0]"#));
@@ -500,7 +497,7 @@ impl<'a> Walker<'a> {
                     && ident.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
                 {
                     let ln32 = (idx + 1) as u32;
-                    let val = collect_oc_val(idx, idx + 4, false, false);
+                    let val = collect_oc_val(&lines, idx, idx + 4, false);
                     let mut ks = String::new();
                     push_string(&mut ks, ident);
                     extra_top.push(format!(r#"["a",{ln32},[{ks}],{val},0]"#));
@@ -527,7 +524,7 @@ impl<'a> Walker<'a> {
                     end_idx += 1;
                 }
                 if end_idx > idx + 1 {
-                    let val = collect_oc_val(idx, end_idx, true, true);
+                    let val = collect_oc_val(&lines, idx, end_idx, true);
                     let ln1 = (idx + 1) as u32;
                     extra_top.push(format!(r#"["x",{ln1},{val},0]"#));
                     if tr.ends_with(':') {
@@ -550,7 +547,7 @@ impl<'a> Walker<'a> {
                     end_idx += 1;
                 }
                 let ln32 = (idx + 2) as u32;
-                let val = collect_oc_val(idx, end_idx, false, true);
+                let val = collect_oc_val(&lines, idx, end_idx, false);
                 let target_si = self.facts.symbols.iter().position(|s| s.name == "_" && (s.line as i32 - (idx as i32 + 1)).abs() <= 2).unwrap_or(top_si);
                 extra_sym.push((target_si, format!(r#"["x",{ln32},{val},0]"#)));
             }
@@ -558,13 +555,13 @@ impl<'a> Walker<'a> {
 
         for idx in 0..n_lines {
             let raw = lines[idx];
-            if !raw.is_ascii() {
+            if !source_lines[idx].is_ascii() {
                 let tr = raw.trim();
                 if let Some(rest) = tr.strip_prefix("let ") {
                     if let Some((lhs, _)) = rest.split_once('=') {
                         let nm = lhs.trim().split_whitespace().next().unwrap_or("");
                         let ln32 = (idx + 1) as u32;
-                        let val = collect_oc_val(idx, idx + 1, false, true);
+                        let val = collect_oc_val(&lines, idx, idx + 1, false);
                         let target_si = self.facts.symbols.iter().position(|s| s.name == nm && (s.line as i32 - ln32 as i32).abs() <= 1).unwrap_or(top_si);
                         extra_sym.push((target_si, format!(r#"["r",{ln32},{val},0]"#)));
                     }
