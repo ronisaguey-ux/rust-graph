@@ -6,9 +6,11 @@
 //! `src/deep_facts/julia.rs` builds the same tree off the CST.
 
 use super::fortran::MAX_DEPTH;
-use super::julia_tree::{named, unquoted, Expr, Node};
+use super::julia_record::Writer;
+use super::julia_tree::{named, unquoted, Expr, Node, Path, Try};
+use super::Parser;
 use crate::lexer::julia_operators::Level;
-use crate::lexer::julia_tokens::{Bracket, Class};
+use crate::lexer::julia_tokens::{Bracket, Class, Cutter};
 
 /// How tightly what is no infix operator holds, among the levels of `power`.
 const ASSIGN: u8 = 1;
@@ -56,6 +58,31 @@ struct Reader<'a> {
     depth: u32,
     /// The last line read.
     line: u32,
+}
+
+impl Parser<'_> {
+    pub(super) fn run_julia(&mut self) {
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut start, mut line) = (0, 1);
+        while start < self.src.len() {
+            let (class, end) = cutter.next(self.src, start);
+            if !matches!(class, Class::Blank | Class::Comment) {
+                toks.push(Token { class, start, end, line });
+            }
+            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            start = end;
+        }
+        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
+        // One statement at a time, so a file is never held as a tree.
+        while reader.at < reader.toks.len() {
+            match reader.statement() {
+                Some(statement) => Writer(self).statement(&statement),
+                None => reader.at += 1,
+            }
+        }
+        self.facts.symbols[0].end_line = line;
+        self.facts.lines = line;
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -341,6 +368,7 @@ impl<'a> Reader<'a> {
             Class::Quote => return self.nested(Self::operand),
             Class::Dollar => Node::Interpolated(Box::new(self.nested(Self::operand))),
             Class::StringOpen => Node::Merge(self.string()),
+            Class::Keyword => self.keyword(text, line),
             _ => Node::Constant,
         };
         self.expr(node, line)
@@ -380,5 +408,121 @@ impl<'a> Reader<'a> {
             }
         }
         parts
+    }
+
+    fn keyword(&mut self, word: &[u8], line: u32) -> Node {
+        match word {
+            b"module" | b"baremodule" => {
+                let name = Box::new(self.expression(ASSIGN));
+                Node::Module(name, self.body(line))
+            }
+            b"function" => {
+                let head = Box::new(self.expression(ASSIGN));
+                Node::Function(head, self.body(line))
+            }
+            b"macro" => {
+                let head = Box::new(self.expression(ASSIGN));
+                Node::MacroDefinition(head, self.body(line))
+            }
+            b"mutable" | b"struct" | b"abstract" | b"primitive" => {
+                if matches!(word, b"mutable" | b"abstract" | b"primitive") {
+                    self.bump();
+                }
+                let of = Box::new(self.expression(ASSIGN));
+                Node::Type(of, self.body(line))
+            }
+            b"begin" | b"quote" | b"typegroup" => return self.body(line).node,
+            b"let" => {
+                let mut items = Vec::new();
+                while self.starts() {
+                    items.push(self.value());
+                    if self.class() == Some(Class::BareComma) {
+                        self.bump();
+                    }
+                }
+                items.push(*self.body(line));
+                Node::Block(items)
+            }
+            b"if" => self.branch(line),
+            b"for" => {
+                let over = self.iterations(Class::BareComma);
+                Node::For(over, self.body(line))
+            }
+            b"while" => {
+                let test = Box::new(self.expression(ASSIGN));
+                Node::While(test, self.body(line))
+            }
+            b"try" => self.attempt(line),
+            b"return" => Node::Return(self.starts().then(|| Box::new(self.expression(ASSIGN)))),
+            b"const" | b"global" | b"local" => Node::Declare(Box::new(self.expression(ASSIGN))),
+            b"import" | b"using" => Node::Import(self.paths()),
+            b"export" | b"public" => {
+                self.paths();
+                Node::Constant
+            }
+            _ => Node::Constant,
+        }
+    }
+
+    /// `if` and `elseif`, from after the word. An `end` closes the whole chain.
+    fn branch(&mut self, line: u32) -> Node {
+        let mut arms = Vec::new();
+        let mut at = line;
+        let mut other = loop {
+            let test = self.expression(ASSIGN);
+            arms.push((at, test, self.block(at)));
+            at = self.here();
+            if !self.accept(b"elseif") {
+                break self.accept(b"else").then(|| self.block(at));
+            }
+        };
+        self.accept(b"end");
+        let first = arms.remove(0);
+        while let Some((at, test, then)) = arms.pop() {
+            other = Some(self.expr(Node::If(Box::new(test), Box::new(then), other.map(Box::new)), at));
+        }
+        Node::If(Box::new(first.1), Box::new(first.2), other.map(Box::new))
+    }
+
+    fn attempt(&mut self, line: u32) -> Node {
+        let body = self.block(line);
+        let mut parts = Try { body, catch: None, other: None, last: None };
+        let mut at = self.here();
+        if self.accept(b"catch") {
+            let name = (self.class() == Some(Class::Name)).then(|| self.bump());
+            let name = name.map(|name| String::from_utf8_lossy(name).into_owned());
+            parts.catch = Some((name, self.block(at)));
+            at = self.here();
+        }
+        if self.accept(b"else") {
+            parts.other = Some(self.block(at));
+            at = self.here();
+        }
+        if self.accept(b"finally") {
+            parts.last = Some(self.block(at));
+        }
+        self.accept(b"end");
+        Node::Try(Box::new(parts))
+    }
+
+    /// What an `import` or an `export` names.
+    fn paths(&mut self) -> Vec<Path> {
+        let mut paths = Vec::new();
+        loop {
+            let dots = if self.class() == Some(Class::Dots) { self.bump() } else { b"" };
+            let mut parts = vec![self.operand()];
+            while self.class() == Some(Class::Dot) {
+                self.bump();
+                parts.push(self.field());
+            }
+            let alias = self.accept(b"as").then(|| String::from_utf8_lossy(self.bump()).into_owned());
+            let mut path = Path::new(dots, &parts, alias);
+            path.from = self.class() == Some(Class::Infix(Level::Colon));
+            paths.push(path);
+            if !matches!(self.class(), Some(Class::BareComma | Class::Infix(Level::Colon))) {
+                return paths;
+            }
+            self.bump();
+        }
     }
 }

@@ -390,6 +390,10 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "R" {
             self.run_r();
         }
+        if self.lang.tag == "JL" {
+            self.run_julia();
+            return self.facts;
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;
