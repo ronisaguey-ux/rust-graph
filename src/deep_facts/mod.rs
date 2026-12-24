@@ -50,7 +50,6 @@ mod erlang;
 mod fortran;
 mod fsharp;
 mod groovy;
-#[path = "haskell_walk.rs"]
 mod haskell;
 mod javascript;
 mod julia;
