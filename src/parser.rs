@@ -1083,9 +1083,14 @@ impl<'a> Parser<'a> {
                             && self.raw(&self.stmt[self.stmt.len() - 2]) == b"do")
                             || self.is_op(&self.stmt[self.stmt.len() - 2], b"{"))));
             // Elixir `case`/`cond`/`fn`/`receive` clause heads end with `->` on
-            // their own line, and bitstrings close with `>>`; neither continues
-            // an expression onto the following line.
-            let elixir_non_cont = self.lang.tag == "EX" && (self.is_op(last, b"->") || self.is_op(last, b">>"));
+            // their own line, bitstrings close with `>>`, and operator atoms
+            // (`:==`, `:+`, `:<>`) are values, not trailing binary operators.
+            let elixir_op_atom = self.lang.tag == "EX"
+                && self.stmt.len() >= 2
+                && self.is_op(&self.stmt[self.stmt.len() - 2], b":")
+                && self.stmt[self.stmt.len() - 2].end == last.start;
+            let elixir_non_cont = self.lang.tag == "EX"
+                && (self.is_op(last, b"->") || self.is_op(last, b">>") || elixir_op_atom);
             let continues = self.lang.operator_continues
                 && last.kind == Kind::Op
                 && !kotlin_closing_angle
@@ -1098,7 +1103,13 @@ impl<'a> Parser<'a> {
                 && self.is_op(&self.stmt[self.stmt.len() - 2], b"?");
             let trailing_ternary = matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX")
                 && self.is_op(last, b"?");
-            if continues || trailing_equal || trailing_nullish || trailing_ternary {
+            // Elixir boolean operators `and` / `or` continue onto the next line,
+            // so `if a and\n for not in xs do` stays one header instead of
+            // opening a second block for a parameter named `for`.
+            let elixir_word_cont = self.lang.tag == "EX"
+                && last.kind == Kind::Ident
+                && matches!(self.raw(last), b"and" | b"or");
+            if continues || trailing_equal || trailing_nullish || trailing_ternary || elixir_word_cont {
                 return;
             }
         }
@@ -8699,5 +8710,26 @@ end
         assert!(!events("let f a b =\n  g a;\n  a >>= b\n").contains("[\"a\""));
         assert!(events("let f a b =\n  g a;\n  a.x <- b\n").contains("[\"a\",3,[\"a.x\"]"));
         assert!(events("let f a =\n  g a;\n  a >>= fun b ->\n  a.x <- b\n").contains("[\"a\",4,[\"a.x\"]"));
+    }
+
+    #[test]
+    fn elixir_and_continuation_keeps_for_param_in_if_condition() {
+        let ex_src = b"defmodule M do\n  defexception left: @v, context: :==\n  @doc \"hi\"\n  def check(for, env) do\n    if for != Any and\n         for not in env.mods do\n      :warn\n    end\n    :ok\n  end\n  def next_fn do\n    :done\n  end\nend\n";
+        let ex_lang = crate::langs::by_content("ex", ex_src).unwrap();
+        let ex_facts = parse(ex_src, ex_lang);
+        let top = ex_facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
+        assert!(
+            !top.events.contains("[\"a\",2,"),
+            "operator atom :== misread as assignment: {}",
+            top.events
+        );
+        assert!(
+            top.events.contains("[\"x\",3,"),
+            "operator atom :== merged next line: {}",
+            top.events
+        );
+        let check = ex_facts.symbols.iter().find(|s| s.name == "check").expect("check");
+        assert_eq!(check.end_line, 10, "check frame leaked past end: {:?}", check);
+        assert!(ex_facts.symbols.iter().any(|s| s.name == "next_fn" && s.line == 11));
     }
 }

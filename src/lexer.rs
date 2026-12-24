@@ -1883,7 +1883,11 @@ impl<'a> Lexer<'a> {
             return self.token(Kind::Str, start, line, col);
         }
         let rest = &self.src[start..];
-        let width = if OPS3.iter().any(|op| rest.starts_with(op)) {
+        // In Elixir, `:=` is not an assignment operator; `:==` / `:===` are
+        // operator atoms (not `:=` followed by `=`).
+        let width = if self.lang.tag == "EX" && rest.starts_with(b":==") {
+            1
+        } else if OPS3.iter().any(|op| rest.starts_with(op)) {
             3
         } else if OPS2.iter().any(|op| rest.starts_with(op)) {
             2
@@ -2091,5 +2095,20 @@ mod tests {
     fn elixir_sigils_charlists_and_char_literals_stay_balanced() {
         let src_text = "@doc ~S\"\"\"\nuse `~p\"/posts/#{post}\"` and \"unmatched\n\"\"\"\n@moduledoc ~S'''\nprose with \"quote\" and 'single'\n'''\na = ~N[2026-12-23 00:00:00]\nb = <<?\", ?\\', ?\\x41>>\nc = ~r/foo \"bar\"/i\nd = 'charlist \"ok\"'\nafter_all\n";
         assert_eq!(words("ex", src_text), ["doc", "moduledoc", "a", "b", "c", "d", "after_all"]);
+    }
+
+    #[test]
+    fn elixir_operator_atoms_do_not_split_equals() {
+        let src_text = "defexception context: :==, strict: :===\n";
+        let lang = by_content("ex", src_text.as_bytes()).unwrap();
+        let mut lexer = Lexer::new(src_text.as_bytes(), lang);
+        let ops: Vec<&str> = std::iter::from_fn(|| {
+            let tok = lexer.next();
+            (tok.kind != Kind::Eof).then_some(tok)
+        })
+        .filter(|tok| tok.kind == Kind::Op)
+        .map(|tok| &src_text[tok.start as usize..tok.end as usize])
+        .collect();
+        assert_eq!(ops, [":", ":", "==", ",", ":", ":", "==="]);
     }
 }
