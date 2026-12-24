@@ -17,7 +17,6 @@ pub mod css;
 pub mod elixir;
 pub mod erlang;
 pub mod html;
-#[path = "julia_syntax.rs"]
 pub mod julia;
 pub mod julia_operators;
 pub mod julia_scan;
