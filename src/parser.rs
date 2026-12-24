@@ -29,6 +29,8 @@ mod d;
 pub(crate) mod d_record;
 #[path = "parser/d_tree.rs"]
 pub(crate) mod d_tree;
+#[path = "parser/haskell_record.rs"]
+pub(crate) mod haskell_record;
 #[path = "parser/haskell_tree.rs"]
 pub(crate) mod haskell_tree;
 #[path = "parser/ruby_record.rs"]
