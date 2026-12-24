@@ -12,6 +12,7 @@ pub mod crystal_scan;
 pub mod crystal_tokens;
 pub mod d;
 pub mod d_scan;
+pub mod d_tokens;
 pub mod haskell;
 pub mod nim;
 pub mod nim_scan;
