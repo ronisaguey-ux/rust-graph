@@ -2143,6 +2143,14 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        // Dart constructor with initializer list before body (`Ctor(...) : _a = b {`):
+        // the `=` belongs to the initializer list, so `{` opens the constructor body
+        // unless preceded by `<...>` (a typed map/set literal like `_m = <K, V>{}`).
+        // Checked before `VALUE_FOLLOWS` so a trailing identifier named `type` or `val`
+        // in `: flags = a | type {` still opens the constructor body.
+        if self.lang.tag == "DART" && self.dart_ctor_init_body(&last) {
+            return true;
+        }
         let last_word = self.word_at(&self.stmt, self.stmt.len() - 1);
         // `int sides() const {`: in C++ a trailing `const` before `{` qualifies
         // a member function, never a JS-style `const { a } = x` destructuring.
@@ -2169,12 +2177,6 @@ impl<'a> Parser<'a> {
         // `]` is an array initialiser, never a statement block.
         if self.lang.tag == "JAVA" && self.is_op(&last, b"]") {
             return false;
-        }
-        // Dart constructor with initializer list before body (`Ctor(...) : _a = b {`):
-        // the `=` belongs to the initializer list, so `{` opens the constructor body
-        // unless preceded by `<...>` (a typed map/set literal like `_m = <K, V>{}`).
-        if self.lang.tag == "DART" && self.dart_ctor_init_body(&last) {
-            return true;
         }
         !(self.top_level_assign(&self.stmt).is_some() && !self.is_op(&last, b")"))
     }
