@@ -47,6 +47,7 @@ mod dart;
 mod elixir;
 mod elm;
 mod erlang;
+mod erlang_walk;
 mod fortran;
 mod fsharp;
 mod groovy;
@@ -897,6 +898,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_crystal();
     } else if lang == Lang::Nim {
         walker.run_nim();
+    } else if lang == Lang::Erlang {
+        walker.run_erlang();
     } else {
         walker.run();
     }
@@ -1077,9 +1080,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Matlab {
         walker.augment_matlab();
-    }
-    if lang == Lang::Erlang {
-        walker.augment_erlang();
     }
     if lang == Lang::Haskell {
         walker.augment_haskell();
