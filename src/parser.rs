@@ -2108,9 +2108,16 @@ impl<'a> Parser<'a> {
         }
         if last.kind == Kind::Op {
             let raw = self.raw(&last);
+            let dart_block_op = self.lang.tag == "DART"
+                && (raw == b">>"
+                    || (raw == b"?" && self.class_head(&self.stmt).is_some())
+                    || (raw == b"*"
+                        && self.stmt.len() >= 2
+                        && matches!(self.word_at(&self.stmt, self.stmt.len() - 2).as_deref(), Some("sync" | "async"))));
             if raw != b")"
                 && raw != b">"
                 && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS") && raw == b">>")
+                && !dart_block_op
                 && raw != b"]"
                 && raw != b"}"
             {
@@ -2163,7 +2170,51 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "JAVA" && self.is_op(&last, b"]") {
             return false;
         }
+        // Dart constructor with initializer list before body (`Ctor(...) : _a = b {`):
+        // the `=` belongs to the initializer list, so `{` opens the constructor body
+        // unless preceded by `<...>` (a typed map/set literal like `_m = <K, V>{}`).
+        if self.lang.tag == "DART" && self.dart_ctor_init_body(&last) {
+            return true;
+        }
         !(self.top_level_assign(&self.stmt).is_some() && !self.is_op(&last, b")"))
+    }
+
+    /// Whether `self.stmt` is a Dart constructor header with a `: field = expr`
+    /// initializer list ready to open its `{` body (not a `<K, V>{}` literal).
+    fn dart_ctor_init_body(&self, last: &Token) -> bool {
+        if self.is_op(last, b">") || self.is_op(last, b">>") {
+            return false;
+        }
+        let mut depth = 0i32;
+        let mut saw_paren = false;
+        let mut saw_colon = false;
+        let mut saw_assign = false;
+        for tok in &self.stmt {
+            if tok.kind == Kind::Op {
+                match self.raw(tok) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" => {
+                        if depth > 0 {
+                            depth -= 1;
+                            if depth == 0 && self.raw(tok) == b")" {
+                                saw_paren = true;
+                            }
+                        }
+                    }
+                    b"=" if depth == 0 => {
+                        if !saw_colon {
+                            return false;
+                        }
+                        saw_assign = true;
+                    }
+                    b":" if depth == 0 && saw_paren && !saw_colon => {
+                        saw_colon = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        saw_colon && saw_assign && self.c_style_head(&self.stmt).is_some()
     }
 
     /// Whether `self.stmt` is a Kotlin assignment (`lhs = rhs`) whose RHS ends
@@ -8747,5 +8798,21 @@ end
             "extension Ext should be recognized past @patch: {:?}",
             facts.symbols.iter().map(|s| (&s.name, s.line)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn dart_ctor_initializers_extensions_and_generators_open_blocks() {
+        let dart_src = b"class C {\n  C(int x) : _x = x {\n    bodyCall(x);\n  }\n  Iterable<int> gen() sync* {\n    yield 1;\n  }\n}\nextension E on Object? {\n  int get v => 1;\n}\nextension F<T> on Iterable<Future<T>> {\n  int get w => 2;\n}\n";
+        let dart_lang = crate::langs::by_content("dart", dart_src).unwrap();
+        let facts = parse(dart_src, dart_lang);
+        let top = facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
+        assert!(
+            !top.events.contains("[\"a\",2,"),
+            "ctor body should open a block rather than folding into header: {}",
+            top.events
+        );
+        assert!(facts.symbols.iter().any(|s| s.name == "E" && s.line == 9));
+        assert!(facts.symbols.iter().any(|s| s.name == "F" && s.line == 12));
+        assert!(facts.symbols.iter().any(|s| s.name == "gen" && s.line == 5));
     }
 }

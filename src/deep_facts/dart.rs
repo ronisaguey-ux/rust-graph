@@ -764,6 +764,11 @@ impl<'a> Walker<'a> {
                             push_string(&mut r, h);
                             r.push(']');
                             r
+                        } else if let Some(ch_recv) = dart_chain_receiver(&per_line_code, ln, st) {
+                            let mut r = r#"["n","#.to_string();
+                            push_string(&mut r, &ch_recv);
+                            r.push(']');
+                            r
                         } else {
                             "0".to_string()
                         };
@@ -1895,6 +1900,90 @@ fn dart_line_has_return(code: &str) -> bool {
     false
 }
 
+/// Resolve the receiver for a member call preceded by `.` or `?.`:
+/// handles `obj[idx].m()`, `(expr).m()`, and multi-line `obj\n .m()`.
+fn dart_inline_receiver(prefix: &str) -> Option<String> {
+    let trimmed = prefix.trim_end();
+    let before_dot = trimmed.strip_suffix("?.").or_else(|| trimmed.strip_suffix('.'))?.trim_end();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
+    let tail_ident = |s: &str| -> Option<String> {
+        let base = dart_assignment_base(s.trim_end().trim_end_matches('!'));
+        let b = base.as_bytes();
+        let mut i = b.len();
+        while i > 0 && is_id(b[i - 1]) { i -= 1; }
+        let nm = base[i..].trim_matches('.');
+        if !nm.is_empty() && (nm.as_bytes()[0].is_ascii_alphabetic() || matches!(nm.as_bytes()[0], b'_' | b'$')) {
+            let norm = nm.replace("this.", "self.");
+            Some(if norm == "this" { "self".to_string() } else { norm })
+        } else {
+            None
+        }
+    };
+    if before_dot.ends_with(']') {
+        return tail_ident(before_dot);
+    }
+    if before_dot.ends_with(')') {
+        let bb = before_dot.as_bytes();
+        let mut d = 0i32;
+        let mut open = None;
+        for k in (0..bb.len()).rev() {
+            match bb[k] {
+                b')' => d += 1,
+                b'(' => { d -= 1; if d == 0 { open = Some(k); break; } }
+                _ => {}
+            }
+        }
+        if let Some(op) = open {
+            if let Some(nm) = tail_ident(&before_dot[..op]) {
+                return Some(nm);
+            }
+            let inner = before_dot[op + 1..before_dot.len() - 1].trim();
+            let ib = inner.as_bytes();
+            let mut k = 0usize;
+            while k < ib.len() && is_id(ib[k]) { k += 1; }
+            let nm = inner[..k].trim_matches('.');
+            if !nm.is_empty() && (nm.as_bytes()[0].is_ascii_alphabetic() || matches!(nm.as_bytes()[0], b'_' | b'$')) {
+                return Some(nm.replace("this.", "self."));
+            }
+        }
+    }
+    None
+}
+
+fn dart_chain_receiver(per_line_code: &[String], ln: usize, st: usize) -> Option<String> {
+    let code = per_line_code.get(ln)?.as_str();
+    let prefix = code[..st].trim_end();
+    if let Some(r) = dart_inline_receiver(prefix) {
+        return Some(r);
+    }
+    let before_dot = prefix.strip_suffix("?.").or_else(|| prefix.strip_suffix('.'))?.trim_end();
+    if !before_dot.is_empty() {
+        return None;
+    }
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
+    let mut prev = ln.saturating_sub(1);
+    let min_ln = ln.saturating_sub(20);
+    while prev > min_ln {
+        let pc = per_line_code[prev].as_str();
+        if pc.is_empty() { prev -= 1; continue; }
+        if pc.starts_with('.') || pc.starts_with("?.") || pc.starts_with("..") {
+            prev -= 1;
+            continue;
+        }
+        let base = dart_assignment_base(pc.trim_end().trim_end_matches('!'));
+        let b = base.as_bytes();
+        let mut i = b.len();
+        while i > 0 && is_id(b[i - 1]) { i -= 1; }
+        let nm = base[i..].trim_matches('.');
+        if !nm.is_empty() && (nm.as_bytes()[0].is_ascii_alphabetic() || matches!(nm.as_bytes()[0], b'_' | b'$')) {
+            let norm = nm.replace("this.", "self.");
+            return Some(if norm == "this" { "self".to_string() } else { norm });
+        }
+        return None;
+    }
+    None
+}
+
 /// The atoms of one expression: names (with 'this.' read as 'self.' and '?.'
 /// as '.'), constants as 0, combined as a merge when there is more than one.
 fn dart_value_shape(text: &str) -> String {
@@ -2016,7 +2105,15 @@ fn dart_value_shape(text: &str) -> String {
                             r.push(']');
                             r
                         }
-                        None => "0".to_string(),
+                        None => match dart_inline_receiver(&text[..start]) {
+                            Some(head) => {
+                                let mut r = r#"["n","#.to_string();
+                                push_string(&mut r, &head);
+                                r.push(']');
+                                r
+                            }
+                            None => "0".to_string(),
+                        },
                     };
                     let mut args = dart_argument_list(&text[kc + 1..end]);
                     if let Some(g) = generic_args {
