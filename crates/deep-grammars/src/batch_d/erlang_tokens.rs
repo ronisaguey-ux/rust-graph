@@ -502,3 +502,61 @@ fn character(src: &[u8], start: usize) -> usize {
 fn width(src: &[u8], at: usize) -> usize {
     (1..=4).find(|len| src.get(at..at + len).is_some_and(|text| std::str::from_utf8(text).is_ok())).unwrap_or(1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tokens of `src` that `wanted` picks, each with its text.
+    fn cut(src: &str, wanted: fn(Class) -> bool) -> Vec<&str> {
+        let (mut cutter, mut at, mut texts) = (Cutter::default(), 0, Vec::new());
+        while at < src.len() {
+            let (class, end) = cutter.next(src.as_bytes(), at);
+            assert!(end > at, "no progress at {at}");
+            if wanted(class) {
+                texts.push(&src[at..end]);
+            }
+            at = end;
+        }
+        texts
+    }
+
+    #[test]
+    fn a_point_ends_a_form_only_before_a_blank() {
+        assert_eq!(cut("f() -> 1.5, A#r.b, a.\n-b(1).", |class| class == Class::Stop).len(), 2);
+        assert_eq!(cut("f(X) -> X -a(1).\n-b(1).\n- c(2).", |class| class == Class::Attribute), ["-b", "- c"]);
+    }
+
+    #[test]
+    fn a_word_is_a_keyword_where_its_body_follows() {
+        let keyword = |class| class == Class::Keyword;
+        assert_eq!(cut("maybe ok ?= f() else _ -> maybe end", keyword), ["maybe", "else", "end"]);
+        assert_eq!(cut("{maybe, else, X#if.end, #case{}}", keyword), [""; 0]);
+        assert_eq!(cut("fun() -> 1 end, fun F(1) -> 2 end", keyword), ["fun", "end", "fun", "end"]);
+        assert_eq!(cut("fun f/1, fun M:f/1, fun ?M:f/1", |class| class == Class::Refer).len(), 3);
+        assert_eq!(cut("-type t() :: fun((a) -> b) | fun().", |class| class == Class::FunType).len(), 2);
+    }
+
+    #[test]
+    fn a_catch_opens_the_handlers_of_an_open_try() {
+        let handlers = |class| class == Class::Handlers;
+        assert_eq!(cut("try f() catch _:_ -> catch g() end", handlers).len(), 1);
+        assert_eq!(cut("try catch f() after g() end", handlers).len(), 0);
+        assert_eq!(cut("try case a of b -> c end catch _ -> d end", handlers).len(), 1);
+    }
+
+    #[test]
+    fn a_literal_is_one_token() {
+        let value = |class| matches!(class, Class::Constant | Class::Text);
+        assert_eq!(cut(r#"$', $\s, $\x{41}, $\", 16#ff, 1.5e-3, 1_000"#, value).len(), 7);
+        assert_eq!(cut("\"a\\\"b\" ~s(c) ~S\"d\\\" \"\"\"\n \"e\"\n \"\"\"", value).len(), 4);
+        assert_eq!(cut("-define(a, \"b).\nf() -> c.", |class| class == Class::Atom), ["a", "f", "c"]);
+    }
+
+    #[test]
+    fn a_macro_need_not_close_its_brackets() {
+        let unclosed = |class| class == Class::Unclosed;
+        assert_eq!(cut("-define(a, f(b).\ng([c) -> d.", unclosed), ["("]);
+        assert_eq!(cut("-define(a, {[f(b)]).", unclosed), ["{"]);
+    }
+}
