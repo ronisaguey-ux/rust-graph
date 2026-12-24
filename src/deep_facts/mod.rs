@@ -56,6 +56,7 @@ mod julia;
 mod kotlin;
 mod lua;
 mod matlab;
+#[path = "nim_walk.rs"]
 mod nim;
 mod objc;
 mod ocaml;
@@ -542,12 +543,6 @@ const ZIG_CALLS: &[&str] = &["call", "builtin_call"];
 
 const PS1_IMPORTS: &[&str] = &["using_statement"];
 
-const NIM_DEFS: &[Def] = &[
-    Def { kind: "routine_definition", name: &["identifier", "operator_name"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "type_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-];
-const NIM_CALLS: &[&str] = &["call", "command_call"];
-
 const GROOVY_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "interface_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -644,9 +639,6 @@ fn kinds(lang: Lang) -> Kinds {
         }
         Lang::Shell => {
             Kinds { definitions: SH_DEFS, calls: SH_CALLS, imports: &[], soft: &[], family: Family::Plain }
-        }
-        Lang::Nim => {
-            Kinds { definitions: NIM_DEFS, calls: NIM_CALLS, imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Groovy => {
             Kinds { definitions: GROOVY_DEFS, calls: GROOVY_CALLS, imports: GROOVY_IMPORTS, soft: &[], family: Family::Plain }
@@ -904,6 +896,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_julia();
     } else if matches!(lang, Lang::Crystal | Lang::Ruby) {
         walker.run_crystal();
+    } else if lang == Lang::Nim {
+        walker.run_nim();
     } else {
         walker.run();
     }
@@ -918,14 +912,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_powershell();
         walker.augment_powershell_r47();
     }
-    if lang == Lang::Nim {
-        walker.augment_nim();
-    }
     if lang == Lang::Lua {
         walker.augment_lua_r34();
-    }
-    if lang == Lang::Nim {
-        walker.augment_nim_r34();
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r34();
@@ -962,10 +950,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_lua_r39();
         walker.augment_lua_r46();
         walker.augment_lua_r51();
-    }
-    if lang == Lang::Nim {
-        walker.augment_nim_r40();
-        walker.augment_nim_r46();
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
@@ -4788,11 +4772,6 @@ impl<'a> Walker<'a> {
                 let _ = self.erl_recovered_calls(id);
                 self.erl_recovered_events(id);
             }
-            "ERROR" if self.facts.tag == "NIM" => {
-                let _ = self.nim_recovered_calls(id);
-                self.nim_recovered_imports(id);
-                self.nim_recovered_events(id);
-            }
             "expression_statement" if self.facts.tag == "LUA" => {
                 let children = self.children(id);
                 if let Some(atail) = children.iter().copied().find(|&c| self.kind(c) == "assignment_tail") {
@@ -4894,12 +4873,6 @@ impl<'a> Walker<'a> {
                 self.expression_statement(id);
             }
             "expression_statement" => self.expression_statement(id),
-            "command_call" if self.facts.tag == "NIM" => {
-                let val = self.form(id);
-                if !val.is_empty() && val != "0" {
-                    self.lexer_event(b'x', self.line(id), &[], &val, false);
-                }
-            }
             // `[a(), b()]`, `[k: a(), j: b()]`: a list or map literal holds
             // every element, but only one call under it was formed, so all
             // but the first were fallbacks.
@@ -4941,80 +4914,6 @@ impl<'a> Walker<'a> {
                     let kids = self.children(child);
                     for kid in kids.into_iter().rev() {
                         stack.push(kid);
-                    }
-                }
-            }
-            "when_statement" | "elif_clause" | "of_clause" if self.facts.tag == "NIM" => {
-                for ch in self.children(id) {
-                    let ck = self.kind(ch);
-                    if matches!(ck, ":" | "suite" | "inline_suite" | "block_suite" | "elif_clause" | "else_clause") {
-                        break;
-                    }
-                    if matches!(ck, "when" | "elif" | "of" | ",") || self.is_layout(ch) {
-                        continue;
-                    }
-                    let _ = self.form(ch);
-                }
-            }
-            "discard_statement" | "yield_statement" | "inline_body" if self.facts.tag == "NIM" => {
-                for ch in self.children(id) {
-                    let ck = self.kind(ch);
-                    if matches!(ck, "discard" | "yield") || self.is_layout(ch) {
-                        continue;
-                    }
-                    let _ = self.form(ch);
-                }
-            }
-            "inline_statement" if self.facts.tag == "NIM" => {
-                if let Some(ch) = self.expression_child(id) {
-                    if self.kind(ch) != "command_call" {
-                        self.statement_node(id, ch);
-                    }
-                }
-            }
-            "import_statement" | "include_statement" | "from_statement" if self.facts.tag == "NIM" => {
-                self.nim_import(id);
-            }
-            "value_declaration" if self.facts.tag == "NIM" => {
-                let children = self.children(id);
-                let eq = children.iter().position(|&c| self.kind(c) == "=");
-                let colon = children.iter().position(|&c| self.kind(c) == ":");
-                let end_names = colon.or(eq).unwrap_or(children.len());
-                let mut targets = Vec::new();
-                for &c in &children[..end_names] {
-                    if self.kind(c) == "identifier" {
-                        let name = self.text_string(c);
-                        if !name.is_empty() {
-                            targets.push(name);
-                        }
-                    }
-                }
-                if let Some(col) = colon {
-                    let stop = eq.unwrap_or(children.len());
-                    if let Some(ty) = children[col + 1..stop].iter().copied().find_map(|c| self.leaf_name(c)) {
-                        if ty.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
-                            for t in &targets {
-                                self.facts.vars.push((t.clone(), ty.clone()));
-                            }
-                        }
-                    }
-                }
-                if let Some(eq_idx) = eq {
-                    let line = self.line(id);
-                    if let Some(&rhs) = children[eq_idx + 1..].iter().find(|&&c| !self.is_layout(c)) {
-                        if self.kind(rhs) == "call" {
-                            if let Some(callee) = self.children(rhs).first().copied().and_then(|c| self.leaf_name(c)) {
-                                if callee.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
-                                    for t in &targets {
-                                        self.facts.vars.push((t.clone(), callee.clone()));
-                                    }
-                                }
-                            }
-                        }
-                        let val = self.form(rhs);
-                        if !targets.is_empty() {
-                            self.lexer_event(b'a', line, &targets, &val, false);
-                        }
                     }
                 }
             }
