@@ -57,7 +57,7 @@ pub struct Index {
 fn stem_of(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
     let stem = file.split('.').next().unwrap_or(file);
-    if matches!(stem, "__init__" | "index" | "mod" | "lib" | "main") {
+    if matches!(stem, "__init__" | "index" | "mod" | "lib" | "main") || file == "package.d" {
         let mut parts = path.rsplit('/');
         parts.next();
         return parts.next().unwrap_or(stem);

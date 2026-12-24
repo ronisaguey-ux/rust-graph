@@ -11,8 +11,8 @@ use crate::index::{family, hash, Index, Row};
 const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
 const MAX_DEAD_ENDS: usize = 1 << 16;
-const CONSTRUCTORS: [&str; 5] = ["__init__", "constructor", "initialize", "init", "new"];
-const EXTENSIONS: [&str; 18] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl"];
+const CONSTRUCTORS: [&str; 6] = ["__init__", "constructor", "initialize", "init", "new", "this"];
+const EXTENSIONS: [&str; 19] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d"];
 
 /// The flow encoding, read back. A symbol's `events` is a comma-separated list
 /// of forms (`["c",index,receiver,args]`, `["r",line,value]`, `["n","a.b"]`,
@@ -395,7 +395,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         || (!ext.is_empty()
                             && path.strip_prefix(stem_path).is_some_and(|rest| {
                                 rest.strip_prefix('/').is_some_and(|name| {
-                                    name.strip_suffix(ext).is_some_and(|stem| matches!(stem, "__init__" | "index" | "mod"))
+                                    name.strip_suffix(ext).is_some_and(|stem| matches!(stem, "__init__" | "index" | "mod" | "package"))
                                 })
                             }))
                 })
@@ -417,7 +417,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             let path = self.index.paths[*candidate as usize].as_str();
             // A header of Erlang is no module: only its whole name finds it.
             let stem = path.rsplit_once('.').filter(|pair| pair.1 != "hrl").map_or(path, |pair| pair.0);
-            let package = stem.rsplit_once('/').filter(|pair| matches!(pair.1, "__init__" | "index" | "mod")).map_or(stem, |pair| pair.0);
+            let package = stem.rsplit_once('/').filter(|pair| matches!(pair.1, "__init__" | "index" | "mod" | "package")).map_or(stem, |pair| pair.0);
             if stem.ends_with(&wanted) || package.ends_with(&wanted) || path.ends_with(&wanted) {
                 if found.is_some() {
                     return None;
@@ -636,7 +636,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             for import in &reexported {
                 self.enqueue_through(import, rest, file, depth + 1, &mut queue);
             }
-            let stars: Vec<Import> = imports.iter().filter(|import| import.kind == IMPORT_STAR).cloned().collect();
+            // A module of Nim or D hands on what it says it does, not what it
+            // imports for itself.
+            let kept = [family("NIM"), family("D")].contains(&self.index.families[file as usize]);
+            let stars = imports.iter().filter(|import| import.kind == IMPORT_STAR && (!kept || import.alias.is_empty()));
+            let stars: Vec<Import> = stars.cloned().collect();
             // A bare name reached through globs: one candidate binds, two
             // different ones stay unresolved rather than taking the first.
             // The explicit import above already won when it resolved.
@@ -660,10 +664,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     _ => {}
                 }
             }
-            // A module of Nim hands on what it has included or exports again,
-            // not what it imports for itself.
-            let kept = self.index.families[file as usize] == family("NIM");
-            for import in stars.iter().filter(|import| !kept || import.alias.is_empty()) {
+            for import in &stars {
                 if let Some(target) = self.module_file(&import.module, file) {
                     queue.push_back((target, names.clone(), depth + 1, glob.or(Some(file))));
                 }
