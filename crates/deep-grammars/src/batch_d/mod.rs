@@ -17,10 +17,10 @@ pub mod css;
 pub mod elixir;
 pub mod erlang;
 pub mod html;
+#[path = "julia_syntax.rs"]
 pub mod julia;
 pub mod julia_operators;
 pub mod julia_scan;
-pub mod julia_syntax;
 pub mod julia_tokens;
 pub mod lua;
 pub mod perl;
