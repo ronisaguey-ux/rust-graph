@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 
 use super::fortran::merged;
-use super::nim_tree::{Expr, Node, Routine, Try};
+use super::nim_tree::{Bound, Expr, Module, Node, Routine, Try};
 use super::r_record::{atom, quoted, Sink};
-use crate::facts::VIS_PUBLIC;
+use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
@@ -70,9 +70,10 @@ impl<'s, S: Sink> Writer<'s, S> {
                 None => self.plain(expr),
             },
             Node::Types(lines) => lines.iter().for_each(|line| self.declare(line)),
-            Node::Import(_) | Node::Export(_) => {}
+            Node::Import(modules) => modules.iter().for_each(|module| self.import(module, expr.line)),
+            Node::Export(names) => names.iter().for_each(|name| self.export(name, expr.line)),
             // `var a, b: int` only declares.
-            Node::Pair(..) | Node::Exported(_) | Node::List(_) => {}
+            Node::Pair(..) | Node::Exported(_) | Node::List(_) if !self.assigns(expr) => {}
             // A procedure without arguments is called by its name alone.
             Node::Name(name) if self.params.contains(name) => self.plain(expr),
             Node::Name(_) | Node::Member(..) => {
@@ -82,6 +83,43 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             _ => self.plain(expr),
         }
+    }
+
+    /// True for a list that is more than the names it declares.
+    fn assigns(&self, expr: &Expr) -> bool {
+        match &expr.node {
+            Node::List(items) => items.iter().any(|item| self.assigns(item)),
+            Node::Pair(..) | Node::Name(_) | Node::Exported(_) | Node::Constant => false,
+            _ => true,
+        }
+    }
+
+    fn import(&mut self, module: &Module, line: u32) {
+        let (path, name, alias) = (module.path.clone(), module.name.clone(), module.alias.clone());
+        let named = Import { line, module: path, name, alias, kind: IMPORT_MODULE };
+        let open = Import { kind: IMPORT_STAR, ..named.clone() };
+        self.sink.facts().imports.extend(match module.kind {
+            Bound::Named => vec![named],
+            Bound::Open => vec![open, named],
+            Bound::Included => vec![Import { alias: String::new(), ..open }],
+        });
+    }
+
+    /// `export a` hands on what the module `a` offers, `export a.b` one name of
+    /// it. An import without an alias is one that goes on to who imports this.
+    fn export(&mut self, name: &Expr, line: u32) {
+        let Some(path) = name.path() else { return };
+        let imports = &mut self.sink.facts().imports;
+        let of = |alias: &str| imports.iter().find(|import| import.alias == alias && import.name.is_empty());
+        let handed = match (of(&path), path.split_once('.')) {
+            (Some(module), _) => Import { line, module: module.module.clone(), kind: IMPORT_STAR, ..Import::default() },
+            (None, Some((module, name))) => match of(module) {
+                Some(module) => Import { line, module: module.module.clone(), name: name.to_string(), alias: name.to_string(), kind: IMPORT_MODULE },
+                None => return,
+            },
+            _ => return,
+        };
+        imports.push(handed);
     }
 
     /// Whether other modules can use what was just opened.

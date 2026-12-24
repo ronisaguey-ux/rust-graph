@@ -35,6 +35,12 @@ mod ruby_scan;
 #[path = "../crates/deep-grammars/src/batch_b/ruby_tokens.rs"]
 pub(crate) mod ruby_tokens;
 
+/// The Nim cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_e/nim_scan.rs"]
+pub(crate) mod nim_scan;
+#[path = "../crates/deep-grammars/src/batch_e/nim_tokens.rs"]
+pub(crate) mod nim_tokens;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Ident,
