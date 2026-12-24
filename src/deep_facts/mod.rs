@@ -42,7 +42,6 @@ mod cobol;
 mod cpp;
 mod crystal;
 mod csharp;
-#[path = "d_walk.rs"]
 mod d;
 mod dart;
 mod elixir;
