@@ -29,6 +29,12 @@ mod d;
 pub(crate) mod d_record;
 #[path = "parser/d_tree.rs"]
 pub(crate) mod d_tree;
+#[path = "parser/haskell.rs"]
+mod haskell;
+#[path = "parser/haskell_record.rs"]
+pub(crate) mod haskell_record;
+#[path = "parser/haskell_tree.rs"]
+pub(crate) mod haskell_tree;
 #[path = "parser/ruby_record.rs"]
 mod ruby_record;
 #[path = "parser/julia.rs"]
@@ -444,6 +450,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "D" {
             self.run_d();
+            return self.facts;
+        }
+        if self.lang.tag == "HS" {
+            self.run_haskell();
             return self.facts;
         }
         loop {
@@ -5479,14 +5489,6 @@ impl<'a> Parser<'a> {
                         && self.lang.tag == "SWIFT"
                         && matches!(self.text(token).as_str(), "var" | "let" | "func" | "class" | "struct" | "enum" | "protocol" | "typealias") =>
                 {}
-                Kind::Ident
-                    if self.lang.tag == "HS" && matches!(self.text(token).as_str(), "qualified" | "safe") =>
-                {}
-                Kind::Ident
-                    if self.lang.tag == "HS" && self.text(token) == "hiding" =>
-                {
-                    break;
-                }
                 // Perl `require DBI unless $is_dbi;`: a bareword module name is
                 // `Ident (:: Ident)*`; a following identifier without `::` starts
                 // a statement modifier or argument list, not part of the name.

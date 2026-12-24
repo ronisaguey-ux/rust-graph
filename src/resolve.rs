@@ -428,6 +428,29 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         found
     }
 
+    /// The file of the Haskell module `path`. The directories of its name start
+    /// with a capital and those they stand in do not, so `Foreign` is no other
+    /// name of `GHC/Foreign.hs`. Of several, the one next to `from` is meant.
+    fn haskell_module(&self, path: &str, from: u32) -> Option<u32> {
+        let importer = self.index.paths[from as usize].as_str();
+        let found = |candidate: &u32| {
+            let stem = self.index.paths[*candidate as usize].rsplit_once('.')?.0;
+            let root = stem.strip_suffix(path).filter(|root| root.is_empty() || root.ends_with('/'))?;
+            let named = root.trim_end_matches('/').rsplit('/').next().is_some_and(|last| last.starts_with(char::is_uppercase));
+            let near = importer.starts_with(root);
+            (near || !named).then_some(((!named, near, if near { root.len() } else { 0 }), *candidate))
+        };
+        let files = self.index.candidates(path.rsplit('/').next()?).iter();
+        let files = files.filter(|file| self.index.families[**file as usize] == family("HS"));
+        let mut files: Vec<_> = files.filter_map(found).collect();
+        files.sort_unstable();
+        match files.as_slice() {
+            [.., before, last] if before.0 == last.0 => None,
+            [.., last] => Some(last.1),
+            [] => None,
+        }
+    }
+
     /// The crate root directory and module path of a Rust file, read off its
     /// path: `crates/x/src/a/b.rs` is module `a::b` under `crates/x/src`.
     fn rust_module(&self, file: u32) -> Option<(String, String)> {
@@ -517,6 +540,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 (false, false) => format!("{base}/{tail}"),
             };
             return if target.is_empty() { None } else { self.exact(&target, from) };
+        }
+        if self.index.families[from as usize] == family("HS") {
+            return self.haskell_module(&module.replace('.', "/"), from);
         }
         let is_c_family = self.index.families[from as usize] == family("C");
         // A header is included as `"a.hrl"`, a module is called as `a`.
@@ -636,9 +662,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             for import in &reexported {
                 self.enqueue_through(import, rest, file, depth + 1, &mut queue);
             }
-            // A module of Nim or D hands on what it says it does, not what it
-            // imports for itself.
-            let kept = [family("NIM"), family("D")].contains(&self.index.families[file as usize]);
+            // A module of Nim, D or Haskell hands on what it says it does, not
+            // what it imports for itself.
+            let kept = [family("NIM"), family("D"), family("HS")].contains(&self.index.families[file as usize]);
             let stars = imports.iter().filter(|import| import.kind == IMPORT_STAR && (!kept || import.alias.is_empty()));
             let stars: Vec<Import> = stars.cloned().collect();
             // A bare name reached through globs: one candidate binds, two
@@ -1343,7 +1369,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             // name is not a fact the record decides.
             // In Ruby the receiver of a bare name is `self`: a method reaches
             // the members of another type only when that type builds on its own.
-            let found = self.same_file_member(file, parts[0]).filter(|row| {
+            // In Haskell the types of the values choose between the instances.
+            let found = if facts.tag == "HS" { None } else { self.same_file_member(file, parts[0]) };
+            let found = found.filter(|row| {
                 if facts.tag != "RB" || class.is_empty() {
                     return true;
                 }
@@ -1368,6 +1396,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if let Some((import, width)) = best {
             if let Some((row, constructor)) = self.through(import, &parts[width..], file, 0) {
                 return bound(row, Tag::Extracted, "import", constructor);
+            }
+            // Several modules of Haskell can share one name: `import A as M`,
+            // `import B as M`.
+            let shared = facts.imports.iter().filter(|other| facts.tag == "HS" && other.kind != IMPORT_STAR && other.alias == import.alias);
+            for other in shared {
+                if let Some((row, constructor)) = self.through(other, &parts[width..], file, 0) {
+                    return bound(row, Tag::Extracted, "import", constructor);
+                }
             }
             if self.index.families[file as usize] == family("JAVA") && parts.len() == 2 {
                 if let Some(row) = self.jvm_member(file, parts[0], parts[1]) {
@@ -1436,7 +1472,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         match star_hits.as_slice() {
             [(row, constructor)] => return bound(*row, tag, "star-import", *constructor),
             // Two globs name the same path: do not pick one.
-            [_, _, ..] if called || self.index.families[file as usize] == family("RS") => return Outcome::Unknown,
+            [_, _, ..] if called || [family("RS"), family("HS")].contains(&self.index.families[file as usize]) => return Outcome::Unknown,
             [first, ..] => return bound(first.0, tag, "star-import", first.1),
             [] => {}
         }

@@ -7599,7 +7599,6 @@ impl<'a> Walker<'a> {
             // (`import java.io.Serializable`) or with selectors
             // (`import a.b.{C, D}`), and neither had an arm: 147 files of the
             // scala corpus lost every import.
-            "import_declaration" if self.facts.tag == "HS" => self.hs_import(id),
             "import_declaration" if self.kinds.family == Family::Plain => self.scala_import(id),
             "uses_clause" if self.facts.tag == "PAS" => {
                 for child in self.children(id) {
@@ -7687,41 +7686,6 @@ impl<'a> Walker<'a> {
                 .unwrap_or_else(|| module.rsplit('/').next().unwrap_or(&module).to_string());
             self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
         }
-    }
-
-    /// `using System.Collections.Generic;` and its two variants.
-    ///
-    /// The lexer reads the same line and files the last segment as the alias
-    /// when no `as`-style name is spelled, so the alias is written here the same
-    /// way: the records have to mean the same thing for the guard to keep the
-    /// tree. Generic type arguments on an aliased type (`Dictionary<K, V>`) and
-    /// `global::` qualifiers are normalized to match the dotted module path.
-    pub(crate) fn hs_import(&mut self, id: u32) {
-        let line = self.line(id);
-        let mut module = String::new();
-        let mut alias = String::new();
-        let mut after_as = false;
-        for child in self.children(id) {
-            match self.kind(child) {
-                "as" => after_as = true,
-                "module_name" => {
-                    let name = self.text_string(child);
-                    if after_as {
-                        alias = name;
-                    } else {
-                        module = name;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if module.is_empty() {
-            return;
-        }
-        if alias.is_empty() {
-            alias = module.rsplit('.').next().unwrap_or(&module).to_string();
-        }
-        self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
     }
 
     pub(crate) fn generic_path_import(&mut self, id: u32) {

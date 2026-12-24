@@ -1,16 +1,8 @@
-//! Haskell declaration lines the lexer files on the module symbol.
+//! Headers and members of classes, instances and types, from both readers.
 //!
-//! The one-pass lexer has no class/instance/member symbols: `instance C T
-//! where`, a member binding, a `deriving instance` line and a data
-//! constructor line all land on the module symbol as application-shaped
-//! events (`c(0;[n:C,n:T,n:where])`). The CST walk writes those lines as
-//! merge values (and `augment_haskell` Pass 3 as a whole-line merge padded
-//! with placeholder calls), and the guard scopes a merge to the calls it
-//! contains - placeholders only - so every name on the line counted as lost
-//! even though the CST read it. `augment_haskell` now also emits the line's
-//! own names in call form beside the merge; these fixtures pin that the
-//! guard accepts the four shapes corpus45/haskell hits most (Functor
-//! Classes/Foldable1 and Data/Complex are full of them).
+//! None of these lines is an expression, and an application inside a member
+//! belongs to the member. The guard compares the two records: a line that only
+//! one reader takes for a call shows up as a loss.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 

@@ -1,0 +1,157 @@
+//! Haskell facts: what an expression writes, from the lexer and, in a build
+//! that has it, from the CST. Both readers write one record.
+
+use std::process::Command;
+
+/// The symbols, imports, edges and flows one reader writes for `files`.
+fn build(files: &[(&str, &str)], reader: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("rg-hs-{}-{}{reader}", std::process::id(), files[0].0.replace('/', "-")));
+    for (file, body) in files {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().expect("a file stands in a directory")).expect("a temporary directory");
+        std::fs::write(path, body).expect("the sample is written");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", reader, "--stdout"])
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{reader} ends with {}", out.status);
+    let graph = String::from_utf8(out.stdout).expect("UTF-8 output");
+    let rows = ["\"id\":", "\"module\":", "\"caller\":", "\"events\":"];
+    let kept: Vec<&str> = graph.lines().filter(|line| rows.iter().any(|row| line.contains(row))).collect();
+    kept.join("\n")
+}
+
+fn readers() -> &'static [&'static str] {
+    if cfg!(all(feature = "deep", feature = "parser")) { &["--lexer", "--deep"] } else { &["--lexer"] }
+}
+
+/// The record of `files`, which is the same from every reader.
+#[track_caller]
+fn record(files: &[(&str, &str)]) -> String {
+    let mut records: Vec<String> = readers().iter().map(|reader| build(files, reader)).collect();
+    assert!(records.windows(2).all(|pair| pair[0] == pair[1]), "the readers differ:\n{}", records.join("\n\n"));
+    records.swap_remove(0)
+}
+
+#[track_caller]
+fn holds(record: &str, facts: &[&str]) {
+    for fact in facts {
+        assert!(record.contains(fact), "no {fact} in:\n{record}");
+    }
+}
+
+#[test]
+fn a_type_names_its_constructors_and_a_class_its_methods() {
+    let body = r##"module Shapes (Shape(..), HasArea(area), Tree) where
+data Shape = Circle { radius :: Double } | Square Double | Shape :+: Shape
+  deriving stock (Eq, Show)
+data Tree a where
+  Leaf :: Int -> Tree Int
+type Shapes = Tree Shape
+class (Eq a, Show a) => HasArea a where
+  area, side :: a -> Double
+  side x = root (area x)
+instance HasArea Shape where
+  area (Circle r) = pi * r ^ 2
+  area (Square s)
+    | s > 0, valid s = s * s
+    | otherwise = 0
+"##;
+    holds(
+        &record(&[("Shapes.hs", body)]),
+        &[
+            r#"Shapes.hs:Shape","name":"Shape","owner":"","file":"Shapes.hs","line":2,"end_line":3,"kind":"class""#,
+            r#"Shapes.hs:Circle","name":"Circle""#,
+            r#""params":["radius"],"visibility":"public""#,
+            r#""name":":+:","owner":"""#,
+            r#"Shapes.hs:Leaf","name":"Leaf","owner":"","file":"Shapes.hs","line":5,"end_line":5,"kind":"function","lang":"HS","params":[]}"#,
+            r#""name":"HasArea","owner":"","file":"Shapes.hs","line":7,"end_line":9,"kind":"class","lang":"HS","params":[],"bases":["Eq","Show"]"#,
+            r#"Shapes.hs:area","name":"area","owner":"""#,
+            r#"Shapes.hs:Shape.area","name":"area","owner":"Shape""#,
+            r#"Shapes.hs:side","events":[["r",9,["c",0,0,[["c",1,0,[["n","x"]]]]]]]"#,
+            r#"["b"],["a",11,["r"],0,0],["r",11,["m",[["c",0,0,[]],["n","r"]]]],["e"],["a",12,["s"],0,0],["x",13,["n","s"]],["x",13,["c",1,0,[["n","s"]]]],["b"],["e"],["f"],["j"],["r",14,["n","s"]],["j"]"#,
+        ],
+    );
+}
+
+#[test]
+fn a_block_ends_where_its_column_does() {
+    let body = r##"module Main where
+main = do
+  line <- readLine
+  let n = parse line
+      m = look n
+  forM_ [1..n] $ \i -> do
+    print i
+  case m of
+    Just v | big v -> put v
+    Nothing -> skip
+  if n then a else do b
+ where
+  look = find table
+  put x = write (x + 1)
+"##;
+    holds(
+        &record(&[("Main.hs", body)]),
+        &[
+            r#"["a",13,["look"],["c",0,0,[["c",1,0,[]]]],0],["a",3,["line"],["c",2,0,[]],0],["a",4,["n"],["c",3,0,[["n","line"]]],0]"#,
+            r#"["a",5,["m"],["c",4,0,[["n","n"]]],0],["a",6,["i"],0,0],["x",6,["c",5,0,[["n","n"],["c",6,0,[["n","i"]]]]]]"#,
+            r#"["b"],["a",9,["v"],["n","m"],0],["x",9,["c",7,0,[["n","v"]]]],["b"],["j"],["e"],["j"]"#,
+            r#"Main.hs:put","events":[["r",14,["c",0,0,[["n","x"]]]]]"#,
+        ],
+    );
+}
+
+#[test]
+fn operators_hand_on_what_stands_beside_them() {
+    let body = r##"f x = send . pack $ clean x
+g x = fetch x >>= store >> done
+h x = Pair <$> left x <*> right
+i x y = x `mix` y
+j c x = c { port = next x, host }
+k xs = [use x y | x <- xs, let y = twice x, y > 1]
+l = \case { Just y -> run y; _ -> other }
+m (view -> Just x) = map (subtract 1) x
+n all@T{size = s} = put all s
+"##;
+    holds(
+        &record(&[("a.hs", body)]),
+        &[
+            r#"["r",1,["c",0,0,[["c",1,0,[["c",2,0,[["n","x"]]]]]]]]"#,
+            r#"["r",2,["m",[["c",0,0,[["c",1,0,[["n","x"]]]]],["c",2,0,[]]]]]"#,
+            r#"["r",3,["c",0,0,[["c",1,0,[["n","x"]]],["c",2,0,[]]]]]"#,
+            r#"["r",4,["c",0,0,[["n","x"],["n","y"]]]]"#,
+            r#"["r",5,["m",[["n","c"],["c",0,0,[["n","x"]]],["n","host"]]]]"#,
+            r#"["a",6,["x"],["n","xs"],0],["a",6,["y"],["c",0,0,[["n","x"]]],0],["x",6,["n","y"]],["r",6,["c",1,0,[["n","x"],["n","y"]]]]"#,
+            r#"["b"],["a",7,["y"],0,0],["e"],["j"],["r",7,["m",[["c",0,0,[["n","y"]]],["c",1,0,[]]]]]"#,
+            r#"["a",9,["s"],["n","all"],0],["r",9,["c",0,0,[["n","all"],["n","s"]]]]"#,
+            r#"["x",8,["c",0,0,[]]],["a",8,["x"],0,0],["r",8,["c",1,0,[["c",2,0,[0]],["n","x"]]]]"#,
+        ],
+    );
+}
+
+#[test]
+fn modules_hand_on_what_they_export() {
+    let files = [
+        (
+            "src/App/Main.hs",
+            "module App.Main (main) where\nimport App.Facade\nimport qualified App.Db as Db\nimport qualified App.Sql as Db\n\nmain = do\n  query 1\n  Db.open 2\n  Db.select 3\n  hidden 4\n  Row 5\n",
+        ),
+        ("src/App/Facade.hs", "module App.Facade (module App.Db) where\nimport App.Db\nimport App.Sql\n"),
+        ("src/App/Db.hs", "module App.Db (query, open, Row(..)) where\ndata Row = Row Int | None\nquery x = x\nopen x = x\nhidden x = x\n"),
+        ("src/App/Sql.hs", "module App.Sql where\nselect x = x\nhidden x = x\n"),
+    ];
+    let record = record(&files);
+    holds(
+        &record,
+        &[
+            r#""callee":"src/App/Db.hs:query","line":7,"#,
+            r#""callee":"src/App/Db.hs:open","line":8,"#,
+            r#""callee":"src/App/Sql.hs:select","line":9,"#,
+            r#""callee":"src/App/Db.hs:Row","line":11,"#,
+        ],
+    );
+    assert!(!record.contains(":hidden\",\"line\":10"), "a name that is not handed on is bound:\n{record}");
+}

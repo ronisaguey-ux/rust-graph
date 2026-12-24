@@ -1,12 +1,7 @@
 //! The guard's Haskell fixtures.
 //!
-//! The one-pass lexer attributes a line inside an instance or class body to
-//! the enclosing symbol as a plain expression, while the CST reads it as a
-//! declaration of its own. The statement is in both records, but the pool the
-//! Haskell augment builds for the line is a flat merge of names: the guard's
-//! call comparison (which reads a lexer call against the calls of a merge)
-//! found no call carrying the argument and blamed the file. The pool now keeps
-//! the names inside one call, so the shapes compare.
+//! Both readers build one tree of a module, `src/parser/haskell_tree.rs`, so
+//! the guard has nothing to weigh: a header is a header to each of them.
 //!
 //! The fixtures are compiled from the two real readers, not from handwritten
 //! `Facts`, so a grammar change moves these tests with it.
@@ -51,9 +46,7 @@ fn hs_deep_facts(source: &str) -> Facts {
     deep_facts::extract(source.as_bytes(), &cst, Lang::Haskell)
 }
 
-/// `instance C Int where` is a header to the CST and a juxtaposed call to the
-/// one-pass lexer: the names are all on the line, so the guard must pair them
-/// instead of falling back.
+/// `instance C Int where` is a header, not a call of `instance`.
 #[test]
 fn a_haskell_instance_header_is_not_a_lost_call() {
     let source = "module A where\n\nclass C a where\n  c :: a -> Int\n\ninstance C Int where\n  c x = x\n\nf x = c x\n";

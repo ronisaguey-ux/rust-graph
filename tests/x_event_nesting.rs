@@ -60,7 +60,7 @@ const FIXTURES: &[Fixture] = &[
     Fixture { name: "fsharp", suffix: "fs", deep_lang: None, expected_calls: &["outer", "inner"], src: "let run x =\n    outer (inner x) y\n" },
     Fixture { name: "go", suffix: "go", deep_lang: Some(Lang::Go), expected_calls: &["outer", "inner"], src: "package demo\nfunc run(x int) int {\n    return outer(inner(x))\n}\n" },
     Fixture { name: "groovy", suffix: "groovy", deep_lang: None, expected_calls: &["outer", "inner"], src: "def run(x) {\n    return outer(inner(x))\n}\n" },
-    Fixture { name: "haskell", suffix: "hs", deep_lang: Some(Lang::Haskell), expected_calls: &["outer", "inner"], src: "run x = outer (inner x) y\n" },
+    Fixture { name: "haskell", suffix: "hs", deep_lang: Some(Lang::Haskell), expected_calls: &["outer", "inner"], src: "run x y = outer (inner x) y\n" },
     Fixture { name: "java", suffix: "java", deep_lang: Some(Lang::Java), expected_calls: &["outer", "inner"], src: "class Demo {\n    int run(int x) {\n        return outer(inner(x));\n    }\n}\n" },
     Fixture { name: "javascript", suffix: "js", deep_lang: Some(Lang::JavaScript), expected_calls: &["outer", "inner"], src: "function run(x) {\n    return outer(inner(x));\n}\n" },
     Fixture { name: "julia", suffix: "jl", deep_lang: None, expected_calls: &["outer", "inner"], src: "function run(x)\n    return outer(inner(x))\nend\n" },
