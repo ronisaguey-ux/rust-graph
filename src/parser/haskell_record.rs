@@ -150,11 +150,34 @@ impl<'s, S: Sink> Writer<'s, S> {
             self.bind(&names);
         }
         let defined: HashSet<&str> = items.iter().filter_map(|item| Some(item.clause()?.head.as_ref()?.defines()?.0)).collect();
-        items.iter().for_each(|item| self.declaration(item, &defined, place));
+        let mut at = 0;
+        while at < items.len() {
+            let item = &items[at];
+            at += 1;
+            let named = |item: &Expr| {
+                let found = item.clause()?.head.as_ref()?.defines()?;
+                Some((found.0.to_string(), found.1.len()))
+            };
+            let Some((name, params)) = named(item) else {
+                self.declaration(item, &defined, place);
+                continue;
+            };
+            let from = at - 1;
+            while items.get(at).is_some_and(|next| named(next).is_some_and(|next| next.0 == name)) {
+                at += 1;
+            }
+            if params == 0 && matches!(place, Place::Local) {
+                items[from..at].iter().for_each(|item| self.stored(item));
+                continue;
+            }
+            let clauses: Vec<&Clause> = items[from..at].iter().filter_map(Expr::clause).collect();
+            self.function(&name, &clauses, place, item.line, items[at - 1].end);
+        }
     }
 
     fn declaration(&mut self, item: &Expr, defined: &HashSet<&str>, place: Place) {
         match &item.node {
+            Node::Equation(_) => self.stored(item),
             Node::Signature(names) => {
                 // What a class only names is a function of it as well.
                 let Place::Class(_) = place else { return };
@@ -288,6 +311,46 @@ impl<'s, S: Sink> Writer<'s, S> {
         }
         self.release(mark);
         self.sink.close(item.end);
+    }
+
+    fn function(&mut self, name: &str, clauses: &[&Clause], place: Place, line: u32, end: u32) {
+        let handed: Vec<Vec<&[Expr]>> =
+            clauses.iter().map(|clause| clause.head.as_ref().and_then(Expr::defines).map_or_else(Vec::new, |found| found.1)).collect();
+        let arity = handed.iter().map(Vec::len).max().unwrap_or(0);
+        let whole = |param: &[Expr]| match param {
+            [Expr { node: Node::Name(name), .. }] if is_variable(name) => Some(name.clone()),
+            [Expr { node: Node::As(name, _), .. }] => match &name.node {
+                Node::Name(name) => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let named = |at: usize| handed.iter().find_map(|params| whole(params.get(at)?));
+        let params: Vec<String> = (0..arity).map(|at| named(at).unwrap_or_else(|| "_".to_string())).collect();
+        self.open(name, place, params.clone(), line);
+        for (at, (clause, handed)) in clauses.iter().zip(&handed).enumerate() {
+            if clauses.len() > 1 {
+                self.sink.event(if at == 0 { "[\"b\"]" } else { "[\"e\"]" });
+            }
+            let mark = self.scope.len();
+            for (param, given) in params.iter().zip(handed) {
+                given.iter().for_each(|given| self.looked(given));
+                let mut names = Vec::new();
+                given.iter().for_each(|given| given.declared(&mut names));
+                self.bind(&names);
+                names.retain(|name| name != param);
+                if !names.is_empty() {
+                    let value = if param == "_" { "0".to_string() } else { atom(param) };
+                    self.assign(&names, &value, given[0].line);
+                }
+            }
+            self.returned(clause);
+            self.release(mark);
+        }
+        if clauses.len() > 1 {
+            self.sink.event("[\"j\"]");
+        }
+        self.sink.close(end);
     }
 
     fn returned(&mut self, clause: &Clause) {
