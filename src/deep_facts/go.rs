@@ -7765,127 +7765,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    pub(crate) fn nim_recovered_events(&mut self, id: u32) {
-        let mut leaves = Vec::new();
-        self.cs_collect_leaves(id, &mut leaves);
-        if leaves.is_empty() {
-            return;
-        }
-        let mut i = 0;
-        while i < leaves.len() {
-            let line = self.line(leaves[i]);
-            let start = i;
-            while i < leaves.len() && self.line(leaves[i]) == line {
-                i += 1;
-            }
-            let slice = &leaves[start..i];
-            // Find top-level `=` (not `==`, `!=`, `<=`, `>=`).
-            let mut depth = 0i32;
-            let mut eq_pos: Option<usize> = None;
-            for (k, &tok) in slice.iter().enumerate() {
-                let t = self.text_string(tok);
-                match t.as_str() {
-                    "(" | "[" | "{" => depth += 1,
-                    ")" | "]" | "}" => depth = (depth - 1).max(0),
-                    "=" | "+=" | "-=" | "*=" | "/=" | "&=" if depth == 0 && eq_pos.is_none() => {
-                        eq_pos = Some(k);
-                    }
-                    _ => {}
-                }
-            }
-            let collect_names = |toks: &[u32]| -> Vec<String> {
-                let mut parts = Vec::new();
-                let mut j = 0;
-                while j < toks.len() {
-                    let t = self.text_string(toks[j]);
-                    let k = self.kind(toks[j]);
-                    if k == "identifier" || matches!(t.as_str(), "true" | "false" | "nil" | "result" | "addr" | "cast") {
-                        let mut end = j;
-                        let mut name = t;
-                        while end + 2 < toks.len()
-                            && self.text_string(toks[end + 1]) == "."
-                            && self.kind(toks[end + 2]) == "identifier"
-                        {
-                            name.push('.');
-                            name.push_str(&self.text_string(toks[end + 2]));
-                            end += 2;
-                        }
-                        let mut out = String::from("[\"n\",");
-                        push_string(&mut out, &name);
-                        out.push(']');
-                        parts.push(out);
-                        j = end + 1;
-                    } else {
-                        j += 1;
-                    }
-                }
-                parts
-            };
-            if let Some(eq) = eq_pos {
-                let mut targets = Vec::new();
-                let mut j = 0;
-                while j < eq {
-                    let t = self.text_string(slice[j]);
-                    if matches!(t.as_str(), "var" | "let" | "const") {
-                        j += 1;
-                        continue;
-                    }
-                    if t == ":" {
-                        break;
-                    }
-                    if self.kind(slice[j]) == "identifier" {
-                        let mut end = j;
-                        let mut path = t;
-                        while end + 1 < eq {
-                            let nt = self.text_string(slice[end + 1]);
-                            if nt == "." && end + 2 < eq && self.kind(slice[end + 2]) == "identifier" {
-                                path.push('.');
-                                path.push_str(&self.text_string(slice[end + 2]));
-                                end += 2;
-                            } else if nt == "[" {
-                                let mut bd = 0i32;
-                                let mut m = end + 1;
-                                while m < eq {
-                                    let mt = self.text_string(slice[m]);
-                                    if mt == "[" { bd += 1; } else if mt == "]" { bd -= 1; if bd == 0 { break; } }
-                                    m += 1;
-                                }
-                                end = m;
-                            } else {
-                                break;
-                            }
-                        }
-                        targets.push(path);
-                        j = end + 1;
-                    } else {
-                        j += 1;
-                    }
-                }
-                let rhs = collect_names(&slice[eq + 1..]);
-                let val = match rhs.len() {
-                    0 => "0".to_string(),
-                    1 => rhs[0].clone(),
-                    _ => format!("[\"m\",[{}]]", rhs.join(",")),
-                };
-                if !targets.is_empty() {
-                    self.lexer_event(b'a', line, &targets, &val, false);
-                } else if val != "0" {
-                    self.lexer_event(b'x', line, &[], &val, false);
-                }
-            } else {
-                let parts = collect_names(slice);
-                if !parts.is_empty() {
-                    let val = if parts.len() == 1 {
-                        parts[0].clone()
-                    } else {
-                        format!("[\"m\",[{}]]", parts.join(","))
-                    };
-                    self.lexer_event(b'x', line, &[], &val, false);
-                }
-            }
-        }
-    }
-
     pub(crate) fn import(&mut self, id: u32) {
         let kind = self.kind(id);
         match kind {
@@ -9320,7 +9199,7 @@ fn dotted_piece(text: &str) -> bool {
         // here, and the lexer reads each of them as a name: `channel = null`
         // is `a:[n:channel,n:null]` there and formed as the constant 0 here,
         // which lost every such assignment.
-        if (self.is_kotlin() || self.language.name == "scala" || self.facts.tag == "NIM") && matches!(kind, "true" | "false" | "null" | "nil") {
+        if (self.is_kotlin() || self.language.name == "scala") && matches!(kind, "true" | "false" | "null" | "nil") {
             let text = self.text_string(id);
             let mut out = "[\"n\",".to_string();
             push_string(&mut out, &text);
@@ -9363,7 +9242,7 @@ fn dotted_piece(text: &str) -> bool {
             out.push(']');
             return out;
         }
-        if matches!(self.facts.tag.as_str(), "NIM" | "SOL") && kind == "argument" {
+        if self.facts.tag == "SOL" && kind == "argument" {
             let children = self.children(id);
             let mut parts = Vec::new();
             for &c in &children {
@@ -9381,32 +9260,6 @@ fn dotted_piece(text: &str) -> bool {
                 1 => parts.remove(0),
                 _ => format!("[\"m\",[{}]]", parts.join(",")),
             };
-        }
-        if self.facts.tag == "NIM" && kind == "unary_expression" {
-            let children = self.children(id);
-            if let Some(&op) = children.first() {
-                let op_txt = self.text_string(op);
-                if matches!(op_txt.as_str(), "addr" | "cast") {
-                    let line = self.line(op);
-                    let idx = self.push_call(op_txt, line);
-                    let mut args = Vec::new();
-                    for &c in children.iter().skip(1) {
-                        if self.is_layout(c) {
-                            continue;
-                        }
-                        if self.kind(c) == "parenthesized" {
-                            for inner in self.children(c) {
-                                if !self.is_layout(inner) && !matches!(self.kind(inner), "(" | ")" | ",") {
-                                    args.push(self.form(inner));
-                                }
-                            }
-                        } else {
-                            args.push(self.form(c));
-                        }
-                    }
-                    return format!("[\"c\",{idx},0,[{}]]", args.join(","));
-                }
-            }
         }
         if self.facts.tag == "DART" && matches!(kind, "await_expression" | "null_assertion") {
             for c in self.children(id) {
@@ -12216,81 +12069,9 @@ fn dotted_piece(text: &str) -> bool {
     }
 
 
-    /// Calls visible in the raw tokens of an `ERROR` region: `name(` or
-    /// `a.b(`. Nothing is invented — the name and the argument list are both in
-    /// the source, and the region is only reached where the grammar failed to
-    /// build a node for them.
-    pub(crate) fn nim_recovered_calls(&mut self, id: u32) -> Vec<usize> {
-        let mut calls = Vec::new();
-        let mut leaves = Vec::new();
-        self.cs_collect_leaves(id, &mut leaves);
-        let mut i = 0;
-        while i < leaves.len() {
-            let tok = leaves[i];
-            let k = self.kind(tok);
-            let txt = self.text_string(tok);
-            let is_name = k == "identifier" || matches!(txt.as_str(), "cast" | "addr" | "proc" | "func" | "iterator" | "typeof" | "sizeof" | "defined" | "declared");
-            if !is_name {
-                i += 1;
-                continue;
-            }
-            if matches!(txt.as_str(), "if" | "elif" | "when" | "while" | "for" | "case" | "of" | "return" | "yield" | "raise" | "discard" | "not" | "and" | "or" | "xor" | "in" | "notin" | "is" | "isnot" | "as" | "div" | "mod" | "shl" | "shr" | "var" | "let" | "const" | "type" | "import" | "include" | "from" | "export" | "except" | "try" | "finally" | "block" | "defer" | "tuple" | "object" | "enum" | "distinct" | "ref" | "ptr" | "out" | "static") {
-                i += 1;
-                continue;
-            }
-            let mut end = i;
-            let mut name = txt.clone();
-            while end + 2 < leaves.len()
-                && self.text_string(leaves[end + 1]) == "."
-                && self.kind(leaves[end + 2]) == "identifier"
-            {
-                name.push('.');
-                name.push_str(&self.text_string(leaves[end + 2]));
-                end += 2;
-            }
-            let next = end + 1;
-            if next < leaves.len() {
-                let nt = self.text_string(leaves[next]);
-                if nt == "(" {
-                    let line = self.line(tok);
-                    calls.push(self.push_call(name, line));
-                    i = next + 1;
-                    continue;
-                }
-                if nt == "[" {
-                    let mut depth = 0i32;
-                    let mut j = next;
-                    while j < leaves.len() {
-                        let jt = self.text_string(leaves[j]);
-                        if jt == "[" {
-                            depth += 1;
-                        } else if jt == "]" {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        j += 1;
-                    }
-                    if j + 1 < leaves.len() && self.text_string(leaves[j + 1]) == "(" {
-                        let line = self.line(tok);
-                        calls.push(self.push_call(name, line));
-                        i = next + 1;
-                        continue;
-                    }
-                }
-            }
-            i = end + 1;
-        }
-        calls
-    }
-
     pub(crate) fn recovered_calls(&mut self, id: u32) -> Vec<usize> {
         if self.facts.tag == "ERL" {
             return self.erl_recovered_calls(id);
-        }
-        if self.facts.tag == "NIM" {
-            return self.nim_recovered_calls(id);
         }
         let mut calls = Vec::new();
         let tokens: Vec<u32> = self.children(id);
@@ -13103,27 +12884,6 @@ fn dotted_piece(text: &str) -> bool {
         let mut arg_list = match args {
             Some(list) if self.kind(list) == "template_string" => targ.unwrap_or_else(|| "[]".to_string()),
             Some(list) => self.arguments(list),
-            None if self.facts.tag == "NIM" && self.kind(id) == "command_call" => {
-                let mut items = Vec::new();
-                for &child in &children {
-                    if child == callee || self.is_layout(child) || matches!(self.kind(child), "," | ";") {
-                        continue;
-                    }
-                    if self.kind(child) == "parenthesized" {
-                        for inner in self.children(child) {
-                            if self.is_layout(inner) || matches!(self.kind(inner), "(" | ")" | ",") {
-                                continue;
-                            }
-                            let f = self.form(inner);
-                            items.push(if f.is_empty() { "0".to_string() } else { f });
-                        }
-                    } else {
-                        let f = self.form(child);
-                        items.push(if f.is_empty() { "0".to_string() } else { f });
-                    }
-                }
-                format!("[{}]", items.join(","))
-            }
             None => "[]".to_string(),
         };
         if self.is_kotlin() && !self.in_kotlin_expr_body {
@@ -13891,8 +13651,7 @@ fn dotted_piece(text: &str) -> bool {
             // kept only `Text.Json.JsonEncodedText` as its receiver when the
             // alias-qualified head was dropped.
             | "alias_qualified_type"
-            | "alias_qualified_expression"
-            | "field_expression" if self.kind(id) != "field_expression" || self.facts.tag == "NIM" => {
+            | "alias_qualified_expression" => {
                 let children = self.children(id);
                 let mut name = self.member_name(id);
                 if self.facts.tag == "PAS" {
@@ -13991,8 +13750,7 @@ fn dotted_piece(text: &str) -> bool {
             return Some(name);
         }
         match self.kind(id) {
-            "identifier" | "attribute" | "member_expression" | "member" | "dereference" | "subscript" | "subscript_expression" | "this"
-            | "field_expression" if self.kind(id) != "field_expression" || self.facts.tag == "NIM" => {
+            "identifier" | "attribute" | "member_expression" | "member" | "dereference" | "subscript" | "subscript_expression" | "this" => {
                 let path = self.path_of(id);
                 (!path.is_empty()).then_some(path)
             }
