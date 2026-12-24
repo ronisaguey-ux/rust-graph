@@ -746,6 +746,14 @@ impl<'a> Parser<'a> {
             {
                 self.end_statement();
             }
+            // Dart metadata annotations (`@override`, `@pragma(...)`,
+            // `@Deprecated(...)`) carry no trailing semicolon. Left open across
+            // the newline, they merged with the following declaration, shifting
+            // its event line onto the annotation and hiding `extension`/`class`
+            // heads behind `@patch`/`@Since`.
+            if self.lang.tag == "DART" && self.dart_annotation_alone(&self.stmt) {
+                self.end_statement();
+            }
             return;
         }
         // `import kotlin.test.*` above a declaration: a star import is a whole
@@ -6267,6 +6275,63 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether `toks` consists solely of one or more complete Dart metadata
+    /// annotations (`@override`, `@a.b`, `@pragma(...)`, `@Foo<T>(...)`).
+    fn dart_annotation_alone(&self, toks: &[Token]) -> bool {
+        if toks.is_empty() || !self.is_op(&toks[0], b"@") {
+            return false;
+        }
+        let mut at = 0;
+        while at < toks.len() {
+            if !self.is_op(&toks[at], b"@") {
+                return false;
+            }
+            at += 1;
+            if self.word_at(toks, at).is_none() {
+                return false;
+            }
+            at += 1;
+            while toks.get(at).is_some_and(|t| self.is_op(t, b".")) && self.word_at(toks, at + 1).is_some() {
+                at += 2;
+            }
+            if toks.get(at).is_some_and(|t| self.is_op(t, b"<")) {
+                let mut depth = 0i32;
+                let mut closed = None;
+                for (j, tok) in toks[at..].iter().enumerate() {
+                    match self.raw(tok) {
+                        b"<" => depth += 1,
+                        b">" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                closed = Some(at + j + 1);
+                                break;
+                            }
+                        }
+                        b">>" => {
+                            depth -= 2;
+                            if depth <= 0 {
+                                closed = Some(at + j + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match closed {
+                    Some(next) => at = next,
+                    None => return false,
+                }
+            }
+            if toks.get(at).is_some_and(|t| self.is_op(t, b"(")) {
+                match self.group_at(toks, at) {
+                    Some((_, close)) => at = close + 1,
+                    None => return false,
+                }
+            }
+        }
+        true
+    }
+
     /// `ret name(args) ... {` where no keyword says it is a function.
     fn c_style_head(&self, toks: &[Token]) -> Option<Head> {
         // Go functions always open with `func` (`keyword_head`), never C-style
@@ -6278,10 +6343,10 @@ impl<'a> Parser<'a> {
         // Skip leading modifiers (`private protected override (A, B) F()`):
         // otherwise a modifier before a tuple return type looks like `name(`.
         let mut mod_skip = self.skip_modifiers(toks);
-        // Java: `@Bean(name = "x") public Object make() {`. The annotation's own
-        // parenthesised group is the first `name(` in the statement, and it named
-        // the method `Bean`. The annotations in front of a declaration name nothing.
-        if self.lang.tag == "JAVA" {
+        // Java/Dart: `@Bean(name = "x") public Object make() {`, `@pragma(...) external T f()`.
+        // The annotation's own parenthesised group is the first `name(` in the statement,
+        // and it named the method `Bean`/`pragma`. Annotations before a declaration name nothing.
+        if matches!(self.lang.tag, "JAVA" | "DART") {
             mod_skip += self.skip_java_annotations(&toks[mod_skip..]);
         }
         let toks = &toks[mod_skip..];
@@ -8659,5 +8724,28 @@ end
         let check = ex_facts.symbols.iter().find(|s| s.name == "check").expect("check");
         assert_eq!(check.end_line, 10, "check frame leaked past end: {:?}", check);
         assert!(ex_facts.symbols.iter().any(|s| s.name == "next_fn" && s.line == 11));
+    }
+
+    #[test]
+    fn dart_metadata_annotations_end_at_newline_and_preserve_decl_lines() {
+        let dart_src = b"class Platform {\n  @pragma(\"vm:platform-const\")\n  @pragma(\"vm:shared\")\n  static final operatingSystem = _Platform.operatingSystem;\n\n  @Deprecated(\n    'Use newName instead.',\n  )\n  final int oldName;\n}\n@patch\nextension Ext on Object {\n  int get v => 1;\n}\n";
+        let dart_lang = crate::langs::by_content("dart", dart_src).unwrap();
+        let facts = parse(dart_src, dart_lang);
+        let top = facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
+        assert!(
+            top.events.contains("[\"a\",4,[\"operatingSystem\"]"),
+            "operatingSystem should stamp on line 4, not line 2: {}",
+            top.events
+        );
+        assert!(
+            top.events.contains("[\"x\",9,"),
+            "oldName should stamp on line 9, not line 6: {}",
+            top.events
+        );
+        assert!(
+            facts.symbols.iter().any(|s| s.name == "Ext" && s.line == 12),
+            "extension Ext should be recognized past @patch: {:?}",
+            facts.symbols.iter().map(|s| (&s.name, s.line)).collect::<Vec<_>>()
+        );
     }
 }
