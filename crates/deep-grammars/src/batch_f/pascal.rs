@@ -48,6 +48,14 @@ rust_graph_deep::grammar! { PASCAL {
         DOT = ".",
         DOTDOT = "..",
         ASSIGN = ":=",
+        PLUS_ASSIGN = "+=",
+        MINUS_ASSIGN = "-=",
+        STAR_ASSIGN = "*=",
+        SLASH_ASSIGN = "/=",
+        POW = "**",
+        SHL_OP = "<<",
+        SHR_OP = ">>",
+        SYM_DIFF = "><",
         EQ = "=",
         NE = "<>",
         LE = "<=",
@@ -66,12 +74,14 @@ rust_graph_deep::grammar! { PASCAL {
         BAD_STRING = "bad_string" bad,
 
         KW_PROGRAM = "program",
+        KW_LIBRARY = "library",
         KW_UNIT = "unit",
         KW_INTERFACE = "interface",
         KW_IMPLEMENTATION = "implementation",
         KW_INITIALIZATION = "initialization",
         KW_FINALIZATION = "finalization",
         KW_USES = "uses",
+        KW_EXPORTS = "exports",
         KW_CONST = "const",
         KW_RESOURCESTRING = "resourcestring",
         KW_TYPE = "type",
@@ -81,6 +91,7 @@ rust_graph_deep::grammar! { PASCAL {
         KW_IF = "if",
         KW_THEN = "then",
         KW_ELSE = "else",
+        KW_OTHERWISE = "otherwise",
         KW_WHILE = "while",
         KW_DO = "do",
         KW_FOR = "for",
@@ -91,6 +102,7 @@ rust_graph_deep::grammar! { PASCAL {
         KW_CASE = "case",
         KW_OF = "of",
         KW_SET = "set",
+        KW_FILE = "file",
         KW_WITH = "with",
         KW_RECORD = "record",
         KW_ARRAY = "array",
@@ -98,6 +110,7 @@ rust_graph_deep::grammar! { PASCAL {
         KW_FUNCTION = "function",
         KW_FORWARD = "forward",
         KW_OUT = "out",
+        KW_CONSTREF = "constref",
         KW_IN = "in",
         KW_NIL = "nil",
         KW_AND = "and",
@@ -110,6 +123,11 @@ rust_graph_deep::grammar! { PASCAL {
         KW_TRUE = "true",
         KW_FALSE = "false",
         KW_CLASS = "class",
+        KW_OBJCCLASS = "objcclass",
+        KW_OBJCPROTOCOL = "objcprotocol",
+        KW_OBJCCATEGORY = "objccategory",
+        KW_OBJECT = "object",
+        KW_DISPINTERFACE = "dispinterface",
         KW_PROPERTY = "property",
         KW_PRIVATE = "private",
         KW_PROTECTED = "protected",
@@ -131,6 +149,7 @@ rust_graph_deep::grammar! { PASCAL {
         KW_XOR = "xor",
         KW_THREADVAR = "threadvar",
         KW_PACKED = "packed",
+        KW_BITPACKED = "bitpacked",
         KW_ABSOLUTE = "absolute",
         KW_LABEL = "label",
         KW_GOTO = "goto",
@@ -146,7 +165,7 @@ rust_graph_deep::grammar! { PASCAL {
         ASM_END = "asm_end",
     }
 
-    file: _item*,
+    file: (_item | ";")*,
 
     _item: _declaration | block | unit_end | ".",
 
@@ -158,117 +177,175 @@ rust_graph_deep::grammar! { PASCAL {
         | section_marker
         | init_section
         | uses_clause
+        | exports_clause
         | const_section
         | type_section
         | var_section
         | label_section
+        | property_declaration
+        | public_directive
         | routine_declaration,
 
-    program_header: "program" _name [program_parameters] ";",
+    program_header: ("program" | "library") dotted_name [program_parameters] ";",
     program_parameters: "(" identifier_list ")",
-    unit_header: "unit" dotted_name ";",
+    unit_header: "unit" dotted_name [hint_directive*] ";",
     section_marker: ("interface" | "implementation"),
     init_section: ("initialization" | "finalization") _statements,
-    uses_clause: "uses" dotted_name ["in" STRING] ("," dotted_name ["in" STRING])* ";",
+    uses_clause: "uses" uses_item ([","] uses_item)* ";",
+    uses_item: dotted_name ["in" STRING],
+    exports_clause: "exports" export_item ("," export_item)* ";",
+    export_item: _name [parameters] (_name STRING | _name NUMBER | _name)*,
     label_section: "label" label_name ("," label_name)* ";",
     label_name: _name | NUMBER,
-    dotted_name: _name ("." _name)*,
-    identifier_list: _name ("," _name)*,
+    dotted_name: _field_name ("." _field_name)*,
+    identifier_list: _field_name ("," _field_name)*,
+    hint_directive: (_name | "forward") (STRING | NUMBER | _name)*,
+    bracket_directive: bracket_group [";"],
+    bracket_group: "[" bracket_item ("," bracket_item)* "]",
+    bracket_item: (_name | "public" | "private" | "protected" | "published") [":" _expression],
+    class_directive:
+        bracket_directive
+        | (_name | "forward") (_name | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ";",
 
-    const_section: ("const" | "resourcestring") const_declaration+,
-    const_declaration: identifier_list [":" _type] ["=" _expression] ";",
-    type_section: "type" type_declaration+,
-    type_declaration: ["generic"] _name [generic_parameters] "=" _type ";",
-    generic_parameters: "<" _name ("," _name)* ">",
+    const_section: ("const" | "resourcestring") (&(identifier_list (":" | "=")) const_declaration | post_directive | ";")*,
+    const_declaration: identifier_list [":" _type] ["=" _expression] [hint_directive*] ";",
+    public_directive: "public" (_name | STRING | NUMBER | ",")* ";",
+    post_directive:
+        bracket_directive
+        | (_name | "forward") (_name | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ";",
+    type_section: "type" (&(["generic"] _field_name [generic_parameters] "=") type_declaration | post_directive | ";")*,
+    type_declaration: ["generic"] _field_name [generic_parameters] "=" type_rhs [hint_directive*] ";",
+    type_rhs:
+        &("type" _name [class_parents] "for") type_helper
+        | ["type"] _type,
+    generic_parameters: "<" generic_param ( ("," | ";") generic_param )* ">",
+    generic_param: ["const"] _field_name ("," _field_name)* [":" _type ("," _type)*],
     generic_arguments: "<" _type ("," _type)* ">",
-    var_section: ("var" | "threadvar") variable_declaration+,
-    variable_declaration: identifier_list ":" _type ["=" _expression] ["absolute" _expression] ";",
+    var_section: ("var" | "threadvar") (&(identifier_list ":") variable_declaration | public_directive | var_post_directive | ";")*,
+    class_var_section: ("var" | "threadvar") (&(identifier_list ":") variable_declaration | var_post_directive | ";")*,
+    variable_declaration: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [hint_directive*] ";",
+    var_post_directive:
+        bracket_directive
+        | "=" _expression ";"
+        | (_name | "forward") (_name | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ["=" _expression] ";",
 
     _type:
-        "packed" _type
-        | "record" field_list "end"
+        ("packed" | "bitpacked") _type
+        | record_type
         | class_type
         | interface_type
+        | type_helper
         | array_type
         | enumeration_type
         | "set" "of" _type
+        | "file" ["of" _type]
         | "^" _type
         | procedural_type
-        | "specialize" _type [generic_arguments]
-        | _name [shortstring_index] [generic_arguments],
+        | "specialize" dotted_type
+        | subrange_type
+        | dotted_type,
+    dotted_type: _name [generic_arguments] ("." ["specialize"] _field_name [generic_arguments])* [shortstring_index] [".." _expression],
+    subrange_type:
+        (NUMBER | STRING) [".." _expression]
+        | ("-" | "+") (NUMBER | _name) [("-" | "+") NUMBER] [".." _expression],
     shortstring_index: "[" _expression "]",
+    record_type: "record" (&(_name [class_parents] "for") helper_for field_list "end" | field_list "end"),
+    type_helper: "type" helper_for class_body "end",
+    helper_for: _name [class_parents] "for" _type,
 
-    // Object Pascal class types: a declaration with a member body, a class
-    // reference (class of T) or a forward class. The body is optional so a
-    // forward declaration does not leave a MISSING end behind.
-    class_type: "class" [class_of] [class_parents] [class_body] ["end"],
+    // Object Pascal class/object types: a declaration with a member body, a
+    // class reference (class of T), a class helper, an external class, or a
+    // forward class.
+    class_type: ("class" | "object" | "objcclass" | "objccategory") [class_after],
+    class_after:
+        class_of
+        | &(_name [class_parents] "for") helper_for [class_body] ["end"]
+        | &(_name (STRING | _name STRING)) class_ext [class_parents] [class_body] ["end"]
+        | &(_name (class_parents | "end" | "private" | "protected" | "public" | "published" | "automated" | "strict" | "procedure" | "function" | "constructor" | "destructor" | "class" | "property" | "const" | "type" | "var" | _name)) _name [class_parents] [class_body] ["end"]
+        | class_parents [class_body] ["end"]
+        | class_member+ ["end"]
+        | "end",
+    class_ext: _name (STRING [_name STRING] | _name STRING),
     class_of: "of" _type,
-    interface_type: "interface" [class_parents] [interface_guid] [class_body "end"],
-    interface_guid: "[" STRING "]",
+    interface_type: ("interface" | "dispinterface" | "objcprotocol") [interface_after],
+    interface_after:
+        &(_name (STRING | _name STRING)) class_ext [class_parents] [interface_guid] [class_body] ["end"]
+        | STRING [class_parents] [interface_guid] [class_body] ["end"]
+        | class_parents [interface_guid] [class_body] ["end"]
+        | &(interface_guid) interface_guid [class_body] ["end"]
+        | class_member+ ["end"]
+        | "end",
+    interface_guid: "[" _expression "]",
     class_parents: "(" class_parent ("," class_parent)* ")",
-    class_parent: _name [generic_arguments],
+    class_parent: ["specialize"] dotted_type,
     class_body: class_member*,
     class_member:
         class_visibility
-        | class_operator
         | class_prefixed
-        | routine_declaration
+        | class_method
         | property_declaration
         | const_section
         | type_section
-        | var_section
-        | class_field
+        | class_var_section
+        | &(identifier_list ":") class_field
         | class_directive,
     class_visibility: ["strict"] ("private" | "protected" | "public" | "published" | "automated"),
-    class_operator: "class" ("operator" | "procedure" | "function" | "constructor" | "destructor") operator_name [parameters] [":" _type] ";",
-    class_prefixed: "class" (var_section | const_section | type_section | property_declaration | class_field),
-    class_field: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [";"],
-    property_declaration: "property" _name [":" _type] property_specifier* ";",
-    property_specifier: _name [_expression] | property_parameters,
+    class_prefixed: "class" (class_var_section | const_section | type_section | property_declaration | class_field),
+    class_method:
+        [("class" ["generic"] | "generic" ["class"])] ("procedure" | "function" | "constructor" | "destructor") _routine_name [generic_parameters] [parameters] [":" _type] ["=" _field_name] ";"
+        | ["class"] "operator" [receiver] operator_name [parameters] [_name] [":" _type] ";",
+    class_field: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [hint_directive*] [";"],
+    property_declaration: "property" _field_name [property_parameters] [":" _type] property_specifier* ";",
+    property_specifier: _field_name [_expression] | property_parameters,
     property_parameters: "[" [_parameter %? ";"] "]",
-    // virtual;, override;, overload;, cdecl; and the other method directives.
-    class_directive: _name ";",
 
-    field_list: (record_field | variant_case | record_member)*,
-    record_field: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [";"],
+    field_list: (&(identifier_list ":") record_field | variant_case | record_member)*,
+    record_field: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [hint_directive*] [";"],
     record_member:
         class_visibility
-        | class_operator
         | class_prefixed
-        | routine_declaration
+        | class_method
         | property_declaration
         | const_section
         | type_section
-        | var_section
+        | class_var_section
         | class_directive,
-    variant_case: "case" [_name ":"] _type "of" variant_part* ["else" variant_fields ";"],
+    variant_case: "case" (&(_field_name ":") _field_name ":" _type | _type) "of" variant_part* ["else" variant_fields [";"]],
     variant_fields: "(" field_list ")",
     variant_part: case_label ("," case_label)* ":" variant_fields [";"],
     parameters: "(" [_parameter %? ";"] ")",
-    procedural_type: ["reference" "to"] ("procedure" | "function") [parameters] [":" _type] ["of" _name],
-    _parameter: [("const" | "var" | "out")] identifier_list ":" _type ["=" _expression],
+    procedural_type: ["reference" "to"] ("procedure" | "function") [parameters] [":" _type] (proc_clause)*,
+    proc_clause: "of" ("object" | _name) | "is" _name | _name [STRING],
+    _parameter:
+        ("const" | "var" | "out" | "constref") identifier_list [":" _type ["=" _expression]]
+        | identifier_list ":" _type ["=" _expression],
     routine_declaration:
-        ("procedure" | "function" | "constructor" | "destructor") _routine_name [generic_parameters] [parameters] [":" _type] ";" (routine_directive | _declaration)* [body]
-        | "operator" operator_name [parameters] [":" _type] ";" (routine_directive | _declaration)* [body],
+        [("class" ["generic"] | "generic" ["class"])] ("procedure" | "function" | "constructor" | "destructor") _routine_name [generic_parameters] [parameters] [":" _type] ";" (routine_directive | _declaration)* [body]
+        | ["class"] "operator" [receiver] operator_name [parameters] [_name] [":" _type] ";" (routine_directive | _declaration)* [body],
     /// TChild.Run: the method's class is a node of its own so the method stays
     /// the first identifier the record readers see.
-    _routine_name: &(_name ".") receiver _name | _name,
-    receiver: _name ".",
+    _routine_name: &(_field_name [generic_arguments] ".") receiver _routine_name_tail | _field_name,
+    _routine_name_tail: &(_field_name [generic_arguments] ".") receiver _routine_name_tail | _field_name,
+    receiver: _field_name [generic_arguments] ".",
     operator_name:
-        _name
-        | "+" | "-" | "*" | "/" | "=" | "<" | ">" | "<=" | ">=" | "<>" | ":="
+        _field_name
+        | "+" | "-" | "*" | "/" | "**" | "=" | "<" | ">" | "<=" | ">=" | "<>" | ":="
+        | "<<" | ">>" | "><" | "+=" | "-=" | "*=" | "/="
         | "in" | "not" | "and" | "or" | "xor" | "div" | "mod" | "shl" | "shr",
-    routine_directive: _name (_name | STRING | NUMBER | ",")* ";",
+    routine_directive:
+        bracket_directive
+        | (_name | "forward") (_name | "public" | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ";",
+    directive_arg_group: "(" _expression ")",
 
     body: "begin" _statements "end" ";" | asm_body ";" | "forward" ";",
     asm_body: "asm" ASM_TEXT* "asm_end",
     unit_end: "end" ".",
 
     block: "begin" _statements "end",
-    /// Every statement ends with `;`, including the last before `end`: the
-    /// separator is that uniform, and a repetition that may stop on a token it
-    /// has already committed to would report the trailing one as an error.
-    _statements: (_statement ";")*,
+    /// Semicolon is a statement separator in Pascal: optional before a closing
+    /// keyword (`end`, `else`, `until`, `except`, `finally`, `otherwise`), and
+    /// empty `;` statements are legal.
+    _statements: (_statement [";"] | ";")*,
     _statement:
         block
         | if_statement
@@ -279,57 +356,57 @@ rust_graph_deep::grammar! { PASCAL {
         | with_statement
         | try_statement
         | raise_statement
-        | inherited_statement
         | asm_statement
         | goto_statement
         | labeled_statement
         | expression_statement,
 
-    if_statement: "if" _expression "then" _statement ["else" _statement],
-    while_statement: "while" _expression "do" _statement,
+    if_statement: "if" _expression "then" [_statement] ["else" [_statement]],
+    while_statement: "while" _expression "do" [_statement],
     for_statement:
-        "for" _name ":=" _expression ("to" | "downto") _expression "do" _statement
-        | "for" _name "in" _expression "do" _statement,
+        "for" _field_name ":=" _expression ("to" | "downto") _expression "do" [_statement]
+        | "for" _field_name "in" _expression "do" [_statement],
     repeat_statement: "repeat" _statements "until" _expression,
-    case_statement: "case" _expression "of" case_branch* ["else" _statements] "end",
-    case_branch: case_label ("," case_label)* ":" _statement [";"],
+    case_statement: "case" _expression "of" case_branch* [("else" | "otherwise") _statements] "end",
+    case_branch: case_label ("," case_label)* ":" [_statement] [";"],
     case_label: _expression [".." _expression],
-    with_statement: "with" _expression ("," _expression)* "do" _statement,
+    with_statement: "with" _expression ("," _expression)* "do" [_statement],
     try_statement: "try" _statements try_tail,
     try_tail:
         "finally" _statements "end"
         | "except" except_handlers "end",
-    except_handlers: (exception_handler | _statement ";")* ["else" _statements],
-    exception_handler: "on" _name [":" _type] "do" [_statement] [";"],
-    raise_statement: "raise" [_expression],
-    inherited_statement: "inherited" [_expression],
+    except_handlers: (exception_handler | _statement [";"] | ";")* ["else" _statements],
+    exception_handler: "on" [_field_name ":"] _type "do" [_statement] [";"],
+    raise_statement: "raise" [_expression] [_name _expression ("," _expression)*],
     asm_statement: "asm" ASM_TEXT* "asm_end",
     goto_statement: "goto" _expression,
-    labeled_statement: (NUMBER | _name) ":" _statement,
+    labeled_statement: (NUMBER | _name) ":" [_statement],
     expression_statement: _expression,
 
     _expression: precedence _primary {
-        right ":=" => assignment,
+        right ":=" | "+=" | "-=" | "*=" | "/=" => assignment,
         left "=" | "<>" | "<" | ">" | "<=" | ">=" | "in" | "is" | "as" => comparison,
         left "or" => logical,
         left "and" | "xor" => logical,
-        left "+" | "-" => additive,
-        left "*" | "/" | "div" | "mod" | "shl" | "shr" => multiplicative,
+        left "+" | "-" | "><" => additive,
+        left "*" | "/" | "**" | "div" | "mod" | "shl" | "shr" | "<<" | ">>" => multiplicative,
         prefix "not" | "-" | "+" | "@" => unary,
         postfix index_expression => index,
         postfix call_arguments => call,
-        postfix "." _name => member,
+        postfix "." (&("specialize" _field_name) "specialize" _field_name [generic_arguments] | _field_name) => member,
         postfix "^" => dereference,
     },
 
-    _argument: &(_name ":") _name ":" _expression | _expression,
+    _argument: &(_field_name ":") _field_name ":" _expression | _expression,
     array_type: "array" [array_indices] "of" (_type | "const"),
     array_indices: "[" _expression (".." _expression)? ("," _expression (".." _expression)?)* "]",
-    enumeration_type: "(" _name ["=" _expression] ("," _name ["=" _expression])* ")",
+    enumeration_type: "(" _field_name [("=" | ":=") _expression] ("," _field_name [("=" | ":=") _expression])* ")",
     index_expression: "[" _expression ("," _expression)* "]",
     call_arguments: "(" [_argument %? ","] ")",
     _primary:
-        _name
+        "specialize" dotted_type
+        | "inherited" [_expression]
+        | _name
         | NUMBER
         | STRING
         | "nil"
@@ -338,9 +415,13 @@ rust_graph_deep::grammar! { PASCAL {
         | set_constructor
         | parenthesized_expression,
     _name: IDENT,
+    _field_name:
+        IDENT | "out" | "is" | "on" | "reference" | "strict" | "forward"
+        | "constref" | "otherwise" | "generic" | "specialize" | "absolute"
+        | "object" | "file" | "operator",
     set_constructor: "[" [set_element %? ","] "]",
     set_element: _expression [".." _expression],
-    parenthesized_expression: "(" [paren_item (paren_separator paren_item)* [paren_separator]] ")",
+    parenthesized_expression: "(" (paren_item [paren_separator])* ")",
     paren_separator: "," | ";",
     paren_item: _argument,
 } }
@@ -371,23 +452,8 @@ pub fn lex_pascal(c: &mut Cursor) -> Kind {
             lex::line_comment(c);
             COMMENT
         }
-        b'\'' => {
-            c.bump();
-            loop {
-                if c.at_end() || c.peek() == b'\n' {
-                    return BAD_STRING;
-                }
-                if c.peek() == b'\'' {
-                    c.bump();
-                    if c.peek() == b'\'' {
-                        c.bump();
-                        continue;
-                    }
-                    return STRING;
-                }
-                c.bump_char();
-            }
-        }
+        b'\'' => lex_pascal_string(c),
+        b'#' if c.peek_at(1).is_ascii_digit() || c.peek_at(1) == b'$' => lex_pascal_string(c),
         b'0'..=b'9' => {
             c.eat_while(|byte| byte.is_ascii_digit());
             if c.peek() == b'.' && c.peek_at(1) != b'.' {
@@ -413,10 +479,21 @@ pub fn lex_pascal(c: &mut Cursor) -> Kind {
             c.eat_while(|byte| byte.is_ascii_hexdigit());
             NUMBER
         }
-        b'&' => {
+        b'%' if matches!(c.peek_at(1), b'0' | b'1') => {
             c.bump();
-            c.eat_while(|byte| byte.is_ascii_digit());
+            c.eat_while(|byte| matches!(byte, b'0' | b'1' | b'_'));
             NUMBER
+        }
+        b'&' => {
+            if c.peek_at(1).is_ascii_alphabetic() || c.peek_at(1) == b'_' {
+                c.bump();
+                c.eat_while(lex::is_word_byte);
+                IDENT
+            } else {
+                c.bump();
+                c.eat_while(|byte| byte.is_ascii_digit());
+                NUMBER
+            }
         }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
             let start = c.rest();
@@ -436,16 +513,62 @@ pub fn lex_pascal(c: &mut Cursor) -> Kind {
         b'=' => { c.bump(); EQ }
         b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
         b'<' if c.peek_at(1) == b'>' => { c.bump_n(2); NE }
+        b'<' if c.peek_at(1) == b'<' => { c.bump_n(2); SHL_OP }
         b'<' => { c.bump(); LT }
         b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
+        b'>' if c.peek_at(1) == b'>' => { c.bump_n(2); SHR_OP }
+        b'>' if c.peek_at(1) == b'<' => { c.bump_n(2); SYM_DIFF }
         b'>' => { c.bump(); GT }
+        b'+' if c.peek_at(1) == b'=' => { c.bump_n(2); PLUS_ASSIGN }
         b'+' => { c.bump(); PLUS }
+        b'-' if c.peek_at(1) == b'=' => { c.bump_n(2); MINUS_ASSIGN }
         b'-' => { c.bump(); MINUS }
+        b'*' if c.peek_at(1) == b'=' => { c.bump_n(2); STAR_ASSIGN }
+        b'*' if c.peek_at(1) == b'*' => { c.bump_n(2); POW }
         b'*' => { c.bump(); STAR }
+        b'/' if c.peek_at(1) == b'=' => { c.bump_n(2); SLASH_ASSIGN }
         b'/' => { c.bump(); SLASH }
         b'@' => { c.bump(); AT }
         b'^' => { c.bump(); CARET }
         _ => UNKNOWN,
+    }
+}
+
+/// Lexes a Pascal string or character-code literal, including adjacent pieces
+/// such as `'line1'#13#10'line2'` or `#$003F#$003F`.
+fn lex_pascal_string(c: &mut Cursor) -> Kind {
+    loop {
+        match c.peek() {
+            b'\'' => {
+                c.bump();
+                loop {
+                    if c.at_end() || c.peek() == b'\n' {
+                        return BAD_STRING;
+                    }
+                    if c.peek() == b'\'' {
+                        c.bump();
+                        if c.peek() == b'\'' {
+                            c.bump();
+                            continue;
+                        }
+                        break;
+                    }
+                    c.bump_char();
+                }
+            }
+            b'#' if c.peek_at(1) == b'$' => {
+                c.bump_n(2);
+                c.eat_while(|byte| byte.is_ascii_hexdigit());
+            }
+            b'#' if c.peek_at(1).is_ascii_digit() => {
+                c.bump();
+                c.eat_while(|byte| byte.is_ascii_digit());
+            }
+            b'^' if c.peek_at(1).is_ascii_alphabetic() => {
+                c.bump_n(2);
+            }
+            _ => return STRING,
+        }
     }
 }
 
@@ -541,12 +664,14 @@ fn asm_end_word(c: &mut Cursor) -> bool {
 fn keyword(text: &[u8]) -> Kind {
     match text {
         b"PROGRAM" => KW_PROGRAM,
+        b"LIBRARY" => KW_LIBRARY,
         b"UNIT" => KW_UNIT,
         b"INTERFACE" => KW_INTERFACE,
         b"IMPLEMENTATION" => KW_IMPLEMENTATION,
         b"INITIALIZATION" => KW_INITIALIZATION,
         b"FINALIZATION" => KW_FINALIZATION,
         b"USES" => KW_USES,
+        b"EXPORTS" => KW_EXPORTS,
         b"CONST" => KW_CONST,
         b"RESOURCESTRING" => KW_RESOURCESTRING,
         b"TYPE" => KW_TYPE,
@@ -556,6 +681,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"IF" => KW_IF,
         b"THEN" => KW_THEN,
         b"ELSE" => KW_ELSE,
+        b"OTHERWISE" => KW_OTHERWISE,
         b"WHILE" => KW_WHILE,
         b"DO" => KW_DO,
         b"FOR" => KW_FOR,
@@ -573,7 +699,9 @@ fn keyword(text: &[u8]) -> Kind {
         b"FORWARD" => KW_FORWARD,
         b"IN" => KW_IN,
         b"OUT" => KW_OUT,
+        b"CONSTREF" => KW_CONSTREF,
         b"SET" => KW_SET,
+        b"FILE" => KW_FILE,
         b"NIL" => KW_NIL,
         b"AND" => KW_AND,
         b"OR" => KW_OR,
@@ -585,6 +713,11 @@ fn keyword(text: &[u8]) -> Kind {
         b"TRUE" => KW_TRUE,
         b"FALSE" => KW_FALSE,
         b"CLASS" => KW_CLASS,
+        b"OBJCCLASS" => KW_OBJCCLASS,
+        b"OBJCPROTOCOL" => KW_OBJCPROTOCOL,
+        b"OBJCCATEGORY" => KW_OBJCCATEGORY,
+        b"OBJECT" => KW_OBJECT,
+        b"DISPINTERFACE" => KW_DISPINTERFACE,
         b"PROPERTY" => KW_PROPERTY,
         b"PRIVATE" => KW_PRIVATE,
         b"PROTECTED" => KW_PROTECTED,
@@ -606,6 +739,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"XOR" => KW_XOR,
         b"THREADVAR" => KW_THREADVAR,
         b"PACKED" => KW_PACKED,
+        b"BITPACKED" => KW_BITPACKED,
         b"ABSOLUTE" => KW_ABSOLUTE,
         b"LABEL" => KW_LABEL,
         b"GOTO" => KW_GOTO,
@@ -775,6 +909,47 @@ begin
   S := [];
   if O is TRec then O := O as TRec;
   for I in S do WriteLn(I);
+end."#;
+        let result = harness::parse(&PASCAL, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
+    }
+
+    /// Free Pascal extensions common in FPC RTL and Lazarus: object types,
+    /// class/type helpers, external classes, generics/specialize, class
+    /// operators, constref/untyped parameters, indexed properties, escaped
+    /// `&keyword` identifiers, `#`/`#$` string chains, binary literals,
+    /// compound assignments, and omitted trailing semicolons.
+    #[test]
+    fn fpc_objects_helpers_generics_and_literals_parse() {
+        let src = br#"unit FpcDemo;
+interface
+uses SysUtils;
+const
+  Esc = 'a'#13#10#$003F'b';
+  Mask = %1010_0101;
+type
+  TReg = object
+    &TYPE: LongWord;
+    OUT: Byte;
+    IS: Byte;
+  end;
+  TExt = class external 'java.lang' name 'Object';
+  TStrHelper = type helper for string
+    function Len: Integer;
+  end;
+  generic TBox<const N: Integer; T: TObject> = class
+  public
+    property Items[const Key: string]: T read GetItem write SetItem;
+    class operator = (constref A, B: TBox): Boolean;
+  end;
+procedure Move(const Src; var Dst; Count: Integer); public name '_move';
+implementation
+class operator TBox.= (constref A, B: TBox): Boolean;
+var
+  X: specialize TBox<4, TObject>;
+begin
+  X += 1
+end;
 end."#;
         let result = harness::parse(&PASCAL, src);
         assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
