@@ -611,6 +611,7 @@ impl<'a> Walker<'a> {
             let mut stripped_code = String::new();
             let mut pdelta = 0i32;
             let mut q: u8 = 0;
+            let mut raw_q = false;
             let mut i = 0usize;
             while i < bytes.len() {
                 if in_bc2 {
@@ -623,13 +624,13 @@ impl<'a> Walker<'a> {
                     continue;
                 }
                 if q != 0 {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if !raw_q && bytes[i] == b'\\' && i + 1 < bytes.len() {
                         stripped_code.push(bytes[i] as char);
                         stripped_code.push(bytes[i + 1] as char);
                         i += 2;
                         continue;
                     }
-                    if bytes[i] == q { q = 0; }
+                    if bytes[i] == q { q = 0; raw_q = false; }
                     let ch = raw_line[i..].chars().next().unwrap_or(' ');
                     stripped_code.push(ch);
                     i += ch.len_utf8();
@@ -645,6 +646,7 @@ impl<'a> Walker<'a> {
                 }
                 let b = bytes[i];
                 if b == b'\'' || b == b'"' {
+                    raw_q = i > 0 && bytes[i - 1] == b'r' && (i < 2 || !is_id_cont(bytes[i - 2]));
                     q = b;
                 } else if b == b'(' || b == b'[' || b == b'{' {
                     pdelta += 1;
@@ -661,8 +663,15 @@ impl<'a> Walker<'a> {
             }
             per_line_code[ln] = code.to_string();
             per_line_pdelta[ln] = pdelta;
-
-            // Tokenize code line into event value atoms
+        }
+        // Tokenize comment-stripped lines in a second pass so multi-line calls
+        // read comment-stripped text (preventing apostrophes in comments from
+        // opening strings) and leading `.method(` chains inherit their receiver.
+        for ln in 1..=n_lines {
+            let code = per_line_code[ln].as_str();
+            if code.is_empty() {
+                continue;
+            }
             let cb = code.as_bytes();
             let mut toks: Vec<String> = Vec::new();
             let mut j = 0usize;
@@ -674,15 +683,33 @@ impl<'a> Walker<'a> {
                     toks.push("0".to_string());
                     continue;
                 }
+                if cb[j] == b'r' && j + 1 < cb.len() && matches!(cb[j + 1], b'\'' | b'"')
+                    && (j == 0 || !is_id_cont(cb[j - 1]))
+                {
+                    let qch = cb[j + 1];
+                    j += 2;
+                    while j < cb.len() && cb[j] != qch { j += 1; }
+                    if j < cb.len() { j += 1; }
+                    toks.push("0".to_string());
+                    continue;
+                }
                 if cb[j] == b'\'' || cb[j] == b'"' {
                     let qch = cb[j];
                     j += 1;
+                    let body_start = j;
                     while j < cb.len() && cb[j] != qch {
                         if cb[j] == b'\\' && j + 1 < cb.len() { j += 2; continue; }
                         j += 1;
                     }
+                    let body_end = j;
                     if j < cb.len() { j += 1; }
-                    toks.push("0".to_string());
+                    let before = toks.len();
+                    if body_start < body_end {
+                        dart_extract_string_interps(&code[body_start..body_end], &mut toks);
+                    }
+                    if toks.len() == before {
+                        toks.push("0".to_string());
+                    }
                     continue;
                 }
                 if is_id_start(cb[j]) {
@@ -710,8 +737,13 @@ impl<'a> Walker<'a> {
                         k_out.push_str(",0]");
                         toks.push(k_out);
                     }
-                    // Call token if followed by `(` or `<...>` + `(`
+                    // Call token if followed by `(` or `<...>` + `(` (or `operator [] (`)
                     let mut kc = kf;
+                    if norm == "operator" && kc + 1 < cb.len() && cb[kc] == b'[' && cb[kc + 1] == b']' {
+                        kc += 2;
+                        if kc < cb.len() && cb[kc] == b'=' { kc += 1; }
+                        while kc < cb.len() && (cb[kc] == b' ' || cb[kc] == b'\t') { kc += 1; }
+                    }
                     if kc < cb.len() && cb[kc] == b'<' {
                         let mut d = 1i32;
                         let mut g = kc + 1;
@@ -735,22 +767,22 @@ impl<'a> Walker<'a> {
                         } else {
                             "0".to_string()
                         };
-                        // The argument names, not a placeholder: the comparison
-                        // scopes a lexer call to the calls of a CST merge, so a call
-                        // written with no names inside it loses every name its
-                        // arguments carried.
                         let mut depth = 0i32;
                         let mut close: Option<usize> = None;
                         let mut quote: u8 = 0;
+                        let mut rq = false;
                         let mut g = kc;
                         while g < cb.len() {
                             let b = cb[g];
                             if quote != 0 {
-                                if b == b'\\' { g += 2; continue; }
-                                if b == quote { quote = 0; }
+                                if !rq && b == b'\\' { g += 2; continue; }
+                                if b == quote { quote = 0; rq = false; }
                             } else {
                                 match b {
-                                    b'\'' | b'"' => quote = b,
+                                    b'\'' | b'"' => {
+                                        rq = g > 0 && cb[g - 1] == b'r' && (g < 2 || !is_id_cont(cb[g - 2]));
+                                        quote = b;
+                                    }
                                     b'(' | b'[' | b'{' => depth += 1,
                                     b')' | b']' | b'}' => {
                                         depth -= 1;
@@ -761,24 +793,18 @@ impl<'a> Walker<'a> {
                             }
                             g += 1;
                         }
-                        // A call whose argument list runs past the line (a
-                        // declaration's parameters, a wrapped call) keeps its
-                        // names on the following lines: read them until the
-                        // brackets balance or the statement ends.
                         let mut args_text = match close {
                             Some(end) => code[kc + 1..end].to_string(),
                             None => code[kc + 1..].to_string(),
                         };
                         if close.is_none() {
                             let mut d = depth;
-                            for cur in (idx + 1)..n_lines.min(idx + 41) {
-                                let text = lines[cur];
+                            for cur in (ln + 1)..=n_lines.min(ln + 250) {
+                                let text = per_line_code[cur].as_str();
+                                if text.is_empty() { continue; }
                                 args_text.push(' ');
                                 args_text.push_str(text);
-                                d += dart_paren_delta(text);
-                                // A ';' ends the call only at its own argument
-                                // level: inside a closure body (d >= 2) it ends a
-                                // statement, not the call.
+                                d += per_line_pdelta[cur];
                                 if d <= 0 || (d == 1 && text.trim_end().ends_with(';')) { break; }
                             }
                         }
@@ -869,15 +895,20 @@ impl<'a> Walker<'a> {
                 }
             }
 
-            // Dart multi-line constructor initializer list (`ClassName(...) : field = expr;`):
-            // when a header opens `(` on `ln` with no `=` on `ln`, locate the first top-level
-            // initializer assignment after its closing `)` and `:`.
-            let ctor_init: Option<(String, usize)> = if eq_pos.is_none() && per_line_pdelta[ln] > 0 {
+            // Dart constructor initializer list (`ClassName(...) : field = expr;`) and
+            // setter/method arrow assignment (`void set f(...) async => x = y;`).
+            let has_ctor_follow = per_line_pdelta[ln] > 0
+                || (code.contains('(')
+                    && (code.contains("):")
+                        || code.contains(") :")
+                        || code.contains("=>")
+                        || per_line_code.get(ln + 1).is_some_and(|n| n.starts_with(':') || n.starts_with("=>"))));
+            let ctor_init: Option<(String, usize)> = if eq_pos.is_none() && has_ctor_follow {
                 let mut found: Option<(String, usize)> = None;
                 let mut d = 0i32;
                 let mut saw_open = false;
                 let mut q: u8 = 0;
-                let scan_lim = (ln + 150).min(n_lines);
+                let scan_lim = (ln + 250).min(n_lines);
                 'ctor_scan: for cur in ln..=scan_lim {
                     let sc = per_line_code[cur].as_bytes();
                     let mut i = 0usize;
@@ -896,16 +927,34 @@ impl<'a> Walker<'a> {
                             i += 1;
                             if saw_open && d == 0 {
                                 let mut tail = per_line_code[cur][i..].to_string();
+                                let mut td = dart_paren_delta(&tail);
                                 let mut end_ln = cur;
-                                let tail_lim = (cur + 40).min(n_lines);
+                                let tail_lim = (cur + 120).min(n_lines);
                                 for k in (cur + 1)..=tail_lim {
-                                    if tail.contains(';') || tail.contains('{') { break; }
-                                    tail.push(' ');
-                                    tail.push_str(&per_line_code[k]);
-                                    end_ln = k;
+                                    if td <= 0 && (tail.trim_end().ends_with(';') || tail.trim_end().ends_with('{')) {
+                                        break;
+                                    }
+                                    if !per_line_code[k].is_empty() {
+                                        tail.push(' ');
+                                        tail.push_str(&per_line_code[k]);
+                                        td += per_line_pdelta[k];
+                                        end_ln = k;
+                                    }
                                 }
-                                if let Some(col_i) = tail.find(':') {
-                                    let sub = &tail[col_i + 1..];
+                                // Pick the earliest top-level `:` or `=>` before any `(`.
+                                let mut sub_opt: Option<&str> = None;
+                                let tb = tail.as_bytes();
+                                let mut ti = 0usize;
+                                while ti < tb.len() {
+                                    if matches!(tb[ti], b'(' | b'[' | b'{' | b';') { break; }
+                                    if tb[ti] == b':' { sub_opt = Some(&tail[ti + 1..]); break; }
+                                    if ti + 1 < tb.len() && tb[ti] == b'=' && tb[ti + 1] == b'>' {
+                                        sub_opt = Some(&tail[ti + 2..]);
+                                        break;
+                                    }
+                                    ti += 1;
+                                }
+                                if let Some(sub) = sub_opt {
                                     let sb = sub.as_bytes();
                                     let mut d2 = 0i32;
                                     let mut q2: u8 = 0;
@@ -926,13 +975,13 @@ impl<'a> Walker<'a> {
                                             let prev = if j > 0 { sb[j - 1] } else { 0 };
                                             let next = if j + 1 < sb.len() { sb[j + 1] } else { 0 };
                                             if next != b'=' && next != b'>' && !matches!(prev, b'=' | b'!' | b'<' | b'>') {
-                                                let lhs_p = sub[..j].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~')).trim_end();
+                                                let lhs_p = sub[..j].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~' | '<' | '>')).trim_end();
                                                 let lpb = lhs_p.as_bytes();
                                                 let mut li = lpb.len();
                                                 while li > 0 && (is_id_cont(lpb[li - 1]) || lpb[li - 1] == b'.') { li -= 1; }
                                                 let nm = lhs_p[li..].trim_matches('.');
                                                 if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
-                                                    found = Some((nm.to_string(), end_ln));
+                                                    found = Some((nm.replace("this.", "self."), end_ln));
                                                 }
                                                 break;
                                             }
@@ -972,15 +1021,40 @@ impl<'a> Walker<'a> {
                 }
                 let mut cur = start_ln + 1;
                 let max_cur = extra_end.unwrap_or(start_ln + max_span).max(start_ln + max_span).min(n_lines);
+                let mut last_non_empty = per_line_code[start_ln].as_str();
                 while cur <= max_cur {
-                    let prev_c = per_line_code[cur - 1].as_str();
-                    // A cascade section (`..name(...)`) belongs to the receiver
-                    // above it: keep gathering while the chain continues.
-                    let cascade = per_line_code[cur].starts_with("..");
-                    if pdepth <= 0 && !cascade && (prev_c.ends_with(';') || prev_c.ends_with('}') || (extra_end.is_some() && prev_c.ends_with('{'))) {
+                    let cur_c = per_line_code[cur].as_str();
+                    if cur_c.is_empty() {
+                        cur += 1;
+                        continue;
+                    }
+                    let op_cont = cur_c.starts_with("..")
+                        || cur_c.starts_with('.')
+                        || cur_c.starts_with('?')
+                        || cur_c.starts_with(':')
+                        || cur_c.starts_with("&&")
+                        || cur_c.starts_with("||")
+                        || cur_c.starts_with("=>")
+                        || cur_c.starts_with('-')
+                        || cur_c.starts_with('+')
+                        || last_non_empty.ends_with("&&")
+                        || last_non_empty.ends_with("||")
+                        || last_non_empty.ends_with('<')
+                        || last_non_empty.ends_with('?')
+                        || last_non_empty.ends_with(':')
+                        || last_non_empty.ends_with('=')
+                        || last_non_empty.ends_with("=>")
+                        || last_non_empty.ends_with('+')
+                        || last_non_empty.ends_with('-')
+                        || last_non_empty.ends_with('|')
+                        || last_non_empty.ends_with('^')
+                        || last_non_empty.ends_with('&');
+                    let comma_cont = last_non_empty.ends_with(',') && cur <= start_ln + 80;
+                    let continues = op_cont || comma_cont;
+                    if pdepth <= 0 && !continues && (last_non_empty.ends_with(';') || last_non_empty.ends_with('}') || (extra_end.is_some() && last_non_empty.ends_with('{'))) {
                         break;
                     }
-                    if pdepth <= 0 && !cascade && extra_end.map_or(cur > start_ln + 4, |end_ln| cur > end_ln) {
+                    if pdepth <= 0 && !continues && extra_end.map_or(cur > start_ln + 4, |end_ln| cur > end_ln) {
                         break;
                     }
                     for t in &per_line_tokens[cur] {
@@ -989,6 +1063,7 @@ impl<'a> Walker<'a> {
                         else if seen.insert(t.clone()) { vals.push(t.clone()); }
                     }
                     pdepth += per_line_pdelta[cur];
+                    last_non_empty = cur_c;
                     cur += 1;
                 }
                 vals
@@ -1019,64 +1094,103 @@ impl<'a> Walker<'a> {
             }
             if let Some(ep) = eq_pos {
                 // `a[j] = ...` binds `a`: the index is read, the base is the target.
-                let lhs_part = dart_assignment_base(code[..ep].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~')).trim_end());
+                let lhs_part = dart_assignment_base(code[..ep].trim_end().trim_end_matches(|c: char| matches!(c, '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~' | '<' | '>')).trim_end());
                 let lb = lhs_part.as_bytes();
                 let mut li = lb.len();
                 while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') {
                     li -= 1;
                 }
                 let lhs_nm = lhs_part[li..].trim_matches('.');
+                let mut cand_targets: Vec<Vec<String>> = Vec::new();
                 if !lhs_nm.is_empty() && is_id_start(lhs_nm.as_bytes()[0]) {
-                    let mut cand_targets: Vec<Vec<String>> = vec![vec![lhs_nm.replace("this.", "self.")]];
+                    cand_targets.push(vec![lhs_nm.replace("this.", "self.")]);
                     // a006_dart: lexer treats `$` as a separator in Dart identifiers (e.g. `_$foo` -> `foo`)
                     if let Some((_, after_dollar)) = lhs_nm.rsplit_once('$') {
                         if !after_dollar.is_empty() && is_id_start(after_dollar.as_bytes()[0]) {
                             cand_targets.push(vec![after_dollar.to_string()]);
                         }
                     }
-                    // a006_dart: generic type args with comma in LHS (e.g. `Map<K, V> name = ...` -> `["K", "name"]`)
-                    if let (Some(lt), Some(gt)) = (lhs_part.find('<'), lhs_part.rfind('>')) {
-                        if lt < gt && lhs_part[lt..gt].contains(',') {
-                            let inner_g = &lhs_part[lt + 1..gt];
+                }
+                // a006_dart: generic type args with comma in LHS (`Map<K, V> name = ...` -> `["K", "name"]`,
+                // `typedef Foo<S, T> = ...` -> `["S"]`, or multi-line `Map<K, V>\n name = ...`).
+                let gen_src = if lhs_part.contains('<') && lhs_part.contains('>') {
+                    Some((lhs_part, ln32))
+                } else if ln > 1 && !lhs_nm.is_empty() {
+                    let prev_code = per_line_code[ln - 1].as_str();
+                    if prev_code.ends_with('>') && prev_code.contains('<') && prev_code.contains(',')
+                        && !prev_code.contains('=') && !prev_code.contains(';')
+                    {
+                        Some((prev_code, (ln - 1) as u32))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((gsrc, gln)) = gen_src {
+                    if let (Some(lt), Some(gt)) = (gsrc.find('<'), gsrc.rfind('>')) {
+                        if lt < gt && gsrc[lt..gt].contains(',') {
+                            let inner_g = &gsrc[lt + 1..gt];
                             let mut g_targets: Vec<String> = Vec::new();
                             let parts: Vec<&str> = inner_g.split(',').collect();
                             for p in &parts[..parts.len() - 1] {
                                 let pt = p.trim();
                                 let pb = pt.as_bytes();
                                 let mut wi = pb.len();
-                                while wi > 0 && is_id_cont(pb[wi - 1]) { wi -= 1; }
-                                let w = &pt[wi..];
+                                while wi > 0 && (is_id_cont(pb[wi - 1]) || pb[wi - 1] == b'.') { wi -= 1; }
+                                let w = pt[wi..].trim_matches('.');
                                 if !w.is_empty() && is_id_start(w.as_bytes()[0]) {
                                     g_targets.push(w.to_string());
                                 }
                             }
                             if !g_targets.is_empty() {
-                                g_targets.push(lhs_nm.to_string());
-                                cand_targets.push(g_targets);
-                            }
-                        }
-                    }
-                    for tlist in cand_targets {
-                        let mut ev = format!(r#"["a",{ln32},["#);
-                        for (ti, t) in tlist.iter().enumerate() {
-                            if ti > 0 { ev.push(','); }
-                            push_string(&mut ev, t);
-                        }
-                        ev.push_str("],");
-                        ev.push_str(&val_json);
-                        ev.push_str(",0]");
-                        for &tsi in &target_syms {
-                            let sidx = safe_call_idx[tsi];
-                            if sidx == 0 {
-                                extra_events[tsi].push(ev.clone());
-                            } else {
-                                extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                                if !lhs_nm.is_empty() && is_id_start(lhs_nm.as_bytes()[0]) {
+                                    g_targets.push(lhs_nm.to_string());
+                                }
+                                if gln == ln32 {
+                                    cand_targets.push(g_targets);
+                                } else {
+                                    let mut ev = format!(r#"["a",{gln},["#);
+                                    for (ti, t) in g_targets.iter().enumerate() {
+                                        if ti > 0 { ev.push(','); }
+                                        push_string(&mut ev, t);
+                                    }
+                                    ev.push_str("],");
+                                    ev.push_str(&val_json);
+                                    ev.push_str(",0]");
+                                    for &tsi in &target_syms {
+                                        let sidx = safe_call_idx[tsi];
+                                        if sidx == 0 {
+                                            extra_events[tsi].push(ev.clone());
+                                        } else {
+                                            extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                for tlist in cand_targets {
+                    let mut ev = format!(r#"["a",{ln32},["#);
+                    for (ti, t) in tlist.iter().enumerate() {
+                        if ti > 0 { ev.push(','); }
+                        push_string(&mut ev, t);
+                    }
+                    ev.push_str("],");
+                    ev.push_str(&val_json);
+                    ev.push_str(",0]");
+                    for &tsi in &target_syms {
+                        let sidx = safe_call_idx[tsi];
+                        if sidx == 0 {
+                            extra_events[tsi].push(ev.clone());
+                        } else {
+                            extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                        }
+                    }
+                }
             }
-            if code.starts_with("return ") || code.starts_with("return\t") || code == "return;" {
+            if dart_line_has_return(code) {
                 let ev = format!(r#"["r",{ln32},{val_json}]"#);
                 for &tsi in &target_syms {
                     let sidx = safe_call_idx[tsi];
@@ -1694,14 +1808,91 @@ fn dart_argument_shape(item: &str) -> String {
     let mut at = 0usize;
     while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'$')) { at += 1; }
     if at > 0 && at < bytes.len() && bytes[at] == b':' && (at + 1 >= bytes.len() || bytes[at + 1] != b':') {
-        let mut out = r#"["k","#.to_string();
+        let mut out = r#"["m",[["k","#.to_string();
         push_string(&mut out, &item[..at]);
         out.push(',');
         out.push_str(&dart_value_shape(&item[at + 1..]));
-        out.push(']');
+        out.push_str(r#"],["n","#);
+        push_string(&mut out, &item[..at]);
+        out.push_str("]]]");
         return out;
     }
     dart_value_shape(item)
+}
+
+/// Extract `$ident` and `${expr}` interpolations from a non-raw Dart string body.
+fn dart_extract_string_interps(body: &str, out: &mut Vec<String>) {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' { i += 2; continue; }
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                let st = i + 2;
+                let mut depth = 1i32;
+                let mut q: u8 = 0;
+                let mut j = st;
+                while j < bytes.len() && depth > 0 {
+                    let b = bytes[j];
+                    if q != 0 {
+                        if b == b'\\' { j += 2; continue; }
+                        if b == q { q = 0; }
+                    } else {
+                        match b {
+                            b'\'' | b'"' => q = b,
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                }
+                let en = if depth == 0 { j - 1 } else { j };
+                if st < en {
+                    let shaped = dart_value_shape(&body[st..en]);
+                    if shaped != "0" { out.push(shaped); }
+                }
+                i = j;
+                continue;
+            }
+            if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
+                let st = i + 1;
+                let mut j = st + 1;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') { j += 1; }
+                let mut n = r#"["n","#.to_string();
+                push_string(&mut n, &body[st..j]);
+                n.push(']');
+                out.push(n);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Whether `code` contains a top-level `return` keyword outside strings (including
+/// inline `if (cond) return val;`).
+fn dart_line_has_return(code: &str) -> bool {
+    let b = code.as_bytes();
+    let mut q: u8 = 0;
+    let mut i = 0usize;
+    while i < b.len() {
+        if q != 0 {
+            if b[i] == b'\\' { i += 2; continue; }
+            if b[i] == q { q = 0; }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'\'' || b[i] == b'"' { q = b[i]; i += 1; continue; }
+        if b[i..].starts_with(b"return") {
+            let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'$' | b'.'));
+            let next_ok = i + 6 == b.len() || !(b[i + 6].is_ascii_alphanumeric() || matches!(b[i + 6], b'_' | b'$'));
+            if prev_ok && next_ok { return true; }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The atoms of one expression: names (with 'this.' read as 'self.' and '?.'
@@ -1717,15 +1908,33 @@ fn dart_value_shape(text: &str) -> String {
             atoms.push("0".to_string());
             continue;
         }
+        if b == b'r' && at + 1 < bytes.len() && matches!(bytes[at + 1], b'\'' | b'"')
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b'$')))
+        {
+            let quote = bytes[at + 1];
+            at += 2;
+            while at < bytes.len() && bytes[at] != quote { at += 1; }
+            if at < bytes.len() { at += 1; }
+            atoms.push("0".to_string());
+            continue;
+        }
         if b == b'\'' || b == b'"' {
             let quote = b;
             at += 1;
+            let body_start = at;
             while at < bytes.len() && bytes[at] != quote {
                 if bytes[at] == b'\\' { at += 1; }
                 at += 1;
             }
+            let body_end = at;
             if at < bytes.len() { at += 1; }
-            atoms.push("0".to_string());
+            let before = atoms.len();
+            if body_start < body_end {
+                dart_extract_string_interps(&text[body_start..body_end], &mut atoms);
+            }
+            if atoms.len() == before {
+                atoms.push("0".to_string());
+            }
             continue;
         }
         if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') {
