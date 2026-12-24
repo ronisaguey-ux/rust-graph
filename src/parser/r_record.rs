@@ -163,3 +163,267 @@ fn quoted(text: &str) -> String {
 fn atom(path: &str) -> String {
     format!("[\"n\",{}]", quoted(path))
 }
+
+pub(crate) struct Writer<'s, S: Sink>(pub &'s mut S);
+
+impl<S: Sink> Writer<'_, S> {
+    /// Reads an expression for its events.
+    pub(crate) fn statement(&mut self, expr: &Expr) {
+        match &expr.node {
+            Node::Block(items) => items.iter().for_each(|item| self.statement(item)),
+            Node::If(test, then, other) => self.branch(test, then, other.as_deref(), None),
+            Node::For(name, over, body) => {
+                self.0.event("[\"b\"]");
+                let over = self.merge(over);
+                self.0.event(&format!("[\"a\",{},[{}],{over},0]", expr.line, quoted(name)));
+                self.statement(body);
+                self.0.event("[\"j\"]");
+            }
+            Node::While(test, body) => {
+                if let Some(test) = test {
+                    self.plain(test);
+                }
+                self.0.event("[\"b\"]");
+                self.statement(body);
+                self.0.event("[\"j\"]");
+            }
+            Node::Assign(target, value) => self.assign(target, value, expr.line),
+            _ => self.plain(expr),
+        }
+    }
+
+    fn plain(&mut self, expr: &Expr) {
+        let value = self.merge(expr);
+        self.effect(&value, expr.line);
+    }
+
+    fn effect(&mut self, value: &str, line: u32) {
+        if value != "0" {
+            self.0.event(&format!("[\"x\",{line},{value}]"));
+        }
+    }
+
+    fn merge(&mut self, expr: &Expr) -> String {
+        let mut atoms = Vec::new();
+        self.value(expr, &mut atoms);
+        merged(atoms)
+    }
+
+    /// Reads an expression for its value: what it names, in order. What it does
+    /// on the way there is written first.
+    fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        match &expr.node {
+            Node::Constant | Node::Text(_) => {}
+            Node::Name(name) => atoms.push(atom(name)),
+            Node::Merge(items) => items.iter().for_each(|item| self.value(item, atoms)),
+            Node::Member(base, ..) => match expr.path() {
+                Some(path) => atoms.push(atom(&path)),
+                None => self.value(base, atoms),
+            },
+            // A subscript picks an element and is not the value read; the calls
+            // in it still run.
+            Node::Index(base, args) => {
+                self.value(base, atoms);
+                self.subscripts(args, atoms);
+            }
+            Node::Call(callee, args) => self.called(callee, None, args, atoms),
+            Node::Pipe(left, right) => {
+                let input = self.merge(left);
+                match &right.node {
+                    Node::Call(callee, args) => self.called(callee, Some(input), args, atoms),
+                    _ if right.path().is_some() => self.called(right, Some(input), &[], atoms),
+                    _ => {
+                        atoms.extend((input != "0").then_some(input));
+                        self.value(right, atoms);
+                    }
+                }
+            }
+            Node::Assign(target, value) => {
+                self.assign(target, value, expr.line);
+                atoms.extend(target.named().map(|path| atom(&path)));
+            }
+            // A body in braces is a function of its own; one expression belongs
+            // to the function around it.
+            Node::Function(function) => match function.body.node {
+                Node::Block(_) => self.function(format!("<anonymous>@{}", expr.line), function, expr.line),
+                _ => {
+                    function.params.iter().filter_map(|param| param.value.as_ref()).for_each(|value| self.value(value, atoms));
+                    self.value(&function.body, atoms);
+                }
+            },
+            Node::If(test, then, other) => self.branch(test, then, other.as_deref(), Some(atoms)),
+            Node::For(..) | Node::While(..) => self.statement(expr),
+            Node::Block(items) => {
+                if let Some((last, before)) = items.split_last() {
+                    before.iter().for_each(|item| self.statement(item));
+                    self.value(last, atoms);
+                }
+            }
+        }
+    }
+
+    /// `if`: the values of the arms go to `atoms`, or are events of their arm.
+    fn branch(&mut self, test: &Expr, then: &Expr, other: Option<&Expr>, mut atoms: Option<&mut Vec<String>>) {
+        self.plain(test);
+        self.0.event("[\"b\"]");
+        self.arm(then, atoms.as_deref_mut());
+        let mut rest = other;
+        while let Some(arm) = rest {
+            self.0.event("[\"e\"]");
+            rest = match &arm.node {
+                Node::If(test, then, other) => {
+                    self.plain(test);
+                    self.arm(then, atoms.as_deref_mut());
+                    other.as_deref()
+                }
+                _ => {
+                    self.0.event("[\"f\"]");
+                    self.arm(arm, atoms.as_deref_mut());
+                    None
+                }
+            };
+        }
+        self.0.event("[\"j\"]");
+    }
+
+    fn arm(&mut self, arm: &Expr, atoms: Option<&mut Vec<String>>) {
+        match atoms {
+            Some(atoms) => self.value(arm, atoms),
+            None => self.statement(arm),
+        }
+    }
+
+    fn subscripts(&mut self, args: &[Arg], atoms: &mut Vec<String>) {
+        let mut inner = Vec::new();
+        args.iter().filter_map(|arg| arg.value.as_ref()).for_each(|value| self.value(value, &mut inner));
+        atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
+    }
+
+    fn function(&mut self, name: String, function: &Function, line: u32) {
+        let params = function.params.iter().filter_map(|param| param.name.clone()).collect();
+        self.0.open(name, params, line);
+        for param in &function.params {
+            // A default is what the parameter holds when nothing is passed.
+            if let (Some(name), Some(default)) = (&param.name, &param.value) {
+                let value = self.merge(default);
+                if value != "0" {
+                    self.0.event(&format!("[\"a\",{},[{}],{value},1]", default.line, quoted(name)));
+                }
+            }
+        }
+        self.statement(&function.body);
+        self.0.close(function.end);
+    }
+
+    fn called(&mut self, callee: &Expr, input: Option<String>, args: &[Arg], atoms: &mut Vec<String>) {
+        let name = callee.named();
+        match name.as_deref() {
+            Some("return") => {
+                let value = args.first().and_then(|arg| arg.value.as_ref()).map(|value| self.merge(value));
+                let value = value.or(input).unwrap_or_else(|| "0".to_string());
+                return self.0.event(&format!("[\"r\",{},{value}]", callee.line));
+            }
+            Some(word @ ("library" | "require" | "source")) if self.attached(word, args, callee.line) => return,
+            _ => {}
+        }
+        let (path, receiver, line) = match (&callee.node, name) {
+            (Node::Member(base, _, line), Some(path)) => (path, base.path().map_or("0".to_string(), |base| atom(&base)), *line),
+            (Node::Member(base, field, line), None) => (format!(".{field}"), self.merge(base), *line),
+            (_, Some(path)) => (path, "0".to_string(), callee.line),
+            // `f(x)(y)`: what is called has no name.
+            _ => {
+                atoms.extend(input.filter(|input| input != "0"));
+                self.value(callee, atoms);
+                return args.iter().filter_map(|arg| arg.value.as_ref()).for_each(|value| self.value(value, atoms));
+            }
+        };
+        let index = self.0.call(path, line);
+        let args = self.arguments(args, input);
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", args.join(",")));
+    }
+
+    /// The arguments of a call. A piped value is the first one, or stands where
+    /// its placeholder does: `.` for `%>%`, `_` for `|>`.
+    fn arguments(&mut self, args: &[Arg], mut input: Option<String>) -> Vec<String> {
+        let mut out = Vec::with_capacity(args.len() + 1);
+        for arg in args {
+            let placeholder = matches!(&arg.value, Some(Expr { node: Node::Name(name), .. }) if name == "." || name == "_");
+            let value = match (&arg.value, input.take_if(|_| placeholder)) {
+                (_, Some(input)) => input,
+                (Some(value), None) => self.merge(value),
+                (None, None) => "0".to_string(),
+            };
+            out.push(match &arg.name {
+                Some(name) => format!("[\"k\",{},{value}]", quoted(name)),
+                None => value,
+            });
+        }
+        if let Some(input) = input {
+            out.insert(0, input);
+        }
+        out
+    }
+
+    /// `library(dplyr)`, `require("dplyr")`, `source("util.R")`: false when the
+    /// name is computed.
+    fn attached(&mut self, word: &str, args: &[Arg], line: u32) -> bool {
+        if args.iter().any(|arg| arg.name.as_deref() == Some("character.only")) {
+            return false;
+        }
+        let first = args.first().filter(|arg| matches!(arg.name.as_deref(), None | Some("package" | "file")));
+        let module = match first.and_then(|arg| arg.value.as_ref()).map(|value| &value.node) {
+            Some(Node::Text(module)) => module.clone(),
+            Some(Node::Name(module)) if word != "source" => module.clone(),
+            _ => return false,
+        };
+        let alias = module.clone();
+        self.0.facts().imports.push(Import { line, module, alias, kind: IMPORT_STAR, ..Import::default() });
+        true
+    }
+
+    fn assign(&mut self, target: &Expr, value: &Expr, line: u32) {
+        if let (Node::Function(function), Some(path)) = (&value.node, target.named()) {
+            let name = match &target.node {
+                Node::Member(_, field, _) => field.clone(),
+                _ => path,
+            };
+            return self.function(name, function, target.line);
+        }
+        let class = value.class();
+        let mut value = self.merge(value);
+        let mut calls = Vec::new();
+        let mut weak = 0;
+        let mut at = target;
+        // `names(x)[2] <- "b"` stores into `x`, by way of `names<-`.
+        let path = loop {
+            if let Some(path) = at.named() {
+                break path;
+            }
+            match &at.node {
+                Node::Index(base, args) => {
+                    self.subscripts(args, &mut calls);
+                    at = base;
+                }
+                Node::Member(base, ..) => at = base,
+                Node::Call(callee, args) => {
+                    let first = args.first().and_then(|arg| arg.value.as_ref());
+                    let (Some(name), Some(first)) = (callee.named(), first) else { return self.effect(&value, line) };
+                    let index = self.0.call(format!("{name}<-"), callee.line);
+                    let mut passed = vec![first.path().map_or("0".to_string(), |path| atom(&path))];
+                    passed.append(&mut self.arguments(&args[1..], None));
+                    passed.push(value);
+                    value = format!("[\"c\",{index},0,[{}]]", passed.join(","));
+                    at = first;
+                }
+                _ => return self.effect(&value, line),
+            }
+            weak = 1;
+        };
+        let calls = merged(calls);
+        self.effect(&calls, line);
+        self.0.event(&format!("[\"a\",{line},[{}],{value},{weak}]", quoted(&path)));
+        if let Some(class) = class.filter(|_| weak == 0) {
+            self.0.facts().vars.push((path, class));
+        }
+    }
+}
