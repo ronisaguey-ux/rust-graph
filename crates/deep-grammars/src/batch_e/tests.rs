@@ -277,6 +277,21 @@ fn ocaml_reads_type_parameters_manifests_and_constructor_forms() {
 }
 
 #[test]
+fn ocaml_reads_signatures_functors_and_module_constraints() {
+    let src = "open! Stdlib\n\
+               module Make (Ord : OrderedType) : S with type elt = Ord.t = struct type elt = Ord.t end\n\
+               module E : sig\n  type t\n  exception Closed\n  module Infix : sig val ( >>= ) : t -> t end\n\
+               include module type of struct include Lwt end\nend = struct type t = int end\n\
+               module M = Map.Make (struct type t = int let compare = compare end)\n\
+               module rec A : sig type t end = struct type t = int end and B : S = B0\n\
+               module F = functor (X : S) () -> struct include X end\n\
+               include S with type t := t and module N = P\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in module items");
+}
+
+#[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
     assert_eq!(
         significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),

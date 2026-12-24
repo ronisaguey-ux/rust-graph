@@ -202,20 +202,39 @@ rust_graph_deep::grammar! { OCAML {
 
     // ---- structure ----
 
-    open_statement: "open" module_path,
-    include_statement: "include" (module_path | signature),
+    open_statement: "open" ["!"] module_expression,
+    include_statement: "include" module_expression,
     module_path: UIDENT ("." UIDENT)*,
 
     // `=` is optional so an interface's `module X : S` reads as the same item.
-    module_definition: "module" ["rec"] UIDENT [":" _type] ["=" module_expression],
-    module_expression: structure | module_path,
+    module_definition: "module" ["rec"] _module_binding ("and" _module_binding)*,
+    _module_binding: (UIDENT | "_") module_parameter* [":" module_expression] ["=" module_expression],
+    // `(X : S)`, or `()` for a generative functor.
+    module_parameter: "(" [(UIDENT | "_") ":" module_expression] ")",
+    // Module expressions and module types share one form: the reader needs
+    // only the names, and `S with type t = u` and `F (X)` read alike in both.
+    module_expression: _module_atom module_argument* [module_constraints],
+    _module_atom:
+        structure
+        | signature
+        | module_path
+        | module_type_of
+        | functor_expression
+        | module_argument
+        | EXTENSION,
+    // `F (X)`, `F (struct ... end)`, `(val m : S)`, `(X : S)`, `F ()`.
+    module_argument: "(" [("val" _expression | module_expression) [(":" | ":>") module_expression]] ")",
+    module_type_of: "module" "type" "of" module_expression,
+    functor_expression: "functor" module_parameter+ "->" module_expression,
+    module_constraints: "with" module_constraint ("and" module_constraint)*,
+    module_constraint:
+        "type" [_type_params] (IDENT | type_path) ("=" | ":=") _type_body
+        | "module" module_path ("=" | ":=") module_expression,
     structure: "struct" _structure_item* "end",
-    module_type_definition: "module" "type" UIDENT "=" signature,
-    signature: "sig" _signature_item* "end",
-    _signature_item: val_specification | type_definition | module_specification,
+    module_type_definition: "module" "type" UIDENT ["=" module_expression],
+    signature: "sig" _structure_item* "end",
     val_specification: "val" _value_name ":" _type,
     _value_name: IDENT | operator_name,
-    module_specification: "module" UIDENT ":" _type,
 
     type_definition: "type" ["nonrec"] type_declarator ("and" type_declarator)*,
     // `type t = M.t = A | B`, `type t = ..`, `type M.t += A`, `type t = private int`.
