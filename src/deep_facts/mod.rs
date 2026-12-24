@@ -46,7 +46,7 @@ mod d;
 mod dart;
 mod elixir;
 mod elm;
-mod erlang_walk;
+mod erlang;
 mod fortran;
 mod fsharp;
 mod groovy;
