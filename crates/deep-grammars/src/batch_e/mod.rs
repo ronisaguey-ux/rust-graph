@@ -13,7 +13,6 @@ pub mod crystal_tokens;
 pub mod d;
 pub mod d_scan;
 pub mod d_tokens;
-#[path = "haskell_syntax.rs"]
 pub mod haskell;
 pub mod haskell_scan;
 pub mod haskell_tokens;
