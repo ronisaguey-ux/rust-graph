@@ -13,8 +13,11 @@
 
 pub mod php;
 pub mod ruby;
+pub mod ruby_scan;
 pub mod scala;
 pub mod swift;
+
+use super::batch_e::crystal_scan;
 
 #[cfg(test)]
 mod tests {
