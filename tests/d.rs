@@ -178,8 +178,11 @@ struct Can { int volume(int k) { return k; } }
 void one(Box b) { b.volume(2); }
 void two(Box c) { c.volume(2); }
 void three(Can c) { c.volume(2); }
+void four() { auto b = find(); }
 "##;
     let bound = record(&[("typed.d", body)]);
     holds(&bound, &[r#""caller":"typed.d:one","callee":"typed.d:Box.volume""#]);
-    assert!(!bound.contains(r#""caller":"typed.d:three","callee":"typed.d:Box.volume""#), "{bound}");
+    for name in ["two", "three"] {
+        assert!(!bound.contains(&format!("\"caller\":\"typed.d:{name}\",")), "`c` has two types:\n{bound}");
+    }
 }

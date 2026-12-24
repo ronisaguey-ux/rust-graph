@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
-    /// The type of each name that is declared: none if it is not known, or not
-    /// the same in all of the file.
+    /// The type of each name that is declared with one: none if it is not the
+    /// same in all of the file.
     types: BTreeMap<String, Option<String>>,
 }
 
@@ -34,9 +34,10 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn typed(&mut self, name: &str, class: Option<String>) {
-        let class = class.map(|class| class.rsplit('.').next().unwrap_or_default().to_string());
-        let known = self.types.entry(name.to_string()).or_insert_with(|| class.clone());
-        if *known != class {
+        let Some(class) = class else { return };
+        let class = class.rsplit('.').next().unwrap_or_default();
+        let known = self.types.entry(name.to_string()).or_insert_with(|| Some(class.to_string()));
+        if known.as_deref() != Some(class) {
             *known = None;
         }
     }
