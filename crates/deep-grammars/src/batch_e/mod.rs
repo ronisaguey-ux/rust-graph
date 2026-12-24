@@ -13,6 +13,7 @@ pub mod crystal_tokens;
 pub mod d;
 pub mod haskell;
 pub mod nim;
+pub mod nim_scan;
 pub mod ocaml;
 
 #[cfg(test)]
