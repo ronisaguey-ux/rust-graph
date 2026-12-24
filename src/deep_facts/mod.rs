@@ -41,7 +41,7 @@ mod clojure;
 mod cobol;
 mod cpp;
 mod crystal;
-mod csharp_walk;
+mod csharp;
 mod d;
 mod dart;
 mod elixir;
