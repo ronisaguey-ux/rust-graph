@@ -8,6 +8,7 @@
 //! `pub mod batch_e;` with the other fields' lines.
 
 pub mod crystal;
+pub mod crystal_scan;
 pub mod d;
 pub mod haskell;
 pub mod nim;
