@@ -4,6 +4,12 @@
 
 use crate::langs::{Imports, Interp, Language};
 
+/// Fortran's line rules, one file for both readers: std only, so the build
+/// without the deep reader compiles it too.
+#[allow(dead_code)]
+#[path = "../crates/deep-grammars/src/batch_f/fortran_lines.rs"]
+mod fortran_lines;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Ident,
@@ -342,14 +348,6 @@ impl<'a> Lexer<'a> {
                 self.skip_to_newline();
                 continue;
             }
-            // Fixed-form Fortran: `*` in column 1 makes the whole line a comment
-            // (the deep grammar's `line_prefix` reads it the same way). Free form
-            // cannot start a statement with `*`, so the rule needs no extension
-            // check. Read as code, `*>  I = 1 or I = 2.` became an assignment.
-            if self.lang.tag == "F90" && byte == b'*' && self.pos == self.line_start {
-                self.skip_to_newline();
-                continue;
-            }
             return;
         }
     }
@@ -367,6 +365,112 @@ impl<'a> Lexer<'a> {
             self.after_value = false;
         }
         Token { kind, start: start as u32, end: self.pos as u32, line, col, interp: None }
+    }
+
+    /// Moves to `end`, counting the lines passed.
+    fn advance_to(&mut self, end: usize) {
+        while self.pos < end {
+            if self.src[self.pos] == b'\n' {
+                self.newline();
+            } else {
+                self.pos += 1;
+            }
+        }
+    }
+
+    /// The next Fortran token. A statement ends at a `Newline`, which is
+    /// written once and only where the next line of code does not continue it.
+    fn fortran_next(&mut self) -> Token {
+        use fortran_lines as lines;
+        let src = self.src;
+        loop {
+            let start = self.pos;
+            if start == self.line_start && start < src.len() {
+                if lines::comment_line(src, start) {
+                    self.skip_to_newline();
+                    continue;
+                }
+                let prefix = lines::continuation(src, start);
+                if prefix > 0 {
+                    self.pos += prefix;
+                    continue;
+                }
+            }
+            let (line, col) = (self.line, (start - self.line_start) as u32);
+            let kind = match self.peek(0) {
+                0 if start >= src.len() => Kind::Eof,
+                b' ' | b'\t' | b'\r' | 0x0c => {
+                    self.pos += 1;
+                    continue;
+                }
+                b'!' => {
+                    self.skip_to_newline();
+                    continue;
+                }
+                b'&' => {
+                    self.advance_to(lines::resumed(src, start).unwrap_or(start + 1));
+                    continue;
+                }
+                b'\n' => {
+                    let ends = !self.at_line_start && lines::joined(src, start).is_none();
+                    self.newline();
+                    if !ends {
+                        continue;
+                    }
+                    return Token { kind: Kind::Newline, start: start as u32, end: self.pos as u32, line, col, interp: None };
+                }
+                b'"' | b'\'' => {
+                    self.advance_to(lines::string_end(src, start).unwrap_or_else(|end| end));
+                    Kind::Str
+                }
+                b'0'..=b'9' => {
+                    self.pos += lines::number_len(src, start);
+                    Kind::Num
+                }
+                b'.' if self.peek(1).is_ascii_digit() => {
+                    self.pos += lines::number_len(src, start);
+                    Kind::Num
+                }
+                b'.' => match lines::dotted(src, start) {
+                    Some((width, word)) => {
+                        self.pos += width;
+                        if !matches!(&word[..], b"TRUE" | b"FALSE") {
+                            Kind::Op
+                        } else {
+                            if self.peek(0) == b'_' {
+                                self.pos += src[self.pos..].iter().take_while(|byte| lines::is_word(**byte)).count();
+                            }
+                            Kind::Num
+                        }
+                    }
+                    None => {
+                        self.pos += 1;
+                        Kind::Op
+                    }
+                },
+                byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                    self.pos += lines::word_len(src, start);
+                    // `Z'FF'`: a constant in another base.
+                    let base = self.pos == start + 1 && matches!(byte.to_ascii_uppercase(), b'B' | b'O' | b'Z' | b'X');
+                    if base && matches!(self.peek(0), b'"' | b'\'') {
+                        self.advance_to(lines::string_end(src, self.pos).unwrap_or_else(|end| end));
+                        Kind::Num
+                    } else {
+                        Kind::Ident
+                    }
+                }
+                byte => {
+                    let pair = matches!(
+                        (byte, self.peek(1)),
+                        (b'=', b'=' | b'>') | (b'/', b'=' | b'/') | (b'<' | b'>', b'=') | (b'*', b'*') | (b':', b':')
+                    );
+                    self.pos += 1 + usize::from(pair);
+                    Kind::Op
+                }
+            };
+            self.at_line_start = false;
+            return Token { kind, start: start as u32, end: self.pos as u32, line, col, interp: None };
+        }
     }
 
     fn read_heredoc_bodies(&mut self) {
@@ -1256,6 +1360,9 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn next(&mut self) -> Token {
+        if self.lang.tag == "F90" {
+            return self.fortran_next();
+        }
         self.skip_trivia();
         let start = self.pos;
         let line = self.line;
