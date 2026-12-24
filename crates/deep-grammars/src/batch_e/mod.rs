@@ -14,6 +14,7 @@ pub mod d;
 pub mod haskell;
 pub mod nim;
 pub mod nim_scan;
+pub mod nim_tokens;
 pub mod ocaml;
 
 #[cfg(test)]
