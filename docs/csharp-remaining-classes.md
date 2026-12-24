@@ -27,9 +27,9 @@ name it, and the two readers join the halves at different places.
   inside an expression.
 - `?`, `!`, `>` and `=>` mean two things each. The lexer tells them apart by what
   follows, so a rule no longer tries the wrong one first.
-- The one-pass reader opened a function named `using`, `lock` or `fixed` for a header
-  with a block, read `#if false` as code, lost the names of enum members and of generic
-  types, and took `@class` for the keyword.
+- The one-pass reader opened a function named `using` or `fixed` for a header with a
+  block, read `#if false` as code, lost the names of enum members and of generic types,
+  and took `@class` for the keyword.
 
 ## Where the next attempt should start
 
