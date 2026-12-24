@@ -575,7 +575,9 @@ impl Emit<'_> {
         if let Some(name) = self.word(0) {
             let colon = self.op_byte(1) == b':'
                 && (NAMED_ARGS_WITH_COLON.contains(&self.lang.tag)
-                    || (self.lang.tag == "CS" && self.csharp_attribute_args()));
+                    || (self.lang.tag == "CS" && self.csharp_attribute_args()))
+                && (self.lang.tag != "EX"
+                    || self.tok(0).zip(self.tok(1)).is_some_and(|(k, c)| k.end == c.start));
             // `isNaN(it = +it)` in JS/TS, `AddLayer(rv = new A(), z)` in C#, and
             // `g(x = 1)` / `cfg!(all(feature = "deep"))` in Rust: `=` in an argument
             // is an assignment expression or macro key-value token, not a keyword

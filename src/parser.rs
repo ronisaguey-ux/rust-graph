@@ -1083,14 +1083,14 @@ impl<'a> Parser<'a> {
                             && self.raw(&self.stmt[self.stmt.len() - 2]) == b"do")
                             || self.is_op(&self.stmt[self.stmt.len() - 2], b"{"))));
             // Elixir `case`/`cond`/`fn`/`receive` clause heads end with `->` on
-            // their own line; the body statement on the next line is a fresh
-            // statement, not a continuation of the pattern.
-            let elixir_clause_arrow = self.lang.tag == "EX" && self.is_op(last, b"->");
+            // their own line, and bitstrings close with `>>`; neither continues
+            // an expression onto the following line.
+            let elixir_non_cont = self.lang.tag == "EX" && (self.is_op(last, b"->") || self.is_op(last, b">>"));
             let continues = self.lang.operator_continues
                 && last.kind == Kind::Op
                 && !kotlin_closing_angle
                 && !ruby_block_params_close
-                && !elixir_clause_arrow
+                && !elixir_non_cont
                 && !matches!(self.raw(last), b")" | b"]" | b"}" | b":" | b"++" | b"--" | b"=" | b"!" | b"?");
             let trailing_equal = last.kind == Kind::Op && self.raw(last) == b"=" && self.lang.blocks != Blocks::Indent;
             let trailing_nullish = self.stmt.len() >= 2
@@ -5032,13 +5032,15 @@ impl<'a> Parser<'a> {
         }
         let line = stmt[0].line;
         let rest = &stmt[start + 1..];
-        // In Elixir, `alias = expr`, `alias: val`, and `use(...)` are variable
-        // bindings, keyword pairs, or function calls, never import directives.
+        // In Elixir, `alias = expr`, `alias: val`, `use(...)`, and clause
+        // patterns (`alias when is_atom(alias) ->`) are never import directives.
         if self.lang.tag == "EX"
             && (rest.is_empty()
                 || self.is_op(&rest[0], b"=")
                 || self.is_op(&rest[0], b"(")
-                || (self.is_op(&rest[0], b":") && stmt[start].end == rest[0].start))
+                || (self.is_op(&rest[0], b":") && stmt[start].end == rest[0].start)
+                || (rest[0].kind == Kind::Ident && self.raw(&rest[0]) == b"when")
+                || rest.iter().any(|t| self.is_op(t, b"->")))
         {
             return false;
         }
@@ -6873,7 +6875,9 @@ impl<'a> Parser<'a> {
             return;
         }
         let word = self.word_at(stmt, 0);
-        if matches!(word.as_deref(), Some("return")) {
+        // Elixir has no `return` keyword: `return = {:ok, x}` is an ordinary
+        // variable assignment.
+        if self.lang.tag != "EX" && matches!(word.as_deref(), Some("return")) {
             self.expression_event("r", &stmt[1..]);
             return;
         }
