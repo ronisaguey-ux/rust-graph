@@ -8891,7 +8891,15 @@ fn dotted_piece(text: &str) -> bool {
             .iter()
             .copied()
             .find(|&child| self.kind(child) == "property_head")
-            .and_then(|head| {
+            .and_then(|mut head| {
+                // `val @receiver:A Any.name: Int`: an annotated receiver holds
+                // the path of the head.
+                while let Some(inner) = self.children(head).into_iter().next_back().filter(|_| self.is_kotlin()) {
+                    if !matches!(self.kind(inner), "annotated_type" | "qualified_type") {
+                        break;
+                    }
+                    head = inner;
+                }
                 // A property named with one of Kotlin's soft keywords
                 // (`val value = …`, `val data = …`) carries that keyword as its
                 // head's only child, not an `identifier`. A property declared on
@@ -8920,8 +8928,11 @@ fn dotted_piece(text: &str) -> bool {
             // Swift `let (pointer, count) = (a, b)`: the pattern is a tuple with
             // no head or identifier, and the lexer writes the statement under
             // the names it binds, so the event carries those targets.
-            if self.language.name == "swift" {
-                let pattern = children.iter().copied().find(|&child| self.kind(child) == "parenthesized_expression");
+            // Kotlin's `val (a, b) = pair` and `val [a, b] = pair` the same.
+            if self.language.name == "swift" || self.is_kotlin() {
+                let pattern = children.iter().copied().find(|&child| {
+                    matches!(self.kind(child), "parenthesized_expression" | "destructuring_parameters" | "property_head")
+                });
                 let value = children
                     .iter()
                     .copied()
@@ -8929,7 +8940,7 @@ fn dotted_piece(text: &str) -> bool {
                     .skip(1)
                     .find(|&child| !self.is_layout(child));
                 if let (Some(pattern), Some(value)) = (pattern, value) {
-                    let targets = self.assignment_targets(pattern);
+                    let targets = if self.is_kotlin() { self.kotlin_components(pattern) } else { self.assignment_targets(pattern) };
                     if !targets.is_empty() {
                         self.assignment_parts(targets, value, line, false);
                     }
@@ -9384,22 +9395,8 @@ fn dotted_piece(text: &str) -> bool {
                     return out;
                 }
             }
-            // `repositories { mavenCentral() }`: the Kotlin DSL idiom, a call
-            // whose only argument is a lambda. The lexer files the line as the
-            // name, not as a call, so the value is the name and the call below
-            // is still recorded for the resolver.
             if self.is_kotlin() {
-                if self.in_kotlin_expr_body {
-                    if let Some(out) = self.kotlin_expr_call_form(id) {
-                        return out;
-                    }
-                } else if let Some(name) = self.kotlin_dsl_name(id) {
-                    let _ = self.call_form_link(id);
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    return out;
-                }
+                return self.kotlin_call(id);
             }
             // `(ushort)((codePoint + idDelta) & 0xFFFF)`: tree-sitter C# parses
             // a cast of a parenthesized expression as an `invocation_expression`
@@ -10072,49 +10069,9 @@ fn dotted_piece(text: &str) -> bool {
                     out
                 }
             }
-            // `object : Base()`: an anonymous object is the name `object`
-            // merged with its supertype constructor's call, which is how the
-            // lexer writes it. Nothing read the node, so the value was the
-            // constant 0 and the constructor call was lost with it.
-            // `object : Base by delegate()`: a delegation call is the fact the
-            // lexer records on the object's line. The grammar builds a
-            // `supertype_delegation` node whose delegate is a name plus an
-            // argument list, not a `call_expression`, so no arm walked it and
-            // the call was missing from the CST's record. Keep the value 0 —
-            // the object's own event already reads as `n:object` — and only
-            // record the call.
-            "supertype_delegation" if self.is_kotlin() => {
-                let children = self.children(id);
-                if let Some(at) = children.iter().position(|&child| self.kind(child) == "by") {
-                    let rest = &children[at + 1..];
-                    if let Some(&call) = rest.iter().find(|&&child| self.kind(child) == "call_expression") {
-                        let _ = self.form(call);
-                    } else {
-                        let args = rest.iter().copied().find(|&child| matches!(self.kind(child), "arguments" | "argument_list"));
-                        let mut name = String::new();
-                        for &child in rest {
-                            if matches!(self.kind(child), "arguments" | "argument_list") {
-                                break;
-                            }
-                            match self.kind(child) {
-                                "." | "?." => name.push('.'),
-                                k if self.is_layout(child) || k == "by" => {}
-                                _ => name.push_str(&self.text_string(child)),
-                            }
-                        }
-                        if !name.is_empty() {
-                            self.push_call(name, self.line(id));
-                            if let Some(list) = args {
-                                let _ = self.arguments(list);
-                            }
-                        }
-                    }
-                }
-                "0".to_string()
-            }
             // `object : Base()`, `class C : Base()`: a supertype constructor is
             // a call of its type's name with its own arguments.
-            "superclass_constructor" if self.is_kotlin() => self.call_form(id),
+            "superclass_constructor" if self.is_kotlin() => self.kotlin_call(id),
             // `Assert.Throws<T>(() => reader.Read())`: the one-pass reader
             // writes a generic invocation as the callee's name, the type
             // argument's name and the arguments' value - never as a call of its
@@ -12499,91 +12456,6 @@ fn dotted_piece(text: &str) -> bool {
         out
     }
 
-    /// A Kotlin call with a trailing lambda inside an expression body: the
-    /// one-pass reader merges the callee (or parenthesized call) with the
-    /// lambda body rather than dropping the trailing lambda.
-    fn kotlin_expr_call_form(&mut self, id: u32) -> Option<String> {
-        let children = self.children(id);
-        let lam = children
-            .iter()
-            .copied()
-            .find(|&child| matches!(self.kind(child), "lambda_literal" | "annotated_lambda" | "labeled_lambda"))?;
-        let has_args = children
-            .iter()
-            .any(|&child| matches!(self.kind(child), "argument_list" | "arguments"));
-        let head = if has_args {
-            self.call_form(id)
-        } else {
-            let callee = children.iter().copied().find(|&child| {
-                !matches!(
-                    self.kind(child),
-                    "argument_list" | "arguments" | "type_arguments" | "(" | ")" | "lambda_literal" | "annotated_lambda" | "labeled_lambda"
-                )
-            })?;
-            let form = self.form(callee);
-            let path = self.path_of(callee);
-            if !path.is_empty() {
-                self.push_call(path, self.call_line(callee, id));
-            }
-            form
-        };
-        let lam_form = self.form(lam);
-        Some(format!("[\"m\",[{head},{lam_form}]]"))
-    }
-
-    /// A Kotlin call that carries a trailing lambda and is read inside an
-    /// argument list: the one-pass reader merges the callee with the lambda's
-    /// body there (`add(CommandLineArgumentProvider { … })` is
-    /// `c(0;[n:add, m:[n:CommandLineArgumentProvider, m:[…]]]])`), while read as
-    /// the DSL name alone the argument was the bare name and the body's calls
-    /// were written as statements of their own.
-    fn kotlin_trailing_lambda_call(&self, id: u32) -> bool {
-        let kind = self.kind(id);
-        self.kinds.calls.contains(&kind)
-            && self.children(id).iter().any(|&child| {
-                matches!(self.kind(child), "lambda_literal" | "annotated_lambda" | "labeled_lambda" | "lambda_expression")
-            })
-    }
-
-    /// The name of a Kotlin DSL call: an identifier followed by a single
-    /// lambda argument, which the lexer reads as the name alone.
-    fn kotlin_dsl_name(&self, id: u32) -> Option<String> {
-        let children = self.children(id);
-        let callee = children
-            .iter()
-            .copied()
-            .find(|&child| !matches!(self.kind(child), "argument_list" | "arguments" | "type_arguments" | "(" | ")"))?;
-        if !matches!(self.kind(callee), "identifier" | "simple_identifier") {
-            return None;
-        }
-        // The grammar keeps a trailing lambda as a direct child of the call,
-        // not inside an `arguments` node, which is why the check below has to
-        // look at both.
-        let args: Vec<u32> = children
-            .into_iter()
-            .filter(|&child| {
-                matches!(
-                    self.kind(child),
-                    "lambda_literal" | "annotated_lambda" | "lambda_expression" | "argument_list" | "arguments"
-                )
-            })
-            .flat_map(|child| {
-                if matches!(self.kind(child), "argument_list" | "arguments") {
-                    self.children(child)
-                } else {
-                    vec![child]
-                }
-            })
-            .filter(|&arg| !self.is_layout(arg))
-            .collect();
-        if args.len() != 1 || !matches!(self.kind(args[0]), "lambda_literal" | "annotated_lambda") {
-            return None;
-        }
-        Some(self.text_string(callee))
-    }
-
-
-
     /// The names an expression reads as values, not as the callee of a call:
     /// `setTimeout(run, 100)`, `promise.then(ok, fail)`, `arr.map(transform)`,
     /// `{ onClick: handler }`, `[a, b]`, `cond ? a : b`. Only a name that is a
@@ -12931,7 +12803,7 @@ fn dotted_piece(text: &str) -> bool {
                     // The receiver is the inner call's whole form, arguments
                     // included: rebuilding it from the link alone wrote `[]` for
                     // every argument and lost `Path(path)` in `Path(path).resolve()`.
-                    let (form, _link) = self.call_form_link(object);
+                    let form = if self.is_kotlin() { self.kotlin_call(object) } else { self.call_form_link(object).0 };
                     receiver_call = Some(form);
                 } else {
                     // `[...xs].filter(f)`, `handlers[k](x)`: any expression,
@@ -13044,7 +12916,7 @@ fn dotted_piece(text: &str) -> bool {
             Some(list) => self.arguments(list),
             None => "[]".to_string(),
         };
-        if self.is_kotlin() && !self.in_kotlin_expr_body {
+        if self.is_kotlin() {
             let mut trailing = Vec::new();
             for &child in &children {
                 if matches!(self.kind(child), "lambda_literal" | "annotated_lambda" | "labeled_lambda") {
@@ -13680,14 +13552,6 @@ fn dotted_piece(text: &str) -> bool {
                 out.push_str(&inner);
                 out.push(']');
                 out
-            } else if self.is_kotlin() && self.kotlin_trailing_lambda_call(child) {
-                // `jvmArgumentProviders.add(CommandLineArgumentProvider { … })`:
-                // inside an argument list the one-pass reader merges the callee
-                // with the lambda's body, and the DSL-name reading dropped both
-                // (`c(0;[c(n:configurations.errorproneJavac;[]),0,…])` left the
-                // value — mockito's error-prone build script and spring's
-                // TestItemStoredProcedure, 2 rows).
-                self.kotlin_expr_call_form(child).unwrap_or_else(|| self.form(child))
             } else {
                 match self.kinds.family {
                     Family::Go => self.decl_value(child),

@@ -754,7 +754,6 @@ struct Walker<'a> {
     /// one call and one index, which is what the text in the event refers to
     /// (P5-11).
     call_texts: std::collections::HashMap<u32, String>,
-    in_kotlin_expr_body: bool,
     /// The same for Kotlin, by the symbol the call is written for: a block that
     /// is a value and holds a function of its own is read under both.
     kotlin_calls: std::collections::HashMap<(usize, u32), String>,
@@ -1126,7 +1125,6 @@ impl<'a> Walker<'a> {
             macro_prefix: None,
             statement_lines: std::collections::HashMap::new(),
             call_texts: std::collections::HashMap::new(),
-            in_kotlin_expr_body: false,
             kotlin_calls: std::collections::HashMap::new(),
             export_depth: 0,
             pending_annotations: Vec::new(),
