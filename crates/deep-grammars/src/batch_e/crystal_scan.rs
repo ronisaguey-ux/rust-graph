@@ -1,8 +1,11 @@
 //! Where the words, numbers, operators and strings of Crystal end. Stateless.
 
 /// What an operator between two values does, from the loosest to the tightest.
+/// Ruby shares the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
+    /// The `and`, `or` and `in` of Ruby.
+    Words,
     /// `=`, `+=`, `||=`
     Assign,
     /// `=>`

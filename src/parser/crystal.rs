@@ -14,32 +14,33 @@ use crate::lexer::crystal_tokens::{Bracket, Class, Cutter};
 
 /// How tightly what is no infix operator holds, among the levels of `power`.
 const MODIFIER: u8 = 0;
-const ASSIGN: u8 = 1;
-const SEQUENCE: u8 = 2;
-const DO: u8 = 3;
-const ARGUMENT: u8 = 4;
-const TYPED: u8 = 6;
-const VALUE: u8 = 7;
-const TERNARY: u8 = 8;
-const PREFIX: u8 = 19;
+const ASSIGN: u8 = 2;
+const SEQUENCE: u8 = 3;
+const DO: u8 = 4;
+const ARGUMENT: u8 = 5;
+const TYPED: u8 = 7;
+const VALUE: u8 = 8;
+const TERNARY: u8 = 9;
+const PREFIX: u8 = 20;
 
 /// How tightly an operator holds its sides, and whether it groups to the right.
 fn power(level: Level) -> (u8, bool) {
     match level {
+        Level::Words => (1, false),
         Level::Assign => (ASSIGN, true),
-        Level::Pair => (5, true),
+        Level::Pair => (6, true),
         Level::Arrow => (VALUE, true),
-        Level::Range => (9, false),
-        Level::Or => (10, false),
-        Level::And => (11, false),
-        Level::Equal => (12, false),
-        Level::Compare => (13, false),
-        Level::Either => (14, false),
-        Level::Both => (15, false),
-        Level::Shift => (16, false),
-        Level::Plus => (17, false),
-        Level::Times => (18, false),
-        Level::Power => (20, true),
+        Level::Range => (10, false),
+        Level::Or => (11, false),
+        Level::And => (12, false),
+        Level::Equal => (13, false),
+        Level::Compare => (14, false),
+        Level::Either => (15, false),
+        Level::Both => (16, false),
+        Level::Shift => (17, false),
+        Level::Plus => (18, false),
+        Level::Times => (19, false),
+        Level::Power => (21, true),
     }
 }
 
