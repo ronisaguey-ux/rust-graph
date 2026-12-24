@@ -21,6 +21,7 @@ pub mod elm;
 pub mod matlab;
 pub mod dart;
 pub mod fortran;
+pub mod fortran_lines;
 pub mod fsharp;
 pub mod groovy;
 pub mod pascal;
