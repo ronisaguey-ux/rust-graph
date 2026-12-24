@@ -9,6 +9,7 @@
 
 pub mod crystal;
 pub mod crystal_scan;
+pub mod crystal_syntax;
 pub mod crystal_tokens;
 pub mod d;
 pub mod haskell;
