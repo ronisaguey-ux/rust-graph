@@ -697,3 +697,110 @@ fn stops(src: &[u8], end: usize) -> bool {
         _ => matches!(next_word(src, end), b"then" | b"do" | b"if" | b"unless" | b"and" | b"or" | b"end"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut(src: &str) -> Vec<(Class, &str)> {
+        let mut cutter = Cutter::default();
+        let (mut tokens, mut start) = (Vec::new(), 0);
+        while start < src.len() {
+            let (class, end) = cutter.next(src.as_bytes(), start);
+            assert!(end > start && end <= src.len(), "no progress at {start} in {src:?}");
+            if !matches!(class, Class::Blank | Class::Comment) {
+                tokens.push((class, &src[start..end]));
+            }
+            start = end;
+        }
+        tokens
+    }
+
+    fn classes(src: &str) -> Vec<Class> {
+        cut(src).into_iter().map(|token| token.0).collect()
+    }
+
+    fn count(src: &str, class: Class) -> usize {
+        classes(src).into_iter().filter(|cut| *cut == class).count()
+    }
+
+    #[test]
+    fn a_space_hands_arguments_to_a_method_and_not_to_a_variable() {
+        assert_eq!(count("foo -1; foo - 1; foo a; foo *b; foo * b; foo [1]; foo (1) + 2; foo :a; foo %w[a]", Class::Argument), 7);
+        assert_eq!(count("foo = 1; foo -1; foo [1]; foo /2; foo.bar -1", Class::Argument), 1);
+        assert_eq!(count("def f(foo) foo -1 end; foo -1", Class::Argument), 1);
+        assert_eq!(count("foo if a; foo do; end; foo and b; foo.bar rescue c", Class::Argument), 0);
+        assert_eq!(count("xs.each { |a, (b, c)| a -1; b -1; c -1; d -1 }", Class::Argument), 1);
+    }
+
+    #[test]
+    fn a_brace_opens_a_block_or_a_hash() {
+        assert_eq!(count("foo { a }; foo(1) { |b| b }; x = {a: 1}; foo.bar do |b| b end", Class::Open(Bracket::Block)), 2);
+        assert_eq!(count("-> { 1 }; ->(x) { x }; -> x, y { x }", Class::Open(Bracket::Body)), 3);
+        assert_eq!(count("foo { |a, b = 1| a | b }; foo do\n|c| end", Class::Close(Bracket::Params)), 2);
+    }
+
+    #[test]
+    fn a_colon_is_read_by_what_is_around_it() {
+        use Class::*;
+        assert_eq!(classes("a ? :b : c"), [Name, Question, Symbol, Otherwise, Name]);
+        assert_eq!(count("foo(a: 1, \"b\": 2); {if: 3}", Label), 3);
+        assert_eq!(count("foo(a:, b:); {c:}; x = {d:\n}", Omitted), 4);
+        assert_eq!(count(":a? ; :[]=; :+; :\"a b\"; :a=", Symbol), 5);
+    }
+
+    #[test]
+    fn an_if_ends_a_statement_or_starts_a_block() {
+        assert_eq!(count("return if a; b = c if d; e unless f; next while g", Class::Modifier), 4);
+        assert_eq!(count("a = if b then c else d end", Class::Modifier), 0);
+        assert_eq!(count("while a do b end; until c do d end", Class::LoopDo), 2);
+        assert_eq!(count("a.if; a.end; def end; end; x.class", Class::Keyword), 2);
+        assert_eq!(count("a and b or not c", Class::Infix(Level::Words)), 2);
+    }
+
+    #[test]
+    fn a_def_with_an_equals_sign_has_no_end() {
+        assert_eq!(count("def a = 1; def b(c) = c; def self.d = 2; private def e() = 3", Class::Declare), 4);
+        assert_eq!(count("def a=(b) end; def a(b = 1) end; def ==(b) end; def a b = 1; end", Class::Declare), 0);
+        assert_eq!(cut("def a=(b)")[1], (Class::Name, "a="));
+    }
+
+    #[test]
+    fn a_newline_ends_what_is_complete() {
+        assert_eq!(count("a +\nb\n  # c\n  .d\ne", Class::Newline), 1);
+        assert_eq!(count("f(a,\nb\n)\nreturn\nx", Class::Newline), 2);
+        assert_eq!(count("a\n  &.b\n  && c\nd", Class::Newline), 1);
+    }
+
+    #[test]
+    fn a_slash_or_a_percent_opens_a_literal_where_a_value_is_missing() {
+        assert_eq!(count("a = 1; a / b / c; d.e / 2", Class::Infix(Level::Times)), 3);
+        assert_eq!(count("a =~ /b\n c/x; if /d/; end; foo /e/; %r{f}i", Class::Regex), 4);
+        assert_eq!(count("a % b; x = 5 %(y)", Class::Infix(Level::Times)), 2);
+        assert_eq!(count("%w(a b); %i[c d]; %q!e!; ?f; ?\\n; %(g (h) i)", Class::Text), 6);
+    }
+
+    #[test]
+    fn strings_hand_out_the_code_in_them() {
+        let texts = |src| cut(src).into_iter().map(|token| token.1).collect::<Vec<&str>>();
+        assert_eq!(texts("\"a #{f(\"b\")} c\""), ["\"", "a ", "#{", "f", "(", "\"b\"", ")", "}", " c", "\""]);
+        assert_eq!(texts("'#{a}'; %q(#{b})"), ["'#{a}'", ";", "%q(#{b})"]);
+        // What never closes costs its line.
+        assert_eq!(cut("\"a\nb"), [(Class::Broken, "\"a"), (Class::Newline, "\n"), (Class::Name, "b")]);
+    }
+
+    #[test]
+    fn a_heredoc_starts_on_the_next_line() {
+        use Class::*;
+        assert_eq!(classes("f(<<~A, <<~'B')\n a\n A\n #{b}\n B\nc"), [
+            Name, Open(Bracket::Call), Text, Comma, Text, Close(Bracket::Call), Newline, Name,
+        ]);
+        assert_eq!(classes("a = <<~A\n #{b}\n A\nc"), [
+            Name, Infix(Level::Assign), Text, HeredocOpen, StringText, Open(Bracket::Field), Name, Close(Bracket::Field),
+            StringText, StringClose, Newline, Name,
+        ]);
+        assert_eq!(count("f <<~A,\n #{b}\n A\n  c", LeadOpen), 1);
+        // Without a line that ends it, it is a shift.
+        assert_eq!(count("a <<B; a = [] <<B", Infix(Level::Shift)), 2);
+    }
+}
