@@ -1384,6 +1384,15 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
+        // `Reader.new(io)`, or `new(io)` in a method of `Reader` itself: Crystal
+        // hands both to `initialize`. A `def self.new` was found above.
+        if facts.tag == "CR" && parts.last() == Some(&"new") {
+            let name = parts.iter().rev().nth(1).copied().filter(|name| *name != "self").unwrap_or(class);
+            if let Some(row) = self.index.top_level(file, hash(name)).filter(|row| row.kind == KIND_CLASS) {
+                let (row, constructor) = self.construct(row, file, name);
+                return bound(row, Tag::Extracted, "same-file", constructor);
+            }
+        }
         let stars: Vec<Import> = facts.imports.iter().filter(|import| import.kind == IMPORT_STAR).cloned().collect();
         let mut star_hits: Vec<(Row, bool)> = Vec::new();
         for import in &stars {
