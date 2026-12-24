@@ -52,6 +52,7 @@ mod fsharp;
 mod groovy;
 mod haskell;
 mod javascript;
+mod julia;
 mod kotlin;
 mod lua;
 mod matlab;
@@ -919,6 +920,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_fortran();
     } else if lang == Lang::R {
         walker.run_r();
+    } else if lang == Lang::Julia {
+        walker.run_julia();
     } else {
         walker.run();
     }
