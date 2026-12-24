@@ -53,7 +53,7 @@ mod groovy;
 mod haskell;
 mod javascript;
 mod julia;
-mod kotlin_walk;
+mod kotlin;
 mod lua;
 mod matlab;
 mod nim;
@@ -573,7 +573,7 @@ fn kinds(lang: Lang) -> Kinds {
         Lang::Java => Kinds { definitions: JAVA_DEFS, calls: &[], imports: JAVA_IMPORTS, soft: JAVA_SOFT, family: Family::Java },
         Lang::CSharp => Kinds { definitions: CS_DEFS, calls: CS_CALLS, imports: CS_IMPORTS, soft: CS_SOFT, family: Family::Plain },
         Lang::Kotlin => {
-            Kinds { definitions: kotlin_walk::KT_DEFS, calls: kotlin_walk::KT_CALLS, imports: kotlin_walk::KT_IMPORTS, soft: kotlin_walk::KT_SOFT, family: Family::Plain }
+            Kinds { definitions: kotlin::KT_DEFS, calls: kotlin::KT_CALLS, imports: kotlin::KT_IMPORTS, soft: kotlin::KT_SOFT, family: Family::Plain }
         }
         Lang::Scala => Kinds { definitions: SC_DEFS, calls: SC_CALLS, imports: SC_IMPORTS, soft: &[], family: Family::Plain },
         Lang::Swift => Kinds { definitions: SW_DEFS, calls: SW_CALLS, imports: SW_IMPORTS, soft: &[], family: Family::Plain },
