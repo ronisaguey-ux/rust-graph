@@ -17,6 +17,8 @@ mod crystal;
 pub(crate) mod crystal_record;
 #[path = "parser/crystal_tree.rs"]
 pub(crate) mod crystal_tree;
+#[path = "parser/ruby_record.rs"]
+mod ruby_record;
 #[path = "parser/julia.rs"]
 mod julia;
 #[path = "parser/julia_record.rs"]
