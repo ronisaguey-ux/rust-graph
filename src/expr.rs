@@ -54,7 +54,7 @@ pub(crate) const ML_NOISE: [&str; 54] = [
     "struct", "then", "to", "try", "type", "val", "virtual", "when", "while", "with", "mod", "land", "lor",
     "lxor", "lsl", "lsr", "asr",
 ];
-const NAMED_ARGS_WITH_COLON: [&str; 5] = ["RB", "CR", "SWIFT", "DART", "EX"];
+const NAMED_ARGS_WITH_COLON: [&str; 4] = ["RB", "SWIFT", "DART", "EX"];
 /// Words [`NOISE`] lists for another language that are ordinary Kotlin names.
 /// `my` is Perl's declarator and `let` is a stdlib function Kotlin calls:
 /// skipping them lost the first segment of `package my.qa.noname` (`qa.noname`
@@ -1263,7 +1263,7 @@ impl Emit<'_> {
                             out.push_str(if alternate.is_empty() { "0" } else { &alternate });
                             out.push_str("]]");
                         }
-                        b'@' if matches!(self.lang.tag, "RB" | "CR") && self.word(1).is_some() => {
+                        b'@' if self.lang.tag == "RB" && self.word(1).is_some() => {
                             let name = self.word(1).unwrap_or_default();
                             let line = self.toks[self.pos].line;
                             self.pos += 2;
