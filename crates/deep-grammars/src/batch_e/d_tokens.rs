@@ -161,6 +161,28 @@ impl Frame {
     }
 }
 
+struct Cutter<'a> {
+    src: &'a [u8],
+    /// The tokens that are neither blank nor comments.
+    code: Vec<Raw>,
+    /// The bracket each bracket belongs to.
+    mates: Vec<usize>,
+    /// The first `;` from each token on outside a bracket, or the end of the
+    /// bracket around it.
+    ends: Vec<usize>,
+    frames: Vec<Frame>,
+    last: Class,
+    /// The last token ends a value, so an operator may follow.
+    operand: bool,
+    /// Parameters have been read, so attributes may follow.
+    trailing: bool,
+    /// What the next `(` opens, if a word has decided that.
+    head: Option<Bracket>,
+    /// An `in` or an `out` waits for its statements.
+    contract: bool,
+    found: Vec<Token>,
+}
+
 fn trivia(gap: Raw) -> Token {
     let class = if gap.sort == Sort::Comment { Class::Comment } else { Class::Blank };
     Token { class, start: gap.start, end: gap.end }
@@ -221,4 +243,190 @@ fn is_statement(word: &[u8]) -> bool {
         b"if" | b"while" | b"do" | b"for" | b"foreach" | b"foreach_reverse" | b"switch" | b"with" | b"try" | b"return" | b"goto"
             | b"break" | b"continue" | b"asm" | b"version" | b"debug" | b"throw"
     )
+}
+
+impl<'a> Cutter<'a> {
+    fn text(&self, index: usize) -> &'a [u8] {
+        self.code.get(index).map_or(b"", |token| &self.src[token.start..token.end])
+    }
+
+    fn top(&mut self) -> &mut Frame {
+        // The frame of the file is never popped.
+        self.frames.last_mut().expect("the file has a frame")
+    }
+
+    fn is_name(&self, index: usize) -> bool {
+        self.code.get(index).is_some_and(|token| token.sort == Sort::Word) && !is_reserved(self.text(index))
+    }
+
+    /// The index after the bracket at `index`, or `index` if none opens there.
+    fn past(&self, index: usize) -> usize {
+        self.mates.get(index).map_or(index, |mate| if *mate > index { mate + 1 } else { index })
+    }
+
+    /// The index after the arguments at `index`, or `index` if there are none.
+    fn arguments(&self, index: usize) -> usize {
+        if self.text(index) == b"(" { self.past(index) } else { index }
+    }
+
+    /// The end of the attribute at `index`, with its arguments.
+    fn attribute(&self, index: usize) -> Option<usize> {
+        let after = index + 1;
+        Some(match self.text(index) {
+            b"@" if self.text(after) == b"(" => self.past(after),
+            b"@" => {
+                let mut end = self.instance(after + 1);
+                while self.text(end) == b"." {
+                    end = self.instance(end + 2);
+                }
+                // `@safe (a) => a` hands nothing to `@safe`.
+                let plain = matches!(self.text(after), b"safe" | b"trusted" | b"system" | b"nogc" | b"property" | b"disable");
+                if plain { end } else { self.arguments(end) }
+            }
+            word if is_qualifier(word) && self.text(after) == b"(" => return None,
+            b"scope" if matches!(self.text(after + 1), b"exit" | b"success" | b"failure") => self.past(after),
+            b"extern" | b"align" | b"package" | b"deprecated" | b"pragma" if self.text(after) == b"(" => self.past(after),
+            b"synchronized" if self.text(after) == b"(" => return None,
+            b"throw" => return None,
+            word if is_storage(word) => after,
+            _ => return None,
+        })
+    }
+
+    /// The index after the arguments of a template, if `!` stands at `index`.
+    fn instance(&self, index: usize) -> usize {
+        match self.text(index) {
+            b"!" if self.text(index + 1) == b"(" => self.past(index + 1),
+            b"!" if !matches!(self.text(index + 1), b"in" | b"is") => index + 2,
+            _ => index,
+        }
+    }
+
+    /// The index after the type at `index`, if one can stand there.
+    fn type_end(&self, index: usize) -> Option<usize> {
+        let mut at = index;
+        while is_qualifier(self.text(at)) && self.text(at + 1) != b"(" {
+            at += 1;
+        }
+        let word = self.text(at);
+        let mut dotted = true;
+        if is_basic(word) {
+            (at, dotted) = (at + 1, false);
+        } else if is_qualifier(word) || matches!(word, b"typeof" | b"__traits" | b"__vector" | b"mixin") {
+            at = self.arguments(at + 1);
+        } else {
+            at += usize::from(word == b".");
+            if !self.is_name(at) {
+                return None;
+            }
+            at = self.instance(at + 1);
+        }
+        while dotted && self.text(at) == b"." && self.is_name(at + 1) {
+            at = self.instance(at + 2);
+        }
+        loop {
+            at = match self.text(at) {
+                b"*" => at + 1,
+                b"[" if self.past(at) > at => self.past(at),
+                b"function" | b"delegate" if self.text(at + 1) == b"(" => {
+                    let mut end = self.past(at + 1);
+                    while let Some(next) = self.attribute(end).filter(|next| *next > end) {
+                        end = next;
+                    }
+                    end
+                }
+                _ => return (at > index).then_some(at),
+            };
+        }
+    }
+
+    /// The name that what begins at `index` declares.
+    fn declared(&mut self, index: usize) -> Option<(usize, Class)> {
+        let top = self.top();
+        let (storage, lone, statement) = (top.storage, top.lone, top.holds_statements());
+        let condition = top.bracket == Bracket::Head && !top.lone;
+        if let Some(name) = self.type_end(index).filter(|name| self.is_name(*name)) {
+            return match self.text(name + 1) {
+                b"(" if statement => Some((name, Class::TypedRoutine)),
+                b"=" | b";" | b"," | b")" | b"[" | b":" | b"..." | b"in" => Some((name, Class::Typed)),
+                b"" | b"}" if statement => Some((name, Class::Typed)),
+                b"=>" | b"(" => None,
+                _ => (!condition).then_some((name, Class::Typed)),
+            };
+        }
+        match self.text(index + 1) {
+            _ if !self.is_name(index) => None,
+            b"(" if storage && statement => Some((index, Class::Routine)),
+            b"=" if storage || lone => Some((index, Class::Declared)),
+            b"," | b";" | b")" | b":" | b"..." if storage && statement || lone => Some((index, Class::Declared)),
+            _ => None,
+        }
+    }
+
+    /// The `;` that ends what stands at `index`, or the end of the block.
+    fn statement_end(&self, index: usize) -> usize {
+        self.ends.get(index).copied().unwrap_or(index)
+    }
+
+    /// The end of `function int` in `function int (int a) { ... }`.
+    fn literal(&self, index: usize) -> usize {
+        let mut at = index + 1;
+        while let Some(end) = self.attribute(at) {
+            at = end;
+        }
+        self.type_end(at).filter(|end| self.text(*end) == b"(").unwrap_or(at)
+    }
+
+    /// The words after the parameters of a function or in the header of a type.
+    fn trailer(&mut self, index: usize) -> Option<(Class, usize)> {
+        let signature = self.top().mode == Mode::Signature;
+        if self.trailing || signature {
+            if let Some(end) = self.attribute(index) {
+                return Some((Class::Attribute, end - index));
+            }
+        }
+        let after = self.text(index + 1);
+        match self.text(index) {
+            b"if" if signature || self.top().mode == Mode::Header => self.head = Some(Bracket::Head),
+            b"in" | b"out" if signature => {
+                // `out (r) { ... }` checks `r`, `out (r; r > 0)` is all there is.
+                self.contract = after == b"{" || self.mates.get(index + 1) == Some(&(index + 3)) && self.text(index) == b"out";
+                self.head = (after == b"(").then_some(Bracket::Head);
+            }
+            b"do" | b"body" if signature && after == b"{" => return Some((Class::Attribute, 1)),
+            b"return" if signature => return Some((Class::Attribute, 1)),
+            _ => return None,
+        }
+        Some((Class::Keyword, 1))
+    }
+
+    /// `alias a this`, `alias this = a`
+    fn renames_this(&self, index: usize) -> bool {
+        self.text(index + 1) == b"this" || self.text(self.statement_end(index).saturating_sub(1)) == b"this" && self.text(index + 2) != b"="
+    }
+
+    /// `int*`: no value follows, or the name that this declares does.
+    fn is_pointer(&mut self, index: usize) -> bool {
+        if self.top().name.is_some_and(|(name, _)| name > index) {
+            return true;
+        }
+        let mut next = index + 1;
+        while self.text(next) == b"*" {
+            next += 1;
+        }
+        match self.code.get(next).map(|token| token.sort) {
+            Some(Sort::Word) => matches!(self.text(next), b"function" | b"delegate" | b"in" | b"is"),
+            Some(Sort::Operator) => !matches!(self.text(next), b"(" | b"&" | b"-" | b"+" | b"!" | b"~" | b"++" | b"--" | b"." | b"$"),
+            sort => sort.is_none(),
+        }
+    }
+
+    /// True for what follows the parameters of a function without a name.
+    fn is_lambda(&self, after: usize) -> bool {
+        let mut end = after;
+        while let Some(next) = self.attribute(end).filter(|next| *next > end) {
+            end = next;
+        }
+        matches!(self.text(end), b"=>" | b"{")
+    }
 }
