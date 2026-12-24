@@ -383,10 +383,7 @@ impl<'a> Lexer<'a> {
             Kind::Op => matches!(self.src[self.pos - 1], b')' | b']' | b'}'),
             _ => false,
         };
-        if kind == Kind::Ident
-            && (BEFORE_REGEX.contains(&&self.src[start..self.pos])
-                || (self.lang.tag == "RB" && matches!(&self.src[start..self.pos], b"elsif" | b"while" | b"until")))
-        {
+        if kind == Kind::Ident && BEFORE_REGEX.contains(&&self.src[start..self.pos]) {
             self.after_value = false;
         }
         Token { kind, start: start as u32, end: self.pos as u32, line, col, interp: None }
@@ -1176,69 +1173,18 @@ impl<'a> Lexer<'a> {
         token
     }
 
-    /// A `/` where a value is expected. Ruby allows multi-line `/…/x` regexes
-    /// and `#{…}` interpolations inside them; other languages stay single-line.
+    /// A `/` where a value is expected.
     fn try_regex(&mut self) -> bool {
-        let allow_multiline = self.lang.tag == "RB";
         let mut at = self.pos + 1;
         let mut in_class = false;
-        let mut lines = 0u32;
-        let mut last_nl = 0usize;
         while let Some(&byte) = self.src.get(at) {
             match byte {
-                b'\n' => {
-                    if !allow_multiline {
-                        return false;
-                    }
-                    lines += 1;
-                    last_nl = at + 1;
-                }
+                b'\n' => return false,
                 b'\\' => {
                     if self.src.get(at + 1) == Some(&b'\n') {
-                        if !allow_multiline {
-                            return false;
-                        }
-                        lines += 1;
-                        last_nl = at + 2;
+                        return false;
                     }
                     at += 1;
-                }
-                b'#' if allow_multiline && !in_class && self.src.get(at + 1) == Some(&b'{') => {
-                    at += 2;
-                    let mut depth = 1u32;
-                    while let Some(&ib) = self.src.get(at) {
-                        match ib {
-                            b'\\' => {
-                                if self.src.get(at + 1) == Some(&b'\n') {
-                                    lines += 1;
-                                    last_nl = at + 2;
-                                }
-                                at += 2;
-                                continue;
-                            }
-                            b'\n' => {
-                                lines += 1;
-                                last_nl = at + 1;
-                            }
-                            b'{' => depth += 1,
-                            b'}' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        at += 1;
-                    }
-                }
-                b'#' if allow_multiline && !in_class && lines > 0 => {
-                    while let Some(&cb) = self.src.get(at + 1) {
-                        if cb == b'\n' {
-                            break;
-                        }
-                        at += 1;
-                    }
                 }
                 b'[' => in_class = true,
                 b']' => in_class = false,
@@ -1246,10 +1192,6 @@ impl<'a> Lexer<'a> {
                     at += 1;
                     while self.src.get(at).is_some_and(|b| b.is_ascii_alphabetic()) {
                         at += 1;
-                    }
-                    if lines > 0 {
-                        self.line += lines;
-                        self.line_start = last_nl;
                     }
                     self.pos = at;
                     return true;
@@ -1368,83 +1310,6 @@ impl<'a> Lexer<'a> {
             token.interp = Some(Box::new(parts));
         }
         Some(token)
-    }
-
-    /// Ruby percent literals (`%r{...}`, `%r(...)`, `%q[...]`, `%w(...)`, `%{...}`, etc.).
-    fn try_ruby_percent(&mut self) -> bool {
-        let mut at = self.pos + 1;
-        let first = self.src.get(at).copied().unwrap_or(0);
-        let letter = if matches!(first, b'q' | b'Q' | b'w' | b'W' | b'i' | b'I' | b'r' | b's' | b'x') {
-            at += 1;
-            first
-        } else if matches!(first, b'{' | b'(' | b'[' | b'<') {
-            0
-        } else {
-            return false;
-        };
-        let open = self.src.get(at).copied().unwrap_or(0);
-        if !open.is_ascii()
-            || open.is_ascii_alphanumeric()
-            || matches!(open, b' ' | b'\t' | b'\n' | b'\r' | b'=' | b')' | b']' | b'}' | b'>')
-        {
-            return false;
-        }
-        let close = match open {
-            b'(' => b')',
-            b'[' => b']',
-            b'{' => b'}',
-            b'<' => b'>',
-            other => other,
-        };
-        let nested = open != close;
-        at += 1;
-        let mut depth = 1u32;
-        let mut lines = 0u32;
-        let mut last_nl = 0usize;
-        while let Some(&b) = self.src.get(at) {
-            if b == b'\\' {
-                if let Some(&nb) = self.src.get(at + 1) {
-                    if nb == b'\n' {
-                        lines += 1;
-                        last_nl = at + 2;
-                    }
-                    at += 2;
-                    continue;
-                }
-                return false;
-            }
-            if b == b'\n' {
-                lines += 1;
-                last_nl = at + 1;
-                at += 1;
-                continue;
-            }
-            if nested && b == open {
-                depth += 1;
-                at += 1;
-                continue;
-            }
-            if b == close {
-                depth -= 1;
-                at += 1;
-                if depth == 0 {
-                    if letter == b'r' {
-                        while self.src.get(at).is_some_and(|c| c.is_ascii_alphabetic()) {
-                            at += 1;
-                        }
-                    }
-                    if lines > 0 {
-                        self.line += lines;
-                        self.line_start = last_nl;
-                    }
-                    self.pos = at;
-                    return true;
-                }
-                continue;
-            }
-            at += 1;
-        }
-        false
     }
 
     /// Perl's `q(...)`, `qq{...}`, `m/.../`, `s/.../.../` and kin.
@@ -1603,15 +1468,6 @@ impl<'a> Lexer<'a> {
                     }
                 }
             }
-        }
-        // Ruby special punctuation globals (`$'`, `$"`, `` $` ``, `$/`, `$#`) are
-        // variables, never string prefixes, regex openers, or comments.
-        if self.lang.tag == "RB"
-            && byte == b'$'
-            && matches!(self.peek(1), b'\'' | b'"' | b'`' | b'/' | b'#')
-        {
-            self.pos += 2;
-            return self.token(Kind::Op, start, line, col);
         }
         // Elixir sigils (`~S"""..."""`, `~r/.../i`, `~N[...]`, `~s(...)`) and
         // character codepoint literals (`?"`, `?'`, `?a`, `?\n`, `?\x41`).
@@ -1901,32 +1757,9 @@ impl<'a> Lexer<'a> {
                 return self.token(Kind::Str, start, line, col);
             }
         }
-        // Ruby single-character literals (`?/`, `?'`, `?"`, `?#`, `?%`, `?\\`)
-        // when a value is expected: never let `?/`, `?'`, or `?%` open a regex,
-        // string, or percent literal.
-        if self.lang.tag == "RB" && byte == b'?' && !self.after_value {
-            let next = self.peek(1);
-            if next == b'\\' && self.peek(2) != 0 && self.peek(2) != b'\n' {
-                self.pos += 3;
-                return self.token(Kind::Str, start, line, col);
-            }
-            if matches!(next, b'/' | b'\'' | b'"' | b'#' | b'%' | b'`') {
-                self.pos += 2;
-                return self.token(Kind::Str, start, line, col);
-            }
-        }
-        if self.lang.tag == "RB"
-            && byte == b'%'
-            && !(start > 0 && self.src[start - 1] == b':')
-            && (!self.after_value || (start > 0 && matches!(self.src[start - 1], b' ' | b'\t')))
-            && self.try_ruby_percent()
-        {
-            return self.token(Kind::Str, start, line, col);
-        }
         if byte == b'/'
             && self.lang.regex_literals
             && !self.after_value
-            && !(self.lang.tag == "RB" && start > 0 && self.src[start - 1] == b':')
             && !self.jsx_closing_tag(start)
             && self.try_regex()
         {
@@ -2104,15 +1937,6 @@ mod tests {
         let v_str = lexer.next();
         assert_eq!(v_str.kind, Kind::Str);
         assert_eq!(&body[v_str.start as usize..v_str.end as usize], b"\"$(norm \"${A#x}\" \"an alias's \\`--only\\`\")\"");
-    }
-
-    #[test]
-    fn ruby_percent_literals_multiline_regexes_and_special_globals_stay_balanced() {
-        let src_text = "assert_match %r{create_table \"a\", id: :#{@pk}}, schema\npath.sub!(%r((?<=\\A|/)[^/]+/\\z), \"\")\nassert_equal %{expected `#{@name}`}, msg\nRE = /\\A(?:\n  (['\"]) # quote inside /x regex\n)\\z/x\nraw = $` + $' # doesn't open a string\nops = [:%, :/, dir.chomp(?/)]\nif s.match?(/\\A\n  foo\n/ix)\n  ok\nelsif /\\A\n  bar\n/ix =~ s\n  alt\nend\n";
-        assert_eq!(
-            words("rb", src_text),
-            ["assert_match", "schema", "path", "sub!", "assert_equal", "msg", "RE", "raw", "ops", "dir", "chomp", "if", "s", "match?", "ok", "elsif", "s", "alt", "end"]
-        );
     }
 
     #[test]

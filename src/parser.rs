@@ -406,6 +406,10 @@ impl<'a> Parser<'a> {
             self.run_crystal();
             return self.facts;
         }
+        if self.lang.tag == "RB" {
+            self.run_ruby();
+            return self.facts;
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;
@@ -1097,20 +1101,6 @@ impl<'a> Parser<'a> {
                 && matches!(self.raw(last), b">" | b">>")
                 && self.stmt.len() >= 2
                 && self.stmt[self.stmt.len() - 2].end == last.start;
-            // Ruby `xs.each do |k, v|` / `xs.each do ||`: the closing `|` (or
-            // `||`) of a block parameter list ends the block header, never
-            // continues the statement onto the next line like bitwise `a |`.
-            let ruby_block_params_close = self.lang.tag == "RB"
-                && ((self.is_op(last, b"|")
-                    && self.stmt[..self.stmt.len() - 1].windows(2).any(|w| {
-                        ((w[0].kind == Kind::Ident && self.raw(&w[0]) == b"do") || self.is_op(&w[0], b"{"))
-                            && self.is_op(&w[1], b"|")
-                    }))
-                    || (self.is_op(last, b"||")
-                        && self.stmt.len() >= 2
-                        && ((self.stmt[self.stmt.len() - 2].kind == Kind::Ident
-                            && self.raw(&self.stmt[self.stmt.len() - 2]) == b"do")
-                            || self.is_op(&self.stmt[self.stmt.len() - 2], b"{"))));
             // Elixir `case`/`cond`/`fn`/`receive` clause heads end with `->` on
             // their own line, bitstrings close with `>>`, and operator atoms
             // (`:==`, `:+`, `:<>`) are values, not trailing binary operators.
@@ -1123,7 +1113,6 @@ impl<'a> Parser<'a> {
             let continues = self.lang.operator_continues
                 && last.kind == Kind::Op
                 && !kotlin_closing_angle
-                && !ruby_block_params_close
                 && !elixir_non_cont
                 && !matches!(self.raw(last), b")" | b"]" | b"}" | b":" | b"++" | b"--" | b"=" | b"!" | b"?");
             let trailing_equal = last.kind == Kind::Op && self.raw(last) == b"=" && self.lang.blocks != Blocks::Indent;
@@ -4144,48 +4133,6 @@ impl<'a> Parser<'a> {
         self.pop_frame();
     }
 
-    /// Ruby 3.0 endless method definition (`def f(x) = expr`, `def self.name = expr`):
-    /// returns the token index of the body expression after `=`, never matching
-    /// setter definitions (`def foo=(v)`, where `=` is attached to the name) or
-    /// default parameter values (`def f(x = 1)` or `def f x = 1`).
-    fn ruby_endless_def_body(&self, stmt: &[Token]) -> Option<usize> {
-        let def_i = stmt.iter().position(|t| t.kind == Kind::Ident && self.raw(t) == b"def")?;
-        let mut i = def_i + 1;
-        while i + 2 < stmt.len()
-            && stmt[i].kind == Kind::Ident
-            && (self.is_op(&stmt[i + 1], b".") || self.is_op(&stmt[i + 1], b"::"))
-        {
-            i += 2;
-        }
-        if i >= stmt.len() || stmt[i].kind != Kind::Ident {
-            return None;
-        }
-        i += 1;
-        if i < stmt.len() && self.is_op(&stmt[i], b"(") {
-            let mut depth = 0i32;
-            while i < stmt.len() {
-                if self.is_op(&stmt[i], b"(") {
-                    depth += 1;
-                } else if self.is_op(&stmt[i], b")") {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            if depth == 0 && i + 1 < stmt.len() && self.is_op(&stmt[i], b"=") {
-                return Some(i + 1);
-            }
-            return None;
-        }
-        if i + 1 < stmt.len() && self.is_op(&stmt[i], b"=") && stmt[i - 1].end < stmt[i].start {
-            return Some(i + 1);
-        }
-        None
-    }
-
     fn indent_statement(&mut self, stmt: &[Token]) {
         let col = stmt[0].col;
         let word = self.head_word(stmt);
@@ -4345,8 +4292,7 @@ impl<'a> Parser<'a> {
             let inline_body = stmt
                 .windows(2)
                 .position(|pair| self.raw(&pair[0]) == b"do" && self.is_op(&pair[1], b":"))
-                .map(|at| at + 2)
-                .or_else(|| (self.lang.tag == "RB").then(|| self.ruby_endless_def_body(stmt)).flatten());
+                .map(|at| at + 2);
             let elixir_bodyless_def = self.lang.tag == "EX"
                 && inline_body.is_none()
                 && !one_liner
@@ -4395,7 +4341,7 @@ impl<'a> Parser<'a> {
                 && self.lang.inline_openers.iter().any(|word| word.as_bytes() == self.raw(token))
         });
         if let Some(at) = opener {
-            let balanced_in_stmt = matches!(self.lang.tag, "LUA" | "RB" | "EX") && {
+            let balanced_in_stmt = matches!(self.lang.tag, "LUA" | "EX") && {
                 let is_named = |i: usize| {
                     i > 0 && [&b"."[..], b"&.", b"::", b":"].iter().any(|op| self.is_op(&stmt[i - 1], op))
                 };
@@ -4408,17 +4354,6 @@ impl<'a> Parser<'a> {
                             return false;
                         }
                         let raw = self.raw(t);
-                        if self.lang.tag == "RB" && matches!(raw, b"if" | b"unless" | b"while" | b"until") {
-                            // Postfix modifier `expr if cond` opens no `end`-closed block.
-                            if idx > 0 && stmt[idx - 1].line == t.line {
-                                let prev = &stmt[idx - 1];
-                                let starts_expr = prev.kind == Kind::Op
-                                    && matches!(self.raw(prev), b"=" | b"(" | b"[" | b"," | b";" | b"&&" | b"||" | b"?" | b":");
-                                if !starts_expr {
-                                    return false;
-                                }
-                            }
-                        }
                         if self.lang.tag == "EX" {
                             return (raw == b"do" && !stmt.get(idx + 1).is_some_and(|n| self.is_op(n, b":")))
                                 || raw == b"fn";
@@ -4463,11 +4398,11 @@ impl<'a> Parser<'a> {
             self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false });
             return;
         }
-        // `def look; attributes end` / `if nn == 0 then nn = 1; actlist[0] = x end`:
+        // `if nn == 0 then nn = 1; actlist[0] = x end`:
         // the one-line body is split at `;`, so the `end` that closes the block
         // arrives as the last word of a plain statement. Read as a word it leaked
         // `n:end` and left the enclosing block/function open to the end of the file.
-        if matches!(self.lang.tag, "RB" | "LUA" | "EX") && self.trailing_closer(stmt) {
+        if matches!(self.lang.tag, "LUA" | "EX") && self.trailing_closer(stmt) {
             self.simple_statement(&stmt[..stmt.len() - 1]);
             self.close_end_block();
             return;
@@ -8149,7 +8084,7 @@ impl<'a> Parser<'a> {
             "KT" | "SCALA" => matches!(word, "const" | "val" | "var"),
             "PAS" | "GROOVY" => matches!(word, "const" | "var"),
             "RS" => matches!(word, "const" | "let" | "mut"),
-            "PL" | "RB" => matches!(word, "my" | "our" | "local"),
+            "PL" => matches!(word, "my" | "our" | "local"),
             "SH" => matches!(word, "local"),
             _ => false,
         }
@@ -8640,42 +8575,6 @@ end
             "quoted require lost: {:?}",
             pl_facts.imports
         );
-    }
-
-    #[test]
-    fn ruby_do_block_params_end_the_header_line() {
-        let rb_src = b"def f(xs)\n  xs.each do |k, v|\n    out = k.dup\n    use(out, v)\n  end\n  wrap(proc do |e|\n    a(e) if ok\n  end, proc do |e|\n    b(e) if ok\n  end)\nend\ndef after_f\n  1\nend\n";
-        let rb_lang = crate::langs::by_content("rb", rb_src).unwrap();
-        let rb_facts = parse(rb_src, rb_lang);
-        let f = rb_facts.symbols.iter().find(|s| s.name == "f").expect("f");
-        assert_eq!(f.end_line, 11, "f frame broken: {:?}", f);
-        assert!(
-            f.events.contains("[\"a\",3,[\"out\"]"),
-            "assignment merged onto do-header line 2: {}",
-            f.events
-        );
-        assert!(
-            !f.events.contains("[\"a\",2,"),
-            "do-header misread as assignment: {}",
-            f.events
-        );
-        assert!(rb_facts.symbols.iter().any(|s| s.name == "after_f" && s.line == 12));
-    }
-
-    #[test]
-    fn ruby_endless_method_closes_its_own_frame() {
-        let rb_src = b"def outer\n  obj = Object.new\n  def obj.flag?(col) = col.name == \"a\"\n  def self.name = \"X\"\n  def setter=(v)\n    @v = v\n  end\n  obj.flag?(1)\nend\ndef next_fn\n  42\nend\n";
-        let rb_lang = crate::langs::by_content("rb", rb_src).unwrap();
-        let rb_facts = parse(rb_src, rb_lang);
-        let outer = rb_facts.symbols.iter().find(|s| s.name == "outer").expect("outer");
-        assert_eq!(outer.end_line, 9, "outer frame leaked: {:?}", outer);
-        let flag = rb_facts.symbols.iter().find(|s| s.name == "flag?").expect("flag?");
-        assert_eq!(flag.line, 3);
-        assert_eq!(flag.end_line, 3);
-        let setter = rb_facts.symbols.iter().find(|s| s.name == "setter").expect("setter");
-        assert_eq!(setter.line, 5);
-        assert_eq!(setter.end_line, 7);
-        assert!(rb_facts.symbols.iter().any(|s| s.name == "next_fn" && s.line == 10));
     }
 
     #[test]
