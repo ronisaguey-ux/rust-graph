@@ -95,6 +95,7 @@ const TYPESCRIPT_VALID: &[(&str, &str)] = &[
     ),
     ("collection.ts", "export_statement"),
     ("config.ts", "export_statement export_statement export_statement export_statement type_alias_declaration lexical_declaration function_declaration export_statement"),
+    ("dashboard_setup.test.ts", "expression_statement"),
     (
         "guards.ts",
         "export_statement export_statement export_statement export_statement export_statement export_statement export_statement export_statement export_statement export_statement",
