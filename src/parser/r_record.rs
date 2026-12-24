@@ -53,7 +53,21 @@ pub(crate) trait Sink {
     fn event(&mut self, text: &str);
     fn call(&mut self, path: String, line: u32) -> usize;
     /// Opens a function: what follows is written onto it until `close`.
-    fn open(&mut self, name: String, params: Vec<String>, line: u32);
+    fn open(&mut self, name: String, params: Vec<String>, line: u32) {
+        self.open_in(name, String::new(), params, line);
+    }
+    /// Opens a function of the type or the module `owner`.
+    fn open_in(&mut self, name: String, owner: String, params: Vec<String>, line: u32) {
+        let _ = owner;
+        self.open(name, params, line);
+    }
+    /// Opens a type or a module: what follows is written around it, and the
+    /// functions in it are its members.
+    fn contain(&mut self, _name: String, _bases: Vec<String>, _line: u32) {}
+    /// The type or the module whose body is being read.
+    fn owner(&self) -> String {
+        String::new()
+    }
     fn close(&mut self, end: u32);
 }
 
@@ -154,13 +168,13 @@ pub(crate) fn unquote(text: &[u8]) -> String {
     String::from_utf8_lossy(inner).into_owned()
 }
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     push_string(&mut out, text);
     out
 }
 
-fn atom(path: &str) -> String {
+pub(crate) fn atom(path: &str) -> String {
     format!("[\"n\",{}]", quoted(path))
 }
 

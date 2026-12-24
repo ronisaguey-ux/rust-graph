@@ -8,7 +8,7 @@
 use super::fortran::MAX_DEPTH;
 use super::r_record::{unquote, Arg, Expr, Function, Node, Sink, Writer};
 use super::{Frame, FrameKind, Kind, Parser, Token};
-use crate::facts::{Facts, KIND_FUNCTION};
+use crate::facts::{Facts, KIND_CLASS, KIND_FUNCTION};
 use crate::lexer::r_tokens::constant;
 
 /// How tightly an operator holds its sides, and whether it groups to the right.
@@ -72,19 +72,21 @@ impl Sink for Parser<'_> {
         calls.len() - 1
     }
 
-    fn open(&mut self, name: String, params: Vec<String>, line: u32) {
-        let symbol = self.add_symbol(name, String::new(), KIND_FUNCTION, line, params);
-        self.frames.push(Frame {
-            kind: FrameKind::Function,
-            symbol,
-            class: String::new(),
-            receiver: String::new(),
-            col: 0,
-            saved: None,
-            defines: Some(symbol),
-            type_only: false,
-            initialiser: false,
-        });
+    fn open_in(&mut self, name: String, owner: String, params: Vec<String>, line: u32) {
+        let symbol = self.add_symbol(name, owner, KIND_FUNCTION, line, params);
+        self.record_frame(FrameKind::Function, symbol, String::new(), symbol);
+    }
+
+    fn contain(&mut self, name: String, bases: Vec<String>, line: u32) {
+        let owner = self.owner();
+        let around = self.top().symbol;
+        let symbol = self.add_symbol(name.clone(), owner, KIND_CLASS, line, Vec::new());
+        self.facts.symbols[symbol].bases = bases;
+        self.record_frame(FrameKind::Class, around, name, symbol);
+    }
+
+    fn owner(&self) -> String {
+        self.frames.last().map_or_else(String::new, |frame| frame.class.clone())
     }
 
     fn close(&mut self, end: u32) {
@@ -94,6 +96,21 @@ impl Sink for Parser<'_> {
 }
 
 impl Parser<'_> {
+    /// A frame that writes onto `symbol` and defines `defines`.
+    fn record_frame(&mut self, kind: FrameKind, symbol: usize, class: String, defines: usize) {
+        self.frames.push(Frame {
+            kind,
+            symbol,
+            class,
+            receiver: String::new(),
+            col: 0,
+            saved: None,
+            defines: Some(defines),
+            type_only: false,
+            initialiser: false,
+        });
+    }
+
     pub(super) fn run_r(&mut self) {
         let mut toks = Vec::new();
         loop {
