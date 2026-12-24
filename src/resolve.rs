@@ -982,10 +982,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     /// The one member named `name` whose owner is a type declared in `file`.
-    /// `None` when no member matches or when two owners claim the name.
+    /// `None` when no member matches or when two owners claim the name; the
+    /// first row stands for the overloads of one owner.
     fn same_file_member(&self, file: u32, name: &str) -> Option<Row> {
         let name = hash(name);
-        let mut found = None;
+        let mut found: Option<Row> = None;
         for &row in self.index.rows_in(file) {
             let Some((owner, _)) = self.row_parts(&row) else {
                 continue;
@@ -993,10 +994,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if row.name != name || owner.is_empty() || !self.index.class_in(file, hash(&owner)) {
                 continue;
             }
-            if found.is_some() {
-                return None;
+            match found {
+                Some(first) if first.owner != row.owner => return None,
+                Some(_) => {}
+                None => found = Some(row),
             }
-            found = Some(row);
         }
         found
     }
