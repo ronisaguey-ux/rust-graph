@@ -25,6 +25,8 @@ mod julia;
 pub(crate) mod julia_record;
 #[path = "parser/julia_tree.rs"]
 pub(crate) mod julia_tree;
+#[path = "parser/nim.rs"]
+mod nim;
 #[path = "parser/nim_record.rs"]
 pub(crate) mod nim_record;
 #[path = "parser/nim_tree.rs"]
