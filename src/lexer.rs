@@ -36,6 +36,10 @@ mod ruby_scan;
 pub(crate) mod ruby_tokens;
 
 /// The Nim cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_e/d_scan.rs"]
+pub(crate) mod d_scan;
+#[path = "../crates/deep-grammars/src/batch_e/d_tokens.rs"]
+pub(crate) mod d_tokens;
 #[path = "../crates/deep-grammars/src/batch_e/nim_scan.rs"]
 pub(crate) mod nim_scan;
 #[path = "../crates/deep-grammars/src/batch_e/nim_tokens.rs"]
