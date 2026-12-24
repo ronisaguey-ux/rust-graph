@@ -25,8 +25,7 @@ impl Sink for Walker<'_> {
         self.stack.push(Frame { node: 0, symbol, class, receiver, container: false, defines: Some(symbol) });
     }
 
-    fn contain(&mut self, name: String, bases: Vec<String>, line: u32) {
-        let owner = self.owner();
+    fn contain_in(&mut self, name: String, owner: String, bases: Vec<String>, line: u32) {
         let around = self.stack.last().map_or(0, |frame| frame.symbol);
         let symbol = self.add_symbol(name.clone(), owner, KIND_CLASS, line, Vec::new());
         self.facts.symbols[symbol].bases = bases;
