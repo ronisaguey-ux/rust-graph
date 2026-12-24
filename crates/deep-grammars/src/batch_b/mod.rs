@@ -14,10 +14,11 @@
 pub mod php;
 pub mod ruby;
 pub mod ruby_scan;
+pub mod ruby_tokens;
 pub mod scala;
 pub mod swift;
 
-use super::batch_e::crystal_scan;
+use super::batch_e::{crystal_scan, crystal_tokens};
 
 #[cfg(test)]
 mod tests {
