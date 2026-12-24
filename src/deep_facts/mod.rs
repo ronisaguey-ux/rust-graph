@@ -40,7 +40,6 @@ mod c;
 mod clojure;
 mod cobol;
 mod cpp;
-mod crystal;
 mod csharp;
 mod d;
 mod dart;
@@ -996,9 +995,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
     }
-    if lang == Lang::Crystal {
-        walker.augment_crystal_r54();
-    }
     if lang == Lang::Java {
         walker.augment_java_r40();
         if lang == Lang::Java { walker.augment_java_r46(); }
@@ -1137,7 +1133,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Kotlin {
         walker.augment_kotlin();
-        walker.augment_crystal_r49b();
         walker.augment_kotlin_r42();
         walker.augment_kotlin_r2();
     }
