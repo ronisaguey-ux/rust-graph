@@ -142,6 +142,8 @@ struct Frame {
     /// The body of a C# object or collection initialiser: `new Dto { A = 1 }`.
     /// Its `Name = value` statements set members, not variables.
     initialiser: bool,
+    /// The body of a C# enum: a comma ends each member.
+    enumerators: bool,
 }
 
 #[derive(Default)]
@@ -406,6 +408,7 @@ impl<'a> Parser<'a> {
             defines: None,
         type_only: false,
         initialiser: false,
+        enumerators: false,
         });
         if self.lang.tag == "F90" {
             self.run_fortran();
@@ -1257,6 +1260,9 @@ impl<'a> Parser<'a> {
                 self.declaring = true;
                 self.end_statement();
             }
+            b',' if self.brackets.is_empty() && self.frames.last().is_some_and(|frame| frame.enumerators) => {
+                self.end_statement();
+            }
             b',' if self.lang.tag == "RS"
                 && self.brackets.is_empty()
                 && self.stmt.iter().any(|token| self.is_op(token, b"=>")) =>
@@ -1383,6 +1389,13 @@ impl<'a> Parser<'a> {
             && self.stmt.iter().any(|token| token.kind == Kind::Ident && self.raw(token) == b"enum")
     }
 
+    /// `[Flags] public enum Mode : byte {`
+    fn cs_enum_head(&self) -> bool {
+        self.lang.tag == "CS"
+            && self.brackets.is_empty()
+            && self.stmt.iter().rev().take(6).any(|token| token.kind == Kind::Ident && self.raw(token) == b"enum")
+    }
+
     fn on_open_brace(&mut self, token: Token) {
         // `r.(interface{ ForceFlush(ctx) error })`: the interface type of a
         // type assertion. Its members are method specifications, not calls,
@@ -1438,6 +1451,7 @@ impl<'a> Parser<'a> {
             }
             let macro_body = self.macro_rules_head();
             let initialiser = self.lang.tag == "CS" && self.cs_new_initialiser();
+            let enumerators = self.cs_enum_head();
             let before = self.frames.len();
             self.open_block();
             // `const a = 1, d = function (e, t) { this.type = e, this.x = t; };`:
@@ -1453,6 +1467,9 @@ impl<'a> Parser<'a> {
             if initialiser && self.frames.len() > before {
                 self.frames[before].initialiser = true;
             }
+            if enumerators && self.frames.len() > before {
+                self.frames[before].enumerators = true;
+            }
             if conditional {
                 self.conditional_type_open = true;
             }
@@ -1466,6 +1483,23 @@ impl<'a> Parser<'a> {
     /// (`new() {`, `new[] {`, `new T() {`, `return new T {`), rather than a
     /// member-hiding `new` modifier (`public new void Foo() {`,
     /// `new string? SkipReason { get; }`).
+    /// `=> from x in xs select new object[] {`, `=> Syntax() is Attribute {`: the
+    /// body behind the arrow of a member is a value, and so is a brace in it.
+    fn cs_arrow_value(&self, last: &Token) -> bool {
+        let mut depth = 0i32;
+        let arrow = self.stmt.iter().any(|token| {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" => depth += 1,
+                    b")" | b"]" => depth -= 1,
+                    raw => return depth == 0 && raw == b"=>",
+                }
+            }
+            false
+        });
+        arrow && (self.is_op(last, b"]") || (last.kind == Kind::Ident && self.raw(last) != b"switch"))
+    }
+
     fn cs_new_initialiser(&self) -> bool {
         let mut depth = 0i32;
         let mut in_where = false;
@@ -2001,6 +2035,7 @@ impl<'a> Parser<'a> {
         }
         if !self.brackets.is_empty() {
             return (self.is_op(&last, b")") && self.function_word_in_tail())
+                || (self.lang.tag == "CS" && self.raw(&last) == b"delegate")
                 || self.expr_class_at(&self.stmt).is_some();
         }
         // `'label: { ... }`: a labeled block is a block of statements, not a
@@ -2106,6 +2141,12 @@ impl<'a> Parser<'a> {
         if self.go_header_open() {
             return true;
         }
+        // `enum Mode { Read, Write }`: the names are members, not the keys of a
+        // value. Read as one, the enum had no end and took the next declaration
+        // with it, class and all.
+        if self.cs_enum_head() {
+            return true;
+        }
         // Go's `else {` always opens a block: `x, e := h(1)` behind it reads as
         // a field list `{x, ...` to the lookahead, which merged the else body
         // into one value on the `else` line.
@@ -2193,6 +2234,8 @@ impl<'a> Parser<'a> {
             if raw != b")"
                 && raw != b">"
                 && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS") && raw == b">>")
+                // `where T : IStore? {`: no C# value opens with a brace.
+                && !(self.lang.tag == "CS" && raw == b"?")
                 && !dart_block_op
                 && !zig_block_op
                 && raw != b"]"
@@ -2233,6 +2276,8 @@ impl<'a> Parser<'a> {
         // a member function, never a JS-style `const { a } = x` destructuring.
         if last_word.is_some_and(|word| {
             VALUE_FOLLOWS.contains(&word.as_str()) && !(self.lang.tag == "CPP" && word == "const")
+                // `x is { Size: 1 } y`: the brace opens a pattern.
+                || self.lang.tag == "CS" && matches!(word.as_str(), "is" | "not" | "and" | "or")
         }) {
             return false;
         }
@@ -2247,7 +2292,7 @@ impl<'a> Parser<'a> {
         // `new List<int>() { 1, 2, 3 }`, `new() { ... }`, `return new[] { ... }`:
         // a C# object, collection, or array initialiser is part of the
         // enclosing expression, not a statement block.
-        if self.lang.tag == "CS" && self.cs_new_initialiser() {
+        if self.lang.tag == "CS" && (self.cs_new_initialiser() || self.cs_arrow_value(&last)) {
             return false;
         }
         // `new Boolean[] { Boolean.FALSE, Boolean.TRUE }`: in Java a `{` after
@@ -2577,6 +2622,10 @@ impl<'a> Parser<'a> {
             if self.lang.defs.iter().any(|word| word.as_bytes() == self.raw(&self.stmt[cursor - 1])) {
                 return true;
             }
+            // `Run(delegate (Row row) {`
+            if self.lang.tag == "CS" && self.raw(&self.stmt[cursor - 1]) == b"delegate" {
+                return true;
+            }
             cursor -= 1;
         }
         if cursor > 0 && self.is_op(&self.stmt[cursor - 1], b"*") {
@@ -2858,7 +2907,7 @@ impl<'a> Parser<'a> {
                 stmt.drain(..label);
             }
         }
-        if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC" | "CS")
             && stmt.len() >= 2
             && stmt[0].kind == Kind::Ident
             && self.is_op(&stmt[1], b":")
@@ -2967,6 +3016,8 @@ impl<'a> Parser<'a> {
             self.stmt.clear();
             return;
         }
+        let scoped = self.cs_scoped_headers(&stmt);
+        stmt.drain(..scoped);
         // `case 1:` and `default:` label the block that follows: the CST writes
         // no event for the label, and a label is not a value.
         let label_only = matches!(
@@ -2980,7 +3031,7 @@ impl<'a> Parser<'a> {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
-            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false });
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
         } else if self.lang.tag == "SWIFT" && self.swift_subscript_head(&stmt) {
             // `subscript(_ name: String) -> String? { get … set … }` declares a
             // computed subscript, not a function. The CST names no `subscript`
@@ -2991,7 +3042,7 @@ impl<'a> Parser<'a> {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
-            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false });
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
         } else if self.head_word(&stmt).is_some_and(|word| word == "extern")
             && (self.lang.tag == "RS"
                 || (matches!(self.lang.tag, "C" | "CPP" | "OBJC")
@@ -3006,7 +3057,7 @@ impl<'a> Parser<'a> {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
-            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false });
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
         } else if self.lang.tag == "RS"
             && stmt.len() > 2
             && stmt.last().is_some_and(|token| self.raw(token) == b"else")
@@ -3019,7 +3070,7 @@ impl<'a> Parser<'a> {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
-            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false });
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
         } else if let Some((name, bases)) = self.class_head(&stmt).or_else(|| {
             matches!(self.lang.tag, "JS" | "JSX" | "TS" | "TSX")
                 .then(|| {
@@ -3078,7 +3129,7 @@ impl<'a> Parser<'a> {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
-            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false });
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
             if typedef_block {
                 self.typedef_block = Some(self.frames.len());
             }
@@ -3087,13 +3138,30 @@ impl<'a> Parser<'a> {
         self.stmt = stmt;
     }
 
+    /// `using (Stream file = Open(path)) fixed (byte* p = data) …`: a header that
+    /// scopes a resource is the statement written in it, and what follows is
+    /// read as if it stood alone. The number of tokens the headers take.
+    fn cs_scoped_headers(&mut self, stmt: &[Token]) -> usize {
+        let mut at = 0;
+        while self.lang.tag == "CS" {
+            let word = at + usize::from(self.word_at(stmt, at).as_deref() == Some("await"));
+            if !matches!(self.word_at(stmt, word).as_deref(), Some("using" | "fixed")) {
+                break;
+            }
+            let Some(end) = self.matching_close(stmt, word + 1) else { break };
+            self.statement(&stmt[word + 2..end]);
+            at = end + 1;
+        }
+        at
+    }
+
     fn open_control(&mut self, mut stmt: &[Token], col: u32) {
         let mut peeled = false;
-        while matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX")
+        while matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX" | "CS")
             && self
                 .word_at(stmt, 0)
                 .as_deref()
-                .is_some_and(|w| matches!(w, "if" | "for" | "while"))
+                .is_some_and(|w| matches!(w, "if" | "for" | "while") || (self.lang.tag == "CS" && matches!(w, "foreach" | "lock")))
         {
             let Some(end) = self.matching_close(stmt, 1) else { break };
             // `for (const e of expr) switch (e.kind) {`: a braceless body may
@@ -3103,11 +3171,13 @@ impl<'a> Parser<'a> {
             if !self
                 .word_at(stmt, end + 1)
                 .as_deref()
-                .is_some_and(|w| matches!(w, "if" | "for" | "while" | "switch"))
+                .is_some_and(|w| {
+                    matches!(w, "if" | "for" | "while" | "switch") || (self.lang.tag == "CS" && matches!(w, "foreach" | "lock"))
+                })
             {
                 break;
             }
-            if self.word_at(stmt, 0).as_deref() == Some("for") {
+            if matches!(self.word_at(stmt, 0).as_deref(), Some("for" | "foreach")) {
                 self.loop_header(&stmt[2..end], stmt[0].line);
             } else {
                 self.expression_event("x", &stmt[2..end]);
@@ -3128,7 +3198,7 @@ impl<'a> Parser<'a> {
                 let symbol = self.top().symbol;
                 let class = self.top().class.clone();
                 let receiver = self.top().receiver.clone();
-                self.frames.push(Frame { kind: FrameKind::Control, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false });
+                self.frames.push(Frame { kind: FrameKind::Control, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
                 return;
             }
         }
@@ -3138,7 +3208,7 @@ impl<'a> Parser<'a> {
         let symbol = self.top().symbol;
         let class = self.top().class.clone();
         let receiver = self.top().receiver.clone();
-        self.frames.push(Frame { kind: FrameKind::Control, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false });
+        self.frames.push(Frame { kind: FrameKind::Control, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
     }
 
     /// `["f"]`: this arm has no condition, so the arms together cover every case.
@@ -3533,6 +3603,7 @@ impl<'a> Parser<'a> {
             defines: Some(index),
             type_only: false,
             initialiser: false,
+        enumerators: false,
         });
     }
 
@@ -3549,6 +3620,7 @@ impl<'a> Parser<'a> {
             defines: Some(index),
         type_only: false,
         initialiser: false,
+        enumerators: false,
         });
     }
 
@@ -4019,6 +4091,11 @@ impl<'a> Parser<'a> {
 
     fn brace_statement(&mut self, stmt: &[Token]) {
         let rearmed = std::mem::take(&mut self.rearmed);
+        let scoped = self.cs_scoped_headers(stmt);
+        if scoped > 0 {
+            self.brace_statement(&stmt[scoped..]);
+            return;
+        }
         let word = self.head_word(stmt);
         if matches!(word.as_deref(), Some("case" | "default")) {
             if self.top().kind == FrameKind::Control {
@@ -4528,7 +4605,7 @@ impl<'a> Parser<'a> {
                 let symbol = self.top().symbol;
                 let class = self.top().class.clone();
                 let receiver = self.top().receiver.clone();
-                self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false });
+                self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
             }
             return;
         }
@@ -4545,7 +4622,7 @@ impl<'a> Parser<'a> {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
-            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false });
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
             return;
         }
         // `if nn == 0 then nn = 1; actlist[0] = x end`:
@@ -4632,6 +4709,7 @@ impl<'a> Parser<'a> {
                             defines: None,
                         type_only: false,
                         initialiser: false,
+        enumerators: false,
                         });
                     }
                 }
@@ -5607,6 +5685,14 @@ impl<'a> Parser<'a> {
                     // ternary bails elsewhere are load-bearing (the kotlin lambda
                     // arrow test caught exactly that when this ran everywhere).
                     if matches!(self.lang.tag, "CS" | "SWIFT" | "JAVA") {
+                        // `Node? next = last ? null : row.Next;`: the first `?`
+                        // ends the type of the name that is assigned.
+                        if self.lang.tag == "CS"
+                            && toks.get(index + 1).is_some_and(|t| t.kind == Kind::Ident)
+                            && toks.get(index + 2).is_some_and(|t| self.is_op(t, b"="))
+                        {
+                            continue;
+                        }
                         // The `:` must sit at the `?`'s own depth. A named
                         // argument's `:` inside a call (`Register<A, object?>(
                         // nameof(X), enableDataValidation: true)`) is not a
@@ -5676,6 +5762,11 @@ impl<'a> Parser<'a> {
                                 || toks
                                     .get(index.wrapping_sub(1))
                                     .is_some_and(|prev| prev.kind == Kind::Ident && self.raw(prev) == b"chan")))
+                        // `public void operator +=(int by)` declares the operator.
+                        && !(self.lang.tag == "CS"
+                            && toks
+                                .get(index.wrapping_sub(1))
+                                .is_some_and(|prev| prev.kind == Kind::Ident && matches!(self.raw(prev), b"operator" | b"checked")))
                         && !(matches!(self.lang.tag, "TS" | "TSX") && angle > 0) =>
                 {
                     found = Some(index);
@@ -5713,8 +5804,16 @@ impl<'a> Parser<'a> {
         {
             index += 1;
         }
+        // `readonly record struct Point(int X) {`
+        if self.lang.tag == "CS"
+            && self.word_at(toks, index).as_deref() == Some("record")
+            && matches!(self.word_at(toks, index + 1).as_deref(), Some("struct" | "class"))
+        {
+            index += 1;
+        }
         let keyword = self.word_at(toks, index)?;
-        if !self.lang.classes.contains(&keyword.as_str()) {
+        // `private @class Value { get; set; }`: a C# type somebody named `class`.
+        if !self.lang.classes.contains(&keyword.as_str()) || (self.lang.tag == "CS" && self.raw(&toks[index]).starts_with(b"@")) {
             return None;
         }
         let mut at = index + 1;
@@ -6288,10 +6387,21 @@ impl<'a> Parser<'a> {
         let (name, owner, _) = self.name_chain(&toks[..end], start);
         let rhs = &toks[equal + 1..];
         let mut skip = 0;
-        while self.word_at(rhs, skip).is_some_and(|word| word == "async" || word == "local") {
+        while self
+            .word_at(rhs, skip)
+            .is_some_and(|word| word == "async" || word == "local" || (word == "static" && self.lang.tag == "CS"))
+        {
             skip += 1;
         }
         let first = self.word_at(rhs, skip);
+        // `closed = delegate (object sender, EventArgs e) { … };`
+        if self.lang.tag == "CS" && rhs.get(skip).is_some_and(|word| self.raw(word) == b"delegate") {
+            let (params, body) = match self.group_at(rhs, skip + 1) {
+                Some((inner, close)) => (self.params(&rhs[inner..close]), close + 1),
+                None => (Vec::new(), skip + 1),
+            };
+            return Some(Head { name, owner, params, body: Some(equal + 1 + body), assigned_name: true, ..Head::default() });
+        }
         if first.as_deref().is_some_and(|word| self.lang.defs.contains(&word) || word == "lambda") {
             let mut head = if first.as_deref() == Some("lambda") {
                 let colon = rhs.iter().position(|token| self.is_op(token, b":"))?;
@@ -6750,6 +6860,8 @@ impl<'a> Parser<'a> {
         if stmt.is_empty() {
             return;
         }
+        let scoped = self.cs_scoped_headers(stmt);
+        let stmt = &stmt[scoped..];
         let Some(first) = stmt.first() else { return };
         let line = first.line;
         if let Some(head) = self.assigned_head(stmt).filter(|head| head.body.is_some()) {
@@ -6765,7 +6877,7 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self, stmt: &[Token]) {
-        if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC" | "CS")
             && stmt.len() >= 2
             && stmt[0].kind == Kind::Ident
             && self.is_op(&stmt[1], b":")
@@ -8058,6 +8170,27 @@ impl<'a> Parser<'a> {
                 .map(|(_, token)| token.clone())
                 .collect();
             unasserted.as_slice()
+        } else if self.lang.tag == "CS" && toks.iter().any(|token| matches!(self.raw(token), b"!" | b"<" | b"?")) {
+            // `_socket!.Max = v`, `Pool<T>.s_size = v`: neither the mark nor the
+            // type arguments are part of the path.
+            let mut kept: Vec<Token> = Vec::with_capacity(toks.len());
+            let mut at = 0;
+            while at < toks.len() {
+                let after = self.skip_generics(toks, at);
+                let marked = at > 0 && at + 1 < toks.len() && self.is_non_null_assertion(&toks[at - 1], &toks[at], &toks[at + 1]);
+                if after > at && toks.get(after).is_some_and(|token| self.is_op(token, b".")) {
+                    at = after;
+                } else {
+                    // `rows?[i].Size = v` binds a member of `rows`.
+                    let conditional = self.is_op(&toks[at], b"?") && toks.get(at + 1).is_some_and(|token| self.is_op(token, b"["));
+                    if !marked && !conditional {
+                        kept.push(toks[at].clone());
+                    }
+                    at += 1;
+                }
+            }
+            unasserted = kept;
+            unasserted.as_slice()
         } else if self.lang.tag == "ZIG"
             && toks.windows(2).any(|w| {
                 self.is_op(&w[0], b".")
@@ -8382,6 +8515,10 @@ impl<'a> Parser<'a> {
     /// rather than an assignment or compound expression like `(a = b).c = d`.
     fn is_receiver_group(&self, inner: &[Token], allow_star: bool) -> bool {
         if inner.is_empty() {
+            return false;
+        }
+        // `((IStore)this).Size = v`: a value that is cast is no path.
+        if self.lang.tag == "CS" && self.is_op(&inner[0], b"(") {
             return false;
         }
         let mut i = 0;

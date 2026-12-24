@@ -107,6 +107,7 @@ impl Parser<'_> {
             defines: Some(defines),
             type_only: false,
             initialiser: false,
+            enumerators: false,
         });
     }
 
