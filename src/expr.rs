@@ -203,7 +203,9 @@ pub mod prof {
 pub fn lexeme(src: &[u8], token: &Token, lang: &Language) -> String {
     let _probe = prof::on().then(|| prof::Probe::enter(11));
     let text = String::from_utf8_lossy(&src[token.start as usize..token.end as usize]);
-    if lang.case_insensitive {
+    if lang.tag == "CS" {
+        text.strip_prefix('@').unwrap_or(&text).to_string()
+    } else if lang.case_insensitive {
         text.to_ascii_lowercase()
     } else {
         text.into_owned()
@@ -1055,6 +1057,10 @@ impl Emit<'_> {
                     // A brace group is a struct literal, where `..base` is an
                     // update that names a value the CST keeps; only a call's or a
                     // subscript's prefix range is the constant.
+                    if self.lang.tag == "CS" && opens_item && byte == b'.' && self.is_op(1, b".") {
+                        self.pos += 2;
+                        continue;
+                    }
                     if close != b'}' && opens_item && count == 0 && byte == b'.' && self.is_op(1, b".") {
                         out.truncate(at);
                         out.push('0');
@@ -1609,37 +1615,11 @@ impl Emit<'_> {
                 }
             }
         }
-        // `(ushort)((codePoint + idDelta) & 0xFFFF)`: a C# cast of a
-        // parenthesized expression has `(` right after `)`, so without skipping
-        // the predefined type the chain read it as a call on the type name.
-        if self.lang.tag == "CS"
-            && self.word(1).is_some_and(|word| {
-                matches!(
-                    word.as_str(),
-                    "bool"
-                        | "byte"
-                        | "sbyte"
-                        | "char"
-                        | "decimal"
-                        | "double"
-                        | "float"
-                        | "int"
-                        | "uint"
-                        | "nint"
-                        | "nuint"
-                        | "long"
-                        | "ulong"
-                        | "short"
-                        | "ushort"
-                        | "object"
-                        | "string"
-                )
-            })
-            && self.is_op(2, b")")
-            && self.is_op(3, b"(")
-        {
-            self.pos += 3;
-            self.group(out);
+        // `(ushort)(a + b)`, `(Name)(object)(x)`: in C# a type in parentheses in
+        // front of a group casts it. The group is the operand, not arguments.
+        if let Some(close) = Some(self.pos).filter(|_| self.lang.tag == "CS").and_then(|open| self.cs_cast_end(open)) {
+            out.push_str(&names_form(&self.cs_type_names(self.pos + 1, close)));
+            self.pos = close + 1;
             return;
         }
         self.pos += 1;
@@ -1679,6 +1659,72 @@ impl Emit<'_> {
             _ => (format!("[\"t\",[{items}]]"), String::new()),
         };
         self.chain(out, value, path, line);
+    }
+
+    /// Where the group at `open` closes when it is a type and another group
+    /// follows it: `(System.Func<int, T?>[])(x)`, `(void*)(start + 1)`.
+    fn cs_cast_end(&self, open: usize) -> Option<usize> {
+        let mut at = self.cs_type_end(open + 1)?;
+        while self.op_byte_at(at) == b'*' {
+            at += 1;
+        }
+        (self.op_byte_at(at) == b')' && self.op_byte_at(at + 1) == b'(').then_some(at)
+    }
+
+    /// The token behind the C# type at `at`: a dotted name, its type arguments,
+    /// `?` and array ranks.
+    fn cs_type_end(&self, mut at: usize) -> Option<usize> {
+        loop {
+            if self.toks.get(at)?.kind != Kind::Ident {
+                return None;
+            }
+            at += 1;
+            if self.op_byte_at(at) == b'<' {
+                at = self.cs_type_arguments_end(at)?;
+            }
+            if !self.toks.get(at).is_some_and(|token| self.raw_is(token, b".") || self.raw_is(token, b"::")) {
+                break;
+            }
+            at += 1;
+        }
+        loop {
+            match self.op_byte_at(at) {
+                b'?' if self.toks.get(at).is_some_and(|token| self.raw_is(token, b"?")) => at += 1,
+                b'[' => {
+                    while self.op_byte_at(at + 1) == b',' {
+                        at += 1;
+                    }
+                    if self.op_byte_at(at + 1) != b']' {
+                        break;
+                    }
+                    at += 2;
+                }
+                _ => break,
+            }
+        }
+        Some(at)
+    }
+
+    /// The token behind the C# type argument list that opens at `open`. Only
+    /// what a type is written with can stand in it: `a < b && c > (d)` compares.
+    fn cs_type_arguments_end(&self, open: usize) -> Option<usize> {
+        let mut depth = 0i32;
+        for at in open..self.toks.len() {
+            let token = &self.toks[at];
+            match &self.src[token.start as usize..token.end as usize] {
+                b"<" => depth += 1,
+                b">" => depth -= 1,
+                b">>" => depth -= 2,
+                b">>>" => depth -= 3,
+                b"." | b"::" | b"," | b"?" | b"[" | b"]" | b"(" | b")" | b"*" => {}
+                _ if token.kind == Kind::Ident => {}
+                _ => return None,
+            }
+            if depth <= 0 {
+                return (depth == 0).then_some(at + 1);
+            }
+        }
+        None
     }
 
     /// `[receiver selector]` at the cursor, read as one call. Objective-C has
@@ -2146,6 +2192,8 @@ impl Emit<'_> {
         let ident_start = token.start as usize;
         let line = token.line;
         let word = lexeme(self.src, token, self.lang);
+        // C#'s `@this` is a parameter somebody named `this`.
+        let verbatim = self.lang.tag == "CS" && self.src[ident_start] == b'@';
         if self.lang.call_words.contains(&word.as_str()) {
             self.pos += 1;
             if let Some(name) = self.word(0) {
@@ -2158,34 +2206,6 @@ impl Emit<'_> {
                 }
             }
             return;
-        }
-        // `void MapFrom<TValueResolver>(Expression<...> e) where ...;` in an
-        // interface, or `public T Get<T>(int a)`: a C# generic method
-        // declaration. The type parameters sit between the name and its
-        // parameter list, and read as comparisons they put `MapFrom` and its
-        // type parameter into the record as names, where the CST writes the
-        // method's call with its parameters. Only a name that follows a type
-        // word opens a declaration: `Gen<T>(a)` after `=` or `return` is a
-        // generic invocation the CST writes as names, and is left alone.
-        if self.lang.tag == "CS"
-            && self.pos > 0
-            && self.toks[self.pos - 1].kind == Kind::Ident
-            && !matches!(
-                lexeme(self.src, &self.toks[self.pos - 1], self.lang).as_str(),
-                "return" | "new" | "await" | "throw" | "case" | "is" | "as" | "in" | "out" | "ref" | "yield" | "else" | "when"
-            )
-            && self.op_byte(1) == b'<'
-        {
-            if let Some(after) = self.skip_balanced(self.pos + 1, b"<", b">") {
-                if self.op_byte_at(after) == b'(' && self.bodyless {
-                    self.pos = after + 1;
-                    let id = self.new_call(word.clone(), line);
-                    let mut args = String::new();
-                    self.list(&mut args, b')', true);
-                    out.push_str(&format!("[\"c\",{id},0,[{args}]]"));
-                    return;
-                }
-            }
         }
         // Scala's `new Foo { ... }` and `new A with B { ... }` build an
         // anonymous class: a constructor call on the first type, not a run of
@@ -2231,11 +2251,6 @@ impl Emit<'_> {
         // argument list. The one-pass reader dropped `new` as noise and then
         // stopped the chain at `<`, so the value was the class name where the
         // CST writes a call (java, the largest cluster in the shape table).
-        // C# is the same shape and the same fix makes it *worse* (csharp
-        // 14,643 -> 15,031 losing): its CST writes `new List<int>()` as a call
-        // with no callee and no argument, and a call the lexer names then has
-        // no atom in that value to be covered by, where the merge of names it
-        // replaced was excused. That is the C# reader's gap, not this one.
         // `new System.NotSupportedException()`: a C# qualified constructor call
         // constructs the named type rather than calling a method on the
         // namespace prefix, so its receiver is empty (`0`).
@@ -2256,10 +2271,17 @@ impl Emit<'_> {
                     }
                 }
             }
-            if name.contains('.') && self.op_byte(at) == b'(' {
+            let types = self.pos + at;
+            let open = if self.op_byte(at) == b'<' { self.cs_type_arguments_end(types) } else { Some(types) };
+            if let Some(open) = open.filter(|&open| name.contains('.') && self.op_byte_at(open) == b'(') {
                 let line = self.toks[self.pos + 1].line;
-                self.pos += at;
-                self.chain(out, String::new(), name, line);
+                self.pos = open + 1;
+                let id = self.new_call(name, line);
+                let mut args = String::new();
+                self.list(&mut args, b')', true);
+                let mut value = String::new();
+                self.chain(&mut value, format!("[\"c\",{id},0,[{args}]]"), String::new(), line);
+                out.push_str(&with_names(self.cs_type_names(types, open), value));
                 return;
             }
         }
@@ -2549,7 +2571,8 @@ impl Emit<'_> {
             // `Var var = (Var) value; gen.push(var.ns.name.toString())`: `var` is
             // a reserved type name in Java, not a keyword, so a variable called
             // `var` is read through its members like any other receiver.
-            (NOISE.contains(&word.as_str())
+            ((NOISE.contains(&word.as_str())
+                && !(self.lang.tag == "CS" && (word == "lambda" || (word == "async" && self.async_is_a_name()))))
                 && !(self.lang.tag == "JAVA" && matches!(word.as_str(), "my" | "local" | "our" | "let"))
                 && !(self.lang.tag == "JAVA" && word == "var" && self.op_byte(1) == b'.')
                 // `in` and `ref` are ordinary Java identifiers: the shared list
@@ -2704,7 +2727,7 @@ impl Emit<'_> {
         // a C# delegate or extern declaration is not a call to `MyDelegate` or `kill`.
         // Stop reading the declaration header so `chain()` does not emit the declared
         // name as a call.
-        if self.lang.tag == "CS" && matches!(word.as_str(), "delegate" | "extern") {
+        if self.lang.tag == "CS" && !verbatim && matches!(word.as_str(), "delegate" | "extern") {
             self.pos = self.toks.len();
             return;
         }
@@ -2823,7 +2846,7 @@ impl Emit<'_> {
         // writes a field access on it as the receiver (`let this =
         // self.project(); this.done` -> `self.done`), so only a `this`
         // directly before `.` is read as the receiver.
-        let this_is_receiver = word == "this" && (self.lang.tag != "RS" || self.is_op(0, b"."));
+        let this_is_receiver = word == "this" && !verbatim && (self.lang.tag != "RS" || self.is_op(0, b"."));
         let head = if this_is_receiver || word == "self" || (!self.receiver.is_empty() && word == self.receiver) {
             "self".to_string()
         } else if self.lang.tag == "SWIFT"
@@ -2850,6 +2873,13 @@ impl Emit<'_> {
             push_string(out, &head);
             out.push(']');
             return;
+        }
+        if self.lang.tag == "CS" {
+            if let Some(end) = self.cs_uncalled_name() {
+                out.push_str(&names_form(&self.cs_type_names(self.pos - 1, end)));
+                self.pos = end;
+                return;
+            }
         }
         self.chain(out, String::new(), head, line);
         if self.lang.command_calls || self.lang.apply_calls {
@@ -3487,6 +3517,7 @@ impl Emit<'_> {
         let mut constructed = None;
         let mut type_arg_line = None;
         let mut generic_callee = false;
+        let mut type_names = Vec::new();
         loop {
             // `-> @Suppress("UNCHECKED_CAST") (ReverseOrderComparator as
             // Comparator<T>)`: in Kotlin an annotation decorates an expression
@@ -3565,6 +3596,8 @@ impl Emit<'_> {
             if matches!(self.lang.tag, "SWIFT" | "CS")
                 && self.is_op(0, b"!")
                 && matches!(self.op_byte(1), b'.' | b'[' | b'(')
+                // C#'s `where !(x)` negates what follows the word.
+                && (self.lang.tag == "SWIFT" || self.toks[self.pos - 1].end == self.toks[self.pos].start)
             {
                 self.pos += 1;
                 continue;
@@ -3575,6 +3608,18 @@ impl Emit<'_> {
                 if let Some(after) = self.skip_ts_type_args(self.pos) {
                     type_arg_line = Some(self.toks[self.pos].line);
                     generic_callee = self.lang.tag == "SWIFT";
+                    self.pos = after;
+                    continue;
+                }
+            }
+            // `services.Add<IStore, Store>(x)`, `Vector<float>.Zero`: C# type
+            // arguments belong to the name in front of them. The types stay in
+            // the value, beside the call or the member.
+            if self.lang.tag == "CS" && self.is_op(0, b"<") && !path.is_empty() {
+                let after = self.cs_type_arguments_end(self.pos);
+                if let Some(after) = after.filter(|&after| matches!(self.op_byte_at(after), b'(' | b'.')) {
+                    type_names.extend(self.cs_type_names(self.pos, after));
+                    type_arg_line = Some(self.toks[self.pos].line);
                     self.pos = after;
                     continue;
                 }
@@ -3802,13 +3847,60 @@ impl Emit<'_> {
             break;
         }
         let _ = line;
-        if path.is_empty() || path.starts_with('.') {
-            out.push_str(&value);
-        } else {
-            out.push_str("[\"n\",");
-            push_string(out, &path);
-            out.push(']');
+        if !path.is_empty() && !path.starts_with('.') {
+            value = names_form(&[path]);
         }
+        out.push_str(&with_names(type_names, value));
+    }
+
+    /// The names written in the C# type arguments between `from` and `to`.
+    fn cs_type_names(&self, from: usize, to: usize) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for at in from..to {
+            if self.toks[at].kind != Kind::Ident {
+                continue;
+            }
+            let word = lexeme(self.src, &self.toks[at], self.lang);
+            match names.last_mut() {
+                Some(name) if matches!(self.op_byte_at(at - 1), b'.' | b':') => {
+                    name.push('.');
+                    name.push_str(&word);
+                }
+                _ => names.push(word),
+            }
+        }
+        names
+    }
+
+    /// The token behind the C# name whose first word was just read, when the
+    /// group that follows it is no argument list: `where (x > 0)` and
+    /// `select (a, b)` are the words of a query, `x is Shape.Point(1, var y)`
+    /// takes a value apart and `operator Name[](Path p)` declares.
+    fn cs_uncalled_name(&self) -> Option<usize> {
+        if self.pos < 2 {
+            return None;
+        }
+        let text = |token: &Token| &self.src[token.start as usize..token.end as usize];
+        let previous = &self.toks[self.pos - 2];
+        let query = matches!(
+            text(&self.toks[self.pos - 1]),
+            b"where" | b"select" | b"orderby" | b"group" | b"by" | b"join" | b"on" | b"equals" | b"when"
+        );
+        if query && self.op_byte(0) == b'(' {
+            // Two values in a row: only a word between them can join them.
+            let joins = match previous.kind {
+                Kind::Ident => {
+                    !matches!(text(previous), b"return" | b"await" | b"throw" | b"in" | b"out" | b"ref" | b"else" | b"new")
+                }
+                Kind::Num | Kind::Str => true,
+                _ => matches!(text(previous), b")" | b"]" | b"}"),
+            };
+            return joins.then_some(self.pos);
+        }
+        if previous.kind != Kind::Ident || !matches!(text(previous), b"is" | b"not" | b"case" | b"or" | b"and" | b"operator") {
+            return None;
+        }
+        self.cs_type_end(self.pos - 1).filter(|&end| self.op_byte_at(end) == b'(')
     }
 
     fn split_receiver(&self, value: &str, path: &str) -> (String, String) {
@@ -3828,6 +3920,29 @@ impl Emit<'_> {
             None => ("0".into(), path.into()),
         }
     }
+}
+
+/// One name as itself, several as their merge.
+fn names_form(names: &[String]) -> String {
+    let mut out = String::new();
+    for name in names {
+        out.push_str(if out.is_empty() { "[\"n\"," } else { ",[\"n\"," });
+        push_string(&mut out, name);
+        out.push(']');
+    }
+    if names.len() > 1 {
+        out = format!("[\"m\",[{out}]]");
+    }
+    out
+}
+
+/// `value` beside the names of the types it was given.
+fn with_names(names: Vec<String>, value: String) -> String {
+    if names.is_empty() {
+        return value;
+    }
+    let names: Vec<String> = names.iter().map(|name| names_form(std::slice::from_ref(name))).collect();
+    format!("[\"m\",[{},{}]]", names.join(","), if value.is_empty() { "0" } else { &value })
 }
 
 #[cfg(test)]
