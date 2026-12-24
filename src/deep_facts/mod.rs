@@ -47,8 +47,6 @@ mod dart;
 mod elixir;
 mod elm;
 mod erlang;
-mod fortran;
-#[allow(dead_code)]
 mod fortran_reader;
 mod fsharp;
 mod groovy;
@@ -918,7 +916,11 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         return facts;
     }
     let mut walker = Walker::new(root, tree, lang);
-    walker.run();
+    if lang == Lang::Fortran {
+        walker.run_fortran();
+    } else {
+        walker.run();
+    }
     if lang == Lang::R {
         let st = walker.augment_r_host_a();
         walker.augment_r_host_b(st);
@@ -956,9 +958,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Haskell {
         walker.augment_haskell_r36();
-    }
-    if lang == Lang::Fortran {
-        walker.augment_fortran_r36();
     }
     if lang == Lang::Cpp {
         walker.augment_cpp_r37();
@@ -1104,10 +1103,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Cobol {
         walker.augment_cobol();
-    }
-    if lang == Lang::Fortran {
-        walker.augment_fortran();
-        walker.augment_fortran_r42();
     }
     if lang == Lang::Sql {
         walker.augment_sql();
