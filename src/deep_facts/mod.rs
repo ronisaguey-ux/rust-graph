@@ -47,7 +47,7 @@ mod dart;
 mod elixir;
 mod elm;
 mod erlang;
-mod fortran_reader;
+mod fortran;
 mod fsharp;
 mod groovy;
 mod haskell;
