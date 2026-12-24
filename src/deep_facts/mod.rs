@@ -48,6 +48,8 @@ mod elixir;
 mod elm;
 mod erlang;
 mod fortran;
+#[allow(dead_code)]
+mod fortran_reader;
 mod fsharp;
 mod groovy;
 mod haskell;
