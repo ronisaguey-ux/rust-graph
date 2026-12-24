@@ -7,10 +7,11 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use super::crystal_scan::{at, blanks_end, is_blank, line_end, mark_end, next_word, part_end, starts_word, text_stop, Level};
-use super::crystal_scan::{Quotes, Stop};
+use super::crystal_scan::{at, blanks_end, is_blank, line_end, mark_end, next_code, next_word, number_end, part_end};
+use super::crystal_scan::{starts_word, text_stop, word_end, Level, Quotes, Stop};
 use super::crystal_tokens::{Bracket, Class};
-use super::ruby_scan::{flags_end, global_end, heredoc, heredoc_closes, operator_name};
+use super::ruby_scan::{block_comment, character, flags_end, global_end, heredoc, heredoc_closes, infix, is_endless};
+use super::ruby_scan::{operator_name, percent, regex_closes, setter_end};
 
 /// How many heredocs may begin on one line, and how many strings of a file may
 /// miss their end before the rest is no longer searched for one.
@@ -125,6 +126,44 @@ impl Default for Cutter {
 }
 
 impl Cutter {
+    /// The token at `start`, which is where the last one ended.
+    pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let before = self.state;
+        let (class, end, state) = self.cut(src, start);
+        self.note(src, class, start, end);
+        self.state = match (state, class) {
+            (Some(state), _) => state,
+            (None, Class::Blank | Class::Comment) => before,
+            (None, _) => self.follow(class, &src[start..end]),
+        };
+        self.spaced = matches!(class, Class::Blank | Class::Comment | Class::Newline | Class::Argument);
+        (class, end)
+    }
+
+    /// Remembers the names that become variables.
+    fn note(&mut self, src: &[u8], class: Class, start: usize, end: usize) {
+        let State { operand, after, .. } = self.state;
+        match class {
+            Class::Name if !operand && after != After::Dot && after != After::Def => {
+                if self.declares || self.top().declares || self.top().proc {
+                    self.locals.insert(src[start..end].to_vec());
+                }
+                self.targets.push((start, end));
+            }
+            Class::Label | Class::Omitted if self.top().declares || self.declares => {
+                self.locals.insert(src[start..end - 1].to_vec());
+            }
+            Class::Infix(Level::Assign) => {
+                for (start, end) in std::mem::take(&mut self.targets) {
+                    self.locals.insert(src[start..end].to_vec());
+                }
+            }
+            Class::Blank | Class::Comment | Class::Comma | Class::BareComma | Class::Prefix | Class::Postfix => {}
+            Class::Open(Bracket::Group) | Class::Close(Bracket::Group) => {}
+            _ => self.targets.clear(),
+        }
+    }
+
     /// The state after a token.
     fn follow(&mut self, class: Class, word: &[u8]) -> State {
         let value = |callable: bool, after: After| State { operand: true, callable, start: false, after };
@@ -217,6 +256,251 @@ impl Cutter {
         }
     }
 
+    fn cut(&mut self, src: &[u8], start: usize) -> (Class, usize, Option<State>) {
+        if matches!(self.top().scope, Scope::Text(..)) {
+            return self.text(src, start);
+        }
+        let first = start == 0 || src[start - 1] == b'\n';
+        let (class, end) = match at(src, start) {
+            b'\n' if !self.waiting.is_empty() => return self.heredoc(src, start),
+            b'\n' => self.newline(src, start),
+            b'=' if first && block_comment(src, start).is_some() => {
+                (Class::Comment, block_comment(src, start).unwrap_or(src.len()))
+            }
+            b'_' if first && src[start..line_end(src, start)].trim_ascii_end() == b"__END__" => (Class::Comment, src.len()),
+            _ if blanks_end(src, start) > start => {
+                let end = blanks_end(src, start);
+                if self.takes(src, end) {
+                    self.declares |= self.defines;
+                    self.defines = false;
+                    (Class::Argument, end)
+                } else {
+                    (Class::Blank, end)
+                }
+            }
+            b'#' => (Class::Comment, line_end(src, start)),
+            0xef if start == 0 && src.starts_with(b"\xef\xbb\xbf") => (Class::Blank, 3),
+            b')' | b']' | b'}' | b'|' if self.closes(src, start) => self.close(start),
+            _ => match self.state.after {
+                After::Def | After::Alias | After::Undef => self.defined(src, start),
+                After::Dot => self.field(src, start),
+                _ => self.token(src, start),
+            },
+        };
+        (class, end, None)
+    }
+
+    fn token(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let operand = self.state.operand;
+        let touches = operand && !self.spaced;
+        let one = start + 1;
+        match at(src, start) {
+            b'"' => self.string(src, start, Quotes::same(b'"'), one),
+            b'`' => self.string(src, start, Quotes::same(b'`'), one),
+            b'\'' => self.string(src, start, Quotes { code: false, ..Quotes::same(b'\'') }, one),
+            b'0'..=b'9' => (Class::Number, number_end(src, start)),
+            b'(' => self.open(if touches || operand && self.defines { Bracket::Call } else { Bracket::Group }, one),
+            b'[' => self.open(if operand { Bracket::Index } else { Bracket::Array }, one),
+            b'{' if std::mem::take(&mut self.top().proc) => self.open(Bracket::Body, one),
+            b'{' => self.open(if operand { Bracket::Block } else { Bracket::Tuple }, one),
+            // `a, = b`
+            b',' if self.unbracketed() && operand && infix(src, blanks_end(src, one)).is_some_and(|(level, end)| {
+                level == Level::Assign && end == blanks_end(src, one) + 1
+            }) =>
+            {
+                (Class::Postfix, one)
+            }
+            b',' => {
+                self.top().ternaries = 0;
+                (if self.unbracketed() { Class::BareComma } else { Class::Comma }, one)
+            }
+            b';' => {
+                self.settle();
+                (Class::Semicolon, one)
+            }
+            b'@' if at(src, one) == b'@' => (Class::Shared, part_end(src, start + 2)),
+            b'@' => (Class::Instance, part_end(src, one)),
+            b'$' => {
+                let end = global_end(src, start).min(src.len());
+                (if starts_word(src, one) { Class::Name } else { Class::Constant }, end)
+            }
+            _ if starts_word(src, start) => self.word(src, start),
+            _ => self.operator(src, start),
+        }
+    }
+
+    /// Ends what a line or a `;` ends.
+    fn settle(&mut self) {
+        let top = self.top();
+        (top.ternaries, top.proc, top.loops) = (0, false, false);
+        (self.defines, self.declares) = (false, false);
+    }
+
+    /// A line break ends a statement when what stands before it is complete
+    /// and the next line does not go on with it.
+    fn newline(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let end = start + 1;
+        let waits = matches!(self.state.after, After::Header | After::Jump | After::Block);
+        if !self.states() || !(self.state.operand || waits) {
+            return (Class::Blank, end);
+        }
+        let next = next_code(src, end);
+        if self.state.after == After::Block && at(src, next) == b'|' {
+            return (Class::Blank, next);
+        }
+        let goes_on = match (at(src, next), at(src, next + 1)) {
+            (b'.', after) => after != b'.',
+            (b'&', after) => matches!(after, b'.' | b'&'),
+            (b'|', after) => after == b'|',
+            (b':', after) => self.top().ternaries > 0 && is_blank(after),
+            _ => false,
+        };
+        if self.state.operand && goes_on {
+            return (Class::Blank, next);
+        }
+        self.settle();
+        (Class::Newline, end)
+    }
+
+    /// True when the blank that ends at `next` hands what follows to the
+    /// method before it.
+    fn takes(&mut self, src: &[u8], next: usize) -> bool {
+        let State { operand, callable, after: last, .. } = self.state;
+        let (byte, after) = (at(src, next), at(src, next + 1));
+        if self.defines {
+            return operand && (starts_word(src, next) || matches!(byte, b'*' | b'&') || byte == b'.' && after == b'.');
+        }
+        if !operand || !callable || self.within(Bracket::Params) {
+            return false;
+        }
+        let tight = !is_blank(after) && !matches!(after, b'\n' | b'=' | 0);
+        let sure = last != After::Constant;
+        match byte {
+            b'"' | b'\'' | b'0'..=b'9' | b'@' | b'$' => true,
+            b'`' | b'(' | b'[' => sure,
+            b'-' if after == b'>' => true,
+            b'-' | b'+' | b'~' => sure && tight,
+            b'!' => sure && tight && after != b'~',
+            b'*' => sure && tight && !(after == b'*' && matches!(at(src, next + 2), b' ' | b'=' | b'\n')),
+            b'&' => sure && tight && !matches!(after, b'&' | b'.'),
+            b'/' => sure && tight && regex_closes(src, next),
+            b'%' => sure && tight && percent(src, next).is_some(),
+            b'<' => self.begins(src, next).is_some(),
+            b':' if after == b':' => sure && starts_word(src, next + 2),
+            b':' => !is_blank(after) && after != b'\n' && self.top().ternaries == 0,
+            _ if starts_word(src, next) => {
+                let end = word_end(src, next);
+                if at(src, end) == b':' && at(src, end + 1) != b':' {
+                    return self.top().ternaries == 0;
+                }
+                !matches!(
+                    &src[next..end],
+                    b"if" | b"unless" | b"while" | b"until" | b"rescue" | b"ensure" | b"do" | b"then" | b"in" | b"end" | b"else"
+                        | b"elsif" | b"when" | b"and" | b"or"
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// The name of a method, after `def` or after the `.` of `def self.`.
+    fn defined(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        self.defines = self.state.after == After::Def;
+        if let Some(end) = operator_name(src, start) {
+            return (Class::Name, end);
+        }
+        if !starts_word(src, start) {
+            return self.token(src, start);
+        }
+        let end = mark_end(src, part_end(src, start));
+        (Class::Name, setter_end(src, end).unwrap_or(end))
+    }
+
+    fn field(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        if starts_word(src, start) {
+            return (Class::Name, word_end(src, start));
+        }
+        match operator_name(src, start) {
+            Some(end) => (Class::Name, end),
+            None => self.token(src, start),
+        }
+    }
+
+    fn word(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let end = word_end(src, start);
+        if at(src, end) == b':' && at(src, end + 1) != b':' && !self.state.operand && self.top().ternaries == 0 {
+            return (if self.omits(src, end + 1) { Class::Omitted } else { Class::Label }, end + 1);
+        }
+        (self.reserved(src, &src[start..end], end), end)
+    }
+
+    /// True when no value follows the label that ends at `end`.
+    fn omits(&self, src: &[u8], end: usize) -> bool {
+        let next = blanks_end(src, end);
+        match at(src, next) {
+            b',' | b')' | b']' | b'}' | b'|' | b';' | 0 => true,
+            b'\n' | b'#' => self.states() || matches!(at(src, next_code(src, next)), b',' | b')' | b']' | b'}' | b'|'),
+            _ => next_word(src, end) == b"then",
+        }
+    }
+
+    /// What a word is where it stands.
+    fn reserved(&mut self, src: &[u8], word: &[u8], end: usize) -> Class {
+        let State { operand, after, .. } = self.state;
+        match word {
+            b"nil" | b"true" | b"false" | b"redo" | b"retry" | b"__FILE__" | b"__LINE__" | b"__ENCODING__" => Class::Constant,
+            b"if" | b"unless" | b"while" | b"until" | b"rescue" if operand || after == After::Jump => Class::Modifier,
+            b"if" | b"unless" | b"case" | b"begin" => self.block(),
+            b"while" | b"until" | b"for" => {
+                let class = self.block();
+                let each = word == b"for";
+                (self.top().loops, self.top().each, self.declares) = (true, each, each);
+                class
+            }
+            b"class" | b"module" => {
+                let class = self.block();
+                self.top().outer = Some(std::mem::take(&mut self.locals));
+                class
+            }
+            b"def" if is_endless(src, end) => Class::Declare,
+            b"def" => {
+                let class = self.block();
+                self.top().outer = Some(std::mem::take(&mut self.locals));
+                class
+            }
+            b"do" if self.top().loops => {
+                self.settle();
+                Class::LoopDo
+            }
+            b"do" => {
+                self.settle();
+                self.block()
+            }
+            b"end" => {
+                self.end();
+                Class::Keyword
+            }
+            b"else" | b"elsif" | b"when" | b"then" | b"ensure" => {
+                self.settle();
+                Class::Keyword
+            }
+            b"rescue" => {
+                self.settle();
+                self.declares = true;
+                Class::Keyword
+            }
+            b"in" if operand && !self.top().each => Class::Infix(Level::Words),
+            b"in" => {
+                self.declares = !std::mem::take(&mut self.top().each);
+                Class::Keyword
+            }
+            b"and" | b"or" => Class::Infix(Level::Words),
+            b"not" if !operand => Class::Not,
+            b"return" | b"break" | b"next" | b"alias" | b"undef" => Class::Keyword,
+            _ => Class::Name,
+        }
+    }
+
     /// Opens a string, or takes it whole when there is no code in it.
     fn string(&mut self, src: &[u8], start: usize, mut quotes: Quotes, from: usize) -> (Class, usize) {
         let regex = at(src, start) == b'/' || src[start..].starts_with(b"%r");
@@ -303,6 +587,53 @@ impl Cutter {
             Some(Frame { scope: Scope::Bracket(bracket), .. }) => (Class::Close(bracket), start + 1),
             _ => (Class::Other, start + 1),
         }
+    }
+
+    fn operator(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let State { operand, after, .. } = self.state;
+        let rest = &src[start..];
+        let next = at(src, start + 1);
+        match rest[0] {
+            // `{ || a }`
+            b'|' if after == After::Block && next == b'|' => return (Class::Blank, start + 2),
+            b'|' if after == After::Block => return self.open(Bracket::Params, start + 1),
+            b':' => return self.colon(src, start),
+            b'-' if next == b'>' => {
+                self.top().proc = true;
+                return (Class::Proc, start + 2);
+            }
+            b'.' => return self.dot(src, start),
+            b'&' if operand && next == b'.' => return (Class::Dot, start + 2),
+            b'?' if operand => {
+                self.top().ternaries += 1;
+                return (Class::Question, start + 1);
+            }
+            b'?' => return character(src, start).map_or((Class::Other, start + 1), |end| (Class::Text, end)),
+            // `rescue => error`
+            b'=' if !operand && next == b'>' => return (Class::Prefix, start + 2),
+            b'<' if after == After::Class && next == b'<' => return (Class::Prefix, start + 2),
+            b'<' if !operand && self.waiting.len() < PATIENCE => {
+                if let Some((quotes, end)) = self.begins(src, start) {
+                    self.waiting.push_back(quotes);
+                    return (Class::Text, end);
+                }
+            }
+            b'/' if !operand => return self.string(src, start, Quotes::same(b'/'), start + 1),
+            b'%' if !operand => {
+                if let Some((quotes, end)) = percent(src, start) {
+                    return self.string(src, start, quotes, end);
+                }
+            }
+            b'&' | b'*' if !operand => {
+                let end = start + if rest.starts_with(b"**") { 2 } else { 1 };
+                let next = at(src, blanks_end(src, end));
+                let alone = matches!(next, b')' | b']' | b'}' | b',' | b'|' | b';' | b'=' | b'\n' | 0) || next == b'{' && self.top().proc;
+                return (if alone { Class::Constant } else { Class::Prefix }, end);
+            }
+            b'-' | b'+' | b'!' | b'~' | b'^' if !operand => return (Class::Prefix, start + 1),
+            _ => {}
+        }
+        infix(src, start).map_or((Class::Other, start + 1), |(level, end)| (Class::Infix(level), end))
     }
 
     fn colon(&mut self, src: &[u8], start: usize) -> (Class, usize) {
