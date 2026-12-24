@@ -568,6 +568,7 @@ rust_graph_deep::grammar! { CSHARP {
     // comma was an ERROR (24 files).
     type_arguments: "<" _type? ("," _type?)* _gt,
     _gt: ">" | GT_END | GT_JOINED,
+    _ended_type_arguments: "<" (_type %? ",") GT_END,
     formal_parameters: "(" (parameter %? ",") ")",
     // `scoped ref int d`, `ref readonly int e`: a parameter writes two of these
     // and the rule allowed one, so every such signature was one ERROR (62 corpus
@@ -668,7 +669,7 @@ rust_graph_deep::grammar! { CSHARP {
     // an optional guard, and the value. The guard is read below the lambda
     // tier, or `when flag => 1` would read `flag => 1` as a lambda.
     switch_expr_body: "{" (switch_expr_arm %? ",") "}",
-    switch_expr_arm: _pattern_chain ["when" _expression@assign] "=>" _expression,
+    switch_expr_arm: _pattern_chain (["when" _expression] ARM_ARROW | "=>") _expression,
     switch_section: (switch_label ":" | "default" ":") _statement*,
     switch_label: "case" _case_pattern ["when" _expression],
     // A pattern is what `is`, `case` and a switch arm take: a type with an
@@ -766,7 +767,6 @@ rust_graph_deep::grammar! { CSHARP {
     // ---- expressions ----
 
     _expression: precedence _primary {
-        postfix "=>" _lambda_body => lambda_expression,
         // x = ref y: the value of an assignment may be a ref expression
         // (a ref local or a ref field in a constructor), and only the plain
         // value was read, so every `= ref` was an ERROR (6 files).
@@ -788,8 +788,9 @@ rust_graph_deep::grammar! { CSHARP {
         // the receiver of a member access or a static call. Without it `<` read
         // as a comparison and the `>` closed it with a MISSING operand. The
         // predicate keeps `a < b > c` a comparison: only `Name<...>.` is a name.
-        generic_name: postfix &(type_arguments ".") type_arguments => generic_type,
-        rel: left "<" | ">" | "<=" | ">=" | "as" => binary_expression,
+        generic_name: postfix &(_ended_type_arguments) type_arguments => generic_type,
+        rel: left "<" | ">" | "<=" | ">=" => binary_expression,
+        postfix "as" _tested_type => binary_expression,
         // `o is string s`, `o is not null`, `o is { Length: 0 }`: the right
         // side of `is` is a pattern (a type with an optional designator, a
         // constant, or a property pattern), not an expression. Read as a
@@ -833,8 +834,9 @@ rust_graph_deep::grammar! { CSHARP {
     _else_value: ["ref"] _expression@cond,
 
     _primary:
-        &(lambda_parameters "=>") lambda_parameters
-        | &("@" _name) _name
+        &(lambda_parameters "=>") lambda_expression
+        | &(_lambda_modifier* _tested_type lambda_parameter_list "=>") typed_lambda_expression
+        | &(definite_cast_type) cast_expression
         | &(cast_type _cast_operand) cast_expression
         | &("var" tuple_designation) "var" tuple_designation
         | parenthesized_expression
@@ -897,6 +899,8 @@ rust_graph_deep::grammar! { CSHARP {
     // static () => 1, async x => await f(x): a lambda may carry the static and
     // async modifiers, and the parameter list had no place for them, so the
     // whole argument was an ERROR (10 files).
+    lambda_expression: lambda_parameters "=>" _lambda_body,
+    typed_lambda_expression: _lambda_modifier* _tested_type lambda_parameter_list "=>" _lambda_body,
     lambda_parameters: _lambda_modifier* lambda_parameter_clause,
     lambda_parameter_clause: lambda_parameter_list | _name,
     lambda_parameter_list: "(" (lambda_parameter %? ",") ")",
@@ -914,8 +918,14 @@ rust_graph_deep::grammar! { CSHARP {
     // and no _cast_operand form started there, so the cast became a parenthesised
     // expression plus an ERROR and the call inside it was lost
     // (CustomEncoderReplacementFallback.cs).
-    _cast_operand: _literal | _name | "this" | "base" | "new" | "typeof" | "sizeof" | "!" | "~" | &(cast_type) cast_type | parenthesized_expression
-        | _predefined_type "." _name [arguments],
+    _cast_operand: _literal | _name | "this" | "base" | "new" | "typeof" | "sizeof" | "nameof" | "default" | "delegate"
+        | "checked" | "unchecked" | "stackalloc" | "await" | KW_FROM | "!" | "~" | &(cast_type) cast_type | parenthesized_expression | _predefined_type,
+    // `(int)-x`, `(byte*)&y`, `(ReadOnlySpan<int>)[1, 2]`: a type no expression can
+    // spell makes the parentheses a cast whatever operand follows.
+    definite_cast_type: "(" _definite_type ")",
+    _definite_type: _predefined_type _type_mark* | function_pointer_type _type_mark*
+        | _type_name (("." | "::") _type_name)* (type_arguments _type_mark* | _type_mark+),
+    _type_mark: "*" | _nullable_mark | rank_specifier,
     // `ref x` is an expression that may only stand where a value is stored or
     // returned: `ref int a = ref b;`, `return ref x;`, `=> ref x`. Written as a
     // prefix operator of the expression table it collided with an argument's
@@ -969,7 +979,7 @@ rust_graph_deep::grammar! { CSHARP {
 
     // `(int a, var b) = pair;`, `var (a, b) = pair;`: a deconstruction declares
     // its names inside the tuple.
-    _tuple_element_value: &(_tested_type _name) declaration_expression | &("var" tuple_designation) "var" tuple_designation | &(_name ":") named_tuple_element | _expression,
+    _tuple_element_value: &(lambda_parameters "=>") lambda_expression | &(_tested_type _name) declaration_expression | &("var" tuple_designation) "var" tuple_designation | &(_name ":") named_tuple_element | _expression,
     declaration_expression: _type _name,
     tuple_designation: "(" (_designation % ",") ")",
     _designation: _name | tuple_designation,
@@ -1043,7 +1053,14 @@ pub fn lex(c: &mut Cursor) -> Kind {
         }
         b'#' => {
             // A preprocessor directive, and (at the start) a shebang.
+            let start = c.pos();
             c.eat_while(|byte| byte != b'\n');
+            let line = c.since(start);
+            if never_compiled(line) {
+                skip_branch(c);
+            } else if splits_fragment(c, line) {
+                return BRANCH;
+            }
             COMMENT
         }
         b'@' if c.peek_at(1) == b'"' => {
@@ -1074,7 +1091,7 @@ pub fn lex(c: &mut Cursor) -> Kind {
             while c.peek() == b'$' {
                 c.bump();
             }
-            if raw_string(c) { RAW_STRING } else { BAD_LITERAL }
+            raw_literal(c)
         }
         b'$' if c.peek_at(1) == b'"' => {
             c.bump_n(2);
@@ -1085,7 +1102,7 @@ pub fn lex(c: &mut Cursor) -> Kind {
             if interpolated_string(c, true) { INTERPOLATED_STRING } else { BAD_LITERAL }
         }
         b'"' if c.starts_with(b"\"\"\"") => {
-            if raw_string(c) { RAW_STRING } else { BAD_LITERAL }
+            raw_literal(c)
         }
         b'"' => {
             c.bump();
@@ -1102,14 +1119,41 @@ pub fn lex(c: &mut Cursor) -> Kind {
         }
         b'0'..=b'9' => number(c),
         b'.' if c.peek_at(1).is_ascii_digit() => number(c),
-        byte if is_word_start(byte) => {
+        byte if is_word_start(byte) || word_escape(c.rest()) > 0 => {
             let start = c.pos();
-            c.eat_while(is_word_byte);
+            word(c);
             let word = c.since(start);
+            if word == b"safe" && modifies(c.previous()) && is_word_start(next_byte(c, 0)) {
+                return KW_SAFE;
+            }
+            // C# 15's `closed class` and `union Pet(Cat, Dog)`: names elsewhere.
+            if word == b"closed" {
+                let next = c.rest().trim_ascii_start();
+                let modified = modifies(c.previous()) && [&b"record"[..], b"abstract", b"partial"].iter().any(|word| next.starts_with(word));
+                if modified || next.starts_with(b"class ") {
+                    return KW_SAFE;
+                }
+            }
+            if word == b"union" && !ends_operand(c.previous()) && names_cases(c) {
+                return KW_UNION;
+            }
+            // `with` copies a value only in front of an initialiser.
+            if word == b"with" && next_byte(c, 0) != b'{' {
+                return IDENT;
+            }
             // extension(T t) and extension<T>(T t) open a C# 14 extension block.
             // Anywhere else `extension` stays an ordinary name, so the keyword
             // is minted only when the receiver list follows the word.
-            if word == b"extension" && extension_block_start(c) { KW_EXTENSION } else { keyword(word) }
+            if word == b"extension" && extension_block_start(c) {
+                return KW_EXTENSION;
+            }
+            if word == b"from" && query_starts(c.rest()) {
+                return KW_FROM;
+            }
+            match query_word(word) {
+                Some(kind) if ends_operand(c.previous()) && query_word_follows(c, start, kind) => kind,
+                _ => keyword(word),
+            }
         }
         _ => operator(c),
     }
@@ -1123,6 +1167,111 @@ fn is_word_start(byte: u8) -> bool {
 #[inline]
 fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+}
+
+/// An identifier, with the `\u6F22` escapes it may hold.
+fn word(c: &mut Cursor) {
+    loop {
+        c.eat_while(is_word_byte);
+        match word_escape(c.rest()) {
+            0 => return,
+            len => c.bump_n(len),
+        }
+    }
+}
+
+/// The length of the Unicode escape that `rest` starts with, or 0.
+fn word_escape(rest: &[u8]) -> usize {
+    let len = match rest {
+        [b'\\', b'u', ..] => 6,
+        [b'\\', b'U', ..] => 10,
+        _ => return 0,
+    };
+    if rest.get(2..len).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) { len } else { 0 }
+}
+
+/// Whether a token is a modifier that the contextual `safe` may stand beside.
+fn modifies(kind: Kind) -> bool {
+    matches!(kind, KW_PUBLIC | KW_PRIVATE | KW_PROTECTED | KW_INTERNAL | KW_STATIC | KW_PARTIAL | KW_EXTERN | KW_READONLY)
+}
+
+/// The words of a directive line: `# if  DEBUG` is `if` and `DEBUG`.
+fn directive(line: &[u8]) -> (&[u8], &[u8]) {
+    let text = line[1..].trim_ascii();
+    let end = text.iter().position(|&byte| !is_word_byte(byte)).unwrap_or(text.len());
+    (&text[..end], text[end..].trim_ascii())
+}
+
+/// ` Pet(` or ` Option<T>(`, all on one line.
+fn names_cases(c: &Cursor) -> bool {
+    let line = c.rest().split(|&byte| byte == b'\n').next().unwrap_or(&[]).trim_ascii_start();
+    let end = line.iter().position(|&byte| !is_word_byte(byte)).unwrap_or(line.len());
+    end > 0 && line.get(end).is_some_and(|&byte| byte == b'(' || (byte == b'<' && line[end..].contains(&b'(')))
+}
+
+/// `#if false`: the lines up to the next branch are no code in any build.
+fn never_compiled(line: &[u8]) -> bool {
+    let (word, condition) = directive(line);
+    let end = condition.iter().position(|&byte| !is_word_byte(byte)).unwrap_or(condition.len());
+    word == b"if" && &condition[..end] == b"false" && (end == condition.len() || condition[end..].trim_ascii().starts_with(b"//"))
+}
+
+/// Skips to the line of the `#else`, `#elif` or `#endif` that ends the branch.
+fn skip_branch(c: &mut Cursor) {
+    let mut depth = 0u32;
+    while !c.at_end() {
+        c.bump();
+        let line = c.rest().split(|&byte| byte == b'\n').next().unwrap_or(&[]);
+        if line.trim_ascii_start().starts_with(b"#") {
+            match directive(line.trim_ascii_start()).0 {
+                b"if" => depth += 1,
+                b"else" | b"elif" | b"endif" if depth == 0 => return,
+                b"endif" => depth -= 1,
+                _ => {}
+            }
+        }
+        c.eat_while(|byte| byte != b'\n');
+    }
+}
+
+/// Whether the `#else` just read stands between two unfinished fragments: an
+/// operand or a name before it, and another one after it.
+fn splits_fragment(c: &Cursor, line: &[u8]) -> bool {
+    let previous = c.previous();
+    let typed = predefined_type(previous);
+    if !matches!(directive(line).0, b"else" | b"elif")
+        || !(typed
+            || matches!(
+                previous,
+                IDENT | INTEGER | FLOAT | CHAR | STRING | VERBATIM_STRING | INTERPOLATED_STRING | RAW_STRING | RPAREN | GT | GT_END
+                    | KW_THIS | KW_NULL | KW_TRUE | KW_FALSE | KW_VALUE
+            ))
+    {
+        return false;
+    }
+    let next = c.rest().split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii_start);
+    let Some(next) = next.filter(|line| !line.is_empty()).find(|line| !line.starts_with(b"#") && !line.starts_with(b"//")) else {
+        return false;
+    };
+    if !is_word_start(next[0]) {
+        return next[0].is_ascii_digit() || matches!(next[0], b'"' | b'$' | b'@');
+    }
+    let end = next.iter().position(|&byte| !is_word_byte(byte)).unwrap_or(next.len());
+    match keyword(&next[..end]) {
+        IDENT => query_word(&next[..end]).is_none(),
+        KW_NAMESPACE => previous == IDENT,
+        KW_PUBLIC | KW_PRIVATE | KW_PROTECTED | KW_INTERNAL => matches!(previous, IDENT | GT | RPAREN),
+        KW_VALUE | KW_NEW | KW_NULL | KW_TRUE | KW_FALSE | KW_THIS | KW_BASE | KW_TYPEOF | KW_NAMEOF | KW_AWAIT => !typed,
+        kind => typed && predefined_type(kind),
+    }
+}
+
+fn predefined_type(kind: Kind) -> bool {
+    matches!(
+        kind,
+        KW_BOOL | KW_BYTE | KW_SBYTE | KW_SHORT | KW_USHORT | KW_INT | KW_UINT | KW_LONG | KW_ULONG
+            | KW_CHAR | KW_FLOAT | KW_DOUBLE | KW_DECIMAL | KW_OBJECT | KW_STRING
+    )
 }
 
 /// The rest of a verbatim string after its `@"`: `""` is one quote, a line
@@ -1220,6 +1369,14 @@ fn interpolation_hole(c: &mut Cursor) -> bool {
     false
 }
 
+fn raw_literal(c: &mut Cursor) -> Kind {
+    if !raw_string(c) {
+        return BAD_LITERAL;
+    }
+    utf8_string_suffix(c);
+    RAW_STRING
+}
+
 /// A raw string literal: three or more quotes, to the same run of quotes.
 fn raw_string(c: &mut Cursor) -> bool {
     let mut quotes = 0;
@@ -1276,9 +1433,175 @@ fn extension_block_start(c: &Cursor) -> bool {
     matches!(c.peek_at(ahead), b'(' | b'<')
 }
 
+/// Whether `from` opens a query: a range variable, with or without its type,
+/// and then `in`.
+fn query_starts(rest: &[u8]) -> bool {
+    let mut words = 0;
+    let mut at = 0;
+    while let Some(&byte) = rest.get(at) {
+        if is_word_start(byte) || byte == b'@' {
+            let end = rest[at + 1..].iter().position(|&next| !is_word_byte(next)).map_or(rest.len(), |len| at + 1 + len);
+            if &rest[at..end] == b"in" {
+                return words > 0;
+            }
+            words += 1;
+            at = end;
+        } else if byte.is_ascii_whitespace() || (words > 0 && matches!(byte, b'.' | b',' | b'<' | b'>' | b'?' | b'[' | b']' | b':')) {
+            at += 1;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+fn query_word(text: &[u8]) -> Option<Kind> {
+    Some(match text {
+        b"let" => KW_LET,
+        b"join" => KW_JOIN,
+        b"on" => KW_ON,
+        b"equals" => KW_EQUALS,
+        b"into" => KW_INTO,
+        b"orderby" => KW_ORDERBY,
+        b"ascending" => KW_ASCENDING,
+        b"descending" => KW_DESCENDING,
+        b"select" => KW_SELECT,
+        b"group" => KW_GROUP,
+        b"by" => KW_BY,
+        _ => return None,
+    })
+}
+
+/// Whether a token can end an expression or a type: a clause word of a query
+/// always comes after one, and a name never does.
+fn ends_operand(kind: Kind) -> bool {
+    matches!(
+        kind,
+        IDENT | INTEGER | FLOAT | CHAR | STRING | VERBATIM_STRING | INTERPOLATED_STRING | RAW_STRING
+            | RPAREN | RBRACKET | RBRACE | GT | GT_END | NULLABLE | BANG | FORGIVE | INCREMENT | DECREMENT
+            | KW_THIS | KW_BASE | KW_NULL | KW_TRUE | KW_FALSE | KW_DEFAULT
+            | KW_ASYNC | KW_RECORD | KW_PARTIAL | KW_GET | KW_SET | KW_INIT | KW_ADD | KW_REMOVE | KW_VALUE
+            | KW_REQUIRED | KW_GLOBAL | KW_DYNAMIC | KW_SCOPED | KW_ALIAS | KW_FILE | KW_VAR
+            | KW_ASCENDING | KW_DESCENDING
+    ) || predefined_type(kind)
+}
+
+/// Whether the clause word at `start` belongs to a query: what follows can
+/// start its operand, and a `from` clause opened before it at the same depth.
+fn query_word_follows(c: &Cursor, start: usize, kind: Kind) -> bool {
+    let rest = c.rest();
+    let next = rest.iter().position(|byte| !byte.is_ascii_whitespace()).map_or(&rest[rest.len()..], |at| &rest[at..]);
+    let operand = match next.first() {
+        Some(&byte) if is_word_start(byte) => !(next.starts_with(b"in") && next.get(2).is_some_and(|&after| !is_word_byte(after))),
+        Some(byte) => byte.is_ascii_digit() || matches!(byte, b'(' | b'[' | b'"' | b'\'' | b'$' | b'@' | b'!' | b'-' | b'~' | b'/'),
+        None => false,
+    };
+    (operand || matches!(kind, KW_ASCENDING | KW_DESCENDING)) && inside_query(c.source(), start)
+}
+
+/// Looks back from `at` for the `from` of a query, past closed brackets and
+/// one-line strings, to the start of the statement.
+fn inside_query(source: &[u8], at: usize) -> bool {
+    let mut depth = 0u32;
+    let mut index = at;
+    while index > 0 {
+        index -= 1;
+        match source[index] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth == 0 => return false,
+            b'(' | b'[' | b'{' => depth -= 1,
+            b';' if depth == 0 => return false,
+            b'"' => {
+                let line = source[..index].iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
+                if let Some(open) = source[line..index].iter().rposition(|&byte| byte == b'"') {
+                    index = line + open;
+                }
+            }
+            b'f' if depth == 0 && source[index..].starts_with(b"from") && (index == 0 || !is_word_byte(source[index - 1])) => {
+                if source.get(index + 4).is_some_and(|byte| byte.is_ascii_whitespace()) && query_starts(&source[index + 4..]) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the `=>` at the cursor ends a `when` guard: the word comes before it
+/// with no comma, arrow or open bracket in between, a guard's length away.
+fn ends_guard(c: &Cursor) -> bool {
+    let source = c.source();
+    let mut depth = 0u32;
+    let mut index = c.pos();
+    let stop = index.saturating_sub(1000);
+    while index > stop {
+        index -= 1;
+        match source[index] {
+            b'/' if index > 0 && source[index - 1] == b'*' => {
+                index = source[..index - 1].windows(2).rposition(|pair| pair == b"/*").unwrap_or(0);
+            }
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth == 0 => return false,
+            b'(' | b'[' | b'{' => depth -= 1,
+            _ if depth > 0 => {}
+            b',' | b';' => return false,
+            b'>' if index > 0 && source[index - 1] == b'=' => return false,
+            b'w' if source[index..].starts_with(b"when") => {
+                let alone = !source.get(index + 4).is_some_and(|&byte| is_word_byte(byte));
+                let line = source[..index].iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
+                if alone && !(index > 0 && is_word_byte(source[index - 1])) && !source[line..index].windows(2).any(|pair| pair == b"//") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The first byte after `ahead` that is not white space, or 0.
+fn next_byte(c: &Cursor, ahead: usize) -> u8 {
+    c.rest().iter().skip(ahead).copied().find(|byte| !byte.is_ascii_whitespace()).unwrap_or(0)
+}
+
+/// The kind of a lone `?`: a conditional's test is followed by an operand, a
+/// nullable type is not, and `?[` with no space before it is an access.
+fn question(c: &Cursor) -> Kind {
+    let next = next_byte(c, 1);
+    if c.peek_at(1) == b'[' && !c.behind(1).is_ascii_whitespace() {
+        return if matches!(next_byte(c, 2), b']' | b',') { NULLABLE } else { QUESTION_INDEX };
+    }
+    match next {
+        b'.' if !matches!(c.rest().iter().skip(1).skip_while(|byte| byte.is_ascii_whitespace()).nth(1), Some(b'0'..=b'9' | b'.')) => NULLABLE,
+        b')' | b',' | b';' | b']' | b'}' | b'>' | b'=' | b'|' | b':' | b'?' => NULLABLE,
+        _ if names_declared(c) => NULLABLE,
+        b'&' if c.starts_with(b"? &&") || c.starts_with(b"?&&") => NULLABLE,
+        _ => QUESTION,
+    }
+}
+
+/// `(object? value, int? count) = …`: a name after the `?` and then a comma or a
+/// closing bracket. A conditional would go on with a colon.
+fn names_declared(c: &Cursor) -> bool {
+    let rest = c.rest()[1..].trim_ascii_start();
+    let end = rest.iter().position(|&byte| !is_word_byte(byte)).unwrap_or(rest.len());
+    end > 0 && matches!(rest[end..].trim_ascii_start().first(), Some(b',' | b')'))
+}
+
+/// The kind of a `>` that no `>` or `=` follows.
+fn greater(c: &Cursor) -> Kind {
+    match next_byte(c, 1) {
+        b')' | b',' | b';' | b']' | b'}' | b':' => GT_END,
+        b'.' if !c.rest().iter().skip(1).skip_while(|byte| byte.is_ascii_whitespace()).nth(1).is_some_and(u8::is_ascii_digit) => GT_END,
+        _ => GT,
+    }
+}
+
 fn keyword(text: &[u8]) -> Kind {
     match text {
         b"abstract" => KW_ABSTRACT,
+        b"__arglist" => KW_ARGLIST,
         b"as" => KW_AS,
         b"base" => KW_BASE,
         b"bool" => KW_BOOL,
@@ -1446,20 +1769,20 @@ fn operator(c: &mut Cursor) -> Kind {
         (b'?', b'?', b'=') => (NULLISH_EQ, 3),
         (b'?', b'?', _) => (NULLISH, 2),
         (b'?', b'.', _) => (CONDITIONAL_ACCESS, 2),
-        (b'?', _, _) => (QUESTION, 1),
-        (b'=', b'>', _) => (ARROW, 2),
+        (b'?', _, _) => (question(c), 1),
+        (b'=', b'>', _) => (if ends_guard(c) { ARM_ARROW } else { ARROW }, 2),
         (b'=', b'=', _) => (EQ, 2),
         (b'=', _, _) => (ASSIGN, 1),
         (b'-', b'>', _) => (ARROW2, 2),
         (b'!', b'=', _) => (NE, 2),
-        (b'!', _, _) => (BANG, 1),
+        (b'!', _, _) => (if matches!(next_byte(c, 1), b')' | b';' | b',' | b'.' | b']' | b'}' | b'[' | b'?' | b':' | b'&' | b'|') { FORGIVE } else { BANG }, 1),
         (b'<', b'<', b'=') => (SHL_EQ, 3),
         (b'<', b'<', _) => (SHL, 2),
         (b'<', b'=', _) => (LE, 2),
         (b'<', _, _) => (LT, 1),
         (b'>', b'>', _) => (GT_JOINED, 1),
         (b'>', b'=', _) => (GE, 2),
-        (b'>', _, _) => (GT, 1),
+        (b'>', _, _) => (greater(c), 1),
         (b'~', _, _) => (TILDE, 1),
         (b'+', b'+', _) => (INCREMENT, 2),
         (b'+', b'=', _) => (PLUS_EQ, 2),
