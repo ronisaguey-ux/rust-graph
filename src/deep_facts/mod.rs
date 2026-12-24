@@ -38,9 +38,9 @@ mod awk;
 mod bash;
 mod c;
 mod clojure;
-mod crystal;
 mod cobol;
 mod cpp;
+mod crystal;
 mod csharp;
 mod d;
 mod dart;
@@ -502,17 +502,6 @@ const LUA_DEFS: &[Def] = &[
 ];
 const LUA_CALLS: &[&str] = &["call", "method_call"];
 
-const CR_DEFS: &[Def] = &[
-    Def { kind: "class_definition", name: &["constant", "scope"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "module_definition", name: &["constant", "scope"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "struct_definition", name: &["constant", "scope"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "enum_definition", name: &["constant", "scope"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "lib_definition", name: &["constant", "scope"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "method_definition", name: &["method_name", "identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "fun_declaration", name: &["identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const CR_CALLS: &[&str] = &["call", "command_call", "super_call"];
-const CR_IMPORTS: &[&str] = &["require_statement"];
 
 const FS_DEFS: &[Def] = &[
     Def { kind: "module_declaration", name: &["qualified_name", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -639,7 +628,7 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: LUA_DEFS, calls: LUA_CALLS, imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Crystal => {
-            Kinds { definitions: CR_DEFS, calls: CR_CALLS, imports: CR_IMPORTS, soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::FSharp => {
             Kinds { definitions: FS_DEFS, calls: FS_CALLS, imports: FS_IMPORTS, soft: &[], family: Family::Plain }
@@ -1445,7 +1434,7 @@ impl<'a> Walker<'a> {
         if node.first_child != NONE {
             return false;
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR")
+        if self.facts.tag == "RB"
             && matches!(
                 self.kind(id),
                 "instance_variable" | "class_variable" | "global_variable" | "simple_symbol" | "symbol" | "true" | "false" | "nil"
@@ -3924,150 +3913,6 @@ impl<'a> Walker<'a> {
                 self.lexer_event(b'x', line, &[], &value, false);
             }
         }
-        if kind == "instance_variable_declaration" && self.facts.tag == "CR" {
-            let line = self.line(id);
-            let kids = self.children(id);
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(&var_node) = kids.first() {
-                let raw = self.text_string(var_node);
-                let stripped = raw.trim_start_matches('@');
-                if !stripped.is_empty() {
-                    let mut vf = String::from("[\"n\",");
-                    push_string(&mut vf, &format!("self.{stripped}"));
-                    vf.push(']');
-                    parts.push(vf);
-                }
-            }
-            // Helper to format a slice of children representing a Crystal `_type`
-            // (where `generic_arguments` wraps each arg in `type_argument`).
-            fn emit_cr_type(w: &mut Walker, nodes: &[u32]) -> String {
-                let mut out: Vec<String> = Vec::new();
-                let mut i = 0usize;
-                while i < nodes.len() {
-                    let c = nodes[i];
-                    let ck = w.kind(c);
-                    if ck == "type_argument" {
-                        let tkids = w.children(c);
-                        let f = emit_cr_type(w, &tkids);
-                        if !f.is_empty() {
-                            out.push(f);
-                        }
-                    } else if ck == "type_path" {
-                        let tname = w.text_string(c);
-                        if i + 1 < nodes.len() && w.kind(nodes[i + 1]) == "generic_arguments" {
-                            let idx = w.push_call(tname, w.line(c));
-                            let gkids = w.children(nodes[i + 1]);
-                            let mut args = Vec::new();
-                            for gc in gkids {
-                                if w.kind(gc) == "type_argument" {
-                                    let tk = w.children(gc);
-                                    let f = emit_cr_type(w, &tk);
-                                    if !f.is_empty() {
-                                        args.push(f);
-                                    }
-                                }
-                            }
-                            out.push(format!("[\"c\",{idx},0,[{}]]", args.join(",")));
-                            i += 2;
-                            continue;
-                        } else if !tname.is_empty() {
-                            let mut f = String::from("[\"n\",");
-                            push_string(&mut f, &tname);
-                            f.push(']');
-                            out.push(f);
-                        }
-                    }
-                    i += 1;
-                }
-                match out.len() {
-                    0 => String::new(),
-                    1 => out.remove(0),
-                    _ => format!("[\"m\",[{}]]", out.join(",")),
-                }
-            }
-            let type_form = emit_cr_type(self, &kids[1..]);
-            if !type_form.is_empty() {
-                parts.push(type_form);
-            }
-            if !parts.is_empty() {
-                let val = if parts.len() == 1 {
-                    parts.remove(0)
-                } else {
-                    format!("[\"m\",[{}]]", parts.join(","))
-                };
-                self.lexer_event(b'x', line, &[], &val, false);
-            }
-            return;
-        }
-        if kind == "annotation_definition" && self.facts.tag == "CR" {
-            let line = self.line(id);
-            let idx = self.push_call("annotation".to_string(), line);
-            let cname = self.children(id).into_iter().find(|&c| matches!(self.kind(c), "constant" | "scope")).map(|c| self.text_string(c)).unwrap_or_default();
-            let val = if cname.is_empty() {
-                format!("[\"c\",{idx},0,[]]")
-            } else {
-                let mut arg = String::from("[\"n\",");
-                push_string(&mut arg, &cname);
-                arg.push(']');
-                format!("[\"c\",{idx},0,[{arg}]]")
-            };
-            self.lexer_event(b'x', line, &[], &val, false);
-        }
-        if kind == "lib_definition" && self.facts.tag == "CR" {
-            let line = self.line(id);
-            let idx = self.push_call("lib".to_string(), line);
-            let cname = self.children(id).into_iter().find(|&c| matches!(self.kind(c), "constant" | "scope")).map(|c| self.text_string(c)).unwrap_or_default();
-            let val = if cname.is_empty() {
-                format!("[\"c\",{idx},0,[]]")
-            } else {
-                let mut arg = String::from("[\"n\",");
-                push_string(&mut arg, &cname);
-                arg.push(']');
-                format!("[\"c\",{idx},0,[{arg}]]")
-            };
-            self.lexer_event(b'x', line, &[], &val, false);
-        }
-        if kind == "fun_declaration" && self.facts.tag == "CR" {
-            let line = self.line(id);
-            let idx = self.push_call("fun".to_string(), line);
-            let children = self.children(id);
-            let fname = children.iter().copied().find(|&c| self.kind(c) == "identifier").map(|c| self.text_string(c)).unwrap_or_default();
-            let colon_pos = children.iter().position(|&c| self.kind(c) == ":");
-            let ret_type = colon_pos.and_then(|pos| {
-                children[pos + 1..].iter().copied().find(|&c| !self.is_layout(c))
-            });
-            let val = if fname.is_empty() {
-                format!("[\"c\",{idx},0,[]]")
-            } else if let Some(rt) = ret_type {
-                let rt_text = self.text_string(rt);
-                let rt_form = if !rt_text.is_empty() && rt_text.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
-                    let mut rf = String::from("[\"n\",");
-                    push_string(&mut rf, rt_text.trim_end_matches('*').trim());
-                    rf.push(']');
-                    rf
-                } else {
-                    let f = self.form(rt);
-                    if f.is_empty() { "0".to_string() } else { f }
-                };
-                let mut arg = String::from("[\"k\",");
-                push_string(&mut arg, &fname);
-                arg.push(',');
-                arg.push_str(&rt_form);
-                arg.push(']');
-                format!("[\"c\",{idx},0,[{arg}]]")
-            } else {
-                let mut arg = String::from("[\"n\",");
-                push_string(&mut arg, &fname);
-                arg.push(']');
-                format!("[\"c\",{idx},0,[{arg}]]")
-            };
-            self.lexer_event(b'x', line, &[], &val, false);
-            if let Some(rt) = ret_type {
-                if !fname.is_empty() && self.text_string(id).trim().ends_with('*') {
-                    self.lexer_event(b'a', line, &[fname], "0", false);
-                }
-            }
-        }
         if let Some(def) = self.kinds.definitions.iter().find(|def| def.kind == kind) {
             if self.facts.tag == "GROOVY"
                 && kind == "field_or_method"
@@ -5077,7 +4922,7 @@ impl<'a> Walker<'a> {
                 self.expression_statement(id);
             }
             "expression_statement" => self.expression_statement(id),
-            "command_call" if matches!(self.facts.tag.as_str(), "RB" | "CR" | "NIM") => {
+            "command_call" if matches!(self.facts.tag.as_str(), "RB" | "NIM") => {
                 let val = self.form(id);
                 if !val.is_empty() && val != "0" {
                     self.lexer_event(b'x', self.line(id), &[], &val, false);
@@ -5260,7 +5105,7 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            "include_statement" if matches!(self.facts.tag.as_str(), "RB" | "CR") => {
+            "include_statement" if self.facts.tag == "RB" => {
                 let line = self.line(id);
                 let children = self.children(id);
                 let kw = children
@@ -5508,36 +5353,6 @@ impl<'a> Walker<'a> {
                     self.lexer_event(b'a', line, &["solidity".to_string()], "0", false);
                 } else {
                     self.decl_statement(id);
-                }
-            }
-            "alias_declaration" if self.facts.tag == "CR" => {
-                let children = self.children(id);
-                if let Some(eq) = children.iter().position(|&c| self.kind(c) == "=") {
-                    if let Some(name) = children[..eq].iter().rev().find_map(|&c| self.leaf_name(c)) {
-                        let rhs = children[eq + 1..].iter().copied().find(|&c| !self.is_layout(c));
-                        let val = rhs.map(|c| {
-                            let f = self.form(c);
-                            if !f.is_empty() && f != "0" {
-                                f
-                            } else {
-                                let t = self.text_string(c).trim().replace("::", ".");
-                                if t.is_empty() {
-                                    "0".to_string()
-                                } else {
-                                    let mut o = String::from("[\"n\",");
-                                    push_string(&mut o, &t);
-                                    o.push(']');
-                                    o
-                                }
-                            }
-                        }).unwrap_or_else(|| "0".to_string());
-                        let val = if self.text_string(id).trim().ends_with('*') && val != "0" {
-                            let mut m = String::from("[\"m\",["); m.push_str(&val); m.push_str(",[\"n\",\"end\"]]]"); m
-                        } else {
-                            val
-                        };
-                        self.lexer_event(b'a', self.line(id), &[name], &val, false);
-                    }
                 }
             }
             "var_declaration" if self.facts.tag == "ZIG" => {
@@ -8498,7 +8313,7 @@ impl<'a> Walker<'a> {
                     let _ = self.form(id);
                 }
             }
-            _ if matches!(self.facts.tag.as_str(), "R" | "SOL" | "DART" | "RB" | "PHP" | "LUA" | "CR" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "SOL" | "DART" | "RB" | "PHP" | "LUA" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {

@@ -10524,7 +10524,7 @@ fn dotted_piece(text: &str) -> bool {
             }
             return format!("[\"c\",{idx},0,[{}]]", parts.join(","));
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR")
+        if self.facts.tag == "RB"
             && matches!(
                 kind,
                 "if_modifier" | "unless_modifier" | "while_modifier" | "until_modifier" | "rescue_modifier"
@@ -10546,7 +10546,7 @@ fn dotted_piece(text: &str) -> bool {
                 return self.form(expr);
             }
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR")
+        if self.facts.tag == "RB"
             && matches!(kind, "instance_variable" | "class_variable" | "global_variable")
         {
             let raw = self.text_string(id);
@@ -10564,7 +10564,7 @@ fn dotted_piece(text: &str) -> bool {
             }
             return "0".to_string();
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR")
+        if self.facts.tag == "RB"
             && matches!(kind, "block_argument" | "splat_argument" | "double_splat_argument")
         {
             if let Some(inner) = self.children(id).into_iter().rev().find(|&c| !self.is_layout(c) && !matches!(self.kind(c), "&" | "*" | "**")) {
@@ -10572,7 +10572,7 @@ fn dotted_piece(text: &str) -> bool {
             }
             return "0".to_string();
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR") && kind == "absolute_constant" {
+        if self.facts.tag == "RB" && kind == "absolute_constant" {
             let clean = self.text_string(id).trim_start_matches("::").replace("::", ".");
             if !clean.is_empty() {
                 let mut out = String::from("[\"n\",");
@@ -10581,7 +10581,7 @@ fn dotted_piece(text: &str) -> bool {
                 return out;
             }
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR") && kind == "interpolated_string" {
+        if self.facts.tag == "RB" && kind == "interpolated_string" {
             let mut parts = Vec::new();
             for ch in self.children(id) {
                 if self.kind(ch) == "interpolation" {
@@ -10604,7 +10604,7 @@ fn dotted_piece(text: &str) -> bool {
                 format!("[\"m\",[{}]]", parts.join(","))
             };
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR") && kind == "call_with_block" {
+        if self.facts.tag == "RB" && kind == "call_with_block" {
             let mut parts = Vec::new();
             for ch in self.children(id) {
                 let ck = self.kind(ch);
@@ -10638,7 +10638,7 @@ fn dotted_piece(text: &str) -> bool {
                 return format!("[\"m\",[{}]]", parts.join(","));
             }
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR") && kind == "label_argument" {
+        if self.facts.tag == "RB" && kind == "label_argument" {
             let lch = self.children(id);
             let key = lch.first().map(|&n| self.text_string(n).trim_end_matches(':').to_string()).unwrap_or_default();
             let val = lch
@@ -10658,11 +10658,11 @@ fn dotted_piece(text: &str) -> bool {
                 return out;
             }
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR") && matches!(kind, "array" | "hash") {
+        if self.facts.tag == "RB" && matches!(kind, "array" | "hash") {
             let mut items = Vec::new();
             for ch in self.children(id) {
                 let ck = self.kind(ch);
-                if (self.is_layout(ch) && !(self.facts.tag == "CR" && kind == "array" && matches!(ck, "number" | "string"))) || matches!(ck, "[" | "]" | "{" | "}" | ",") {
+                if self.is_layout(ch) || matches!(ck, "[" | "]" | "{" | "}" | ",") {
                     continue;
                 }
                 if matches!(ck, "label_pair" | "arrow_pair") {
@@ -10690,8 +10690,6 @@ fn dotted_piece(text: &str) -> bool {
                     } else if pparts.len() > 1 {
                         items.push(format!("[\"m\",[{}]]", pparts.join(",")));
                     }
-                } else if self.facts.tag == "CR" && kind == "array" && matches!(ck, "number" | "string") {
-                    items.push("0".to_string());
                 } else {
                     // `[1, 2]` is `t:[0,0]` to the one-pass reader: a number or
                     // a string is a zero inside the tuple, not a dropped item.
@@ -10713,7 +10711,7 @@ fn dotted_piece(text: &str) -> bool {
                 format!("[\"t\",[{}]]", items.join(","))
             };
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR") && matches!(kind, "simple_symbol" | "symbol") {
+        if self.facts.tag == "RB" && matches!(kind, "simple_symbol" | "symbol") {
             let sym = self.text_string(id).trim_start_matches(':').to_string();
             if !sym.is_empty() {
                 let mut out = String::from("[\"n\",");
@@ -10723,7 +10721,7 @@ fn dotted_piece(text: &str) -> bool {
             }
             return "0".to_string();
         }
-        if matches!(self.facts.tag.as_str(), "RB" | "CR" | "LUA") && matches!(kind, "true" | "false" | "nil") {
+        if matches!(self.facts.tag.as_str(), "RB" | "LUA") && matches!(kind, "true" | "false" | "nil") {
             return format!("[\"n\",\"{kind}\"]");
         }
         if self.facts.tag == "LUA"
@@ -10890,7 +10888,7 @@ fn dotted_piece(text: &str) -> bool {
         if matches!(
             kind,
             "member" | "safe_member" | "scope" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression"
-        ) && matches!(self.facts.tag.as_str(), "RB" | "CR" | "PHP" | "LUA" | "DART" | "SOL" | "R") {
+        ) && matches!(self.facts.tag.as_str(), "RB" | "PHP" | "LUA" | "DART" | "SOL" | "R") {
             let p = self.path_of(id);
             if !p.is_empty() && !p.starts_with('.') {
                 let mut out = String::from("[\"n\",");
@@ -13975,7 +13973,7 @@ fn dotted_piece(text: &str) -> bool {
         let mut arg_list = match args {
             Some(list) if self.kind(list) == "template_string" => targ.unwrap_or_else(|| "[]".to_string()),
             Some(list) => self.arguments(list),
-            None if matches!(self.facts.tag.as_str(), "RB" | "CR") => {
+            None if self.facts.tag == "RB" => {
                 let mut items = Vec::new();
                 let mut past_callee = false;
                 for &child in &children {
@@ -14766,7 +14764,7 @@ fn dotted_piece(text: &str) -> bool {
                     "self".to_string()
                 } else if self.facts.tag == "PHP" && text.starts_with('$') && text.len() > 1 {
                     text[1..].to_string()
-                } else if matches!(self.facts.tag.as_str(), "RB" | "CR") && (text.starts_with('@') || text.starts_with('$') || text.starts_with("::")) {
+                } else if self.facts.tag == "RB" && (text.starts_with('@') || text.starts_with('$') || text.starts_with("::")) {
                     text.trim_start_matches("::").trim_start_matches('@').trim_start_matches('$').to_string()
                 } else if self.language.name == "csharp" && text.starts_with('@') && text.len() > 1 {
                     text[1..].to_string()
