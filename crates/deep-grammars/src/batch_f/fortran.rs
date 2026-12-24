@@ -15,11 +15,10 @@
 //! What is missing, named here rather than accepted silently:
 //!
 //! - **Columns 73 and beyond are not dropped**: a comment there is read as code.
-//! - **A statement label in columns 1-5** is skipped with the rest of the
-//!   prefix: `100 CONTINUE` has no label node.
-//! - **`format` statements, `interface` blocks and coarrays** are not modelled.
-//! - **Array constructors `(/ ... /)`** and complex literals `(1.0, 2.0)` are
-//!   parenthesised expressions, not their own nodes.
+//! - **Blanks inside words** (`CONT INUE`, `DO10I=1,5`) are not modelled.
+//! - **Hollerith constants** (`4HTEXT`), `ASSIGN`, `ENUM` and coarrays.
+//! - **A labeled loop is flat**: `DO 10 I = 1, N` is one statement, and its
+//!   body ends at the statement whose `label` it names, not at a node's end.
 
 use super::fortran_lines as lines;
 use crate::deep::lexer::Cursor;
@@ -134,26 +133,38 @@ rust_graph_deep::grammar! { FORTRAN {
 
     program: _item*,
 
-    _item: NEWLINE | LABEL | _statement_kind | end_statement,
+    _item: NEWLINE | LABEL | construct_name | _statement_kind | end_statement,
     /// The items of a block's body: an `END` there closes the block, so it is
     /// not one of them.
-    _body_item: NEWLINE | LABEL | _statement_kind,
+    _body_item: NEWLINE | LABEL | construct_name | _statement_kind,
+    /// `OUTER: DO I = 1, N`.
+    construct_name: _name ":",
 
     _statement_kind:
         program_statement
         | module_statement
+        | block_data_statement
         | subroutine_statement
         | function_statement
+        | entry_statement
+        | interface_statement
+        | procedure_statement
+        | type_statement
         | use_statement
+        | include_statement
         | implicit_statement
         | declaration
+        | attribute_statement
         | call_statement
         | io_statement
+        | rewind_statement
         | if_statement
         | do_statement
         | labeled_do_statement
-        | format_statement
-        | attribute_statement
+        | select_statement
+        | where_statement
+        | block_statement
+        | associate_statement
         | return_statement
         | stop_statement
         | continue_statement
@@ -162,63 +173,86 @@ rust_graph_deep::grammar! { FORTRAN {
         | external_statement
         | intrinsic_statement
         | parameter_statement
+        | common_statement
+        | equivalence_statement
         | go_statement
         | contains_statement
         | data_statement
         | save_statement
+        | format_statement
         | assignment_statement,
 
     program_statement: "program" _name,
     module_statement: "module" _name,
+    block_data_statement: "block" "data" [_name],
     /// What stands before the word is one token: `PURE`, `RECURSIVE`, and the
     /// type of a function (`DOUBLE PRECISION`, `REAL( WP )`), which is part of
     /// the definition and not a declaration in front of it.
-    subroutine_statement: [PREFIX] "subroutine" _name [parameter_list],
-    function_statement: [PREFIX] "function" _name [parameter_list] ["result" paren_name],
+    subroutine_statement: [PREFIX] "subroutine" _name [parameter_list] _procedure_suffix*,
+    function_statement: [PREFIX] "function" _name [parameter_list] _procedure_suffix*,
+    _procedure_suffix: "result" paren_name | "bind" argument_list,
+    entry_statement: "entry" _name [parameter_list] _procedure_suffix*,
+    interface_statement: ["abstract"] "interface" [_name],
+    procedure_statement: ["module"] "procedure" [attribute_clause] ["::"] _use_item ("," _use_item)*,
+    type_statement: "type" [attribute_clause] ["::"] _name,
     end_statement: "end" [end_kind] [_name],
     end_kind:
-        "program" | "module" | "subroutine" | "function" | "do" | "if" | "select" | "type",
+        "program" | "module" | "subroutine" | "function" | "procedure" | "interface" | "type" | "block" ["data"]
+        | "do" | "if" | "select" | "where" | "associate",
 
-    use_statement: "use" _name [use_only_list],
-    use_only_list: "," "only" ":" _name ("," _name)*,
+    use_statement: "use" [attribute_clause] ["::"] _name ["," _use_list],
+    _use_list: "only" ":" [_use_item ("," _use_item)*] | _use_item ("," _use_item)*,
+    _use_item: use_rename | _name,
+    use_rename: _name "=>" _name,
+    include_statement: "include" STRING,
 
-    implicit_statement: "implicit" "none",
+    implicit_statement: "implicit" ("none" | implicit_item ("," implicit_item)*),
+    implicit_item: _type_name [type_length] paren_expression [paren_expression],
 
     declaration: type_spec [attribute_clause] [declaration_separator] entity_list,
     attribute_clause: "," attribute ("," attribute)*,
-    type_spec:
-        ("integer" | "real" | "character" | "logical" | "complex")
-            [type_length] [paren_expression]
-        | "double" "precision" [type_length]
-        | "type" paren_name
-        // `PROCEDURE(NAME) :: P`: a procedure pointer or dummy procedure.
-        | "procedure" paren_name,
-    /// `COMPLEX*16`, `REAL*8`, `CHARACTER*(*)`: the byte length after the type.
-    type_length: "*" (NUMBER | paren_expression),
     attribute: ATTR [paren_expression],
     /// `DIMENSION A( 3 )`, `INTENT( IN ) :: X`, `PRIVATE`: an attribute given
     /// by a statement of its own.
     attribute_statement: ATTR [paren_expression] ["::"] [entity_list],
+    type_spec:
+        _type_name [type_length] [paren_expression]
+        | "type" paren_expression
+        | "class" paren_expression
+        // `PROCEDURE(NAME) :: P`: a procedure pointer or dummy procedure.
+        | "procedure" paren_expression,
+    _type_name: "integer" | "real" | "character" | "logical" | "complex" | "double" ("precision" | "complex"),
+    /// `COMPLEX*16`, `REAL*8`, `CHARACTER*(*)`: the byte length after the type.
+    type_length: "*" (NUMBER | paren_expression),
     declaration_separator: "," | "::",
     entity_list: entity ("," entity)*,
-    entity: _name [paren_expression] ["=" _expression],
+    entity: _name [paren_expression] [type_length] [_initial_value],
+    _initial_value: "=" _expression | "=>" _expression | "/" _data_values "/",
     paren_name: "(" _name ")",
 
-    parameter_list: "(" [_name ("," _name)*] ")",
+    parameter_list: "(" [_parameter ("," _parameter)*] ")",
+    /// A `*` stands for an alternate return.
+    _parameter: _name | "*",
 
-    call_statement: "call" _name [argument_list],
-    io_statement: ("print" | "write" | "read") io_control [","] [io_items],
-    io_control: io_control_list | "*",
-    io_control_list: "(" io_control_item ("," io_control_item)* ")",
-    io_control_item: _expression,
-    io_items: _expression_list,
+    call_statement: "call" _expression,
+    io_statement:
+        "print" _expression_list
+        | "read" io_control_list [","] [_expression_list]
+        | "read" _read_format ["," _expression_list]
+        | "write" io_control_list [","] [_expression_list],
+    _read_format: "*" | NUMBER | STRING | _name,
+    io_control_list: "(" _expression ("," _expression)* ")",
+    rewind_statement: "rewind" _expression,
 
     if_statement: "if" paren_expression _if_rest,
-    /// After the condition: a block `THEN ... END IF`, or the one-line form
-    /// (`IF (x) RETURN`) that has neither.
+    /// After the condition: a block `THEN ... END IF`, the one-line form
+    /// (`IF (x) RETURN`) that has neither, or the three labels of an
+    /// arithmetic `IF`.
     _if_rest:
         "then" NEWLINE _body_item* else_clause* "end" "if" [_name]
+        | arithmetic_labels
         | _statement_kind,
+    arithmetic_labels: NUMBER "," NUMBER "," NUMBER,
     /// `ELSE` and `ELSE IF (...) THEN` continue the same `END IF`, so each is
     /// one clause of the open if, not a nested if.
     else_clause: "else" [if_then] [_name] NEWLINE _body_item*,
@@ -228,25 +262,38 @@ rust_graph_deep::grammar! { FORTRAN {
     labeled_do_statement: "do" NUMBER [","] do_header,
     do_header: _name "=" _expression "," _expression ["," _expression] | "while" paren_expression,
 
-    return_statement: "return",
-    stop_statement: "stop",
+    /// `SELECT CASE ( X )` and `SELECT TYPE ( X )`.
+    select_statement: "select" ("case" | "type") paren_expression NEWLINE _select_item* "end" "select" [_name],
+    _select_item: case_clause | NEWLINE,
+    case_clause: "case" ("default" | argument_list) [_name] NEWLINE _body_item*,
+
+    where_statement: "where" paren_expression _where_rest,
+    _where_rest: NEWLINE _body_item* elsewhere_clause* "end" "where" [_name] | _statement_kind,
+    elsewhere_clause: "elsewhere" [paren_expression] [_name] NEWLINE _body_item*,
+    block_statement: "block" NEWLINE _body_item* "end" "block" [_name],
+    associate_statement: "associate" argument_list NEWLINE _body_item* "end" "associate" [_name],
+
+    return_statement: "return" [_expression],
+    stop_statement: ["error"] "stop" [_expression],
     continue_statement: "continue",
-    cycle_statement: "cycle" [_loop_name],
-    exit_statement: "exit" [_loop_name],
-    _loop_name: _name,
+    cycle_statement: "cycle" [_name],
+    exit_statement: "exit" [_name],
     /// `EXTERNAL`/`INTRINSIC` name procedures the linker resolves; they are
     /// specification statements with no type spec in front of them.
-    external_statement: "external" _name ("," _name)*,
-    intrinsic_statement: "intrinsic" _name ("," _name)*,
+    external_statement: "external" ["::"] _name ("," _name)*,
+    intrinsic_statement: "intrinsic" ["::"] _name ("," _name)*,
     /// `PARAMETER ( NAME = value, ... )`: the type-less form. Each item is an
     /// expression, so `NAME = value` reads as its assignment.
     parameter_statement: "parameter" parameter_block,
-    parameter_block: "(" parameter_item ("," parameter_item)* ")",
-    parameter_item: _expression,
-    /// `GO TO n`, computed `GO TO ( n, ... ), i`, and the one-word `GOTO n`.
-    go_statement:
-        "go" "to" label_ref
-        | "go" "to" label_group ["," _name],
+    parameter_block: "(" _expression ("," _expression)* ")",
+    /// `COMMON / NAME / A, B( 3 ), / OTHER / C`, and `NAMELIST` the same way.
+    common_statement: "common" _common_group (","? _common_group)*,
+    _common_group: common_name entity | entity,
+    common_name: "/" [_name] "/" | "//",
+    equivalence_statement: "equivalence" argument_list ("," argument_list)*,
+    /// `GO TO n`, computed `GO TO ( n, ... ), i`, and assigned `GO TO i, ( n, ... )`.
+    go_statement: "go" "to" _go_target,
+    _go_target: label_ref ["," label_group] | label_group [","] _expression,
     label_group: "(" label_ref ("," label_ref)* ")",
     label_ref: NUMBER | _name,
     contains_statement: "contains",
@@ -260,9 +307,9 @@ rust_graph_deep::grammar! { FORTRAN {
     _data_values: _data_value ("," _data_value)*,
     /// A value is a constant, not an expression: a sign, an optional repeat
     /// count, and no slash that the closing delimiter could be mistaken for.
-    _data_value: [MINUS | PLUS] _data_atom ["*" _data_atom],
-    _data_atom: NUMBER | STRING | ".true." | ".false." | parenthesized_expression,
-    save_statement: "save" [_save_list],
+    _data_value: [MINUS | PLUS] _data_atom ["*" [MINUS | PLUS] _data_atom],
+    _data_atom: NUMBER | STRING | ".true." | ".false." | _name | parenthesized_expression,
+    save_statement: "save" ["::"] [_save_list],
     _save_list: _save_item ("," _save_item)*,
     _save_item: "/" _name "/" | _name,
     /// The edit descriptors are not code: the whole statement is one token.
@@ -270,12 +317,18 @@ rust_graph_deep::grammar! { FORTRAN {
 
     assignment_statement: _expression,
 
-    argument_list: "(" [_argument %? ","] ")",
-    _argument: _expression,
+    argument_list: "(" [_argument ("," _argument)*] ")",
+    _argument: alternate_return | _expression [subscript_range] | subscript_range,
+    /// `CALL F( X, *10 )`: the label to return to.
+    alternate_return: "*" NUMBER,
+    /// `A( 2:N )`, `A( : )`, `A( ::2 )`: what follows the lower bound.
+    subscript_range: ":" [_expression] [":" _expression] | "::" _expression,
     _expression_list: _expression ("," _expression)*,
 
     _expression: precedence _primary {
-        right "=" => assignment,
+        right "=" | "=>" => assignment,
+        left "dotted_operator" => user_operation,
+        left ".eqv." => equivalence,
         left ".or." => logical_or,
         left ".and." => logical_and,
         left "==" | "/=" | "<" | ">" | "<=" | ">=" | ".eq." => comparison,
@@ -283,7 +336,7 @@ rust_graph_deep::grammar! { FORTRAN {
         left "+" | "-" => additive,
         left "*" | "/" => multiplicative,
         right "**" => power,
-        prefix "-" | "+" | ".not." => unary,
+        prefix "-" | "+" | ".not." | "dotted_operator" => unary,
         postfix argument_list => call,
         postfix "%" _name => member_access,
     },
@@ -298,16 +351,23 @@ rust_graph_deep::grammar! { FORTRAN {
         // where an expression is expected, and a declaration is the only
         // place the language lets it stand alone.
         | "*"
+        | array_constructor
+        | bracket_constructor
         | parenthesized_expression,
 
+    array_constructor: "(/" [_constructor_items] "/)",
+    bracket_constructor: "[" [_constructor_items] "]",
+    /// `[ character(len=3) :: 'a', 'b' ]`: the type comes first.
+    _constructor_items: _expression ["::" _expression] ("," _expression)*,
+
     _name: IDENT,
-    /// A parenthesised list: `A( LDA, M )` is one dimension list, and an
+    /// A parenthesised list: `A( LDA, 0:M )` is one dimension list, and an
     /// attribute like `DIMENSION(3,3)` or a type like `INTEGER(KIND=4)` reads
     /// the same way.
-    paren_expression: "(" _expression ("," _expression)* ")",
-    /// Also the complex constant `( real, imaginary )`, which is a pair in
-    /// parentheses and nothing else.
-    parenthesized_expression: "(" _expression ["," _expression] ")",
+    paren_expression: "(" _argument ("," _argument)* ")",
+    /// Also the complex constant `( real, imaginary )` and an implied loop
+    /// `( A( I ), I = 1, N )`.
+    parenthesized_expression: "(" _expression ("," _expression)* ")",
 } }
 
 pub fn lex_fortran(c: &mut Cursor) -> Kind {
@@ -849,6 +909,36 @@ mod tests {
         let result = harness::parse(&FORTRAN, src);
         assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src));
         assert_eq!(result.top, ["program_statement", "declaration", "data_statement", "end_statement"]);
+    }
+
+    fn assert_clean(src: &str, top: &[&str]) {
+        let result = harness::parse(&FORTRAN, src.as_bytes());
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&FORTRAN, src.as_bytes()));
+        assert_eq!(result.top, top);
+    }
+
+    #[test]
+    fn a_keyword_is_a_name_where_no_statement_starts() {
+        assert_clean(
+            "      IF = 1\n      X = REAL( N ) + DATA( 2 )\n      DATA( I ) = 0\n      IF( A ) REAL( 1 ) = 2.D0\n      IF( A ) CALL F\n",
+            &["assignment_statement", "assignment_statement", "assignment_statement", "if_statement", "if_statement"],
+        );
+    }
+
+    #[test]
+    fn free_form_lines_end_and_continue() {
+        assert_clean(
+            "subroutine f(x, &\n   & y) ! note\nuse, intrinsic :: iso_c, only: c => d\nreal(wp), intent(in) :: x(0:*)\ncall g(x(1:2), & ! why\n  y); y = [1, 2]\nend subroutine f\n",
+            &["subroutine_statement", "use_statement", "declaration", "call_statement", "assignment_statement", "end_statement"],
+        );
+    }
+
+    #[test]
+    fn select_where_and_labeled_loops_are_statements() {
+        assert_clean(
+            "      SELECT CASE( N )\n      CASE( 1, 3: )\n         Y = 1\n      CASE DEFAULT\n         Y = 2\n      END SELECT\n      WHERE( A > 0 ) A = (/ 1, 2 /)\n      DO 10 I = 1, N\n   10 CONTINUE\n      IF( K ) 10, 20, 30\n  900 FORMAT( 1X, 2F10.3, / )\n",
+            &["select_statement", "where_statement", "labeled_do_statement", "continue_statement", "if_statement", "format_statement"],
+        );
     }
 
     #[test]
