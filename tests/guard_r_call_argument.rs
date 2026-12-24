@@ -1,10 +1,10 @@
 //! R calls: the argument a call reads stays inside the call.
 //!
-//! The R deep reader writes a statement as a merge of the names on its line,
-//! and its calls carried placeholder arguments (`[0]`). The guard scopes a
-//! lexer `c:` value to the call atoms of a deep merge, so `as.matrix(x)` -
-//! `c(0;[n:x])` to the lexer - read as a lost `x` when the CST's call had
-//! no argument. The LAPACK header below is the shortest source that loses it.
+//! The R deep reader once gave its calls placeholder arguments (`[0]`). The
+//! guard scopes a lexer `c:` value to the call atoms of a deep merge, so
+//! `as.matrix(x)` - `c(0;[n:x])` to the lexer - read as a lost `x` when the
+//! CST's call had no argument. The LAPACK header below is the shortest source
+//! that loses it.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
@@ -75,12 +75,12 @@ fn an_r_call_argument_is_inside_the_cst_call() {
     let deep = deep_facts(source);
 
     // Preconditions, in the readers' own event JSON: the lexer files the call
-    // as a call, the CST files the line as a merge.
+    // as a call, the CST files the condition as a merge.
     assert!(all_events(&lexer).contains(r#"["c","#), "lexer call: {}", all_events(&lexer));
     assert!(all_events(&deep).contains(r#"["m",["#), "deep merge: {}", all_events(&deep));
     // The pinned construct: the call that reads `x` carries it as an argument.
     assert!(
-        all_events(&deep).contains(r#"[0,["n","x"]]"#),
+        all_events(&deep).contains(r#",0,[["n","x"]]]"#),
         "the call around x: {}",
         all_events(&deep)
     );
