@@ -64,16 +64,14 @@ pub(crate) const ML_NOISE: [&str; 54] = [
     "lxor", "lsl", "lsr", "asr",
 ];
 const NAMED_ARGS_WITH_COLON: [&str; 3] = ["SWIFT", "DART", "EX"];
-/// Words [`NOISE`] lists for another language that are ordinary Kotlin names.
-/// `my` is Perl's declarator and `let` is a stdlib function Kotlin calls:
-/// skipping them lost the first segment of `package my.qa.noname` (`qa.noname`
-/// against `my.qa.noname`) and the callee of `text.let { … }`.
-const KT_NAMES: [&str; 4] = ["my", "local", "our", "let"];
-/// Kotlin keywords that take a parenthesised header without being a call.
-/// `when` is a keyword in Kotlin and a name nowhere, so `when (x) { … }` read as
-/// the call `when(x)` in every file that used it as a value (`val p = when (x) …`),
-/// which is the lexer saying a call the CST never writes.
-const KT_NOISE: [&str; 1] = ["when"];
+/// Kotlin's own keywords, which name no value. [`NOISE`] mixes in words of
+/// other languages that are ordinary names here: skipping them lost the callee
+/// of `yield(x)`, `async { … }` and `text.let { … }`. A keyword with a
+/// parenthesised header (`when (x) { … }`) is not a call either, and `val`
+/// binds the subject in `when (val x = …)`.
+const KT_NOISE: [&str; 15] = [
+    "when", "try", "finally", "val", "var", "if", "else", "for", "while", "do", "in", "is", "as", "return", "throw",
+];
 /// Words that describe a C declaration instead of naming a value. `const` and
 /// `void` are already in [`NOISE`]; the rest are the storage classes and
 /// type specifiers the one-pass reader emitted as names, so `static int h(int
@@ -704,10 +702,14 @@ impl Emit<'_> {
                                 break;
                             }
                             match &self.src[next.start as usize..next.end as usize] {
+                                b">>" if depth > 0 => depth = (depth - 2).max(0),
                                 b"(" | b"[" | b"<" | b"{" => depth += 1,
                                 b")" | b"]" | b">" | b"}" if depth > 0 => depth -= 1,
                                 _ => {}
                             }
+                        } else if depth == 0 && next.kind == Kind::Ident && self.raw_is(next, b"by") {
+                            eq_at = Some(at);
+                            break;
                         }
                         at += 1;
                     }
@@ -715,9 +717,26 @@ impl Emit<'_> {
                         self.pos += at + 1;
                         continue;
                     }
-                } else if self.is_op(1, b"=") {
-                    self.pos += 2;
-                    continue;
+                } else {
+                    let mut at = 1usize;
+                    while self.op_byte(at) == b'.' && self.tok(at + 1).is_some_and(|word| word.kind == Kind::Ident) {
+                        at += 2;
+                    }
+                    if self.op_byte(at) == b'[' {
+                        at = self.skip_balanced(self.pos + at, b"[", b"]").map_or(at, |after| after - self.pos);
+                    }
+                    if [&b"="[..], b"+=", b"-=", b"*=", b"/=", b"%="].iter().any(|op| self.is_op(at, op)) {
+                        self.pos += at + 1;
+                        continue;
+                    }
+                    // `infix fun Dep.on(o: Dep) { … }`: what is in front of a
+                    // local function describes it.
+                    if matches!(self.word(0).as_deref(), Some("infix" | "inline" | "suspend" | "tailrec" | "operator"))
+                        && self.word(1).as_deref() == Some("fun")
+                    {
+                        self.pos += 1;
+                        continue;
+                    }
                 }
             }
             // `pub(crate) meter: u64` — a visibility restriction is not a value:
@@ -865,6 +884,22 @@ impl Emit<'_> {
                 }
                 break;
             }
+            // `{ @Suppress("X") if (it) … }`: an annotation decorates the value
+            // behind it, and the exception a `catch (e: E)` names is a
+            // declaration. Neither is a value of its own.
+            if self.lang.tag == "KT" {
+                let after = if self.is_op(0, b"@") && (self.pos == 0 || self.toks[self.pos - 1].kind == Kind::Op) {
+                    self.kt_annotation(close)
+                } else if self.word(0).as_deref() == Some("catch") && self.op_byte(1) == b'(' {
+                    self.skip_balanced(self.pos + 1, b"(", b")")
+                } else {
+                    None
+                };
+                if let Some(after) = after {
+                    self.pos = after;
+                    continue;
+                }
+            }
             if count == 0 {
                 first_word = self.word(0).map(|w| w.to_string());
             }
@@ -886,7 +921,7 @@ impl Emit<'_> {
                     // Read member by member the commas split it into arguments
                     // the CST never has, and the body hung off the last one.
                     let mut kt_object: Option<String> = None;
-                    if self.lang.tag == "KT" && self.word(0).as_deref() == Some("object") && self.op_byte(1) == b':' {
+                    if self.lang.tag == "KT" && self.word(0).as_deref() == Some("object") && matches!(self.op_byte(1), b':' | b'{') {
                         kt_object = self.kt_object_value();
                     }
                     if self.lang.tag == "KT" && self.op_byte(1) == b'<' {
@@ -969,7 +1004,7 @@ impl Emit<'_> {
                             } else {
                                 self.ident(out, close);
                             }
-                        } else if close == b'}' {
+                        } else if close == b'}' && self.lang.tag != "KT" {
                             if let Some(end) = self.method_end(self.pos) {
                                 self.pos = end;
                                 out.push('0');
@@ -1813,11 +1848,23 @@ impl Emit<'_> {
             self.chain(out, value, String::new(), line);
             return;
         }
+        let value = self.display_value(close, form);
+        self.chain(out, value, String::new(), line);
+    }
+
+    /// The value between a bracket and its closer, without what is read from it.
+    fn display_value(&mut self, close: u8, form: &str) -> String {
         self.pos += 1;
         let mut items = String::new();
         let count = self.list(&mut items, close, false);
-        let value = if count == 0 { String::new() } else { format!("[\"{form}\",[{items}]]") };
-        self.chain(out, value, String::new(), line);
+        if count == 0 {
+            String::new()
+        } else if self.lang.tag == "KT" && form == "m" && items == "0" {
+            // `{ 0 }`: a block that is one constant is that constant.
+            items
+        } else {
+            format!("[\"{form}\",[{items}]]")
+        }
     }
 
     /// Whether the `[` at the cursor opens a Swift dictionary literal: a `:`
@@ -2467,8 +2514,7 @@ impl Emit<'_> {
         } else if self.lang.tag == "PY" {
             PY_NOISE.contains(&word.as_str())
         } else if self.lang.tag == "KT" {
-            (NOISE.contains(&word.as_str()) && !KT_NAMES.contains(&word.as_str()))
-                || KT_NOISE.contains(&word.as_str())
+            KT_NOISE.contains(&word.as_str())
         } else if self.lang.tag == "RS" {
             // `async move { … }` / `move ||`: `move` names a closure, not a
             // binding; the CST writes no value for it.
@@ -2504,7 +2550,7 @@ impl Emit<'_> {
             // a reserved type name in Java, not a keyword, so a variable called
             // `var` is read through its members like any other receiver.
             (NOISE.contains(&word.as_str())
-                && !(self.lang.tag == "JAVA" && KT_NAMES.contains(&word.as_str()))
+                && !(self.lang.tag == "JAVA" && matches!(word.as_str(), "my" | "local" | "our" | "let"))
                 && !(self.lang.tag == "JAVA" && word == "var" && self.op_byte(1) == b'.')
                 // `in` and `ref` are ordinary Java identifiers: the shared list
                 // carries them for JS/Python/Rust (`for (k in o)`, `x in y`,
@@ -2798,7 +2844,8 @@ impl Emit<'_> {
         // not a call to `implies(...)` or `shl(...)`. Leave the `(` for
         // `group()` so both readers record the name and the operand without a
         // spurious call.
-        if self.lang.tag == "KT" && self.op_byte(0) == b'(' && self.kt_infix_before(self.pos - 1) {
+        // `return@lazy (x)` names the lambda it leaves, and calls nothing.
+        if self.lang.tag == "KT" && self.op_byte(0) == b'(' && (self.kt_infix_before(self.pos - 1) || self.kt_label(self.pos - 1)) {
             out.push_str("[\"n\",");
             push_string(out, &head);
             out.push(']');
@@ -2810,6 +2857,34 @@ impl Emit<'_> {
         }
     }
 
+    /// Whether the name in front of `at` is the type of a test or a cast:
+    /// `x is Key<*, *>`, `x as? Map.Entry<K, V>`.
+    fn kt_cast_type(&self, at: usize) -> bool {
+        let mut first = at.saturating_sub(1);
+        while first >= 2 && self.raw_is(&self.toks[first - 1], b".") {
+            first -= 2;
+        }
+        let mut words = self.toks[..first].iter().rev().skip_while(|token| self.raw_is(token, b"?"));
+        words.next().is_some_and(|token| token.kind == Kind::Ident && (self.raw_is(token, b"is") || self.raw_is(token, b"as")))
+    }
+
+    /// Whether the word at `at` is the label of a jump, `return@label`.
+    fn kt_label(&self, at: usize) -> bool {
+        at >= 1 && {
+            let sign = &self.toks[at - 1];
+            self.raw_is(sign, b"@") && self.src[..sign.start as usize].last().is_some_and(|b| b.is_ascii_alphanumeric())
+        }
+    }
+
+    /// Whether the parenthesis at `at` holds the head of `if (…)` or a loop.
+    /// Read from the source: the keyword may be cut off the statement already.
+    fn kt_head_parens(&self, at: usize) -> bool {
+        let before = self.src[..self.toks[at].start as usize].trim_ascii_end();
+        [&b"if"[..], b"for", b"while", b"catch", b"when"].iter().any(|word| {
+            before.strip_suffix(*word).is_some_and(|rest| !rest.last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+        })
+    }
+
     /// `object : Serializable, FormatterFunc { … }`: a Kotlin object expression
     /// is one value that names its supertypes. The body is not part of the
     /// value, and the commas between the supertypes do not split it.
@@ -2818,36 +2893,57 @@ impl Emit<'_> {
         parts.push_str("[\"n\",");
         push_string(&mut parts, "object");
         parts.push(']');
-        let mut at = self.pos + 2;
-        let mut types: Vec<String> = Vec::new();
-        loop {
+        let named = self.op_byte(1) == b':';
+        let mut at = self.pos + if named { 2 } else { 1 };
+        while named {
             let Some(token) = self.toks.get(at) else { break };
             if token.kind == Kind::Op && self.raw_is(token, b",") {
                 at += 1;
                 continue;
             }
+            // `object : Logger by Factory.get("x")`: the delegate is a value
+            // of its own behind the supertypes.
+            if self.raw_is(token, b"by") {
+                self.pos = at + 1;
+                return Some(format!("[\"m\",[{parts}]]"));
+            }
             if token.kind != Kind::Ident {
                 break;
             }
-            types.push(lexeme(self.src, token, self.lang));
+            let line = token.line;
+            let mut name = lexeme(self.src, token, self.lang);
             at += 1;
+            while self.toks.get(at).is_some_and(|dot| self.raw_is(dot, b"."))
+                && self.toks.get(at + 1).is_some_and(|word| word.kind == Kind::Ident)
+            {
+                name.push('.');
+                name.push_str(&lexeme(self.src, &self.toks[at + 1], self.lang));
+                at += 2;
+            }
             if self.toks.get(at).is_some_and(|t| t.kind == Kind::Op && self.raw_is(t, b"?")) {
                 at += 1;
             }
             if self.toks.get(at).is_some_and(|t| t.kind == Kind::Op && self.raw_is(t, b"<")) {
                 at = self.skip_balanced(at, b"<", b">")?;
             }
+            // `object : AbstractSet() { … }`: a supertype with arguments is a
+            // class that is constructed.
             if self.toks.get(at).is_some_and(|t| t.kind == Kind::Op && self.raw_is(t, b"(")) {
-                at = self.skip_balanced(at, b"(", b")")?;
+                let after = self.skip_balanced(at, b"(", b")")?;
+                let index = self.new_call(name, line);
+                parts.push_str(&format!(",[\"c\",{index},0,["));
+                self.pos = at + 1;
+                self.list(&mut parts, b')', true);
+                parts.push_str("]]");
+                at = after;
+                continue;
             }
-        }
-        if types.is_empty() {
-            return None;
-        }
-        for name in types {
             parts.push_str(",[\"n\",");
             push_string(&mut parts, &name);
             parts.push(']');
+        }
+        if named && !parts.contains("],[") {
+            return None;
         }
         self.pos = at;
         if self.op_byte(0) == b'{' {
@@ -2932,6 +3028,8 @@ impl Emit<'_> {
         let tok = &self.toks[pos];
         match tok.kind {
             Kind::Num | Kind::Str => true,
+            // `?: return@lazy emptyList()`: a label ends the jump, not a value.
+            Kind::Ident if self.kt_label(pos) => false,
             Kind::Ident => {
                 let word = lexeme(self.src, tok, self.lang);
                 if matches!(
@@ -2967,14 +3065,17 @@ impl Emit<'_> {
                 // Two adjacent identifiers on the same line alternate:
                 // `expr infix_op expr ...`. If `pos - 1` ended an expression on
                 // the same line, then `pos` is an infix operator, not an
-                // expression end.
-                !pos
+                // expression end. The block of `run { … } shouldBe list(3)` is
+                // a statement of its own, so its brace is read from the source.
+                let before = &self.src[..tok.start as usize];
+                let gap = before.iter().rev().take_while(|b| matches!(b, b' ' | b'\t')).count();
+                !(pos == 0 && before[..before.len() - gap].ends_with(b"}")) && !pos
                     .checked_sub(1)
                     .is_some_and(|prev| self.toks[prev].line == tok.line && self.kt_is_expr_end(prev))
             }
             Kind::Op => {
                 let raw = &self.src[tok.start as usize..tok.end as usize];
-                if matches!(raw, b"]" | b"!!") {
+                if raw == b"]" || raw == b"}" || (raw == b"!" && pos > 0 && self.raw_is(&self.toks[pos - 1], b"!")) {
                     return true;
                 }
                 if raw != b")" {
@@ -2991,19 +3092,10 @@ impl Emit<'_> {
                         } else if r == b"(" {
                             depth -= 1;
                             if depth == 0 {
-                                if let Some(before) = j.checked_sub(1) {
-                                    let bt = &self.toks[before];
-                                    if bt.kind == Kind::Ident {
-                                        let bw = lexeme(self.src, bt, self.lang);
-                                        if matches!(bw.as_str(), "if" | "for" | "while" | "catch" | "when") {
-                                            return false;
-                                        }
-                                        if before > 0 && self.raw_is(&self.toks[before - 1], b"@") {
-                                            return false;
-                                        }
-                                    }
-                                }
-                                return true;
+                                let annotates = j >= 2
+                                    && self.toks[j - 1].kind == Kind::Ident
+                                    && self.raw_is(&self.toks[j - 2], b"@");
+                                return !annotates && !self.kt_head_parens(j);
                             }
                         }
                     }
@@ -3295,6 +3387,35 @@ impl Emit<'_> {
         None
     }
 
+    /// Reads the annotation at the cursor for the call it makes and gives the
+    /// index behind it. One that has nothing behind it is a statement of its
+    /// own, and is left to be read as one.
+    fn kt_annotation(&mut self, close: u8) -> Option<usize> {
+        // `return@label (x)`: the sign ends a word and starts no annotation.
+        if self.kt_label(self.pos + 1) {
+            return Some(self.pos + 2);
+        }
+        let after = self.kt_annotation_end()?;
+        let next = self.toks.get(after)?;
+        if next.kind == Kind::Op && close != 0 && self.op_byte_at(after) == close {
+            return None;
+        }
+        let mut at = self.pos + 1;
+        let Some(mut path) = self.word(1) else { return Some(after) };
+        while self.op_byte_at(at + 1) == b'.' && at + 2 < after {
+            path.push('.');
+            path.push_str(&lexeme(self.src, &self.toks[at + 2], self.lang));
+            at += 2;
+        }
+        if self.op_byte_at(at + 1) == b'(' {
+            let line = self.toks[at].line;
+            self.new_call(path, line);
+            self.pos = at + 2;
+            self.list(&mut String::new(), b')', true);
+        }
+        Some(after)
+    }
+
     /// The offset just past a Kotlin annotation at the cursor: `@Name`,
     /// `@get:Name`, `@a.b.Name("arg")`, or a bracketed list
     /// `@[Suppress("x") OptIn(Y::class)]`.
@@ -3415,6 +3536,21 @@ impl Emit<'_> {
                     type_arg_line = Some(opened);
                 }
                 continue;
+            }
+            // `method!!.name` (Kotlin): the assertion changes no name either.
+            if self.lang.tag == "KT" && self.op_byte(0) == b'!' && self.op_byte(1) == b'!' {
+                self.pos += 2;
+                continue;
+            }
+            // `Array<Any?>::class`, `Iterable<*>::iterator`, `x is Key<*, *>`:
+            // what is meant is the type, whatever its arguments are.
+            if self.lang.tag == "KT" && self.is_op(0, b"<") {
+                if let Some(after) = self.skip_balanced(self.pos, b"<", b">").filter(|&after| {
+                    self.toks.get(after).is_some_and(|token| self.raw_is(token, b"::")) || self.kt_cast_type(self.pos)
+                }) {
+                    self.pos = after;
+                    continue;
+                }
             }
             // `x!.length`: the non-null assertion is a type marker between the
             // value and its member, and the CST keeps the chain whole.
@@ -3539,6 +3675,15 @@ impl Emit<'_> {
             }
             // OCaml applies by juxtaposition, and a group is one more argument
             // (`min (f x) (g y)`): `juxtaposed` reads them together.
+            // A Kotlin argument list starts on the line its callee ends on: a
+            // parenthesis below it opens the next statement.
+            if self.lang.tag == "KT"
+                && self.op_byte(0) == b'('
+                && self.pos > 0
+                && self.toks[self.pos - 1].line < self.toks[self.pos].line
+            {
+                break;
+            }
             if self.op_byte(0) == b'(' && self.lang.tag != "ML" {
                 // `f()()`, `Function(source)()`: the CST records the inner call
                 // and nothing else — the outer call, its target and its
@@ -3647,8 +3792,9 @@ impl Emit<'_> {
                 }
                 constructed = capitalised(&target);
                 let id = self.new_call(target, line);
-                let mut args = String::new();
-                self.display(&mut args, b'}', "m");
+                // `xs.map { … }.first()`: the step behind the lambda is read
+                // from the call, not from the lambda.
+                let args = self.display_value(b'}', "m");
                 value = format!("[\"c\",{id},{receiver},[{args}]]");
                 path.clear();
                 continue;
