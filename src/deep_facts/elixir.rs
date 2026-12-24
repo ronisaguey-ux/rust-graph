@@ -12,8 +12,51 @@ impl<'a> Walker<'a> {
             return;
         }
         let orig_n_syms = self.facts.symbols.len();
-        let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
-        let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'?' || b == b'!';
+        let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b >= 0xC0;
+        let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'?' || b == b'!' || b >= 0x80;
+
+        // Precompute multi-line heredoc spans (`"""..."""` and `'''...'''`) so
+        // import/symbol scanners skip heredoc text and Pass 4 follows past closing `"""`.
+        let mut in_heredoc_body: Vec<bool> = vec![false; n_lines + 1];
+        let mut heredoc_end: Vec<usize> = vec![0; n_lines + 1];
+        {
+            let src = self.src;
+            let len = src.len();
+            let mut p = 0usize;
+            while p < len {
+                let b = src[p];
+                if b == b'#' && src.get(p + 1) != Some(&b'{') {
+                    while p < len && src[p] != b'\n' { p += 1; }
+                    continue;
+                }
+                if b == b'?' && (p == 0 || !is_id_cont(src[p - 1])) && p + 1 < len && !src[p + 1].is_ascii_whitespace() {
+                    p = elixir_skip_char_lit(src, p, len);
+                    continue;
+                }
+                if let Some((next, _, _, _)) = elixir_skip_literal(src, p, len) {
+                    let is_heredoc = matches!(src.get(p..p + 3), Some(b"\"\"\"" | b"'''"))
+                        || (b == b'~' && {
+                            let mut q = p + 1;
+                            while q < len && src[q].is_ascii_alphabetic() { q += 1; }
+                            matches!(src.get(q..q + 3), Some(b"\"\"\"" | b"'''"))
+                        });
+                    if is_heredoc {
+                        let s_ln = self.line_starts.partition_point(|&s| (s as usize) <= p);
+                        let e_ln = self.line_starts.partition_point(|&s| (s as usize) <= next.saturating_sub(1));
+                        if e_ln > s_ln && s_ln <= n_lines {
+                            let e_clamped = e_ln.min(n_lines);
+                            heredoc_end[s_ln] = heredoc_end[s_ln].max(e_clamped);
+                            for slot in in_heredoc_body.iter_mut().take(e_clamped + 1).skip(s_ln + 1) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    p = next.max(p + 1);
+                    continue;
+                }
+                p += 1;
+            }
+        }
 
         let strip_ex_comment = |raw: &str| -> String {
             let b = raw.as_bytes();
@@ -26,8 +69,8 @@ impl<'a> Walker<'a> {
                     i += 1;
                     continue;
                 }
-                if b[i] == b'?' && i + 1 < b.len() && !b[i + 1].is_ascii_whitespace() {
-                    i += if b[i + 1] == b'\\' && i + 2 < b.len() { 3 } else { 2 };
+                if b[i] == b'?' && (i == 0 || !is_id_cont(b[i - 1])) && i + 1 < b.len() && !b[i + 1].is_ascii_whitespace() {
+                    i = elixir_skip_char_lit(b, i, b.len());
                     continue;
                 }
                 if b[i] == b'"' { in_s = true; i += 1; continue; }
@@ -47,6 +90,7 @@ impl<'a> Walker<'a> {
             .map(|im| (im.module.clone(), im.name.clone(), im.alias.clone(), im.kind))
             .collect();
         for (idx, raw_line) in lines.iter().enumerate() {
+            if in_heredoc_body[idx + 1] { continue; }
             let ln32 = (idx + 1) as u32;
             let tr = strip_ex_comment(raw_line);
             for kw in ["import ", "use ", "alias ", "require "] {
@@ -126,6 +170,7 @@ impl<'a> Walker<'a> {
             .map(|s| s.key.clone())
             .collect();
         for (idx, raw_line) in lines.iter().enumerate() {
+            if in_heredoc_body[idx + 1] { continue; }
             let ln32 = (idx + 1) as u32;
             let tr = strip_ex_comment(raw_line);
             for (kw, kind) in [
@@ -256,9 +301,28 @@ impl<'a> Walker<'a> {
             per_line_code[ln] = code.clone();
 
             let mut pdelta = 0i32;
-            for &b in code.as_bytes() {
-                if matches!(b, b'(' | b'[' | b'{') { pdelta += 1; }
-                else if matches!(b, b')' | b']' | b'}') { pdelta -= 1; }
+            {
+                let cb_p = code.as_bytes();
+                let mut pi = 0usize;
+                while pi < cb_p.len() {
+                    if cb_p[pi] == b'?' && (pi == 0 || !is_id_cont(cb_p[pi - 1])) && pi + 1 < cb_p.len() && !cb_p[pi + 1].is_ascii_whitespace() {
+                        pi = elixir_skip_char_lit(cb_p, pi, cb_p.len());
+                        continue;
+                    }
+                    if matches!(cb_p[pi], b'"' | b'\'') && !(pi + 2 < cb_p.len() && cb_p[pi + 1] == cb_p[pi] && cb_p[pi + 2] == cb_p[pi]) {
+                        let q = cb_p[pi];
+                        pi += 1;
+                        while pi < cb_p.len() {
+                            if cb_p[pi] == b'\\' && pi + 1 < cb_p.len() { pi += 2; continue; }
+                            if cb_p[pi] == q { pi += 1; break; }
+                            pi += 1;
+                        }
+                        continue;
+                    }
+                    if matches!(cb_p[pi], b'(' | b'[' | b'{') { pdelta += 1; }
+                    else if matches!(cb_p[pi], b')' | b']' | b'}') { pdelta -= 1; }
+                    pi += 1;
+                }
             }
             per_line_pdelta[ln] = pdelta;
 
@@ -272,9 +336,42 @@ impl<'a> Walker<'a> {
                     toks.push("0".to_string());
                     continue;
                 }
-                if cb[j] == b'?' && j + 1 < cb.len() && !cb[j + 1].is_ascii_whitespace() {
+                if cb[j] == b'?' && (j == 0 || !is_id_cont(cb[j - 1])) && j + 1 < cb.len() && !cb[j + 1].is_ascii_whitespace() {
                     toks.push("0".to_string());
-                    j += if cb[j + 1] == b'\\' && j + 2 < cb.len() { 3 } else { 2 };
+                    j = elixir_skip_char_lit(cb, j, cb.len());
+                    continue;
+                }
+                if cb[j] == b'(' {
+                    // `(expr).method(args)` or `(expr).(args)` where the receiver is parenthesized.
+                    let lp_abs = line_start + lead_ws + j;
+                    if self.src.get(lp_abs) == Some(&b'(') {
+                        let limit = (lp_abs + 4096).min(self.src.len());
+                        let rp = elixir_balanced_end(self.src, lp_abs + 1, limit, false);
+                        if rp < limit && self.src[rp] == b')' && self.src.get(rp + 1) == Some(&b'.') {
+                            let mut call_lp = None;
+                            if self.src.get(rp + 2) == Some(&b'(') {
+                                call_lp = Some(rp + 2);
+                            } else if rp + 2 < limit && is_id_start(self.src[rp + 2]) {
+                                let mut m_end = rp + 2;
+                                while m_end < limit && is_id_cont(self.src[m_end]) { m_end += 1; }
+                                if m_end < limit && self.src[m_end] == b'(' {
+                                    call_lp = Some(m_end);
+                                }
+                            }
+                            if let Some(clp) = call_lp {
+                                let mut rs = ExScanState::new();
+                                elixir_scan_expr(self.src, lp_abs + 1, rp, 0, &mut rs);
+                                let recv_json = match rs.items.len() {
+                                    0 => "0".to_string(),
+                                    1 => rs.items.pop().unwrap(),
+                                    _ => format!(r#"["m",[{}]]"#, rs.items.join(",")),
+                                };
+                                let (ca, _) = elixir_call_args(self.src, clp, 0);
+                                toks.push(format!(r#"["c",0,{recv_json},{ca}]"#));
+                            }
+                        }
+                    }
+                    j += 1;
                     continue;
                 }
                 if matches!(cb[j], b'[' | b'{') {
@@ -363,14 +460,43 @@ impl<'a> Walker<'a> {
                             "0".to_string()
                         };
                         let lparen_abs = line_start + lead_ws + lp_off;
-                        let args_s = if self.src.get(lparen_abs) == Some(&b'(') {
-                            elixir_call_args(self.src, lparen_abs, 0).0
+                        let (args_s, mut after) = if self.src.get(lparen_abs) == Some(&b'(') {
+                            elixir_call_args(self.src, lparen_abs, 0)
                         } else if lp_off + 1 < cb.len() && cb[lp_off + 1] == b')' {
-                            "[]".to_string()
+                            ("[]".to_string(), lparen_abs + 2)
                         } else {
-                            "[0]".to_string()
+                            ("[0]".to_string(), lparen_abs + 1)
                         };
-                        toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
+                        let mut call_json = format!(r#"["c",0,{recv},{args_s}]"#);
+                        toks.push(call_json.clone());
+                        // Follow chained calls (`unquote(m).unquote(f)(x)`, `f(a)(b)`).
+                        let src_len = self.src.len();
+                        for _ in 0..6 {
+                            if after < src_len && self.src[after] == b'(' {
+                                let (ca, next_after) = elixir_call_args(self.src, after, 0);
+                                call_json = format!(r#"["c",0,{call_json},{ca}]"#);
+                                toks.push(call_json.clone());
+                                after = next_after;
+                            } else if after + 1 < src_len && self.src[after] == b'.' && self.src[after + 1] == b'(' {
+                                let (ca, next_after) = elixir_call_args(self.src, after + 1, 0);
+                                call_json = format!(r#"["c",0,{call_json},{ca}]"#);
+                                toks.push(call_json.clone());
+                                after = next_after;
+                            } else if after + 1 < src_len && self.src[after] == b'.' && is_id_start(self.src[after + 1]) {
+                                let mut m_end = after + 1;
+                                while m_end < src_len && is_id_cont(self.src[m_end]) { m_end += 1; }
+                                if m_end < src_len && self.src[m_end] == b'(' {
+                                    let (ca, next_after) = elixir_call_args(self.src, m_end, 0);
+                                    call_json = format!(r#"["c",0,{call_json},{ca}]"#);
+                                    toks.push(call_json.clone());
+                                    after = next_after;
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
                     } else if j < cb.len() && cb[j] == b':' && (j + 1 >= cb.len() || cb[j + 1] != b':') {
                         let mut k_out = r#"["k","#.to_string();
                         push_string(&mut k_out, raw_id);
@@ -403,7 +529,14 @@ impl<'a> Walker<'a> {
 
         // 4. Elixir a/x event pass (map/tuple/list destructuring + `=` line continuation)
         let is_safe_callee = |path: &str| -> bool {
-            !path.is_empty() && !matches!(path, "if" | "case" | "cond" | "with" | "for" | "fn" | "try")
+            !path.is_empty()
+                && !matches!(
+                    path,
+                    "assert" | "return" | "yield" | "await" | "throw" | "raise" | "del" | "delete" | "new"
+                        | "sizeof" | "defined" | "if" | "elif" | "else" | "for" | "foreach" | "while"
+                        | "until" | "unless" | "switch" | "try" | "except" | "finally" | "with" | "do"
+                        | "match" | "case" | "cond" | "fn" | "receive" | "var!"
+                )
         };
         let is_non_pos_line = |ln: u32| -> bool {
             let c = per_line_code.get(ln as usize).map(String::as_str).unwrap_or("");
@@ -415,6 +548,9 @@ impl<'a> Walker<'a> {
                 && !c.starts_with("alias ")
                 && !c.starts_with("require ")
                 && !c.contains("->")
+                && !c.contains("=>")
+                && !c.contains(") =")
+                && !c.contains(")=")
                 && !c.contains(" when ")
         };
         let safe_call_idx: Vec<usize> = self
@@ -433,6 +569,12 @@ impl<'a> Walker<'a> {
             })
             .collect();
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let elixir_line_continues = |s: &str| -> bool {
+            s.ends_with('=') || s.ends_with(',') || s.ends_with('|')
+                || ["<>", "++", "--", "<-", "::", "|>", "&&", "||", " +", " -", " *", " /", " and", " or"]
+                    .iter()
+                    .any(|op| s.ends_with(op))
+        };
 
         for ln in 1..=n_lines {
             let code = per_line_code[ln].as_str();
@@ -451,25 +593,31 @@ impl<'a> Walker<'a> {
             let mut zc = 1usize;
             let mut cc = 0usize;
             let mut pdepth = per_line_pdelta[ln];
-            let starts_rhs = code.ends_with('=');
-            let mut cont = starts_rhs || code.ends_with(',') || code.ends_with('|');
+            let mut cont = elixir_line_continues(code);
+            let mut h_end = heredoc_end[ln];
             for t in &per_line_tokens[ln] {
-                if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
-                else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
+                if t == "0" { if zc < 512 { vals.push("0".to_string()); zc += 1; } }
+                else if t.starts_with(r#"["c","#) { if cc < 1024 { vals.push(t.clone()); cc += 1; } }
                 else if seen.insert(t.clone()) { vals.push(t.clone()); }
             }
-            let mut cur = ln + 1;
-            let max_cur = (ln + if pdepth > 0 || cont { 200 } else { 10 }).min(n_lines);
+            let mut cur = if h_end > ln { h_end } else { ln + 1 };
+            let mut max_cur = (cur + if pdepth > 0 || cont || h_end > ln { 400 } else { 10 }).min(n_lines);
             while cur <= max_cur {
-                if pdepth <= 0 && !cont && cur > ln + 2 { break; }
+                if pdepth <= 0 && !cont && cur > ln + 2 && cur > h_end { break; }
                 for t in &per_line_tokens[cur] {
-                    if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
-                    else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
+                    if t == "0" { if zc < 512 { vals.push("0".to_string()); zc += 1; } }
+                    else if t.starts_with(r#"["c","#) { if cc < 1024 { vals.push(t.clone()); cc += 1; } }
                     else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                }
+                if heredoc_end[cur] > cur {
+                    h_end = h_end.max(heredoc_end[cur]);
+                    cur = heredoc_end[cur];
+                    max_cur = max_cur.max((cur + 20).min(n_lines));
+                    continue;
                 }
                 pdepth += per_line_pdelta[cur];
                 let cc_line = per_line_code[cur].as_str();
-                cont = cc_line.ends_with('=') || cc_line.ends_with(',') || cc_line.ends_with('|');
+                cont = elixir_line_continues(cc_line);
                 cur += 1;
             }
 
@@ -482,15 +630,20 @@ impl<'a> Walker<'a> {
             val_json.push_str("]]");
 
             let mut emitted_a: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
-            let cb = code.as_bytes();
+            let assign_line = if heredoc_end[ln] > ln && !code.contains('=') {
+                per_line_code[heredoc_end[ln]].as_str()
+            } else {
+                code
+            };
+            let cb = assign_line.as_bytes();
             let mut scan_from = 0usize;
-            while let Some(rel_ep) = code[scan_from..].find('=') {
+            while let Some(rel_ep) = assign_line[scan_from..].find('=') {
                 let ep = scan_from + rel_ep;
                 scan_from = ep + 1;
                 let prev = if ep > 0 { cb[ep - 1] } else { 0 };
                 let next = if ep + 1 < cb.len() { cb[ep + 1] } else { 0 };
                 if matches!(prev, b'=' | b'!' | b'<' | b'>') || matches!(next, b'=' | b'>') { continue; }
-                let lhs = code[..ep].trim_end();
+                let lhs = assign_line[..ep].trim_end();
                 let mut tlists: Vec<Vec<String>> = Vec::new();
                 if lhs.starts_with("assert ") || lhs == "assert" {
                     tlists.push(vec!["assert".to_string()]);
@@ -499,7 +652,7 @@ impl<'a> Walker<'a> {
                 let lhs_unpct = if let Some(after_pct) = lhs_no_assert.strip_prefix('%') {
                     if let Some(brace) = after_pct.find('{') {
                         let sname = after_pct[..brace].trim();
-                        if sname.is_empty() || sname.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                        if sname.is_empty() || sname.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'^')) {
                             &after_pct[brace..]
                         } else {
                             after_pct
@@ -507,6 +660,8 @@ impl<'a> Walker<'a> {
                     } else {
                         after_pct
                     }
+                } else if lhs_no_assert.ends_with('}') && !lhs_no_assert.starts_with('{') {
+                    lhs_no_assert.rfind('{').map_or(lhs_no_assert, |p| &lhs_no_assert[p..])
                 } else {
                     lhs_no_assert
                 };
@@ -514,48 +669,71 @@ impl<'a> Walker<'a> {
                     || (lhs_unpct.starts_with('[') && lhs_unpct.ends_with(']'))
                     || (lhs_unpct.starts_with("<<") && lhs_unpct.ends_with(">>"))
                 {
-                    let inner = if lhs_unpct.starts_with("<<") {
+                    let is_bitstr = lhs_unpct.starts_with("<<");
+                    let inner = if is_bitstr {
                         &lhs_unpct[2..lhs_unpct.len() - 2]
                     } else {
                         &lhs_unpct[1..lhs_unpct.len() - 1]
                     };
-                    let mut list_full: Vec<String> = Vec::new();
-                    let mut list_nolit: Vec<String> = Vec::new();
-                    let mut list_cons: Vec<String> = Vec::new();
-                    for part in inner.split(',') {
-                        let has_bar = part.contains('|');
-                        let subparts: Vec<&str> = part.split('|').collect();
-                        for (si, raw_p) in subparts.iter().enumerate() {
-                            let pt = raw_p.trim().trim_matches(|c| matches!(c, '{' | '}' | '[' | ']' | '(' | ')')).trim();
-                            if pt.is_empty() || pt.starts_with('"') || pt.starts_with('\'') { continue; }
-                            if let Some(colon) = pt.find(':') {
-                                if colon > 0 && pt.as_bytes().get(colon + 1) != Some(&b':') {
-                                    let kt = pt[..colon].trim().trim_start_matches('^');
-                                    if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
-                                        tlists.push(vec![kt.to_string()]);
-                                        list_full.push(kt.to_string());
-                                        list_nolit.push(kt.to_string());
-                                        list_cons.push(kt.to_string());
-                                        continue;
+                    let mut top_parts: Vec<&str> = Vec::new();
+                    let (ib, mut p_st, mut dep) = (inner.as_bytes(), 0usize, 0i32);
+                    for (pi, &ch) in ib.iter().enumerate() {
+                        match ch {
+                            b'{' | b'[' | b'(' => dep += 1,
+                            b'}' | b']' | b')' => dep = (dep - 1).max(0),
+                            b',' if dep == 0 => { top_parts.push(&inner[p_st..pi]); p_st = pi + 1; }
+                            _ => {}
+                        }
+                    }
+                    top_parts.push(&inner[p_st..]);
+                    let flat_parts: Vec<&str> = inner.split(',').collect();
+                    let mut collect = |parts: &[&str]| {
+                        let (mut list_full, mut list_nolit, mut list_cons, mut list_nospec) =
+                            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                        for &part in parts {
+                            let has_bar = part.contains('|');
+                            let subparts: Vec<&str> = part.split('|').collect();
+                            for (si, raw_p) in subparts.iter().enumerate() {
+                                let pt = raw_p.trim().trim_matches(|c| matches!(c, '{' | '}' | '[' | ']' | '(' | ')')).trim();
+                                if pt.is_empty() || pt.starts_with('"') || pt.starts_with('\'') { continue; }
+                                if let Some(colon) = pt.find(':') {
+                                    if colon > 0 && pt.as_bytes().get(colon + 1) != Some(&b':') {
+                                        let kt = pt[..colon].trim().trim_start_matches(['^', '%', '{', '[']);
+                                        if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
+                                            tlists.push(vec![kt.to_string()]);
+                                            list_full.push(kt.to_string());
+                                            list_nolit.push(kt.to_string());
+                                            list_cons.push(kt.to_string());
+                                            continue;
+                                        }
                                     }
                                 }
-                            }
-                            let before_spec = pt.split("::").next().unwrap_or(pt).trim();
-                            let clean = before_spec.trim_start_matches([':', '^']);
-                            if !clean.is_empty() && is_id_start(clean.as_bytes()[0]) && clean.bytes().all(is_id_cont) {
-                                list_full.push(clean.to_string());
-                                if !matches!(clean, "true" | "false" | "nil") {
-                                    list_nolit.push(clean.to_string());
-                                }
-                                if !has_bar || si + 1 == subparts.len() {
-                                    list_cons.push(clean.to_string());
+                                let has_spec = pt.contains("::");
+                                let clean = pt.split("::").next().unwrap_or(pt).trim().trim_start_matches([':', '^']);
+                                if !clean.is_empty() && is_id_start(clean.as_bytes()[0]) && clean.bytes().all(|b| is_id_cont(b) || b == b'.') {
+                                    list_full.push(clean.to_string());
+                                    if !matches!(clean, "true" | "false" | "nil") { list_nolit.push(clean.to_string()); }
+                                    if !has_bar || si + 1 == subparts.len() { list_cons.push(clean.to_string()); }
+                                    if is_bitstr && !has_spec { list_nospec.push(clean.to_string()); }
                                 }
                             }
                         }
-                    }
-                    if !list_full.is_empty() { tlists.push(list_full); }
-                    if !list_nolit.is_empty() { tlists.push(list_nolit); }
-                    if !list_cons.is_empty() { tlists.push(list_cons); }
+                        for l in [list_full, list_nolit, list_cons, list_nospec] {
+                            if !l.is_empty() { tlists.push(l); }
+                        }
+                    };
+                    collect(&flat_parts);
+                    collect(&top_parts);
+                } else if lhs.contains(',') && lhs.contains("->") {
+                    let c_targs: Vec<String> = lhs.split(',').filter_map(|seg| {
+                        let st = seg.trim_end();
+                        let sb = st.as_bytes();
+                        let mut si = sb.len();
+                        while si > 0 && is_id_cont(sb[si - 1]) { si -= 1; }
+                        let w = &st[si..];
+                        (!w.is_empty() && is_id_start(w.as_bytes()[0])).then(|| w.to_string())
+                    }).collect();
+                    if !c_targs.is_empty() { tlists.push(c_targs); }
                 }
                 let lb = lhs.as_bytes();
                 let mut li = lb.len();
@@ -595,7 +773,7 @@ impl<'a> Walker<'a> {
             if emitted_a.is_empty() && per_line_pdelta[ln] > 0 {
                 let mut md = per_line_pdelta[ln];
                 let mut close_ln = None;
-                for mcur in (ln + 1)..=(ln + 40).min(n_lines) {
+                for mcur in (ln + 1)..=(ln + 60).min(n_lines) {
                     md += per_line_pdelta[mcur];
                     if md <= 0 {
                         let cl = per_line_code[mcur].as_str();
@@ -619,6 +797,7 @@ impl<'a> Walker<'a> {
                     if code.starts_with("assert ") || code == "assert" {
                         mtlists.push(vec!["assert".to_string()]);
                     }
+                    let mut mplain: Vec<String> = Vec::new();
                     for mcur in ln..=cln {
                         let ml = per_line_code[mcur].as_str();
                         if let Some(colon) = ml.find(':') {
@@ -630,7 +809,14 @@ impl<'a> Walker<'a> {
                                 }
                             }
                         }
+                        if mcur > ln && mcur < cln {
+                            let item = ml.trim_end_matches(',').trim();
+                            if !item.is_empty() && is_id_start(item.as_bytes()[0]) && item.bytes().all(is_id_cont) {
+                                mplain.push(item.to_string());
+                            }
+                        }
                     }
+                    if !mplain.is_empty() { mtlists.push(mplain); }
                     for tlist in mtlists {
                         if emitted_a.insert(tlist.clone()) {
                             let mut ev = format!(r#"["a",{ln32},["#);
@@ -1311,11 +1497,18 @@ fn elixir_def_head(line: &str) -> Option<(String, u32)> {
 }
 
 fn elixir_is_id_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0xC0
 }
 
 fn elixir_is_id_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'?' | b'!')
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'?' | b'!') || b >= 0x80
+}
+
+/// Advance past an Elixir `?c` / `?\c` character literal, including multi-byte UTF-8.
+fn elixir_skip_char_lit(src: &[u8], i: usize, limit: usize) -> usize {
+    let mut k = if i + 1 < limit && src[i + 1] == b'\\' && i + 2 < limit { i + 3 } else { (i + 2).min(limit) };
+    while k < limit && (src[k] & 0xC0) == 0x80 { k += 1; }
+    k
 }
 
 /// Advance past an Elixir numeric literal, stopping before `..` range operators
@@ -1413,6 +1606,19 @@ fn elixir_skip_literal(src: &[u8], i: usize, limit: usize) -> Option<(usize, boo
         let mut depth = 1u32;
         while j < limit {
             if src[j] == b'\\' && j + 1 < limit { j += 2; continue; }
+            if interp && src[j] == b'#' && j + 1 < limit && src[j + 1] == b'{' {
+                j += 2;
+                let mut nest = 1i32;
+                while j < limit && nest > 0 {
+                    match src[j] {
+                        b'\\' if j + 1 < limit => j += 2,
+                        b'{' => { nest += 1; j += 1; }
+                        b'}' => { nest -= 1; j += 1; }
+                        _ => j += 1,
+                    }
+                }
+                continue;
+            }
             let ch = src[j];
             j += 1;
             if open != close && ch == open { depth += 1; }
@@ -1445,8 +1651,8 @@ fn elixir_balanced_end(src: &[u8], start: usize, limit: usize, stop_on_comma: bo
             i = next.max(i + 1);
             continue;
         }
-        if b == b'?' && i + 1 < limit && !src[i + 1].is_ascii_whitespace() {
-            i += if src[i + 1] == b'\\' && i + 2 < limit { 3 } else { 2 };
+        if b == b'?' && (i == 0 || !elixir_is_id_cont(src[i - 1])) && i + 1 < limit && !src[i + 1].is_ascii_whitespace() {
+            i = elixir_skip_char_lit(src, i, limit);
             continue;
         }
         match b {
@@ -1469,9 +1675,9 @@ fn elixir_balanced_end(src: &[u8], start: usize, limit: usize, stop_on_comma: bo
 }
 
 fn elixir_push_name(raw: &str, items: &mut Vec<String>, seen: &mut std::collections::HashSet<String>) {
-    if items.len() >= 256 || raw.is_empty() { return; }
+    if items.len() >= 1024 || raw.is_empty() { return; }
     let mut push_one = |s: &str| {
-        if items.len() >= 256 || s.is_empty() { return; }
+        if items.len() >= 1024 || s.is_empty() { return; }
         let mut n = r#"["n","#.to_string();
         push_string(&mut n, s);
         n.push(']');
@@ -1497,7 +1703,7 @@ impl ExScanState {
         Self { items: Vec::new(), seen: std::collections::HashSet::new(), zc: 0, cc: 0 }
     }
     fn push_zero(&mut self) {
-        if self.zc < 64 && self.items.len() < 256 {
+        if self.zc < 256 && self.items.len() < 1024 {
             self.items.push("0".to_string());
             self.zc += 1;
         }
@@ -1505,7 +1711,7 @@ impl ExScanState {
 }
 
 fn elixir_scan_interp(src: &[u8], start: usize, end: usize, depth: u32, st: &mut ExScanState) {
-    if depth >= 12 || st.items.len() >= 256 { return; }
+    if depth >= 12 || st.items.len() >= 1024 { return; }
     let mut i = start;
     while i + 1 < end {
         if src[i] == b'\\' { i += 2; continue; }
@@ -1532,9 +1738,9 @@ fn elixir_scan_interp(src: &[u8], start: usize, end: usize, depth: u32, st: &mut
 /// Scan an Elixir expression byte range `[start, end)` into value items (names,
 /// calls with real arguments, keyword arguments, and literal constants).
 fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut ExScanState) {
-    if depth >= 12 || start >= end || st.items.len() >= 256 { return; }
+    if depth >= 12 || start >= end || st.items.len() >= 1024 { return; }
     let mut i = start;
-    while i < end && st.items.len() < 256 {
+    while i < end && st.items.len() < 1024 {
         let b = src[i];
         if b.is_ascii_whitespace() { i += 1; continue; }
         if b == b'#' && src.get(i + 1) != Some(&b'{') {
@@ -1547,9 +1753,9 @@ fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut E
             i = next.max(i + 1);
             continue;
         }
-        if b == b'?' && i + 1 < end && !src[i + 1].is_ascii_whitespace() {
+        if b == b'?' && (i == 0 || !elixir_is_id_cont(src[i - 1])) && i + 1 < end && !src[i + 1].is_ascii_whitespace() {
             st.push_zero();
-            i += if src[i + 1] == b'\\' && i + 2 < end { 3 } else { 2 };
+            i = elixir_skip_char_lit(src, i, end);
             continue;
         }
         if matches!(b, b'[' | b'{') {
@@ -1580,6 +1786,12 @@ fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut E
                 if let Ok(atom) = std::str::from_utf8(&src[s..i]) {
                     elixir_push_name(atom, &mut st.items, &mut st.seen);
                 }
+            } else if i < end && !src[i].is_ascii_whitespace() {
+                // Operator atom such as `:|`, `:+`, `:==`.
+                st.push_zero();
+                while i < end && matches!(src[i], b'+' | b'-' | b'*' | b'/' | b'=' | b'<' | b'>' | b'|' | b'&' | b'!' | b'^' | b'~' | b'.') {
+                    i += 1;
+                }
             }
             continue;
         }
@@ -1609,12 +1821,15 @@ fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut E
                 };
                 let mut call_json = format!(r#"["c",0,{recv},{inner_args}]"#);
                 for _ in 0..8 {
-                    if after >= end || src[after] != b'.' { break; }
-                    if after + 1 < end && src[after + 1] == b'(' {
+                    if after < end && src[after] == b'(' {
+                        let (ca, next_after) = elixir_call_args(src, after, depth + 1);
+                        call_json = format!(r#"["c",0,{call_json},{ca}]"#);
+                        after = next_after;
+                    } else if after + 1 < end && src[after] == b'.' && src[after + 1] == b'(' {
                         let (ca, next_after) = elixir_call_args(src, after + 1, depth + 1);
                         call_json = format!(r#"["c",0,{call_json},{ca}]"#);
                         after = next_after;
-                    } else if after + 1 < end && elixir_is_id_start(src[after + 1]) {
+                    } else if after + 1 < end && src[after] == b'.' && elixir_is_id_start(src[after + 1]) {
                         let mut m_end = after + 1;
                         while m_end < end && elixir_is_id_cont(src[m_end]) { m_end += 1; }
                         if m_end < end && src[m_end] == b'(' {
@@ -1628,7 +1843,7 @@ fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut E
                         break;
                     }
                 }
-                if st.cc < 64 { st.items.push(call_json); st.cc += 1; }
+                if st.cc < 256 { st.items.push(call_json); st.cc += 1; }
                 elixir_push_name(raw_id, &mut st.items, &mut st.seen);
                 i = after.min(end).max(lp_off + 1);
                 continue;
@@ -1661,7 +1876,7 @@ fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut E
                 elixir_scan_expr(src, kf + 1, val_end, depth + 1, &mut vs);
                 let val_json = match vs.items.len() {
                     0 => "0".to_string(),
-                    1 => vs.items.pop().unwrap(),
+                    1 => vs.items[0].clone(),
                     _ => format!(r#"["m",[{}]]"#, vs.items.join(",")),
                 };
                 let mut k_out = r#"["k","#.to_string();
@@ -1671,6 +1886,16 @@ fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut E
                 k_out.push(']');
                 st.items.push(k_out);
                 elixir_push_name(raw_id, &mut st.items, &mut st.seen);
+                // Splice scanned items once in linear time so `fn -> x = ...` body items remain visible.
+                for item in vs.items {
+                    if st.items.len() >= 1024 { break; }
+                    if item == "0" { st.push_zero(); }
+                    else if item.starts_with(r#"["c","#) {
+                        if st.cc < 256 { st.items.push(item); st.cc += 1; }
+                    } else if st.seen.insert(item.clone()) {
+                        st.items.push(item);
+                    }
+                }
                 i = val_end;
                 continue;
             }
@@ -1687,7 +1912,7 @@ fn elixir_call_args(src: &[u8], lparen: usize, depth: u32) -> (String, usize) {
     if depth >= 12 || src.get(lparen) != Some(&b'(') {
         return ("[]".to_string(), (lparen + 1).min(src.len()));
     }
-    let limit = (lparen + 16_384).min(src.len());
+    let limit = (lparen + 32_768).min(src.len());
     let close = elixir_balanced_end(src, lparen + 1, limit, false);
     let mut st = ExScanState::new();
     elixir_scan_expr(src, lparen + 1, close, depth + 1, &mut st);
