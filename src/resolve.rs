@@ -1170,6 +1170,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         facts: &Facts,
         scope: Scope,
     ) -> Outcome {
+        // A dot is a letter of an R name: `.helper()` and `is.whole()` each name
+        // one function, and only `$`, `@` and `::` write a path.
+        if facts.tag == "R" && path.contains('.') && self.receiver_call(file, symbol, position).is_none() {
+            if let Some(row) = self.index.top_level(file, hash(path)) {
+                return Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "same-file", constructor: false });
+            }
+        }
         if let Some(name) = path.strip_prefix('.') {
             if !name.is_empty() && !name.contains('.') {
                 let receiver = self.receiver_call(file, symbol, position);
