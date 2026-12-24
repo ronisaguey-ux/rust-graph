@@ -3498,16 +3498,17 @@ impl Emit<'_> {
                 continue;
             }
             let separator = self.is_op(0, b".")
-                // Java's `->` opens a lambda body; read as a member separator
-                // it named `key.new` and `key.key` where the source has a
-                // parameter and a body.
-                || (self.is_op(0, b"->") && !matches!(self.lang.tag, "KT" | "JAVA" | "SH" | "ML"))
+                // Java's `->` opens a lambda body, Elixir's `->` separates a
+                // clause pattern from its body, and OCaml's `->` is a function
+                // arrow; read as a member separator they named `key.new`,
+                // `_.unquote` or `key.key` where the source has none.
+                || (self.is_op(0, b"->") && !matches!(self.lang.tag, "KT" | "JAVA" | "SH" | "ML" | "EX"))
                 // Lua has no `::` scope operator: `::name::` is a goto label,
                 // and chaining through it glued the next statement's call onto
                 // the label's name (`err::post_rpc_event(...)`).
-                // Erlang's `::` is a type annotation (`Handle :: select_handle()`),
-                // never a member separator: read as one it named `Handle.select_handle`.
-                || (self.is_op(0, b"::") && !matches!(self.lang.tag, "SH" | "LUA" | "ERL"))
+                // Erlang and Elixir use `::` for type and bitstring annotations
+                // (`day :: non_neg_integer()`, `<<v::binary>>`), never member access.
+                || (self.is_op(0, b"::") && !matches!(self.lang.tag, "SH" | "LUA" | "ERL" | "EX"))
                 || self.is_op(0, b"?.")
                 || (self.is_op(0, b":") && self.op_byte(2) == b'(' && self.lang.tag == "LUA");
             if separator {

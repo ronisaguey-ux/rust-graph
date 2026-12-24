@@ -1065,10 +1065,15 @@ impl<'a> Parser<'a> {
                         && ((self.stmt[self.stmt.len() - 2].kind == Kind::Ident
                             && self.raw(&self.stmt[self.stmt.len() - 2]) == b"do")
                             || self.is_op(&self.stmt[self.stmt.len() - 2], b"{"))));
+            // Elixir `case`/`cond`/`fn`/`receive` clause heads end with `->` on
+            // their own line; the body statement on the next line is a fresh
+            // statement, not a continuation of the pattern.
+            let elixir_clause_arrow = self.lang.tag == "EX" && self.is_op(last, b"->");
             let continues = self.lang.operator_continues
                 && last.kind == Kind::Op
                 && !kotlin_closing_angle
                 && !ruby_block_params_close
+                && !elixir_clause_arrow
                 && !matches!(self.raw(last), b")" | b"]" | b"}" | b":" | b"++" | b"--" | b"=" | b"!" | b"?");
             let trailing_equal = last.kind == Kind::Op && self.raw(last) == b"=" && self.lang.blocks != Blocks::Indent;
             let trailing_nullish = self.stmt.len() >= 2
@@ -7922,8 +7927,9 @@ impl<'a> Parser<'a> {
         // as `label.Content`: the CST writes the dotted target and binds nothing.
         // The walk stopped at `?.`, so the target was the bare `Content`.
         token.kind == Kind::Op
-            && (matches!(self.raw(token), b"." | b"::")
-                || (self.raw(token) == b"->" && self.lang.tag != "KT")
+            && (self.raw(token) == b"."
+                || (self.raw(token) == b"::" && self.lang.tag != "EX")
+                || (self.raw(token) == b"->" && !matches!(self.lang.tag, "KT" | "EX"))
                 || (self.raw(token) == b"?." && self.lang.tag == "CS"))
     }
 
