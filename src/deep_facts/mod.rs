@@ -52,7 +52,6 @@ mod fsharp;
 mod groovy;
 mod haskell;
 mod javascript;
-mod julia;
 mod kotlin;
 mod lua;
 mod matlab;
@@ -1117,9 +1116,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::D {
         walker.augment_d();
         walker.augment_d_r49();
-    }
-    if lang == Lang::Julia {
-        walker.augment_julia();
     }
     if lang == Lang::Elm {
         walker.augment_elm();
