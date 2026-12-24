@@ -102,6 +102,9 @@ rust_graph_deep::grammar! { OCAML {
         KW_LAND = "land",
         KW_LOR = "lor",
         KW_LXOR = "lxor",
+        KW_LSL = "lsl",
+        KW_LSR = "lsr",
+        KW_ASR = "asr",
         KW_MATCH = "match",
         KW_METHOD = "method",
         KW_MOD = "mod",
@@ -166,6 +169,16 @@ rust_graph_deep::grammar! { OCAML {
         UNDERSCORE = "_",
         BACKTICK = "`",
         STARSTAR = "**",
+        DOTDOT = "..",
+        COLON_GT = ":>",
+        PLUSEQ = "+=",
+        // Operator runs by the class their first byte gives them.
+        PREFIX_OP = "prefix_operator",
+        POWER_OP = "power_operator",
+        MUL_OP = "multiplicative_operator",
+        ADD_OP = "additive_operator",
+        CONCAT_OP = "concat_operator",
+        COMPARE_OP = "infix_operator",
     }
 
     program: _structure_item*,
@@ -197,7 +210,8 @@ rust_graph_deep::grammar! { OCAML {
     module_type_definition: "module" "type" UIDENT "=" signature,
     signature: "sig" _signature_item* "end",
     _signature_item: val_specification | type_definition | module_specification,
-    val_specification: "val" IDENT ":" _type,
+    val_specification: "val" _value_name ":" _type,
+    _value_name: IDENT | operator_name,
     module_specification: "module" UIDENT ":" _type,
 
     type_definition: "type" ["nonrec"] type_declarator ("and" type_declarator)*,
@@ -207,7 +221,7 @@ rust_graph_deep::grammar! { OCAML {
     _field_declaration: ["mutable"] IDENT ":" _type,
 
     exception_definition: "exception" UIDENT ["of" _type],
-    external_definition: "external" IDENT ":" _type "=" STRING STRING*,
+    external_definition: "external" _value_name ":" _type "=" STRING STRING*,
 
     class_definition: "class" ["virtual"] IDENT [binding] [":" _type] "=" class_expression,
     class_expression: "object" [self_pattern] _class_member* "end",
@@ -232,15 +246,15 @@ rust_graph_deep::grammar! { OCAML {
 
     _expression: precedence _operand {
         assign: right ":=" | "<-" => assignment_expression,
-        word_or: left "or" | "||" => binary_expression,
-        word_and: left "&" | "&&" => binary_expression,
-        compare: left "=" | "<>" | "<" | ">" | "<=" | ">=" | "==" | "!=" => comparison_expression,
-        concat: right "@" | "^" => binary_expression,
+        word_or: right "or" | "||" => binary_expression,
+        word_and: right "&" | "&&" => binary_expression,
+        compare: left "=" | "<>" | "<" | ">" | "<=" | ">=" | "==" | "!=" | COMPARE_OP => comparison_expression,
+        concat: right "@" | "^" | CONCAT_OP => binary_expression,
         cons: right "::" => cons_expression,
-        add: left "+" | "+." | "-" | "-." => binary_expression,
-        mul: left "*" | "/" | "%" | "mod" | "land" | "lor" | "lxor" => binary_expression,
-        power: right "**" => binary_expression,
-        unary: prefix "not" | "-" | "-." | "!" | "~" => unary_expression,
+        add: left "+" | "+." | "-" | "-." | "+=" | ADD_OP => binary_expression,
+        mul: left "*" | "/" | "%" | "mod" | "land" | "lor" | "lxor" | MUL_OP => binary_expression,
+        power: right "**" | "lsl" | "lsr" | "asr" | POWER_OP => binary_expression,
+        unary: prefix "not" | "-" | "-." | "+" | "+." => unary_expression,
         apply: postfix _application_argument => application_expression,
         index: postfix _dot_index => index_expression,
         field: postfix "." IDENT => field_expression,
@@ -265,7 +279,9 @@ rust_graph_deep::grammar! { OCAML {
         | assert_expression,
 
     _simple_atom:
-        _name
+        // `( let* )` and `(let* x = e in e)` share three tokens.
+        &(operator_name) operator_name
+        | _name
         | UIDENT
         | POLY_VARIANT
         | NUMBER
@@ -275,13 +291,25 @@ rust_graph_deep::grammar! { OCAML {
         | EXTENSION
         | "false"
         | "true"
+        | prefix_expression
         | parenthesized_expression
         | list_expression
         | array_expression
         | record_expression,
     _name: IDENT | UNDERSCORE,
+    // `!r`, `~-x`: a prefix operator binds tighter than application and `.`.
+    prefix_expression: ("!" | PREFIX_OP) _simple_atom,
+    // `( >>= )`, `( mod )`, `( let* )`: an operator used as a value.
+    operator_name: "(" _operator ")",
+    _operator:
+        "!" | PREFIX_OP | ":=" | "<-" | "or" | "||" | "&" | "&&" | "=" | "<>" | "<" | ">" | "<=" | ">=" | "=="
+        | "!=" | COMPARE_OP | "@" | "^" | CONCAT_OP | "::" | "+" | "+." | "-" | "-." | "+=" | ADD_OP | "*"
+        | "/" | "%" | "mod" | "land" | "lor" | "lxor" | MUL_OP | "**" | "lsl" | "lsr" | "asr" | POWER_OP
+        | ("let" | "and") _binding_operator,
+    // `let*`, `let+`: the operator that makes a `let` a binding operator.
+    _binding_operator: "*" | "+" | MUL_OP | ADD_OP | POWER_OP,
 
-    let_expression: "let" ["rec"] _let_binding "=" sequence "in" sequence,
+    let_expression: "let" [_binding_operator] ["rec"] _let_binding "=" sequence "in" sequence,
     if_expression: "if" sequence "then" sequence ["else" sequence],
     match_expression: "match" sequence "with" [BAR] match_arm (BAR match_arm)*,
     match_arm: _pattern ["when" sequence] "->" sequence,
@@ -321,6 +349,7 @@ rust_graph_deep::grammar! { OCAML {
         | "false"
         | POLY_VARIANT
         | EXTENSION
+        | operator_name
         | parenthesized_pattern
         | pattern_list
         | pattern_record
@@ -521,6 +550,9 @@ fn keyword(text: &[u8]) -> Kind {
         b"land" => KW_LAND,
         b"lor" => KW_LOR,
         b"lxor" => KW_LXOR,
+        b"lsl" => KW_LSL,
+        b"lsr" => KW_LSR,
+        b"asr" => KW_ASR,
         b"match" => KW_MATCH,
         b"method" => KW_METHOD,
         b"mod" => KW_MOD,
@@ -663,56 +695,89 @@ fn number(c: &mut Cursor) {
     }
 }
 
+/// Bytes an OCaml operator is made of, after its first.
+#[inline]
+fn is_operator_byte(byte: u8) -> bool {
+    matches!(byte, b'!' | b'$' | b'%' | b'&' | b'*' | b'+' | b'-' | b'.' | b'/' | b':' | b'<' | b'=' | b'>' | b'?' | b'@' | b'^' | b'|' | b'~')
+}
+
+/// Punctuation, and operators read the way OCaml's lexer reads them: the
+/// longest run of operator bytes is one token, and its first byte decides its
+/// precedence (`>>=` and `|>` compare, `@@` concatenates, `*.` multiplies,
+/// `!` and `~` runs are prefix). A run that is a fixed symbol keeps its own
+/// token.
 fn operator(c: &mut Cursor) -> Kind {
-    let (a, b, d) = (c.peek(), c.peek_at(1), c.peek_at(2));
-    let (kind, width) = match (a, b, d) {
-        (b';', b';', _) => (SEMISEMI, 2),
-        (b':', b':', _) => (COLONCOLON, 2),
-        (b':', b'=', _) => (COLON_EQ, 2),
-        (b'-', b'>', _) => (ARROW, 2),
-        (b'<', b'-', _) => (LARROW, 2),
-        (b'<', b'>', _) => (NE, 2),
-        (b'<', b'=', _) => (LE, 2),
-        (b'>', b'=', _) => (GE, 2),
-        (b'=', b'=', _) => (EQEQ, 2),
-        (b'!', b'=', _) => (BANGEQ, 2),
-        (b'|', b'|', _) => (OROR, 2),
-        (b'&', b'&', _) => (ANDAND, 2),
-        (b'*', b'*', _) => (STARSTAR, 2),
-        (b'+', b'.', _) => (PLUSDOT, 2),
-        (b'-', b'.', _) => (MINUSDOT, 2),
-        (b'[', b'|', _) => (ARRAY_OPEN, 2),
-        (b'|', b']', _) => (ARRAY_CLOSE, 2),
-        (b'(', ..) => (LPAREN, 1),
-        (b')', ..) => (RPAREN, 1),
-        (b'[', ..) => (LBRACKET, 1),
-        (b']', ..) => (RBRACKET, 1),
-        (b'{', ..) => (LBRACE, 1),
-        (b'}', ..) => (RBRACE, 1),
-        (b';', ..) => (SEMI, 1),
-        (b',', ..) => (COMMA, 1),
-        (b'.', ..) => (DOT, 1),
-        (b':', ..) => (COLON, 1),
-        (b'|', ..) => (BAR, 1),
-        (b'&', ..) => (AMP, 1),
-        (b'=', ..) => (EQ, 1),
-        (b'<', ..) => (LT, 1),
-        (b'>', ..) => (GT, 1),
-        (b'+', ..) => (PLUS, 1),
-        (b'-', ..) => (MINUS, 1),
-        (b'*', ..) => (STAR, 1),
-        (b'/', ..) => (SLASH, 1),
-        (b'%', ..) => (PERCENT, 1),
-        (b'@', ..) => (AT, 1),
-        (b'^', ..) => (CARET, 1),
-        (b'!', ..) => (BANG, 1),
-        (b'?', ..) => (QUESTION, 1),
-        (b'~', ..) => (TILDE, 1),
-        (b'#', ..) => (HASH, 1),
+    let (first, second) = (c.peek(), c.peek_at(1));
+    let fixed = match (first, second) {
+        (b'(', _) => Some((LPAREN, 1)),
+        (b')', _) => Some((RPAREN, 1)),
+        (b'[', b'|') => Some((ARRAY_OPEN, 2)),
+        (b'[', _) => Some((LBRACKET, 1)),
+        (b']', _) => Some((RBRACKET, 1)),
+        (b'{', _) => Some((LBRACE, 1)),
+        (b'}', _) => Some((RBRACE, 1)),
+        (b'|', b']') => Some((ARRAY_CLOSE, 2)),
+        (b';', b';') => Some((SEMISEMI, 2)),
+        (b';', _) => Some((SEMI, 1)),
+        (b',', _) => Some((COMMA, 1)),
+        (b'.', b'.') => Some((DOTDOT, 2)),
+        (b'.', _) => Some((DOT, 1)),
+        (b':', b':') => Some((COLONCOLON, 2)),
+        (b':', b'=') => Some((COLON_EQ, 2)),
+        (b':', b'>') => Some((COLON_GT, 2)),
+        (b':', _) => Some((COLON, 1)),
+        (b'#', _) => Some((HASH, 1)),
+        (b'!' | b'$' | b'%' | b'&' | b'*' | b'+' | b'-' | b'/' | b'<' | b'=' | b'>' | b'?' | b'@' | b'^' | b'|' | b'~', _) => None,
         _ => {
             c.bump_char();
             return UNKNOWN;
         }
+    };
+    if let Some((kind, width)) = fixed {
+        c.bump_n(width);
+        return kind;
+    }
+    let mut width = 1;
+    while is_operator_byte(c.peek_at(width)) {
+        width += 1;
+    }
+    let kind = match &c.rest()[..width] {
+        b"!" => BANG,
+        b"!=" => BANGEQ,
+        b"?" => QUESTION,
+        b"~" => TILDE,
+        b"&" => AMP,
+        b"&&" => ANDAND,
+        b"|" => BAR,
+        b"||" => OROR,
+        b"=" => EQ,
+        b"==" => EQEQ,
+        b"<>" => NE,
+        b"<" => LT,
+        b">" => GT,
+        b"<=" => LE,
+        b">=" => GE,
+        b"<-" => LARROW,
+        b"->" => ARROW,
+        b"+" => PLUS,
+        b"+." => PLUSDOT,
+        b"+=" => PLUSEQ,
+        b"-" => MINUS,
+        b"-." => MINUSDOT,
+        b"*" => STAR,
+        b"**" => STARSTAR,
+        b"/" => SLASH,
+        b"%" => PERCENT,
+        b"@" => AT,
+        b"^" => CARET,
+        _ => match (first, second) {
+            (b'!' | b'~' | b'?', _) => PREFIX_OP,
+            (b'*', b'*') => POWER_OP,
+            (b'*' | b'/' | b'%', _) => MUL_OP,
+            (b'+' | b'-', _) => ADD_OP,
+            (b'@' | b'^', _) => CONCAT_OP,
+            _ => COMPARE_OP,
+        },
     };
     c.bump_n(width);
     kind

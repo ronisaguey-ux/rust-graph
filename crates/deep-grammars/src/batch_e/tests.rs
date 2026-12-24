@@ -222,6 +222,27 @@ fn ocaml_lexes_attributes_extensions_and_literal_forms() {
 }
 
 #[test]
+fn ocaml_reads_operator_runs_by_their_first_byte() {
+    assert_eq!(
+        significant(&OCAML, "a >>= b |> c @@ d *. e ** f lsl g +. h - i ~-j !k != l := m <- n || o |] .."),
+        [
+            "identifier", "infix_operator", "identifier", "infix_operator", "identifier", "concat_operator", "identifier",
+            "multiplicative_operator", "identifier", "**", "identifier", "lsl", "identifier", "+.", "identifier", "-",
+            "identifier", "prefix_operator", "identifier", "!", "identifier", "!=", "identifier", ":=", "identifier",
+            "<-", "identifier", "||", "identifier", "|]", ".."
+        ]
+    );
+    let src = "let ( >>= ) m f = bind m f\n\
+               let ( let* ) = ( >>= )\n\
+               let run x = x >>= fun y -> f y |> g @@ h (a *. 2.) ** 3.\n\
+               let total r = !r + ~-1 + List.fold_left ( + ) 0 [ 1; 2 ]\n\
+               let main = let* v = run 1 in v\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in operator expressions");
+}
+
+#[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
     assert_eq!(
         significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),
