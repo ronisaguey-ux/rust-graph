@@ -7,9 +7,9 @@
 //! This module is not declared in `lib.rs` yet: the owner of that file adds
 //! `pub mod batch_e;` with the other fields' lines.
 
+#[path = "crystal_syntax.rs"]
 pub mod crystal;
 pub mod crystal_scan;
-pub mod crystal_syntax;
 pub mod crystal_tokens;
 pub mod d;
 pub mod haskell;

@@ -48,8 +48,8 @@ const D_VALID: &[(&str, &str)] = &[
 const CRYSTAL_VALID: &[(&str, &str)] = &[
     ("lib_constants.cr", "lib_definition"),
     ("scanner.cr", "require_statement module_definition"),
-    ("server.cr", "require_statement module_definition expression_statement expression_statement if_statement expression_statement"),
-    ("store.cr", "require_statement module_definition lib_definition expression_statement expression_statement expression_statement while_statement"),
+    ("server.cr", "require_statement module_definition expression_statement expression_statement expression_statement expression_statement"),
+    ("store.cr", "require_statement module_definition lib_definition expression_statement expression_statement expression_statement expression_statement"),
 ];
 
 const NIM_VALID: &[(&str, &str)] = &[
@@ -357,11 +357,12 @@ fn crystal_lexes_interpolation_symbols_and_regexes() {
     assert_eq!(
         significant(&CRYSTAL, "name = \"a#{b}c\"; sym = :ready; re = /ab+c/;"),
         [
-            "identifier", "=", "string", ";", "identifier", "=", "symbol", ";", "identifier", "=",
-            "regex", ";"
+            "identifier", "assignment_operator", "string_open", "string_text", "#{", "identifier", "field_close",
+            "string_text", "string_close", ";", "identifier", "assignment_operator", "symbol", ";", "identifier",
+            "assignment_operator", "regex", ";"
         ]
     );
-    assert_eq!(significant(&CRYSTAL, "@count += 1; @@all = @count"), ["instance_variable", "+=", "number", ";", "class_variable", "=", "instance_variable"]);
+    assert_eq!(significant(&CRYSTAL, "@count += 1; @@all = @count"), ["instance_variable", "assignment_operator", "number", ";", "class_variable", "assignment_operator", "instance_variable"]);
     assert_eq!(significant(&CRYSTAL, "%w[one two] 'single'"), ["string", "string"]);
 }
 
@@ -456,4 +457,38 @@ fn probe() {
     let mut workspace = Workspace::default();
     workspace.parse(src.as_bytes(), language, &Budget::default()).unwrap();
     println!("{}", workspace.tree.sexp(language, true));
+}
+
+/// One line per shape that `crystal_tokens` tells apart, none of which may
+/// leave an error node.
+#[test]
+fn crystal_statements_parse_cleanly() {
+    let lines = [
+        "getter def : Def, name = 1",
+        "puts [1], -a, *b, &.size",
+        "a [1] if b rescue c",
+        "x = if a then b else c end",
+        "x = a ? b : c ? {1, 2} : d",
+        "foo.map { |(a, b), *c| a.b &+ 1 }.each do |x, i| p x end",
+        "f = ->(x : Int32*, y = 1) : Nil { p x }",
+        "f = ->Foo.bar(Int32)",
+        "{a: 1, \"b\": [] of Int32 | Nil, c => {} of A => B}",
+        "def self.f(@a : A(B), *, b c : D? = nil, **d, &e : A -> B) : C forall A, B; end",
+        "private abstract def f(x) : Int32",
+        "a, @b, c.d, e[1] = f, g",
+        "p <<-ONE, <<-'TWO'.b\n #{a}\n ONE\n #{b}\n TWO",
+        "return a, b unless %w(a b).any?(&.==(/a#{b} c/i))",
+        "with a yield b, c",
+        "@[Link(\"a\")] lib LibA; fun f = g(x : Int32, ...) : Void*; X = 1; end",
+        "case {a, b} when {1, .odd?}, C then d else e end",
+        "{% if a %} def {{b.id}}_c=(d); end {% else %} {{e}} {% end %}",
+        "x = {% if a %} 1 {% else %} 2 {% end %}",
+        "a.as(B).c = d.is_a? E && !f",
+        "begin; a; rescue e : A | B; b; else c; ensure d; end while e",
+    ];
+    for line in lines {
+        let result = parse(&CRYSTAL, line.as_bytes());
+        assert!(result.complete, "{line}: the parse did not finish");
+        assert_eq!(result.errors, 0, "{line}: error nodes");
+    }
 }
