@@ -5,9 +5,11 @@
 //! tree means is in `erlang_record.rs`; `src/deep_facts/erlang.rs` builds the
 //! same tree off the CST.
 
-use super::erlang_tree::{unquoted, Clause, Expr, Node, Piece};
+use super::erlang_record::Writer;
+use super::erlang_tree::{unquoted, Clause, Expr, Node, Piece, Try};
 use super::fortran::MAX_DEPTH;
-use crate::lexer::erlang_tokens::{Bracket, Class, Level};
+use super::Parser;
+use crate::lexer::erlang_tokens::{Bracket, Class, Cutter, Level};
 
 const ANY: u8 = 0;
 const MATCH: u8 = 4;
@@ -46,6 +48,32 @@ struct Reader<'a> {
     depth: u32,
     /// The last line read.
     line: u32,
+}
+
+impl Parser<'_> {
+    pub(super) fn run_erlang(&mut self) {
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut start, mut line) = (0, 1);
+        while start < self.src.len() {
+            let (class, end) = cutter.next(self.src, start);
+            if !matches!(class, Class::Blank | Class::Comment) {
+                toks.push(Token { class, start, end, line });
+            }
+            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            start = end;
+        }
+        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
+        let mut forms = Vec::new();
+        while reader.at < reader.toks.len() {
+            match reader.form() {
+                Some(form) => forms.push(form),
+                None => reader.at += 1,
+            }
+        }
+        self.facts.symbols[0].end_line = line;
+        self.facts.lines = line;
+        Writer::write(self, &forms);
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -146,6 +174,18 @@ impl<'a> Reader<'a> {
             let head = Some(self.expression(ANY));
             let tests = if self.accept_word(b"when") { self.tests() } else { Vec::new() };
             clauses.push(Clause { head, tests, body: self.arrow() });
+            if !self.accept(Class::Semicolon) {
+                break;
+            }
+        }
+        clauses
+    }
+
+    /// The clauses of an `if`, and what a `receive` does after a while.
+    fn tested(&mut self) -> Vec<Clause> {
+        let mut clauses = Vec::new();
+        while self.starts() {
+            clauses.push(Clause { head: None, tests: self.tests(), body: self.arrow() });
             if !self.accept(Class::Semicolon) {
                 break;
             }
@@ -283,8 +323,45 @@ impl<'a> Reader<'a> {
                 self.bracket(Bracket::Group);
                 Node::Constant
             }
-            _ => Node::Constant,
+            _ => self.keyword(),
         };
         self.expr(node, line)
+    }
+
+    fn keyword(&mut self) -> Node {
+        let line = self.here();
+        let node = match self.bump() {
+            b"catch" => return self.expression(MATCH).node,
+            b"case" => {
+                let of = self.expression(ANY);
+                self.accept_word(b"of");
+                Node::Case(Box::new(of), self.clauses())
+            }
+            b"if" => Node::Case(Box::new(Expr::nothing(line, line)), self.tested()),
+            b"receive" => {
+                let mut clauses = self.clauses();
+                if self.accept_word(b"after") {
+                    clauses.append(&mut self.tested());
+                }
+                Node::Case(Box::new(Expr::nothing(line, line)), clauses)
+            }
+            b"try" => {
+                let body = self.body(line);
+                let arms = if self.accept_word(b"of") { self.clauses() } else { Vec::new() };
+                let handlers = if self.accept(Class::Handlers) { self.clauses() } else { Vec::new() };
+                let last = self.here();
+                let last = self.accept_word(b"after").then(|| self.body(last));
+                Node::Try(Box::new(Try { body, arms, handlers, last }))
+            }
+            b"maybe" => {
+                let body = self.body(line);
+                let handlers = if self.accept_word(b"else") { self.clauses() } else { Vec::new() };
+                Node::Try(Box::new(Try { body, arms: Vec::new(), handlers, last: None }))
+            }
+            b"begin" => self.body(line).node,
+            _ => Node::Fun(self.clauses()),
+        };
+        self.accept_word(b"end");
+        node
     }
 }

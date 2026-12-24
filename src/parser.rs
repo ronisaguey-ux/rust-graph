@@ -426,6 +426,10 @@ impl<'a> Parser<'a> {
             self.run_nim();
             return self.facts;
         }
+        if self.lang.tag == "ERL" {
+            self.run_erlang();
+            return self.facts;
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;
@@ -751,17 +755,7 @@ impl<'a> Parser<'a> {
                 return;
             }
         }
-        if self.lang.semicolons || self.lang.period_only {
-            // A leex/yacc template directive (`##module`, `##code`, `##tab_size`)
-            // is a whole form with no period. Left open it swallowed the next
-            // form, and the event named that form's names as the directive's.
-            if self.lang.tag == "ERL"
-                && self.stmt.len() >= 2
-                && self.raw(&self.stmt[0]) == b"#"
-                && self.raw(&self.stmt[1]) == b"#"
-            {
-                self.end_statement();
-            }
+        if self.lang.semicolons {
             // Dart metadata annotations (`@override`, `@pragma(...)`,
             // `@Deprecated(...)`) carry no trailing semicolon. Left open across
             // the newline, they merged with the following declaration, shifting
@@ -4705,18 +4699,6 @@ impl<'a> Parser<'a> {
             let plain = stmt.len() == 2 && self.is_op(&stmt[1], b".");
             return (plain && !COBOL_HEADINGS.iter().any(|word| name.ends_with(word))).then(|| Head { name, ..Head::default() });
         }
-        if self.lang.tag == "ERL" {
-            let name = first.or_else(|| {
-                stmt.first()
-                    .filter(|t| t.kind == Kind::Str && self.raw(t).starts_with(b"'"))
-                    .map(|t| self.string_value(t))
-                    .filter(|v| !v.is_empty())
-            })?;
-            let close = self.matching_close(stmt, 1)?;
-            let params = self.params(&stmt[2..close]);
-            let arrow = stmt.iter().position(|token| self.is_op(token, b"->"))?;
-            return Some(Head { name, params, body: Some(arrow + 1), ..Head::default() });
-        }
         let mut index = 0;
         if !self.lang.defs.is_empty() {
             let and_defines = self.and_defines && self.word_at(stmt, 0).as_deref() == Some("and");
@@ -7675,9 +7657,7 @@ impl<'a> Parser<'a> {
         // C# methods are PascalCase too, so `var file = GetSubString(s)` is a
         // call whose result is a string, not a `GetSubString`. Only `new` makes
         // a C# value of a named class; the CST binds nothing else.
-        // Erlang variables are always capitalised, so `Res = Fun(Arg)` invokes
-        // a fun stored in a variable rather than constructing a class.
-        let capital = capital && !matches!(self.lang.tag, "CS" | "ERL");
+        let capital = capital && self.lang.tag != "CS";
         if called && (explicit || capital) && name.starts_with(|ch: char| ch.is_uppercase()) {
             // `self.nodes[mark.0] = Node::Rule(..)`: the element is written, not
             // the container. target_path names the receiver (`self.nodes`) for a
