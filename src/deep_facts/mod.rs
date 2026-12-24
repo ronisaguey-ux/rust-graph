@@ -64,7 +64,7 @@ mod perl;
 mod php;
 mod powershell;
 mod python;
-mod r_tree;
+mod r;
 mod ruby;
 mod scala;
 mod shell;
