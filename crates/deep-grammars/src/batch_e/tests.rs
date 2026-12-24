@@ -243,6 +243,23 @@ fn ocaml_reads_operator_runs_by_their_first_byte() {
 }
 
 #[test]
+fn ocaml_reads_labels_in_arguments_parameters_and_types() {
+    assert_eq!(
+        significant(&OCAML, "f ~x ~y:1 ?z ?w:2 ~-3 ?-4"),
+        [
+            "identifier", "~", "identifier", "label", "number", "?", "identifier", "optional_label", "number",
+            "prefix_operator", "number", "prefix_operator", "number"
+        ]
+    );
+    let src = "val wait : ?mutex:Mutex.t -> f:(int -> 'a) -> 'a t\n\
+               let protect ~(finally : unit -> unit) ?(retries = 3) ?limit:(n = 1) ~f work = work ()\n\
+               let run = protect ~finally:(fun () -> ()) ?retries ~f:g ~limit:2 work\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes around labels");
+}
+
+#[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
     assert_eq!(
         significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),

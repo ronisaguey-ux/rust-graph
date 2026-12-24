@@ -179,6 +179,9 @@ rust_graph_deep::grammar! { OCAML {
         ADD_OP = "additive_operator",
         CONCAT_OP = "concat_operator",
         COMPARE_OP = "infix_operator",
+        // `~name:` and `?name:`, one token as in OCaml's own lexer.
+        LABEL = "label",
+        OPTLABEL = "optional_label",
     }
 
     program: _structure_item*,
@@ -261,7 +264,9 @@ rust_graph_deep::grammar! { OCAML {
     },
 
     _dot_index: "." (parenthesized_expression | list_expression),
-    _application_argument: _simple_atom _postfix_tail*,
+    _application_argument: _simple_atom _postfix_tail* | labeled_argument,
+    // `~f`, `?f`, `~f:e`, `?f:e`.
+    labeled_argument: ("~" | "?") IDENT | (LABEL | OPTLABEL) _simple_atom _postfix_tail*,
     _postfix_tail: "." IDENT | _dot_index,
 
     _operand: _let_atom | _simple_atom,
@@ -350,11 +355,19 @@ rust_graph_deep::grammar! { OCAML {
         | POLY_VARIANT
         | EXTENSION
         | operator_name
+        | labeled_pattern
         | parenthesized_pattern
         | pattern_list
         | pattern_record
         | pattern_array,
     parenthesized_pattern: "(" [_pattern [":" _type]] ")",
+    // `~x`, `~(x : t)`, `~x:p`, `?x`, `?(x = d)`, `?x:(p : t = d)`.
+    labeled_pattern:
+        "~" (IDENT | parenthesized_pattern)
+        | LABEL _pattern_atom
+        | "?" (IDENT | optional_default)
+        | OPTLABEL (IDENT | UNDERSCORE | optional_default),
+    optional_default: "(" _pattern [":" _type] ["=" sequence] ")",
     pattern_list: "[" [(_pattern_item %? ";")] "]",
     pattern_array: ARRAY_OPEN [(_pattern_item %? ";")] ARRAY_CLOSE,
     pattern_record: "{" [_pattern_field %? ";"] "}",
@@ -371,7 +384,10 @@ rust_graph_deep::grammar! { OCAML {
         constructor: postfix _type_atom => type_constructor,
     },
     _type_atom:
-        type_path
+        // `f:int -> t`: a label reads as a name until its `:`.
+        &(IDENT ":") labeled_type
+        | labeled_type
+        | type_path
         | IDENT
         | TYPE_VAR
         | UNDERSCORE
@@ -380,6 +396,7 @@ rust_graph_deep::grammar! { OCAML {
         | parenthesized_type
         | bracketed_type
         | record_type,
+    labeled_type: (IDENT ":" | OPTLABEL) _type_atom,
     type_path: UIDENT ("." (UIDENT | IDENT))*,
     parenthesized_type: "(" [_type] ")",
     bracketed_type: "[" (_type %? "|") "]",
@@ -431,6 +448,7 @@ pub fn lex(c: &mut Cursor) -> Kind {
         }
         b'A'..=b'Z' => uword(c),
         byte if byte == b'_' || byte >= 0x80 => word(c),
+        b'~' | b'?' => label_or_operator(c),
         _ => operator(c),
     }
 }
@@ -490,6 +508,26 @@ fn is_word_start(byte: u8) -> bool {
 #[inline]
 fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+}
+
+/// `~name:` and `?name:` are labels; a bare `~name` or `?name` is the sigil
+/// alone, so the name lexes on its own; anything else is an operator run.
+fn label_or_operator(c: &mut Cursor) -> Kind {
+    if !matches!(c.peek_at(1), b'a'..=b'z' | b'_') {
+        return operator(c);
+    }
+    let sigil = c.peek();
+    let rest = c.rest();
+    let mut length = 1;
+    while length < rest.len() && (is_word_byte(rest[length]) || rest[length] == b'\'') {
+        length += 1;
+    }
+    if rest.get(length) == Some(&b':') {
+        c.bump_n(length + 1);
+        return if sigil == b'~' { LABEL } else { OPTLABEL };
+    }
+    c.bump();
+    if sigil == b'~' { TILDE } else { QUESTION }
 }
 
 /// A lower-case identifier, which may carry primes (`x'`, `fold''`).
