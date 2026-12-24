@@ -64,7 +64,7 @@ mod perl;
 mod php;
 mod powershell;
 mod python;
-mod r;
+mod r_tree;
 mod ruby;
 mod scala;
 mod shell;
@@ -918,12 +918,10 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     let mut walker = Walker::new(root, tree, lang);
     if lang == Lang::Fortran {
         walker.run_fortran();
+    } else if lang == Lang::R {
+        walker.run_r();
     } else {
         walker.run();
-    }
-    if lang == Lang::R {
-        let st = walker.augment_r_host_a();
-        walker.augment_r_host_b(st);
     }
     if lang == Lang::Ruby {
         walker.augment_ruby();
