@@ -67,6 +67,12 @@ rust_graph_deep::grammar! { OCAML {
         STRING = "string",
         CHAR = "char",
         BAD_LITERAL = "bad_literal" bad,
+        // `[@...]`, `[@@...]`, `[@@@...]`, `[%%...]` and the `%name` of
+        // `let%lwt`: annotations and item-level extensions no reader here
+        // interprets, so the parser never sees them.
+        ATTRIBUTE = "attribute" trivia,
+        // `[%name payload]`, which stands where an expression, pattern or type would.
+        EXTENSION = "extension",
 
         KW_AND = "and",
         KW_AS = "as",
@@ -266,6 +272,7 @@ rust_graph_deep::grammar! { OCAML {
         | STRING
         | CHAR
         | BAD_LITERAL
+        | EXTENSION
         | "false"
         | "true"
         | parenthesized_expression
@@ -313,6 +320,7 @@ rust_graph_deep::grammar! { OCAML {
         | "true"
         | "false"
         | POLY_VARIANT
+        | EXTENSION
         | parenthesized_pattern
         | pattern_list
         | pattern_record
@@ -339,6 +347,7 @@ rust_graph_deep::grammar! { OCAML {
         | TYPE_VAR
         | UNDERSCORE
         | POLY_VARIANT
+        | EXTENSION
         | parenthesized_type
         | bracketed_type
         | record_type,
@@ -364,6 +373,13 @@ pub fn lex(c: &mut Cursor) -> Kind {
             lex::block_comment(c, b"(*", b"*)", true);
             COMMENT
         }
+        b'[' if matches!(c.peek_at(1), b'@' | b'%') => attribute_or_extension(c),
+        // `let%lwt`, `match%ext`: the extension name glued to a keyword.
+        b'%' if is_extensible_keyword(c.previous()) && is_word_byte(c.behind(1)) && is_word_start(c.peek_at(1)) => {
+            c.bump();
+            c.eat_while(|byte| is_word_byte(byte) || byte == b'.');
+            ATTRIBUTE
+        }
         b'"' => if string(c) { STRING } else { BAD_LITERAL },
         b'\'' => character_or_variable(c),
         b'`' => {
@@ -372,8 +388,12 @@ pub fn lex(c: &mut Cursor) -> Kind {
             POLY_VARIANT
         }
         b'0'..=b'9' => {
-            lex::number(c);
+            number(c);
             NUMBER
+        }
+        b'{' if quoted_string_start(c) => {
+            quoted_string(c);
+            STRING
         }
         b'a'..=b'z' => word(c),
         b'_' if !is_word_byte(c.peek_at(1)) => {
@@ -384,6 +404,53 @@ pub fn lex(c: &mut Cursor) -> Kind {
         byte if byte == b'_' || byte >= 0x80 => word(c),
         _ => operator(c),
     }
+}
+
+/// `[@...]`, `[@@...]`, `[@@@...]` and `[%%...]` are trivia; `[%...]` is one
+/// `EXTENSION` token. Either runs to the `]` that closes it, past nested
+/// brackets, strings, character literals and comments in the payload, or to
+/// the end of the input if nothing closes it.
+fn attribute_or_extension(c: &mut Cursor) -> Kind {
+    let kind = if c.peek_at(1) == b'%' && c.peek_at(2) != b'%' { EXTENSION } else { ATTRIBUTE };
+    let mut depth = 0usize;
+    while !c.at_end() {
+        match c.peek() {
+            b'[' => {
+                depth += 1;
+                c.bump();
+            }
+            b']' => {
+                c.bump();
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b'"' => {
+                string(c);
+            }
+            b'\'' => {
+                character_or_variable(c);
+            }
+            b'(' if c.peek_at(1) == b'*' => {
+                lex::block_comment(c, b"(*", b"*)", true);
+            }
+            b'{' if quoted_string_start(c) => quoted_string(c),
+            _ => c.bump_char(),
+        }
+    }
+    kind
+}
+
+/// The keywords that take an extension name with no space: `let%lwt`,
+/// `match%lwt`, `begin%ext`, `type%ext`, `module%ext`.
+fn is_extensible_keyword(kind: Kind) -> bool {
+    matches!(
+        kind,
+        KW_LET | KW_AND | KW_MATCH | KW_TRY | KW_FUN | KW_FUNCTION | KW_IF | KW_WHILE | KW_FOR | KW_BEGIN | KW_LAZY
+            | KW_ASSERT | KW_TYPE | KW_MODULE | KW_OPEN | KW_INCLUDE | KW_EXTERNAL | KW_EXCEPTION | KW_CLASS | KW_VAL
+            | KW_NEW | KW_OBJECT | KW_METHOD | KW_STRUCT | KW_SIG
+    )
 }
 
 #[inline]
@@ -487,7 +554,10 @@ fn keyword(text: &[u8]) -> Kind {
 /// name instead of a character and a closing quote.
 fn character_or_variable(c: &mut Cursor) -> Kind {
     if c.peek_at(1) == b'\\' {
+        // The escaped character is taken before looking for the closing
+        // quote: in `'\''` it is the quote itself.
         c.bump_n(2);
+        c.bump_char();
         while !c.at_end() {
             match c.peek() {
                 b'\'' => {
@@ -502,6 +572,17 @@ fn character_or_variable(c: &mut Cursor) -> Kind {
     }
     if c.peek_at(2) == b'\'' && c.peek_at(1) != b'\'' {
         c.bump_n(3);
+        return CHAR;
+    }
+    // A character outside ASCII is one UTF-8 sequence between the quotes.
+    let width = match c.peek_at(1) {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 0,
+    };
+    if width > 0 && c.peek_at(1 + width) == b'\'' {
+        c.bump_n(2 + width);
         return CHAR;
     }
     c.bump();
@@ -525,6 +606,61 @@ fn string(c: &mut Cursor) -> bool {
         }
     }
     false
+}
+
+/// `{|` or `{id|`, the opening of a quoted string.
+fn quoted_string_start(c: &Cursor) -> bool {
+    let mut at = 1;
+    while matches!(c.peek_at(at), b'a'..=b'z' | b'_') {
+        at += 1;
+    }
+    c.peek_at(at) == b'|'
+}
+
+/// `{id|...|id}`: no escapes, and only `|id}` with the same `id` closes it.
+fn quoted_string(c: &mut Cursor) {
+    let mut at = 1;
+    while matches!(c.peek_at(at), b'a'..=b'z' | b'_') {
+        at += 1;
+    }
+    let id = &c.rest()[1..at];
+    c.bump_n(at + 1);
+    while !c.at_end() {
+        let rest = c.rest();
+        if rest[0] == b'|' && rest[1..].starts_with(id) && rest.get(1 + id.len()) == Some(&b'}') {
+            c.bump_n(id.len() + 2);
+            return;
+        }
+        c.bump_char();
+    }
+}
+
+/// An OCaml number: decimal, `0x`/`0o`/`0b` with `_` between digits, a float
+/// whose fraction may be empty (`1.`, `2.e3`), a hexadecimal float exponent
+/// (`0x1p-3`), and one suffix letter (`l`, `L`, `n`, or a ppx's own).
+fn number(c: &mut Cursor) {
+    let radix = c.peek() == b'0' && matches!(c.peek_at(1), b'x' | b'X' | b'o' | b'O' | b'b' | b'B');
+    let hex = radix && matches!(c.peek_at(1), b'x' | b'X');
+    if radix {
+        c.bump_n(2);
+    }
+    let digit = move |byte: u8| byte == b'_' || if hex { byte.is_ascii_hexdigit() } else { byte.is_ascii_digit() };
+    c.eat_while(digit);
+    if c.peek() == b'.' && c.peek_at(1) != b'.' && (!radix || hex) {
+        c.bump();
+        c.eat_while(digit);
+    }
+    let exponent = if hex { matches!(c.peek(), b'p' | b'P') } else { !radix && matches!(c.peek(), b'e' | b'E') };
+    if exponent {
+        let sign = usize::from(matches!(c.peek_at(1), b'+' | b'-'));
+        if c.peek_at(1 + sign).is_ascii_digit() {
+            c.bump_n(1 + sign);
+            c.eat_while(|byte| byte.is_ascii_digit() || byte == b'_');
+        }
+    }
+    if c.peek().is_ascii_alphabetic() && !is_word_byte(c.peek_at(1)) {
+        c.bump();
+    }
 }
 
 fn operator(c: &mut Cursor) -> Kind {
