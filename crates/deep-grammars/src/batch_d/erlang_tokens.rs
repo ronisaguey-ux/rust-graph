@@ -1,0 +1,356 @@
+//! Where each Erlang token ends and what it is, for the grammar and for the
+//! lexer-side reader in `src/parser/erlang.rs`, which cut with the same file.
+//!
+//! What a few tokens are depends on what stands around them. A `.` ends a form
+//! only before a blank. A `-` that opens a form opens an attribute, whose name
+//! may be a keyword (`-if`). `fun` starts clauses, a type or the name of a
+//! function. `catch` stands before a value or opens the handlers of a `try`.
+//! `maybe` and `else` are keywords since OTP 25, and were atoms before: they are
+//! keywords where a body can follow.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    Blank,
+    Comment,
+    /// `-module`: what opens an attribute, with its name.
+    Attribute,
+    Atom,
+    Variable,
+    /// `?NAME`, `??NAME`
+    Macro,
+    /// A number or a character.
+    Constant,
+    Text,
+    /// A string or a quoted atom that never ends.
+    Broken,
+    Keyword,
+    /// The `catch` of a `try`.
+    Handlers,
+    /// `fun` before the name of a function: `fun f/1`.
+    Refer,
+    /// `fun` of a type: `fun((A) -> B)`.
+    FunType,
+    Open(Bracket),
+    Close(Bracket),
+    /// A bracket that the text of a macro opens and never closes.
+    Unclosed,
+    Comma,
+    Semicolon,
+    /// The `.` that ends a form.
+    Stop,
+    /// The `.` before a field of a record.
+    Dot,
+    Colon,
+    Hash,
+    Arrow,
+    /// `||` and `&&`, between the parts of a comprehension.
+    Bars,
+    Infix(Level),
+    /// `+` and `-`, which also stand before a value.
+    Sign,
+    Not,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bracket {
+    Group,
+    List,
+    Tuple,
+    Binary,
+}
+
+/// The operators from the loosest to the tightest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    /// `<-`, `<=`
+    Generator,
+    /// `=>`, `:=`
+    Field,
+    /// `::`
+    Typed,
+    /// `|`
+    Union,
+    /// `=`, `!`, `?=`
+    Match,
+    OrElse,
+    AndAlso,
+    Compare,
+    /// `..`
+    Range,
+    /// `++`, `--`
+    Join,
+    Plus,
+    Times,
+}
+
+const OPERATORS: &[(&[u8], Class)] = &[
+    (b"<:-", Class::Infix(Level::Generator)),
+    (b"<:=", Class::Infix(Level::Generator)),
+    (b"=:=", Class::Infix(Level::Compare)),
+    (b"=/=", Class::Infix(Level::Compare)),
+    (b"...", Class::Constant),
+    (b"<<", Class::Open(Bracket::Binary)),
+    (b">>", Class::Close(Bracket::Binary)),
+    (b"<-", Class::Infix(Level::Generator)),
+    (b"<=", Class::Infix(Level::Generator)),
+    (b"=>", Class::Infix(Level::Field)),
+    (b":=", Class::Infix(Level::Field)),
+    (b"::", Class::Infix(Level::Typed)),
+    (b"||", Class::Bars),
+    (b"&&", Class::Bars),
+    (b"?=", Class::Infix(Level::Match)),
+    (b"==", Class::Infix(Level::Compare)),
+    (b"/=", Class::Infix(Level::Compare)),
+    (b"=<", Class::Infix(Level::Compare)),
+    (b">=", Class::Infix(Level::Compare)),
+    (b"..", Class::Infix(Level::Range)),
+    (b"++", Class::Infix(Level::Join)),
+    (b"--", Class::Infix(Level::Join)),
+    (b"->", Class::Arrow),
+    (b"(", Class::Open(Bracket::Group)),
+    (b")", Class::Close(Bracket::Group)),
+    (b"[", Class::Open(Bracket::List)),
+    (b"]", Class::Close(Bracket::List)),
+    (b"{", Class::Open(Bracket::Tuple)),
+    (b"}", Class::Close(Bracket::Tuple)),
+    (b",", Class::Comma),
+    (b";", Class::Semicolon),
+    (b":", Class::Colon),
+    (b"#", Class::Hash),
+    (b"|", Class::Infix(Level::Union)),
+    (b"=", Class::Infix(Level::Match)),
+    (b"!", Class::Infix(Level::Match)),
+    (b"<", Class::Infix(Level::Compare)),
+    (b">", Class::Infix(Level::Compare)),
+    (b"+", Class::Sign),
+    (b"-", Class::Sign),
+    (b"*", Class::Infix(Level::Times)),
+    (b"/", Class::Infix(Level::Times)),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    Bracket,
+    Maybe,
+    /// A `try` whose handlers have not begun.
+    Try,
+    /// Any other word that waits for its `end`.
+    Block,
+}
+
+/// Where a name of a record stands, which may be any word: `#if{}`, `R#r.end`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Named {
+    #[default]
+    Not,
+    /// The next token is the name.
+    Next,
+    /// The last token was one. After a `:` comes the rest: `#module:name{}`.
+    Read,
+}
+
+/// Cuts one file into tokens, from its first byte on.
+#[derive(Default)]
+pub struct Cutter {
+    /// A form has begun and has not ended.
+    within: bool,
+    open: Vec<Opened>,
+    named: Named,
+    /// The last token ends a value.
+    valued: bool,
+    /// The quotes that no longer end anywhere in the file.
+    endless: Vec<u8>,
+    /// Where the macro being defined opens what it never closes, the last first.
+    unclosed: Vec<usize>,
+}
+
+impl Cutter {
+    /// `"a"`, `'a'`, and from OTP 27 on what stands between lines of `"""`.
+    fn text(&mut self, src: &[u8], start: usize, class: Class) -> (Class, usize) {
+        let quote = src[start];
+        // Only the first of a run of quotes can begin such a text.
+        let first = quote == b'"' && (start == 0 || src[start - 1] != quote);
+        let quotes = if first { run(src, start, |byte| byte == quote) - start } else { 1 };
+        if quotes >= 3 && byte(src, run(src, start + quotes, is_space)) == b'\n' {
+            return self.ends(src, start, 0, class, |at| {
+                let close = run(src, at + 1, is_space);
+                (src[at] == b'\n' && src[close..].starts_with(&src[start..start + quotes])).then_some(close + quotes)
+            });
+        }
+        self.quoted(src, start, true, class)
+    }
+
+    fn quoted(&mut self, src: &[u8], start: usize, escapes: bool, class: Class) -> (Class, usize) {
+        let quote = match src[start] {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            b'<' => b'>',
+            other => other,
+        };
+        let mut escaped = false;
+        self.ends(src, start, quote, class, |at| {
+            let ends = src[at] == quote && !escaped;
+            escaped = escapes && src[at] == b'\\' && !escaped;
+            ends.then_some(at + 1)
+        })
+    }
+
+    /// `~b"a"`, `~S(a)`: a capital letter takes every byte as it is.
+    fn sigil(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let open = run(src, start + 1, |byte| byte.is_ascii_alphabetic());
+        let verbatim = byte(src, start + 1).is_ascii_uppercase();
+        match byte(src, open) {
+            b'"' if src[open..].starts_with(b"\"\"\"") => self.text(src, open, Class::Text),
+            b'"' | b'\'' | b'(' | b'[' | b'{' | b'<' | b'/' | b'|' | b'`' | b'#' => {
+                self.quoted(src, open, !verbatim, Class::Text)
+            }
+            _ => (Class::Other, start + 1),
+        }
+    }
+
+    /// Where the token that `start` opens ends. Without an end only its line is
+    /// broken.
+    fn ends(
+        &mut self,
+        src: &[u8],
+        start: usize,
+        quote: u8,
+        class: Class,
+        end: impl FnMut(usize) -> Option<usize>,
+    ) -> (Class, usize) {
+        if !self.endless.contains(&quote) {
+            if let Some(end) = (start + 1..src.len()).find_map(end) {
+                return (class, end);
+            }
+            self.endless.push(quote);
+        }
+        (Class::Broken, run(src, start, |byte| byte != b'\n'))
+    }
+}
+
+fn byte(src: &[u8], at: usize) -> u8 {
+    src.get(at).copied().unwrap_or(0)
+}
+
+fn run(src: &[u8], start: usize, within: impl Fn(u8) -> bool) -> usize {
+    let rest = src.get(start..).unwrap_or_default();
+    start + rest.iter().position(|byte| !within(*byte)).unwrap_or(rest.len())
+}
+
+/// Every control character is a blank.
+fn is_blank(byte: u8) -> bool {
+    byte <= b' '
+}
+
+fn is_space(byte: u8) -> bool {
+    is_blank(byte) && byte != b'\n'
+}
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@') || byte >= 0x80
+}
+
+/// The character at `at`, in UTF-8 or in Latin-1.
+fn character_at(src: &[u8], at: usize) -> Option<char> {
+    let text = src.get(at..at + width(src, at))?;
+    Some(std::str::from_utf8(text).ok().and_then(|text| text.chars().next()).unwrap_or(text[0] as char))
+}
+
+fn is_name(src: &[u8], at: usize) -> bool {
+    byte(src, at) == b'_' || character_at(src, at).is_some_and(char::is_alphabetic)
+}
+
+fn is_atom(src: &[u8], at: usize) -> bool {
+    character_at(src, at).is_some_and(|first| first.is_alphabetic() && !first.is_uppercase())
+}
+
+/// The first byte after `at` that is neither blank nor in a comment.
+fn significant(src: &[u8], mut at: usize) -> usize {
+    loop {
+        at = run(src, at, is_blank);
+        if byte(src, at) != b'%' {
+            return at;
+        }
+        at = run(src, at, |byte| byte != b'\n');
+    }
+}
+
+/// What the `fun` before `next` starts.
+fn starts_function(src: &[u8], next: usize) -> Class {
+    if byte(src, next) != b'(' {
+        let named = is_name(src, next) && !is_atom(src, next);
+        let clauses = named && byte(src, significant(src, run(src, next, is_word))) == b'(';
+        return if clauses { Class::Keyword } else { Class::Refer };
+    }
+    let inner = significant(src, next + 1);
+    let after = &src[significant(src, inner + 1).min(src.len())..];
+    match byte(src, inner) {
+        b'(' => Class::FunType,
+        b')' if !after.starts_with(b"->") && !after.starts_with(b"when") => Class::FunType,
+        _ => Class::Keyword,
+    }
+}
+
+/// True where the token at `next` starts an expression that a `maybe` can hold.
+fn takes_body(src: &[u8], next: usize) -> bool {
+    match byte(src, next) {
+        b'_' | b'?' | b'"' | b'\'' | b'{' | b'[' | b'#' | b'~' | b'$' | b'0'..=b'9' => true,
+        b'<' => byte(src, next + 1) == b'<',
+        _ if is_name(src, next) => {
+            let word = &src[next..run(src, next, is_word)];
+            let infix: &[&[u8]] =
+                &[b"orelse", b"andalso", b"or", b"xor", b"and", b"div", b"rem", b"band", b"bor", b"bxor", b"bsl", b"bsr"];
+            !infix.contains(&word) && !matches!(word, b"of" | b"end" | b"when" | b"after" | b"else" | b"catch")
+        }
+        _ => false,
+    }
+}
+
+fn is_keyword(word: &[u8]) -> bool {
+    let words: &[&[u8]] =
+        &[b"after", b"begin", b"case", b"catch", b"else", b"end", b"if", b"maybe", b"of", b"receive", b"try", b"when"];
+    words.contains(&word)
+}
+
+/// `1_000`, `16#FF`, `1.5e-3`, `2#1.01#e-3`
+fn number(src: &[u8], start: usize) -> usize {
+    let digit = |byte: u8| byte.is_ascii_digit() || byte == b'_';
+    let based = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut whole = run(src, start, digit);
+    let base = byte(src, whole) == b'#' && byte(src, whole + 1).is_ascii_alphanumeric();
+    if base {
+        whole = run(src, whole + 1, based);
+    }
+    if byte(src, whole) != b'.' || !byte(src, whole + 1).is_ascii_digit() {
+        return whole;
+    }
+    let fraction = if base { run(src, whole + 1, based) } else { run(src, whole + 1, digit) };
+    let fraction = fraction + usize::from(base && byte(src, fraction) == b'#');
+    if !matches!(byte(src, fraction), b'e' | b'E') {
+        return fraction;
+    }
+    let power = fraction + 1 + usize::from(matches!(byte(src, fraction + 1), b'+' | b'-'));
+    if byte(src, power).is_ascii_digit() { run(src, power, digit) } else { fraction }
+}
+
+/// Where the character after a `$` ends: `$a`, `$\n`, `$\x{1F600}`, `$\^C`.
+fn character(src: &[u8], start: usize) -> usize {
+    let wide = |at: usize| (at + width(src, at)).min(src.len());
+    if byte(src, start) != b'\\' {
+        return wide(start);
+    }
+    match (byte(src, start + 1), byte(src, start + 2)) {
+        (b'x', b'{') => (run(src, start + 3, |byte| byte.is_ascii_hexdigit()) + 1).min(src.len()),
+        (b'x', _) => run(src, start + 2, |byte| byte.is_ascii_hexdigit()).min(start + 4),
+        (b'^', _) => (start + 3).min(src.len()),
+        (b'0'..=b'7', _) => run(src, start + 1, |byte| (b'0'..=b'7').contains(&byte)).min(start + 4),
+        _ => wide(start + 1),
+    }
+}
+
+/// How many bytes the character at `at` takes: one where it is no UTF-8.
+fn width(src: &[u8], at: usize) -> usize {
+    (1..=4).find(|len| src.get(at..at + len).is_some_and(|text| std::str::from_utf8(text).is_ok())).unwrap_or(1)
+}
