@@ -56,13 +56,15 @@ pub(super) fn is_reserved(word: &str) -> bool {
 const MAX_ARGUMENT_ATOMS: usize = 64;
 
 /// The atoms applied to the callee that ends at `at` in `code`: `f x (g 1) ~y`
-/// gives `x g 0 y`, a name as written and a constant as `0`. An application
+/// gives `x g 0 y`, a name as written and a constant as `0`, which a bracket
+/// that names nothing, `(fun () -> ())`, is as well. An application
 /// runs over line ends and stops at an operator, a separator, a reserved word
 /// or the bracket that holds it; inside a bracketed argument everything counts.
 pub(super) fn argument_atoms(code: &str, at: usize) -> Vec<&str> {
     let bytes = code.as_bytes();
     let mut atoms = Vec::new();
     let mut depth = 0usize;
+    let mut named = 0usize;
     let mut at = at;
     while at < bytes.len() && atoms.len() < MAX_ARGUMENT_ATOMS {
         let byte = bytes[at];
@@ -91,9 +93,19 @@ pub(super) fn argument_atoms(code: &str, at: usize) -> Vec<&str> {
             }
         } else {
             match byte {
-                b'(' | b'[' | b'{' => depth += 1,
+                b'(' | b'[' | b'{' => {
+                    if depth == 0 {
+                        named = atoms.len();
+                    }
+                    depth += 1;
+                }
                 b')' | b']' | b'}' if depth == 0 => break,
-                b')' | b']' | b'}' => depth -= 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 && atoms.len() == named {
+                        atoms.push("0");
+                    }
+                }
                 // `~f`, `~f:x`, `?x`, `!r` and `` `Tag `` are arguments too.
                 b'~' | b'?' | b'!' | b'`' => {}
                 b':' if atoms.last().is_some_and(|_| labels(bytes, at)) => {}
@@ -127,6 +139,39 @@ pub(super) fn is_callee(code: &str, at: usize) -> bool {
         Some(byte) if is_word(*byte) || *byte == b'\'' => is_reserved(word_before(code, end)),
         Some(_) => true,
     }
+}
+
+/// The last line, counted from 1, of the declaration that starts on line `at`
+/// of `lines`: the code indented below it. At the margin only an item keyword
+/// starts something new, for a match arm may stand there too.
+pub(super) fn declaration_end(lines: &[&str], at: usize) -> usize {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let margin = indent(lines[at - 1]);
+    let mut end = at;
+    for (index, line) in lines.iter().enumerate().skip(at) {
+        let code = line.trim();
+        if code.is_empty() {
+            continue;
+        }
+        let word = &code[..code.bytes().position(|byte| !is_word(byte)).unwrap_or(code.len())];
+        let ends = match indent(line).cmp(&margin) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal if margin == 0 => {
+                code.starts_with(";;")
+                    || matches!(
+                        word,
+                        "let" | "and" | "type" | "module" | "val" | "external" | "exception" | "open" | "include" | "class"
+                    )
+            }
+            std::cmp::Ordering::Equal => !word.is_empty() || code.starts_with(['(', '!', '[', '"']),
+        };
+        if ends {
+            break;
+        }
+        end = index + 1;
+    }
+    end
 }
 
 /// The word that ends at `end`, empty when none does.
@@ -230,7 +275,7 @@ fn character_end(bytes: &[u8], at: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{argument_atoms, code_text, is_callee};
+    use super::{argument_atoms, code_text, declaration_end, is_callee};
 
     #[test]
     fn comments_are_blank_and_positions_hold() {
@@ -270,6 +315,7 @@ mod tests {
     #[test]
     fn arguments_are_the_atoms_applied_to_the_callee() {
         assert_eq!(arguments("ref true"), ["true"]);
+        assert_eq!(arguments("ref (fun () -> ()) x"), ["0", "x"]);
         assert_eq!(arguments("f x (g 1 y) M.z ; h"), ["x", "g", "0", "y", "M.z"]);
         assert_eq!(arguments("f ~cmp ~key:k ?limit:3 !r `Tag -> e"), ["cmp", "key", "k", "limit", "0", "r", "Tag"]);
         assert_eq!(arguments("f \"   \" a' |> g"), ["0", "a'"]);
@@ -290,5 +336,13 @@ mod tests {
         assert!(callee("it x") && callee("then it x") && callee("(it x)") && callee("a + it x"));
         assert!(!callee("f it (g y)") && !callee("f (a) it (b)") && !callee("f ~key:it (b)") && !callee("f !it (b)"));
         assert!(!callee("[@@it \" \"]") && !callee("match%it e with"));
+    }
+
+    #[test]
+    fn a_declaration_ends_with_its_indentation() {
+        let nested = ["let f x =", "  let s = g x in", "  h s;", "", "  s", "let k = 1"];
+        assert_eq!((declaration_end(&nested, 1), declaration_end(&nested, 2), declaration_end(&nested, 6)), (5, 2, 6));
+        let arms = ["let f = function", "| A -> 1", "| B -> 2", "", "type t = A | B"];
+        assert_eq!(declaration_end(&arms, 1), 3);
     }
 }

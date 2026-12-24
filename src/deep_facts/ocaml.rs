@@ -3,7 +3,38 @@
 use super::*;
 
 mod code_text;
-use code_text::{argument_atoms, code_text, is_callee, is_reserved};
+use code_text::{argument_atoms, code_text, declaration_end, is_callee, is_reserved};
+
+/// What one line says, in the order it says it.
+#[derive(Clone)]
+enum Item {
+    Constant,
+    /// A name, already written as a value.
+    Name(String),
+    /// A call: its callee and line, then its receiver and arguments as values.
+    Call { path: String, line: u32, receiver: String, arguments: String },
+}
+
+/// The merged value of `items` for a symbol whose calls are numbered in `calls`.
+/// A call the symbol does not make keeps its arguments and names no callee.
+fn merged_value(items: &[Item], calls: &std::collections::HashMap<(String, u32), usize>) -> String {
+    let mut out = String::from(r#"["m",["#);
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        match item {
+            Item::Constant => out.push('0'),
+            Item::Name(name) => out.push_str(name),
+            Item::Call { path, line, receiver, arguments } => match calls.get(&(path.clone(), *line)) {
+                Some(id) => out.push_str(&format!(r#"["c",{id},{receiver},[{arguments}]]"#)),
+                None => out.push_str(&format!(r#"["m",[{arguments}]]"#)),
+            },
+        }
+    }
+    out.push_str("]]");
+    out
+}
 
 impl<'a> Walker<'a> {
     pub(crate) fn augment_ocaml(&mut self) {
@@ -62,7 +93,7 @@ impl<'a> Walker<'a> {
                             };
                             self.facts.symbols.push(Symbol {
                                 key, name: nm, owner: String::new(), kind,
-                                line: ln32, end_line: n_lines as u32, bases: Vec::new(), calls: Vec::new(),
+                                line: ln32, end_line: declaration_end(&lines, idx + 1) as u32, bases: Vec::new(), calls: Vec::new(),
                                 events: String::new(), ..Symbol::default()
                             });
                         }
@@ -91,10 +122,18 @@ impl<'a> Walker<'a> {
         sym_spans.sort_by_key(|&(st, _, _)| st);
         // Each line's owning spans, read once for every pass (see span_owners).
         let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
+        // The declaration at the margin each line belongs to, 0 for none: what
+        // a nested `let` does is done by the function around it as well.
+        let mut outermost = vec![0usize; n_lines + 1];
+        for &(start, end, symbol) in &sym_spans {
+            if lines.get(start as usize - 1).is_some_and(|line| !line.starts_with([' ', '\t'])) {
+                outermost[start as usize..=(end as usize).min(n_lines)].fill(symbol);
+            }
+        }
 
         let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
-        let mut per_line_tokens: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
+        let mut per_line_tokens: Vec<Vec<Item>> = vec![Vec::new(); n_lines + 1];
         let mut prev_last_id: Option<String> = None;
         let mut prev_arrow_id: Option<String> = None;
         // The byte that ends the binding head being read: in `let f x y =` and
@@ -115,12 +154,10 @@ impl<'a> Walker<'a> {
             }
             per_line_pdelta[ln] = pdelta;
 
-            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
+            let (inner_sym, orig_inner_sym, _) = owners[ln];
             let mut target_syms: Vec<usize> = vec![0];
-            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(last_si) = last_open {
-                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+            for symbol in [orig_inner_sym, outermost[ln], inner_sym] {
+                if !target_syms.contains(&symbol) { target_syms.push(symbol); }
             }
 
             let cb = code.as_bytes();
@@ -146,17 +183,17 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            let mut toks: Vec<String> = Vec::new();
+            let mut toks: Vec<Item> = Vec::new();
             let mut last_id_on_line: Option<String> = None;
             let mut j = 0usize;
             while j < cb.len() {
                 if cb[j].is_ascii_digit() {
                     while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_' || cb[j] == b'.') { j += 1; }
-                    toks.push("0".to_string());
+                    toks.push(Item::Constant);
                     continue;
                 }
                 if cb[j] == b'"' {
-                    toks.push("0".to_string());
+                    toks.push(Item::Constant);
                     j += 1;
                     continue;
                 }
@@ -180,7 +217,9 @@ impl<'a> Walker<'a> {
                     match raw_id {
                         "let" | "and" | "method" => head_end = Some(b'='),
                         "fun" => head_end = Some(b'>'),
-                        "in" => head_end = None,
+                        "in" | "val" | "type" | "external" | "exception" | "module" | "open" | "include" | "class" | "end" => {
+                            head_end = None;
+                        }
                         _ => {}
                     }
                     let next_word_end = code[kf..].bytes().position(|b| !is_id_cont(b)).map_or(code.len(), |length| kf + length);
@@ -222,19 +261,19 @@ impl<'a> Walker<'a> {
                                 }
                             }
                         }
-                        toks.push(format!(r#"["c",0,{recv},[{args}]]"#));
+                        toks.push(Item::Call { path: raw_id.to_string(), line: ln32, receiver: recv, arguments: args });
                     }
                     let mut n_out = r#"["n","#.to_string();
                     push_string(&mut n_out, raw_id);
                     n_out.push(']');
-                    toks.push(n_out);
+                    toks.push(Item::Name(n_out));
                     if raw_id.contains('.') {
                         for seg in raw_id.split('.') {
                             if !seg.is_empty() && is_id_start(seg.as_bytes()[0]) {
                                 let mut ns = r#"["n","#.to_string();
                                 push_string(&mut ns, seg);
                                 ns.push(']');
-                                toks.push(ns);
+                                toks.push(Item::Name(ns));
                             }
                         }
                     }
@@ -260,20 +299,12 @@ impl<'a> Walker<'a> {
         }
 
         // 3. OCaml a/r/x event pass
-        let is_safe_callee = |path: &str| -> bool {
-            !path.is_empty() && !matches!(path, "if" | "else" | "match" | "for" | "while" | "try")
-        };
-        let safe_call_idx: Vec<usize> = self
+        // Each symbol's calls by callee and line, for the values that hold them.
+        let call_index: Vec<std::collections::HashMap<(String, u32), usize>> = self
             .facts
             .symbols
             .iter()
-            .map(|sym| {
-                sym.calls
-                    .iter()
-                    .position(|c| is_safe_callee(&c.path) && c.line != sym.line && c.path != sym.name)
-                    .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path)))
-                    .unwrap_or(0)
-            })
+            .map(|sym| sym.calls.iter().enumerate().map(|(id, call)| ((call.path.clone(), call.line), id)).collect())
             .collect();
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
         // Inside an `external`, whose `=` names a primitive and binds no value.
@@ -283,45 +314,54 @@ impl<'a> Walker<'a> {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
+            let (inner_sym, orig_inner_sym, _) = owners[ln];
             let mut target_syms: Vec<usize> = vec![0];
-            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(last_si) = last_open {
-                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+            for symbol in [orig_inner_sym, outermost[ln], inner_sym] {
+                if !target_syms.contains(&symbol) { target_syms.push(symbol); }
             }
 
-            let mut vals: Vec<String> = vec!["0".to_string()];
+            let mut vals: Vec<Item> = vec![Item::Constant];
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut zc = 1usize;
             let mut cc = 0usize;
+            let mut add = |items: &[Item]| {
+                for item in items {
+                    let kept = match item {
+                        Item::Constant => { zc += 1; zc <= 256 }
+                        Item::Call { .. } => { cc += 1; cc <= 128 }
+                        Item::Name(name) => seen.insert(name.clone()),
+                    };
+                    if kept { vals.push(item.clone()); }
+                }
+            };
             let mut pdepth = per_line_pdelta[ln];
-            for t in &per_line_tokens[ln] {
-                if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
-                else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
-                else if seen.insert(t.clone()) { vals.push(t.clone()); }
-            }
+            add(&per_line_tokens[ln]);
             let mut cur = ln + 1;
-            let max_cur = (ln + if pdepth > 0 { 40 } else { 15 }).min(n_lines);
-            // Two lines of code beyond this one, whatever comments stand between.
+            let max_cur = (ln + 40).min(n_lines);
+            // What this line opens and all that is indented below it, and at
+            // least two lines of code, whatever comments stand between.
+            let indent = |ln: usize| lines[ln - 1].len() - lines[ln - 1].trim_start().len();
             let mut code_lines = 0;
             while cur <= max_cur {
-                if pdepth <= 0 && code_lines == 2 { break; }
+                let beyond = !per_line_code[cur].is_empty() && indent(cur) <= indent(ln);
+                if pdepth <= 0 && code_lines >= 2 && beyond { break; }
                 code_lines += usize::from(!per_line_code[cur].is_empty());
-                for t in &per_line_tokens[cur] {
-                    if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
-                    else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
-                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
-                }
+                add(&per_line_tokens[cur]);
                 pdepth += per_line_pdelta[cur];
                 cur += 1;
             }
-            let mut val_json = String::from(r#"["m",["#);
-            for (ti, tok) in vals.iter().enumerate() {
-                if ti > 0 { val_json.push(','); }
-                val_json.push_str(tok);
-            }
-            val_json.push_str("]]");
+            let values: Vec<(usize, String)> =
+                target_syms.iter().map(|&symbol| (symbol, merged_value(&vals, &call_index[symbol]))).collect();
+            let mut assign = |targets: &[&str]| {
+                let mut names = String::new();
+                for (index, target) in targets.iter().enumerate() {
+                    if index > 0 { names.push(','); }
+                    push_string(&mut names, target);
+                }
+                for (symbol, value) in &values {
+                    extra_events[*symbol].push(format!(r#"["a",{ln32},[{names}],{value},0]"#));
+                }
+            };
 
             let mut emitted_a: std::collections::HashSet<String> = std::collections::HashSet::new();
             let cb = code.as_bytes();
@@ -334,15 +374,7 @@ impl<'a> Walker<'a> {
                 let start = lhs.bytes().rposition(|b| !is_id_cont(b) && b != b'.').map_or(0, |at| at + 1);
                 let target = &lhs[start..];
                 if target.is_empty() || !is_id_start(target.as_bytes()[0]) || !emitted_a.insert(target.to_string()) { continue; }
-                let mut ev = format!(r#"["a",{ln32},["#);
-                push_string(&mut ev, target);
-                ev.push_str("],");
-                ev.push_str(&val_json);
-                ev.push_str(",0]");
-                for &tsi in &target_syms {
-                    let call = format!(r#"["c",{},"#, safe_call_idx[tsi]);
-                    extra_events[tsi].push(ev.replace(r#"["c",0,"#, &call));
-                }
+                assign(&[target]);
             }
             while let Some(rel_ep) = code[scan_from..].find('=') {
                 let ep = scan_from + rel_ep;
@@ -384,55 +416,19 @@ impl<'a> Walker<'a> {
                     if tparts.len() >= 2 && tparts.len() <= 8 {
                         let key = tparts.join(",");
                         if emitted_a.insert(key) {
-                            let mut ev = format!(r#"["a",{ln32},["#);
-                            for (ti, tp) in tparts.iter().enumerate() {
-                                if ti > 0 { ev.push(','); }
-                                push_string(&mut ev, tp);
-                            }
-                            ev.push_str("],");
-                            ev.push_str(&val_json);
-                            ev.push_str(",0]");
-                            for &tsi in &target_syms {
-                                let sidx = safe_call_idx[tsi];
-                                if sidx == 0 {
-                                    extra_events[tsi].push(ev.clone());
-                                } else {
-                                    extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
-                                }
-                            }
+                            assign(&tparts.iter().map(String::as_str).collect::<Vec<_>>());
                         }
                     }
                 }
                 for cand in cands {
                     if emitted_a.insert(cand.clone()) {
-                        let mut ev = format!(r#"["a",{ln32},["#);
-                        push_string(&mut ev, &cand);
-                        ev.push_str("],");
-                        ev.push_str(&val_json);
-                        ev.push_str(",0]");
-                        for &tsi in &target_syms {
-                            let sidx = safe_call_idx[tsi];
-                            if sidx == 0 {
-                                extra_events[tsi].push(ev.clone());
-                            } else {
-                                extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
-                            }
-                        }
+                        assign(&[cand.as_str()]);
                     }
                 }
             }
-            let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
-            let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
-            for &tsi in &target_syms {
-                let sidx = safe_call_idx[tsi];
-                if sidx == 0 {
-                    extra_events[tsi].push(ev_r.clone());
-                    extra_events[tsi].push(ev_x.clone());
-                } else {
-                    let rep = format!(r#"["c",{sidx},"#);
-                    extra_events[tsi].push(ev_r.replace(r#"["c",0,"#, &rep));
-                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &rep));
-                }
+            for (symbol, value) in &values {
+                extra_events[*symbol].push(format!(r#"["r",{ln32},{value}]"#));
+                extra_events[*symbol].push(format!(r#"["x",{ln32},{value},0]"#));
             }
         }
 
@@ -544,23 +540,6 @@ impl<'a> Walker<'a> {
 
         for idx in 0..n_lines {
             let tr = lines[idx].trim();
-            if let Some((lhs, _)) = tr.split_once(">>=") {
-                let ident = lhs.trim();
-                if !ident.is_empty()
-                    && ident.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-                    && ident.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
-                {
-                    let ln32 = (idx + 1) as u32;
-                    let val = collect_oc_val(&lines, idx, idx + 4, false);
-                    let mut ks = String::new();
-                    push_string(&mut ks, ident);
-                    extra_top.push(format!(r#"["a",{ln32},[{ks}],{val},0]"#));
-                }
-            }
-        }
-
-        for idx in 0..n_lines {
-            let tr = lines[idx].trim();
             if (tr.starts_with("method ") || tr.starts_with("val ")) && tr.contains(':') {
                 let mut end_idx = idx + 1;
                 while end_idx < n_lines && end_idx < idx + 14 {
@@ -623,13 +602,16 @@ impl<'a> Walker<'a> {
             }
         }
 
-        for &raw in &lines {
+        for (idx, &raw) in lines.iter().enumerate() {
             let tr = raw.trim();
             let rest_opt = tr.strip_prefix("module ").or_else(|| tr.strip_prefix("let module "));
             if let Some(rest) = rest_opt {
                 if let Some((lhs, rhs)) = rest.split_once('=') {
                     let name = lhs.trim();
-                    let rtr = rhs.trim();
+                    // `module Vars =` may leave its functor to the next line.
+                    let rtr = Some(rhs.trim())
+                        .filter(|rhs| !rhs.is_empty())
+                        .unwrap_or_else(|| lines[idx + 1..].iter().map(|line| line.trim()).find(|line| !line.is_empty()).unwrap_or(""));
                     if !name.is_empty()
                         && name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
                         && rtr.contains('(')
@@ -641,44 +623,6 @@ impl<'a> Walker<'a> {
                                 && ty.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
                             {
                                 self.facts.vars.push((name.to_string(), ty.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for idx in 0..n_lines {
-            let tr = lines[idx].trim();
-            if tr.starts_with("external ") && tr.contains(':') {
-                let mut buf = String::new();
-                let mut eq_line = (idx + 1) as u32;
-                for (off, &l) in lines[idx..n_lines.min(idx + 4)].iter().enumerate() {
-                    buf.push(' ');
-                    buf.push_str(l.trim());
-                    if l.contains('=') {
-                        eq_line = (idx + off + 1) as u32;
-                        break;
-                    }
-                }
-                if let Some((_, after_c)) = buf.split_once(':') {
-                    if let Some((sig_part, _)) = after_c.split_once('=') {
-                        let mut segs: Vec<String> = Vec::new();
-                        for part in sig_part.split("->") {
-                            let p = part.trim().trim_start_matches('\'').trim();
-                            let tok: String = p.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
-                            if !tok.is_empty() { segs.push(tok); }
-                        }
-                        if segs.len() >= 2 {
-                            let full_dot = segs.join(".");
-                            let mut t1 = String::new();
-                            push_string(&mut t1, &full_dot);
-                            extra_top.push(format!(r#"["a",{eq_line},[{t1}],0,0]"#));
-                            if segs.len() >= 3 {
-                                let tail2 = format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]);
-                                let mut t2 = String::new();
-                                push_string(&mut t2, &tail2);
-                                extra_top.push(format!(r#"["a",{eq_line},[{t2}],0,0]"#));
                             }
                         }
                     }
