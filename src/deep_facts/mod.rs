@@ -42,6 +42,7 @@ mod cobol;
 mod cpp;
 mod crystal;
 mod csharp;
+#[path = "d_walk.rs"]
 mod d;
 mod dart;
 mod elixir;
@@ -884,6 +885,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_nim();
     } else if lang == Lang::Erlang {
         walker.run_erlang();
+    } else if lang == Lang::D {
+        walker.run_d();
     } else {
         walker.run();
     }
@@ -1044,10 +1047,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Ocaml {
         walker.augment_ocaml();
         walker.augment_ocaml_r49();
-    }
-    if lang == Lang::D {
-        walker.augment_d();
-        walker.augment_d_r49();
     }
     if lang == Lang::Elm {
         walker.augment_elm();
