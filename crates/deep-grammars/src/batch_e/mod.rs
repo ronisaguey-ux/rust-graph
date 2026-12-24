@@ -10,7 +10,6 @@
 pub mod crystal;
 pub mod crystal_scan;
 pub mod crystal_tokens;
-#[path = "d_syntax.rs"]
 pub mod d;
 pub mod d_scan;
 pub mod d_tokens;
