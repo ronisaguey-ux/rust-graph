@@ -4809,14 +4809,14 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
     if value_form(&lexer.value) == "c" && matches!(value_form(&deep.value), "m" | "t") {
         let mut scoped = Vec::new();
         call_atoms(&deep.value, &mut scoped);
-        // Haskell and Tcl file no call shapes: their deep readers write an
-        // expression as a merge of its names, the calls inside it being
-        // placeholders (`c(0;[0])`) with no receiver or argument. Scoping a
-        // lexer call to those placeholders asks for names inside a call the
-        // reader never claimed to file, and loses every name the merge
-        // plainly carries - the dominant Haskell/Tcl audit clause. Only
-        // where the scoped pool names something does scoping add evidence.
-        let nameless_scope = matches!(tag, "HS" | "TCL")
+        // Tcl files no call shapes: its deep reader writes an expression as a
+        // merge of its names, the calls inside it being placeholders
+        // (`c(0;[0])`) with no receiver or argument. Scoping a lexer call to
+        // those placeholders asks for names inside a call the reader never
+        // claimed to file, and loses every name the merge plainly carries -
+        // the dominant Tcl audit clause. Only where the scoped pool names
+        // something does scoping add evidence.
+        let nameless_scope = tag == "TCL"
             && scoped.iter().all(|atom| !atom.starts_with("n:") && !atom.starts_with("k:"));
         if !scoped.is_empty() && !nameless_scope {
             // PowerShell right-nests a command and its arguments
