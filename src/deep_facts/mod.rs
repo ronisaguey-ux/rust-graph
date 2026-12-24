@@ -41,7 +41,7 @@ mod clojure;
 mod cobol;
 mod cpp;
 mod crystal;
-mod csharp;
+mod csharp_walk;
 mod d;
 mod dart;
 mod elixir;
@@ -871,10 +871,6 @@ pub fn lang_for_forced(tag: &str) -> Option<Lang> {
 
 /// Read a file's facts off its CST.
 pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
-    // The C# 12 primary-constructor re-parse lives with the C# reader.
-    if let Some(facts) = Walker::csharp_primary_constructor_retry(root, tree, lang) {
-        return facts;
-    }
     let mut walker = Walker::new(root, tree, lang);
     if lang == Lang::Fortran {
         walker.run_fortran();
@@ -948,9 +944,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_java_r40();
         if lang == Lang::Java { walker.augment_java_r46(); }
     }
-    if lang == Lang::CSharp {
-        walker.augment_csharp_r41();
-    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
             walker.augment_solidity_r52();
@@ -1001,9 +994,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_shell();
         walker.augment_shell_r50();
     }
-    if lang == Lang::CSharp {
-        walker.augment_csharp();
-    }
     if lang == Lang::FSharp {
         walker.augment_fsharp();
         walker.augment_fsharp_r47();
@@ -1028,10 +1018,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_pascal_r49b();
         walker.augment_pascal_lane3_control();
         walker.augment_pascal_lane3_control_v2();
-    }
-    if lang == Lang::CSharp {
-        walker.augment_csharp_r30();
-        walker.augment_csharp_r2();
     }
     if lang == Lang::Clojure {
         walker.augment_clojure();
@@ -3749,6 +3735,9 @@ impl<'a> Walker<'a> {
         if self.is_c() && self.enter_c(id) {
             return;
         }
+        if self.language.name == "csharp" && self.csharp_enter(id) {
+            return;
+        }
         // `public abstract T Create(Type objectType);` in an interface or an
         // abstract class has no body: the grammar calls it a declaration and
         // the lexer reads a call, so every abstract member of the corpus lost
@@ -3795,12 +3784,6 @@ impl<'a> Walker<'a> {
                     if matches!(self.kind(*child), "parameter_list" | "formal_parameters") {
                         break;
                     }
-                    if self.language.name == "csharp"
-                        && matches!(self.kind(*child), "attributes" | "attribute_section" | "attribute_list")
-                    {
-                        self.csharp_attributes(*child, &mut attributed, &mut parts);
-                        continue;
-                    }
                     for word in self.c_words_of(*child) {
                         let mut form = String::from("[\"n\",");
                         push_string(&mut form, &word);
@@ -3821,12 +3804,6 @@ impl<'a> Walker<'a> {
                         let mut p_parts: Vec<String> = Vec::new();
                         let mut p_attr = false;
                         for p_child in self.children(parameter) {
-                            if self.language.name == "csharp"
-                                && matches!(self.kind(p_child), "attributes" | "attribute_section" | "attribute_list")
-                            {
-                                self.csharp_attributes(p_child, &mut p_attr, &mut p_parts);
-                                continue;
-                            }
                             for word in self.c_words_of(p_child) {
                                 let word = if word == "this" { "self" } else { word.as_str() };
                                 let mut form = String::from("[\"n\",");
@@ -3909,7 +3886,7 @@ impl<'a> Walker<'a> {
             } else {
                 self.open_definition(id, def);
                 if self.language.name == "csharp" && !def.container {
-                    self.cs_arrow_body(id, self.line(id));
+                    self.csharp_arrow_body(id);
                 }
                 return;
             }
@@ -4023,7 +4000,7 @@ impl<'a> Walker<'a> {
                                 "0".to_string()
                             };
                             let line = self.line(id);
-                            self.lexer_event(b'a', line, &[name], &form, false);
+                            self.lexer_event(b'a', line, &[name], "0", false);
                         }
                         _ => {
                             self.decl_statement(id);
@@ -4032,80 +4009,6 @@ impl<'a> Walker<'a> {
                     }
                 }
                 self.cs_declared_vars(id);
-                if self.language.name == "csharp" {
-                    self.cs_lambda_symbol(id);
-                }
-            }
-            // `uint A(int hc) => hc.ToHashCode();`: an expression-bodied member
-            // writes its body after the arrow, and the one-pass reader drops
-            // the member header before `=>` and records only that body.
-            "expression_bodied_member" if self.language.name == "csharp" => self.cs_expression_bodied_member(id),
-            // `var o = JObject.Parse(text);` and `int depth = 0;` and `using var x = ...;`:
-            // C# local and using declarations are assignment statements to the
-            // lexer. `cs_field_assignment` handles direct calls/creations; any
-            // other initialised declaration (literals, names, member reads,
-            // expressions) still writes an `a` event, matching `field_declaration`.
-            "local_variable_declaration" | "using_declaration"
-                if self.kinds.calls.contains(&"object_creation_expression") =>
-            {
-                if !self.cs_field_assignment(id) {
-                    let children = self.children(id);
-                    let assigned = children.iter().position(|&child| self.kind(child) == "=");
-                    let target = assigned.and_then(|at| self.cs_decl_target(&children[..at]));
-                    match (assigned, target) {
-                        (Some(at), Some(name)) => {
-                            let child = children[at + 1..]
-                                .iter()
-                                .copied()
-                                .find(|&c| !self.is_layout(c) && self.kind(c) != "ref");
-                            let kind = child.map(|node| self.kind(node)).unwrap_or("");
-                            let first_form = match kind {
-                                "true" | "false" | "null" => format!("[\"n\",\"{kind}\"]"),
-                                "" => "0".to_string(),
-                                _ => child
-                                    .map(|node| self.form(node))
-                                    .filter(|form| !form.is_empty() && form != "0")
-                                    .unwrap_or_else(|| "0".to_string()),
-                            };
-                            let mut multi = vec![first_form];
-                            for (idx, &c) in children.iter().enumerate() {
-                                if idx > at && self.kind(c) == "=" {
-                                    if let Some(&rhs) = children[idx + 1..]
-                                        .iter()
-                                        .find(|&&n| !self.is_layout(n) && self.kind(n) != "ref")
-                                    {
-                                        let rhs_form = self.form(rhs);
-                                        if let Some(t_name) = children[..idx].iter().rev().find_map(|&n| self.leaf_name(n)) {
-                                            let mut tf = String::from("[\"n\",");
-                                            push_string(&mut tf, &t_name);
-                                            tf.push(']');
-                                            if rhs_form == "0" || rhs_form.is_empty() {
-                                                multi.push(tf);
-                                            } else {
-                                                multi.push(format!("[\"m\",[{tf},{rhs_form}]]"));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            let form = if multi.len() == 1 {
-                                multi.remove(0)
-                            } else {
-                                format!("[\"t\",[{}]]", multi.join(","))
-                            };
-                            let line = self.line(id);
-                            self.lexer_event(b'a', line, &[name], &form, false);
-                        }
-                        _ => {
-                            self.decl_statement(id);
-                            self.field_initializer_calls(id);
-                        }
-                    }
-                }
-                self.cs_declared_vars(id);
-                if kind == "local_variable_declaration" {
-                    self.cs_lambda_symbol(id);
-                }
             }
             // `size_t n = strlen(s);`: a declaration with an initializer is one
             // statement to the lexer, and the call in it is a fact. C, C++ and
@@ -4598,44 +4501,18 @@ impl<'a> Walker<'a> {
                         } else {
                             let mut parts = vec![first_value];
                             for member in rest {
-                                let attr_forms: Vec<String> = if self.language.name == "csharp" {
-                                    let mut forms = Vec::new();
-                                    let mut attributed = false;
-                                    self.csharp_attributes(*member, &mut attributed, &mut forms);
-                                    forms
-                                } else {
-                                    Vec::new()
-                                };
-                                let member_name = if self.language.name == "csharp" {
-                                    self.children(*member)
-                                        .into_iter()
-                                        .find(|&c| self.kind(c) == "identifier")
-                                        .map(|c| self.text_string(c))
-                                        .or_else(|| self.first_identifier(*member))
-                                } else {
-                                    self.first_identifier(*member)
-                                };
-                                match (member_name, self.enum_member_value(*member)) {
+                                match (self.first_identifier(*member), self.enum_member_value(*member)) {
                                     (Some(member_name), value) if value == "0" => {
                                         let mut form = String::from("[\"n\",");
                                         push_string(&mut form, &member_name);
                                         form.push(']');
-                                        if attr_forms.is_empty() {
-                                            parts.push(form);
-                                        } else {
-                                            let mut items = attr_forms;
-                                            items.push(form);
-                                            parts.push(format!("[\"m\",[{}]]", items.join(",")));
-                                        }
+                                        parts.push(form);
                                     }
                                     (Some(member_name), value) => {
                                         let mut key = String::from("[\"n\",");
                                         push_string(&mut key, &member_name);
                                         key.push(']');
-                                        let mut items = attr_forms;
-                                        items.push(key);
-                                        items.push(value);
-                                        parts.push(format!("[\"m\",[{}]]", items.join(",")));
+                                        parts.push(format!("[\"m\",[{key},{value}]]"));
                                     }
                                     _ => {}
                                 }
@@ -4687,75 +4564,6 @@ impl<'a> Walker<'a> {
                     self.form(call);
                 }
             }
-            // `Assert.Throws(null, () => G(1))` and `Export(def, () => part.Get())`:
-            // a lambda passed as an argument is the whole content of that
-            // argument, and the expression reader gives a lambda no form, so
-            // every call written inside one stayed in the tree and out of the
-            // call table. They are calls all the same — the cast arm below has
-            // the same shape of gap — so they are read here, and only the call
-            // table is written: a lambda has no value of its own to compare.
-            "lambda_expression" if self.language.name == "csharp" => self.cs_lambda_expression(id),
-            // `new CVariation(t) { Attribute = new Variation("x") { Pri = 0 } }`:
-            // a creation inside an object initialiser is a call of its own, and
-            // the initialiser was read for its assignments alone, so every nested
-            // creation stayed in the tree and out of the call table.
-            // `yield return v;` hands `v` out of the body exactly as `return v;`
-            // does, so it is read by the return handler. It used to fall into the
-            // arm below, which forms only lambdas, so the yielded expression and
-            // every call in it (and every `new T[]` event) vanished from the
-            // CST: an iterator accessor such as `get { yield return f(); }` lost
-            // its whole body.
-            "yield_statement" if self.language.name == "csharp" => self.cs_yield_statement(id),
-            "object_initializer" | "array_initializer" | "anonymous_body"
-            | "using_statement"
-            | "fixed_statement"
-                if self.language.name == "csharp" =>
-            {
-                if matches!(kind, "object_initializer" | "array_initializer" | "anonymous_body") {
-                    self.cs_initializer_vars(id);
-                }
-                if kind == "object_initializer" {
-                    self.cs_initializer_first_member(id);
-                }
-                // `using (a.B()) stmt`: the C# grammar expects a declaration
-                // inside `using (...)`, so an expression resource puts `(` into
-                // an `ERROR` node and leaves `a.B` outside it as a type/name.
-                // Recover calls from the flattened header tokens when errored.
-                if kind == "using_statement" && self.cs_has_error(id) {
-                    let mut leaves = Vec::new();
-                    for child in self.children(id) {
-                        if self.kind(child) != "using" {
-                            self.cs_collect_leaves(child, &mut leaves);
-                        }
-                    }
-                    if let Some(open) = leaves.iter().position(|&n| self.kind(n) == "(") {
-                        let mut depth = 0i32;
-                        let mut close = leaves.len();
-                        for (i, &n) in leaves[open..].iter().enumerate() {
-                            match self.kind(n) {
-                                "(" => depth += 1,
-                                ")" => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        close = open + i;
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if close > open + 1 {
-                            self.cs_recovered_calls_tokens(&leaves[open + 1..close]);
-                        }
-                    }
-                }
-                let mut calls = Vec::new();
-                self.lambda_calls(id, &mut calls);
-                for call in calls {
-                    self.form(call);
-                }
-            }
-            "ERROR" if self.language.name == "csharp" => self.cs_error(id),
             "expression_statement" if self.facts.tag == "LUA" => {
                 let children = self.children(id);
                 if let Some(atail) = children.iter().copied().find(|&c| self.kind(c) == "assignment_tail") {
@@ -8108,16 +7916,9 @@ impl<'a> Walker<'a> {
             // and nothing formed it, so every call written there was missing
             // from the call table. A nested lambda is visited on its own.
             "lambda_expression" if self.language.name == "scala" => self.scala_lambda_expression(id),
-            // `Assert.Throws<X>(() => new Foo());`: a lambda's expression body
-            // holds a call, and no arm read the node, so every call written in
-            // a lambda passed as an argument was missing from the CST's record
-            // (C# corpus: the largest remaining call cluster, 44 files). A
-            // block body is walked by the generic walk and needs nothing here.
-            "lambda_expression" if self.facts.tag == "CS" => {
-                if let Some(body) = self.cs_expression_body(id) {
-                    self.form(body);
-                }
-            }
+            // `int Total(int seed) => Sum(seed);`, `~Pool() => Dispose(false);`:
+            // neither opens a symbol, and the body after the arrow is a
+            // statement of what holds it.
             // Scala's `def f(): T = expr` writes the body as a `def_body` whose
             // child is the expression itself. Nothing read that node, so a call
             // in an expression-bodied def never reached the record.
@@ -8665,9 +8466,6 @@ impl<'a> Walker<'a> {
                 self.condition_before(id);
                 self.event("[\"b\"]");
             }
-            // `lock (obj) stmt`: evaluates the lock expression and opens a
-            // block, like `while`, rather than walking the body via `lambda_calls`.
-            "lock_statement" if self.language.name == "csharp" => self.cs_lock_statement(id),
             "try_statement" | "match_statement" | "do_statement" => self.event("[\"b\"]"),
             // `switch (x)` carries a condition the one-pass reader writes as an
             // expression on the header line; the clause events below are the
@@ -9252,6 +9050,9 @@ impl<'a> Walker<'a> {
         if self.is_kotlin() {
             return self.kotlin_path(id);
         }
+        if self.language.name == "csharp" {
+            return self.csharp_path(id);
+        }
         None
     }
 
@@ -9559,7 +9360,9 @@ impl<'a> Walker<'a> {
             // C# and the brace languages beside it: `public enum ExclusionFilters`
             // is a statement to the lexer, and the tree wrote only the symbol, so
             // the header event had no counterpart on nearly every file.
-            if matches!(self.language.name, "csharp" | "kotlin" | "scala" | "swift" | "objc") {
+            if self.language.name == "csharp" {
+                self.csharp_header_event(id);
+            } else if matches!(self.language.name, "kotlin" | "scala" | "swift" | "objc") {
                 self.java_header_event(id);
             }
             return;
@@ -9675,6 +9478,9 @@ impl<'a> Walker<'a> {
 
     /// The name a definition node carries, if any.
     pub(crate) fn def_name(&self, id: u32, def: &Def) -> Option<String> {
+        if self.language.name == "csharp" {
+            return self.csharp_def_name(id);
+        }
         // Rust: a function named with a weak keyword (`fn union`,
         // `fn default`) has no identifier node — the grammar reads the word as
         // the keyword it is elsewhere — and the generic lookup then fell
@@ -10184,6 +9990,9 @@ impl<'a> Walker<'a> {
     /// The parameter's own name: the first identifier of a `name type` list
     /// (Go) and the last of a `type name` one (Java, `List<Item> items`).
     pub(crate) fn parameter_name(&self, id: u32, type_first: bool) -> Option<String> {
+        if self.language.name == "csharp" {
+            return self.csharp_parameter_name(id);
+        }
         if !type_first {
             return self.first_identifier(id);
         }
