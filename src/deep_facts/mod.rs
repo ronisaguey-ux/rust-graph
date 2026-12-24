@@ -65,7 +65,6 @@ mod php;
 mod powershell;
 mod python;
 mod r;
-mod ruby;
 mod scala;
 mod shell;
 mod solidity;
@@ -473,14 +472,6 @@ const SOL_DEFS: &[Def] = &[
 const SOL_CALLS: &[&str] = &["call", "payable_call", "error_call"];
 const SOL_IMPORTS: &[&str] = &["import_directive"];
 
-const RB_DEFS: &[Def] = &[
-    Def { kind: "class_definition", name: &["constant", "scope"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "module_definition", name: &["constant", "scope"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "method_definition", name: &["method_name", "identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const RB_CALLS: &[&str] = &["call", "command_call", "bare_call", "super_call", "defined_expression"];
-const RB_IMPORTS: &[&str] = &["require_statement"];
-
 const PHP_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "interface_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -619,7 +610,7 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: SOL_DEFS, calls: SOL_CALLS, imports: SOL_IMPORTS, soft: &[], family: Family::Plain }
         }
         Lang::Ruby => {
-            Kinds { definitions: RB_DEFS, calls: RB_CALLS, imports: RB_IMPORTS, soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Php => {
             Kinds { definitions: PHP_DEFS, calls: PHP_CALLS, imports: PHP_IMPORTS, soft: &[], family: Family::Plain }
@@ -911,15 +902,10 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_r();
     } else if lang == Lang::Julia {
         walker.run_julia();
-    } else if lang == Lang::Crystal {
+    } else if matches!(lang, Lang::Crystal | Lang::Ruby) {
         walker.run_crystal();
     } else {
         walker.run();
-    }
-    if lang == Lang::Ruby {
-        walker.augment_ruby();
-        walker.augment_ruby_r46();
-        walker.augment_ruby_r2();
     }
     if lang == Lang::Tcl {
         walker.augment_tcl();
@@ -962,9 +948,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Php {
         walker.augment_php_r38();
-    }
-    if lang == Lang::Ruby {
-        walker.augment_ruby_r38();
     }
     if lang == Lang::Dart {
         walker.augment_dart_r38();
@@ -1432,14 +1415,6 @@ impl<'a> Walker<'a> {
     pub(crate) fn is_layout(&self, id: u32) -> bool {
         let node = self.node(id);
         if node.first_child != NONE {
-            return false;
-        }
-        if self.facts.tag == "RB"
-            && matches!(
-                self.kind(id),
-                "instance_variable" | "class_variable" | "global_variable" | "simple_symbol" | "symbol" | "true" | "false" | "nil"
-            )
-        {
             return false;
         }
         if self.facts.tag == "PHP" && self.kind(id) == "variable_name" {
@@ -3704,9 +3679,6 @@ impl<'a> Walker<'a> {
         if matches!(self.facts.tag.as_str(), "JS" | "TS") {
             self.js_string_refs(id);
         }
-        if self.facts.tag == "RB" {
-            self.ruby_string_refs(id);
-        }
         if self.facts.tag == "GO" {
             self.go_string_refs(id);
         }
@@ -4922,7 +4894,7 @@ impl<'a> Walker<'a> {
                 self.expression_statement(id);
             }
             "expression_statement" => self.expression_statement(id),
-            "command_call" if matches!(self.facts.tag.as_str(), "RB" | "NIM") => {
+            "command_call" if self.facts.tag == "NIM" => {
                 let val = self.form(id);
                 if !val.is_empty() && val != "0" {
                     self.lexer_event(b'x', self.line(id), &[], &val, false);
@@ -5000,65 +4972,6 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            "if_statement" | "unless_statement" | "elsif_clause" | "case_statement" | "when_clause" | "while_statement" | "until_statement"
-                if self.facts.tag == "RB" =>
-            {
-                let line = self.line(id);
-                let mut parts = Vec::new();
-                for ch in self.children(id) {
-                    let ck = self.kind(ch);
-                    if matches!(ck, "body" | "else_clause" | "elsif_clause" | "when_clause" | "then_token" | "end") {
-                        break;
-                    }
-                    if matches!(ck, "if" | "unless" | "elsif" | "case" | "when" | "while" | "until") {
-                        continue;
-                    }
-                    if self.is_layout(ch) {
-                        continue;
-                    }
-                    let f = self.form(ch);
-                    if !f.is_empty() && f != "0" {
-                        parts.push(f);
-                    }
-                }
-                if parts.len() == 1 {
-                    self.lexer_event(b'x', line, &[], &parts[0], false);
-                } else if parts.len() > 1 {
-                    self.lexer_event(b'x', line, &[], &format!("[\"m\",[{}]]", parts.join(",")), false);
-                }
-            }
-            "multiple_assignment" if self.facts.tag == "RB" => {
-                let children = self.children(id);
-                let line = self.line(id);
-                if let Some(eq) = children.iter().position(|&c| self.kind(c) == "=") {
-                    let mut targets = Vec::new();
-                    for &c in &children[..eq] {
-                        if self.is_layout(c) || self.kind(c) == "," {
-                            continue;
-                        }
-                        let p = self.path_of(c);
-                        if !p.is_empty() {
-                            targets.push(p);
-                        }
-                    }
-                    let mut vals = Vec::new();
-                    for &c in &children[eq + 1..] {
-                        if self.is_layout(c) || self.kind(c) == "," {
-                            continue;
-                        }
-                        let f = self.form(c);
-                        vals.push(if f.is_empty() { "0".to_string() } else { f });
-                    }
-                    if !targets.is_empty() && !vals.is_empty() {
-                        let val = if vals.len() == 1 {
-                            vals.remove(0)
-                        } else {
-                            format!("[\"t\",[{}]]", vals.join(","))
-                        };
-                        self.lexer_event(b'a', line, &targets, &val, false);
-                    }
-                }
-            }
             "import_statement" | "include_statement" | "from_statement" if self.facts.tag == "NIM" => {
                 self.nim_import(id);
             }
@@ -5104,27 +5017,6 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
-            }
-            "include_statement" if self.facts.tag == "RB" => {
-                let line = self.line(id);
-                let children = self.children(id);
-                let kw = children
-                    .first()
-                    .map(|&c| self.text_string(c))
-                    .filter(|k| matches!(k.as_str(), "include" | "extend" | "prepend"))
-                    .unwrap_or_else(|| "include".to_string());
-                let idx = self.push_call(kw, line);
-                let mut args = Vec::new();
-                for &c in children.iter().skip(1) {
-                    if !self.is_layout(c) {
-                        let v = self.form(c);
-                        if !v.is_empty() {
-                            args.push(v);
-                        }
-                    }
-                }
-                let val = format!("[\"c\",{idx},0,[{}]]", args.join(","));
-                self.lexer_event(b'x', line, &[], &val, false);
             }
             // `for my $x (@list)` reads like `foreach` in the one-pass reader;
             // `for (;;)` is classic_for and keeps its own arm.
@@ -8313,7 +8205,7 @@ impl<'a> Walker<'a> {
                     let _ = self.form(id);
                 }
             }
-            _ if matches!(self.facts.tag.as_str(), "R" | "SOL" | "DART" | "RB" | "PHP" | "LUA" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "SOL" | "DART" | "PHP" | "LUA" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {
