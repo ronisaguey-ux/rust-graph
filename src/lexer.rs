@@ -10,6 +10,11 @@ use crate::langs::{Imports, Interp, Language};
 #[path = "../crates/deep-grammars/src/batch_f/fortran_lines.rs"]
 mod fortran_lines;
 
+/// Where an R token ends, one file for both readers.
+#[allow(dead_code)]
+#[path = "../crates/deep-grammars/src/batch_d/r_tokens.rs"]
+pub(crate) mod r_tokens;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Ident,
@@ -1467,6 +1472,31 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         true
+    }
+
+    /// The next R token. A newline is always written: whether it ends anything
+    /// depends on the bracket it stands in, which the parser knows.
+    fn r_next(&mut self) -> Token {
+        use r_tokens::Class;
+        loop {
+            let start = self.pos;
+            let (line, col) = (self.line, (start - self.line_start) as u32);
+            let kind = if start >= self.src.len() {
+                Kind::Eof
+            } else {
+                let (class, end) = r_tokens::scan(self.src, start);
+                self.advance_to(end);
+                match class {
+                    Class::Blank | Class::Comment => continue,
+                    Class::Newline => Kind::Newline,
+                    Class::Word | Class::Quoted => Kind::Ident,
+                    Class::Number => Kind::Num,
+                    Class::Text | Class::Broken => Kind::Str,
+                    Class::Operator | Class::Other => Kind::Op,
+                }
+            };
+            return Token { kind, start: start as u32, end: self.pos as u32, line, col, interp: None };
+        }
     }
 
     pub fn next(&mut self) -> Token {
