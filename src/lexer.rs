@@ -95,6 +95,16 @@ pub struct Lexer<'a> {
     interp_depth: usize,
 }
 
+/// The word of a directive line and the condition behind it, without the
+/// comment: `# if DEBUG // x` is `if` and `DEBUG`.
+fn directive_words(line: &[u8]) -> (&[u8], &[u8]) {
+    let text = line[1..].trim_ascii();
+    let end = text.iter().position(|byte| !byte.is_ascii_alphabetic()).unwrap_or(text.len());
+    let condition = &text[end..];
+    let comment = condition.windows(2).position(|pair| pair == b"//").unwrap_or(condition.len());
+    (&text[..end], condition[..comment].trim_ascii())
+}
+
 fn is_ident_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
 }
@@ -249,6 +259,25 @@ impl<'a> Lexer<'a> {
                 break;
             }
             self.pos += 1;
+        }
+    }
+
+    /// Skips to the line of the `#else`, `#elif` or `#endif` that ends a branch.
+    fn skip_branch(&mut self) {
+        let mut depth = 0u32;
+        while self.pos < self.src.len() {
+            self.newline();
+            let end = self.src[self.pos..].iter().position(|&byte| byte == b'\n').map_or(self.src.len(), |at| self.pos + at);
+            let line = self.src[self.pos..end].trim_ascii();
+            if line.starts_with(b"#") {
+                match directive_words(line).0 {
+                    b"if" => depth += 1,
+                    b"else" | b"elif" | b"endif" if depth == 0 => return,
+                    b"endif" => depth -= 1,
+                    _ => {}
+                }
+            }
+            self.pos = end;
         }
     }
 
@@ -1493,6 +1522,10 @@ impl<'a> Lexer<'a> {
             && (self.lang.imports == Imports::Include || self.lang.tag == "CS")
         {
             self.skip_directive();
+            // `#if false`: no build compiles the lines up to the next branch.
+            if self.lang.tag == "CS" && directive_words(&self.src[start..self.pos]) == (b"if", b"false") {
+                self.skip_branch();
+            }
             return self.token(Kind::Directive, start, line, col);
         }
         // Swift `#if`, `#elseif`, `#else`, `#endif` are compiler-control keywords,
@@ -1590,6 +1623,15 @@ impl<'a> Lexer<'a> {
                 return self.token(Kind::Ident, name, line, col);
             }
         }
+        // C#'s `@event` is the name `event`: the mark stays on the token, so no
+        // reader takes the word for the keyword, and `lexeme` drops it.
+        if self.lang.tag == "CS" && byte == b'@' && is_ident_start(self.peek(1)) {
+            self.pos += 1;
+            while self.is_ident(self.peek(0)) {
+                self.pos += 1;
+            }
+            return self.token(Kind::Ident, start, line, col);
+        }
         // A JavaScript private name is one identifier: `this.#secret` is a
         // member access, not a name followed by a hash and another name. Without
         // this the lexer wrote both halves and every private field read as a
@@ -1614,7 +1656,11 @@ impl<'a> Lexer<'a> {
                 return self.token(Kind::Ident, start, line, col);
             }
         }
-        if is_ident_start(byte) || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA" | "DART")) {
+        if is_ident_start(byte)
+            || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA" | "DART"))
+            // `\u6F22\u5B57`: a C# name may spell its letters as escapes.
+            || (byte == b'\\' && self.lang.tag == "CS" && matches!(self.peek(1), b'u' | b'U'))
+        {
             while self.is_ident(self.peek(0)) {
                 self.pos += 1;
             }

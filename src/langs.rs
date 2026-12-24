@@ -336,6 +336,7 @@ pub const LANGUAGES: &[Language] = &[
         import_words: &["using"],
         type_first: true,
         interp: Interp::PyFormat,
+        ident_extra: b"\\",
         ..BASE
     },
     Language {
