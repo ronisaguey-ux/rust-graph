@@ -264,10 +264,12 @@ const CS_DEFS: &[Def] = &[
     Def { kind: "interface_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "enum_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "record_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "union_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "method_declaration", name: &["identifier"], params: Some("formal_parameters"), params_nth: 0, name_last: true, receiver: false, container: false },
     Def { kind: "constructor_declaration", name: &["identifier"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "delegate_declaration", name: &["identifier"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "local_function_statement", name: &["identifier"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
+    Def { kind: "destructor_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: false },
+    Def { kind: "local_function", name: &["identifier"], params: Some("formal_parameters"), params_nth: 0, name_last: true, receiver: false, container: false },
 ];
 const CS_CALLS: &[&str] = &[
     "invocation_expression",
@@ -276,11 +278,13 @@ const CS_CALLS: &[&str] = &[
     "conditional_invocation",
 ];
 const CS_IMPORTS: &[&str] = &["using_directive"];
-/// C#'s contextual keywords: `value` is the implicit parameter of a property
-/// or event accessor and an ordinary name everywhere else, so treating it as
-/// layout dropped `value` from every `set` guard and assignment.
-// `value` and `remove` are C# contextual keywords that also name parameters and locals.
-const CS_SOFT: &[&str] = &["value", "remove"];
+/// C#'s contextual keywords, which are ordinary names wherever the language
+/// gives them no meaning: `value` is the implicit parameter of an accessor, and
+/// `record`, `file` or `add` name locals and parameters.
+const CS_SOFT: &[&str] = &[
+    "value", "remove", "record", "partial", "where", "get", "set", "init", "add", "when", "required", "scoped", "alias",
+    "file", "extension", "dynamic", "__arglist", "unmanaged", "notnull",
+];
 
 /// Java's contextual keywords: `module`, `open`, `requires`, `exports`,
 /// `opens`, `to`, `uses`, `provides`, `with` and `transitive` are keywords only
@@ -1352,11 +1356,17 @@ impl<'a> Walker<'a> {
         // with a non-ASCII byte is the name, not a token to skip.
         let unicode = matches!(self.language.name, "csharp" | "go");
         let first = *text.first()?;
-        if !(first.is_ascii_alphabetic() || first == b'_' || (unicode && first >= 0x80)) {
+        // `\u6F22`: a C# name may spell its letters as escapes.
+        let escaped = self.language.name == "csharp";
+        if !(first.is_ascii_alphabetic() || first == b'_' || (unicode && first >= 0x80) || (escaped && first == b'\\')) {
             return None;
         }
         if !text.iter().all(|byte| {
-            byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$' || (unicode && *byte >= 0x80)
+            byte.is_ascii_alphanumeric()
+                || *byte == b'_'
+                || *byte == b'$'
+                || (unicode && *byte >= 0x80)
+                || (escaped && *byte == b'\\')
         }) {
             return None;
         }
