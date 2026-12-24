@@ -66,13 +66,77 @@ thread_local! {
     /// inside parentheses is not a statement end" rule while newlines inside
     /// nested `{ ... }` lambdas and object bodies still end statements.
     static PARENS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-    /// Whether each string the `STRING` mode is inside is triple-quoted,
-    /// innermost last: a nested string restores the outer one on the way out.
-    static QUOTES: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    /// For each string the `STRING` mode is inside, whether it is triple-quoted
+    /// and how many dollars start a template in it, innermost last: a nested
+    /// string restores the outer one on the way out.
+    static QUOTES: RefCell<Vec<(bool, usize)>> = const { RefCell::new(Vec::new()) };
     /// Open brackets inside each `${...}` field, innermost last, so the `}`
     /// that closes a field is the one at its own depth and a nested string or
     /// object expression cannot unbalance it.
     static FIELDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// What the tokens of this line say about its end (see [`Line`]).
+    static LINE: RefCell<Line> = const { RefCell::new(Line::new()) };
+}
+
+/// The part of a line that decides whether a break after it ends a statement,
+/// where the last token alone does not tell.
+struct Line {
+    /// The last token closes an operand, so a name after it is an infix call.
+    operand: bool,
+    /// The last token is the name of an infix call: `a or` goes on.
+    infix: bool,
+    /// The last tokens are an annotation's name.
+    annotation: bool,
+    /// For each open parenthesis, whether it belongs to a head (`if (`,
+    /// `@Name(`), after which a name is a statement and not an infix call.
+    heads: Vec<bool>,
+    /// Open `<` that may hold type arguments.
+    angles: u32,
+    /// The last token is a `>` that closes type arguments.
+    type_end: bool,
+    /// Up to here the trivia is known to run into a token that continues.
+    joined: usize,
+}
+
+impl Line {
+    const fn new() -> Self {
+        Line { operand: false, infix: false, annotation: false, heads: Vec::new(), angles: 0, type_end: false, joined: 0 }
+    }
+
+    /// Takes the next token; `last` is the one before it.
+    fn take(&mut self, kind: Kind, last: Kind) {
+        // A string's own tokens do not come through here.
+        let operand = match last {
+            STRING_END => true,
+            TEMPLATE_OPEN => false,
+            _ => self.operand,
+        };
+        let annotation = self.annotation;
+        self.infix = kind == IDENT && operand && !annotation;
+        self.annotation = kind == AT || annotation && (is_name(kind) && last != IDENT || matches!(kind, DOT | COLON));
+        self.type_end = false;
+        match kind {
+            LT if is_name(last) || last == KW_FUN => self.angles += 1,
+            GT | GT_JOINED if self.angles > 0 => {
+                self.angles -= 1;
+                self.type_end = true;
+            }
+            COMMA | DOT | QUESTION | STAR | COLON | AT | ARROW | LPAREN | RPAREN | KW_IN => {}
+            _ if is_name(kind) => {}
+            _ => self.angles = 0,
+        }
+        self.operand = match kind {
+            LPAREN => {
+                self.heads.push(annotation || matches!(last, KW_IF | KW_WHILE | KW_FOR | KW_WHEN | KW_CATCH));
+                false
+            }
+            RPAREN => !self.heads.pop().unwrap_or(false),
+            IDENT => !self.infix && !self.annotation,
+            INTEGER | FLOAT | CHAR | RBRACKET | RBRACE | KW_THIS | KW_NULL | KW_TRUE | KW_FALSE | BANG_BANG | KW_VALUE
+            | KW_FIELD | KW_DATA | KW_FILE => true,
+            _ => false,
+        };
+    }
 }
 
 rust_graph_deep::grammar! { KOTLIN {
@@ -683,7 +747,17 @@ rust_graph_deep::grammar! { KOTLIN {
 
 /// One token at the cursor.
 pub fn lex(c: &mut Cursor) -> Kind {
+    let last = c.previous();
+    let kind = step(c);
+    if !matches!(kind, WHITESPACE | COMMENT) {
+        LINE.with(|line| line.borrow_mut().take(kind, last));
+    }
+    kind
+}
+
+fn step(c: &mut Cursor) -> Kind {
     if c.pos() == 0 {
+        LINE.with(|line| *line.borrow_mut() = Line::new());
         PARENS.with(|parens| {
             let mut p = parens.borrow_mut();
             p.clear();
@@ -703,7 +777,10 @@ pub fn lex(c: &mut Cursor) -> Kind {
             });
             if (line_break || anonymous)
                 && PARENS.with(|parens| parens.borrow().last().copied().unwrap_or(0)) == 0
-                && ends_statement(c.previous())
+                && LINE.with(|line| {
+                    let line = line.borrow();
+                    line.type_end || ends_statement(c.previous()) && !(line.infix && c.previous() == IDENT)
+                })
                 && !continues(c)
             {
                 LINE_END
@@ -715,25 +792,16 @@ pub fn lex(c: &mut Cursor) -> Kind {
             c.bump_n(3);
             WHITESPACE
         }
+        b'#' if c.pos() == 0 && c.peek_at(1) == b'!' => {
+            c.eat_while(|byte| byte != b'\n');
+            COMMENT
+        }
         b'/' if c.peek_at(1) == b'/' => {
             c.eat_while(|byte| byte != b'\n');
             COMMENT
         }
         b'/' if c.peek_at(1) == b'*' => {
-            // Kotlin block comments nest.
-            let mut depth = 1u32;
-            c.bump_n(2);
-            while !c.at_end() && depth > 0 {
-                if c.starts_with(b"/*") {
-                    depth += 1;
-                    c.bump_n(2);
-                } else if c.starts_with(b"*/") {
-                    depth -= 1;
-                    c.bump_n(2);
-                } else {
-                    c.bump();
-                }
-            }
+            c.bump_n(comment_width(c.rest()));
             COMMENT
         }
         // Kotlin 2.2 multi-dollar strings: `$"` and `$$"""` open a literal whose
@@ -741,7 +809,7 @@ pub fn lex(c: &mut Cursor) -> Kind {
         // stray token, the string that followed lost its start, and every call on
         // the lines after it fell out of the CST (`` $$"""`` in a lambda body cost
         // the whole enclosing test function). The dollars are part of the opening
-        // token and the body keeps them as text.
+        // token and say how many of them start a template.
         b'$' if c.peek_at(1) == b'$' || c.peek_at(1) == b'"' => {
             let mut dollars = 0;
             while c.peek() == b'$' {
@@ -753,14 +821,13 @@ pub fn lex(c: &mut Cursor) -> Kind {
             }
             let triple = c.starts_with(b"\"\"\"");
             c.bump_n(if triple { 3 } else { 1 });
-            QUOTES.with(|quotes| quotes.borrow_mut().push(triple));
-            let _ = dollars;
+            QUOTES.with(|quotes| quotes.borrow_mut().push((triple, dollars)));
             STRING_START
         }
         b'"' => {
             let triple = c.starts_with(b"\"\"\"");
             c.bump_n(if triple { 3 } else { 1 });
-            QUOTES.with(|quotes| quotes.borrow_mut().push(triple));
+            QUOTES.with(|quotes| quotes.borrow_mut().push((triple, 1)));
             STRING_START
         }
         b'\'' => {
@@ -798,6 +865,8 @@ fn ends_statement(kind: Kind) -> bool {
             | BAD_LITERAL | RPAREN | RBRACKET | RBRACE | KW_RETURN | KW_BREAK
             | KW_CONTINUE | KW_THIS | KW_SUPER | KW_NULL | KW_TRUE | KW_FALSE
             | INCREMENT | DECREMENT | BANG_BANG
+            // `Number::class`
+            | KW_CLASS
             // `val x = f() as T?` then `check(x)`: the `?` closes a nullable
             // type and ends the statement. Without it the next line folded
             // into the declaration and its call was read as a name.
@@ -805,22 +874,69 @@ fn ends_statement(kind: Kind) -> bool {
     )
 }
 
-/// Whether the token at the cursor continues the previous line, so that no
-/// statement ends before it. `is` and `in` are deliberately absent: a `when`
-/// entry starts with one, and Kotlin style never breaks a line before either.
-/// A leading `+` or `-` after `}` starts a new unary statement rather than
-/// continuing a block as a binary operand.
+/// Whether the next token continues the previous line, so that no statement
+/// ends before it; comments in between do not count. A binary `+` or `-` stands
+/// at the end of its line in Kotlin: at the start of one it is a sign, as `!`
+/// is a negation and `++` a prefix. `is` and `in` are deliberately absent: a
+/// `when` entry starts with one.
 fn continues(c: &Cursor) -> bool {
-    match c.peek() {
-        b'.' | b'?' | b':' | b',' | b'=' | b'*' | b'/' | b'%' | b'<' | b'>'
-        | b'!' | b'&' | b'|' | b')' | b']' | b'}' | b';' | b'{' => true,
-        b'+' | b'-' => c.previous() != RBRACE,
-        byte if is_word_start(byte) => matches!(
-            word_at(c.rest()),
-            b"else" | b"catch" | b"finally" | b"where" | b"by" | b"as"
-        ),
-        _ => false,
+    if c.pos() < LINE.with(|line| line.borrow().joined) {
+        return true;
     }
+    let rest = c.rest();
+    let mut at = 0;
+    loop {
+        at += rest[at..].iter().take_while(|byte| byte.is_ascii_whitespace()).count();
+        match comment_width(&rest[at..]) {
+            0 => break,
+            width => at += width,
+        }
+    }
+    let next = &rest[at..];
+    let joined = match next.first().copied().unwrap_or(0) {
+        b'.' | b'?' | b':' | b',' | b'=' | b'*' | b'/' | b'%' | b'<' | b'>' | b'&' | b'|' | b')' | b']' | b'}' | b';' | b'{' => true,
+        b'!' => next.get(1) == Some(&b'='),
+        b'-' => next.get(1) == Some(&b'>'),
+        byte if is_word_start(byte) => match word_at(next) {
+            // The `else ->` of a `when` is not the `else` of an `if` above it.
+            b"else" => {
+                let after = &next[4..];
+                !after[after.iter().take_while(|byte| byte.is_ascii_whitespace()).count()..].starts_with(b"->")
+            }
+            b"where" | b"by" | b"as" => true,
+            b"catch" | b"finally" => c.previous() == RBRACE,
+            _ => false,
+        },
+        _ => false,
+    };
+    if joined {
+        LINE.with(|line| line.borrow_mut().joined = c.pos() + at);
+    }
+    joined
+}
+
+/// The width of the comment `rest` starts with, 0 if it starts with none. Block
+/// comments nest.
+fn comment_width(rest: &[u8]) -> usize {
+    if rest.starts_with(b"//") {
+        return rest.iter().position(|&byte| byte == b'\n').unwrap_or(rest.len());
+    }
+    if !rest.starts_with(b"/*") {
+        return 0;
+    }
+    let (mut depth, mut at) = (1u32, 2);
+    while at < rest.len() && depth > 0 {
+        if rest[at..].starts_with(b"/*") {
+            depth += 1;
+            at += 2;
+        } else if rest[at..].starts_with(b"*/") {
+            depth -= 1;
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
+    at
 }
 
 fn word_at(rest: &[u8]) -> &[u8] {
@@ -931,8 +1047,15 @@ fn keyword(text: &[u8]) -> Kind {
 }
 
 /// The quotes of the innermost string, if the mode stack and this state agree.
-fn quotes() -> Option<bool> {
+fn quotes() -> Option<(bool, usize)> {
     QUOTES.with(|quotes| quotes.borrow().last().copied())
+}
+
+/// What a template at the cursor holds, by its first byte: `{` or the start of
+/// a name. `None` where the dollars are text: `$5`, `$$x` in a `$$$"` string.
+fn template(c: &Cursor, dollars: usize) -> Option<u8> {
+    let next = c.peek_at(dollars);
+    ((0..dollars).all(|at| c.peek_at(at) == b'$') && (next == b'{' || is_word_start(next))).then_some(next)
 }
 
 fn pop_string() {
@@ -945,7 +1068,7 @@ fn pop_string() {
 /// one, or the closing quotes. A one-line string that reaches its line end is
 /// `STRING_BAD`, which costs its line and pops the mode.
 pub fn lex_string_text(c: &mut Cursor) -> Kind {
-    let Some(triple) = quotes() else {
+    let Some((triple, dollars)) = quotes() else {
         // The mode stack and this state disagree: lexing code cannot lose a
         // token, and the parser still gets a tree.
         return lex(c);
@@ -977,29 +1100,28 @@ pub fn lex_string_text(c: &mut Cursor) -> Kind {
         pop_string();
         return STRING_BAD;
     }
-    if c.peek() == b'$' && c.peek_at(1) == b'{' {
-        c.bump_n(2);
-        // The field's expression is code: the mode stack returns to code here
-        // and `lex_template_field` closes it at the brace matching this one.
-        FIELDS.with(|fields| fields.borrow_mut().push(0));
-        return TEMPLATE_OPEN;
-    }
-    if c.peek() == b'$' && is_word_start(c.peek_at(1)) {
-        c.bump();
-        c.eat_while(is_word_byte);
-        return SIMPLE_TEMPLATE;
+    match template(c, dollars) {
+        Some(b'{') => {
+            c.bump_n(dollars + 1);
+            // The field's expression is code: the mode stack returns to code here
+            // and `lex_template_field` closes it at the brace matching this one.
+            FIELDS.with(|fields| fields.borrow_mut().push(0));
+            return TEMPLATE_OPEN;
+        }
+        Some(_) => {
+            c.bump_n(dollars);
+            c.eat_while(is_word_byte);
+            return SIMPLE_TEMPLATE;
+        }
+        None => {}
     }
     // Text up to a template, the closing quotes, or a line end in a one-line
     // string. `\$` is an escaped dollar and stays text.
     let start = c.pos();
     while !c.at_end() {
         let byte = c.peek();
-        if byte == b'$' && c.peek_at(1) != b'$' {
+        if byte == b'$' && template(c, dollars).is_some() {
             break;
-        }
-        if byte == b'$' {
-            c.bump_n(2);
-            continue;
         }
         if triple {
             if c.starts_with(b"\"\"\"") {
@@ -1008,7 +1130,8 @@ pub fn lex_string_text(c: &mut Cursor) -> Kind {
         } else if byte == b'"' || matches!(byte, b'\n' | b'\r') {
             break;
         }
-        if byte == b'\\' {
+        // A raw string has no escapes.
+        if byte == b'\\' && !triple {
             c.bump_n(2);
         } else {
             c.bump();
@@ -1023,8 +1146,8 @@ pub fn lex_string_text(c: &mut Cursor) -> Kind {
 }
 
 /// The `TEMPLATE` mode's step: ordinary code, except that the `}` matching the
-/// field's own `${` closes it and a line break inside it is not a statement
-/// end (a template holds one expression, never a statement).
+/// field's own `${` closes it and a line break at its own depth is not a
+/// statement end (a template holds one expression, never a statement).
 pub fn lex_template_field(c: &mut Cursor) -> Kind {
     let Some(depth) = FIELDS.with(|fields| fields.borrow().last().copied()) else {
         return lex(c);
@@ -1051,7 +1174,7 @@ pub fn lex_template_field(c: &mut Cursor) -> Kind {
                 *depth = depth.saturating_sub(1);
             }
         }),
-        LINE_END => return WHITESPACE,
+        LINE_END if depth == 0 => return WHITESPACE,
         _ => {}
     }
     kind
@@ -1118,6 +1241,8 @@ fn operator(c: &mut Cursor) -> Kind {
         (b'.', b'.', _) => (RANGE, 2),
         (b'.', _, _) => (DOT, 1),
         (b'?', b'.', _) => (SAFE_CALL, 2),
+        // `Any?::toString`
+        (b'?', b':', b':') => (QUESTION, 1),
         (b'?', b':', _) => (ELVIS, 2),
         (b'?', _, _) => (QUESTION, 1),
         (b'!', b'!', _) => (BANG_BANG, 2),
