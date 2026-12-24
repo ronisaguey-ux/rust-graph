@@ -9,6 +9,8 @@ use crate::json::push_string;
 use crate::langs::{Blocks, Imports, Language};
 use crate::lexer::{Kind, Lexer, Token};
 
+#[path = "parser/erlang_record.rs"]
+pub(crate) mod erlang_record;
 #[path = "parser/erlang_tree.rs"]
 pub(crate) mod erlang_tree;
 #[path = "parser/fortran.rs"]
