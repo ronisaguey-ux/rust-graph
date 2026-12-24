@@ -764,6 +764,16 @@ impl<'a> Parser<'a> {
             if self.lang.tag == "DART" && self.dart_annotation_alone(&self.stmt) {
                 self.end_statement();
             }
+            // Zig container/struct/enum fields (`name: Type,`, `name: Type = default,`,
+            // `variant,`) terminate with `,` and carry no `;`. Left open across the
+            // newline, consecutive fields merged into one multi-target assignment.
+            if self.lang.tag == "ZIG"
+                && self.stmt.last().is_some_and(|t| self.is_op(t, b","))
+                && (self.stmt.iter().any(|t| self.is_op(t, b":"))
+                    || (self.stmt.len() == 2 && self.stmt[0].kind == Kind::Ident))
+            {
+                self.end_statement();
+            }
             return;
         }
         // `import kotlin.test.*` above a declaration: a star import is a whole
@@ -2124,10 +2134,14 @@ impl<'a> Parser<'a> {
                     || (raw == b"*"
                         && self.stmt.len() >= 2
                         && matches!(self.word_at(&self.stmt, self.stmt.len() - 2).as_deref(), Some("sync" | "async"))));
+            let zig_capture_op = self.lang.tag == "ZIG"
+                && raw == b"|"
+                && self.top_level_assign(&self.stmt).is_none();
             if raw != b")"
                 && raw != b">"
                 && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS") && raw == b">>")
                 && !dart_block_op
+                && !zig_capture_op
                 && raw != b"]"
                 && raw != b"}"
             {
@@ -4030,6 +4044,12 @@ impl<'a> Parser<'a> {
     /// for-in/of, the iterable as the value; a classic `for` keeps only its
     /// declarator and writes the constant value the CST writes.
     fn loop_header(&mut self, header: &[Token], line: u32) {
+        // Zig `for (iter1, iter2) |v1, v2|` carries iterable expressions inside
+        // `(...)`, never C-style declarator assignments.
+        if self.lang.tag == "ZIG" {
+            self.expression_event("x", header);
+            return;
+        }
         let mut at = 0;
         let has_decl = header
             .first()
@@ -5502,6 +5522,11 @@ impl<'a> Parser<'a> {
                     && found.is_none()
                     && !toks.get(index + 1).is_some_and(|t| self.is_op(t, b":")) =>
                 {
+                    // Zig has no ternary operator: `?` is always an optional
+                    // type prefix (`?u32`, `?*T`) or postfix unwrap (`.?`).
+                    if self.lang.tag == "ZIG" {
+                        continue;
+                    }
                     // `Class<?> x = ...;`: a `?` inside `<...>` in Java is a
                     // wildcard type argument, never a ternary operator.
                     if self.lang.tag == "JAVA" && angle > 0 {
@@ -8864,5 +8889,29 @@ end
         assert!(facts.symbols.iter().any(|s| s.name == "E" && s.line == 9));
         assert!(facts.symbols.iter().any(|s| s.name == "F" && s.line == 12));
         assert!(facts.symbols.iter().any(|s| s.name == "gen" && s.line == 5));
+    }
+
+    #[test]
+    fn zig_fields_captures_optional_types_and_for_loops() {
+        let zig_src = b"tree: *const Tree,\ncomp: *aro.Compilation,\nmangle_count: ?u32 = null,\npub fn run(xs: []const u8, opt: ?u8) void {\n    if (opt) |v| {\n        const y: ?u8 = v;\n        _ = y;\n    }\n    for (0..xs.len) |i| {\n        _ = i;\n    }\n}\n";
+        let zig_lang = crate::langs::by_content("zig", zig_src).unwrap();
+        let facts = parse(zig_src, zig_lang);
+        let top = facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
+        assert!(
+            top.events.contains(r#"["a",3,["mangle_count"]"#),
+            "mangle_count should bind alone on line 3 without chaining earlier fields: {}",
+            top.events
+        );
+        let run = facts.symbols.iter().find(|s| s.name == "run").expect("run");
+        assert!(
+            run.events.contains(r#"["a",6,["y"]"#),
+            "if-capture block should open so `const y: ?u8 = v` stamps on line 6: {}",
+            run.events
+        );
+        assert!(
+            !run.events.contains(r#"["a",9,"#),
+            "Zig for-loop iterable should not emit an assignment target: {}",
+            run.events
+        );
     }
 }
