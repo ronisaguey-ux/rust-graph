@@ -442,6 +442,10 @@ impl<'a> Parser<'a> {
             self.run_erlang();
             return self.facts;
         }
+        if self.lang.tag == "D" {
+            self.run_d();
+            return self.facts;
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;

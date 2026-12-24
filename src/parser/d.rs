@@ -46,6 +46,27 @@ struct Reader<'a> {
     line: u32,
 }
 
+impl Parser<'_> {
+    pub(super) fn run_d(&mut self) {
+        let (mut toks, mut line) = (Vec::new(), 1);
+        for token in cut(self.src) {
+            if !matches!(token.class, Class::Blank | Class::Comment) {
+                toks.push((token, line));
+            }
+            line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+        }
+        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
+        let mut items = Vec::new();
+        while reader.at < reader.toks.len() {
+            items.append(&mut reader.lines());
+            reader.at += 1;
+        }
+        self.facts.symbols[0].end_line = line;
+        self.facts.lines = line;
+        Writer::write(self, &Expr::body(items, 1, line));
+    }
+}
+
 impl<'a> Reader<'a> {
     fn class(&self) -> Option<Class> {
         self.toks.get(self.at).map(|(token, _)| token.class)
@@ -145,6 +166,18 @@ impl<'a> Reader<'a> {
         Some(self.expr(Node::Case(values), line))
     }
 
+    /// What a clause holds: a block or one statement.
+    fn body(&mut self) -> Expr {
+        let line = self.line;
+        while self.accept(Class::Attribute) || self.label().is_some() {}
+        if self.accept(Class::Colon) || self.accept(Class::Semicolon) || !self.begins() {
+            return Expr::nothing(line, self.line);
+        }
+        let body = self.statement();
+        self.accept(Class::Semicolon);
+        body
+    }
+
     fn statement(&mut self) -> Expr {
         let line = self.here();
         if self.depth >= MAX_DEPTH {
@@ -156,6 +189,14 @@ impl<'a> Reader<'a> {
             Some(Class::Open(Bracket::Block)) => {
                 let items = self.block(Bracket::Block);
                 self.expr(Node::Body(items), line)
+            }
+            Some(Class::Condition) => {
+                let node = self.branches(line);
+                self.expr(node, line)
+            }
+            Some(Class::Keyword) if !self.starts() => {
+                let node = self.keyword(line);
+                self.expr(node, line)
             }
             _ => {
                 let items = self.listed();
@@ -202,6 +243,133 @@ impl<'a> Reader<'a> {
 
     fn items(&mut self, bracket: Bracket) -> Vec<Expr> {
         self.parts(bracket).into_iter().flatten().collect()
+    }
+
+    /// What an `if` or its like tests.
+    fn test(&mut self) -> Expr {
+        let line = self.here();
+        let items = self.items(Bracket::Head);
+        Expr::list(items, false, line, self.line)
+    }
+
+    /// `if (a) b; else if (c) d; else e;`, also with `version` and `debug`.
+    fn branches(&mut self, line: u32) -> Node {
+        let mut arms = Vec::new();
+        loop {
+            let test = match self.class() {
+                Some(Class::Condition) => {
+                    self.bump();
+                    Expr::nothing(line, line)
+                }
+                _ => {
+                    self.bump();
+                    self.test()
+                }
+            };
+            arms.push((Some(test), self.body()));
+            if !self.accept_word(b"else") {
+                break;
+            }
+            while self.accept(Class::Attribute) {}
+            let again = self.class() == Some(Class::Condition) || self.class() == Some(Class::Keyword) && self.text() == b"if";
+            if !again {
+                arms.push((None, self.body()));
+                break;
+            }
+        }
+        Node::Branch(arms)
+    }
+
+    fn keyword(&mut self, line: u32) -> Node {
+        if self.text() == b"if" {
+            return self.branches(line);
+        }
+        match self.bump() {
+            word if word.ends_with(b"import") => {
+                let modules = self.listed();
+                let names = self.accept(Class::Colon).then(|| self.listed());
+                imported(word, &modules, names.as_deref())
+            }
+            b"module" => {
+                self.listed();
+                Node::Constant
+            }
+            b"struct" | b"class" | b"interface" | b"union" | b"template" => Node::Type(Box::new(self.header())),
+            b"enum" => {
+                let mut of = self.header();
+                of.body = values(self.items(Bracket::Members));
+                Node::Type(Box::new(of))
+            }
+            b"mixin" if self.starts() => Expr::made(self.expression(ANY), line).node,
+            b"while" => {
+                let test = self.test();
+                Node::While(Box::new(test), Box::new(self.body()))
+            }
+            b"do" => {
+                let body = self.body();
+                let test = self.accept_word(b"while").then(|| self.test());
+                Expr::repeated(body, test, line)
+            }
+            b"for" => {
+                let head = self.parts(Bracket::Head);
+                Expr::counted(head, self.body(), line)
+            }
+            b"foreach" | b"foreach_reverse" => {
+                let head = self.parts(Bracket::Head);
+                let targets = head[0].len();
+                Expr::walked(head.into_iter().flatten().collect(), targets, self.body(), line)
+            }
+            b"switch" => {
+                let of = self.test();
+                let body = self.body();
+                Expr::switched(of, body, line, self.line)
+            }
+            b"with" | b"synchronized" => {
+                let of = Expr::new(Node::Merge(vec![self.test()]), line, line);
+                Node::Body(vec![of, self.body()])
+            }
+            b"try" => {
+                let mut found = Try { body: self.body(), handlers: Vec::new(), last: None };
+                while self.accept_word(b"catch") {
+                    let mut names = Vec::new();
+                    self.items(Bracket::Head).iter().for_each(|item| item.names(&mut names));
+                    found.handlers.push((names.pop(), self.body()));
+                }
+                found.last = self.accept_word(b"finally").then(|| self.body());
+                Node::Try(Box::new(found))
+            }
+            b"return" => {
+                let at = self.here();
+                let items = self.listed();
+                Node::Return((!items.is_empty()).then(|| Box::new(Expr::list(items, false, at, self.line))))
+            }
+            _ => Node::Constant,
+        }
+    }
+
+    /// `Name(T) if (test) : Base { ... }`
+    fn header(&mut self) -> Type {
+        let mut of = Type::default();
+        if self.class() == Some(Class::Declared) {
+            of.name = Some(routine_name(self.bump()));
+        }
+        loop {
+            match self.class() {
+                Some(Class::Open(Bracket::Params)) => {
+                    self.items(Bracket::Params);
+                }
+                Some(Class::Keyword) if self.accept_word(b"if") => {
+                    self.items(Bracket::Head);
+                }
+                Some(Class::Colon) => {
+                    self.bump();
+                    of.bases.extend(self.listed());
+                }
+                _ => break,
+            }
+        }
+        of.body = self.block(Bracket::Block);
+        of
     }
 
     /// What follows the name of a function.
