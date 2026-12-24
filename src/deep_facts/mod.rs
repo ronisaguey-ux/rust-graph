@@ -3143,53 +3143,7 @@ impl<'a> Walker<'a> {
                 self.decl_statement(id);
             }
             "property_declaration" => {
-                if self.kinds.calls.contains(&"object_creation_expression") {
-                    if !(self.language.name == "csharp" && self.cs_arrow_body(id, self.line(id))) {
-                        self.java_header_event(id);
-                    }
-                } else {
-                    self.kt_property(id);
-                }
-                // `public bool VerifyParent { get; set; } = true;`: the tail
-                // after the accessors is an initialiser the lexer reads as an
-                // expression statement of its own, and nothing read it, so the
-                // line carried a header event and no value (C# corpus: 9 files).
-                if self.facts.tag == "CS" {
-                    let tail = self.children(id).into_iter().find(|&child| self.kind(child) == "property_tail");
-                    let rhs: Vec<u32> = tail
-                        .map(|tail| self.children(tail))
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|&child| !self.is_layout(child) && self.kind(child) != "=")
-                        .collect();
-                    // `= new("All") { Patterns = ... }`: when the constructor and
-                    // its object_initializer sit as siblings in `property_tail`,
-                    // taking only the last child drops the constructor's
-                    // arguments; merge them unless it is an empty `new()`.
-                    let rhs_slice = if rhs.len() > 1
-                        && self.kind(rhs[0]) == "implicit_creation"
-                        && self.children(rhs[0]).into_iter().all(|c| {
-                            self.is_layout(c)
-                                || self.kind(c) == "new"
-                                || (self.kind(c) == "argument_list"
-                                    && !self.children(c).into_iter().any(|a| !self.is_layout(a)))
-                        }) {
-                        &rhs[1..]
-                    } else {
-                        &rhs[..]
-                    };
-                    if let Some(&first) = rhs_slice.first() {
-                        let line = self.line(first);
-                        let form = if rhs_slice.len() == 1 {
-                            self.form(first)
-                        } else {
-                            self.merge_form(rhs_slice)
-                        };
-                        if form != "0" {
-                            self.event(&format!("[\"x\",{line},{form}]"));
-                        }
-                    }
-                }
+                self.kt_property(id);
             }
             // `rootProject.name = "demo"` in a .kts script: the grammar keeps
             // the line as one flat node, nothing read it, and every Gradle
@@ -3234,61 +3188,6 @@ impl<'a> Walker<'a> {
                             let args = self.arguments(list);
                             self.event(&format!("[\"x\",{line},[\"c\",{index},0,{args}]]"));
                         }
-                    }
-                }
-            }
-            // `[MarshalAs(UnmanagedType.LPStr)]`, `[TestCase(1, 2)]`: the
-            // one-pass reader has no idea an attribute section is a
-            // declaration, so it files the attribute's name as a call and the
-            // CST, which reads the attribute as an attribute, had no call to
-            // pair it with - the largest call cluster left in C# (MarshalAs
-            // alone: 111 files). The name is the section's last bare
-            // identifier, so a qualified `[A.B.C]` keeps C, which is the leaf
-            // the comparison pairs on.
-            "attribute" if self.language.name == "csharp" => {
-                let name = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&child| self.kind(child) == "identifier")
-                    .last()
-                    .map(|child| self.text_string(child))
-                    .unwrap_or_default();
-                // `[Obsolete]` is a name to the one-pass reader and never a
-                // call: only an attribute with an argument list is called.
-                let arguments = self.children(id).into_iter().any(|child| {
-                    matches!(self.kind(child), "attribute_arguments" | "arguments" | "argument_list")
-                        && self.children(child).iter().any(|&arg| !self.is_layout(arg))
-                });
-                // A member whose head the one-pass reader consumes (`[Fact]
-                // void Test()`) records no call for the attribute: the head
-                // reader skips the section before it ever reads an expression,
-                // so the attribute never takes the first index of the member's
-                // call list. Members without a frame of their own (a property,
-                // a field) leave the attribute to the enclosing statement,
-                // which is exactly where the one-pass reader files it.
-                let head_consumed = self.stack.last().is_some_and(|frame| {
-                    matches!(
-                        self.kind(frame.node),
-                        "method_declaration" | "constructor_declaration" | "local_function_statement"
-                    )
-                });
-                if arguments && !head_consumed && !name.is_empty() {
-                    let line = self.line(id);
-                    // `[Obsolete] int F()` is written on the member's header,
-                    // but the attribute is the class's statement, not the
-                    // member's: the one-pass reader files it while the class is
-                    // open, so the call belongs to the enclosing symbol. Pushed
-                    // onto the member, it took the first index and every call
-                    // the method itself writes shifted by one, which changed a
-                    // method's events when its attributes changed.
-                    let line = self.line(id);
-                    let target = self.frame().symbol;
-                    if !self.facts.symbols[target]
-                        .calls
-                        .iter()
-                        .any(|call| call.path == name && call.line == line)
-                    {
-                        self.facts.symbols[target].calls.push(Call { path: name, line });
                     }
                 }
             }
@@ -3394,66 +3293,6 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            // `public string Key { get; set; }`: the lexer reads each accessor
-            // as an expression statement and names it `get` / `set`. Nothing
-            // read `accessor_declaration`, so a property lost one event per
-            // accessor — the largest single C# cluster left.
-            // `get;` / `set;`: the notifier token is the value — a keyword leaf
-            // carries no expression child, so the arm writes the name itself.
-            "accessor_declaration" => {
-                if self.language.name == "csharp" && self.cs_arrow_body(id, self.line(id)) {
-                    return;
-                }
-                let name = self
-                    .children(id)
-                    .into_iter()
-                    .map(|child| self.kind(child).to_string())
-                    .find(|kind| matches!(kind.as_str(), "get" | "set" | "init" | "add" | "remove"))
-                    .or_else(|| {
-                        self.children(id)
-                            .first()
-                            .map(|&child| self.kind(child).to_string())
-                    })
-                    .unwrap_or_default();
-                if !name.is_empty() {
-                    let line = self.line(id);
-                    // `get; private set;`: the accessor's own modifier words
-                    // are the first elements of the value, the keyword last.
-                    let mut parts: Vec<String> = Vec::new();
-                    for child in self.children(id) {
-                        if self.kind(child) == name {
-                            break;
-                        }
-                        for word in self.c_words_of(child) {
-                            let mut form = String::from("[\"n\",");
-                            push_string(&mut form, &word);
-                            form.push(']');
-                            parts.push(form);
-                        }
-                    }
-                    let mut keyword = String::from("[\"n\",");
-                    push_string(&mut keyword, &name);
-                    keyword.push(']');
-                    parts.push(keyword);
-                    let value = if parts.len() == 1 {
-                        parts.pop().unwrap()
-                    } else {
-                        format!("[\"m\",[{}]]", parts.join(","))
-                    };
-                    self.lexer_event(b'x', line, &[], &value, false);
-                }
-                // `get => GetItem(index);`: an expression-bodied accessor's
-                // body is an expression statement to the lexer, and its calls
-                // were never read (C# corpus: 20 files).
-                if self.facts.tag == "CS" {
-                    if let Some(body) = self.cs_expression_body(id) {
-                        self.form(body);
-                    }
-                }
-            }
-            // `public string Key { get; set; }`: the header is a statement to
-            // the lexer, and the accessors are its own statements.
-            "property_declaration" => self.java_header_event(id),
             // `enum E { A = 1, B }`: every member is an assignment statement to
             // the lexer, and the tree wrote nothing for it, so an enum's own
             // lines were the first loss on most enum-bearing files.
@@ -7922,53 +7761,6 @@ impl<'a> Walker<'a> {
         if restored {
             self.stack.pop();
         }
-    }
-
-    /// Emit the statement event for a C# expression-bodied member (`=> expr;`).
-    /// The one-pass reader drops everything before `=>` and records only the
-    /// body expression on the member's starting line, rather than the header.
-    pub(crate) fn cs_arrow_body(&mut self, id: u32, line: u32) -> bool {
-        let children = self.children(id);
-        let Some(at) = children.iter().position(|&child| self.kind(child) == "=>") else {
-            return false;
-        };
-        let Some(&value) = children[at + 1..]
-            .iter()
-            .find(|&&child| !self.is_layout(child) && self.kind(child) != ";")
-        else {
-            return true;
-        };
-        match self.kind(value) {
-            "assignment_expression" => self.assignment_at(value, false, line),
-            "augmented_assignment_expression" | "compound_assignment_expr" => {
-                self.assignment_at(value, true, line);
-            }
-            _ => {
-                let form = self.form(value);
-                if form != "0" {
-                    self.event(&format!("[\"x\",{line},{form}]"));
-                }
-            }
-        }
-        true
-    }
-
-    /// The expression a member writes after `=>`: the last child that is not
-    /// part of the member's own header (modifiers, type, name, parameter list,
-    /// constraints) and not layout. A member with no body has no such child, so
-    /// `void Run();` yields nothing.
-    pub(crate) fn cs_expression_body(&self, id: u32) -> Option<u32> {
-        self.children(id).into_iter().rev().find(|&child| {
-            !self.is_layout(child)
-                && !matches!(
-                    self.kind(child),
-                    "modifiers" | "identifier" | "predefined_type" | "generic_name" | "generic_type"
-                        | "nullable_type" | "array_type" | "qualified_type" | "builtin_type"
-                        | "formal_parameters" | "parameter_list" | "type_parameters"
-                        | "type_parameter_constraints" | "block" | ";"
-                        | "get" | "set" | "init" | "add" | "remove"
-                )
-        })
     }
 
     pub(crate) fn is_kotlin(&self) -> bool {
