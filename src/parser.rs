@@ -661,10 +661,11 @@ impl<'a> Parser<'a> {
             return;
         }
         // `bprintf b "%s"` newline `progname arg`: every OCaml item opens with a
-        // keyword, so an atom after an atom is one more argument.
+        // keyword, so an atom after an atom is one more argument, and a `=` or
+        // a `:` goes on with the head above it.
         if self.lang.tag == "ML" && self.stmt.last().is_some_and(|last| self.ml_atom_end(last)) {
             let next = self.peek_word(0);
-            if self.ml_atom_start(&next) {
+            if self.ml_atom_start(&next) || self.is_op(&next, b"=") || self.is_op(&next, b":") {
                 return;
             }
         }
@@ -8159,6 +8160,7 @@ impl<'a> Parser<'a> {
         // names the CST never writes — and in TypeScript the type's own words
         // (`any`) became the statement's target list.
         let trimmed: Vec<Token>;
+        let bare: Vec<Token>;
         /// The declarator list of a C declaration, when the statement is one.
         let c_split: Vec<Token>;
         // A C declaration's comma-separated declarators are separate bindings:
@@ -8169,6 +8171,26 @@ impl<'a> Parser<'a> {
         // constant whose type sits on the line above lost its line.
         let mut line = line;
         let mut targets = targets;
+        if self.lang.tag == "ML" {
+            // `e >>= fun n -> r.f <- n` assigns what follows the arrow, on the
+            // arrow's far side; the arrow of `let f : t -> u =` is its type's.
+            let binds = self
+                .word_at(targets, 0)
+                .is_some_and(|word| matches!(word.as_str(), "let" | "and" | "module" | "type" | "method" | "val" | "class"));
+            let start = targets.iter().rposition(|token| {
+                self.is_op(token, b"->") || (token.kind == Kind::Ident && matches!(self.raw(token), b"then" | b"else" | b"in" | b"do"))
+            });
+            if let Some(start) = start.filter(|start| !binds && start + 1 < targets.len()) {
+                targets = &targets[start + 1..];
+                line = targets[0].line;
+            }
+            // `type[@warning "-37"] t =`: an attribute is no part of the name.
+            if let Some(open) = targets.windows(2).position(|pair| self.is_op(&pair[0], b"[") && self.raw(&pair[1]).starts_with(b"@")) {
+                let close = targets[open..].iter().position(|token| self.is_op(token, b"]")).map_or(targets.len(), |at| open + at + 1);
+                bare = targets[..open].iter().chain(&targets[close..]).cloned().collect();
+                targets = &bare;
+            }
+        }
         if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
             && targets.first().is_some_and(|token| {
                 token.kind == Kind::Ident && crate::expr::c_declaration_word(&self.text(token))
@@ -8566,5 +8588,6 @@ end
         assert!(!events("let f a b =\n  g a;\n  a = b\n").contains("[\"a\""));
         assert!(!events("let f a b =\n  g a;\n  a >>= b\n").contains("[\"a\""));
         assert!(events("let f a b =\n  g a;\n  a.x <- b\n").contains("[\"a\",3,[\"a.x\"]"));
+        assert!(events("let f a =\n  g a;\n  a >>= fun b ->\n  a.x <- b\n").contains("[\"a\",4,[\"a.x\"]"));
     }
 }
