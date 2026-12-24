@@ -2601,6 +2601,12 @@ impl Emit<'_> {
                 // Read as one, the lexer filed a call the CST (a yield_expression)
                 // never writes, and the file fell back
                 // (laravel Collections/LazyCollection.php:502).
+                || (self.lang.tag == "PAS"
+                    && matches!(
+                        word.as_str(),
+                        "xor" | "mod" | "div" | "shl" | "shr" | "case" | "class" | "procedure"
+                            | "function" | "begin" | "until" | "while" | "with" | "repeat"
+                    ))
                 || (self.lang.tag == "PHP"
                     && word == "from"
                     && self.pos > 0
@@ -4210,5 +4216,12 @@ mod tests {
 
         let (iv, _) = form("zig", "if (F != f80) (@as(rep_t, 1) << sig_bits) else 0");
         assert!(!iv.starts_with("[\"c\","), "if (cond) (expr) must not call (cond): {iv}");
+    }
+
+    #[test]
+    fn pascal_operator_and_keyword_noise_do_not_emit_calls() {
+        let (out, calls) = form("pas", "sig mod (sizeof(c) * 8) xor (mask div (2))");
+        assert!(calls.is_empty(), "unexpected calls: {calls:?} ({out})");
+        assert!(!out.contains(r#""mod""#) && !out.contains(r#""xor""#) && !out.contains(r#""div""#), "{out}");
     }
 }

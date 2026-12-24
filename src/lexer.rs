@@ -1191,6 +1191,24 @@ impl<'a> Lexer<'a> {
                 self.pos += close.len();
             }
             Vec::new()
+        } else if self.lang.tag == "PAS" && quote == b'\'' {
+            // Pascal single-quoted strings are single-line and escape quotes by
+            // doubling (`''`); backslashes are literal characters (e.g. `'\'`).
+            while self.pos < self.src.len() {
+                match self.src[self.pos] {
+                    b'\'' => {
+                        if self.src.get(self.pos + 1) == Some(&b'\'') {
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                    b'\n' => break,
+                    _ => self.pos += 1,
+                }
+            }
+            Vec::new()
         } else if self.lang.tag == "SQL" && quote == b'\'' {
             // SQL single-quoted strings span lines and escape quotes by
             // doubling (`''`); backslashes are literal except inside PostgreSQL
@@ -2117,5 +2135,11 @@ mod tests {
     fn zig_multiline_strings_lex_as_strings() {
         let src_text = "const s =\n    \\\\fn fake(x: u8) noreturn {}\n    \\\\mov %sp, %fp\n;\nconst after_ok = 1;\n";
         assert_eq!(words("zig", src_text), ["const", "s", "const", "after_ok"]);
+    }
+
+    #[test]
+    fn pascal_single_quoted_strings_treat_backslash_literally() {
+        let src_text = "if c in ['\\', ':'] then s := 'it''s\\' + after_ok;\n";
+        assert_eq!(words("pas", src_text), ["if", "c", "in", "then", "s", "after_ok"]);
     }
 }
