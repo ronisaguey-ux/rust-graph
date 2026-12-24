@@ -26,6 +26,10 @@ impl<'a> Walker<'a> {
                     i += 1;
                     continue;
                 }
+                if b[i] == b'?' && i + 1 < b.len() && !b[i + 1].is_ascii_whitespace() {
+                    i += if b[i + 1] == b'\\' && i + 2 < b.len() { 3 } else { 2 };
+                    continue;
+                }
                 if b[i] == b'"' { in_s = true; i += 1; continue; }
                 if b[i] == b'#' && (i + 1 >= b.len() || b[i + 1] != b'{') {
                     return raw[..i].trim().to_string();
@@ -183,6 +187,70 @@ impl<'a> Walker<'a> {
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln = idx + 1;
             let ln32 = ln as u32;
+            let line_start = self.line_starts.get(idx).copied().unwrap_or(0) as usize;
+            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
+            let mut target_syms: Vec<usize> = vec![0];
+            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
+            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
+            if let Some(last_si) = last_open {
+                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
+            }
+
+            // Inside `"""..."""` heredocs, a line starting with `# ` may hold
+            // `#{call(...)}` interpolations that `strip_ex_comment` would drop.
+            if raw_line.contains("#{") {
+                let rb = raw_line.as_bytes();
+                let mut p = 0usize;
+                while p + 1 < rb.len() {
+                    if rb[p] == b'\\' { p += 2; continue; }
+                    if rb[p] == b'#' && rb[p + 1] == b'{' {
+                        let bs = p + 2;
+                        let (mut k, mut nest) = (bs, 1i32);
+                        while k < rb.len() && nest > 0 {
+                            match rb[k] {
+                                b'\\' if k + 1 < rb.len() => k += 2,
+                                b'{' => { nest += 1; k += 1; }
+                                b'}' => { nest -= 1; k += 1; }
+                                _ => k += 1,
+                            }
+                        }
+                        let be = if nest == 0 { k - 1 } else { rb.len() };
+                        let slice = &raw_line[bs..be];
+                        let sb = slice.as_bytes();
+                        let mut sj = 0usize;
+                        while sj < sb.len() {
+                            if is_id_start(sb[sj]) {
+                                let st = sj;
+                                sj += 1;
+                                while sj < sb.len() {
+                                    if is_id_cont(sb[sj]) { sj += 1; }
+                                    else if sb[sj] == b'.' && sj + 1 < sb.len() && is_id_start(sb[sj + 1]) { sj += 1; }
+                                    else { break; }
+                                }
+                                let raw_id = &slice[st..sj];
+                                if sj < sb.len() && sb[sj] == b'(' && !matches!(raw_id, "if" | "case" | "cond" | "with" | "for" | "fn" | "receive" | "try") {
+                                    for &si in &target_syms {
+                                        if si < n_syms && existing_calls[si].insert((raw_id.to_string(), ln32)) {
+                                            self.facts.symbols[si].calls.push(Call { path: raw_id.to_string(), line: ln32 });
+                                        }
+                                        if let Some((_, tail)) = raw_id.rsplit_once('.') {
+                                            if si < n_syms && existing_calls[si].insert((tail.to_string(), ln32)) {
+                                                self.facts.symbols[si].calls.push(Call { path: tail.to_string(), line: ln32 });
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            sj += 1;
+                        }
+                        p = k;
+                        continue;
+                    }
+                    p += 1;
+                }
+            }
+
             let code = strip_ex_comment(raw_line);
             if code.is_empty() { continue; }
             per_line_code[ln] = code.clone();
@@ -194,15 +262,6 @@ impl<'a> Walker<'a> {
             }
             per_line_pdelta[ln] = pdelta;
 
-            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
-            let mut target_syms: Vec<usize> = vec![0];
-            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(last_si) = last_open {
-                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
-            }
-
-            let line_start = self.line_starts.get(idx).copied().unwrap_or(0) as usize;
             let lead_ws = raw_line.len().saturating_sub(raw_line.trim_start().len());
             let cb = code.as_bytes();
             let mut toks: Vec<String> = Vec::new();
@@ -213,7 +272,44 @@ impl<'a> Walker<'a> {
                     toks.push("0".to_string());
                     continue;
                 }
+                if cb[j] == b'?' && j + 1 < cb.len() && !cb[j + 1].is_ascii_whitespace() {
+                    toks.push("0".to_string());
+                    j += if cb[j + 1] == b'\\' && j + 2 < cb.len() { 3 } else { 2 };
+                    continue;
+                }
+                if matches!(cb[j], b'[' | b'{') {
+                    let close = if cb[j] == b'[' { b']' } else { b'}' };
+                    let mut k = j + 1;
+                    while k < cb.len() && cb[k].is_ascii_whitespace() { k += 1; }
+                    if k < cb.len() && cb[k] == close {
+                        toks.push("0".to_string());
+                        j = k + 1;
+                        continue;
+                    }
+                }
                 if cb[j] == b'"' || cb[j] == b'\'' {
+                    let q = cb[j];
+                    if j + 2 < cb.len() && cb[j + 1] == q && cb[j + 2] == q {
+                        let raw_sigil = j >= 2 && cb[j - 1].is_ascii_uppercase() && {
+                            let mut k = j - 1;
+                            while k > 0 && cb[k - 1].is_ascii_alphabetic() { k -= 1; }
+                            k > 0 && cb[k - 1] == b'~'
+                        };
+                        if q == b'"' && !raw_sigil {
+                            let h_abs = line_start + lead_ws + j;
+                            if self.src.get(h_abs..h_abs + 3) == Some(b"\"\"\"") {
+                                let limit = (h_abs + 16_384).min(self.src.len());
+                                if let Some((_, true, bs, be)) = elixir_skip_literal(self.src, h_abs, limit) {
+                                    let mut st = ExScanState::new();
+                                    elixir_scan_interp(self.src, bs, be, 0, &mut st);
+                                    toks.extend(st.items);
+                                }
+                            }
+                        }
+                        toks.push("0".to_string());
+                        j += 3;
+                        continue;
+                    }
                     toks.push("0".to_string());
                     j += 1;
                     continue;
@@ -285,6 +381,9 @@ impl<'a> Walker<'a> {
                     push_string(&mut n_out, raw_id);
                     n_out.push(']');
                     toks.push(n_out);
+                    if raw_id == "this" {
+                        toks.push(r#"["n","self"]"#.to_string());
+                    }
                     if raw_id.contains('.') {
                         for seg in raw_id.split('.') {
                             if !seg.is_empty() && is_id_start(seg.as_bytes()[0]) {
@@ -308,7 +407,15 @@ impl<'a> Walker<'a> {
         };
         let is_non_pos_line = |ln: u32| -> bool {
             let c = per_line_code.get(ln as usize).map(String::as_str).unwrap_or("");
-            !c.starts_with("def") && !c.contains("->")
+            !c.is_empty()
+                && !c.starts_with("def")
+                && !c.starts_with('@')
+                && !c.starts_with("use ")
+                && !c.starts_with("import ")
+                && !c.starts_with("alias ")
+                && !c.starts_with("require ")
+                && !c.contains("->")
+                && !c.contains(" when ")
         };
         let safe_call_idx: Vec<usize> = self
             .facts
@@ -319,6 +426,7 @@ impl<'a> Walker<'a> {
                     .iter()
                     .position(|c| is_safe_callee(&c.path) && c.line != sym.line && c.path != sym.name && is_non_pos_line(c.line))
                     .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path) && c.line != sym.line && is_non_pos_line(c.line)))
+                    .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path) && is_non_pos_line(c.line)))
                     .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path) && c.line != sym.line))
                     .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path)))
                     .unwrap_or(0)
@@ -344,21 +452,24 @@ impl<'a> Walker<'a> {
             let mut cc = 0usize;
             let mut pdepth = per_line_pdelta[ln];
             let starts_rhs = code.ends_with('=');
+            let mut cont = starts_rhs || code.ends_with(',') || code.ends_with('|');
             for t in &per_line_tokens[ln] {
                 if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
                 else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
                 else if seen.insert(t.clone()) { vals.push(t.clone()); }
             }
             let mut cur = ln + 1;
-            let max_cur = (ln + if pdepth > 0 || starts_rhs { 200 } else { 10 }).min(n_lines);
+            let max_cur = (ln + if pdepth > 0 || cont { 200 } else { 10 }).min(n_lines);
             while cur <= max_cur {
-                if pdepth <= 0 && cur > ln + 2 && !(starts_rhs && cur <= ln + 3) { break; }
+                if pdepth <= 0 && !cont && cur > ln + 2 { break; }
                 for t in &per_line_tokens[cur] {
                     if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
                     else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
                     else if seen.insert(t.clone()) { vals.push(t.clone()); }
                 }
                 pdepth += per_line_pdelta[cur];
+                let cc_line = per_line_code[cur].as_str();
+                cont = cc_line.ends_with('=') || cc_line.ends_with(',') || cc_line.ends_with('|');
                 cur += 1;
             }
 
@@ -385,7 +496,20 @@ impl<'a> Walker<'a> {
                     tlists.push(vec!["assert".to_string()]);
                 }
                 let lhs_no_assert = lhs.strip_prefix("assert ").unwrap_or(lhs).trim_start();
-                let lhs_unpct = lhs_no_assert.strip_prefix('%').unwrap_or(lhs_no_assert);
+                let lhs_unpct = if let Some(after_pct) = lhs_no_assert.strip_prefix('%') {
+                    if let Some(brace) = after_pct.find('{') {
+                        let sname = after_pct[..brace].trim();
+                        if sname.is_empty() || sname.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                            &after_pct[brace..]
+                        } else {
+                            after_pct
+                        }
+                    } else {
+                        after_pct
+                    }
+                } else {
+                    lhs_no_assert
+                };
                 if (lhs_unpct.starts_with('{') && lhs_unpct.ends_with('}'))
                     || (lhs_unpct.starts_with('[') && lhs_unpct.ends_with(']'))
                     || (lhs_unpct.starts_with("<<") && lhs_unpct.ends_with(">>"))
@@ -397,32 +521,41 @@ impl<'a> Walker<'a> {
                     };
                     let mut list_full: Vec<String> = Vec::new();
                     let mut list_nolit: Vec<String> = Vec::new();
-                    for part in inner.split([',', '|']) {
-                        let pt = part.trim().trim_matches(|c| matches!(c, '{' | '}' | '[' | ']' | '(' | ')')).trim();
-                        if pt.is_empty() || pt.starts_with('"') || pt.starts_with('\'') { continue; }
-                        // Handle `key: val` inside map pattern `%{tuple: bdd}` (skip `::` bitstring spec)
-                        if let Some(colon) = pt.find(':') {
-                            if colon > 0 && pt.as_bytes().get(colon + 1) != Some(&b':') {
-                                let kt = pt[..colon].trim().trim_start_matches('^');
-                                if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
-                                    tlists.push(vec![kt.to_string()]);
-                                    list_full.push(kt.to_string());
-                                    list_nolit.push(kt.to_string());
-                                    continue;
+                    let mut list_cons: Vec<String> = Vec::new();
+                    for part in inner.split(',') {
+                        let has_bar = part.contains('|');
+                        let subparts: Vec<&str> = part.split('|').collect();
+                        for (si, raw_p) in subparts.iter().enumerate() {
+                            let pt = raw_p.trim().trim_matches(|c| matches!(c, '{' | '}' | '[' | ']' | '(' | ')')).trim();
+                            if pt.is_empty() || pt.starts_with('"') || pt.starts_with('\'') { continue; }
+                            if let Some(colon) = pt.find(':') {
+                                if colon > 0 && pt.as_bytes().get(colon + 1) != Some(&b':') {
+                                    let kt = pt[..colon].trim().trim_start_matches('^');
+                                    if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
+                                        tlists.push(vec![kt.to_string()]);
+                                        list_full.push(kt.to_string());
+                                        list_nolit.push(kt.to_string());
+                                        list_cons.push(kt.to_string());
+                                        continue;
+                                    }
                                 }
                             }
-                        }
-                        let before_spec = pt.split("::").next().unwrap_or(pt).trim();
-                        let clean = before_spec.trim_start_matches([':', '^']);
-                        if !clean.is_empty() && is_id_start(clean.as_bytes()[0]) && clean.bytes().all(is_id_cont) {
-                            list_full.push(clean.to_string());
-                            if !matches!(clean, "true" | "false" | "nil") {
-                                list_nolit.push(clean.to_string());
+                            let before_spec = pt.split("::").next().unwrap_or(pt).trim();
+                            let clean = before_spec.trim_start_matches([':', '^']);
+                            if !clean.is_empty() && is_id_start(clean.as_bytes()[0]) && clean.bytes().all(is_id_cont) {
+                                list_full.push(clean.to_string());
+                                if !matches!(clean, "true" | "false" | "nil") {
+                                    list_nolit.push(clean.to_string());
+                                }
+                                if !has_bar || si + 1 == subparts.len() {
+                                    list_cons.push(clean.to_string());
+                                }
                             }
                         }
                     }
                     if !list_full.is_empty() { tlists.push(list_full); }
                     if !list_nolit.is_empty() { tlists.push(list_nolit); }
+                    if !list_cons.is_empty() { tlists.push(list_cons); }
                 }
                 let lb = lhs.as_bytes();
                 let mut li = lb.len();
@@ -452,6 +585,69 @@ impl<'a> Walker<'a> {
                                 extra_events[tsi].push(ev.clone());
                             } else {
                                 extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                            }
+                        }
+                    }
+                }
+            }
+            // Multi-line destructuring LHS (`%{`, `assert [`, `assert %Struct{`, `{...`):
+            // when `=` sits on the closing `}`/`]` line, emit the `a` event on `ln`.
+            if emitted_a.is_empty() && per_line_pdelta[ln] > 0 {
+                let mut md = per_line_pdelta[ln];
+                let mut close_ln = None;
+                for mcur in (ln + 1)..=(ln + 40).min(n_lines) {
+                    md += per_line_pdelta[mcur];
+                    if md <= 0 {
+                        let cl = per_line_code[mcur].as_str();
+                        let clb = cl.as_bytes();
+                        let mut has_assign = false;
+                        for (ep, &b) in clb.iter().enumerate() {
+                            if b == b'='
+                                && !(ep > 0 && matches!(clb[ep - 1], b'=' | b'!' | b'<' | b'>'))
+                                && !(ep + 1 < clb.len() && matches!(clb[ep + 1], b'=' | b'>'))
+                            {
+                                has_assign = true;
+                                break;
+                            }
+                        }
+                        if has_assign { close_ln = Some(mcur); }
+                        break;
+                    }
+                }
+                if let Some(cln) = close_ln {
+                    let mut mtlists: Vec<Vec<String>> = Vec::new();
+                    if code.starts_with("assert ") || code == "assert" {
+                        mtlists.push(vec!["assert".to_string()]);
+                    }
+                    for mcur in ln..=cln {
+                        let ml = per_line_code[mcur].as_str();
+                        if let Some(colon) = ml.find(':') {
+                            if colon > 0 && ml.as_bytes().get(colon + 1) != Some(&b':') {
+                                let kt = ml[..colon].trim().trim_start_matches(['{', '[', '%']);
+                                if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
+                                    mtlists.push(vec![kt.to_string()]);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for tlist in mtlists {
+                        if emitted_a.insert(tlist.clone()) {
+                            let mut ev = format!(r#"["a",{ln32},["#);
+                            for (ti, nm) in tlist.iter().enumerate() {
+                                if ti > 0 { ev.push(','); }
+                                push_string(&mut ev, nm);
+                            }
+                            ev.push_str("],");
+                            ev.push_str(&val_json);
+                            ev.push_str(",0]");
+                            for &tsi in &target_syms {
+                                let sidx = safe_call_idx[tsi];
+                                if sidx == 0 {
+                                    extra_events[tsi].push(ev.clone());
+                                } else {
+                                    extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                                }
                             }
                         }
                     }
@@ -1441,6 +1637,28 @@ fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut E
                 let val_end = elixir_balanced_end(src, i + 1, end, true);
                 let mut vs = ExScanState::new();
                 elixir_scan_expr(src, i + 1, val_end, depth + 1, &mut vs);
+                let val_json = match vs.items.len() {
+                    0 => "0".to_string(),
+                    1 => vs.items.pop().unwrap(),
+                    _ => format!(r#"["m",[{}]]"#, vs.items.join(",")),
+                };
+                let mut k_out = r#"["k","#.to_string();
+                push_string(&mut k_out, raw_id);
+                k_out.push(',');
+                k_out.push_str(&val_json);
+                k_out.push(']');
+                st.items.push(k_out);
+                elixir_push_name(raw_id, &mut st.items, &mut st.seen);
+                i = val_end;
+                continue;
+            }
+            if kf < end
+                && src[kf] == b'='
+                && !matches!(src.get(kf + 1), Some(b'=' | b'>' | b'~'))
+            {
+                let val_end = elixir_balanced_end(src, kf + 1, end, true);
+                let mut vs = ExScanState::new();
+                elixir_scan_expr(src, kf + 1, val_end, depth + 1, &mut vs);
                 let val_json = match vs.items.len() {
                     0 => "0".to_string(),
                     1 => vs.items.pop().unwrap(),
