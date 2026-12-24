@@ -523,3 +523,84 @@ impl Cutter {
         length.map_or((Class::Constant, next), |length| (Class::Symbol, next + length))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut(src: &str) -> Vec<(Class, &str)> {
+        let mut cutter = Cutter::default();
+        let (mut tokens, mut start) = (Vec::new(), 0);
+        while start < src.len() {
+            let (class, end) = cutter.next(src.as_bytes(), start);
+            assert!(end > start && end <= src.len(), "no progress at {start} in {src:?}");
+            if !matches!(class, Class::Blank | Class::Comment) {
+                tokens.push((class, &src[start..end]));
+            }
+            start = end;
+        }
+        tokens
+    }
+
+    fn count(src: &str, class: Class) -> usize {
+        cut(src).into_iter().filter(|token| token.0 == class).count()
+    }
+
+    #[test]
+    fn a_space_separates_only_in_arrays_and_macros() {
+        assert_eq!(count("[a -b (c) d' 'x']", Class::Space), 4);
+        assert_eq!(count("[a - b, a + b]", Class::Space), 0);
+        assert_eq!(count("@m a -b f(x) - 1\nc", Class::Argument), 3);
+        assert_eq!(count("@m in where\n", Class::Argument), 1);
+        assert_eq!(count("f(a) - (b)", Class::Space), 0);
+        assert_eq!(count("[x for x in xs if x]", Class::Space), 0);
+        assert_eq!(count("[x ? a : b c]", Class::Space), 1);
+    }
+
+    #[test]
+    fn a_colon_is_read_by_what_is_around_it() {
+        use Class::*;
+        let classes: Vec<Class> = cut("a ? :b : c[1:end]").into_iter().map(|token| token.0).collect();
+        assert_eq!(classes, [
+            Name, Question, Symbol, Otherwise, Name, Open(Bracket::Index), Number, Infix(Level::Colon), Constant,
+            Close(Bracket::Index),
+        ]);
+        assert_eq!(count("x[:, 1]; f(:)", Constant), 2);
+        assert_eq!(count(":(a + b); :$x", Quote), 2);
+        assert_eq!(count("Base.:+; :end; :<:; :->; :..; f(:$)", Symbol), 6);
+    }
+
+    #[test]
+    fn an_end_closes_a_block_or_counts() {
+        assert_eq!(count("x[f(end)]\nif a\n b[end] end", Class::Constant), 2);
+        assert_eq!(count("x[if a b else c end]", Class::Keyword), 3);
+        assert_eq!(count("function f(a\n b end", Class::Keyword), 2);
+    }
+
+    #[test]
+    fn a_newline_ends_what_is_complete() {
+        assert_eq!(count("a +\nb\n\nc", Class::Newline), 1);
+        assert_eq!(count("f(a,\nb\n)\n", Class::Newline), 1);
+        assert_eq!(count("return\nx\n", Class::Newline), 2);
+        assert_eq!(count("x ? a\n : b\n", Class::Newline), 1);
+        assert_eq!(count("[a\n b\n]", Class::Newline), 1);
+        assert_eq!(count("import A:\n b,\n c\nd", Class::Newline), 1);
+    }
+
+    #[test]
+    fn strings_hand_out_the_code_in_them() {
+        let classes: Vec<&str> = cut(r#""a $b $(f("c")) \$d" r"\d$"i 'x' x'"#).into_iter().map(|token| token.1).collect();
+        assert_eq!(classes, [
+            "\"", "a ", "$b", " ", "$(", "f", "(", "\"c\"", ")", ")", " \\$d", "\"", "r\"\\d$\"i", "'x'", "x", "'",
+        ]);
+        assert_eq!(cut("\"\"\"a \"b\" \"\"\"").len(), 1);
+        assert_eq!(cut("\"a\nb"), [(Class::Broken, "\"a\nb")]);
+    }
+
+    #[test]
+    fn an_operator_can_be_a_name() {
+        assert_eq!(count("map(+, xs); ==(a, b); (:); (->); f(-)", Class::Name), 9);
+        assert_eq!(count("-x; !y; a -b", Class::Prefix), 2);
+        assert_eq!(count("2x + 3(y) - 1.5", Class::Coefficient), 2);
+    }
+}
