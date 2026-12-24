@@ -1,7 +1,7 @@
 //! A Fortran line whose eighth byte falls inside a multi-byte character
 //! does not panic the deep reader.
 //!
-//! `augment_fortran_r36` tested each keyword with `tr[..N]`, a str slice at a
+//! The text pass it once had tested each keyword with `tr[..N]`, a str slice at a
 //! fixed byte count. On corpus45/fortran (lapack SRC, a `“` in a comment
 //! or string) the slice ended inside the character and the whole `--deep`
 //! build aborted: "end byte index 8 is not a char boundary".
