@@ -39,10 +39,10 @@ const OCAML_VALID: &[(&str, &str)] = &[
 ];
 
 const D_VALID: &[(&str, &str)] = &[
-    ("attributes.d", "module_declaration import_declaration aggregate_definition function_definition"),
-    ("build.d", "module_declaration import_declaration import_declaration import_declaration enum_definition aggregate_definition function_definition function_definition"),
-    ("scanner.d", "module_declaration import_declaration import_declaration alias_declaration enum_definition template_definition aggregate_definition function_definition function_definition"),
-    ("server.d", "module_declaration import_declaration aggregate_definition function_definition"),
+    ("attributes.d", "module_declaration import_declaration aggregate_definition expression_statement"),
+    ("build.d", "module_declaration import_declaration import_declaration import_declaration enum_definition aggregate_definition expression_statement expression_statement"),
+    ("scanner.d", "module_declaration import_declaration import_declaration expression_statement expression_statement aggregate_definition aggregate_definition expression_statement expression_statement"),
+    ("server.d", "module_declaration import_declaration aggregate_definition expression_statement"),
 ];
 
 const CRYSTAL_VALID: &[(&str, &str)] = &[
@@ -67,7 +67,7 @@ const HASKELL_VALID: &[(&str, &str)] = &[
 /// `(file, language name, top-level kinds)` for every malformed fixture.
 const MALFORMED: &[(&str, &str, &str)] = &[
     ("crystal_broken.cr", "crystal", "require_statement class_definition class_definition"),
-    ("d_broken.d", "d", "module_declaration aggregate_definition function_definition"),
+    ("d_broken.d", "d", "module_declaration aggregate_definition expression_statement"),
     ("haskell_broken.hs", "haskell", "module_header declaration declaration declaration declaration declaration declaration"),
     ("nim_broken.nim", "nim", "import_statement type_section routine_definition routine_definition"),
     ("ocaml_broken.ml", "ocaml", "type_definition let_definition let_definition"),
@@ -341,15 +341,51 @@ fn ocaml_reads_classes_class_types_and_first_class_modules() {
 
 #[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
-    assert_eq!(
-        significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),
-        [
-            "auto", "identifier", "=", "string", ";", "auto", "identifier", "=", "string", ";",
-            "auto", "identifier", "=", "string", ";"
-        ]
-    );
-    assert_eq!(significant(&D, "/+ outer /+ inner +/ still +/ 0x1Fu 1_000.5f"), ["number", "number"]);
+    assert_eq!(significant(&D, "f(\"x\", r\"c:\\temp\", `raw`, 'c', x\"0a\"c)"), ["identifier", "call_open", "string", ",", "string", ",", "string", ",", "constant", ",", "string", "call_close"]);
+    assert_eq!(significant(&D, "f(q\"(a (b) \")\", q\"END\n\"a\nEND\", q{ g(\"}\"); })"), ["identifier", "call_open", "string", ",", "string", ",", "string", "call_close"]);
+    assert_eq!(significant(&D, "/+ outer /+ inner +/ still +/ 0x1Fu 1_000.5f"), ["constant", "constant"]);
     assert_eq!(all_tokens(&D, "x // note"), ["identifier", "whitespace", "comment"]);
+    assert_eq!(all_tokens(&D, "x\n__EOF__\n\"a"), ["identifier", "whitespace", "comment"]);
+}
+
+#[test]
+fn d_tells_a_declaration_from_an_expression() {
+    assert_eq!(significant(&D, "int a;"), ["constant", "typed_name", ";"]);
+    assert_eq!(significant(&D, "auto a = b;"), ["attribute", "declared_name", "assignment_operator", "identifier", ";"]);
+    assert_eq!(significant(&D, "a * b;")[1..], ["postfix_operator", "typed_name", ";"]);
+    assert_eq!(significant(&D, "x = a * b;")[3..], ["multiplicative_operator", "identifier", ";"]);
+    assert_eq!(significant(&D, "void f() { this(a); }")[1..4], ["typed_routine_name", "params_open", "params_close"]);
+    assert_eq!(significant(&D, "public import a;"), ["import", "identifier", ";"]);
+}
+
+#[test]
+fn d_parses_every_construct_without_errors() {
+    for src in [
+        "module a.b;\nimport c, d = e.f : g, h = i;\npublic import j;\n",
+        "struct A(T, int n = 1) if (n > 0) { T a; int[n] b = [1, 2]; alias a this; this(this) {} ~this() {} }\n",
+        "class A : B!int, C.D { invariant { a(); } abstract int f(); final @property int g() const pure => 1; }\n",
+        "enum { a = 1, b }\nenum A : int { a, @(1) b = c(2), }\nenum a = 1;\nenum int b = 2, c = 3;\n",
+        "T f(T)(T a, lazy int b = 1, int[] c...) if (is(T : int)) in (a > 0) in { b(); } out (r; r > 0) out (r) { } do { return a; }\n",
+        "alias A = B!(int, \"a\");\nalias int C;\nalias f = (a, b) => a + b;\nalias F = int function(int) pure;\n",
+        "version (A) { int a; } else version (B) int b; else { }\ndebug (1) a(); else b();\nversion = C;\n",
+        "static if (is(T == int)) { } else static if (a) int b; else { }\nstatic foreach (i; 0 .. 3) mixin(\"a\" ~ i);\n",
+        "mixin template A() { }\nmixin A!() b;\nmixin(\"int a;\");\n",
+        "extern (C) @nogc nothrow: int f();\nprivate { int a; }\n@safe unittest { }\n",
+        "void f() { for (int i = 0, j; i < 3; i++, ++j) { } foreach_reverse (i, ref a; b) c; while (a) { } do a(); while (b); }\n",
+        "void f() { switch (a) { case 1, 2: b(); break; case 3: .. case 4: goto case; default: } final switch (a) with (B) { case c: } }\n",
+        "void f() { try a(); catch (B c) { } catch (D) e(); finally { } scope (exit) a(); throw new A(1); }\n",
+        "void f() { if (auto a = b) c(); else if (const d = e) { } synchronized (a) { } a: while (1) break a; asm { nop; } }\n",
+        "auto a = b ? c : d ? e : f, g = !h in i, j = k !is null, l = m ^^ -n;\n",
+        "auto a = cast(const int*) b, c = &d.e, f = new int[](3), g = new A!int(1), h = new class (1) B { int a; };\n",
+        "auto a = [1: \"b\", 2: \"c\"], d = b[1 .. $], e = b[], f = c!d!(e)(g).h;\nA b = {c: 1, d: [2]};\n",
+        "auto a = map!(a => a + 1)(b), c = d!((e) { return e; }), f = delegate int(int a) @safe { return a; }, g = { h(); };\n",
+        "int* a; int[string] b; const(char)[] c; int function(int) d; typeof(a) e; .f.g h; A!(int)[2]* i;\n",
+        "auto a = __traits(compiles, { b; }), c = typeid(int), d = import(\"e\"), f = is(typeof(a)), g = 1.0.max;\n",
+    ] {
+        let result = parse(&D, src.as_bytes());
+        assert!(result.complete, "the parse of {src} did not finish");
+        assert_eq!(result.errors, 0, "error nodes in {src}");
+    }
 }
 
 #[test]
