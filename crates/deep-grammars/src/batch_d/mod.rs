@@ -20,6 +20,7 @@ pub mod html;
 pub mod julia;
 pub mod julia_operators;
 pub mod julia_scan;
+pub mod julia_tokens;
 pub mod lua;
 pub mod perl;
 pub mod r;
