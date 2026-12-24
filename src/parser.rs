@@ -5294,6 +5294,40 @@ impl<'a> Parser<'a> {
         } else {
             rest
         };
+        // In Pascal, `uses Vcl.Forms, mfcMain in 'mfcMain.pas';` imports a
+        // comma-separated list of unit names; `in 'file.pas'` is a file-location
+        // hint for the preceding unit, never a string-path module import.
+        if self.lang.tag == "PAS" {
+            let mut i = 0usize;
+            let mut added = false;
+            while i < rest.len() {
+                if self.is_op(&rest[i], b",") || self.is_op(&rest[i], b";") {
+                    i += 1;
+                    continue;
+                }
+                if rest[i].kind != Kind::Ident {
+                    i += 1;
+                    continue;
+                }
+                let mut module = self.text(&rest[i]);
+                i += 1;
+                while i + 1 < rest.len() && self.is_op(&rest[i], b".") && rest[i + 1].kind == Kind::Ident {
+                    module.push('.');
+                    module.push_str(&self.text(&rest[i + 1]));
+                    i += 2;
+                }
+                if self.word_at(rest, i).as_deref() == Some("in") {
+                    i += 1;
+                    if rest.get(i).is_some_and(|t| t.kind == Kind::Str) {
+                        i += 1;
+                    }
+                }
+                let alias = module.rsplit('.').next().unwrap_or("").to_string();
+                self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
+                added = true;
+            }
+            return added;
+        }
         // In Perl, `use vars qw(...)` and `use Foo 'sym'` name a bareword
         // module followed by string/qw import arguments — only `require 'file'`
         // (starting with a string) imports a quoted path.
@@ -6039,7 +6073,8 @@ impl<'a> Parser<'a> {
             at += 1;
             let joined = toks.get(at).is_some_and(|t| {
                 t.kind == Kind::Op
-                    && (matches!(self.raw(t), b"." | b"::" | b":")
+                    && (matches!(self.raw(t), b"." | b"::")
+                        || (self.raw(t) == b":" && self.lang.tag != "PAS")
                         || (self.lang.tag == "KT" && self.raw(t) == b"?."))
             });
             if joined && self.raw(&toks[at]) == b"?." {
@@ -9352,6 +9387,37 @@ end
             h.events.contains(r#"["a",7,["out"]"#),
             "Zig multiline `if (...) ... else lhs = rhs` should bind `out` on line 7: {}",
             h.events
+        );
+    }
+
+    #[test]
+    fn pascal_uses_in_hint_and_parameterless_function_return_type() {
+        let src = b"program Demo;\nuses\n  Vcl.Forms,\n  mfcMain in 'mfcMain.pas' {Form1};\nfunction TList.GetCurrent: T;\nbegin\n  Result := T(1);\nend;\n";
+        let lang = crate::langs::by_content("pas", src).unwrap();
+        let facts = parse(src, lang);
+        assert!(
+            facts.imports.iter().any(|i| i.module == "vcl.forms" && i.alias == "forms"),
+            "missing vcl.forms import: {:?}",
+            facts.imports
+        );
+        assert!(
+            facts.imports.iter().any(|i| i.module == "mfcmain" && i.alias == "mfcmain"),
+            "missing mfcmain import: {:?}",
+            facts.imports
+        );
+        assert!(
+            !facts.imports.iter().any(|i| i.module.contains("mfcMain.pas") || i.alias == "in"),
+            "Pascal `in 'file.pas'` hint must not emit a string import: {:?}",
+            facts.imports
+        );
+        assert!(
+            facts.symbols.iter().any(|s| s.name == "getcurrent" && s.owner == "tlist"),
+            "parameterless Pascal function should name `getcurrent`, not return type `t`: {:?}",
+            facts.symbols.iter().map(|s| (&s.name, &s.owner)).collect::<Vec<_>>()
+        );
+        assert!(
+            !facts.symbols.iter().any(|s| s.name == "t"),
+            "return type `T` must not be recorded as the function symbol"
         );
     }
 }

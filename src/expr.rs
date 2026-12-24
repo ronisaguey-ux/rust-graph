@@ -587,12 +587,14 @@ impl Emit<'_> {
                     || (self.lang.tag == "CS" && self.csharp_attribute_args()))
                 && (self.lang.tag != "EX"
                     || self.tok(0).zip(self.tok(1)).is_some_and(|(k, c)| k.end == c.start));
-            // `isNaN(it = +it)` in JS/TS, `AddLayer(rv = new A(), z)` in C#, and
-            // `g(x = 1)` / `cfg!(all(feature = "deep"))` in Rust: `=` in an argument
-            // is an assignment expression or macro key-value token, not a keyword
-            // argument — the CST writes a merge, never `k(...)`.
-            let assigned =
-                self.op_byte(1) == b'=' && !matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX" | "RS" | "CS");
+            // `isNaN(it = +it)` in JS/TS, `AddLayer(rv = new A(), z)` in C#,
+            // `g(x = 1)` / `cfg!(all(feature = "deep"))` in Rust, and
+            // `QueueCommand(Obj, State = dsPause)` in Pascal: `=` in an
+            // argument is an assignment, equality comparison, or macro
+            // key-value token, not a keyword argument — the CST writes a merge,
+            // never `k(...)`.
+            let assigned = self.op_byte(1) == b'='
+                && !matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX" | "RS" | "CS" | "PAS");
             if assigned || colon {
                 self.pos += 2;
                 out.push_str("[\"k\",");
@@ -4223,5 +4225,12 @@ mod tests {
         let (out, calls) = form("pas", "sig mod (sizeof(c) * 8) xor (mask div (2))");
         assert!(calls.is_empty(), "unexpected calls: {calls:?} ({out})");
         assert!(!out.contains(r#""mod""#) && !out.contains(r#""xor""#) && !out.contains(r#""div""#), "{out}");
+    }
+
+    #[test]
+    fn pascal_equals_in_call_argument_is_comparison_not_keyword_arg() {
+        let (out, _) = form("pas", "QueueCommand(NextCmd, DebuggerState = dsInternalPause)");
+        assert!(!out.contains(r#"["k","#), "Pascal = in call args must not emit k(...): {out}");
+        assert!(out.contains(r#""debuggerstate""#) && out.contains(r#""dsinternalpause""#), "{out}");
     }
 }
