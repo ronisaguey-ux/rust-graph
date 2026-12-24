@@ -292,6 +292,23 @@ fn ocaml_reads_signatures_functors_and_module_constraints() {
 }
 
 #[test]
+fn ocaml_reads_or_tuple_alias_and_exception_patterns() {
+    let src = "let f = function\n\
+               | Some {state = St_on _} | None -> ()\n\
+               | Lwt.Return x -> x\n\
+               | hd :: tl as l -> l\n\
+               | `Retry a', `Retry b' -> a'\n\
+               | 'a' .. 'z' | '_' -> 1\n\
+               | -1 -> 0\n\
+               | { M.content = x; next; _ } -> x\n\
+               | exception Not_found -> ()\n\
+               let event, push = create ()\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in patterns");
+}
+
+#[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
     assert_eq!(
         significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),

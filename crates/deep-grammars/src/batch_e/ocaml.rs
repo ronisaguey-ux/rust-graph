@@ -266,7 +266,8 @@ rust_graph_deep::grammar! { OCAML {
 
     let_definition: "let" ["rec"] _let_binding ["=" sequence],
     _let_binding: binding [":" _type],
-    binding: _pattern_atom+,
+    // `let f x y`, `let a, b`, `let x :: rest`, `let (a, b) as p`.
+    binding: _pattern_atom+ [("," | "::" | "|" | "as") _pattern],
 
     expression_statement: _expression [";;"],
 
@@ -364,13 +365,20 @@ rust_graph_deep::grammar! { OCAML {
 
     // ---- patterns ----
 
+    // Lowest to highest as in OCaml: `as`, `|`, `,`, then `exception`/`lazy`.
     _pattern: precedence _pattern_atom {
+        alias: left "as" => alias_pattern,
+        or: left "|" => or_pattern,
+        tuple: left "," => tuple_pattern,
+        guard: prefix "exception" | "lazy" => prefixed_pattern,
         cons: right "::" => cons_pattern,
+        range: left ".." => range_pattern,
+        negative: prefix "-" | "-." | "+" | "+." => signed_pattern,
         apply: postfix _pattern_atom => constructor_pattern,
     },
     _pattern_atom:
         IDENT
-        | UIDENT
+        | module_path
         | UNDERSCORE
         | NUMBER
         | STRING
@@ -397,7 +405,8 @@ rust_graph_deep::grammar! { OCAML {
     pattern_array: ARRAY_OPEN [(_pattern_item %? ";")] ARRAY_CLOSE,
     pattern_record: "{" [_pattern_field %? ";"] "}",
     _pattern_item: _pattern,
-    _pattern_field: IDENT ["=" _pattern],
+    // `x`, `x = p`, `M.x = p`, `x : t = p`, and `_` for the fields left out.
+    _pattern_field: (IDENT | module_path "." IDENT) [":" _type] ["=" _pattern] | UNDERSCORE,
 
     // ---- types ----
 
