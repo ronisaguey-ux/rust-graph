@@ -9,8 +9,8 @@
 //! neither reader has to and both cut a file at the same places.
 
 use super::crystal_scan::{
-    at, blanks_end, control, heredoc, infix, is_blank, mark_end, next_code, next_word, operator_name, part_end, percent,
-    starts_word, text_stop, word_end, Level, Quotes, Stop,
+    at, blanks_end, character_end, control, heredoc, infix, is_blank, line_end, mark_end, next_code, next_word, number_end,
+    operator_name, part_end, percent, starts_word, tag_end, text_stop, word_end, Level, Quotes, Stop,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +241,68 @@ impl Default for Cutter {
 }
 
 impl Cutter {
+    /// The token at `start`, which is where the last one ended.
+    pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        if std::mem::take(&mut self.skip) {
+            let end = tag_end(src, start);
+            if end > start {
+                return (Class::Comment, end);
+            }
+        }
+        let before = self.state;
+        let (class, end, state) = self.cut(src, start);
+        self.state = match (state, class) {
+            (Some(state), _) => state,
+            (None, Class::Blank | Class::Comment) => before,
+            (None, _) => self.follow(class, &src[start..end]),
+        };
+        self.spaced = matches!(class, Class::Blank | Class::Comment | Class::Newline | Class::Argument);
+        (class, end)
+    }
+
+    /// The state after a token.
+    fn follow(&mut self, class: Class, word: &[u8]) -> State {
+        let value = |callable: bool, after: After| State { operand: true, callable, start: false, after };
+        let begins = |start: bool, after: After| State { operand: false, callable: false, start, after };
+        match class {
+            Class::Name if self.state.after == After::Def => value(false, After::Nothing),
+            Class::Name => {
+                let constant = word[0].is_ascii_uppercase();
+                let after = match word {
+                    b"asm" => After::Asm,
+                    _ if constant => After::Type,
+                    _ => After::Nothing,
+                };
+                value(!constant && word != b"self", after)
+            }
+            Class::Tail => value(true, After::Glue),
+            Class::Stem => begins(false, After::Glue),
+            Class::Close(Bracket::Macro | Bracket::Glued) => value(true, After::Glue),
+            Class::Close(Bracket::Params | Bracket::Annotation | Bracket::Tag | Bracket::Choice) => START,
+            Class::Close(_) | Class::Postfix => value(false, After::Type),
+            Class::Constant | Class::Number | Class::Instance | Class::Shared | Class::Symbol => value(false, After::Nothing),
+            Class::Text | Class::Regex | Class::Broken | Class::StringClose => value(false, After::Nothing),
+            Class::Newline | Class::Semicolon | Class::Comma | Class::BareComma => START,
+            Class::Open(Bracket::Block) => begins(true, After::Block),
+            Class::Open(_) => START,
+            Class::Dot | Class::Implicit | Class::Global if self.defines => begins(false, After::Def),
+            Class::Dot | Class::Implicit | Class::Global => begins(false, After::Dot),
+            Class::Declare => begins(false, After::Def),
+            Class::Keyword => match word {
+                b"end" => value(false, After::Type),
+                b"def" | b"macro" | b"fun" => begins(false, After::Def),
+                b"abstract" => begins(true, After::Abstract),
+                b"private" | b"protected" => START,
+                b"return" | b"break" | b"next" => begins(false, After::Jump),
+                b"do" => begins(true, After::Block),
+                b"begin" | b"else" | b"ensure" | b"rescue" | b"then" | b"case" | b"select" => begins(true, After::Header),
+                _ => begins(false, After::Nothing),
+            },
+            Class::Control => begins(true, After::Nothing),
+            _ => begins(false, After::Nothing),
+        }
+    }
+
     fn top(&mut self) -> &mut Frame {
         // The frame of the file is never popped.
         self.frames.last_mut().expect("the file has a frame")
@@ -285,6 +347,89 @@ impl Cutter {
         if let Some(at) = block.filter(|at| *at > 0 && self.frames[*at].scope == Scope::Block) {
             self.frames.truncate(at);
             self.blocks -= 1;
+        }
+    }
+
+    fn cut(&mut self, src: &[u8], start: usize) -> (Class, usize, Option<State>) {
+        if matches!(self.top().scope, Scope::Text(_)) {
+            return self.text(src, start);
+        }
+        let byte = at(src, start);
+        if self.state.after == After::Glue && !self.spaced {
+            if src[start..].starts_with(b"{{") {
+                let (class, end) = self.open(Bracket::Glued, start + 2);
+                return (class, end, None);
+            }
+            let mut end = part_end(src, start);
+            if self.defines && at(src, end) == b'=' && at(src, end + 1) == b'(' {
+                return (Class::Tail, end + 1, None);
+            }
+            let marked = mark_end(src, end) > end && (src[end] == b'!' || self.defines || !is_blank(at(src, end + 1)));
+            if end > start || self.state.operand && marked {
+                end = mark_end(src, end);
+                end += usize::from(self.defines && at(src, end) == b'=' && at(src, end + 1) == b'(');
+                return (Class::Tail, end, None);
+            }
+        }
+        let (class, end) = match byte {
+            b'\n' if !self.waiting.is_empty() => return self.heredoc(src, start),
+            b'\n' => self.newline(src, start),
+            b'\\' if at(src, start + 1) == b'{' && matches!(at(src, start + 2), b'{' | b'%') => {
+                return self.macro_open(src, start + 1);
+            }
+            _ if blanks_end(src, start) > start => {
+                let end = blanks_end(src, start);
+                (if self.takes(src, end) { Class::Argument } else { Class::Blank }, end)
+            }
+            b'#' => (Class::Comment, line_end(src, start)),
+            0xef if start == 0 && src.starts_with(b"\xef\xbb\xbf") => (Class::Blank, 3),
+            b'{' if matches!(at(src, start + 1), b'{' | b'%') => return self.macro_open(src, start),
+            b')' | b']' | b'}' | b'%' | b'|' if self.closes(src, start) => return self.close(src, start),
+            _ => match self.state.after {
+                After::Def => self.defined(src, start),
+                After::Dot => self.field(src, start),
+                _ => self.token(src, start),
+            },
+        };
+        (class, end, None)
+    }
+
+    fn token(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let operand = self.state.operand;
+        let touches = operand && !self.spaced;
+        let one = start + 1;
+        match at(src, start) {
+            b'"' => self.string(src, start, Quotes::same(b'"'), one),
+            b'`' => self.string(src, start, Quotes::same(b'`'), one),
+            b'\'' => character_end(src, start).map_or((Class::Broken, one), |end| (Class::Text, end)),
+            b'0'..=b'9' => (Class::Number, number_end(src, start)),
+            b'(' => self.open(if touches { Bracket::Call } else { Bracket::Group }, one),
+            b'[' => self.open(if operand { Bracket::Index } else { Bracket::Array }, one),
+            b'{' if std::mem::take(&mut self.top().proc) => self.open(Bracket::Body, one),
+            // `Set{1, 2}`
+            b'{' if touches && self.state.after == After::Type && part_end(src, start - 1) == start => {
+                self.open(Bracket::Tuple, one)
+            }
+            b'{' => self.open(if operand { Bracket::Block } else { Bracket::Tuple }, one),
+            b',' => {
+                self.top().ternaries = 0;
+                (if self.unbracketed() { Class::BareComma } else { Class::Comma }, one)
+            }
+            b';' => {
+                self.settle();
+                (Class::Semicolon, one)
+            }
+            b'@' if at(src, one) == b'[' => self.open(Bracket::Annotation, start + 2),
+            b'@' => {
+                let class = if at(src, one) == b'@' { Class::Shared } else { Class::Instance };
+                let end = part_end(src, one + usize::from(class == Class::Shared));
+                (if src[end..].starts_with(b"{{") { Class::Stem } else { class }, end)
+            }
+            b'$' if matches!(at(src, one), b'~' | b'?') => (Class::Constant, start + 2),
+            b'$' if at(src, one).is_ascii_digit() => (Class::Constant, mark_end(src, part_end(src, one))),
+            b'$' if starts_word(src, one) => (Class::Name, part_end(src, one)),
+            _ if starts_word(src, start) => self.word(src, start),
+            _ => self.operator(src, start),
         }
     }
 
@@ -364,6 +509,52 @@ impl Cutter {
 
     fn opens(&self, word: &[u8]) -> bool {
         matches!(word, b"def" | b"class" | b"struct" | b"module" | b"macro" | b"enum" | b"lib" | b"annotation" | b"abstract")
+    }
+
+    /// The name of a method, after `def` or after the `.` of `def self.`.
+    fn defined(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        self.defines = true;
+        if let Some(end) = operator_name(src, start) {
+            return (Class::Name, end);
+        }
+        if !starts_word(src, start) {
+            return self.token(src, start);
+        }
+        let end = mark_end(src, part_end(src, start));
+        if src[end..].starts_with(b"{{") {
+            return (Class::Stem, end);
+        }
+        let assigns = at(src, end) == b'=' && at(src, end + 1) == b'(';
+        (Class::Name, end + usize::from(assigns))
+    }
+
+    fn field(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        if starts_word(src, start) {
+            let end = word_end(src, start);
+            return (if src[end..].starts_with(b"{{") { Class::Stem } else { Class::Name }, end);
+        }
+        match (at(src, start), operator_name(src, start)) {
+            (b'[', None) => self.open(Bracket::Index, start + 1),
+            (b'[', Some(_)) if at(src, start + 1) != b']' => self.open(Bracket::Index, start + 1),
+            (_, Some(end)) => (Class::Name, end),
+            _ => self.token(src, start),
+        }
+    }
+
+    fn word(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let end = word_end(src, start);
+        if self.within_tag_start(src, start) {
+            if let Some((_, end)) = control(src, start) {
+                return (Class::Control, end);
+            }
+        }
+        if at(src, end) == b':' && at(src, end + 1) != b':' && self.top().ternaries == 0 {
+            return (Class::Label, end + 1);
+        }
+        if src[end..].starts_with(b"{{") {
+            return (Class::Stem, end);
+        }
+        (self.reserved(src, &src[start..end], end), end)
     }
 
     /// True for the first word of a macro tag.
@@ -776,4 +967,96 @@ fn group_end(src: &[u8], start: usize) -> usize {
 
 fn flags_end(src: &[u8], end: usize) -> usize {
     end + src[end..].iter().take_while(|byte| matches!(byte, b'i' | b'm' | b'x')).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut(src: &str) -> Vec<(Class, &str)> {
+        let mut cutter = Cutter::default();
+        let (mut tokens, mut start) = (Vec::new(), 0);
+        while start < src.len() {
+            let (class, end) = cutter.next(src.as_bytes(), start);
+            assert!(end > start && end <= src.len(), "no progress at {start} in {src:?}");
+            if !matches!(class, Class::Blank | Class::Comment) {
+                tokens.push((class, &src[start..end]));
+            }
+            start = end;
+        }
+        tokens
+    }
+
+    fn count(src: &str, class: Class) -> usize {
+        cut(src).into_iter().filter(|token| token.0 == class).count()
+    }
+
+    #[test]
+    fn a_space_hands_arguments_to_a_method() {
+        assert_eq!(count("foo -1; foo - 1; foo a; foo *b; foo * b; Foo -1; foo [1]; foo (1) + 2", Class::Argument), 5);
+        assert_eq!(count("foo if a; foo do; end; foo unless b\nfoo.bar rescue c", Class::Argument), 0);
+        assert_eq!(count("foo.bar a, x: 1; yield {1, 2}; puts :a; foo ::A; foo ->{ }; foo &.a; foo if: 1", Class::Argument), 7);
+        assert_eq!(count("p yield; with a yield b", Class::Argument), 1);
+        assert_eq!(count("a / b / c", Class::Infix(Level::Times)), 2);
+        assert_eq!(count("a /b/, %w(c d); x % (y)", Class::Regex), 1);
+    }
+
+    #[test]
+    fn a_brace_opens_a_block_or_a_tuple() {
+        assert_eq!(count("foo { a }; foo(1) { |b| b }; x = {1, 2}; [] of {A, B}; return {a, b}", Class::Open(Bracket::Block)), 2);
+        assert_eq!(count("->(x : A) { x }; -> { 1 }; ->(x : A) : B { x }; ->foo(A)", Class::Proc), 3);
+        assert_eq!(count("foo { |a, (b, c)| a | b }", Class::Close(Bracket::Params)), 1);
+    }
+
+    #[test]
+    fn a_colon_is_read_by_what_is_around_it() {
+        use Class::*;
+        let classes: Vec<Class> = cut("a ? :b : c").into_iter().map(|token| token.0).collect();
+        assert_eq!(classes, [Name, Question, Symbol, Otherwise, Name]);
+        assert_eq!(count("foo(a: 1, \"b\": 2); {if: 3}", Label), 3);
+        assert_eq!(count("x : A::B = :c; def f(&block : A, B -> C) : D", Typed), 3);
+        assert_eq!(count(":a? ; :[]=; :+; :\"a b\"; :a=", Symbol), 5);
+    }
+
+    #[test]
+    fn a_type_ends_in_a_star_or_a_mark() {
+        assert_eq!(count("x : Char*; y : String? = nil; f(A**, B*); a * b; z : A -> ; 1..", Class::Postfix), 6);
+        assert_eq!(count("x == A ? b : c; a.b? ? 1 : 2", Class::Question), 2);
+    }
+
+    #[test]
+    fn an_if_ends_a_statement_or_starts_a_block() {
+        assert_eq!(count("return if a; b = c if d; e unless f; next while g", Class::Modifier), 4);
+        assert_eq!(count("a = if b then c else d end", Class::Modifier), 0);
+        assert_eq!(count("a.if; a.end; def end; end; x.class", Class::Keyword), 2);
+    }
+
+    #[test]
+    fn a_newline_ends_what_is_complete() {
+        assert_eq!(count("a +\nb\n  # c\n  .d\ne", Class::Newline), 1);
+        assert_eq!(count("f(a,\nb\n)\nreturn\nx", Class::Newline), 2);
+        assert_eq!(count("foo a,\n b\nfoo \\\n c\n", Class::Newline), 2);
+    }
+
+    #[test]
+    fn strings_hand_out_the_code_in_them() {
+        let texts = |src| cut(src).into_iter().map(|token| token.1).collect::<Vec<&str>>();
+        assert_eq!(texts("\"a #{f(\"b\")} c\""), ["\"", "a ", "#{", "f", "(", "\"b\"", ")", "}", " c", "\""]);
+        assert_eq!(texts("%(a (b) c); %q(#{); 'x'; '\\''"), ["%(a (b) c)", ";", "%q(#{)", ";", "'x'", ";", "'\\''"]);
+        assert_eq!(texts("f <<-A, 1\n a\n A\nb"), ["f", " ", "<<-A", ",", "1", "\n a\n A", "\n", "b"]);
+        assert_eq!(cut("\"a\nb"), [(Class::Broken, "\"a\nb")]);
+    }
+
+    #[test]
+    fn a_macro_writes_names_and_blocks() {
+        use Class::*;
+        let classes: Vec<Class> = cut("def {{a}}_b=(c)").into_iter().map(|token| token.0).collect();
+        assert_eq!(classes, [
+            Keyword, Open(Bracket::Macro), Name, Close(Bracket::Macro), Tail, Open(Bracket::Call), Name, Close(Bracket::Call),
+        ]);
+        assert_eq!(count("{% if a %}\nb\n{% else %}\nc\n{% end %}", Control), 3);
+        assert_eq!(count("x = {% if a %} 1 {% else %} 2 {% end %}\ny", Open(Bracket::Chosen)), 1);
+        // One `end` closes the block both arms open.
+        assert_eq!(count("{% if a %}\nif b\n{% else %}\nif c\n{% end %}\nd\nend\ne", Keyword), 2);
+    }
 }
