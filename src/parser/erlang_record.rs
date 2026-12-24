@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use super::erlang_tree::{Clause, Expr, Node, Try};
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
-use crate::facts::{Import, IMPORT_MODULE, VIS_PUBLIC};
+use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 
 /// The macros the compiler defines, which are constants.
 const PREDEFINED: &[&str] = &[
@@ -34,6 +34,24 @@ fn single(body: &Expr) -> Option<&Expr> {
             (!matches!(only.node, Node::Match(..) | Node::Case(..) | Node::Try(_) | Node::Body(_))).then_some(only)
         }
         _ => None,
+    }
+}
+
+/// `-export([f/1])`
+fn exported(item: &Expr) -> Option<(String, usize)> {
+    match &item.node {
+        Node::Merge(sides) => match (&sides[0].node, &sides.get(1)?.node) {
+            (Node::Atom(name), Node::Number(arity)) => Some((name.clone(), *arity)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn items(expr: &Expr) -> &[Expr] {
+    match &expr.node {
+        Node::List(items) => items,
+        _ => std::slice::from_ref(expr),
     }
 }
 
@@ -69,7 +87,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// Reads an expression for its events.
     fn statement(&mut self, expr: &Expr) {
         match &expr.node {
-            Node::Attribute(..) => {}
+            Node::Attribute(name, items) => self.attribute(name, items, expr.line),
             Node::Function(clauses) => self.function(clauses, expr),
             Node::Body(items) => items.iter().for_each(|item| self.statement(item)),
             Node::Match(target, value) => {
@@ -79,6 +97,45 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Case(of, clauses) => self.choose(of, clauses, expr.line, None),
             Node::Try(parts) => self.attempt(parts, None),
             _ => self.plain(expr),
+        }
+    }
+
+    fn attribute(&mut self, name: &str, args: &[Expr], line: u32) {
+        let first = args.first().and_then(Expr::name);
+        match name {
+            "module" => self.module = first.map(str::to_string),
+            "export" => self.exports.extend(args.iter().flat_map(items).filter_map(exported)),
+            "compile" => {
+                self.open |= args.iter().flat_map(items).any(|option| option.name() == Some("export_all"));
+            }
+            "behaviour" | "behavior" => first.into_iter().for_each(|module| self.uses(module, line)),
+            "include" | "include_lib" => {
+                if let Some(Expr { node: Node::Text(path), .. }) = args.first() {
+                    let import = Import { line, module: path.clone(), kind: IMPORT_STAR, ..Import::default() };
+                    self.sink.facts().imports.push(import);
+                }
+            }
+            "import" => {
+                let Some(module) = first else { return };
+                let names = args[1..].iter().flat_map(items).filter_map(exported);
+                let imports = names.map(|(name, _)| Import {
+                    line,
+                    module: module.to_string(),
+                    alias: name.clone(),
+                    name,
+                    kind: IMPORT_MODULE,
+                });
+                self.sink.facts().imports.extend(imports);
+            }
+            "define" => args.iter().skip(1).for_each(|value| self.plain(value)),
+            "record" => {
+                for field in args.iter().flat_map(items) {
+                    if let Node::Match(_, value) = &field.node {
+                        self.plain(value);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

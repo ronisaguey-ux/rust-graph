@@ -41,6 +41,10 @@ pub(crate) mod nim_scan;
 #[path = "../crates/deep-grammars/src/batch_e/nim_tokens.rs"]
 pub(crate) mod nim_tokens;
 
+/// The Erlang cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_d/erlang_tokens.rs"]
+pub(crate) mod erlang_tokens;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Ident,
