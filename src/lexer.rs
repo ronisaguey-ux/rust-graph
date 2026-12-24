@@ -329,7 +329,7 @@ impl<'a> Lexer<'a> {
                 let needs_line_start = open.starts_with('=');
                 if !needs_line_start || self.pos == self.line_start {
                     self.pos += open.len();
-                    if self.lang.nested_comments && *open == "/*" {
+                    if self.lang.nested_comments {
                         self.skip_block_nested(open.as_bytes(), close.as_bytes());
                     } else {
                         self.skip_until(close.as_bytes());
@@ -989,6 +989,9 @@ impl<'a> Lexer<'a> {
             // hundreds of other forms' names on its line and the deep reader,
             // which does track the string across lines, could not match them.
             || self.lang.tag == "CLJ"
+            // OCaml's strings carry raw newlines too: a deprecation notice
+            // written over several lines filed its prose as code.
+            || self.lang.tag == "ML"
             || self.lang.tag == "RS";
         // A Go raw string has no escapes: a backslash is an ordinary byte, so
         // `\\?\` closes at its final backtick rather than swallowing it.
@@ -1578,6 +1581,18 @@ impl<'a> Lexer<'a> {
             self.skip_until(b"]]");
             return self.token(Kind::Str, start, line, col);
         }
+        // OCaml's quoted string, `{|...|}` or `{id|...|id}`, has no escapes.
+        if self.lang.tag == "ML" && byte == b'{' {
+            let name = self.src[start + 1..].iter().take_while(|b| b.is_ascii_lowercase() || **b == b'_').count();
+            if self.src.get(start + 1 + name) == Some(&b'|') {
+                let mut close = vec![b'|'];
+                close.extend_from_slice(&self.src[start + 1..start + 1 + name]);
+                close.push(b'}');
+                self.pos += name + 2;
+                self.skip_until(&close);
+                return self.token(Kind::Str, start, line, col);
+            }
+        }
         // Ruby single-character literals (`?/`, `?'`, `?"`, `?#`, `?%`, `?\\`)
         // when a value is expected: never let `?/`, `?'`, or `?%` open a regex,
         // string, or percent literal.
@@ -1808,5 +1823,12 @@ mod tests {
         .map(|tok| &src_text[tok.start as usize..tok.end as usize])
         .collect();
         assert_eq!(strs, ["'\\000'", "'\\uFEFF'", "'\\u0000'", "'\\U0010FFFF'"]);
+    }
+
+    #[test]
+    fn ocaml_comments_nest_and_strings_run_over_lines() {
+        assert_eq!(words("ml", "(* a (* b *) c *) d"), ["d"]);
+        assert_eq!(words("ml", "f \"one\ntwo\" g"), ["f", "g"]);
+        assert_eq!(words("ml", "f {|a \" b|} {id|a |} b|id} g"), ["f", "g"]);
     }
 }

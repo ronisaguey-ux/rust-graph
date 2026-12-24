@@ -715,6 +715,8 @@ pub const LANGUAGES: &[Language] = &[
         blocks: Blocks::Column,
         line_comments: &[],
         block_comments: &[("(*", "*)")],
+        // A doc comment's code example holds comments of its own.
+        nested_comments: true,
         quotes: b"\"",
         ident_extra: b"'",
         semicolons: false,

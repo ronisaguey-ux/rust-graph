@@ -206,6 +206,140 @@ fn ocaml_lexes_comments_strings_characters_and_type_variables() {
 }
 
 #[test]
+fn ocaml_lexes_attributes_extensions_and_literal_forms() {
+    // Attributes and `%name` are trivia; `[%e ...]` is one token wherever it
+    // stands; a quoted string has no escapes; `'\''` is one character.
+    assert_eq!(
+        significant(
+            &OCAML,
+            r#"let[@inline] f x = x [@@ocaml.warning "-3"] [@@@alert a "]"] let%lwt y = [%e [z]] in {id|a "b|} |id} 1. 2.e3 0x1p-3 3L '\'' 'é'"#,
+        ),
+        [
+            "let", "identifier", "identifier", "=", "identifier", "let", "identifier", "=", "extension", "in", "string",
+            "number", "number", "number", "number", "char", "char"
+        ]
+    );
+}
+
+#[test]
+fn ocaml_reads_operator_runs_by_their_first_byte() {
+    assert_eq!(
+        significant(&OCAML, "a >>= b |> c @@ d *. e ** f lsl g +. h - i ~-j !k != l := m <- n || o |] .."),
+        [
+            "identifier", "infix_operator", "identifier", "infix_operator", "identifier", "concat_operator", "identifier",
+            "multiplicative_operator", "identifier", "**", "identifier", "lsl", "identifier", "+.", "identifier", "-",
+            "identifier", "prefix_operator", "identifier", "!", "identifier", "!=", "identifier", ":=", "identifier",
+            "<-", "identifier", "||", "identifier", "|]", ".."
+        ]
+    );
+    let src = "let ( >>= ) m f = bind m f\n\
+               let ( let* ) = ( >>= )\n\
+               let run x = x >>= fun y -> f y |> g @@ h (a *. 2.) ** 3.\n\
+               let total r = !r + ~-1 + List.fold_left ( + ) 0 [ 1; 2 ]\n\
+               let main = let* v = run 1 in v\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in operator expressions");
+}
+
+#[test]
+fn ocaml_reads_labels_in_arguments_parameters_and_types() {
+    assert_eq!(
+        significant(&OCAML, "f ~x ~y:1 ?z ?w:2 ~-3 ?-4"),
+        [
+            "identifier", "~", "identifier", "label", "number", "?", "identifier", "optional_label", "number",
+            "prefix_operator", "number", "prefix_operator", "number"
+        ]
+    );
+    let src = "val wait : ?mutex:Mutex.t -> f:(int -> 'a) -> 'a t\n\
+               let protect ~(finally : unit -> unit) ?(retries = 3) ?limit:(n = 1) ~f work = work ()\n\
+               let run = protect ~finally:(fun () -> ()) ?retries ~f:g ~limit:2 work\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes around labels");
+}
+
+#[test]
+fn ocaml_reads_type_parameters_manifests_and_constructor_forms() {
+    let src = "type (+'a, !'b) t = ('a, 'b) Result.t\n\
+               type fpclass = Stdlib.fpclass =\n  | FP_normal\n  | FP_zero\n\
+               type engine_id = ..\n\
+               type M.tag += Paused\n\
+               type 'a mode = Input : input mode | Output : output mode\n\
+               type 'a l = 'a list = [] | (::) of 'a * 'a l\n\
+               type e = [`Retry of int | `Fatal] and p = private int\n\
+               type r = { f : 'a. 'a -> 'a; g : < get : int; .. > }\n\
+               val copy : (< .. > as 'a) -> 'a\n\
+               exception Undefined = Lazy.Undefined\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in type definitions");
+}
+
+#[test]
+fn ocaml_reads_signatures_functors_and_module_constraints() {
+    let src = "open! Stdlib\n\
+               module Make (Ord : OrderedType) : S with type elt = Ord.t = struct type elt = Ord.t end\n\
+               module E : sig\n  type t\n  exception Closed\n  module Infix : sig val ( >>= ) : t -> t end\n\
+               include module type of struct include Lwt end\nend = struct type t = int end\n\
+               module M = Map.Make (struct type t = int let compare = compare end)\n\
+               module rec A : sig type t end = struct type t = int end and B : S = B0\n\
+               module F = functor (X : S) () -> struct include X end\n\
+               include S with type t := t and module N = P\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in module items");
+}
+
+#[test]
+fn ocaml_reads_or_tuple_alias_and_exception_patterns() {
+    let src = "let f = function\n\
+               | Some {state = St_on _} | None -> ()\n\
+               | Lwt.Return x -> x\n\
+               | hd :: tl as l -> l\n\
+               | `Retry a', `Retry b' -> a'\n\
+               | 'a' .. 'z' | '_' -> 1\n\
+               | -1 -> 0\n\
+               | { M.content = x; next; _ } -> x\n\
+               | exception Not_found -> ()\n\
+               let event, push = create ()\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in patterns");
+}
+
+#[test]
+fn ocaml_reads_tuples_local_bindings_coercions_and_paths() {
+    let src = "let make sx = if sx > 0 then begin\n  for x = 0 to sx do set x done;\nend; begin end\n\
+               let a = 1 lsr 3 and b = 2\n\
+               let f () =\n  let open Lwt.Infix in\n  let module M = Map.Make (String) in\n\
+               let exception Found of int in\n  let c = (Obj.obj (Obj.field b 0) : unit -> 'arg) in\n\
+               let r = { r with M.x = 1; y } and p = (module M : S) and q = (x :> t) in\n\
+               try M.Filter.run e with exn when M.Filter.run exn -> obj#m (new c) a, b\n\
+               let rec under : type u c. (u, c) p -> u = fun (type a) p -> p\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in expressions");
+}
+
+#[test]
+fn ocaml_reads_classes_class_types_and_first_class_modules() {
+    let src = "class type ['a] push = object\n  inherit abstract\n  method size : int\n  method set : 'a. 'a -> unit\nend\n\
+               class virtual base ?(limit = 3) () = object (self : 'self)\n  inherit parent limit as super\n\
+               \x20 val mutable count = 0\n  method virtual private clean : unit\n  method! run x = self#go x; count <- x\n\
+               \x20 method private virtual stop : unit -> unit\nend\nand other = base ()\n\
+               class mapper : ?depth:int -> unit -> object method depth : int end\n\
+               type flag = bool = false | true\n\
+               type 'a key = (module ID with type t = 'a)\n\
+               let same (type a) ((module A) : a key) (module B : ID) = let p'' = A.id in p''\n\
+               type table = int Map.Make(Ord).t\n\
+               let later = lazy begin run 1 begin fun () -> () end end\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in classes");
+}
+
+#[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
     assert_eq!(
         significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),

@@ -43,6 +43,17 @@ const RS_NOISE: [&str; 20] = [
 const GO_NOISE: [&str; 13] = [
     "if", "else", "for", "return", "var", "const", "defer", "go", "chan", "select", "switch", "case", "default",
 ];
+/// OCaml's reserved words. None is ever a callee or an argument, while the
+/// words [`NOISE`] lists for other languages (`raise`, `ref`, `not`, `go`) are
+/// ordinary OCaml functions: `split l in (a, b)` filed a call to `in`, and
+/// `raise Not_found` filed nothing for `raise`.
+pub(crate) const ML_NOISE: [&str; 54] = [
+    "and", "as", "assert", "begin", "class", "constraint", "do", "done", "downto", "else", "end", "exception",
+    "external", "for", "fun", "function", "functor", "if", "in", "include", "inherit", "initializer", "lazy", "let",
+    "match", "method", "module", "mutable", "new", "nonrec", "object", "of", "open", "or", "private", "rec", "sig",
+    "struct", "then", "to", "try", "type", "val", "virtual", "when", "while", "with", "mod", "land", "lor",
+    "lxor", "lsl", "lsr", "asr",
+];
 const NAMED_ARGS_WITH_COLON: [&str; 5] = ["RB", "CR", "SWIFT", "DART", "EX"];
 /// Words [`NOISE`] lists for another language that are ordinary Kotlin names.
 /// `my` is Perl's declarator and `let` is a stdlib function Kotlin calls:
@@ -2396,6 +2407,16 @@ impl Emit<'_> {
             self.skip_kt_fun_header();
             return;
         }
+        if self.lang.tag == "ML" {
+            // `let f x y =`, `fun x y ->`: the names are bound, not applied.
+            if matches!(word.as_str(), "let" | "and" | "fun" | "method") {
+                self.ml_binding_head(word == "fun");
+                return;
+            }
+            if self.ml_annotation() {
+                return;
+            }
+        }
         // Swift's `defer { … }` is a statement keyword, never a name: the CST
         // writes the block's calls and nothing for the word itself.
         let go_word = match word.as_str() {
@@ -2449,6 +2470,8 @@ impl Emit<'_> {
             RS_NOISE.contains(&word.as_str())
         } else if self.lang.tag == "GO" {
             GO_NOISE.contains(&word.as_str())
+        } else if self.lang.tag == "ML" {
+            ML_NOISE.contains(&word.as_str())
         } else {
             // Swift's `try` marks a throwing call and names no value: the CST
             // writes `try build()` as the call alone, so the word is noise here.
@@ -3022,6 +3045,103 @@ impl Emit<'_> {
     }
 
     /// `system "ls"` and `f x y`: the name just emitted was a call after all.
+    /// Skip an OCaml binding head at the cursor: `let f x (y, z) : t =` up to
+    /// its `=`, `fun x y ->` up to its arrow. Only the default of an optional
+    /// parameter, `?(x = f y)`, is an expression, and its calls are kept.
+    fn ml_binding_head(&mut self, function: bool) {
+        self.pos += 1;
+        let mut open = Vec::new();
+        while let Some(token) = self.tok(0) {
+            let raw = &self.src[token.start as usize..token.end as usize];
+            if token.kind == Kind::Ident {
+                if open.is_empty() && matches!(raw, b"in" | b"open" | b"module" | b"exception") {
+                    return;
+                }
+            } else if token.kind == Kind::Op {
+                match raw {
+                    b"(" | b"[" | b"{" => open.push(raw[0]),
+                    b")" | b"]" | b"}" => {
+                        if open.pop().is_none() {
+                            return;
+                        }
+                    }
+                    b"=" if open.last() == Some(&b'(') => {
+                        self.pos += 1;
+                        let mut default = String::new();
+                        self.list(&mut default, b')', true);
+                        open.pop();
+                        continue;
+                    }
+                    b"=" | b"->" if open.is_empty() && function == (raw == b"->") => {
+                        self.pos += 1;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// Skip the name an OCaml attribute or extension node opens with. An
+    /// attribute, `[@@deprecated "..."]`, says nothing the program computes and
+    /// goes whole; an extension, `[%expr e]` or `match%lwt e with`, holds code.
+    fn ml_annotation(&mut self) -> bool {
+        let start = self.toks[self.pos].start as usize;
+        let sigils = self.src[..start].iter().rev().take_while(|byte| matches!(**byte, b'@' | b'%')).count();
+        let Some(before) = (start - sigils).checked_sub(1).filter(|_| sigils > 0) else { return false };
+        let in_brackets = self.src[before] == b'[';
+        if in_brackets && self.src[start - 1] == b'@' {
+            let mut depth = 0usize;
+            while self.pos < self.toks.len() {
+                match self.op_byte(0) {
+                    b'[' => depth += 1,
+                    b']' if depth == 0 => break,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                self.pos += 1;
+            }
+            return true;
+        }
+        let after_keyword = self.toks[..self.pos]
+            .iter()
+            .rfind(|token| token.kind == Kind::Ident)
+            .is_some_and(|token| token.end as usize == before + 1 && ML_NOISE.contains(&lexeme(self.src, token, self.lang).as_str()));
+        if self.src[start - 1] != b'%' || !(in_brackets || after_keyword) {
+            return false;
+        }
+        self.pos += 1;
+        while self.is_op(0, b".") && self.word(1).is_some() {
+            self.pos += 2;
+        }
+        true
+    }
+
+    /// Whether the OCaml name that starts at byte `start` is an argument of the
+    /// application before it, `x` in `f x (g y)` and in `f ~key:x (g y)`, or a
+    /// type variable.
+    fn ml_argument(&self, start: usize) -> bool {
+        // `'a list`: a type variable is applied to nothing.
+        if start > 0 && self.src[start - 1] == b'\'' {
+            return true;
+        }
+        let Some(mut at) = self.toks[..self.pos].iter().rposition(|token| token.start as usize == start) else {
+            return false;
+        };
+        while at > 0 && matches!(self.op_byte_at(at - 1), b'~' | b'?' | b'!' | b'`') {
+            at -= 1;
+        }
+        let Some(before) = at.checked_sub(1).map(|at| &self.toks[at]) else { return false };
+        match before.kind {
+            Kind::Ident => !ML_NOISE.contains(&lexeme(self.src, before, self.lang).as_str()),
+            Kind::Str | Kind::Num => true,
+            Kind::Op if self.raw_is(before, b":") => at >= 3 && matches!(self.op_byte_at(at - 3), b'~' | b'?'),
+            Kind::Op => [&b")"[..], b"]", b"}"].iter().any(|close| self.raw_is(before, close)),
+            _ => false,
+        }
+    }
+
     fn juxtaposed(&mut self, out: &mut String, close: u8, line: u32, ident_start: usize) {
         if self.depth >= MAX_EMIT_DEPTH {
             return;
@@ -3030,6 +3150,9 @@ impl Emit<'_> {
         let is_value = matches!(next.kind, Kind::Ident | Kind::Str | Kind::Num)
             || (self.lang.apply_calls && self.op_byte(0) == b'(');
         if !is_value || next.line != line || !out.ends_with("\"]") {
+            return;
+        }
+        if self.lang.tag == "ML" && self.ml_argument(ident_start) {
             return;
         }
         if self.lang.tag == "SH" {
@@ -3073,6 +3196,8 @@ impl Emit<'_> {
             &JS_NOISE
         } else if self.lang.tag == "PY" {
             &PY_NOISE
+        } else if self.lang.tag == "ML" {
+            &ML_NOISE
         } else {
             &NOISE
         };
@@ -3091,7 +3216,11 @@ impl Emit<'_> {
             let mut count = 0;
             while let Some(token) = self.tok(0) {
                 let atom = matches!(token.kind, Kind::Ident | Kind::Str | Kind::Num) || self.op_byte(0) == b'(';
-                if !atom {
+                // `if f a then ()`: a reserved word ends the application.
+                let reserved = self.lang.tag == "ML"
+                    && token.kind == Kind::Ident
+                    && self.word(0).is_some_and(|word| ML_NOISE.contains(&word.as_str()));
+                if !atom || reserved {
                     break;
                 }
                 let mut value = String::new();
@@ -3372,7 +3501,7 @@ impl Emit<'_> {
                 // Java's `->` opens a lambda body; read as a member separator
                 // it named `key.new` and `key.key` where the source has a
                 // parameter and a body.
-                || (self.is_op(0, b"->") && !matches!(self.lang.tag, "KT" | "JAVA" | "SH"))
+                || (self.is_op(0, b"->") && !matches!(self.lang.tag, "KT" | "JAVA" | "SH" | "ML"))
                 // Lua has no `::` scope operator: `::name::` is a goto label,
                 // and chaining through it glued the next statement's call onto
                 // the label's name (`err::post_rpc_event(...)`).
@@ -3434,7 +3563,9 @@ impl Emit<'_> {
                 self.list(&mut index, b']', false);
                 continue;
             }
-            if self.op_byte(0) == b'(' {
+            // OCaml applies by juxtaposition, and a group is one more argument
+            // (`min (f x) (g y)`): `juxtaposed` reads them together.
+            if self.op_byte(0) == b'(' && self.lang.tag != "ML" {
                 // `f()()`, `Function(source)()`: the CST records the inner call
                 // and nothing else — the outer call, its target and its
                 // arguments never reach the record.
