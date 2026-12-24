@@ -287,6 +287,10 @@ impl<'a> Walker<'a> {
         let is_safe_callee = |path: &str| -> bool {
             !path.is_empty() && !matches!(path, "if" | "case" | "cond" | "with" | "for" | "fn" | "try")
         };
+        let is_non_pos_line = |ln: u32| -> bool {
+            let c = per_line_code.get(ln as usize).map(String::as_str).unwrap_or("");
+            !c.starts_with("def") && !c.contains("->")
+        };
         let safe_call_idx: Vec<usize> = self
             .facts
             .symbols
@@ -294,7 +298,9 @@ impl<'a> Walker<'a> {
             .map(|sym| {
                 sym.calls
                     .iter()
-                    .position(|c| is_safe_callee(&c.path) && c.line != sym.line && c.path != sym.name)
+                    .position(|c| is_safe_callee(&c.path) && c.line != sym.line && c.path != sym.name && is_non_pos_line(c.line))
+                    .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path) && c.line != sym.line && is_non_pos_line(c.line)))
+                    .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path) && c.line != sym.line))
                     .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path)))
                     .unwrap_or(0)
             })
@@ -356,25 +362,39 @@ impl<'a> Walker<'a> {
                 if matches!(prev, b'=' | b'!' | b'<' | b'>') || matches!(next, b'=' | b'>') { continue; }
                 let lhs = code[..ep].trim_end();
                 let mut tlists: Vec<Vec<String>> = Vec::new();
+                if lhs.starts_with("assert ") || lhs == "assert" {
+                    tlists.push(vec!["assert".to_string()]);
+                }
                 let lhs_no_assert = lhs.strip_prefix("assert ").unwrap_or(lhs).trim_start();
                 let lhs_unpct = lhs_no_assert.strip_prefix('%').unwrap_or(lhs_no_assert);
-                if (lhs_unpct.starts_with('{') && lhs_unpct.ends_with('}')) || (lhs_unpct.starts_with('[') && lhs_unpct.ends_with(']')) {
-                    let inner = &lhs_unpct[1..lhs_unpct.len() - 1];
+                if (lhs_unpct.starts_with('{') && lhs_unpct.ends_with('}'))
+                    || (lhs_unpct.starts_with('[') && lhs_unpct.ends_with(']'))
+                    || (lhs_unpct.starts_with("<<") && lhs_unpct.ends_with(">>"))
+                {
+                    let inner = if lhs_unpct.starts_with("<<") {
+                        &lhs_unpct[2..lhs_unpct.len() - 2]
+                    } else {
+                        &lhs_unpct[1..lhs_unpct.len() - 1]
+                    };
                     let mut list_full: Vec<String> = Vec::new();
                     let mut list_nolit: Vec<String> = Vec::new();
-                    for part in inner.split(',') {
-                        let pt = part.trim();
-                        // Handle `key: val` inside map pattern `%{tuple: bdd}`
-                        if let Some((k, _)) = pt.split_once(':') {
-                            let kt = k.trim();
-                            if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
-                                tlists.push(vec![kt.to_string()]);
-                                list_full.push(kt.to_string());
-                                list_nolit.push(kt.to_string());
-                                continue;
+                    for part in inner.split([',', '|']) {
+                        let pt = part.trim().trim_matches(|c| matches!(c, '{' | '}' | '[' | ']' | '(' | ')')).trim();
+                        if pt.is_empty() || pt.starts_with('"') || pt.starts_with('\'') { continue; }
+                        // Handle `key: val` inside map pattern `%{tuple: bdd}` (skip `::` bitstring spec)
+                        if let Some(colon) = pt.find(':') {
+                            if colon > 0 && pt.as_bytes().get(colon + 1) != Some(&b':') {
+                                let kt = pt[..colon].trim().trim_start_matches('^');
+                                if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
+                                    tlists.push(vec![kt.to_string()]);
+                                    list_full.push(kt.to_string());
+                                    list_nolit.push(kt.to_string());
+                                    continue;
+                                }
                             }
                         }
-                        let clean = pt.strip_prefix(':').unwrap_or(pt);
+                        let before_spec = pt.split("::").next().unwrap_or(pt).trim();
+                        let clean = before_spec.trim_start_matches([':', '^']);
                         if !clean.is_empty() && is_id_start(clean.as_bytes()[0]) && clean.bytes().all(is_id_cont) {
                             list_full.push(clean.to_string());
                             if !matches!(clean, "true" | "false" | "nil") {
@@ -387,10 +407,15 @@ impl<'a> Walker<'a> {
                 }
                 let lb = lhs.as_bytes();
                 let mut li = lb.len();
-                while li > 0 && is_id_cont(lb[li - 1]) { li -= 1; }
-                let nm = &lhs[li..];
+                while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') { li -= 1; }
+                let nm = lhs[li..].trim_start_matches('.');
                 if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
                     tlists.push(vec![nm.to_string()]);
+                    if let Some((_, tail)) = nm.rsplit_once('.') {
+                        if !tail.is_empty() && is_id_start(tail.as_bytes()[0]) {
+                            tlists.push(vec![tail.to_string()]);
+                        }
+                    }
                 }
                 for tlist in tlists {
                     if emitted_a.insert(tlist.clone()) {
@@ -1311,6 +1336,16 @@ fn elixir_scan_expr(src: &[u8], start: usize, end: usize, depth: u32, st: &mut E
             st.push_zero();
             i += if src[i + 1] == b'\\' && i + 2 < end { 3 } else { 2 };
             continue;
+        }
+        if matches!(b, b'[' | b'{') {
+            let close = if b == b'[' { b']' } else { b'}' };
+            let mut k = i + 1;
+            while k < end && src[k].is_ascii_whitespace() { k += 1; }
+            if k < end && src[k] == close {
+                st.push_zero();
+                i = k + 1;
+                continue;
+            }
         }
         if b.is_ascii_digit() {
             st.push_zero();
