@@ -1573,183 +1573,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// The value a C# generic invocation writes: the callee's name, then each
-    /// type argument's name, then the arguments' value, merged. Every call
-    /// inside the arguments is recorded on the way, because it is part of the
-    /// same statement to the one-pass reader.
-    pub(crate) fn cs_generic_invocation(&mut self, id: u32) -> String {
-        let children = self.children(id);
-        let mut callee_form: Option<String> = None;
-        let mut type_args: Vec<String> = Vec::new();
-        let mut args_form: Option<String> = None;
-        let mut trailing: Vec<String> = Vec::new();
-        for (index, &child) in children.iter().enumerate() {
-            let kind = self.kind(child);
-            if index == 0 {
-                // `new Action(() => Map(x)).Go<Ex>(y)`: the callee is a member
-                // access whose receiver is itself a call. The name alone dropped
-                // that receiver, so `Action` lost its row. Form the receiver first,
-                // so its call is recorded before the outer call's arguments, as
-                // the source reads.
-                if self.language.name == "csharp" && self.kind(child) == "member_access" {
-                    let object = self.children(child).into_iter().find(|&part| !self.is_layout(part) && self.kind(part) != ".");
-                    if let Some(object) = object.filter(|&object| self.value_root_call(object).is_some()) {
-                        let value = self.form(object);
-                        if !value.is_empty() && value != "0" {
-                            trailing.push(value);
-                        }
-                    }
-                }
-                let path = self.path_of(child);
-                if !path.is_empty() && !path.starts_with('.') {
-                    if matches!(self.kind(child), "member_access" | "conditional_member_access" | "element_access") {
-                        if let Some(&object) = self.children(child).first() {
-                            self.form(object);
-                        }
-                    }
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &path);
-                    out.push(']');
-                    callee_form = Some(out);
-                } else {
-                    let mut out = self.form(child);
-                    if path.starts_with('.') {
-                        let name = path.trim_start_matches('.');
-                        if !name.is_empty() {
-                            let mut n = "[\"n\",".to_string();
-                            push_string(&mut n, name);
-                            n.push(']');
-                            out = if out == "0" || out.is_empty() {
-                                n
-                            } else {
-                                format!("[\"m\",[{out},{n}]]")
-                            };
-                        }
-                    }
-                    if !out.is_empty() && out != "0" {
-                        callee_form = Some(out);
-                    }
-                }
-                continue;
-            }
-            if kind == "type_arguments" {
-                for arg in self.children(child) {
-                    if matches!(self.kind(arg), "<" | ">" | ">>" | ",")
-                        || (self.is_layout(arg) && self.leaf_name(arg).is_none())
-                    {
-                        continue;
-                    }
-                    let form = self.form(arg);
-                    if !form.is_empty() && form != "0" {
-                        type_args.push(form);
-                    } else if let Some(word) = self.leaf_name(arg) {
-                        let mut out = "[\"n\",".to_string();
-                        push_string(&mut out, &word);
-                        out.push(']');
-                        type_args.push(out);
-                    }
-                }
-                continue;
-            }
-            if matches!(kind, "arguments" | "argument_list") {
-                self.delim_depth += 1;
-                let mut items: Vec<String> = Vec::new();
-                for arg in self.children(child) {
-                    if self.is_layout(arg) {
-                        continue;
-                    }
-                    items.push(self.form(arg));
-                }
-                self.delim_depth -= 1;
-                match items.len() {
-                    0 => {}
-                    1 => args_form = Some(items.pop().unwrap_or_else(|| "0".to_string())),
-                    _ => args_form = Some(format!("[\"t\",[{}]]", items.join(","))),
-                }
-                continue;
-            }
-            if self.is_layout(child) {
-                continue;
-            }
-            let value = self.form(child);
-            if !value.is_empty() && value != "0" {
-                trailing.push(value);
-            }
-        }
-        // Merge helper that flattens a nested `["m",[...]]` (e.g. from a generic
-        // type argument like `IEnumerable<Color>`) so it matches the one-pass
-        // reader's flat merge.
-        let push_flat = |out: &mut Vec<String>, form: String| {
-            if let Some(inner) = form.strip_prefix("[\"m\",[").and_then(|s| s.strip_suffix("]]")) {
-                out.push(inner.to_string());
-            } else {
-                out.push(form);
-            }
-        };
-        let merge_vec = |items: Vec<String>| -> String {
-            match items.len() {
-                0 => "0".to_string(),
-                1 => items.into_iter().next().unwrap_or_else(|| "0".to_string()),
-                _ => format!("[\"m\",[{}]]", items.join(",")),
-            }
-        };
-        // The invocation is a call, and the one-pass reader writes a `c(...)`
-        // atom for the parentheses even when it splits the generic name into a
-        // merge. The merge alone carried no call at all, and a lexer value that
-        // is a call is compared against the calls of the merge: with none, the
-        // whole value was a loss (BinaryPrimitives.ReverseEndianness.cs wanted
-        // `call` inside the merge and the merge had none). The atom repeats
-        // the merge's names inside a call, so the scoped pool still carries
-        // them.
-        let call_atom = {
-            let mut items: Vec<String> = Vec::new();
-            if let Some(callee) = &callee_form {
-                items.push(callee.clone());
-            }
-            items.extend(type_args.iter().cloned());
-            if let Some(args) = &args_form {
-                items.push(args.clone());
-            }
-            format!("[\"c\",0,0,[{}]]", items.join(","))
-        };
-        // With two or more type arguments (`Foo<A, B>(x)`), the one-pass reader
-        // splits on `,` outside parentheses into a tuple: `m:[Foo, A]` then
-        // `m:[B, x]`.
-        if type_args.len() >= 2 {
-            let mut tuple = Vec::with_capacity(type_args.len() + 1);
-            let last_idx = type_args.len() - 1;
-            for (i, targ) in type_args.into_iter().enumerate() {
-                let mut elem = Vec::new();
-                if i == 0 {
-                    if let Some(c) = callee_form.take() {
-                        push_flat(&mut elem, c);
-                    }
-                }
-                push_flat(&mut elem, targ);
-                if i == last_idx {
-                    let a = args_form.take().unwrap_or_else(|| "0".to_string());
-                    elem.push(a);
-                    elem.extend(std::mem::take(&mut trailing));
-                }
-                tuple.push(merge_vec(elem));
-            }
-            tuple.push(call_atom.to_string());
-            return format!("[\"t\",[{}]]", tuple.join(","));
-        }
-        let mut parts = Vec::new();
-        if let Some(c) = callee_form {
-            push_flat(&mut parts, c);
-        }
-        for targ in type_args {
-            push_flat(&mut parts, targ);
-        }
-        let a = args_form.unwrap_or_else(|| "0".to_string());
-        parts.push(a);
-        parts.extend(trailing);
-        parts.push(call_atom.to_string());
-        merge_vec(parts)
-    }
-
     /// One call, at the line its callee is written on, named the way the source
     /// spells it. Returns its index in the symbol's call table, which is what
     /// the flow form's `["c",id,...]` names.
@@ -10123,19 +9946,7 @@ fn dotted_piece(text: &str) -> bool {
                 self.delim_depth += 1;
                 let out = match items.len() {
                     0 => "0".to_string(),
-                    1 => {
-                        let inner = self.form(items[0]);
-                        let node = &self.nodes[id as usize];
-                        if kind == "parenthesized_expression"
-                            && self.language.name == "csharp"
-                            && self.orig_src.get(node.start as usize) == Some(&b'[')
-                            && self.orig_src.get(node.end.saturating_sub(1) as usize) == Some(&b']')
-                        {
-                            format!("[\"t\",[{inner}]]")
-                        } else {
-                            inner
-                        }
-                    }
+                    1 => self.form(items[0]),
                     _ => self.tuple_form(&items),
                 };
                 self.delim_depth -= 1;
@@ -10486,18 +10297,6 @@ fn dotted_piece(text: &str) -> bool {
                     None => "0".to_string(),
                 }
             }
-            // C# `index++` / `index--` inside a condition (`if (index++ != 0)`)
-            // is a `postfix_expression`; read its operand so the condition
-            // keeps the variable name.
-            "postfix_expression" if self.language.name == "csharp" => {
-                match self.expression_child(id) {
-                    Some(child) => {
-                        let inner = self.form(child);
-                        format!("[\"m\",[{inner}]]")
-                    }
-                    None => "0".to_string(),
-                }
-            }
             // `s = ++star_s;` / `s = star_s++;`: an update evaluates its
             // operand, and the one-pass lexer writes the operand's name. Read
             // through the default arm the operand was a leaf and the value was
@@ -10733,88 +10532,6 @@ fn dotted_piece(text: &str) -> bool {
                     format!("[\"t\",[{}]]", forms.join(","))
                 }
             }
-            "array_initializer" | "collection_initializer" | "object_initializer"
-            | "anonymous_object" | "anonymous_body" | "with_expression"
-                if self.language.name == "csharp" =>
-            {
-                let mut groups: Vec<Vec<u32>> = Vec::new();
-                let mut cur: Vec<u32> = Vec::new();
-                for child in self.children(id) {
-                    if matches!(self.kind(child), "{" | "}" | "new" | "with") {
-                        continue;
-                    }
-                    if self.kind(child) == "," {
-                        if !cur.is_empty() {
-                            groups.push(std::mem::take(&mut cur));
-                        }
-                        continue;
-                    }
-                    if self.is_layout(child) || self.kind(child) == "=" {
-                        continue;
-                    }
-                    cur.push(child);
-                }
-                if !cur.is_empty() {
-                    groups.push(cur);
-                }
-                let mut parts = Vec::with_capacity(groups.len());
-                for g in groups {
-                    match g.len() {
-                        0 => {}
-                        1 => {
-                            let v = self.form(g[0]);
-                            // `["k"] = v`: `cs_preprocess` blanks `[` and `]`
-                            // so a string-keyed dictionary initializer parses as
-                            // `"k" = v`. Keep the key `0` alongside `v` instead
-                            // of dropping the constant LHS.
-                            if kind == "object_initializer" && self.kind(g[0]) == "assignment_expression" {
-                                let ac = self.children(g[0]);
-                                if !ac.is_empty() && self.form(ac[0]) == "0" {
-                                    parts.push(format!("[\"m\",[0,{v}]]"));
-                                    continue;
-                                }
-                            }
-                            parts.push(v);
-                        }
-                        _ => parts.push(self.merge_form(&g)),
-                    }
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => format!("[\"m\",[{}]]", parts[0]),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
-            "implicit_array_creation" | "array_specifier" | "array_size_specifier" | "stackalloc_expression"
-            | "implicit_creation"
-                if self.language.name == "csharp" =>
-            {
-                let mut parts = Vec::new();
-                for child in self.children(id) {
-                    if matches!(self.kind(child), "new" | "stackalloc" | "[" | "]" | ",") {
-                        continue;
-                    }
-                    if !self.is_layout(child) || self.leaf_name(child).is_some() {
-                        let v = self.form(child);
-                        // `new("All") { Patterns = ... }`: a non-empty argument
-                        // list (or bare argument/parenthesized child) evaluates
-                        // its argument constants even when its form is `0`,
-                        // whereas an empty `()` or `{}` has no arguments.
-                        let non_empty_arg = kind == "implicit_creation"
-                            && !matches!(self.kind(child), "object_initializer" | "collection_initializer" | "array_initializer")
-                            && (self.kind(child) != "argument_list"
-                                || self.children(child).into_iter().any(|c| !self.is_layout(c)));
-                        if v != "0" || non_empty_arg {
-                            parts.push(v);
-                        }
-                    }
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
             "collection_literal" | "tuple" | "list" | "set" | "pattern_list" | "array" | "tuple_pattern" | "list_pattern" | "array_pattern"
             | "collection_expression" => {
                 // Swift wraps a literal's elements in one `collection_body`
@@ -11025,24 +10742,6 @@ fn dotted_piece(text: &str) -> bool {
             "assignment" | "assignment_expression" | "augmented_assignment_expression" => {
                 let children = self.children(id);
                 let value = children.last().filter(|&&last| last != children[0]).map(|&last| self.form(last)).unwrap_or_else(|| "0".to_string());
-                if self.language.name == "csharp" {
-                    let binder = self.form(children[0]);
-                    if let Some(first) = children.first().copied() {
-                        if let Some(&last) = children.last().filter(|&&l| l != first) {
-                            let t_name = match self.kind(first) {
-                                "identifier" => Some(self.text_string(first)),
-                                "member_access" | "field_access" => Some(self.path_of(first)),
-                                _ => self.leaf_name(first),
-                            };
-                            if let Some(t_name) = t_name.filter(|s| !s.is_empty()) {
-                                self.cs_bind_constructed(t_name, last);
-                            }
-                        }
-                    }
-                    if binder != "0" {
-                        return format!("[\"m\",[{binder},{value}]]");
-                    }
-                }
                 // `cache['SHA1'] = cache['sha1'] = _sha1.sha1` nests: the right
                 // side is another assignment, and the one-pass lexer reads the
                 // line left to right, so its value names the inner binder too.
@@ -11252,28 +10951,6 @@ fn dotted_piece(text: &str) -> bool {
                 self.delim_depth -= 1;
                 out
             }
-            "tuple_element" if self.language.name == "csharp" => {
-                let mut parts = Vec::new();
-                for child in self.children(id) {
-                    if self.is_layout(child) && self.leaf_name(child).is_none() && self.kind(child) != "predefined_type" {
-                        continue;
-                    }
-                    let value = self.form(child);
-                    if value != "0" {
-                        parts.push(value);
-                    } else if let Some(word) = self.leaf_name(child).or_else(|| (self.kind(child) == "predefined_type").then(|| self.text_string(child))) {
-                        let mut out = "[\"n\",".to_string();
-                        push_string(&mut out, &word);
-                        out.push(']');
-                        parts.push(out);
-                    }
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
             // `UnsafeCell<State>`, `Vec<Entry>`: a generic type holds the base
             // and the type arguments, and both are names the lexer reads.
             "generic_type" | "generic_specialization" | "type_arguments" | "type_parameter_list" => {
@@ -11316,34 +10993,12 @@ fn dotted_piece(text: &str) -> bool {
                     let value = self.form(child);
                     if value != "0" {
                         parts.push(value);
-                    } else if self.language.name == "csharp" {
-                        if let Some(word) = self.leaf_name(child) {
-                            let mut out = "[\"n\",".to_string();
-                            push_string(&mut out, &word);
-                            out.push(']');
-                            parts.push(out);
-                        }
                     }
                 }
                 match parts.len() {
                     0 => "0".to_string(),
                     1 => parts.remove(0),
                     _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
-            "dimensions" if self.language.name == "csharp" => {
-                let mut parts = Vec::new();
-                for child in self.children(id) {
-                    if !self.is_layout(child) && !matches!(self.kind(child), "[" | "]" | ",") {
-                        parts.push(self.form(child));
-                    }
-                }
-                if parts.is_empty() {
-                    "0".to_string()
-                } else {
-                    // Sized dimensions (`new object?[0]`) form as a bracketed list
-                    // (`["t",[0]]`) to match the one-pass reader.
-                    format!("[\"t\",[{}]]", parts.join(","))
                 }
             }
             // Rust's and JavaScript's lexers have no keyword table for these:
@@ -11408,11 +11063,6 @@ fn dotted_piece(text: &str) -> bool {
                 out.push(']');
                 out
             }
-            // C#'s `string` and `float` are predefined type keywords (leaves
-            // whose text is `string` / `float`), not literals (`string_literal`
-            // / `real_literal`), so the one-pass reader writes `n:string` /
-            // `n:float`.
-            "string" | "float" | "bool" if self.language.name == "csharp" => format!("[\"n\",\"{kind}\"]"),
             "string" | "string_literal" | "number" | "integer" | "float" | "true" | "false"
             | "none" | "null" | "undefined" | "regex" | "comment"
             | "arrow_function" | "function_expression" | "generator_function" => "0".to_string(),
@@ -11660,22 +11310,6 @@ fn dotted_piece(text: &str) -> bool {
                 return false;
             };
             if self.kind(base) == "generic_specialization" {
-                return true;
-            }
-            id = base;
-        }
-        false
-    }
-
-    /// Whether a C# `member_access` is rooted at a `generic_name` or `generic_type`.
-    fn cs_has_generic_base(&self, mut id: u32) -> bool {
-        while matches!(self.kind(id), "member_access" | "conditional_member_access" | "member_access_expression") {
-            let Some(&base) = self.children(id).first() else {
-                return false;
-            };
-            if matches!(self.kind(base), "generic_name" | "generic_type")
-                || (self.kind(base) == "ERROR" && self.text(base).trim_ascii_end().ends_with(b">"))
-            {
                 return true;
             }
             id = base;
@@ -12225,34 +11859,6 @@ fn dotted_piece(text: &str) -> bool {
             }
         }
         let (path, mut receiver) = self.call_target(callee, receiver_call);
-        // `Unsafe.NullRef<T>()`: the type arguments sit beside the callee in the
-        // call, not inside it, and the one-pass reader keeps them as names
-        // beside the receiver (`m:[n:Unsafe.NullRef,n:T]`). The receiver named
-        // only the base, so every type argument was lost (Memory.cs,
-        // ReadOnlyMemory.cs: `n:T` missing on each line).
-        if self.language.name == "csharp" {
-            if let Some(type_args) = children.iter().copied().find(|&c| self.kind(c) == "type_arguments") {
-                let mut parts: Vec<String> = Vec::new();
-                if receiver != "0" {
-                    parts.push(receiver.clone());
-                }
-                for child in self.children(type_args) {
-                    if self.is_layout(child) {
-                        continue;
-                    }
-                    let value = self.form(child);
-                    if !value.is_empty() && value != "0" {
-                        parts.push(value);
-                    }
-                }
-                if !parts.is_empty() {
-                    receiver = match parts.len() {
-                        1 => parts.pop().unwrap_or_else(|| "0".to_string()),
-                        _ => format!("[\"m\",[{}]]", parts.join(",")),
-                    };
-                }
-            }
-        }
         // `concat { ... }` / `require "mod"`: a Lua call without parentheses is
         // read by the one-pass lexer as the callee's name beside its argument,
         // never as a call with a receiver. Write the name into the receiver
