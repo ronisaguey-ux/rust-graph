@@ -21,5 +21,6 @@ pub mod julia;
 pub mod lua;
 pub mod perl;
 pub mod r;
+pub mod r_tokens;
 pub mod yaml;
 pub mod zig;
