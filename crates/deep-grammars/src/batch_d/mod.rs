@@ -16,6 +16,7 @@ pub mod clojure;
 pub mod css;
 pub mod elixir;
 pub mod erlang;
+pub mod erlang_syntax;
 pub mod erlang_tokens;
 pub mod html;
 pub mod julia;
