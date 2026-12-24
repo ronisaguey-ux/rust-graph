@@ -112,6 +112,12 @@ impl<'s> Cursor<'s> {
         &self.src[start.min(self.pos)..self.pos.min(self.src.len())]
     }
 
+    /// The whole input, for a rule that reads more than one line back.
+    #[inline]
+    pub fn source(&self) -> &'s [u8] {
+        self.src
+    }
+
     #[inline]
     pub fn rest(&self) -> &'s [u8] {
         &self.src[self.pos.min(self.src.len())..]
