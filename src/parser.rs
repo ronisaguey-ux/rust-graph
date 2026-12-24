@@ -23,6 +23,8 @@ mod crystal;
 pub(crate) mod crystal_record;
 #[path = "parser/crystal_tree.rs"]
 pub(crate) mod crystal_tree;
+#[path = "parser/d.rs"]
+mod d;
 #[path = "parser/d_record.rs"]
 pub(crate) mod d_record;
 #[path = "parser/d_tree.rs"]
