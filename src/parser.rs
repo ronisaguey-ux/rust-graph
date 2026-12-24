@@ -9,7 +9,6 @@ use crate::json::push_string;
 use crate::langs::{Blocks, Imports, Language};
 use crate::lexer::{Kind, Lexer, Token};
 
-#[allow(dead_code)]
 #[path = "parser/fortran.rs"]
 pub(crate) mod fortran;
 
@@ -375,6 +374,9 @@ impl<'a> Parser<'a> {
         type_only: false,
         initialiser: false,
         });
+        if self.lang.tag == "F90" {
+            self.run_fortran();
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;
