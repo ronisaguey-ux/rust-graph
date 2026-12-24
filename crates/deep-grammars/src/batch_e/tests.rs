@@ -309,6 +309,20 @@ fn ocaml_reads_or_tuple_alias_and_exception_patterns() {
 }
 
 #[test]
+fn ocaml_reads_tuples_local_bindings_coercions_and_paths() {
+    let src = "let make sx = if sx > 0 then begin\n  for x = 0 to sx do set x done;\nend; begin end\n\
+               let a = 1 lsr 3 and b = 2\n\
+               let f () =\n  let open Lwt.Infix in\n  let module M = Map.Make (String) in\n\
+               let exception Found of int in\n  let c = (Obj.obj (Obj.field b 0) : unit -> 'arg) in\n\
+               let r = { r with M.x = 1; y } and p = (module M : S) and q = (x :> t) in\n\
+               try M.Filter.run e with exn when M.Filter.run exn -> obj#m (new c) a, b\n\
+               let rec under : type u c. (u, c) p -> u = fun (type a) p -> p\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in expressions");
+}
+
+#[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
     assert_eq!(
         significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),

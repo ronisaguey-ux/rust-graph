@@ -264,8 +264,10 @@ rust_graph_deep::grammar! { OCAML {
     value_member: "val" ["mutable"] ["virtual"] IDENT [":" _type] ["=" sequence],
     inherit_member: "inherit" _expression,
 
-    let_definition: "let" ["rec"] _let_binding ["=" sequence],
-    _let_binding: binding [":" _type],
+    let_definition: "let" ["rec"] _let_binding ["=" sequence] ("and" _let_binding "=" sequence)*,
+    // `let f : type a. a t -> a = ...` names its locally abstract types.
+    _let_binding: binding [":" [locally_abstract_types] _type],
+    locally_abstract_types: "type" IDENT+ ".",
     // `let f x y`, `let a, b`, `let x :: rest`, `let (a, b) as p`.
     binding: _pattern_atom+ [("," | "::" | "|" | "as") _pattern],
 
@@ -275,6 +277,7 @@ rust_graph_deep::grammar! { OCAML {
 
     _expression: precedence _operand {
         assign: right ":=" | "<-" => assignment_expression,
+        tuple: left "," => tuple_expression,
         word_or: right "or" | "||" => binary_expression,
         word_and: right "&" | "&&" => binary_expression,
         compare: left "=" | "<>" | "<" | ">" | "<=" | ">=" | "==" | "!=" | COMPARE_OP => comparison_expression,
@@ -286,18 +289,22 @@ rust_graph_deep::grammar! { OCAML {
         unary: prefix "not" | "-" | "-." | "+" | "+." => unary_expression,
         apply: postfix _application_argument => application_expression,
         index: postfix _dot_index => index_expression,
-        field: postfix "." IDENT => field_expression,
+        // `r.x`, and `M.N.x` through each module of the path.
+        field: postfix "." (IDENT | UIDENT) => field_expression,
+        method: postfix "#" IDENT => method_call,
     },
 
-    _dot_index: "." (parenthesized_expression | list_expression),
+    // `a.(i)`, `s.[i]`, `b.{i}`, and the local opens `M.(e)`, `M.[e]`, `M.{r with ..}`.
+    _dot_index: "." (parenthesized_expression | list_expression | record_expression),
     _application_argument: _simple_atom _postfix_tail* | labeled_argument,
     // `~f`, `?f`, `~f:e`, `?f:e`.
     labeled_argument: ("~" | "?") IDENT | (LABEL | OPTLABEL) _simple_atom _postfix_tail*,
-    _postfix_tail: "." IDENT | _dot_index,
+    _postfix_tail: "." (IDENT | UIDENT) | _dot_index,
 
     _operand: _let_atom | _simple_atom,
     _let_atom:
-        let_expression
+        &("let" ("open" | "module" | "exception")) _let_local
+        | let_expression
         | if_expression
         | match_expression
         | try_expression
@@ -306,6 +313,7 @@ rust_graph_deep::grammar! { OCAML {
         | while_expression
         | for_expression
         | begin_expression
+        | new_expression
         | lazy_expression
         | assert_expression,
 
@@ -326,7 +334,8 @@ rust_graph_deep::grammar! { OCAML {
         | parenthesized_expression
         | list_expression
         | array_expression
-        | record_expression,
+        | record_expression
+        | class_expression,
     _name: IDENT | UNDERSCORE,
     // `!r`, `~-x`: a prefix operator binds tighter than application and `.`.
     prefix_expression: ("!" | PREFIX_OP) _simple_atom,
@@ -340,7 +349,15 @@ rust_graph_deep::grammar! { OCAML {
     // `let*`, `let+`: the operator that makes a `let` a binding operator.
     _binding_operator: "*" | "+" | MUL_OP | ADD_OP | POWER_OP,
 
-    let_expression: "let" [_binding_operator] ["rec"] _let_binding "=" sequence "in" sequence,
+    let_expression:
+        "let" [_binding_operator] ["rec"] _let_binding "=" sequence
+        ("and" [_binding_operator] _let_binding "=" sequence)* "in" sequence,
+    _let_local: let_open_expression | let_module_expression | let_exception_expression,
+    let_open_expression: "let" "open" ["!"] module_expression "in" sequence,
+    let_module_expression: "let" "module" _module_binding "in" sequence,
+    let_exception_expression: "let" "exception" UIDENT ["of" _type] "in" sequence,
+    new_expression: "new" module_path_or_name,
+    module_path_or_name: (UIDENT ".")* IDENT,
     if_expression: "if" sequence "then" sequence ["else" sequence],
     match_expression: "match" sequence "with" [BAR] match_arm (BAR match_arm)*,
     match_arm: _pattern ["when" sequence] "->" sequence,
@@ -349,19 +366,25 @@ rust_graph_deep::grammar! { OCAML {
     fun_expression: "fun" _pattern_atom+ "->" sequence,
     while_expression: "while" sequence "do" sequence "done",
     for_expression: "for" IDENT "=" sequence ("to" | "downto") sequence "do" sequence "done",
-    begin_expression: "begin" sequence "end",
+    begin_expression: "begin" [sequence] "end",
     lazy_expression: "lazy" _simple_atom,
     assert_expression: "assert" _simple_atom,
 
-    sequence: _expression (";" _expression)*,
+    // A `;` may close the sequence: `done;` before `end` or `)`.
+    sequence: _expression (";" [_expression])*,
 
-    parenthesized_expression: "(" [(sequence %? ",")] ")",
+    // `(e)`, `(e : t)`, `(e :> t)`, `(e : t :> u)`, `(module M : S)`.
+    parenthesized_expression: "(" [
+        "module" module_expression [":" module_expression]
+        | sequence [":" _type] [":>" _type]
+    ] ")",
     list_expression: "[" [(sequence %? ";")] "]",
     array_expression: ARRAY_OPEN [(sequence %? ";")] ARRAY_CLOSE,
-    record_expression: "{" [(_record_field %? ";")] "}",
-    _record_field: &(IDENT "=") field_assign | field_pun,
-    field_assign: IDENT "=" sequence,
-    field_pun: IDENT,
+    // `{ r with x = e }`; a field reads as a comparison, `x = e`, and the
+    // fields as a sequence, which is all the reader needs of them.
+    record_expression: "{" [_record_body] "}",
+    _record_body: &(_simple_atom _postfix_tail* "with") record_update | sequence,
+    record_update: _simple_atom _postfix_tail* "with" sequence,
 
     // ---- patterns ----
 
@@ -393,7 +416,8 @@ rust_graph_deep::grammar! { OCAML {
         | pattern_list
         | pattern_record
         | pattern_array,
-    parenthesized_pattern: "(" [_pattern [":" _type]] ")",
+    // `(type a)` names a locally abstract type.
+    parenthesized_pattern: "(" ["type" IDENT+ | _pattern [":" _type]] ")",
     // `~x`, `~(x : t)`, `~x:p`, `?x`, `?(x = d)`, `?x:(p : t = d)`.
     labeled_pattern:
         "~" (IDENT | parenthesized_pattern)
@@ -427,7 +451,7 @@ rust_graph_deep::grammar! { OCAML {
         | &("?" IDENT ":") labeled_type
         | type_path
         | IDENT
-        | &(TYPE_VAR ".") polymorphic_type
+        | &(TYPE_VAR+ ".") polymorphic_type
         | TYPE_VAR
         | UNDERSCORE
         | POLY_VARIANT
