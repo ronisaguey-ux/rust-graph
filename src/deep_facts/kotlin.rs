@@ -267,7 +267,7 @@ impl<'a> Walker<'a> {
 }
 
 /// One name as itself, several as their merge.
-fn names_value(names: &[String]) -> String {
+pub(super) fn names_value(names: &[String]) -> String {
     let mut out = String::new();
     for name in names {
         out.push_str(if out.is_empty() { "[\"n\"," } else { ",[\"n\"," });

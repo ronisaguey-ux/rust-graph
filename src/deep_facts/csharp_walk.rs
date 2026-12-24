@@ -631,4 +631,246 @@ impl<'a> Walker<'a> {
             _ => String::new(),
         })
     }
+
+    /// The name a C# leaf spells. The words the one-pass reader has no table
+    /// for are names to it as well.
+    fn csharp_word(&self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "this" => Some("self".to_string()),
+            "bool" | "byte" | "sbyte" | "short" | "ushort" | "int" | "uint" | "long" | "ulong" | "char" | "float" | "double"
+            | "decimal" | "object" | "string" | "void" | "base" | "global" | "var" | "default" | "switch" | "with" | "stackalloc" | "out" | "async"
+            | "readonly" => {
+                Some(self.text_string(id))
+            }
+            _ if self.is_layout(id) => None,
+            _ => self.leaf_name(id),
+        }
+    }
+
+    /// Whether reading the node records calls of its own, which must happen
+    /// once however many values it is part of.
+    pub(crate) fn csharp_records_calls(&self, id: u32) -> bool {
+        matches!(self.kind(id), "interpolated_string_literal" | "raw_string_literal") || self.csharp_is_call(id)
+    }
+
+    fn csharp_is_call(&self, id: u32) -> bool {
+        match self.kind(id) {
+            "invocation_expression" | "conditional_invocation" | "generic_invocation" | "nameof_expression" => true,
+            // `new int[3]` makes an array and calls nothing.
+            "object_creation" => self.csharp_operands(id).first().is_some_and(|&made| self.kind(made) != "array_type"),
+            _ => false,
+        }
+    }
+
+    /// `Load(x)`, `store.Get<T>(key)`, `new Store(path) { Size = 1 }`: the call
+    /// under the name it is written with, the type arguments and the initialiser
+    /// beside it.
+    fn csharp_call(&mut self, id: u32) -> String {
+        let made = self.kind(id) == "object_creation";
+        let mut callee = None;
+        let mut list = None;
+        let mut beside = Vec::new();
+        let mut initialiser = Vec::new();
+        for child in self.csharp_operands(id) {
+            match self.kind(child) {
+                "arguments" | "nameof_arguments" => list = Some(child),
+                "type_arguments" => beside.push(self.form(child)),
+                "object_initializer" => initialiser.push(child),
+                _ => callee = Some(child),
+            }
+        }
+        let path = callee.map_or_else(|| "nameof".to_string(), |callee| self.path_of(callee));
+        if path.is_empty() {
+            // `Make(x)(y)`, `(a ?? b)(c)`: what is called has no name.
+            let mut parts: Vec<String> = callee.map(|callee| self.form(callee)).into_iter().collect();
+            parts.extend(list.map(|list| self.form(list)));
+            return merged(parts);
+        }
+        let mut within = Vec::new();
+        if let Some(callee) = callee {
+            self.csharp_inner_values(callee, if made { &mut beside } else { &mut within });
+        }
+        let line = callee.map_or_else(|| self.line(id), |callee| self.call_line(callee, id));
+        let receiver = match path.rsplit_once('.') {
+            Some((object, _)) if !object.is_empty() && !object.starts_with('.') => {
+                within.insert(0, names_value(&[object.to_string()]));
+                merged(within)
+            }
+            _ => merged(within),
+        };
+        let index = self.push_call(path.clone(), line);
+        let arguments = list.map_or_else(|| "[]".to_string(), |list| self.csharp_arguments(list));
+        // `new Options { Size = 1 }` and `new Options;` name the type.
+        beside.push(if made && list.is_none() {
+            names_value(&[path])
+        } else {
+            format!("[\"c\",{index},{receiver},{arguments}]")
+        });
+        for child in initialiser {
+            beside.push(self.form(child));
+        }
+        merged(beside)
+    }
+
+    fn csharp_arguments(&mut self, list: u32) -> String {
+        let mut items = Vec::new();
+        for argument in self.csharp_operands(list) {
+            // `rows.Select(Load)` names the function it passes.
+            self.note_value_refs(argument);
+            items.push(self.form(argument));
+        }
+        format!("[{}]", items.join(","))
+    }
+
+    /// `store.Size`, `rows[i].Next`, `Load(x).Next`: the path, and the values
+    /// written inside it.
+    fn csharp_member(&mut self, id: u32) -> String {
+        let path = self.path_of(id);
+        let mut parts = Vec::new();
+        self.csharp_inner_values(id, &mut parts);
+        if !path.is_empty() {
+            parts.insert(0, names_value(&[path.trim_start_matches('.').to_string()]));
+        }
+        merged(parts)
+    }
+
+    /// The values a path is written around: the index of `rows[i].Next`, the
+    /// types of `Pool<T>.Shared` and, where it starts with no name, the value it
+    /// starts with.
+    fn csharp_inner_values(&mut self, id: u32, values: &mut Vec<String>) {
+        if self.node(id).first_child == NONE {
+            if self.csharp_word(id).is_none() {
+                values.push(self.form(id));
+            }
+            return;
+        }
+        match self.kind(id) {
+            "member_access" | "conditional_member_access" | "alias_qualified_expression" | "qualified_type"
+            | "alias_qualified_type" | "element_access" | "generic_type" | "null_forgiving" | "nullable_type" => {
+                for child in self.csharp_operands(id) {
+                    self.csharp_inner_values(child, values);
+                }
+            }
+            "parenthesized_expression" | "parenthesized_type" if !self.path_of(id).is_empty() => {
+                for child in self.csharp_operands(id) {
+                    self.csharp_inner_values(child, values);
+                }
+            }
+            _ => values.push(self.form(id)),
+        }
+    }
+
+    /// The children of a node that carry a value.
+    fn csharp_operands(&self, id: u32) -> Vec<u32> {
+        self.children(id).into_iter().filter(|&child| self.csharp_carries_value(child)).collect()
+    }
+
+    fn csharp_carries_value(&self, id: u32) -> bool {
+        !self.is_layout(id) || self.csharp_word(id).is_some() || self.kind(id) == "raw_string_literal"
+    }
+
+    fn csharp_merge(&mut self, items: &[u32]) -> String {
+        let parts = items.iter().map(|&item| self.form(item)).collect();
+        merged(parts)
+    }
+
+    /// `$"{Load(x)} of {total:n0}"`: the values in the holes of a string. The
+    /// text is one token to the grammar, so each hole is parsed on its own.
+    fn csharp_text(&mut self, id: u32) -> String {
+        let text = self.text(id).to_vec();
+        let line = self.line(id);
+        let mut parts = Vec::new();
+        for (hole, offset) in string_holes(&text) {
+            parts.extend(self.csharp_hole(hole, line + offset));
+        }
+        merged(parts)
+    }
+
+    fn csharp_hole(&mut self, hole: &[u8], line: u32) -> Option<String> {
+        let lang = crate::deep_integration::Lang::CSharp;
+        let source = [b"_ = ".as_slice(), hole, b";"].concat();
+        let tree = crate::deep_integration::parse_file(&source, lang)?;
+        let mut walker = Walker::new(&source, &tree, lang);
+        let mut assignment = tree.root;
+        while walker.kind(assignment) != "assignment_expression" {
+            assignment = walker.children(assignment).into_iter().find(|&child| walker.node(child).first_child != NONE)?;
+        }
+        let value = walker.csharp_operands(assignment).last().copied()?;
+        let base = self.facts.symbols[self.frame().symbol].calls.len();
+        let form = walker.form(value);
+        for call in std::mem::take(&mut walker.facts.symbols[0].calls) {
+            self.push_call(call.path, line + call.line - 1);
+        }
+        Some(Self::shift_call_indices(&form, base))
+    }
 }
+
+/// The holes of an interpolated string and the line each is written on, counted
+/// from the first of the string. A raw string opens a hole with as many braces
+/// as it has `$` in front; every other one doubles a brace to write it.
+fn string_holes(text: &[u8]) -> Vec<(&[u8], u32)> {
+    let head = text.iter().position(|&byte| byte == b'"').unwrap_or(text.len());
+    let dollars = text[..head].iter().filter(|&&byte| byte == b'$').count();
+    let verbatim = text[..head].contains(&b'@');
+    let raw = !verbatim && text[head..].starts_with(b"\"\"\"");
+    let mut holes = Vec::new();
+    let mut at = if dollars == 0 { text.len() } else { head + 1 };
+    let mut line = 0;
+    while at < text.len() {
+        let run = text[at..].iter().take_while(|&&byte| byte == b'{').count();
+        let opens = if raw { run >= dollars } else { run % 2 == 1 };
+        at += run;
+        if opens {
+            let (hole, after) = hole_end(&text[at..]);
+            holes.push((&text[at..at + hole], line));
+            line += text[at..at + after].iter().filter(|&&byte| byte == b'\n').count() as u32;
+            at += after;
+        } else if run == 0 {
+            line += u32::from(text[at] == b'\n');
+            at += if text[at] == b'\\' && !verbatim && !raw { 2 } else { 1 };
+        }
+    }
+    holes
+}
+
+/// Where the expression of a hole ends, in front of its alignment or format,
+/// and where its closing brace is.
+fn hole_end(text: &[u8]) -> (usize, usize) {
+    let mut depth = 0u32;
+    let mut conditions = 0u32;
+    let mut value = None;
+    let mut at = 0;
+    while at < text.len() {
+        match text[at] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b'}' if depth == 0 => break,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            // A format is text: a quote in it opens nothing.
+            quote @ (b'"' | b'\'') if value.is_none() => {
+                at += 1;
+                while at < text.len() && text[at] != quote {
+                    at += if text[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'?' if depth == 0 && matches!(text.get(at + 1), Some(b'.' | b'?' | b'[')) => at += 1,
+            b'?' if depth == 0 => conditions += 1,
+            b':' if depth == 0 && text.get(at + 1) == Some(&b':') => at += 1,
+            b':' if depth == 0 && conditions > 0 => conditions -= 1,
+            b':' | b',' if depth == 0 && conditions == 0 && value.is_none() => value = Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    let at = at.min(text.len());
+    (value.unwrap_or(at), at)
+}
+
+/// Several values as their merge, one as itself, none as a constant.
+fn merged(mut parts: Vec<String>) -> String {
+    match parts.len() {
+        0 => "0".to_string(),
+        1 => parts.remove(0),
+        _ => format!("[\"m\",[{}]]", parts.join(",")),
+    }
+}
+
