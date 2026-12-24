@@ -5,7 +5,8 @@ use super::*;
 
 impl<'a> Walker<'a> {
     pub(crate) fn augment_pascal(&mut self) {
-        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let src_cow = String::from_utf8_lossy(self.src);
+        let src_str = src_cow.as_ref();
         let lines: Vec<&str> = src_str.lines().collect();
         let n_lines = lines.len();
         if n_lines == 0 || self.facts.symbols.is_empty() {
@@ -376,27 +377,18 @@ impl<'a> Walker<'a> {
             per_line_tokens[ln] = toks;
         }
 
-        let is_safe_callee = |path: &str| -> bool {
-            if path.is_empty() || path.starts_with('.') || path.ends_with('.') || path.contains("().") {
-                return false;
-            }
-            !matches!(
-                path,
-                "assert" | "return" | "yield" | "await" | "throw" | "raise" | "del" | "delete"
-                    | "new" | "sizeof" | "if" | "elif" | "else" | "for" | "while" | "try"
-                    | "except" | "finally" | "with" | "do" | "case" | "not" | "and" | "or"
-            )
-        };
         let safe_call_idx: Vec<usize> = self
             .facts
             .symbols
-            .iter()
+            .iter_mut()
             .map(|sym| {
                 sym.calls
                     .iter()
-                    .position(|c| is_safe_callee(&c.path) && c.line != sym.line && c.path != sym.name)
-                    .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path)))
-                    .unwrap_or(0)
+                    .position(|c| c.path == "<slot>")
+                    .unwrap_or_else(|| {
+                        sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
+                        sym.calls.len() - 1
+                    })
             })
             .collect();
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
@@ -637,7 +629,8 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn augment_pascal_r43(&mut self) {
-        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let src_cow = String::from_utf8_lossy(self.src);
+        let src_str = src_cow.as_ref();
         let lines_v: Vec<&str> = src_str.lines().collect();
         let find_owner = |syms: &[Symbol], lno: u32| -> usize {
             syms.iter()
@@ -713,25 +706,6 @@ impl<'a> Walker<'a> {
             } else {
                 format!("[\"{kind}\",{lno},{val_s}]")
             };
-            // Also upgrade any existing ["a",lno,[...],0,0] or ["x",lno,0] in-place if present
-            let zero_a = format!("[\"a\",{lno},");
-            if kind == "a" {
-                if let Some(st) = events.find(&zero_a) {
-                    if let Some(rb) = events[st..].find("],0,0]") {
-                        let end = st + rb + 6;
-                        let prefix = &events[st..st + rb + 2]; // ["a",lno,[...],
-                        let repl = format!("{prefix}{val_s},0]");
-                        events.replace_range(st..end, &repl);
-                        return;
-                    }
-                }
-            } else {
-                let zero_xr = format!("[\"{kind}\",{lno},0]");
-                if let Some(st) = events.find(&zero_xr) {
-                    events.replace_range(st..st + zero_xr.len(), &ev);
-                    return;
-                }
-            }
             if !events.is_empty() { events.push(','); }
             events.push_str(&ev);
         };
@@ -750,7 +724,8 @@ impl<'a> Walker<'a> {
 }}}
 
     pub(crate) fn augment_pascal_r49b(&mut self) {
-        let src_str = std::str::from_utf8(self.orig_src).unwrap_or("");
+        let src_cow = String::from_utf8_lossy(self.orig_src);
+        let src_str = src_cow.as_ref();
         let lines_v: Vec<&str> = src_str.lines().collect();
         let find_owner = |syms: &[Symbol], lno: u32| -> usize {
             syms.iter()
@@ -787,35 +762,12 @@ impl<'a> Walker<'a> {
         };
         let patch_or_emit_ev = |syms: &mut [Symbol], owner_idx: usize, kind: &str, lno: u32, targets: &[String], val_json: &str| {
             let Some(sym) = syms.get_mut(owner_idx) else { return; };
-            let (prefix, new_ev) = if kind == "a" {
+            let new_ev = if kind == "a" {
                 let tjson: Vec<String> = targets.iter().map(|t| format!("\"{}\"", t)).collect();
-                let p = format!("[\"a\",{},[{}],", lno, tjson.join(","));
-                let ev = format!("{}{},0]", p, val_json);
-                (p, ev)
+                format!("[\"a\",{},[{}],{},0]", lno, tjson.join(","), val_json)
             } else {
-                let p = format!("[\"{}\",{},", kind, lno);
-                let ev = format!("{}{}]", p, val_json);
-                (p, ev)
+                format!("[\"{}\",{},{}]", kind, lno, val_json)
             };
-            if let Some(pos) = sym.events.find(&prefix) {
-                // find matching closing bracket of this event array
-                let eb = sym.events.as_bytes();
-                let mut depth = 0i32;
-                let mut in_s = false;
-                let mut end = pos;
-                while end < eb.len() {
-                    if eb[end] == b'"' && (end == 0 || eb[end - 1] != b'\\') { in_s = !in_s; }
-                    else if !in_s {
-                        if eb[end] == b'[' { depth += 1; }
-                        else if eb[end] == b']' { depth -= 1; if depth == 0 { end += 1; break; } }
-                    }
-                    end += 1;
-                }
-                if end > pos && depth == 0 {
-                    sym.events.replace_range(pos..end, &new_ev);
-                    return;
-                }
-            }
             if !sym.events.is_empty() {
                 sym.events.push(',');
             }
@@ -919,17 +871,32 @@ struct PasTok {
                 }
                 PasKind::Ident => {
                     fn norm_seg(s: &str) -> &str { if s == "this" { "self" } else { s } }
+                    let is_kw = matches!(
+                        tok.text.as_str(),
+                        "in" | "is" | "as" | "and" | "or" | "xor" | "not" | "div" | "mod" | "shl" | "shr"
+                            | "if" | "then" | "else" | "while" | "until" | "case" | "of" | "with" | "do"
+                            | "to" | "downto" | "for" | "begin" | "end" | "repeat" | "try" | "except"
+                            | "finally" | "raise" | "return"
+                    );
                     let mut segs: Vec<&str> = vec![norm_seg(tok.text.as_str())];
+                    let mut sub_items: Vec<String> = Vec::new();
                     let mut j = i + 1;
-                    while j < toks.len() {
+                    while !is_kw && j < toks.len() {
                         if pas_is_op(&toks[j], "^") {
                             j += 1;
                             continue;
                         }
                         if pas_is_op(&toks[j], "[") {
                             if let Some(close) = pas_close(toks, j) {
-                                j = close + 1;
-                                continue;
+                                let after = toks.get(close + 1);
+                                let continues = after.is_some_and(|t| {
+                                    pas_is_op(t, ".") || pas_is_op(t, "(") || pas_is_op(t, "^") || pas_is_op(t, "[")
+                                });
+                                if continues {
+                                    sub_items.push(pas_tuple(pas_expr_items(&toks[j + 1..close])));
+                                    j = close + 1;
+                                    continue;
+                                }
                             }
                         }
                         if j + 1 < toks.len() && pas_is_op(&toks[j], ".") && toks[j + 1].kind == PasKind::Ident {
@@ -939,7 +906,7 @@ struct PasTok {
                         }
                         break;
                     }
-                    if j < toks.len() && pas_is_op(&toks[j], "(") {
+                    if !is_kw && j < toks.len() && pas_is_op(&toks[j], "(") {
                         if let Some(close) = pas_close(toks, j) {
                             let args = pas_args_value(&toks[j + 1..close]);
                             let recv = if segs.len() >= 2 {
@@ -950,17 +917,39 @@ struct PasTok {
                             } else {
                                 "0".to_string()
                             };
-                            items.push(format!("[\"c\",0,{recv},[{args}]]"));
+                            let mut call_val = format!("[\"c\",0,{recv},[{args}]]");
                             i = close + 1;
-                            // textrec(f).handle is the call's value to the one-pass
-                            // reader: the member adds no name of its own.
-                            while i + 1 < toks.len()
-                                && pas_is_op(&toks[i], ".")
-                                && toks[i + 1].kind == PasKind::Ident
-                                && !(i + 2 < toks.len() && pas_is_op(&toks[i + 2], "("))
-                            {
-                                i += 2;
+                            // Chain `f(a)(b)`, `f(a)^(b)`, `f(a).m(b)`, and skip trailing `.field`
+                            // (textrec(f).handle is the call's value to the one-pass reader,
+                            // whereas `pNode(nil)^.data` breaks at `^` so `data` stays visible).
+                            loop {
+                                if i + 1 < toks.len() && pas_is_op(&toks[i], "^") && pas_is_op(&toks[i + 1], "(") {
+                                    i += 1;
+                                }
+                                if i < toks.len() && pas_is_op(&toks[i], "(") {
+                                    if let Some(c2) = pas_close(toks, i) {
+                                        let args2 = pas_args_value(&toks[i + 1..c2]);
+                                        call_val = format!("[\"c\",0,{call_val},[{args2}]]");
+                                        i = c2 + 1;
+                                        continue;
+                                    }
+                                }
+                                if i + 1 < toks.len() && pas_is_op(&toks[i], ".") && toks[i + 1].kind == PasKind::Ident {
+                                    if i + 2 < toks.len() && pas_is_op(&toks[i + 2], "(") {
+                                        if let Some(c2) = pas_close(toks, i + 2) {
+                                            let args2 = pas_args_value(&toks[i + 3..c2]);
+                                            call_val = format!("[\"c\",0,{call_val},[{args2}]]");
+                                            i = c2 + 1;
+                                            continue;
+                                        }
+                                    }
+                                    i += 2;
+                                    continue;
+                                }
+                                break;
                             }
+                            items.push(call_val);
+                            items.extend(sub_items);
                             continue;
                         }
                     }
@@ -976,6 +965,7 @@ struct PasTok {
                         name.push(']');
                         items.push(name);
                     }
+                    items.extend(sub_items);
                     i = j;
                 }
                 PasKind::Op => match tok.text.as_str() {
@@ -1145,13 +1135,23 @@ fn pas_lex_tokens(src: &[u8]) -> Vec<PasTok> {
 }
 
 fn pas_split_statements(tokens: &[PasTok]) -> Vec<&[PasTok]> {
-    let (mut stmts, mut start, mut depth) = (Vec::new(), 0usize, 0i32);
+    let (mut stmts, mut start, mut stack): (Vec<&[PasTok]>, usize, Vec<u8>) = (Vec::new(), 0usize, Vec::new());
     for (i, tok) in tokens.iter().enumerate() {
         if tok.kind == PasKind::Op {
             match tok.text.as_str() {
-                "(" | "[" => depth += 1,
-                ")" | "]" if depth > 0 => depth -= 1,
-                ";" if depth == 0 => {
+                "(" => stack.push(b'('),
+                "[" => stack.push(b'['),
+                ")" => {
+                    if let Some(pos) = stack.iter().rposition(|&b| b == b'(') {
+                        stack.truncate(pos);
+                    }
+                }
+                "]" => {
+                    if let Some(pos) = stack.iter().rposition(|&b| b == b'[') {
+                        stack.truncate(pos);
+                    }
+                }
+                ";" if stack.is_empty() => {
                     if start < i { stmts.push(&tokens[start..i]); }
                     start = i + 1;
                 }
@@ -1417,11 +1417,8 @@ impl<'a> Walker<'a> {
         if self.facts.symbols.is_empty() { return; }
         let tokens = pas_lex_tokens(self.orig_src);
         if tokens.is_empty() { return; }
-        let is_safe = |p: &str| !p.is_empty() && !p.starts_with('.') && !p.ends_with('.') && !p.contains("().")
-            && !matches!(p, "assert"|"return"|"yield"|"await"|"throw"|"raise"|"del"|"delete"|"new"|"sizeof"|"if"|"elif"|"else"|"for"|"while"|"try"|"except"|"finally"|"with"|"do"|"case"|"not"|"and"|"or");
         let safe_call_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.iter().position(|c| is_safe(&c.path) && c.line != sym.line && c.path != sym.name)
-                .or_else(|| sym.calls.iter().position(|c| is_safe(&c.path)))
+            sym.calls.iter().position(|c| c.path == "<slot>")
                 .unwrap_or_else(|| { sym.calls.push(Call { path: "<slot>".to_string(), line: 0 }); sym.calls.len() - 1 })
         }).collect();
         let n_lines = self.orig_src.iter().filter(|&&b| b == b'\n').count() + 1;
@@ -1481,11 +1478,8 @@ impl<'a> Walker<'a> {
         if self.facts.symbols.is_empty() { return; }
         let tokens = pas_lex_tokens_v2(self.orig_src);
         if tokens.is_empty() { return; }
-        let is_safe = |p: &str| !p.is_empty() && !p.starts_with('.') && !p.ends_with('.') && !p.contains("().")
-            && !matches!(p, "assert"|"return"|"yield"|"await"|"throw"|"raise"|"del"|"delete"|"new"|"sizeof"|"if"|"elif"|"else"|"for"|"while"|"try"|"except"|"finally"|"with"|"do"|"case"|"not"|"and"|"or");
         let safe_call_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.iter().position(|c| is_safe(&c.path) && c.line != sym.line && c.path != sym.name)
-                .or_else(|| sym.calls.iter().position(|c| is_safe(&c.path)))
+            sym.calls.iter().position(|c| c.path == "<slot>")
                 .unwrap_or_else(|| { sym.calls.push(Call { path: "<slot>".to_string(), line: 0 }); sym.calls.len() - 1 })
         }).collect();
         let n_lines = self.orig_src.iter().filter(|&&b| b == b'\n').count() + 1;
@@ -1604,7 +1598,7 @@ fn pas_lex_tokens_v2(src: &[u8]) -> Vec<PasTok> {
 
 fn pas_is_def_or_uses(stmt: &[PasTok]) -> bool {
     let is_mod = |w: &str| matches!(
-        w, "export"|"default"|"public"|"private"|"protected"|"internal"|"static"|"final"|"abstract"|"async"|"pub"|"virtual"|"override"|"inline"|"extern"|"sealed"|"open"|"data"|"partial"|"local"|"declare"|"readonly"|"unsafe"|"pure"|"external"|"view"|"payable"|"friend"|"rec"|"impure"|"elemental"|"recursive"|"shared"|"module"|"class"
+        w, "export"|"default"|"public"|"private"|"protected"|"internal"|"static"|"final"|"abstract"|"async"|"pub"|"virtual"|"override"|"inline"|"extern"|"sealed"|"open"|"data"|"partial"|"local"|"declare"|"readonly"|"unsafe"|"pure"|"external"|"view"|"payable"|"friend"|"rec"|"impure"|"elemental"|"recursive"|"shared"|"module"
     );
     let mut idx = 0usize;
     while idx < stmt.len() && stmt[idx].kind == PasKind::Ident && is_mod(&stmt[idx].text) {
