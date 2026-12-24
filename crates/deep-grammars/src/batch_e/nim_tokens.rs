@@ -687,3 +687,111 @@ fn is_keyword(word: &[u8]) -> bool {
                 | b"return" | b"static" | b"try" | b"tuple" | b"type" | b"using" | b"var" | b"when" | b"while" | b"yield"
         )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every token but the trivia; those without bytes have no text.
+    fn cut(src: &str) -> Vec<(Class, &str)> {
+        let mut cutter = Cutter::default();
+        let (mut tokens, mut start) = (Vec::new(), 0);
+        while start < src.len() || cutter.owes() > 0 {
+            let owed = cutter.owes() > 0;
+            let (class, end) = cutter.next(src.as_bytes(), start);
+            assert!(owed == (end == start) && end <= src.len(), "a wrong end at {start} in {src:?}");
+            if !matches!(class, Class::Blank | Class::Comment) {
+                tokens.push((class, &src[start..end]));
+            }
+            start = end;
+        }
+        tokens
+    }
+
+    fn count(src: &str, class: Class) -> usize {
+        cut(src).into_iter().filter(|token| token.0 == class).count()
+    }
+
+    #[test]
+    fn a_block_opens_and_closes_with_its_lines() {
+        let nested = "if a:\n  while b:\n    c\n\n  # d\n  e\nf\n";
+        assert_eq!(count(nested, Class::Open(Bracket::Block)), 2);
+        assert_eq!(count(nested, Class::Close(Bracket::Block)), 2);
+        assert_eq!(count(nested, Class::Newline), 2);
+        assert_eq!(count("if a:\n  b", Class::Close(Bracket::Block)), 1);
+        assert_eq!(count("f(proc () =\n  a\n  b\n)", Class::Open(Bracket::Block)), 1);
+    }
+
+    #[test]
+    fn a_line_goes_on_in_a_bracket_and_after_an_operator() {
+        for src in ["a = f(1,\n2,\n  3)", "a = b +\n  c", "a = b and\n  c", "a = b\n  .c()"] {
+            assert_eq!(count(src, Class::Newline) + count(src, Class::Open(Bracket::Block)), 0, "{src:?}");
+        }
+        assert_eq!(count("a\nb; c", Class::Newline), 2);
+    }
+
+    #[test]
+    fn a_space_hands_over_arguments() {
+        assert_eq!(count("echo a, b\nx.y z\nf -1\ng @[1]\nh \"i\"", Class::Argument), 5);
+        assert_eq!(count("echo a, b, c", Class::ArgumentComma), 2);
+        assert_eq!(count("a - 1\nb (c) + 1\nd and e\nf = g\nh in i", Class::Argument), 1);
+        assert_eq!(count("a = f b\nreturn g c", Class::Single), 2);
+        assert_eq!(count("let a {.b c.} = 1", Class::Single), 0);
+    }
+
+    #[test]
+    fn a_colon_types_a_name_or_opens_a_body() {
+        assert_eq!(count("if a: b\nelif c: d\nelse: e\nfor x in y: z\nwhile a: b", Class::Then), 5);
+        assert_eq!(count("withLock a: b\nspawn: c", Class::Do), 2);
+        assert_eq!(count("var a: int\nproc f(a: int): int\nf(b: 1)\n{c: 2}", Class::Colon), 5);
+        assert_eq!(count("type A = object\n  case k: K\n  of b: c: int", Class::Then), 1);
+    }
+
+    #[test]
+    fn an_equals_sign_opens_a_body_or_gives_a_value() {
+        assert_eq!(count("proc f(a = 1): int = a\nfunc g = b", Class::Body), 2);
+        assert_eq!(count("proc f(a = 1): int = a\nb = 2\nlet c = 3", Class::Assign), 3);
+        assert_eq!(count("type F = proc (a: int): int\nlet g: proc () = h", Class::Assign), 2);
+    }
+
+    #[test]
+    fn a_star_exports_a_name() {
+        assert_eq!(count("proc f*(a: int) = b * c\nlet d*, e* = 1\ntype T*[A] = object\n  x*: A", Class::Export), 5);
+    }
+
+    #[test]
+    fn a_bracket_is_told_by_what_stands_before_it() {
+        for (src, bracket) in [
+            ("a = (b)", Bracket::Group),
+            ("a(b)", Bracket::Call),
+            ("proc a(b: int)", Bracket::Params),
+            ("a = proc (b: int)", Bracket::Params),
+            ("a = [b]", Bracket::Array),
+            ("a[b]", Bracket::Index),
+            ("a[:b]", Bracket::Index),
+            ("a = {b}", Bracket::Table),
+            ("a{b}", Bracket::Lookup),
+            ("{.a.}", Bracket::Pragma),
+        ] {
+            assert_eq!(count(src, Class::Open(bracket)), 1, "{src:?}");
+            assert_eq!(count(src, Class::Close(bracket)), 1, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn a_literal_is_one_token() {
+        for src in ["1_000.5e-3'f32", "0xFF'u8", "'\\''", "\"a\\\"b\"", "r\"a\\\"", "\"\"\"a\"b\"\"\"", "`a b`"] {
+            assert_eq!(cut(src).len(), 1, "{src:?}");
+        }
+        assert_eq!(cut("1 .. 2").len(), 3);
+        assert_eq!(cut("#[ a #[ b ]# c ]#\nd # e").len(), 1);
+        assert_eq!(count("a \"b", Class::Broken), 1);
+    }
+
+    #[test]
+    fn unclosed_and_stray_brackets_reach_the_end() {
+        for src in ["f(a", "a)b", "}]", "if a:\n  f(\nb", "{.a", "case", "proc", "\u{e9} = \u{1f600}"] {
+            assert!(!cut(src).is_empty(), "{src:?}");
+        }
+    }
+}
