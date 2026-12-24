@@ -612,6 +612,7 @@ pub const LANGUAGES: &[Language] = &[
         block_comments: &[],
         case_insensitive: true,
         semicolons: false,
+        global_names: true,
         defs: &["subroutine", "function"],
         classes: &[],
         imports: Imports::Path,

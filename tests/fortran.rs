@@ -129,3 +129,20 @@ fn loops_that_share_a_label_join_together() {
     let body = "      SUBROUTINE L\n      DO 10 I = 1, 2\n      DO 10 J = 1, 2\n   10 S = I\n      T = S\n      END\n";
     holds(&flows("l.f", body), &[r#"["a",4,["s"],["n","i"],0],["j"],["j"],["a",5,["t"],["n","s"],0]]"#]);
 }
+
+/// A Fortran procedure outside a module is global: `CALL` names it with no
+/// import, and it is most often in a file of its own.
+#[test]
+fn a_call_reaches_a_procedure_in_another_file() {
+    let dir = std::env::temp_dir().join(format!("rg-fortran-{}-files", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    for (file, body) in [("a.f", "      SUBROUTINE A\n      CALL B\n      END\n"), ("b.f", "      SUBROUTINE B\n      END\n")] {
+        std::fs::write(dir.join(file), body).expect("the sample is written");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    holds(&String::from_utf8(out.stdout).expect("UTF-8 output"), &[r#"{"caller":"a.f:a","callee":"b.f:b","line":2"#]);
+}
