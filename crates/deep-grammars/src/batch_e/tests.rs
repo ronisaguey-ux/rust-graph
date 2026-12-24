@@ -59,16 +59,16 @@ const NIM_VALID: &[(&str, &str)] = &[
 ];
 
 const HASKELL_VALID: &[(&str, &str)] = &[
-    ("Main.hs", "module_header declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration"),
-    ("Scan.hs", "module_header declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration"),
-    ("Server.hs", "module_header declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration declaration"),
+    ("Main.hs", "module_header import_declaration import_declaration import_declaration data_declaration newtype_declaration type_declaration class_declaration instance_declaration equation equation equation equation"),
+    ("Scan.hs", "module_header import_declaration import_declaration data_declaration equation equation equation equation equation equation equation equation"),
+    ("Server.hs", "module_header import_declaration import_declaration data_declaration equation equation equation equation equation equation equation equation equation equation equation equation"),
 ];
 
 /// `(file, language name, top-level kinds)` for every malformed fixture.
 const MALFORMED: &[(&str, &str, &str)] = &[
     ("crystal_broken.cr", "crystal", "require_statement class_definition class_definition"),
     ("d_broken.d", "d", "module_declaration aggregate_definition expression_statement"),
-    ("haskell_broken.hs", "haskell", "module_header declaration declaration declaration declaration declaration declaration"),
+    ("haskell_broken.hs", "haskell", "module_header import_declaration data_declaration equation equation equation equation"),
     ("nim_broken.nim", "nim", "import_statement type_section routine_definition routine_definition"),
     ("ocaml_broken.ml", "ocaml", "type_definition let_definition let_definition"),
 
@@ -466,10 +466,10 @@ fn haskell_parses_default_strict_forall_deriving_instance_and_gadt() {
 fn haskell_lexes_operator_runs_and_nested_comments() {
     assert_eq!(
         significant(&HASKELL, "f = a >>= b <*> c"),
-        ["variable", "=", "variable", "operator", "variable", "operator", "variable", "newline"]
+        ["variable", "=", "variable", "operator", "variable", "operator", "variable"]
     );
-    assert_eq!(significant(&HASKELL, "{- a {- b -} c -}\nx = 'q'"), ["variable", "=", "char", "newline"]);
-    assert_eq!(significant(&HASKELL, "Data.List.sort xs"), ["qualified_name", "variable", "newline"]);
+    assert_eq!(significant(&HASKELL, "{- a {- b -} c -}\nx = 'q'"), ["variable", "=", "constant"]);
+    assert_eq!(significant(&HASKELL, "Data.List.sort xs"), ["variable", "variable"]);
     assert_eq!(all_tokens(&HASKELL, "-- note"), ["comment"]);
 }
 

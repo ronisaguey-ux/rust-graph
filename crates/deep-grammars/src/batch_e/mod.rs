@@ -13,10 +13,9 @@ pub mod crystal_tokens;
 pub mod d;
 pub mod d_scan;
 pub mod d_tokens;
+#[path = "haskell_syntax.rs"]
 pub mod haskell;
 pub mod haskell_scan;
-#[allow(dead_code)]
-pub mod haskell_syntax;
 pub mod haskell_tokens;
 pub mod nim;
 pub mod nim_scan;
