@@ -23,6 +23,12 @@ mod julia_scan;
 #[path = "../crates/deep-grammars/src/batch_d/julia_tokens.rs"]
 pub(crate) mod julia_tokens;
 
+/// The Crystal cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_e/crystal_scan.rs"]
+pub(crate) mod crystal_scan;
+#[path = "../crates/deep-grammars/src/batch_e/crystal_tokens.rs"]
+pub(crate) mod crystal_tokens;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Ident,
