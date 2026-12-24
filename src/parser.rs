@@ -416,6 +416,10 @@ impl<'a> Parser<'a> {
             self.run_ruby();
             return self.facts;
         }
+        if self.lang.tag == "NIM" {
+            self.run_nim();
+            return self.facts;
+        }
         loop {
             let token = self.next_token();
             self.last_line = token.line;
@@ -4267,7 +4271,7 @@ impl<'a> Parser<'a> {
         self.head_word(stmt).is_some_and(|word| ARMS.contains(&word.as_str()))
     }
 
-    /// The `:` that ends a block header, or a Nim `=`.
+    /// The `:` that ends a block header.
     fn suite_colon(&self, stmt: &[Token]) -> Option<usize> {
         let mut depth = 0;
         let mut lambda = 0;
@@ -4282,7 +4286,7 @@ impl<'a> Parser<'a> {
                 b"(" | b"[" | b"{" => depth += 1,
                 b")" | b"]" | b"}" => depth -= 1,
                 b":" if depth == 0 && lambda > 0 => lambda -= 1,
-                b":" if depth == 0 && self.lang.tag != "NIM" => {
+                b":" if depth == 0 => {
                     let first = self.head_word(stmt)?;
                     let opens = self.is_control(first.as_str())
                         || self.lang.defs.contains(&first.as_str())
@@ -4295,8 +4299,6 @@ impl<'a> Parser<'a> {
                         || (self.lang.tag == "PY" && first == "case");
                     return opens.then_some(index);
                 }
-                b":" if depth == 0 && index + 1 == stmt.len() => return Some(index),
-                b"=" if depth == 0 && self.lang.tag == "NIM" && self.has_def_word(stmt) => return Some(index),
                 _ => {}
             }
         }
@@ -5166,9 +5168,7 @@ impl<'a> Parser<'a> {
                 let named = index > 0 && rest[index - 1].kind == Kind::Ident;
                 let last = module.rsplit('/').next().unwrap_or("").to_string();
                 let alias = if named { self.text(&rest[index - 1]) } else { last };
-                // Nim's `include "system/inclrtl"` names a module exactly as the
-                // unquoted `import std/os` does, and the CST files both as one.
-                let kind = if matches!(self.lang.tag, "GO" | "NIM") || named { IMPORT_MODULE } else { IMPORT_STAR };
+                let kind = if self.lang.tag == "GO" || named { IMPORT_MODULE } else { IMPORT_STAR };
                 self.facts.imports.push(Import { line, module, alias, kind, ..Import::default() });
                 if self.lang.tag == "LUA" {
                     break;
@@ -8240,7 +8240,7 @@ impl<'a> Parser<'a> {
     /// Kotlin/Scala alone, so `val[i] = x` in JS stays a subscript assignment.
     fn decl_word(tag: &str, word: &str) -> bool {
         match tag {
-            "JS" | "TS" | "JSX" | "TSX" | "GO" | "CS" | "NIM" | "ZIG" | "SWIFT" | "DART" => {
+            "JS" | "TS" | "JSX" | "TSX" | "GO" | "CS" | "ZIG" | "SWIFT" | "DART" => {
                 matches!(word, "const" | "let" | "var")
             }
             "KT" | "SCALA" => matches!(word, "const" | "val" | "var"),

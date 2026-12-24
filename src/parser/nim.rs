@@ -6,9 +6,11 @@
 //! `nim_record.rs`; `src/deep_facts/nim.rs` builds the same tree off the CST.
 
 use super::fortran::MAX_DEPTH;
-use super::nim_tree::{name, unquoted, Expr, Node, Try};
+use super::nim_record::Writer;
+use super::nim_tree::{imported, imported_from, name, unquoted, Bound, Expr, Node, Routine, Try};
+use super::Parser;
 use crate::lexer::nim_scan::Level;
-use crate::lexer::nim_tokens::{Bracket, Class};
+use crate::lexer::nim_tokens::{Bracket, Class, Cutter};
 
 /// How tightly what is no infix operator holds, among the levels of `power`.
 const ANY: u8 = 0;
@@ -49,6 +51,30 @@ struct Reader<'a> {
     depth: u32,
     /// The last line read.
     line: u32,
+}
+
+impl Parser<'_> {
+    pub(super) fn run_nim(&mut self) {
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut start, mut line) = (0, 1);
+        while start < self.src.len() || cutter.owes() > 0 {
+            let (class, end) = cutter.next(self.src, start);
+            if !matches!(class, Class::Blank | Class::Comment) {
+                toks.push(Token { class, start, end, line });
+            }
+            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            start = end;
+        }
+        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
+        let mut items = Vec::new();
+        while reader.at < reader.toks.len() {
+            items.append(&mut reader.lines());
+            reader.at += 1;
+        }
+        self.facts.symbols[0].end_line = line;
+        self.facts.lines = line;
+        Writer::write(self, &Expr::body(items, 1, line));
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -289,6 +315,7 @@ impl<'a> Reader<'a> {
                 self.items(bracket);
                 Node::Constant
             }
+            Some(Class::Keyword) => self.keyword(line),
             _ => {
                 self.bump();
                 Node::Constant
@@ -297,9 +324,134 @@ impl<'a> Reader<'a> {
         self.expr(node, line)
     }
 
+    fn keyword(&mut self, line: u32) -> Node {
+        match self.bump() {
+            b"import" => {
+                let modules = self.listed();
+                self.excepted();
+                imported(&modules, Bound::Open)
+            }
+            b"from" => {
+                let module = self.expression(ANY);
+                self.accept_word(b"import");
+                imported_from(&module, &self.listed())
+            }
+            b"include" => imported(&self.listed(), Bound::Included),
+            b"export" => {
+                let names = self.listed();
+                self.excepted();
+                Node::Export(names)
+            }
+            b"mixin" | b"bind" => {
+                self.listed();
+                Node::Constant
+            }
+            b"type" => Node::Types(self.section()),
+            b"const" | b"let" | b"var" | b"using" => Node::Body(self.section()),
+            b"if" | b"when" => {
+                let mut arms = vec![self.arm()];
+                self.others(&mut arms, false);
+                Node::Branch(arms)
+            }
+            b"case" => {
+                let of = self.expression(ANY);
+                self.accept(Class::Then);
+                let mut arms = Vec::new();
+                self.others(&mut arms, true);
+                Expr::choice(of, arms, line, self.line)
+            }
+            b"while" => {
+                let (test, body) = self.arm();
+                Node::While(Box::new(test.unwrap_or_else(|| Expr::nothing(line, line))), Box::new(body))
+            }
+            b"for" => {
+                let target = self.list();
+                self.accept_word(b"in");
+                let list = self.expression(ANY);
+                self.accept(Class::Then);
+                let body = self.body(line);
+                Expr::walked(target, list, body)
+            }
+            b"try" => self.attempt(line),
+            b"block" => {
+                if self.starts() {
+                    self.expression(ANY);
+                }
+                self.accept(Class::Then);
+                self.body(line).node
+            }
+            b"defer" | b"static" => {
+                self.accept(Class::Then);
+                self.body(line).node
+            }
+            b"return" => Node::Return(self.starts().then(|| Box::new(self.expression(VALUE)))),
+            b"discard" | b"raise" | b"yield" if self.starts() => Node::Merge(vec![self.expression(VALUE)]),
+            b"break" if self.starts() => {
+                self.expression(VALUE);
+                Node::Constant
+            }
+            b"asm" => {
+                while matches!(self.class(), Some(Class::Text | Class::Open(Bracket::Pragma))) {
+                    self.operand();
+                }
+                Node::Constant
+            }
+            b"cast" => {
+                if self.class() == Some(Class::Open(Bracket::Index)) {
+                    self.items(Bracket::Index);
+                }
+                let given = self.class() == Some(Class::Open(Bracket::Call));
+                Node::Merge(if given { self.items(Bracket::Call).0 } else { Vec::new() })
+            }
+            b"object" => {
+                self.pragma();
+                let base = self.accept(Class::Inherit).then(|| Box::new(self.expression(VALUE)));
+                self.fields();
+                Node::Object(base)
+            }
+            b"enum" | b"concept" | b"tuple" => {
+                self.pragma();
+                if self.class() == Some(Class::Open(Bracket::Index)) {
+                    self.items(Bracket::Index);
+                }
+                self.listed();
+                self.fields();
+                Node::Constant
+            }
+            b"discard" | b"raise" | b"yield" | b"break" | b"continue" => Node::Constant,
+            _ => self.routine(line),
+        }
+    }
+
+    /// `import a except b`
+    fn excepted(&mut self) {
+        if self.accept_word(b"except") {
+            self.listed();
+        }
+    }
+
     fn pragma(&mut self) {
         if self.class() == Some(Class::Open(Bracket::Pragma)) {
             self.items(Bracket::Pragma);
+        }
+    }
+
+    /// The fields of a type, which name nothing.
+    fn fields(&mut self) {
+        if self.class() == Some(Class::Open(Bracket::Block)) {
+            self.body(self.line);
+        }
+    }
+
+    fn section(&mut self) -> Vec<Expr> {
+        match self.accept(Class::Open(Bracket::Block)) {
+            true => {
+                let lines = self.lines();
+                self.accept(Class::Close(Bracket::Block));
+                lines
+            }
+            false if self.starts() => vec![self.list()],
+            false => Vec::new(),
         }
     }
 
@@ -356,5 +508,33 @@ impl<'a> Reader<'a> {
                 return Node::Try(Box::new(parts));
             }
         }
+    }
+
+    /// What stands after `proc` and its like.
+    fn routine(&mut self, line: u32) -> Node {
+        let name = (self.class() == Some(Class::Name)).then(|| name(self.bump()));
+        let mut routine = Routine { name, ..Routine::default() };
+        while let Some(class) = self.class() {
+            match class {
+                Class::Export => {
+                    self.bump();
+                    routine.exported = true;
+                }
+                Class::Open(Bracket::Params) => routine.params = self.items(Bracket::Params).0,
+                Class::Open(bracket @ (Bracket::Index | Bracket::Lookup | Bracket::Table | Bracket::Pragma)) => {
+                    self.items(bracket);
+                }
+                Class::Colon => {
+                    self.bump();
+                    self.expression(VALUE);
+                    routine.returns = true;
+                }
+                _ => break,
+            }
+        }
+        if self.accept(Class::Body) {
+            routine.body = Some(self.body(line));
+        }
+        Node::Routine(Box::new(routine))
     }
 }
