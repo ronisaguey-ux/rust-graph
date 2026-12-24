@@ -323,6 +323,23 @@ fn ocaml_reads_tuples_local_bindings_coercions_and_paths() {
 }
 
 #[test]
+fn ocaml_reads_classes_class_types_and_first_class_modules() {
+    let src = "class type ['a] push = object\n  inherit abstract\n  method size : int\n  method set : 'a. 'a -> unit\nend\n\
+               class virtual base ?(limit = 3) () = object (self : 'self)\n  inherit parent limit as super\n\
+               \x20 val mutable count = 0\n  method virtual private clean : unit\n  method! run x = self#go x; count <- x\n\
+               \x20 method private virtual stop : unit -> unit\nend\nand other = base ()\n\
+               class mapper : ?depth:int -> unit -> object method depth : int end\n\
+               type flag = bool = false | true\n\
+               type 'a key = (module ID with type t = 'a)\n\
+               let same (type a) ((module A) : a key) (module B : ID) = let p'' = A.id in p''\n\
+               type table = int Map.Make(Ord).t\n\
+               let later = lazy begin run 1 begin fun () -> () end end\n";
+    let result = parse(&OCAML, src.as_bytes());
+    assert!(result.complete, "the parse did not finish");
+    assert_eq!(result.errors, 0, "error nodes in classes");
+}
+
+#[test]
 fn d_lexes_every_string_form_and_both_block_comments() {
     assert_eq!(
         significant(&D, "auto a = \"x\"; auto b = r\"c:\\temp\"; auto c = `raw`;"),

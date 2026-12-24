@@ -30,9 +30,8 @@
 //!   ...` is an atom; a bare `let x = 1` after another expression on the same
 //!   line is not, so `e; let x = 1 in ...` is only accepted inside `begin`,
 //!   parentheses or a `let` body. OCaml's own rules are the same.
-//! - **Object and functor syntax is partial.** `object ... end` members are
-//!   modelled (`method`, `val`, `initializer`); `functor (X : S) -> ...`,
-//!   `include struct ... end` and first-class modules are not.
+//! - **A class body and a class type share one form.** Both are `object ...
+//!   end`; whether a `method` may lack its body is not checked.
 //! - **Labels and optional arguments** (`~f`, `?f`) are `~`/`?` plus a name,
 //!   not one token, so `~f:(fun x -> x)` is an application of three atoms.
 //! - **`match` arms are not or-patterns.** `| A | B -> e` reads as two arms,
@@ -251,18 +250,27 @@ rust_graph_deep::grammar! { OCAML {
     exception_definition: "exception" UIDENT [("of" | ":") _type | "=" module_path],
     external_definition: "external" _value_name ":" _type "=" STRING STRING*,
 
-    class_definition: "class" ["virtual"] IDENT [binding] [":" _type] "=" class_expression,
+    // `class c x = object ... end`, `class c = d ()`, and in an interface
+    // `class c : t -> object ... end`.
+    class_definition: "class" (class_type_definition | _class_binding ("and" _class_binding)*),
+    class_type_definition: "type" _class_type_binding ("and" _class_type_binding)*,
+    _class_type_binding: ["virtual"] [class_parameters] IDENT "=" _type,
+    _class_binding: ["virtual"] [class_parameters] IDENT [binding] [":" _type] ["=" _expression],
+    class_parameters: "[" type_parameter ("," type_parameter)* "]",
+    // The body of a class and of a class type.
     class_expression: "object" [self_pattern] _class_member* "end",
-    self_pattern: "(" IDENT ")",
+    self_pattern: "(" _pattern [":" _type] ")",
     _class_member:
         method_definition
         | initializer_member
         | value_member
-        | inherit_member,
-    method_definition: ["private"] "method" ["virtual"] IDENT [binding] [":" _type] "=" sequence,
+        | inherit_member
+        | type_constraint,
+    // A class type and a virtual method state a type and no body.
+    method_definition: "method" ["!"] ("private" | "virtual")* IDENT [binding] [":" _type] ["=" sequence],
     initializer_member: "initializer" sequence,
-    value_member: "val" ["mutable"] ["virtual"] IDENT [":" _type] ["=" sequence],
-    inherit_member: "inherit" _expression,
+    value_member: "val" ["!"] ("mutable" | "virtual")* IDENT [":" _type] ["=" sequence],
+    inherit_member: "inherit" ["!"] _expression ["as" IDENT],
 
     let_definition: "let" ["rec"] _let_binding ["=" sequence] ("and" _let_binding "=" sequence)*,
     // `let f : type a. a t -> a = ...` names its locally abstract types.
@@ -312,7 +320,6 @@ rust_graph_deep::grammar! { OCAML {
         | fun_expression
         | while_expression
         | for_expression
-        | begin_expression
         | new_expression
         | lazy_expression
         | assert_expression,
@@ -332,6 +339,8 @@ rust_graph_deep::grammar! { OCAML {
         | "true"
         | prefix_expression
         | parenthesized_expression
+        // `lazy begin ... end`, `f x begin fun () -> ... end`
+        | begin_expression
         | list_expression
         | array_expression
         | record_expression
@@ -417,7 +426,9 @@ rust_graph_deep::grammar! { OCAML {
         | pattern_record
         | pattern_array,
     // `(type a)` names a locally abstract type.
-    parenthesized_pattern: "(" ["type" IDENT+ | _pattern [":" _type]] ")",
+    // `(module M : S)` unpacks a first-class module.
+    parenthesized_pattern: "(" ["type" IDENT+ | module_pattern | _pattern [":" _type]] ")",
+    module_pattern: "module" (UIDENT | UNDERSCORE) [":" module_expression],
     // `~x`, `~(x : t)`, `~x:p`, `?x`, `?(x = d)`, `?x:(p : t = d)`.
     labeled_pattern:
         "~" (IDENT | parenthesized_pattern)
@@ -461,13 +472,19 @@ rust_graph_deep::grammar! { OCAML {
         | bracketed_type
         | object_type
         | class_type_path
+        | class_expression
+        // `type bool = false | true`
+        | "false"
+        | "true"
         | record_type,
     // A comment between the name and its `:` splits the label: `?random (* c *) :bool`.
     labeled_type: (IDENT ":" | OPTLABEL | "?" IDENT ":") _type_atom,
-    type_path: UIDENT ("." (UIDENT | IDENT))*,
+    // `Map.Make(Ord).t` names a type through a functor's result.
+    type_path: UIDENT [functor_argument] ("." (UIDENT [functor_argument] | IDENT))*,
+    functor_argument: "(" type_path ")",
     // `'a 'b. 'a -> 'b`: the variables a field or method type is polymorphic in.
     polymorphic_type: TYPE_VAR+ "." _type,
-    parenthesized_type: "(" [_type ("," _type)*] ")",
+    parenthesized_type: "(" ["module" module_expression | _type ("," _type)*] ")",
     // `[]`, `[ `A | `B of t ]`, `[< `A ]`, `[> `A ]`.
     bracketed_type: "[" ["<" | ">"] [BAR] [_type] "]",
     // `< .. >`, `< get : int; .. >`.
@@ -620,17 +637,9 @@ fn uword(c: &mut Cursor) -> Kind {
     UIDENT
 }
 
-/// `'` is allowed inside an identifier and does not join two words, because it
-/// needs the word byte before it.
+/// After its first byte a name takes every `'`: `x'`, `p''`, `f'a`.
 fn eat_primes(c: &mut Cursor) {
-    while c.peek() == b'\'' && is_word_byte(c.peek_at(1)) {
-        c.bump_n(2);
-        c.eat_while(is_word_byte);
-    }
-    if c.peek() == b'\'' && !matches!(c.peek_at(1), b'\'') && !is_word_start(c.peek_at(1)) {
-        // `x'` with nothing after: the prime still belongs to the name.
-        c.bump();
-    }
+    c.eat_while(|byte| is_word_byte(byte) || byte == b'\'');
 }
 
 fn keyword(text: &[u8]) -> Kind {
