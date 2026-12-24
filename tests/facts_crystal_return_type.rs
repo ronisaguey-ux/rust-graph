@@ -1,10 +1,8 @@
-//! A Crystal `def` return type is a symbol of kind 1, at paren depth 0.
+//! A Crystal `def` return type is no symbol of the file.
 //!
-//! The one-pass reader files the word after the return-type colon as a
-//! function symbol; the reader only mirrored it for `def self.` lines, so
-//! `def backtrace : Array(String)` lost `Array` (and every other plain method's
-//! return type). The colon inside the parameter list is not the return type:
-//! `def self.new(name : String = "") : Path` declares `Path`, not `String`.
+//! The one-pass reader used to file the word after the return-type colon as a
+//! function, so `def backtrace : Array(String)` defined an `Array`. The method
+//! is the only thing such a line defines, for both readers.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
@@ -42,16 +40,10 @@ use deep_integration::Lang;
 const SOURCE: &str = "def backtrace : Array(String)\n  self.backtrace?.not_nil!\nend\n\ndef self.new(name : String = \"\") : Path\n  new(name)\nend\n";
 
 #[test]
-fn crystal_def_return_type_is_a_symbol_at_depth_zero() {
+fn crystal_def_return_type_is_no_symbol() {
     let bytes = SOURCE.as_bytes();
     let cst = deep_integration::parse_file(bytes, Lang::Crystal).expect("deep parse");
     let record = deep_facts::extract(bytes, &cst, Lang::Crystal);
-    let has = |name: &str, line: u32| {
-        record
-            .symbols
-            .iter()
-            .any(|symbol| symbol.name == name && symbol.kind == 1 && symbol.line == line)
-    };
-    assert!(has("Array", 1), "the return type of a plain def is not a symbol: {:?}", record.symbols);
-    assert!(has("Path", 5), "the return type after a parameter list is not a symbol: {:?}", record.symbols);
+    let named: Vec<(&str, u32)> = record.symbols.iter().skip(1).map(|symbol| (symbol.name.as_str(), symbol.line)).collect();
+    assert_eq!(named, [("backtrace", 1), ("new", 5)]);
 }

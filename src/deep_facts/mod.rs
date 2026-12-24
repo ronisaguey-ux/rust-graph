@@ -922,6 +922,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_r();
     } else if lang == Lang::Julia {
         walker.run_julia();
+    } else if lang == Lang::Crystal {
+        walker.run_crystal();
     } else {
         walker.run();
     }
