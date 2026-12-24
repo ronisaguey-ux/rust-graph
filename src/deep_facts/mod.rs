@@ -53,7 +53,7 @@ mod groovy;
 mod haskell;
 mod javascript;
 mod julia;
-mod kotlin;
+mod kotlin_walk;
 mod lua;
 mod matlab;
 mod nim;
@@ -573,7 +573,7 @@ fn kinds(lang: Lang) -> Kinds {
         Lang::Java => Kinds { definitions: JAVA_DEFS, calls: &[], imports: JAVA_IMPORTS, soft: JAVA_SOFT, family: Family::Java },
         Lang::CSharp => Kinds { definitions: CS_DEFS, calls: CS_CALLS, imports: CS_IMPORTS, soft: CS_SOFT, family: Family::Plain },
         Lang::Kotlin => {
-            Kinds { definitions: kotlin::KT_DEFS, calls: kotlin::KT_CALLS, imports: kotlin::KT_IMPORTS, soft: kotlin::KT_SOFT, family: Family::Plain }
+            Kinds { definitions: kotlin_walk::KT_DEFS, calls: kotlin_walk::KT_CALLS, imports: kotlin_walk::KT_IMPORTS, soft: kotlin_walk::KT_SOFT, family: Family::Plain }
         }
         Lang::Scala => Kinds { definitions: SC_DEFS, calls: SC_CALLS, imports: SC_IMPORTS, soft: &[], family: Family::Plain },
         Lang::Swift => Kinds { definitions: SW_DEFS, calls: SW_CALLS, imports: SW_IMPORTS, soft: &[], family: Family::Plain },
@@ -755,6 +755,9 @@ struct Walker<'a> {
     /// (P5-11).
     call_texts: std::collections::HashMap<u32, String>,
     in_kotlin_expr_body: bool,
+    /// The same for Kotlin, by the symbol the call is written for: a block that
+    /// is a value and holds a function of its own is read under both.
+    kotlin_calls: std::collections::HashMap<(usize, u32), String>,
     /// Depth inside an `export`/`export default` statement: a declaration
     /// entered while it is non-zero is the module's exported API.
     export_depth: usize,
@@ -1071,11 +1074,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_objc_full();
         walker.augment_objc_r42();
     }
-    if lang == Lang::Kotlin {
-        walker.augment_kotlin();
-        walker.augment_kotlin_r42();
-        walker.augment_kotlin_r2();
-    }
     if lang == Lang::Java {
         walker.augment_java();
         // Every Java reader above can emit an import; the last one has run, so
@@ -1129,6 +1127,7 @@ impl<'a> Walker<'a> {
             statement_lines: std::collections::HashMap::new(),
             call_texts: std::collections::HashMap::new(),
             in_kotlin_expr_body: false,
+            kotlin_calls: std::collections::HashMap::new(),
             export_depth: 0,
             pending_annotations: Vec::new(),
             delim_depth: 0,
@@ -8087,6 +8086,11 @@ impl<'a> Walker<'a> {
             {
                 let _ = self.form(id);
             }
+            // `constructor(ids: Set<String> = emptySet())`: a call no value
+            // carries is still a call.
+            _ if self.is_kotlin() && self.kinds.calls.contains(&kind) => {
+                self.kotlin_call(id);
+            }
             // `val x = f()`: a Scala val/var is not a definition node the walk
             // opens, so nothing formed the initializer and every call written
             // there (`new Array[T](n)`) was missing from the call table. Form
@@ -8151,21 +8155,10 @@ impl<'a> Walker<'a> {
             // header already reads its supertypes through `decl_value`, which
             // is why only the expression form lost them.
             "superclass_constructor" if self.is_kotlin() => {
-                let children = self.children(id);
-                if let Some(&ty) = children.first() {
-                    let path = self.path_of(ty);
-                    if !path.is_empty() {
-                        let line = self.line(ty);
-                        self.push_call(path, line);
-                    }
-                }
-                if let Some(list) = children
-                    .iter()
-                    .copied()
-                    .find(|&child| matches!(self.kind(child), "arguments" | "argument_list"))
-                {
-                    self.arguments(list);
-                }
+                self.kotlin_call(id);
+            }
+            "supertype_delegation" if self.is_kotlin() => {
+                self.form(id);
             }
             // `constructor(x: Int) : this(x)` / `: super(x)`: a secondary
             // constructor's delegation is a call to `self` or `super` with its
@@ -8176,15 +8169,20 @@ impl<'a> Walker<'a> {
                     let kind = self.kind(target);
                     if matches!(kind, "this" | "super") {
                         let path = if kind == "this" { "self" } else { kind };
-                        self.push_call(path.to_string(), self.line(target));
+                        let line = self.line(target);
+                        let index = self.push_call(path.to_string(), line);
+                        if let Some(list) = self.child_of_kind(id, "arguments") {
+                            let arguments = self.arguments(list);
+                            self.event(&format!("[\"x\",{line},[\"c\",{index},0,{arguments}]]"));
+                        }
                     }
                 }
-                if let Some(list) = children
-                    .iter()
-                    .copied()
-                    .find(|&child| matches!(self.kind(child), "arguments" | "argument_list"))
-                {
-                    self.arguments(list);
+            }
+            // `field = ArrayList()` under a property: the field behind it is
+            // bound to its value.
+            "backing_field" if self.is_kotlin() => {
+                if let Some(value) = self.children(id).into_iter().next_back() {
+                    self.assignment_parts(vec!["field".to_string()], value, self.line(id), false);
                 }
             }
             // `fun f(): T = expr` writes the body as a `function_body` whose
@@ -8205,10 +8203,7 @@ impl<'a> Walker<'a> {
                     .filter(|&child| !self.is_layout(child));
                 if let Some(body) = body {
                     let line = self.line(body);
-                    let was = self.in_kotlin_expr_body;
-                    self.in_kotlin_expr_body = true;
                     let value = self.form(body);
-                    self.in_kotlin_expr_body = was;
                     // A property's accessor is an assignment to the lexer — it
                     // files the body on that line as an `x` event — while a
                     // function's expression body is its `r` value. Written as

@@ -1,0 +1,305 @@
+//! Language-specific walk extensions, split out of mod.rs.
+
+use super::*;
+
+impl<'a> Walker<'a> {
+    /// Kotlin's path spellings the shared `path_of` arms cannot name, or
+    /// `None` when they already do. `this@label` is one node but names the
+    /// receiver it qualifies, and the record writes `this` as `self`.
+    pub(super) fn kotlin_path(&self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "labeled_this" => Some("self".to_string()),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    /// Kotlin node forms the shared arms read as something else, or `None`
+    /// when they already read it right. A callable reference names its
+    /// receiver and the referenced name as one path: `Foo::bar` is `Foo.bar`
+    /// to the one-pass reader, while the tree writes them as two nodes.
+    pub(super) fn kotlin_form(&mut self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "callable_reference" => {
+                let children = self.children(id);
+                // `Any()::toString`: what is referred to is a member of a value.
+                if children.first().is_some_and(|&receiver| self.kind(receiver) == "call_expression") {
+                    return Some(self.form(children[0]));
+                }
+                let mut text = String::new();
+                for child in children {
+                    if self.is_layout(child) || self.kind(child) == "::" {
+                        continue;
+                    }
+                    if !text.is_empty() {
+                        text.push('.');
+                    }
+                    // `this::run`: the lexer's name for the receiver itself.
+                    match self.kind(child) {
+                        "this" | "this_expression" => text.push_str("self"),
+                        _ => text.push_str(&self.text_string(child)),
+                    }
+                }
+                if text.is_empty() {
+                    Some("0".to_string())
+                } else {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &text);
+                    out.push(']');
+                    Some(out)
+                }
+            }
+            // `get() = ::periodPatternCategory`: a bare callable reference has
+            // no receiver, so the grammar files it as `absolute_reference`.
+            "absolute_reference" => {
+                let children = self.children(id);
+                let mut text = String::new();
+                for child in children {
+                    if self.is_layout(child) || self.kind(child) == "::" {
+                        continue;
+                    }
+                    text.push_str(&self.text_string(child));
+                }
+                if text.is_empty() {
+                    Some("0".to_string())
+                } else {
+                    let mut out = "[\"n\",".to_string();
+                    push_string(&mut out, &text);
+                    out.push(']');
+                    Some(out)
+                }
+            }
+            // `object : Base()`: an anonymous object is the name `object` merged
+            // with its supertype constructors' calls, which is how the lexer
+            // writes it; the default arm read the node as nothing.
+            "object_expression" => {
+                let mut parts: Vec<String> = vec![String::from("[\"n\",\"object\"]")];
+                if let Some(list) = self.child_of_kind(id, "supertypes") {
+                    for child in self.children(list) {
+                        if self.is_layout(child) {
+                            continue;
+                        }
+                        let part = self.form(child);
+                        if part != "0" {
+                            parts.push(part);
+                        }
+                    }
+                }
+                Some(match parts.len() {
+                    0 => "0".to_string(),
+                    1 => parts.remove(0),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                })
+            }
+            // A `when` and its parts are one value to the lexer: the subject,
+            // the conditions and the branch bodies are the names and calls the
+            // record carries, so every non-layout child is merged.
+            "when_statement" | "when_subject" | "when_body" | "when_entry" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| {
+                        !self.is_layout(child)
+                            && !matches!(
+                                self.kind(child),
+                                "when" | "(" | ")" | "val" | "var" | "=" | "{" | "}" | ";" | "LINE_END"
+                                    | "else" | "in" | "!in" | "is" | "!is" | "->" | ","
+                            )
+                    })
+                    .collect();
+                Some(match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                })
+            }
+            // `list.map { it ?: return@map null }`: the lambda left is a name the
+            // record carries beside the value handed to it.
+            "return_statement" | "throw_statement" => {
+                let items = self.kotlin_operands(id, &["return", "throw", "@"]);
+                Some(self.kotlin_merge(&items))
+            }
+            // `event ?: break`: the jump is a word of the record, as it is on a
+            // line of its own.
+            "break_statement" | "continue_statement" => {
+                let words: Vec<String> =
+                    self.children(id).into_iter().filter(|&child| self.kind(child) != "@").map(|child| self.text_string(child)).collect();
+                Some(names_value(&words))
+            }
+            // The blocks of a `try` are its value; the exception a `catch` names
+            // is a declaration.
+            "try_statement" | "catch_clause" | "finally_clause" => {
+                let items = self.kotlin_operands(id, &["try", "catch", "finally", "catch_parameter"]);
+                Some(self.kotlin_merge(&items))
+            }
+            // A loop or a function of its own in a block that is a value: what
+            // it reads and calls is part of the block.
+            "while_statement" | "do_statement" | "for_statement" | "for_header" => {
+                let items = self.kotlin_operands(id, &["while", "do", "for", "in", "(", ")"]);
+                Some(self.kotlin_merge(&items))
+            }
+            "function_declaration" => {
+                let body = self.child_of_kind(id, "function_body").map(|body| self.kotlin_operands(body, &["="]));
+                Some(self.kotlin_merge(&body.unwrap_or_default()))
+            }
+            // `object : Logger by Factory.get("x")`: the type, and the value
+            // everything it declares is handed to.
+            "supertype_delegation" => {
+                let key = (self.frame().symbol, id);
+                if let Some(text) = self.kotlin_calls.get(&key) {
+                    return Some(text.clone());
+                }
+                let children = self.children(id);
+                let by = children.iter().position(|&child| self.kind(child) == "by")?;
+                let (name, delegate) = (children.first()?, &children[by + 1..]);
+                let arguments = delegate.iter().position(|&child| self.kind(child) == "arguments");
+                let mut path = String::new();
+                for &child in &delegate[..arguments.unwrap_or(delegate.len())] {
+                    match self.kind(child) {
+                        "." | "?." => path.push('.'),
+                        "type_arguments" => {}
+                        _ => path.push_str(&self.text_string(child)),
+                    }
+                }
+                let value = match arguments {
+                    Some(at) => {
+                        let receiver = path.rsplit_once('.').map_or_else(|| "0".to_string(), |(object, _)| names_value(&[object.to_string()]));
+                        let index = self.push_call(path, self.line(id));
+                        let arguments = self.arguments(delegate[at]);
+                        format!("[\"c\",{index},{receiver},{arguments}]")
+                    }
+                    None => names_value(&[path]),
+                };
+                let name = self.form(*name);
+                let out = format!("[\"m\",[{name},{value}]]");
+                self.kotlin_calls.insert(key, out.clone());
+                Some(out)
+            }
+            // `x as Map<K, V>?`, `it as () -> Application`: a type is the names
+            // written in it.
+            "nullable_type" | "generic_type" | "function_type" | "receiver_function_type" | "suspend_function_type"
+            | "parenthesized_type" | "annotated_type" | "intersection_type" => {
+                let mut names = Vec::new();
+                self.kotlin_type_names(id, &mut names);
+                Some(names_value(&names))
+            }
+            _ => None,
+        }
+    }
+
+    /// A call, recorded once however many values it is part of.
+    /// `buildString { append(x) }` is the name of the function with the value
+    /// of its block; a call with arguments or a receiver takes the block as its
+    /// last argument.
+    pub(crate) fn kotlin_call(&mut self, id: u32) -> String {
+        let key = (self.frame().symbol, id);
+        if let Some(text) = self.kotlin_calls.get(&key) {
+            return text.clone();
+        }
+        let parts = self.kotlin_operands(id, &["type_arguments"]);
+        let out = match parts[..] {
+            [callee, lambda] if matches!(self.kind(lambda), "lambda_literal" | "annotated_lambda" | "labeled_lambda") => {
+                match self.kind(callee) {
+                    "identifier" => {
+                        self.push_call(self.text_string(callee), self.line(callee));
+                        self.merge_form(&[callee, lambda])
+                    }
+                    // `tasks.register("x") { … }`: the block goes to the call
+                    // in front of it.
+                    "call_expression" => self.merge_form(&[callee, lambda]),
+                    _ => self.call_form(id),
+                }
+            }
+            _ => self.call_form(id),
+        };
+        self.kotlin_calls.insert(key, out.clone());
+        out
+    }
+
+    /// The children of a node that carry a value: neither layout nor one of
+    /// `words`.
+    fn kotlin_operands(&self, id: u32, words: &[&str]) -> Vec<u32> {
+        self.children(id).into_iter().filter(|&child| !self.is_layout(child) && !words.contains(&self.kind(child))).collect()
+    }
+
+    fn kotlin_merge(&mut self, items: &[u32]) -> String {
+        match items {
+            [] => "0".to_string(),
+            [item] => self.form(*item),
+            _ => self.merge_form(items),
+        }
+    }
+
+    /// The names a destructuring binds: neither their types nor the
+    /// components they are taken from.
+    pub(crate) fn kotlin_components(&self, id: u32) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut at_name = true;
+        for child in self.children(id) {
+            match self.kind(child) {
+                "bracket_destructuring" | "destructuring_entry" => names.extend(self.kotlin_components(child)),
+                "," => at_name = true,
+                "annotation" | "val" | "var" | "(" | ")" | "[" | "]" => {}
+                _ if at_name => {
+                    names.push(self.text_string(child));
+                    at_name = false;
+                }
+                _ => {}
+            }
+        }
+        names
+    }
+
+    /// The names written in a type, `Map.Entry` as one.
+    fn kotlin_type_names(&self, id: u32, names: &mut Vec<String>) {
+        match self.kind(id) {
+            "annotation" | "plain_annotation" => {}
+            "identifier" => names.push(self.text_string(id)),
+            "qualified_type" => names.push(self.decl_path(id)),
+            _ => {
+                for child in self.children(id) {
+                    self.kotlin_type_names(child, names);
+                }
+            }
+        }
+    }
+}
+
+/// One name as itself, several as their merge.
+fn names_value(names: &[String]) -> String {
+    let mut out = String::new();
+    for name in names {
+        out.push_str(if out.is_empty() { "[\"n\"," } else { ",[\"n\"," });
+        push_string(&mut out, name);
+        out.push(']');
+    }
+    match names.len() {
+        0 => "0".to_string(),
+        1 => out,
+        _ => format!("[\"m\",[{out}]]"),
+    }
+}
+
+// The language's grammar vocabulary, read by the central `kinds` table.
+pub(super) const KT_DEFS: &[Def] = &[
+    Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "interface_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "enum_class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "object_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
+    Def { kind: "function_declaration", name: &["function_head"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
+];
+pub(super) const KT_CALLS: &[&str] = &["call_expression"];
+/// Kotlin's soft keywords: every word the grammar's `_name` rule accepts is a
+/// name wherever a name can sit (`val value = f()`, `fun open() {}`), and the
+/// token the tree keeps for one is the keyword itself rather than an
+/// `identifier`. Without the list a property called `value`, `data` or `open`
+/// read as a head with no name, so its initialiser's call never reached the
+/// record — the largest kotlin cluster the guard still saw.
+pub(super) const KT_SOFT: &[&str] = &[
+    "abstract", "actual", "annotation", "by", "companion", "const", "constructor", "context", "crossinline",
+    "data", "delegate", "dynamic", "enum", "expect", "external", "field", "file", "final", "get", "infix", "init",
+    "inline", "inner", "internal", "lateinit", "noinline", "open", "operator", "out", "override", "private",
+    "protected", "public", "reified", "sealed", "set", "suspend", "tailrec", "value", "vararg", "where",
+];
+pub(super) const KT_IMPORTS: &[&str] = &["import_header", "package_header"];
