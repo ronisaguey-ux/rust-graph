@@ -386,8 +386,6 @@ impl<'a> Walker<'a> {
                         let line = self.line(child);
                         self.push_call(path, line);
                     }
-                } else if kind == "interpolated_string_literal" && self.language.name == "csharp" {
-                    self.cs_interpolated_calls(child);
                 }
                 pending.push(child);
             }
@@ -555,60 +553,15 @@ impl<'a> Walker<'a> {
                 continue;
             }
             let is_name = kind == "identifier"
-                || matches!(kind, "member_access" | "field_access")
-                || (self.language.name == "csharp"
-                    && (self.kinds.soft.contains(&kind)
-                        || matches!(
-                            kind,
-                            "file"
-                                | "set"
-                                | "remove"
-                                | "get"
-                                | "init"
-                                | "add"
-                                | "value"
-                                | "and"
-                                | "or"
-                                | "not"
-                                | "when"
-                                | "where"
-                                | "with"
-                                | "from"
-                                | "into"
-                                | "let"
-                                | "join"
-                                | "on"
-                                | "equals"
-                                | "by"
-                                | "ascending"
-                                | "descending"
-                                | "group"
-                                | "select"
-                                | "order"
-                                | "alias"
-                                | "async"
-                                | "await"
-                                | "dynamic"
-                                | "nameof"
-                                | "notnull"
-                                | "unmanaged"
-                                | "managed"
-                                | "required"
-                                | "scoped"
-                                | "args"
-                        )));
+                || matches!(kind, "member_access" | "field_access");
+
             if is_name {
-                let raw = if matches!(kind, "member_access" | "field_access") {
+                let name = if matches!(kind, "member_access" | "field_access") {
                     self.path_of(child)
                 } else {
                     self.text_string(child)
                 };
-                let clean = if self.language.name == "csharp" {
-                    raw.strip_prefix('@').unwrap_or(&raw).to_string()
-                } else {
-                    raw
-                };
-                return (!clean.is_empty()).then_some(clean);
+                return (!name.is_empty()).then_some(name);
             }
         }
         None
@@ -1308,7 +1261,7 @@ impl<'a> Walker<'a> {
                 return "0".to_string();
             }
             // Go identifiers may be Unicode too: `stream{ƒ: ƒ}` names `ƒ`.
-            if first.is_ascii_alphabetic() || first == b'_' || (matches!(self.language.name, "csharp" | "go") && first >= 0x80) {
+            if first.is_ascii_alphabetic() || first == b'_' || (self.language.name == "go" && first >= 0x80) {
                 // `this` is the flow form's `self`, exactly as `form`'s leaf arm
                 // and `path_of` spell it: the lexer names the receiver `self` in
                 // every language, and read verbatim the java record wrote
@@ -2137,6 +2090,9 @@ impl<'a> Walker<'a> {
     pub(crate) fn decl_path_seg(&self, id: u32, root: bool) -> String {
         if let Some(path) = self.language_path_segment(id, root) {
             return path;
+        }
+        if self.language.name == "csharp" {
+            return self.path_of(id);
         }
         match self.kind(id) {
             "identifier" | "type_identifier" | "field_identifier" | "this" | "super" => {
@@ -4544,7 +4500,7 @@ impl<'a> Walker<'a> {
                     .iter()
                     .rev()
                     .find(|&&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")"))
-                    .map(|&child| self.pattern_names(child))
+                    .map(|&child| if self.language.name == "csharp" { self.csharp_targets(child) } else { self.pattern_names(child) })
                     .unwrap_or_default();
                 let value = *inner.get(at + 1)?;
                 return Some((targets, value));
@@ -9149,9 +9105,19 @@ fn dotted_piece(text: &str) -> bool {
             // pathological expression reads as the constant 0.
             return "0".to_string();
         }
+        // A call is recorded once however many values it is part of.
+        let once = self.language.name == "csharp" && self.csharp_records_calls(id);
+        if once {
+            if let Some(text) = self.call_texts.get(&id) {
+                return text.clone();
+            }
+        }
         self.reader_depth.set(self.reader_depth.get() + 1);
         let out = self.form_inner(id);
         self.reader_depth.set(self.reader_depth.get() - 1);
+        if once {
+            self.call_texts.insert(id, out.clone());
+        }
         out
     }
 
@@ -9166,7 +9132,7 @@ fn dotted_piece(text: &str) -> bool {
         // `(socklen_t)ss_size`: a cast is the type's words and the operand's
         // value to the one-pass reader, and the shared fallbacks below read
         // the node as its first child, which is the type alone.
-        if self.is_c() || self.language.name == "csharp" {
+        if self.is_c() {
             if let Some(out) = self.c_cast_form(id) {
                 return out;
             }
@@ -10184,13 +10150,7 @@ fn dotted_piece(text: &str) -> bool {
             "identifier" | "this" | "super" | "self" | "shorthand_property_identifier" | "_" | "type" | "from"
             | "of" | "satisfies" => {
                 let text = self.text_string(id);
-                let text = if self.language.name == "csharp" && text.starts_with('@') && text.len() > 1 {
-                    text[1..].to_string()
-                } else if text == "this" {
-                    "self".to_string()
-                } else {
-                    text
-                };
+                let text = if text == "this" { "self".to_string() } else { text };
                 if text.is_empty() {
                     "0".to_string()
                 } else {
@@ -10401,26 +10361,7 @@ fn dotted_piece(text: &str) -> bool {
                     // the value is the base's — a subscript of a value is that
                     // value. Writing 0 here lost the call's argument.
                     match self.children(id).first().copied() {
-                        Some(base) => {
-                            let base_form = self.form(base);
-                            let name = self.member_name(id);
-                            if self.language.name == "csharp"
-                                && !name.is_empty()
-                                && !self.named_call(base)
-                                && self.value_root_call(base).is_none()
-                            {
-                                let mut out = "[\"n\",".to_string();
-                                push_string(&mut out, &name);
-                                out.push(']');
-                                if base_form == "0" {
-                                    out
-                                } else {
-                                    format!("[\"m\",[{base_form},{out}]]")
-                                }
-                            } else {
-                                base_form
-                            }
-                        }
+                        Some(base) => self.form(base),
                         None => "0".to_string(),
                     }
                 } else {
@@ -10501,7 +10442,7 @@ fn dotted_piece(text: &str) -> bool {
                     out
                 }
             }
-            "qualified_type" if self.is_kotlin() || self.language.name == "csharp" => {
+            "qualified_type" if self.is_kotlin() => {
                 let path = self.path_of(id);
                 if path.is_empty() {
                     "0".to_string()
@@ -11648,12 +11589,6 @@ fn dotted_piece(text: &str) -> bool {
                     _ => format!("[\"m\",[{}]]", parts.join(",")),
                 }
             }
-            // C# `$"{...}"` is lexed as a single `interpolated_string_literal`
-            // token, so its holes are not CST children. Parse each hole's
-            // expression so calls and names inside interpolations are recorded.
-            "interpolated_string_literal" if self.language.name == "csharp" => {
-                self.cs_interpolated_form(id)
-            }
             // `a to listOf(1)`: Kotlin's infix call is a value with two operands
             // and a name between them. Read through the default arm only the
             // first operand was formed, so a call written on the right of `to`,
@@ -11695,7 +11630,7 @@ fn dotted_piece(text: &str) -> bool {
                     .children(id)
                     .into_iter()
                     .filter(|&child| {
-                        !(self.is_layout(child) && !(self.language.name == "csharp" && self.leaf_name(child).is_some()))
+                        !self.is_layout(child)
                             && !matches!(self.kind(child), "(" | ")" | ",")
                     })
                     .collect();
@@ -11736,7 +11671,7 @@ fn dotted_piece(text: &str) -> bool {
                 let mut parts = Vec::new();
                 for child in self.children(id) {
                     if matches!(self.kind(child), "<" | ">" | ">>" | "," | "::")
-                        || (self.is_layout(child) && !(self.language.name == "csharp" && self.leaf_name(child).is_some()))
+                        || self.is_layout(child)
                     {
                         continue;
                     }
@@ -11772,7 +11707,7 @@ fn dotted_piece(text: &str) -> bool {
                         continue;
                     }
                     if matches!(self.kind(child), "[" | "]" | "&" | "*" | ";")
-                        || (self.is_layout(child) && !(self.language.name == "csharp" && self.leaf_name(child).is_some()))
+                        || self.is_layout(child)
                     {
                         continue;
                     }
@@ -12827,83 +12762,7 @@ fn dotted_piece(text: &str) -> bool {
             parts.push(format!("[\"c\",{index},0,{arg_list}]"));
             return (format!("[\"m\",[{}]]", parts.join(",")), Some((index as u32, "0".to_string())));
         }
-        let mut out = if self.language.name == "csharp"
-            && self.kind(id) == "object_creation"
-            && matches!(self.kind(callee), "array_type" | "generic_type")
-            && args.is_none()
-        {
-            let mut parts = Vec::new();
-            let base = self.form(callee);
-            if base != "0" {
-                parts.push(base);
-            }
-            for child in children.iter().copied() {
-                if matches!(self.kind(child), "object_initializer" | "array_initializer" | "collection_initializer") {
-                    let init_form = self.form(child);
-                    if init_form != "0" {
-                        parts.push(init_form);
-                    }
-                }
-            }
-            match parts.len() {
-                0 => "0".to_string(),
-                1 => parts.remove(0),
-                _ => format!("[\"m\",[{}]]", parts.join(",")),
-            }
-        } else {
-            let mut c_out = format!("[\"c\",{index},{receiver},{arg_list}]");
-            if self.language.name == "csharp" && self.kind(id) == "object_creation" {
-                let mut init_parts = Vec::new();
-                for child in children.iter().copied() {
-                    if matches!(self.kind(child), "object_initializer" | "array_initializer" | "collection_initializer") {
-                        let init_form = self.form(child);
-                        if init_form != "0" {
-                            init_parts.push(init_form);
-                        }
-                    }
-                }
-                if !init_parts.is_empty() {
-                    if args.is_none() && self.kind(callee) != "generic_type" {
-                        let mut parts = Vec::new();
-                        let callee_path = self.path_of(callee);
-                        if !callee_path.is_empty() {
-                            let mut name = String::from("[\"n\",");
-                            push_string(&mut name, &callee_path);
-                            name.push(']');
-                            parts.push(name);
-                        }
-                        parts.extend(init_parts);
-                        c_out = format!("[\"m\",[{}]]", parts.join(","));
-                    } else {
-                        let mut parts = vec![c_out];
-                        parts.extend(init_parts);
-                        c_out = format!("[\"m\",[{}]]", parts.join(","));
-                    }
-                }
-            }
-            c_out
-        };
-        // `new ClassHandlerObserver<TTarget>(action)`: a generic constructor
-        // names both its class and its type arguments in the one-pass reader's
-        // value, while the constructor call itself keeps only the runtime args.
-        if self.language.name == "csharp" && self.kind(id) == "object_creation" && self.kind(callee) == "generic_type" && args.is_some() {
-            if let Some(type_args) = self.child_of_kind(callee, "type_arguments") {
-                let targs = self.form(type_args);
-                if targs != "0" {
-                    let mut parts = Vec::new();
-                    let callee_path = self.path_of(callee);
-                    if !callee_path.is_empty() {
-                        let mut name = String::from("[\"n\",");
-                        push_string(&mut name, &callee_path);
-                        name.push(']');
-                        parts.push(name);
-                    }
-                    parts.push(targs);
-                    parts.push(out);
-                    out = format!("[\"m\",[{}]]", parts.join(","));
-                }
-            }
-        }
+        let out = format!("[\"c\",{index},{receiver},{arg_list}]");
         let _ = is_new;
         let link = (index as u32, receiver);
         (out, Some(link))
@@ -13236,7 +13095,7 @@ fn dotted_piece(text: &str) -> bool {
         let kind = self.kind(id);
         match kind {
             "identifier" | "simple_identifier" | "variable_name" | "name" | "shorthand_property_identifier" => {
-                let text = self.text_string(id);
+                let text = self.leaf_name(id).unwrap_or_else(|| self.text_string(id));
                 let name = text.trim_start_matches('$');
                 if !name.is_empty() && !self.is_local(name) {
                     self.push_call_once(name.to_string(), self.line(id));
@@ -13631,134 +13490,6 @@ fn dotted_piece(text: &str) -> bool {
         }
     }
 
-    /// Extracts `(hole_bytes, line_offset)` pairs from a C#
-    /// `interpolated_string_literal` token (`$"..."`, `$@"..."`, `@$"..."`).
-    fn cs_interpolated_holes(text: &[u8]) -> Vec<(Vec<u8>, u32)> {
-        let Some(quote_pos) = text.iter().position(|&b| b == b'"') else {
-            return Vec::new();
-        };
-        let verbatim = text[..quote_pos].contains(&b'@');
-        let mut holes = Vec::new();
-        let mut i = quote_pos + 1;
-        let mut line_offset = 0u32;
-        while i < text.len() {
-            let b = text[i];
-            if verbatim && b == b'"' && text.get(i + 1) == Some(&b'"') {
-                i += 2;
-            } else if b == b'"' {
-                break;
-            } else if !verbatim && b == b'\\' {
-                if text.get(i + 1) == Some(&b'\n') {
-                    line_offset += 1;
-                }
-                i += 2;
-            } else if b == b'{' && text.get(i + 1) == Some(&b'{') {
-                i += 2;
-            } else if b == b'}' && text.get(i + 1) == Some(&b'}') {
-                i += 2;
-            } else if b == b'{' {
-                i += 1;
-                let hole_start = i;
-                let hole_line = line_offset;
-                let mut brace_depth = 1u32;
-                let mut paren_depth = 0u32;
-                let mut bracket_depth = 0u32;
-                let mut ternary_depth = 0u32;
-                let mut expr_end: Option<usize> = None;
-                while i < text.len() && brace_depth > 0 {
-                    let c = text[i];
-                    if c == b'\n' {
-                        line_offset += 1;
-                        i += 1;
-                    } else if c == b'"' {
-                        i += 1;
-                        while i < text.len() {
-                            if text[i] == b'\\' {
-                                if text.get(i + 1) == Some(&b'\n') {
-                                    line_offset += 1;
-                                }
-                                i += 2;
-                            } else if text[i] == b'"' {
-                                i += 1;
-                                break;
-                            } else {
-                                if text[i] == b'\n' {
-                                    line_offset += 1;
-                                }
-                                i += 1;
-                            }
-                        }
-                    } else if c == b'\'' {
-                        i += 1;
-                        while i < text.len() {
-                            if text[i] == b'\\' {
-                                i += 2;
-                            } else if text[i] == b'\'' {
-                                i += 1;
-                                break;
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    } else if c == b'{' {
-                        brace_depth += 1;
-                        i += 1;
-                    } else if c == b'}' {
-                        brace_depth -= 1;
-                        if brace_depth == 0 {
-                            let end = expr_end.unwrap_or(i);
-                            if end > hole_start {
-                                holes.push((text[hole_start..end].to_vec(), hole_line));
-                            }
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    } else if c == b'(' {
-                        paren_depth += 1;
-                        i += 1;
-                    } else if c == b')' {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        i += 1;
-                    } else if c == b'[' {
-                        bracket_depth += 1;
-                        i += 1;
-                    } else if c == b']' {
-                        bracket_depth = bracket_depth.saturating_sub(1);
-                        i += 1;
-                    } else if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
-                        if c == b'?' {
-                            if !matches!(text.get(i + 1), Some(b'.' | b'?' | b'[')) {
-                                ternary_depth += 1;
-                            }
-                            i += 1;
-                        } else if c == b':' {
-                            if ternary_depth > 0 {
-                                ternary_depth -= 1;
-                            } else if expr_end.is_none() && text.get(i + 1) != Some(&b':') {
-                                expr_end = Some(i);
-                            }
-                            i += 1;
-                        } else if c == b',' && ternary_depth == 0 && expr_end.is_none() {
-                            expr_end = Some(i);
-                            i += 1;
-                        } else {
-                            i += 1;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            } else {
-                if b == b'\n' {
-                    line_offset += 1;
-                }
-                i += 1;
-            }
-        }
-        holes
-    }
-
     pub(super) fn shift_call_indices(form: &str, base: usize) -> String {
         if base == 0 || !form.contains("[\"c\",") {
             return form.to_string();
@@ -13806,58 +13537,6 @@ fn dotted_piece(text: &str) -> bool {
         out
     }
 
-    fn parse_cs_hole(&mut self, hole: &[u8], base_line: u32) -> Option<String> {
-        let mut buf = Vec::with_capacity(hole.len() + 30);
-        buf.extend_from_slice(b"class _ { void _() {\n");
-        buf.extend_from_slice(hole);
-        buf.extend_from_slice(b";\n} }");
-        let sub_tree = crate::deep_integration::parse_file(&buf, crate::deep_integration::Lang::CSharp)?;
-        let mut sub = Walker::new(&buf, &sub_tree, crate::deep_integration::Lang::CSharp);
-        sub.run();
-        let sym = sub.facts.symbols.into_iter().find(|s| s.kind == KIND_FUNCTION)?;
-        let symbol_idx = self.frame().symbol;
-        let base_idx = self.facts.symbols[symbol_idx].calls.len();
-        for call in sym.calls {
-            let line = base_line + call.line.saturating_sub(2);
-            self.push_call(call.path, line);
-        }
-        let events = sym.events.trim();
-        if events.starts_with("[\"x\",") && events.ends_with(']') {
-            if let Some(c1) = events.find(',') {
-                if let Some(rel_c2) = events[c1 + 1..].find(',') {
-                    let val = &events[c1 + 1 + rel_c2 + 1..events.len() - 1];
-                    return Some(Self::shift_call_indices(val, base_idx));
-                }
-            }
-        }
-        None
-    }
-
-    pub(crate) fn cs_interpolated_calls(&mut self, id: u32) {
-        let base_line = self.line(id);
-        let text = self.text(id).to_vec();
-        for (hole, offset) in Self::cs_interpolated_holes(&text) {
-            let _ = self.parse_cs_hole(&hole, base_line + offset);
-        }
-    }
-
-    pub(crate) fn cs_interpolated_form(&mut self, id: u32) -> String {
-        let base_line = self.line(id);
-        let text = self.text(id).to_vec();
-        let mut parts = Vec::new();
-        for (hole, offset) in Self::cs_interpolated_holes(&text) {
-            if let Some(form) = self.parse_cs_hole(&hole, base_line + offset) {
-                if form != "0" {
-                    parts.push(form);
-                }
-            }
-        }
-        match parts.len() {
-            0 => "0".to_string(),
-            1 => parts.remove(0),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        }
-    }
 }
 
 impl<'a> Walker<'a> {
