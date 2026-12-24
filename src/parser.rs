@@ -765,12 +765,16 @@ impl<'a> Parser<'a> {
                 self.end_statement();
             }
             // Zig container/struct/enum fields (`name: Type,`, `name: Type = default,`,
-            // `variant,`) terminate with `,` and carry no `;`. Left open across the
-            // newline, consecutive fields merged into one multi-target assignment.
+            // `variant,`, `variant = expr,`, `@"variant",`) and switch prongs (`.tag,`,
+            // `'a'...'z',`, `.tag => body,`) terminate with `,` and carry no `;`. Left
+            // open across the newline, consecutive items merged into one statement.
             if self.lang.tag == "ZIG"
                 && self.stmt.last().is_some_and(|t| self.is_op(t, b","))
-                && (self.stmt.iter().any(|t| self.is_op(t, b":"))
-                    || (self.stmt.len() == 2 && self.stmt[0].kind == Kind::Ident))
+                && (self.stmt.iter().any(|t| self.is_op(t, b":") || self.is_op(t, b"=>") || self.is_op(t, b"="))
+                    || (self.stmt.len() == 2 && self.stmt[0].kind == Kind::Ident)
+                    || self.is_op(&self.stmt[0], b".")
+                    || matches!(self.stmt[0].kind, Kind::Str | Kind::Num)
+                    || (self.is_op(&self.stmt[0], b"@") && self.stmt.get(1).is_some_and(|t| t.kind == Kind::Str)))
             {
                 self.end_statement();
             }
@@ -2126,6 +2130,34 @@ impl<'a> Parser<'a> {
         {
             return false;
         }
+        // Zig `T{ ... }` after a type identifier (when not a `fn` return type,
+        // already handled above by `has_def_word`, and not a block keyword) is
+        // a struct/array literal initializer, not a statement block.
+        if self.lang.tag == "ZIG"
+            && last.kind == Kind::Ident
+            && !matches!(
+                self.raw(&last),
+                b"struct"
+                    | b"enum"
+                    | b"union"
+                    | b"opaque"
+                    | b"error"
+                    | b"else"
+                    | b"defer"
+                    | b"errdefer"
+                    | b"comptime"
+                    | b"nosuspend"
+                    | b"try"
+                    | b"catch"
+                    | b"test"
+                    | b"if"
+                    | b"while"
+                    | b"for"
+                    | b"switch"
+            )
+        {
+            return false;
+        }
         if last.kind == Kind::Op {
             let raw = self.raw(&last);
             let dart_block_op = self.lang.tag == "DART"
@@ -2134,14 +2166,18 @@ impl<'a> Parser<'a> {
                     || (raw == b"*"
                         && self.stmt.len() >= 2
                         && matches!(self.word_at(&self.stmt, self.stmt.len() - 2).as_deref(), Some("sync" | "async"))));
-            let zig_capture_op = self.lang.tag == "ZIG"
-                && raw == b"|"
-                && self.top_level_assign(&self.stmt).is_none();
+            let zig_block_op = self.lang.tag == "ZIG"
+                && self.top_level_assign(&self.stmt).is_none()
+                && (raw == b"|"
+                    || raw == b"=>"
+                    || (raw == b":"
+                        && self.stmt.len() >= 2
+                        && self.stmt[self.stmt.len() - 2].kind == Kind::Ident));
             if raw != b")"
                 && raw != b">"
                 && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS") && raw == b">>")
                 && !dart_block_op
-                && !zig_capture_op
+                && !zig_block_op
                 && raw != b"]"
                 && raw != b"}"
             {
@@ -3113,6 +3149,11 @@ impl<'a> Parser<'a> {
     }
 
     fn binding_index(&self, stmt: &[Token]) -> Option<usize> {
+        // Zig loops bind via `|capture|`, never via `in`/`of`/`as`; identifiers
+        // like `in.len` or `@as(...)` inside `for (...)` are expressions.
+        if self.lang.tag == "ZIG" {
+            return None;
+        }
         // `if x in y` and `while x in y` test membership; only a loop, a
         // context manager or a handler binds a name across `in`/`of`/`as`.
         let head = self.binding_head(stmt);
@@ -7886,6 +7927,28 @@ impl<'a> Parser<'a> {
                 .map(|(_, token)| token.clone())
                 .collect();
             unasserted.as_slice()
+        } else if self.lang.tag == "ZIG"
+            && toks
+                .windows(2)
+                .any(|w| self.is_op(&w[0], b".") && (self.is_op(&w[1], b"*") || self.is_op(&w[1], b"?")))
+        {
+            // Zig postfix dereference (`p.*`, `sect.*.index`) and optional unwrap
+            // (`p.?.field`) name the underlying target path.
+            let mut stripped = Vec::with_capacity(toks.len());
+            let mut i = 0;
+            while i < toks.len() {
+                if i + 1 < toks.len()
+                    && self.is_op(&toks[i], b".")
+                    && (self.is_op(&toks[i + 1], b"*") || self.is_op(&toks[i + 1], b"?"))
+                {
+                    i += 2;
+                    continue;
+                }
+                stripped.push(toks[i].clone());
+                i += 1;
+            }
+            unasserted = stripped;
+            unasserted.as_slice()
         } else {
             toks
         };
@@ -8487,7 +8550,63 @@ impl<'a> Parser<'a> {
         // `implicit val s: Foo[Int, Bar] = ..`: the Scala annotation is a type,
         // and the comma inside its type arguments split the binder from its
         // type, so the statement named the type instead of `s`.
-        if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "SWIFT") {
+        if self.lang.tag == "ZIG" {
+            // Inline control-header assignments (`for (...) |*d, s| d.* = s;`,
+            // `if (cond) arr[i] = v;`, `else x += 1;`, `.tag => state = v`):
+            // the target sits after the prong arrow, payload capture, or header.
+            let zig_decl = self.word_at(targets, 0).is_some_and(|w| {
+                matches!(w.as_str(), "pub" | "const" | "var" | "comptime" | "threadlocal" | "export" | "extern")
+            });
+            if !zig_decl {
+                let mut depth = 0i32;
+                let mut arrow = None;
+                let mut pipes = 0usize;
+                let mut last_pipe = None;
+                for (index, token) in targets.iter().enumerate() {
+                    if token.kind != Kind::Op {
+                        continue;
+                    }
+                    match self.raw(token) {
+                        b"(" | b"[" | b"{" => depth += 1,
+                        b")" | b"]" | b"}" => depth -= 1,
+                        b"=>" if depth == 0 => arrow = Some(index),
+                        b"|" if depth == 0 => {
+                            pipes += 1;
+                            last_pipe = Some(index);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(at) = arrow.filter(|&at| at + 1 < targets.len()) {
+                    targets = &targets[at + 1..];
+                    line = targets[0].line;
+                } else if pipes >= 2 {
+                    if let Some(at) = last_pipe.filter(|&at| at + 1 < targets.len()) {
+                        targets = &targets[at + 1..];
+                        line = targets[0].line;
+                    }
+                } else {
+                    let head = self.word_at(targets, 0);
+                    let paren_at = match head.as_deref() {
+                        Some("if" | "while") => Some(1),
+                        Some("inline") if matches!(self.word_at(targets, 1).as_deref(), Some("if" | "while")) => Some(2),
+                        _ => None,
+                    };
+                    if let Some(open) = paren_at {
+                        if let Some(close) = self.matching_close(targets, open) {
+                            if close + 1 < targets.len() {
+                                targets = &targets[close + 1..];
+                                line = targets[0].line;
+                            }
+                        }
+                    } else if head.as_deref() == Some("else") && targets.len() > 1 {
+                        targets = &targets[1..];
+                        line = targets[0].line;
+                    }
+                }
+            }
+        }
+        if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "SWIFT" | "ZIG") {
             let mut depth = 0i32;
             for (index, token) in targets.iter().enumerate() {
                 if token.kind != Kind::Op {
@@ -8912,6 +9031,31 @@ end
             !run.events.contains(r#"["a",9,"#),
             "Zig for-loop iterable should not emit an assignment target: {}",
             run.events
+        );
+
+        let extra_src = b"pub const f: *align(1) const fn (?*anyopaque) c_long = @ptrFromInt(1);\npub fn g(in: []u8, out: []u8) void {\n    for (0..in.len) |i| {\n        _ = i;\n    }\n    for (out, in) |*d, s| d.* = s;\n    if (in.len > 0) blk: {\n        const z = in[0];\n        _ = z;\n    }\n}\n";
+        let extra = parse(extra_src, zig_lang);
+        let etop = extra.symbols.iter().find(|s| s.name.is_empty()).expect("etop");
+        assert!(
+            etop.events.contains(r#"["a",1,["f"]"#),
+            "Zig typed fn-ptr const should bind `f`, not return type `c_long`: {}",
+            etop.events
+        );
+        let g = extra.symbols.iter().find(|s| s.name == "g").expect("g");
+        assert!(
+            !g.events.contains(r#"["a",3,"#),
+            "Zig for (0..in.len) must not treat `in` as a for-in binder: {}",
+            g.events
+        );
+        assert!(
+            g.events.contains(r#"["a",6,["d"]"#),
+            "Zig inline for-capture assignment should target `d` alone: {}",
+            g.events
+        );
+        assert!(
+            g.events.contains(r#"["a",8,["z"]"#),
+            "Zig labeled block `if (...) blk: {{` should open a block: {}",
+            g.events
         );
     }
 }
