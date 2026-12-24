@@ -1,30 +1,23 @@
-//! Fortran, fixed form: the column rules are the lexer's job.
+//! Fortran, fixed and free form.
 //!
-//! A fixed-form line is five fields: columns 1-5 are a statement label,
-//! column 6 is the continuation mark, columns 7-72 are the statement, and
-//! anything after column 72 is a comment to the interpreter. This lexer
-//! consumes columns 1-6 at every line start: column 1 holding `C`, `c`, `*`,
-//! `!` or `#` (a preprocessor directive) makes the line a comment, a non-blank
-//! non-zero column 6 makes the line a continuation of the statement before it
-//! (so no `NEWLINE` is produced), and otherwise the prefix is skipped and a
-//! `NEWLINE` token ends the previous statement.
+//! The line rules live in [`super::fortran_lines`]: comments by their first
+//! column, continuations by column 6 or a trailing `&`. A line break is a
+//! `newline` token when the next line of code starts a statement and
+//! whitespace when it continues one; `;` is a `newline` too.
 //!
 //! Keywords are matched after folding to upper case; Fortran itself is
 //! case-insensitive and the tree keeps the tokens as written.
 //!
 //! What is missing, named here rather than accepted silently:
 //!
-//! - **Columns 73 and beyond are not dropped.** The step lexer has no way back
-//!   to the start of the line it is inside, so it cannot compute the current
-//!   column; a comment starting in column 73 would be lexed as code.
-//! - **Free form is not modelled.** `.f90` sources with `&` continuations are
-//!   not this grammar.
+//! - **Columns 73 and beyond are not dropped**: a comment there is read as code.
 //! - **A statement label in columns 1-5** is skipped with the rest of the
 //!   prefix: `100 CONTINUE` has no label node.
 //! - **`format` statements, `interface` blocks and coarrays** are not modelled.
 //! - **Array constructors `(/ ... /)`** and complex literals `(1.0, 2.0)` are
 //!   parenthesised expressions, not their own nodes.
 
+use super::fortran_lines as lines;
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
@@ -55,7 +48,6 @@ rust_graph_deep::grammar! { FORTRAN {
         STARSTAR = "**",
         SLASHSLASH = "//",
         PERCENT = "%",
-        AMP = "&",
         IDENT = "identifier",
         NUMBER = "number",
         STRING = "string",
@@ -349,25 +341,18 @@ rust_graph_deep::grammar! { FORTRAN {
     parenthesized_expression: "(" _expression ["," _expression] ")",
 } }
 
-/// True where a physical line starts: the first byte of the file or one after
-/// a line break.
-fn at_line_start(c: &Cursor) -> bool {
-    c.pos() == 0 || c.behind(1) == b'\n'
-}
-
-/// Column 1 of a line: `C`, `c`, `*` or `!` makes it a comment line.
-/// `#` is a preprocessor directive, which is not Fortran either: it is a
-/// whole line and is kept as a comment.
-fn comment_line(c: &Cursor) -> bool {
-    matches!(c.peek(), b'c' | b'C' | b'*' | b'!' | b'#')
-}
-
 pub fn lex_fortran(c: &mut Cursor) -> Kind {
-    if at_line_start(c) {
-        // `None` is a free-form line: it has no fixed-form prefix, so its code
-        // starts where it likes and the ordinary steps read it from column 1.
-        if let Some(kind) = line_prefix(c) {
-            return kind;
+    let src = c.source();
+    let at = c.pos();
+    if at == 0 || c.behind(1) == b'\n' {
+        if lines::comment_line(src, at) {
+            c.eat_while(|byte| byte != b'\n');
+            return COMMENT;
+        }
+        let prefix = lines::continuation(src, at);
+        if prefix > 0 {
+            c.bump_n(prefix);
+            return WHITESPACE;
         }
     }
     let byte = c.peek();
@@ -377,50 +362,34 @@ pub fn lex_fortran(c: &mut Cursor) -> Kind {
             WHITESPACE
         }
         b'\n' => {
+            // One break ends the statement, and only where another follows.
+            let ends = c.previous() != NEWLINE && lines::joined(src, at).is_none() && lines::code_follows(src, at);
             c.bump();
-            // A line break is reported at the start of the next line, where the
-            // continuation column is known.
-            WHITESPACE
+            if ends { NEWLINE } else { WHITESPACE }
         }
         b'!' => {
             c.eat_while(|byte| byte != b'\n');
             COMMENT
         }
-        b'"' | b'\'' => {
-            let quote = c.peek();
-            c.bump();
-            if c.quoted(quote, true) {
-                STRING
-            } else {
-                BAD_STRING
-            }
+        b'&' => {
+            let next = lines::resumed(src, at).unwrap_or(at + 1);
+            c.bump_n(next - at);
+            WHITESPACE
         }
+        b'"' | b'\'' => string(c),
         b'0'..=b'9' => {
-            super::super::batch_d::lex::number(c);
-            // Fortran's double-precision exponent: `1.0D0`, `2.5d-3`. The
-            // shared number reads `e`/`E` only, and takes a lowercase `d` as a
-            // suffix, so the `d` may already be inside the token.
-            if matches!(c.behind(1), b'd' | b'D') {
-                if matches!(c.peek(), b'+' | b'-') && c.peek_at(1).is_ascii_digit() {
-                    c.bump();
-                }
-                c.eat_while(|byte| byte.is_ascii_digit());
-            } else if matches!(c.peek(), b'd' | b'D') {
-                let sign = usize::from(matches!(c.peek_at(1), b'+' | b'-'));
-                if c.peek_at(1 + sign).is_ascii_digit() {
-                    c.bump_n(1 + sign);
-                    c.eat_while(|byte| byte.is_ascii_digit());
-                }
-            }
-            NUMBER
+            c.bump_n(lines::number_len(src, at));
+            // A label is skipped with the blanks around it.
+            if matches!(c.previous(), NEWLINE | UNKNOWN) { WHITESPACE } else { NUMBER }
         }
-        b'.' if c.peek_at(1).is_ascii_alphabetic() => dotted_word(c),
-        b'.' if c.peek_at(1).is_ascii_digit() => { c.bump(); super::super::batch_d::lex::number(c); NUMBER }
+        b'.' if c.peek_at(1).is_ascii_digit() => { c.bump_n(lines::number_len(src, at)); NUMBER }
+        b'.' => dotted_word(c),
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-            let start = c.rest();
-            let length = c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-            keyword(&super::super::batch_d::lex::upper(&start[..length]))
+            let text = lines::word(src, at);
+            c.bump_n(text.len());
+            keyword(&text)
         }
+        b';' => { c.bump(); NEWLINE }
         b'(' => { c.bump(); LPAREN }
         b')' => { c.bump(); RPAREN }
         b'[' => { c.bump(); LBRACKET }
@@ -442,147 +411,40 @@ pub fn lex_fortran(c: &mut Cursor) -> Kind {
         b'+' => { c.bump(); PLUS }
         b'-' => { c.bump(); MINUS }
         b'%' => { c.bump(); PERCENT }
-        b'&' => {
-            // In free form `&` continues a line: leading or trailing, it is
-            // not a token. Between two operands it stays one.
-            let continuation = only_blanks_before(c) || only_blanks_after(c);
-            c.bump();
-            if continuation { WHITESPACE } else { AMP }
-        }
         _ => UNKNOWN,
     }
 }
 
-/// The fixed-form prefix at a line start: a comment, a continuation, or a
-/// `NEWLINE` for the statement the previous line held.
-fn line_prefix(c: &mut Cursor) -> Option<Kind> {
-    if comment_line(c) {
-        c.eat_while(|byte| byte != b'\n');
-        return Some(COMMENT);
-    }
-    // A free-form line continues the one before when that line ended with `&`:
-    // the indentation, and an optional leading `&`, are whitespace rather than
-    // a prefix.
-    if previous_line_continues(c) {
-        let mut width = 0;
-        while matches!(c.peek_at(width), b' ' | b'\t') {
-            width += 1;
-        }
-        if c.peek_at(width) == b'&' {
-            width += 1;
-        }
-        if width > 0 {
-            c.bump_n(width);
-            return Some(WHITESPACE);
-        }
-    }
-    // Columns 1-5 are the label field: digits and blanks. A letter there is
-    // free-form code in column 1, which has no prefix to skip.
-    for column in 0..5 {
-        if !matches!(c.peek_at(column), b' ' | b'0'..=b'9') {
-            return None;
-        }
-    }
-    // Columns 1-6, stopping at a line that ends inside the prefix.
-    let mut column = 0;
-    let mut continuation = false;
-    while column < 6 {
-        match c.peek() {
-            // A line shorter than the prefix field: its line break is this
-            // token's text, so the step advances.
-            b'\n' | b'\r' => {
-                c.bump();
-                c.eat(b'\n');
-                return Some(NEWLINE);
-            }
-            byte => {
-                if column == 5 {
-                    continuation = byte != b' ' && byte != b'0' && byte != b'\t';
-                }
-                c.bump();
-                column += 1;
-            }
-        }
-    }
-    if continuation {
-        // The statement goes on: no `NEWLINE` and the prefix is whitespace.
-        Some(WHITESPACE)
-    } else {
-        Some(NEWLINE)
-    }
+fn string(c: &mut Cursor) -> Kind {
+    let (end, kind) = match lines::string_end(c.source(), c.pos()) {
+        Ok(end) => (end, STRING),
+        Err(end) => (end, BAD_STRING),
+    };
+    c.bump_n(end - c.pos());
+    kind
 }
 
-/// True when the line before the cursor ends with `&`, the free-form
-/// continuation mark. A comment line ending in `&` is prose, not a
-/// continuation.
-fn previous_line_continues(c: &Cursor) -> bool {
-    let mut back = 1;
-    if c.behind(back) == b'\r' {
-        back += 1;
-    }
-    if c.behind(back) != b'\n' {
-        return false;
-    }
-    // Walk back to the line before this one: its first byte is one past the
-    // newline that opened it.
-    let mut at = back + 1;
-    while !matches!(c.behind(at), b'\n' | 0) {
-        at += 1;
-    }
-    if matches!(c.behind(at - 1), b'c' | b'C' | b'*' | b'!' | b'#') {
-        return false;
-    }
-    let mut end = back + 1;
-    while matches!(c.behind(end), b' ' | b'\t') {
-        end += 1;
-    }
-    c.behind(end) == b'&'
-}
-
-/// True when only blanks separate the cursor from the start of its line.
-fn only_blanks_before(c: &Cursor) -> bool {
-    let mut back = 1;
-    loop {
-        match c.behind(back) {
-            b' ' | b'\t' => back += 1,
-            b'\n' => return true,
-            0 if back > c.pos() => return true,
-            _ => return false,
-        }
-    }
-}
-
-/// True when only blanks (or a comment) follow the cursor on its line.
-fn only_blanks_after(c: &Cursor) -> bool {
-    let rest = c.rest();
-    let mut at = 1;
-    while matches!(rest.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    matches!(rest.get(at), None | Some(b'\n' | b'\r' | b'!'))
-}
-
-/// `.and.`, `.true.` and the rest: a dot, letters, a dot.
+/// `.and.`, `.true.` and the rest: a dot, letters, a dot, with blanks allowed
+/// inside (`.AND .`). A kind may follow a logical constant (`.true._lk`).
 fn dotted_word(c: &mut Cursor) -> Kind {
-    let start = c.rest();
-    c.bump();
-    let length = 1 + c.eat_while(|byte| byte.is_ascii_alphabetic());
-    if c.peek() == b'.' {
-        c.bump();
-    }
-    let text: Vec<u8> = start[..length + 1].iter().map(u8::to_ascii_lowercase).collect();
+    let Some((width, text)) = lines::dotted(c.source(), c.pos()) else { return UNKNOWN };
+    c.bump_n(width);
     match &text[..] {
-        b".and." => DOT_AND,
-        b".or." => DOT_OR,
-        b".not." => DOT_NOT,
-        b".eq." => DOT_EQ,
-        b".ne." => DOT_NE,
-        b".lt." => DOT_LT,
-        b".gt." => DOT_GT,
-        b".le." => DOT_LE,
-        b".ge." => DOT_GE,
-        b".true." => KW_TRUE,
-        b".false." => KW_FALSE,
+        b"AND" => DOT_AND,
+        b"OR" => DOT_OR,
+        b"NOT" => DOT_NOT,
+        b"EQ" => DOT_EQ,
+        b"NE" => DOT_NE,
+        b"LT" => DOT_LT,
+        b"GT" => DOT_GT,
+        b"LE" => DOT_LE,
+        b"GE" => DOT_GE,
+        b"TRUE" | b"FALSE" => {
+            if c.peek() == b'_' {
+                c.eat_while(lines::is_word);
+            }
+            if text == b"TRUE" { KW_TRUE } else { KW_FALSE }
+        }
         _ => UNKNOWN,
     }
 }
