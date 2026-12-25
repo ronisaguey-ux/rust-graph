@@ -2548,15 +2548,17 @@ impl Emit<'_> {
                 && !(self.lang.tag == "CS" && (word == "lambda" || (word == "async" && self.async_is_a_name()))))
                 && !(self.lang.tag == "JAVA" && matches!(word.as_str(), "my" | "local" | "our" | "let"))
                 && !(self.lang.tag == "JAVA" && word == "var" && self.op_byte(1) == b'.')
-                // `in` and `ref` are ordinary Java identifiers: the shared list
-                // carries them for JS/Python/Rust (`for (k in o)`, `x in y`,
+                // `in` and `ref` are ordinary Java/Scala identifiers: the shared
+                // list carries them for JS/Python/Rust (`for (k in o)`, `x in y`,
                 // `&ref x`). Dropped as noise, `in.length` read as `length` and
-                // `ref.discovered` as `discovered`, so a file that used either
-                // as a variable lost its receiver (11 rows, 7 files).
-                && !(self.lang.tag == "JAVA" && matches!(word.as_str(), "in" | "ref"))
+                // `in.readObject` as `readObject`, losing the receiver.
+                && !(matches!(self.lang.tag, "JAVA" | "SCALA") && matches!(word.as_str(), "in" | "ref"))
                 // SQL trigger conditions reference the transition row via
                 // `NEW.col`: `new` is a record receiver here, not a constructor.
                 && !(self.lang.tag == "SQL" && word == "new" && self.op_byte(1) == b'.'))
+                // Scala `val (a, b) = ...` / `var (a, b) = ...` inside an expression
+                // block is tuple destructuring, not a call to `val`/`var`.
+                || (self.lang.tag == "SCALA" && matches!(word.as_str(), "val" | "var") && self.op_byte(1) == b'(')
                 // `s -> { synchronized (lock) { … } }`: a block read as part of
                 // a value brings its statements' keywords along. They are
                 // reserved, so none is ever a name or a callee.
@@ -4273,5 +4275,15 @@ mod tests {
         let (out, _) = form("pas", "QueueCommand(NextCmd, DebuggerState = dsInternalPause)");
         assert!(!out.contains(r#"["k","#), "Pascal = in call args must not emit k(...): {out}");
         assert!(out.contains(r#""debuggerstate""#) && out.contains(r#""dsinternalpause""#), "{out}");
+    }
+
+    #[test]
+    fn scala_in_keeps_receiver_and_val_tuple_is_not_a_call() {
+        let (out, _) = form("scala", "in.readObject.asInstanceOf[T]");
+        assert!(out.contains(r#""in.readObject.asInstanceOf""#), "{out}");
+
+        let (vout, vcalls) = form("scala", "{ val (a: Int, b: Int) = pair; (a, b) }");
+        assert!(!vcalls.iter().any(|c| c == "val"), "val (...) must not emit a call: {vcalls:?} ({vout})");
+        assert!(!vout.contains(r#"["c",0,0,"#), "val (...) must not form a call: {vout}");
     }
 }
