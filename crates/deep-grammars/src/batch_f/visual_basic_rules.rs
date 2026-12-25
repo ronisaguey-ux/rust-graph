@@ -412,3 +412,112 @@ fn keyword(word: &[u8]) -> Kind {
         _ => UNKNOWN,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::harness;
+    use super::super::visual_basic_tokens::{Bracket, Class, Cutter};
+    use super::*;
+
+    const VALID: &[(&str, &[&str])] = &[
+        ("ArrayInitializer.vb", &["type_definition"]),
+        ("Attributes.vb", &["imports_statement", "attribute_list", "type_definition"]),
+        ("RoundTwo.vb", &["imports_statement", "imports_statement", "jump_statement", "type_definition"]),
+        ("RoundThree.vb", &["imports_statement", "imports_statement", "jump_statement", "type_definition"]),
+        (
+            "Structures.vb",
+            &["imports_statement", "type_definition", "type_definition", "type_definition", "type_definition"],
+        ),
+        ("TypeOfCheck.vb", &["type_definition"]),
+        ("Module1.vb", &["imports_statement", "imports_statement", "type_definition"]),
+        ("Report.vb", &["imports_statement", "declaration"]),
+        ("Service.vb", &["type_definition"]),
+    ];
+
+    #[test]
+    fn valid_fixtures() {
+        harness::check_valid("visual_basic", &VISUAL_BASIC, VALID);
+    }
+
+    /// The `End If` that the file lacks is a token with no bytes, so the `End
+    /// Sub` and the `End Module` after it still close what they name.
+    #[test]
+    fn a_block_left_open_ends_with_the_one_around_it() {
+        let result = harness::parse(&VISUAL_BASIC, &harness::read("malformed", "visual_basic_broken.vb"));
+        assert!(result.complete);
+        assert_eq!((result.root, result.errors), ("module", 0));
+        assert_eq!(result.top, ["imports_statement", "type_definition"]);
+    }
+
+    #[test]
+    fn an_error_stays_in_its_statement() {
+        let result = harness::parse(&VISUAL_BASIC, b"Module A\n Sub B()\n  c = )\n  d(1)\n End Sub\nEnd Module\nImports E\n");
+        assert!(result.complete && result.nested_errors > 0);
+        assert_eq!(result.top, ["type_definition", "imports_statement"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_top_level_kinds() {
+        harness::dump("visual_basic", &VISUAL_BASIC);
+        harness::dump("malformed", &VISUAL_BASIC);
+    }
+
+    /// The tokens of `text` that are not blank.
+    fn cut(text: &str) -> Vec<(Class, &str)> {
+        let (mut cutter, mut at) = (Cutter::default(), 0);
+        let mut tokens = Vec::new();
+        while at < text.len() || cutter.owes() > 0 {
+            let (class, end) = cutter.next(text.as_bytes(), at);
+            if class != Class::Blank {
+                tokens.push((class, &text[at..end]));
+            }
+            at = end;
+        }
+        tokens
+    }
+
+    fn classes(text: &str) -> Vec<Class> {
+        cut(text).into_iter().map(|(class, _)| class).collect()
+    }
+
+    #[test]
+    fn keywords_have_any_case() {
+        use Class::*;
+        assert_eq!(classes("dIm x As InTeGeR ' note\n"), [Modifier, Name, Keyword, Name, Comment, Newline]);
+        assert_eq!(cut("[Dim] = 1\n")[0], (Name, "[Dim]"));
+    }
+
+    #[test]
+    fn an_equals_sign_stores_only_once() {
+        use Class::*;
+        let found = classes("a = b = c\n");
+        assert!(matches!(found[..], [Name, Assign, Name, Infix(_), Name, Newline]), "{found:?}");
+    }
+
+    #[test]
+    fn an_if_with_a_value_on_its_line_has_no_block() {
+        let opens = |text| classes(text).iter().filter(|class| **class == Class::Open(Bracket::Block)).count();
+        assert_eq!(opens("If a Then b() Else c()\n"), 0);
+        assert_eq!(opens("If a Then ' why\n b()\nEnd If\n"), 1);
+    }
+
+    #[test]
+    fn blocks_and_brackets_left_open_close_with_no_bytes() {
+        for text in ["Sub A()\n If b Then\n  c(1, {2\nEnd Sub\n", "Class A\n Sub B(", "x = f(Sub()\n g(1\n"] {
+            let found = classes(text);
+            let count = |wanted: fn(&Class) -> bool| found.iter().filter(|class| wanted(class)).count();
+            let (opened, closed) = (count(|class| matches!(class, Class::Open(_))), count(|class| matches!(class, Class::Close(_))));
+            assert_eq!(opened, closed, "{text:?}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_goes_on_after_an_operator_and_before_a_closing_bracket() {
+        let breaks = |text| classes(text).iter().filter(|class| **class == Class::Newline).count();
+        assert_eq!(breaks("a = b +\n  c\n"), 1);
+        assert_eq!(breaks("f(a,\n  b\n)\n"), 1);
+        assert_eq!(breaks("a = b _\n  + c\n"), 1);
+        assert_eq!(breaks("a = b\nc = d\n"), 2);
+    }
+}
