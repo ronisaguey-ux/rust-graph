@@ -18,30 +18,33 @@
 //!   template argument lists and the shift operator accept the pair. So
 //!   `std::vector<std::vector<int>>` closes two lists and `a >> b` shifts,
 //!   with no lexer state.
-//! - **`x * y;` is an expression.** Declarations must begin with a declaration
-//!   specifier keyword (or, in C++, a user type name), so a statement that
-//!   starts with an identifier is always an expression statement: the classic
-//!   C ambiguity is resolved statically, in favour of multiplication. There is
-//!   no shift/reduce conflict to report because the runtime is LL: the choice
-//!   is made on the first token (for C++) or the first two, and the decision is
-//!   a plain lookahead table entry, not a conflict.
+//! - **`x * y;` is an expression in C.** A statement that starts with a name is
+//!   a declaration there only when another name or an initialiser says so. In
+//!   C++ the same line declares a pointer, as the language has it.
 //! - **Braces are plain tokens.** A `{` has to be testable by a predicate
 //!   (`&(declaration_specifiers _declarator "{")`) to tell a function
 //!   definition from a prototype of the same signature without parsing the
 //!   body twice, and the DSL only lets a delimiter open and close a whole rule.
 //!   Parens and brackets stay real delimiters (they give the firewall where it
 //!   pays); a mismatched brace is recovered by the statement loop instead.
-//! - **Typedef names are not tracked.** C has no symbol table here, so a
-//!   declaration whose type is a bare typedef name is read as an expression
-//!   statement. C++ accepts a leading user type (`Foo x;`) and a scoped one
-//!   (`std::string x;`), but not a keyword-qualified bare user type
-//!   (`const Foo x;`): telling it from `const int x;` needs a symbol table.
+//! - **Typedef names are not tracked.** No grammar here has a symbol table. C and
+//!   Objective-C tell a declaration from an expression by a few tokens. C++
+//!   cannot, so `cpp_shape` looks at each item with its brackets paired and puts
+//!   a mark without bytes before it, which the grammar reads.
 //! - **Objective-C messages are postfix.** `[receiver selector]` is one
 //!   postfix row, so `a[0]` and `[arr objectAtIndex:0]` both parse; so does a
 //!   nested `[[a b] c]`.
 
 pub mod c;
+#[path = "cpp_syntax.rs"]
 pub mod cpp;
+mod cpp_brackets;
+mod cpp_marks;
+mod cpp_shape;
+#[cfg(test)]
+mod cpp_tests;
+mod cpp_types;
+mod cpp_values;
 pub mod objc;
 
 use crate::deep::lexer::Cursor;
@@ -348,7 +351,7 @@ mod tests {
         let mut workspace = Workspace::default();
         workspace.parse(src.as_bytes(), language, &Budget::default()).unwrap();
         (0..workspace.tokens.len())
-            .filter(|&at| !language.is_trivia(workspace.tokens.kind[at]))
+            .filter(|&at| !language.is_trivia(workspace.tokens.kind[at]) && !workspace.tokens.text(src.as_bytes(), at).is_empty())
             .map(|at| language.name(workspace.tokens.kind[at]))
             .collect()
     }
@@ -378,13 +381,16 @@ mod tests {
         assert_eq!(directives(&super::cpp::CPP, "#if 1\n#endif\nint x;\n"), 2);
     }
 
-    /// Hard problem 2: a `>` directly before another is emitted as two tokens,
-    /// so nested template lists close and a shift is the same pair.
+    /// Hard problem 2: a `>` directly before another is a token of its own. Two
+    /// that close template lists are two closers, and a shift is a pair.
     #[test]
     fn a_double_angle_is_two_tokens() {
         assert_eq!(
             significant(&super::cpp::CPP, "std::vector<std::vector<int>> grid;\n"),
-            ["identifier", "::", "identifier", "<", "identifier", "::", "identifier", "<", "int", ">joined", ">", "identifier", ";"]
+            [
+                "identifier", "::", "identifier", "<template", "identifier", "::", "identifier", "<template", "int", ">template",
+                ">template", "identifier", ";"
+            ]
         );
         assert_eq!(
             significant(&super::cpp::CPP, "int f(int a, int b) { return a >> b; }\n").iter().filter(|kind| **kind == ">joined").count(),
@@ -394,10 +400,9 @@ mod tests {
         for src in ["std::vector<std::vector<int>> grid;\n", "int f(int a, int b) { return a >> b; }\n"] {
             assert_eq!(parse(&super::cpp::CPP, src.as_bytes()).errors, 0, "{src}");
         }
-        // Three levels close with one joined pair and one plain `>`.
+        // Three levels close with three closers.
         let kinds = significant(&super::cpp::CPP, "std::vector<std::vector<std::vector<int>>> deep;\n");
-        assert_eq!(kinds.iter().filter(|kind| **kind == ">joined").count(), 2);
-        assert_eq!(kinds.iter().filter(|kind| **kind == ">").count(), 1);
+        assert_eq!(kinds.iter().filter(|kind| **kind == ">template").count(), 3);
         assert_eq!(parse(&super::cpp::CPP, "std::vector<std::vector<std::vector<int>>> deep;\n".as_bytes()).errors, 0);
     }
 
