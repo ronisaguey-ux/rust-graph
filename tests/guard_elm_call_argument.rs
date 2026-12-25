@@ -1,12 +1,9 @@
 //! Elm calls: the argument a call reads stays inside the call.
 //!
-//! The Elm deep reader is line-shaped: it writes a statement as a merge of
-//! the names on its line, and its calls are placeholders (`c(0;[0])`) unless
-//! the argument is captured. The guard scopes a lexer `c:` value to the call
-//! atoms of a deep merge, so a placeholder-only call drops every argument
-//! name the merge carries beside it: `type Placeholder msg = Placeholder
-//! (List (Attribute msg)) (Element msg)` is `c(0;[c(0;[c(0;[n:msg])])])` to the
-//! lexer and a merge without a call around `msg` to the CST.
+//! `onPress (Pick msg)` hands `msg` to a call that stands in a call. The guard
+//! looks for a name the lexer has in a call among the calls of the CST's value,
+//! so a CST that wrote `msg` beside the call would lose it. A type is no call:
+//! `Placeholder (List msg)` makes a value of a type, and hands on nothing.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
@@ -60,23 +57,25 @@ fn all_events(facts: &Facts) -> String {
 
 #[test]
 fn an_elm_call_argument_is_inside_the_cst_call() {
-    let source = "module A exposing (..)
-\ntype Placeholder msg\n    = Placeholder (List (Attribute msg)) (Element msg)\n";
+    let source = "module A exposing (..)\n\nbutton msg =\n    onPress (Pick msg)\n";
     let lexer = lexer_facts(source);
     let deep = deep_facts(source);
 
-    // Preconditions, in the readers' own event JSON: the lexer files the
-    // type application as a call, the CST files the line as a merge.
-    assert!(all_events(&lexer).contains(r#"["c",0,0,"#), "lexer call: {}", all_events(&lexer));
-    assert!(all_events(&deep).contains(r#"["m",["#), "deep merge: {}", all_events(&deep));
     // The pinned construct: the call that reads `msg` carries it as an argument
     // (the call table's numbering is not the fact, the name inside the call is).
-    assert!(
-        all_events(&deep).contains(r#"[0,["n","msg"]]"#),
-        "the call around msg: {}",
-        all_events(&deep)
-    );
-
+    for (reader, facts) in [("lexer", &lexer), ("deep", &deep)] {
+        let events = all_events(facts);
+        assert!(events.contains(r#"[["n","msg"]]"#), "{reader}: the call around msg: {events}");
+    }
     let verdict = pipeline::loses(&lexer, &deep);
     assert!(!verdict.lost(), "the argument name is inside the call: {verdict:?}");
+}
+
+#[test]
+fn an_elm_type_is_no_call() {
+    let source = "module A exposing (..)\n\ntype Placeholder msg\n    = Placeholder (List (Attribute msg)) (Element msg)\n";
+    for facts in [lexer_facts(source), deep_facts(source)] {
+        let events = all_events(&facts);
+        assert!(!events.contains("msg") && !events.contains(r#"["c","#), "{events}");
+    }
 }

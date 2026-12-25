@@ -45,6 +45,7 @@ mod csharp;
 mod d;
 mod dart;
 mod elixir;
+#[path = "elm_walk.rs"]
 mod elm;
 mod erlang;
 mod fortran;
@@ -856,6 +857,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_solidity();
     } else if lang == Lang::Haskell {
         walker.run_haskell();
+    } else if lang == Lang::Elm {
+        walker.run_elm();
     } else {
         walker.run();
     }
@@ -978,9 +981,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Ocaml {
         walker.augment_ocaml();
         walker.augment_ocaml_r49();
-    }
-    if lang == Lang::Elm {
-        walker.augment_elm();
     }
     if lang == Lang::Matlab {
         walker.augment_matlab();
