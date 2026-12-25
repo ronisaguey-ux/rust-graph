@@ -49,7 +49,6 @@ mod elm;
 mod erlang;
 mod fortran;
 mod fsharp;
-#[path = "groovy_walk.rs"]
 mod groovy;
 mod haskell;
 mod javascript;
