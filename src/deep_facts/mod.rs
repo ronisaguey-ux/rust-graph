@@ -45,7 +45,6 @@ mod csharp;
 mod d;
 mod dart;
 mod elixir;
-#[path = "elm_walk.rs"]
 mod elm;
 mod erlang;
 mod fortran;
