@@ -647,8 +647,14 @@ impl<'a> Walker<'a> {
                 let mut tlists: Vec<Vec<String>> = Vec::new();
                 if lhs.starts_with("assert ") || lhs == "assert" {
                     tlists.push(vec!["assert".to_string()]);
+                } else if lhs.starts_with("refute ") || lhs == "refute" {
+                    tlists.push(vec!["refute".to_string()]);
                 }
-                let lhs_no_assert = lhs.strip_prefix("assert ").unwrap_or(lhs).trim_start();
+                let lhs_no_assert = lhs
+                    .strip_prefix("assert ")
+                    .or_else(|| lhs.strip_prefix("refute "))
+                    .unwrap_or(lhs)
+                    .trim_start();
                 let lhs_unpct = if let Some(after_pct) = lhs_no_assert.strip_prefix('%') {
                     if let Some(brace) = after_pct.find('{') {
                         let sname = after_pct[..brace].trim();
@@ -688,8 +694,8 @@ impl<'a> Walker<'a> {
                     top_parts.push(&inner[p_st..]);
                     let flat_parts: Vec<&str> = inner.split(',').collect();
                     let mut collect = |parts: &[&str]| {
-                        let (mut list_full, mut list_nolit, mut list_cons, mut list_nospec) =
-                            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                        let (mut list_full, mut list_nolit, mut list_cons, mut list_nospec, mut list_vals) =
+                            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
                         for &part in parts {
                             let has_bar = part.contains('|');
                             let subparts: Vec<&str> = part.split('|').collect();
@@ -698,12 +704,28 @@ impl<'a> Walker<'a> {
                                 if pt.is_empty() || pt.starts_with('"') || pt.starts_with('\'') { continue; }
                                 if let Some(colon) = pt.find(':') {
                                     if colon > 0 && pt.as_bytes().get(colon + 1) != Some(&b':') {
-                                        let kt = pt[..colon].trim().trim_start_matches(['^', '%', '{', '[']);
+                                        let kt = pt[..colon]
+                                            .trim_end()
+                                            .rsplit(['{', '[', '(', ' ', '\t', '%', '^'])
+                                            .next()
+                                            .unwrap_or("");
                                         if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
                                             tlists.push(vec![kt.to_string()]);
                                             list_full.push(kt.to_string());
                                             list_nolit.push(kt.to_string());
                                             list_cons.push(kt.to_string());
+                                            let val_clean = pt[colon + 1..]
+                                                .trim()
+                                                .trim_matches(|c| matches!(c, '{' | '}' | '[' | ']' | '(' | ')'))
+                                                .trim()
+                                                .trim_start_matches([':', '^']);
+                                            if !val_clean.is_empty()
+                                                && is_id_start(val_clean.as_bytes()[0])
+                                                && val_clean.bytes().all(|b| is_id_cont(b) || b == b'.')
+                                                && !matches!(val_clean, "true" | "false" | "nil")
+                                            {
+                                                list_vals.push(val_clean.to_string());
+                                            }
                                             continue;
                                         }
                                     }
@@ -712,13 +734,16 @@ impl<'a> Walker<'a> {
                                 let clean = pt.split("::").next().unwrap_or(pt).trim().trim_start_matches([':', '^']);
                                 if !clean.is_empty() && is_id_start(clean.as_bytes()[0]) && clean.bytes().all(|b| is_id_cont(b) || b == b'.') {
                                     list_full.push(clean.to_string());
-                                    if !matches!(clean, "true" | "false" | "nil") { list_nolit.push(clean.to_string()); }
+                                    if !matches!(clean, "true" | "false" | "nil") {
+                                        list_nolit.push(clean.to_string());
+                                        list_vals.push(clean.to_string());
+                                    }
                                     if !has_bar || si + 1 == subparts.len() { list_cons.push(clean.to_string()); }
                                     if is_bitstr && !has_spec { list_nospec.push(clean.to_string()); }
                                 }
                             }
                         }
-                        for l in [list_full, list_nolit, list_cons, list_nospec] {
+                        for l in [list_full, list_nolit, list_cons, list_nospec, list_vals] {
                             if !l.is_empty() { tlists.push(l); }
                         }
                     };
@@ -796,16 +821,26 @@ impl<'a> Walker<'a> {
                     let mut mtlists: Vec<Vec<String>> = Vec::new();
                     if code.starts_with("assert ") || code == "assert" {
                         mtlists.push(vec!["assert".to_string()]);
+                    } else if code.starts_with("refute ") || code == "refute" {
+                        mtlists.push(vec!["refute".to_string()]);
                     }
                     let mut mplain: Vec<String> = Vec::new();
+                    let mut mnested: Vec<String> = Vec::new();
+                    let mut got_ml_key = false;
                     for mcur in ln..=cln {
                         let ml = per_line_code[mcur].as_str();
-                        if let Some(colon) = ml.find(':') {
-                            if colon > 0 && ml.as_bytes().get(colon + 1) != Some(&b':') {
-                                let kt = ml[..colon].trim().trim_start_matches(['{', '[', '%']);
-                                if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
-                                    mtlists.push(vec![kt.to_string()]);
-                                    break;
+                        if !got_ml_key {
+                            if let Some(colon) = ml.find(':') {
+                                if colon > 0 && ml.as_bytes().get(colon + 1) != Some(&b':') {
+                                    let kt = ml[..colon]
+                                        .trim_end()
+                                        .rsplit(['{', '[', '(', ' ', '\t', '%', '^'])
+                                        .next()
+                                        .unwrap_or("");
+                                    if !kt.is_empty() && is_id_start(kt.as_bytes()[0]) && kt.bytes().all(is_id_cont) {
+                                        mtlists.push(vec![kt.to_string()]);
+                                        got_ml_key = true;
+                                    }
                                 }
                             }
                         }
@@ -814,9 +849,43 @@ impl<'a> Walker<'a> {
                             if !item.is_empty() && is_id_start(item.as_bytes()[0]) && item.bytes().all(is_id_cont) {
                                 mplain.push(item.to_string());
                             }
+                            for part in ml.split(',') {
+                                let pt = part
+                                    .trim()
+                                    .trim_matches(|c| matches!(c, '{' | '}' | '[' | ']' | '(' | ')'))
+                                    .trim();
+                                if pt.is_empty() || pt.starts_with('"') || pt.starts_with('\'') {
+                                    continue;
+                                }
+                                let seg = if let Some(colon) = pt.find(':') {
+                                    if colon > 0 && pt.as_bytes().get(colon + 1) != Some(&b':') {
+                                        &pt[colon + 1..]
+                                    } else {
+                                        pt
+                                    }
+                                } else {
+                                    pt
+                                };
+                                let clean = seg
+                                    .split("::")
+                                    .next()
+                                    .unwrap_or(seg)
+                                    .trim()
+                                    .trim_matches(|c| matches!(c, '{' | '}' | '[' | ']' | '(' | ')'))
+                                    .trim()
+                                    .trim_start_matches([':', '^']);
+                                if !clean.is_empty()
+                                    && is_id_start(clean.as_bytes()[0])
+                                    && clean.bytes().all(|b| is_id_cont(b) || b == b'.')
+                                    && !matches!(clean, "true" | "false" | "nil")
+                                {
+                                    mnested.push(clean.to_string());
+                                }
+                            }
                         }
                     }
                     if !mplain.is_empty() { mtlists.push(mplain); }
+                    if !mnested.is_empty() { mtlists.push(mnested); }
                     for tlist in mtlists {
                         if emitted_a.insert(tlist.clone()) {
                             let mut ev = format!(r#"["a",{ln32},["#);
@@ -1918,4 +1987,41 @@ fn elixir_call_args(src: &[u8], lparen: usize, depth: u32) -> (String, usize) {
     elixir_scan_expr(src, lparen + 1, close, depth + 1, &mut st);
     let after = if close < limit && src[close] == b')' { close + 1 } else { close };
     (format!("[{}]", st.items.join(",")), after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deep_integration::{self, Lang};
+
+    #[test]
+    fn destructuring_targets_cover_refute_structs_kw_values_and_multiline_tuples() {
+        let source = r#"
+defmodule DestructureTest do
+  def run(binary, meta, bytecode) do
+    refute [@one] = [@one]
+    assert {%RuntimeError{message: "oops"}, [_ | _]} = meta[:crash_reason]
+    {:ok, {_, [debug_info: {:debug_info_v1, backend, data}]}} = :beam_lib.chunks(binary, [:debug_info])
+    [
+      {{:single_struct, 1}, [ast_single]},
+      {{:union_struct, 1}, [ast_union]}
+    ] = specs(bytecode)
+    {backend, data, ast_single, ast_union}
+  end
+end
+"#;
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::Elixir).expect("a tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::Elixir);
+        let events = &facts.symbols[0].events;
+        assert!(events.contains(r#"["a",4,["refute"],"#), "missing refute target: {events}");
+        assert!(events.contains(r#"["a",5,["message"],"#), "missing struct field target: {events}");
+        assert!(
+            events.contains(r#"["a",6,["ok","_","debug_info_v1","backend","data"],"#),
+            "missing keyword-value target list: {events}"
+        );
+        assert!(
+            events.contains(r#"["a",7,["single_struct","ast_single","union_struct","ast_union"],"#),
+            "missing multiline nested tuple targets: {events}"
+        );
+    }
 }
