@@ -16,6 +16,12 @@ mod facts;
 mod json;
 #[path = "../src/langs.rs"]
 mod langs;
+#[path = "../src/lexer.rs"]
+mod lexer;
+#[path = "../src/expr.rs"]
+mod expr;
+#[path = "../src/parser.rs"]
+mod parser;
 #[path = "../src/deep/mod.rs"]
 mod deep;
 #[path = "../src/deep_integration.rs"]

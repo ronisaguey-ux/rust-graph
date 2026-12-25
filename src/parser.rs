@@ -1200,7 +1200,12 @@ impl<'a> Parser<'a> {
             let elixir_word_cont = self.lang.tag == "EX"
                 && last.kind == Kind::Ident
                 && matches!(self.raw(last), b"and" | b"or");
-            if continues || trailing_equal || trailing_nullish || trailing_ternary || elixir_word_cont {
+            // `func` newline `swap(x, y int) {`: Go ends a line behind a name or
+            // a value, and none of these words is one.
+            let go_word_cont = self.lang.tag == "GO"
+                && last.kind == Kind::Ident
+                && matches!(self.raw(last), b"func" | b"var" | b"const" | b"type" | b"map" | b"chan" | b"struct" | b"interface" | b"go" | b"defer" | b"range" | b"case");
+            if continues || trailing_equal || trailing_nullish || trailing_ternary || elixir_word_cont || go_word_cont {
                 return;
             }
         }
@@ -1212,13 +1217,90 @@ impl<'a> Parser<'a> {
     /// a `;` separates: `for i := 0; i < n; i++ {`, `if err := f(); err != nil {`,
     /// `else if err := f(); err != nil {`.
     fn go_header_open(&self) -> bool {
+        self.go_header(&self.stmt)
+    }
+
+    /// Whether `toks` start a Go control header.
+    fn go_header(&self, toks: &[Token]) -> bool {
         self.lang.tag == "GO"
-            && (self
-                .word_at(&self.stmt, 0)
-                .as_deref()
-                .is_some_and(|word| matches!(word, "for" | "if" | "switch" | "select"))
-                || (self.word_at(&self.stmt, 0).as_deref() == Some("else")
-                    && self.word_at(&self.stmt, 1).as_deref() == Some("if")))
+            && (self.word_at(toks, 0).as_deref().is_some_and(|word| matches!(word, "for" | "if" | "switch" | "select"))
+                || (self.word_at(toks, 0).as_deref() == Some("else") && self.word_at(toks, 1).as_deref() == Some("if")))
+    }
+
+    /// Whether the Go statement in hand ends in the type of a composite
+    /// literal: `[]string`, `map[string]types.UID`, `map[string]func(g *gen)`.
+    /// The brackets stand where an operand does; behind a value they index it,
+    /// and behind a parameter list they are a result.
+    fn go_literal_type_ends(&self) -> bool {
+        let toks = &self.stmt;
+        let word = |at: usize| toks.get(at).filter(|token| token.kind == Kind::Ident).map(|token| self.raw(token));
+        let Some(mut at) = self.go_signature_start(toks).or_else(|| {
+            let mut at = toks.len().checked_sub(1).filter(|&at| word(at).is_some())?;
+            while at >= 2 && self.is_op(&toks[at - 1], b".") && word(at - 2).is_some() {
+                at -= 2;
+            }
+            Some(at)
+        }) else {
+            return false;
+        };
+        let mut typed = false;
+        loop {
+            while at > 0 && self.is_op(&toks[at - 1], b"*") {
+                at -= 1;
+            }
+            if at == 0 || !self.is_op(&toks[at - 1], b"]") {
+                break;
+            }
+            let Some(open) = self.go_group_open(toks, at - 1) else { return false };
+            typed = true;
+            at = if open > 0 && word(open - 1) == Some(b"map") { open - 1 } else { open };
+        }
+        typed
+            && at.checked_sub(1).is_some_and(|before| match word(before) {
+                Some(word) => matches!(word, b"range" | b"return" | b"if" | b"switch" | b"case"),
+                None => toks[before].kind == Kind::Op && !matches!(self.raw(&toks[before]), b")" | b"]" | b"}"),
+            })
+    }
+
+    /// Whether the Go statement in hand ends in `struct` or `interface`, whose
+    /// brace opens the fields of the type.
+    fn go_type_word_ends(&self) -> bool {
+        self.stmt.last().is_some_and(|last| last.kind == Kind::Ident && matches!(self.raw(last), b"struct" | b"interface"))
+    }
+
+    /// Where the Go `func` stands whose parameters or results end `toks`.
+    fn go_signature_start(&self, toks: &[Token]) -> Option<usize> {
+        let mut at = toks.len();
+        while at > 0 {
+            at -= 1;
+            let token = &toks[at];
+            match self.raw(token) {
+                b"func" if token.kind == Kind::Ident => return Some(at),
+                b")" | b"]" | b"}" => at = self.go_group_open(toks, at)?,
+                b"." | b"*" => {}
+                _ if token.kind == Kind::Ident => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The opening bracket that the one at `close` of `toks` ends.
+    fn go_group_open(&self, toks: &[Token], close: usize) -> Option<usize> {
+        let mut depth = 0i32;
+        for at in (0..=close).rev().filter(|&at| toks[at].kind == Kind::Op) {
+            match self.raw(&toks[at]) {
+                b")" | b"]" | b"}" => depth += 1,
+                b"(" | b"[" | b"{" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// `operator==`, `operator()`, `operator[]`: the sign belongs to the name of
@@ -2158,6 +2240,19 @@ impl<'a> Parser<'a> {
         // `nil` of `nopEndpoint`, token_bucket_test.go:15).
         if self.lang.tag == "GO" && self.go_type_literal_tail() {
             return false;
+        }
+        // `if e, a := []string{"x"}, f(); e != a {`, `map[string]func(g *gen){`:
+        // the brace behind a literal type opens its elements, in a header too.
+        if self.lang.tag == "GO" {
+            let signature = self.go_signature_start(&self.stmt).is_some();
+            if (signature || self.go_header_open()) && self.go_literal_type_ends() {
+                return false;
+            }
+            // `f := func() int { x = h(); return x }`: the brace behind a
+            // result opens the body, on the same line too.
+            if signature && !self.go_type_word_ends() {
+                return true;
+            }
         }
         // `public subscript(_ name: String) -> String? { get … set … }`: the
         // header's optional return type ends in `?`, and the generic op test
@@ -3303,7 +3398,13 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if in_expression || arrow || expr_function {
+        // `if err, done := func() (error, bool) {` … `}(); done {`: the function
+        // is a value inside the header, and no one name is assigned to it.
+        let header_function = !rearmed
+            && self.go_header(&stmt)
+            && self.go_signature_start(&stmt).is_some()
+            && self.function_head(&stmt, true).is_none();
+        if in_expression || arrow || expr_function || header_function {
             // `else h(function() { … });`: the brace opens a function inside the
             // arm's statement, not the arm's block. The arm ends with that
             // statement, so it is settled here rather than carried into the
@@ -3419,7 +3520,15 @@ impl<'a> Parser<'a> {
                     .word_at(&stmt, self.skip_modifiers(&stmt))
                     .is_some_and(|word| !self.lang.defs.contains(&word.as_str()));
             self.push_function(head, start_col, None);
-            if assigned || named {
+            // `if done := func() bool {` … `}(); done {`: the header goes on
+            // behind the function it assigns.
+            if self.go_header(&stmt) {
+                let stmt = std::mem::take(&mut stmt);
+                let brackets = std::mem::take(&mut self.brackets);
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.saved = Some(SavedStmt::Expr(stmt, brackets, false));
+                }
+            } else if assigned || named {
                 let declarator = self.declaring || self.declarator_list_in(&stmt);
                 let stmt = std::mem::take(&mut stmt);
                 let brackets = std::mem::take(&mut self.brackets);
@@ -3692,8 +3801,42 @@ impl<'a> Parser<'a> {
                     return;
                 }
             }
+            // `if err := f(); err != nil {`: the statement in a Go header runs
+            // before the condition is read, and each is an event of its own.
+            if self.go_header(stmt) {
+                if let Some(cut) = self.go_header_cut(stmt) {
+                    let first = if self.word_at(stmt, 0).as_deref() == Some("else") { 2 } else { 1 };
+                    if first < cut {
+                        self.statement(&stmt[first..cut]);
+                    }
+                    if cut + 1 < stmt.len() {
+                        self.expression_event("x", &stmt[cut + 1..]);
+                    }
+                    return;
+                }
+            }
             self.expression_event("x", &stmt[1..]);
         }
+    }
+
+    /// Where the statement of a Go `if` or `switch` header ends: its one `;`
+    /// outside brackets.
+    fn go_header_cut(&self, stmt: &[Token]) -> Option<usize> {
+        if !matches!(self.word_at(stmt, 0).as_deref(), Some("if" | "else" | "switch")) {
+            return None;
+        }
+        let mut depth = 0i32;
+        stmt.iter().position(|token| {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" => depth -= 1,
+                    b";" => return depth == 0,
+                    _ => {}
+                }
+            }
+            false
+        })
     }
 
     /// `for a, b in c`, `for (const a of b)`, `with c as a`.
@@ -4119,6 +4262,7 @@ impl<'a> Parser<'a> {
             calls: &mut calls,
             receiver: &receiver,
             bodyless: self.bodyless,
+            fields: false,
             depth: 0,
         };
         write(&mut emit, &mut out);
@@ -6592,7 +6736,9 @@ impl<'a> Parser<'a> {
                     .get(close + 2)
                     .is_some_and(|token| self.is_op(token, b"(") || self.is_op(token, b"["))
             {
-                let names: Vec<String> = toks[inner..close].iter().filter(|t| t.kind == Kind::Ident).map(|t| self.text(t)).collect();
+                // `(v *V[K, T])`: the type's own parameters name no owner.
+                let plain = toks[inner..close].iter().take_while(|token| !self.is_op(token, b"["));
+                let names: Vec<String> = plain.filter(|t| t.kind == Kind::Ident).map(|t| self.text(t)).collect();
                 if names.len() >= 2 {
                     if let Some(first) = names.first() {
                         head.receiver = first.clone();
@@ -6733,6 +6879,11 @@ impl<'a> Parser<'a> {
         // Go: `t, ok := func() ...` destructures an IIFE into multiple targets,
         // not a function named `ok`.
         if self.lang.tag == "GO" && self.go_has_top_level_comma(&toks[..equal]) {
+            return None;
+        }
+        // `if done := func() bool { … }(); done {`: the body of the function is
+        // read, and the brace here is the header's.
+        if self.go_header(toks) && toks.iter().any(|token| token.kind == Kind::Lambda) {
             return None;
         }
         // Scala's `val f = () => x` binds a value that holds a function; only
@@ -8341,11 +8492,11 @@ impl<'a> Parser<'a> {
         // target took the first value's class — `send = RecvChannel` — which
         // is a fact the source does not state. A target list longer than the
         // value list states no per-name class at all, so it names none.
-        // Go `var _ error = ErrorCode(0)`: the declaration is `var NAME TYPE`,
+        // Go `var _ error = ErrorCode(0)`, `const B Text = Text(a)`: the declaration is `var NAME TYPE`,
         // so the word before `=` is the type, and the binding is `NAME`. Read
         // as the target, the type named a variable of the call's class
         // (errcode/errors.go: 3 rows). `_` binds nothing at all.
-        if self.lang.tag == "GO" && self.word_at(targets, 0).as_deref() == Some("var") {
+        if self.lang.tag == "GO" && matches!(self.word_at(targets, 0).as_deref(), Some("var" | "const")) {
             match targets.get(1) {
                 Some(name) if self.raw(name) == b"_" => return,
                 Some(name) if targets.len() > 2 => {

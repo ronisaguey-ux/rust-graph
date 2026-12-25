@@ -40,8 +40,8 @@ const RS_NOISE: [&str; 20] = [
     "await", "yield", "async", "in", "as", "if", "else", "for", "while", "loop", "return", "let", "const", "mut",
     "ref", "unsafe", "pub", "move", "try", "use",
 ];
-const GO_NOISE: [&str; 13] = [
-    "if", "else", "for", "return", "var", "const", "defer", "go", "chan", "select", "switch", "case", "default",
+const GO_NOISE: [&str; 14] = [
+    "if", "else", "for", "return", "var", "const", "type", "defer", "go", "chan", "select", "switch", "case", "default",
 ];
 /// Zig keywords that shape expressions without naming a value or callee.
 /// `orelse` and `catch` before `(` (`x orelse (try f())`) are operators, not
@@ -234,6 +234,8 @@ pub struct Emit<'a> {
     /// The statement is a declaration with no block after it (see
     /// `Parser::bodyless`), so a generic method's name is a call.
     pub bodyless: bool,
+    /// The fields of a Go `struct{ … }` type are being read.
+    pub fields: bool,
     /// Recursion depth guard for deeply nested expressions / bareword chains.
     pub depth: u32,
 }
@@ -1113,11 +1115,12 @@ impl Emit<'_> {
                             // A function expression leaves an empty-span Lambda
                             // token behind it; a block or a group ends with
                             // `}` or `)`. Anything else in that position is
-                            // not a callee.
+                            // not a callee. A Go group behind a group is the
+                            // result list of a `func()`.
                             let ends_block = self.pos.checked_sub(1).and_then(|at| self.toks.get(at)).is_some_and(|token| {
                                 token.kind == Kind::Lambda
-                                    || (token.kind == Kind::Op
-                                        && matches!(&self.src[token.start as usize..token.end as usize], b"}" | b")"))
+                                    || self.raw_is(token, b"}")
+                                    || (self.raw_is(token, b")") && self.lang.tag != "GO")
                             });
                             let call_of_previous = count > 0 && ends_block && &out[prev_start..prev_end] == "0";
                             if call_of_previous {
@@ -1249,6 +1252,17 @@ impl Emit<'_> {
                         // enclosing call carries as an argument, which the CST
                         // never writes (PDBCache.swift:65).
                         b'{' if self.lang.tag == "SWIFT" => self.skip_block(),
+                        // `struct{ x ([32]int32) }`: a field's type may stand in
+                        // parentheses, and a field calls nothing. Neither does
+                        // a method of an `interface{ m(string) }`.
+                        b'{' if self.lang.tag == "GO"
+                            && self.pos > 0
+                            && [&b"struct"[..], b"interface"].iter().any(|word| self.raw_is(&self.toks[self.pos - 1], word)) =>
+                        {
+                            let outer = std::mem::replace(&mut self.fields, true);
+                            self.display(out, b'}', "m");
+                            self.fields = outer;
+                        }
                         b'{' => self.display(out, b'}', "m"),
                         // `<Stack …>…</Stack>`: a JSX element writes no names —
                         // its tags and its text are markup, not code — and the
@@ -1648,8 +1662,20 @@ impl Emit<'_> {
                 return;
             }
         }
+        let opened = self.pos - 1;
         let mut items = String::new();
         let count = self.list(&mut items, b')', false);
+        // `func(data []byte) (Key, error) {`, `([]byte)(s)`: in Go a parameter
+        // list and a type in parentheses stand in front of a group too. The
+        // group is a result list, or the operand of a conversion, not arguments.
+        if self.lang.tag == "GO" && self.op_byte(0) == b'(' && self.go_group_is_no_callee(opened) {
+            match count {
+                0 => {}
+                1 => out.push_str(&items),
+                _ => out.push_str(&format!("[\"t\",[{items}]]")),
+            }
+            return;
+        }
         let (value, path) = match count {
             0 => (String::new(), String::new()),
             // `(operations[node.type])(node)`: in JS/TS, parenthesizing a bare
@@ -1664,6 +1690,90 @@ impl Emit<'_> {
             _ => (format!("[\"t\",[{items}]]"), String::new()),
         };
         self.chain(out, value, path, line);
+    }
+
+    /// Where the Go type that starts at `at` ends: `(chan int)(c)`,
+    /// `(interface{})(x)`, `(func() T)(nil)`.
+    fn go_type_end(&self, mut at: usize) -> Option<usize> {
+        loop {
+            let token = self.toks.get(at)?;
+            if token.kind == Kind::Ident {
+                let word = &self.src[token.start as usize..token.end as usize];
+                match word {
+                    b"chan" => {
+                        at += 1;
+                        if self.toks.get(at).is_some_and(|token| self.raw_is(token, b"<-")) {
+                            at += 1;
+                        }
+                    }
+                    b"map" => at = self.go_close(at + 1, b'[')?,
+                    b"struct" | b"interface" => return self.go_close(at + 1, b'{'),
+                    b"func" => {
+                        at = self.go_close(at + 1, b'(')?;
+                        match self.op_byte_at(at) {
+                            b'(' => return self.go_close(at, b'('),
+                            b')' | b',' => return Some(at),
+                            _ => {}
+                        }
+                    }
+                    _ => {
+                        at += 1;
+                        while self.op_byte_at(at) == b'.' && self.toks.get(at + 1).is_some_and(|token| token.kind == Kind::Ident) {
+                            at += 2;
+                        }
+                        return if self.op_byte_at(at) == b'[' { self.go_close(at, b'[') } else { Some(at) };
+                    }
+                }
+                continue;
+            }
+            match self.op_byte_at(at) {
+                b'*' => at += 1,
+                b'<' if self.raw_is(token, b"<-") => at += 1,
+                b'[' => at = self.go_close(at, b'[')?,
+                b'(' => return self.go_close(at, b'('),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The token behind the bracket that closes the `opener` at `at`.
+    fn go_close(&self, at: usize, opener: u8) -> Option<usize> {
+        if self.op_byte_at(at) != opener {
+            return None;
+        }
+        let mut depth = 0i32;
+        for (index, token) in self.toks.iter().enumerate().skip(at).filter(|(_, token)| token.kind == Kind::Op) {
+            match self.src[token.start as usize] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return Some(index + 1);
+            }
+        }
+        None
+    }
+
+    /// Whether the Go group opened at `open` and just read is the parameter
+    /// list of a `func` or a type in parentheses: names, `.`, `*`, brackets.
+    /// A name alone may be a function value, but Go calls that without the
+    /// parentheses, and no syntax tells the two apart.
+    fn go_group_is_no_callee(&self, open: usize) -> bool {
+        let function = open.checked_sub(1).and_then(|at| self.toks.get(at));
+        if function.is_some_and(|token| token.kind == Kind::Ident && self.raw_is(token, b"func")) {
+            return true;
+        }
+        if self.go_type_end(open + 1) == Some(self.pos - 1) {
+            return true;
+        }
+        let inside = self.toks.get(open + 1..self.pos - 1).unwrap_or_default();
+        !inside.is_empty()
+            && inside.iter().all(|token| match token.kind {
+                Kind::Ident | Kind::Num => true,
+                Kind::Op => [&b"."[..], b"*", b"**", b"[", b"]", b"..."].iter().any(|op| self.raw_is(token, op)),
+                _ => false,
+            })
     }
 
     /// Where the group at `open` closes when it is a type and another group
@@ -2050,7 +2160,7 @@ impl Emit<'_> {
         if from >= to {
             return String::new();
         }
-        let mut nested = Emit { src, lang, toks: &all[from..to], pos: 0, calls: self.calls, receiver, bodyless: false, depth: self.depth + 1 };
+        let mut nested = Emit { src, lang, toks: &all[from..to], pos: 0, calls: self.calls, receiver, bodyless: false, fields: false, depth: self.depth + 1 };
         let mut value = String::new();
         nested.mix(&mut value, 0);
         value
@@ -2080,7 +2190,7 @@ impl Emit<'_> {
                     }
                 }
                 let mut nested =
-                    Emit { src: slice, lang: self.lang, toks: &tokens, pos: 0, calls: self.calls, receiver: self.receiver, bodyless: false, depth: self.depth + 1 };
+                    Emit { src: slice, lang: self.lang, toks: &tokens, pos: 0, calls: self.calls, receiver: self.receiver, bodyless: false, fields: false, depth: self.depth + 1 };
                 let mut value = String::new();
                 nested.mix(&mut value, 0);
                 if value != "0" {
@@ -3802,16 +3912,16 @@ impl Emit<'_> {
             }
             // OCaml applies by juxtaposition, and a group is one more argument
             // (`min (f x) (g y)`): `juxtaposed` reads them together.
-            // A Kotlin argument list starts on the line its callee ends on: a
-            // parenthesis below it opens the next statement.
-            if self.lang.tag == "KT"
+            // A Kotlin or Go argument list starts on the line its callee ends
+            // on: a parenthesis below it opens the next statement.
+            if matches!(self.lang.tag, "KT" | "GO")
                 && self.op_byte(0) == b'('
                 && self.pos > 0
                 && self.toks[self.pos - 1].line < self.toks[self.pos].line
             {
                 break;
             }
-            if self.op_byte(0) == b'(' && self.lang.tag != "ML" {
+            if self.op_byte(0) == b'(' && self.lang.tag != "ML" && !self.fields {
                 // `f()()`, `Function(source)()`: the CST records the inner call
                 // and nothing else — the outer call, its target and its
                 // arguments never reach the record.
@@ -4045,7 +4155,7 @@ mod tests {
             }
         }
         let mut calls = Vec::new();
-        let mut emit = Emit { src: body.as_bytes(), lang, toks: &tokens, pos: 0, calls: &mut calls, receiver: "", bodyless: false, depth: 0 };
+        let mut emit = Emit { src: body.as_bytes(), lang, toks: &tokens, pos: 0, calls: &mut calls, receiver: "", bodyless: false, fields: false, depth: 0 };
         let mut out = String::new();
         emit.mix(&mut out, 0);
         (out, calls.into_iter().map(|call| call.path).collect())

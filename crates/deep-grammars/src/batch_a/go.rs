@@ -8,7 +8,8 @@
 //! lists, aliases, dot imports); `const`/`var`/`type` declarations in groups,
 //! with grouped names, optional types and initialisers; generic type
 //! parameters and constraints (`~T | U`); function and method declarations
-//! (pointer receivers, variadic parameters, multiple results); every type
+//! (pointer receivers, variadic parameters, multiple results, a method's own
+//! type parameters); every type
 //! form (pointers, arrays, slices, maps, channels in both directions, function
 //! types, structs with tags, interfaces with embedded types and methods);
 //! blocks, `if` with an init statement, three-clause and `range` `for`,
@@ -17,11 +18,14 @@
 //! sends and receives, `++`/`--`, short declarations and augmented
 //! assignments; the whole binary operator precedence table, unary operators,
 //! calls, indexes and slices, selectors, type assertions, function literals,
-//! composite literals (keyed and positional, nested) and conversions.
+//! composite literals (keyed and positional, nested, and without a type where
+//! a value stands alone: `f(x, {1, 2})`), conversions and empty statements.
 //!
 //! **Not modelled.** A bare `T{...}` composite literal is not accepted where
 //! a control-flow header is being parsed (Go's own grammar has the same
-//! restriction: `if x {` must not read `x{...}`), and the grammar has no
+//! restriction: `if x {` must not read `x{...}`). A literal without a type is
+//! no operand (`{1} == s`): a statement may start with one, and so may a
+//! block. The grammar has no
 //! general "type names from this package" knowledge. Struct field tags are
 //! kept as string tokens. Comments are trivia and are not attached to nodes.
 //! `//go:build` lines are ordinary comments. Semantic things — package
@@ -149,17 +153,17 @@ rust_graph_deep::grammar! { GO {
     _declaration: const_declaration | var_declaration | type_declaration,
     const_declaration: "const" (const_spec | const_spec_list),
     const_spec_list: "(" (const_spec %? ";") ")",
-    const_spec: _name ("," _name)* [_type] ["=" _expression_list],
+    const_spec: _name ("," _name)* [_type] ["=" _value_list],
     var_declaration: "var" (var_spec | var_spec_list),
     var_spec_list: "(" (var_spec %? ";") ")",
-    var_spec: _name ("," _name)* (_type ["=" _expression_list] | "=" _expression_list),
+    var_spec: _name ("," _name)* (_type ["=" _value_list] | "=" _value_list),
     type_declaration: "type" (type_spec | type_spec_list),
     type_spec_list: "(" (type_spec %? ";") ")",
     type_spec: _name _type_spec_rest,
     _type_spec_rest: &type_parameter_list type_parameter_list ["="] _type | ["="] _type,
 
     function_declaration: "func" _name [type_parameter_list] parameter_list [_result] [block],
-    method_declaration: "func" parameter_list _name parameter_list [_result] [block],
+    method_declaration: "func" parameter_list _name [type_parameter_list] parameter_list [_result] [block],
     type_parameter_list: "[" (type_parameter_declaration %? ",") "]",
     type_parameter_declaration: _name ("," _name)* _constraint,
     _constraint: _constraint_term ("|" _constraint_term)*,
@@ -208,13 +212,15 @@ rust_graph_deep::grammar! { GO {
     _field_head: &(_name ("," _name)* _type) _name ("," _name)* _type | _type,
     interface_type: "interface" interface_body,
     interface_body: "{" (_interface_element %? ";") "}",
-    _interface_element: &(_name parameter_list) method_elem | type_elem,
-    method_elem: _name parameter_list [_result],
+    _interface_element: &(_name [type_parameter_list] parameter_list) method_elem | type_elem,
+    method_elem: _name [type_parameter_list] parameter_list [_result],
     type_elem: _constraint,
 
     // ---- statements ----
 
-    block: "{" (_statement %? ";") "}",
+    block: "{" _statements "}",
+    /// `;` alone is a statement too.
+    _statements: [_statement] (";" [_statement])*,
     _statement:
         _declaration
         | &(_name ":") labeled_statement
@@ -234,18 +240,18 @@ rust_graph_deep::grammar! { GO {
     labeled_statement: _name ":" [_statement],
     go_statement: "go" _expression,
     defer_statement: "defer" _expression,
-    return_statement: "return" [_expression_list],
+    return_statement: "return" [_value_list],
     break_statement: "break" [_name],
     continue_statement: "continue" [_name],
     goto_statement: "goto" _name,
     fallthrough_statement: "fallthrough",
 
     _simple: precedence _expression_list {
-        postfix ":=" _expression_list => short_var_declaration,
-        postfix ("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "&^=" | "<<=" | ">>=") _expression_list => assignment_statement,
+        postfix ":=" _value_list => short_var_declaration,
+        postfix ("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "&^=" | "<<=" | ">>=") _value_list => assignment_statement,
         postfix "++" => inc_statement,
         postfix "--" => dec_statement,
-        postfix "<-" _expression => send_statement,
+        postfix "<-" _value => send_statement,
     },
     _simple_nb: precedence _expression_list_nb {
         postfix ":=" _expression_list_nb => short_var_declaration,
@@ -256,9 +262,10 @@ rust_graph_deep::grammar! { GO {
     },
     _expression_list: _expression ("," _expression)*,
     _expression_list_nb: _expression_nb ("," _expression_nb)*,
+    _value_list: _value ("," _value)*,
 
     if_statement: "if" _if_header block ["else" (if_statement | block)],
-    _if_header: &(_simple_nb ";") _simple_nb ";" _expression_nb | _expression_nb,
+    _if_header: &([_simple_nb] ";") [_simple_nb] ";" _expression_nb | _expression_nb,
     for_statement: "for" [_for_header] block,
     _for_header:
         &([_expression_list_nb ("=" | ":=")] "range") range_clause
@@ -269,11 +276,11 @@ rust_graph_deep::grammar! { GO {
     switch_statement: "switch" [_switch_header] switch_body,
     _switch_header: &([_simple_nb] ";") [_simple_nb] ";" [_simple_nb] | _simple_nb,
     switch_body: "{" (expression_case | default_case)* "}",
-    expression_case: "case" _expression_list ":" (_statement %? ";"),
-    default_case: "default" ":" (_statement %? ";"),
+    expression_case: "case" _value_list ":" _statements,
+    default_case: "default" ":" _statements,
     select_statement: "select" select_body,
     select_body: "{" (communication_case | default_case)* "}",
-    communication_case: "case" _simple ":" (_statement %? ";"),
+    communication_case: "case" _simple ":" _statements,
 
     // ---- expressions ----
 
@@ -283,7 +290,7 @@ rust_graph_deep::grammar! { GO {
         cmp: left "==" | "!=" | "<" | "<=" | ">" | ">=" => binary_expression,
         add: left "+" | "-" | "|" | "^" => binary_expression,
         mul: left "*" | "/" | "%" | "<<" | ">>" | "&" | "&^" => binary_expression,
-        prefix "+" | "-" | "!" | "^" | "*" | "&" | "<-" => unary_expression,
+        prefix "+" | "-" | "!" | "^" | "~" | "*" | "&" | "<-" => unary_expression,
         postfix arguments => call_expression,
         postfix index => index_expression,
         postfix "." _name => selector_expression,
@@ -297,7 +304,7 @@ rust_graph_deep::grammar! { GO {
         cmp_nb: left "==" | "!=" | "<" | "<=" | ">" | ">=" => binary_expression,
         add_nb: left "+" | "-" | "|" | "^" => binary_expression,
         mul_nb: left "*" | "/" | "%" | "<<" | ">>" | "&" | "&^" => binary_expression,
-        prefix "+" | "-" | "!" | "^" | "*" | "&" | "<-" => unary_expression,
+        prefix "+" | "-" | "!" | "^" | "~" | "*" | "&" | "<-" => unary_expression,
         postfix arguments => call_expression,
         postfix index => index_expression,
         postfix "." _name => selector_expression,
@@ -338,14 +345,16 @@ rust_graph_deep::grammar! { GO {
     func_literal: "func" parameter_list [_result] [block],
     parenthesized_expression: "(" _expression ")",
     arguments: "(" (_argument %? ",") ")",
-    _argument: _expression ["..."],
-    index: "[" (_expression %? ",") (":" [_expression])* "]",
+    _argument: _value ["..."],
+    index: "[" (_value %? ",") (":" [_expression])* "]",
     asserted_type: "(" (_type | "type") ")",
     literal_value: "{" (_element %? ",") "}",
-    _element: precedence _element_value {
-        postfix ":" _element_value => keyed_element,
+    _element: precedence _value {
+        postfix ":" _value => keyed_element,
     },
-    _element_value: _expression | literal_value,
+    /// An expression, or a literal whose type is known from where it stands:
+    /// `[]T{{1}, {2}}`, `var p T = {1, 2}`, `f(x, {1, 2})`.
+    _value: _expression | literal_value,
 
     _name: IDENT,
 } }
@@ -589,4 +598,26 @@ mod tests {
         assert!(!fixtures::clean(&GO, "package p\nvar x = \"open\n"));
     }
 
+    #[test]
+    fn go_methods_take_type_parameters() {
+        assert!(fixtures::clean(&GO, "package p\nfunc (v *V[T]) Map[U any](f func(T) U) V[U] { return g[U](v) }\n"));
+        assert!(fixtures::clean(&GO, "package p\ntype I interface {\n\tM[T any](T) T\n\tN()\n\t~int | []T\n}\n"));
+    }
+
+    #[test]
+    fn go_literals_without_a_type_are_values() {
+        for value in ["p = {1, 2}", "p := {}", "f(x, {1: {2}})", "c <- {1}", "m[{1, 2}] = {3}", "return {1}, nil", "var p, q T = {1}, {2}"] {
+            assert!(fixtures::clean(&GO, &format!("package p\nfunc f() {{\n\t{value}\n}}\n")), "{value}");
+        }
+        assert!(fixtures::clean(&GO, "package p\nfunc f() {\n\tswitch s {\n\tcase {1}, {2}:\n\t}\n}\n"));
+        assert!(!fixtures::clean(&GO, "package p\nfunc f() { x = {1 }\n"));
+    }
+
+    #[test]
+    fn go_statements_may_be_empty() {
+        for body in [";", ";;", "f();;g()", "switch x { case 1: ; ; case 2: f(); }", "x = ~y; ; { ; }", "if ; x { }"] {
+            assert!(fixtures::clean(&GO, &format!("package p\nfunc f() {{ {body} }}\n")), "{body}");
+        }
+        assert!(!fixtures::clean(&GO, "package p\nfunc f() { f() g() }\n"));
+    }
 }

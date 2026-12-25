@@ -1739,6 +1739,15 @@ impl<'a> Lexer<'a> {
             while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' || (self.peek(0) == b'.' && self.peek(1).is_ascii_digit()) {
                 self.pos += 1;
             }
+            // `x = 1234.` newline `y = 1`: a Go number may end in its point,
+            // and an operator there would carry the statement on. The letters
+            // of `0x1.fp0` and `0.i` belong to the number too.
+            if self.lang.tag == "GO" && self.peek(0) == b'.' && !self.src[start..self.pos].contains(&b'.') {
+                self.pos += 1;
+                while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
+                    self.pos += 1;
+                }
+            }
             return self.token(Kind::Num, start, line, col);
         }
         if self.lang.quotes.contains(&byte) || (self.lang.tag == "EX" && byte == b'\'') {

@@ -2643,8 +2643,8 @@ pub(crate) fn loses(lexer: &Facts, deep: &Facts) -> Verdict {
 #[cfg(all(feature = "deep", feature = "parser"))]
 pub(crate) fn loses_in(lexer: &Facts, deep: &Facts, src: &str) -> Verdict {
     let mut accepted = Accepted::default();
-    let lines = Lines::new(src);
-    let macro_lines = macro_body_lines(src);
+    let lines = Lines { calls_only: lexer.tag == "GO", ..Lines::new(src) };
+    let macro_lines = if lines.calls_only { Vec::new() } else { macro_body_lines(src) };
     // Indexes over the CST's record, built once. The comparisons below used to
     // rescan every deep call for every lexer call — O(calls²) with an allocation
     // per row — and that scan was 72% of build time on the JS corpus, all of it
@@ -3446,12 +3446,16 @@ fn is_fsharp_decl_or_artifact(lines: &Lines<'_>, want: &(u8, Shape), tag: &str) 
 struct Lines<'a> {
     rows: Vec<&'a str>,
     text: &'a str,
+    /// The language has no macros, attributes or match arms, so a name in front
+    /// of an argument list calls. In Go `!(` negates a group and a `=>` stands
+    /// in a string: read as a macro and an arm, they hid the calls near them.
+    calls_only: bool,
 }
 
 #[cfg(all(feature = "deep", feature = "parser"))]
 impl<'a> Lines<'a> {
     fn new(text: &'a str) -> Self {
-        Lines { rows: text.lines().collect(), text }
+        Lines { rows: text.lines().collect(), text, calls_only: false }
     }
 
     fn get(&self, line: u32) -> Option<&'a str> {
@@ -3488,6 +3492,9 @@ impl std::ops::Deref for Lines<'_> {
 /// and the CST records no call for it.
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn is_positional_call(src: &Lines<'_>, macro_lines: &[bool], name: &str, line: u32) -> bool {
+    if src.calls_only {
+        return is_declaration_call(src, name, line);
+    }
     // Cheapest first: the macro test is one lookup, the pattern test walks the
     // line's brackets, and every check is a pure predicate so the order is free.
     macro_lines.get(line.saturating_sub(1) as usize).copied().unwrap_or(false)
