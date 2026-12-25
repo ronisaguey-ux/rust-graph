@@ -16,7 +16,10 @@ pub mod ruby;
 pub mod ruby_scan;
 pub mod ruby_tokens;
 pub mod scala;
+#[path = "swift_rules.rs"]
 pub mod swift;
+pub mod swift_scan;
+pub mod swift_tokens;
 
 use super::batch_e::{crystal_scan, crystal_tokens};
 
@@ -122,7 +125,7 @@ mod tests {
 
     /// `(file, top-level node kinds)` for every malformed Swift fixture.
     const SWIFT_MALFORMED: &[(&str, &str)] = &[
-        ("broken_string.swift", "property_declaration"),
+        ("broken_string.swift", "property_declaration property_declaration"),
         ("stray_brace.swift", "function_declaration ERROR"),
         ("unclosed_function.swift", "struct_declaration"),
     ];

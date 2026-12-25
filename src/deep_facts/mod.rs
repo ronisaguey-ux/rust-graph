@@ -13,18 +13,18 @@
 //! What is a definition, a call or an import is per language and written down as
 //! data (`PY_DEFS`, `JS_DEFS`, `RS_DEFS`, `GO_DEFS`, `JAVA_DEFS`, ...), selected
 //! by [`kinds`]; the walk itself is language neutral. Python, JavaScript,
-//! TypeScript, TSX, Rust, Go, Java, C, C++, C#, Kotlin, Scala and Swift have
+//! TypeScript, TSX, Rust, Go, Java, C, C++, C#, Kotlin and Scala have
 //! tables, and Rust's and the C family's walk arms live in their own regions
 //! below. The C-family languages share one walk and one reader: what differs
-//! between C, C++, Java, C#, Go, Kotlin, Scala and Swift is the node table
+//! between C, C++, Java, C#, Go, Kotlin and Scala is the node table
 //! (`C_DEFS`, `CPP_DEFS`, `JAVA_DEFS`, `CS_DEFS`, `GO_DEFS`, `KT_DEFS`,
-//! `SC_DEFS`, `SW_DEFS` and its call/import list), never a copy of the reader.
+//! `SC_DEFS` and its call/import list), never a copy of the reader.
 //! JSON has empty tables
 //! on purpose: a data file's only fact is the module symbol, so [`lang_for`]
 //! answers `None` for it and the lexer path is kept. C and C++ also answer
 //! `None` from `lang_for`: their tables feed `tests/facts_c_cpp.rs` and the
 //! `--compare` audit, but the differential gate does not yet prefer the CST
-//! record for enough real files. C#, Kotlin, Scala and Swift are force-only for
+//! record for enough real files. C#, Kotlin and Scala are force-only for
 //! the same reason, and they answer `--deep` so the C-family claim is testable;
 //! the other grammars fall back to the module symbol until their table is
 //! written.
@@ -68,6 +68,7 @@ mod scala;
 mod shell;
 mod solidity;
 mod sql;
+#[path = "swift_walk.rs"]
 mod swift;
 mod tcl;
 mod typescript;
@@ -255,7 +256,7 @@ const PY_CALLS: &[&str] = &["call"];
 const JS_CALLS: &[&str] = &["call_expression", "new_expression"];
 const PY_IMPORTS: &[&str] = &["import_statement", "import_from_statement"];
 const JS_IMPORTS: &[&str] = &["import_statement", "export_statement"];
-/// C#, Kotlin, Scala and Swift: one reader (this walk), one table each. The
+/// C#, Kotlin and Scala: one reader (this walk), one table each. The
 /// declarations differ only in the node kinds and where the name sits.
 const CS_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -307,17 +308,6 @@ const SC_DEFS: &[Def] = &[
 const SC_CALLS: &[&str] = &["call", "call_expression", "new_expression"];
 const SC_IMPORTS: &[&str] = &["import_declaration"];
 
-
-const SW_DEFS: &[Def] = &[
-    Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "struct_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "enum_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "protocol_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "extension_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "function_declaration", name: &["identifier", "set"], params: Some("parameter_clause"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const SW_CALLS: &[&str] = &["call_expression"];
-const SW_IMPORTS: &[&str] = &["import_declaration"];
 
 const GO_IMPORTS: &[&str] = &["import_declaration"];
 const JAVA_IMPORTS: &[&str] = &["import_declaration"];
@@ -559,7 +549,6 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: kotlin::KT_DEFS, calls: kotlin::KT_CALLS, imports: kotlin::KT_IMPORTS, soft: kotlin::KT_SOFT, family: Family::Plain }
         }
         Lang::Scala => Kinds { definitions: SC_DEFS, calls: SC_CALLS, imports: SC_IMPORTS, soft: &[], family: Family::Plain },
-        Lang::Swift => Kinds { definitions: SW_DEFS, calls: SW_CALLS, imports: SW_IMPORTS, soft: &[], family: Family::Plain },
         Lang::Dart => {
             Kinds { definitions: DART_DEFS, calls: DART_CALLS, imports: DART_IMPORTS, soft: &[], family: Family::Plain }
         }
@@ -870,6 +859,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_d();
     } else if lang == Lang::Groovy {
         walker.run_groovy();
+    } else if lang == Lang::Swift {
+        walker.run_swift();
     } else if lang == Lang::Haskell {
         walker.run_haskell();
     } else {
@@ -937,9 +928,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Cpp {
         walker.cpp_type_uses();
-    }
-    if lang == Lang::Swift {
-        walker.augment_swift_v2();
     }
     if lang == Lang::Rust {
         walker.augment_rust();
@@ -1034,10 +1022,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_scala();
         walker.augment_scala_r43();
         walker.augment_scala_l3();
-    }
-    if lang == Lang::Swift {
-        walker.augment_swift();
-        walker.augment_swift_r43();
     }
     #[cfg(feature = "coroner-facts")]
     coroner::annotate(&mut walker.facts, walker.src, tree, lang);
@@ -1754,12 +1738,6 @@ impl<'a> Walker<'a> {
                 // declaration's own name is marked and skipped above.
                 let exported = self.facts.tag == "GO" && name.chars().next().is_some_and(|ch| ch.is_ascii_uppercase());
                 if self.variant_names.contains(&name) || exported {
-                    self.push_call_once(name, line);
-                }
-            }
-            "implicit_member_expression" => {
-                let name = self.member_name(id);
-                if !name.is_empty() && self.variant_names.contains(&name) {
                     self.push_call_once(name, line);
                 }
             }
@@ -2771,8 +2749,7 @@ impl<'a> Walker<'a> {
         // reference can be tied to. The readers below walk the members of an
         // enum as statements, so without this row `State.active` exists only
         // as text and a bare `active` resolves to nothing.
-        if (self.language.name == "swift" && kind == "enum_case_declaration")
-            || (self.is_rust() && kind == "enum_variant")
+        if (self.is_rust() && kind == "enum_variant")
             || (self.is_kotlin() && kind == "enum_entry")
         {
             self.enum_variant_member(id);
@@ -3069,22 +3046,11 @@ impl<'a> Walker<'a> {
             // `@throws(classOf[X])`, `@deprecated("old")`: the lexer reads an
             // annotation as a call of its name, and Scala's stdlib is covered
             // in them.
-            // Swift writes its attributes with the same shape under another
-            // name: `@inline(never)`, `@_spi(Formatting)`, `@_semantics(…)`.
-            // Scala reads each as a call of its name; Swift does not (below).
-            // Swift and Scala write attributes with this node; Python's `attribute`
+            // Scala writes them with this node; Python's `attribute`
             // (a dotted name like `asyncio.open_connection`) is the same kind, so an
             // unguarded arm pushed a call named after the receiver - the python fixture
             // async_worker.py reported deep-only calls asyncio|7 and item|37.
-            "attribute" if matches!(self.language.name, "swift" | "scala") => {
-                // A Swift attribute is a declaration marker, not a call: the
-                // one-pass reader opens no call for `@MainActor`, `@State` or
-                // `@available(…)` (the attribute's own name is a name, and its
-                // arguments are names), so reading one as a call marked every
-                // attribute-only type as used. Scala's annotations stay below.
-                if self.language.name == "swift" {
-                    return;
-                }
+            "attribute" if self.language.name == "scala" => {
                 if let Some(node) = self.children(id).into_iter().find(|&child| matches!(self.kind(child), "identifier")) {
                     let name = self.text_string(node);
                     let line = self.line(id);
@@ -5930,25 +5896,9 @@ impl<'a> Walker<'a> {
             "pass_statement" | "break_statement" | "continue_statement" | "goto_statement" => {
                 self.jump_statement(id);
             }
-            // `guard cond else { … }` is an `if` whose body runs when the
-            // condition fails: the same condition event and block as `if`.
-            "if_statement" | "guard_statement" => {
-                if !(self.language.name == "swift" && (self.swift_binding_then_call(id) || self.swift_call_then_binding(id))) {
-                    self.condition_before(id);
-                }
-                self.event("[\"b\"]");
-            }
-            // `guard let member = transform(m) else { return nil }` binds
-            // `member` to its initialiser, as `for` does. Nothing read the
-            // condition's binding, so the line had a return and no assignment,
-            // and the call in the initialiser was lost with it.
-            "guard_statement" => {
-                // `guard cond else { … }` tests its condition like an `if`: the
-                // condition's call or comparison is an event before the block.
+            "if_statement" => {
                 self.condition_before(id);
-                if let Some((targets, value)) = self.swift_guard_binding(id) {
-                    self.assignment_event(targets, value, self.line(id), false);
-                }
+                self.event("[\"b\"]");
             }
             "elif_clause" | "else_clause" => {
                 self.event("[\"e\"]");
@@ -5959,30 +5909,6 @@ impl<'a> Walker<'a> {
                     // every case. The lexer writes it for a bare `else`; the
                     // events are the same fact either way.
                     self.event("[\"f\"]");
-                }
-            }
-            // `strings.forEach { (string, contiguous) in`: two plain names in a
-            // closure head are one tuple event on the header line, which the
-            // one-pass lexer writes; the CST wrote nothing for the head. A single
-            // name is folded into the body's value by the closure form instead,
-            // so only two or more names are an event here.
-            "closure_signature" if self.language.name == "swift" => {
-                let source = self.child_of_kind(id, "closure_parameter_group").unwrap_or(id);
-                let items: Vec<u32> = self
-                    .children(source)
-                    .into_iter()
-                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | "," | "in"))
-                    .collect();
-                if items.len() >= 2 && items.iter().all(|&child| self.kind(child) == "identifier") {
-                    let mut names = Vec::new();
-                    for child in items {
-                        let mut form = String::from("[\"n\",");
-                        push_string(&mut form, &self.text_string(child));
-                        form.push(']');
-                        names.push(form);
-                    }
-                    let line = self.line(id);
-                    self.event(&format!("[\"x\",{line},[\"t\",[{}]]]", names.join(",")));
                 }
             }
             "with_statement" => {
@@ -6208,7 +6134,6 @@ impl<'a> Walker<'a> {
         if matches!(
             kind,
             "if_statement"
-                | "guard_statement"
                 | "for_statement"
                 | "for_in_statement"
                 | "foreach_statement"
@@ -6252,7 +6177,7 @@ impl<'a> Walker<'a> {
 
     /// `true` for Kotlin: it is the only grammar here whose imports table
     /// carries the package clause, and the walk needs to know before it reads
-    /// `property_declaration`, which Swift also uses.
+    /// `property_declaration`.
     /// The ObjC method declarations the CST could not hold: a line that opens
     /// with `-` or `+` and is a declaration (no body) is read as `x` with its
     /// words, and only where no other reader wrote an event.
@@ -6617,9 +6542,6 @@ impl<'a> Walker<'a> {
         if self.language.name == "csharp" {
             return self.csharp_form(id);
         }
-        if self.language.name == "swift" {
-            return self.swift_form(id);
-        }
         if self.language.name == "scala" {
             return self.scala_form(id);
         }
@@ -6919,7 +6841,7 @@ impl<'a> Walker<'a> {
             // the header event had no counterpart on nearly every file.
             if self.language.name == "csharp" {
                 self.csharp_header_event(id);
-            } else if matches!(self.language.name, "kotlin" | "scala" | "swift" | "objc") {
+            } else if matches!(self.language.name, "kotlin" | "scala" | "objc") {
                 self.java_header_event(id);
             }
             return;
@@ -7171,14 +7093,6 @@ impl<'a> Walker<'a> {
                     .is_some_and(|vis| self.text_string(vis).trim() == "pub");
                 if public { VIS_PUBLIC } else { VIS_PRIVATE }
             }
-            // Swift's default is internal: only an explicit public/open
-            // modifier exports the declaration.
-            "SWIFT" => {
-                let public = self
-                    .child_of_kind(id, "declaration_modifiers")
-                    .is_some_and(|mods| self.subtree_has_word(mods, &["public", "open"]));
-                if public { VIS_PUBLIC } else { VIS_PRIVATE }
-            }
             // `declare function f(): void` is ambient API: it has no body and
             // exists for other files to call, so it is exported even without an
             // `export` keyword (every .d.ts declaration is written this way).
@@ -7265,7 +7179,7 @@ impl<'a> Walker<'a> {
     }
 
     /// Annotations written on the declaration itself (Java/Kotlin modifiers,
-    /// JS decorators, Swift attributes) plus the decorators pending from
+    /// JS decorators) plus the decorators pending from
     /// before it (Python writes those as siblings).
     fn take_annotations(&mut self, id: u32) -> Vec<String> {
         let mut out = std::mem::take(&mut self.pending_annotations);
@@ -7278,7 +7192,7 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
-                "modifiers" | "modifier" | "declaration_modifiers" | "attribute_list" | "attributes"
+                "modifiers" | "modifier" | "attribute_list" | "attributes"
                 | "annotation_list" => {
                     for inner in self.children(child) {
                         if matches!(
@@ -7299,20 +7213,6 @@ impl<'a> Walker<'a> {
         out
     }
 
-    fn subtree_has_word(&self, id: u32, words: &[&str]) -> bool {
-        let mut walk = vec![id];
-        while let Some(node) = walk.pop() {
-            if self.node(node).first_child == NONE {
-                if words.contains(&self.text_string(node).as_str()) {
-                    return true;
-                }
-            } else {
-                walk.extend(self.children(node));
-            }
-        }
-        false
-    }
-
     pub(crate) fn bases(&self, id: u32) -> Vec<String> {
         let mut out = Vec::new();
         // Java writes the superclass and the interfaces in two clauses, so every
@@ -7330,9 +7230,8 @@ impl<'a> Walker<'a> {
                         | "superclass"
                         | "super_interfaces"
                         | "extends_interfaces"
-                        // Swift and the languages that spell heritage as a colon
-                        // clause: class C: Base, Proto / struct S: P.
-                        | "inheritance_clause"
+                        // The languages that spell heritage as a colon clause:
+                        // class C: Base, Proto / struct S: P.
                         | "inheritance"
                         | "inheritance_specifier"
                         | "mixin_heritage"
