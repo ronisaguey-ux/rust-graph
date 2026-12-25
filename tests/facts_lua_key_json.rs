@@ -1,9 +1,5 @@
-//! A Lua table key that is a string in brackets is written as JSON.
-//!
-//! The Lua deep reader (`augment_lua_r39`) wrote each assignment target as
-//! `"{t}"` straight from the source text, so `["/cache/:key"] = {` became the
-//! target `"["/cache/:key"]"`: the graph for corpus45/lua (kong
-//! api/routes/cache.lua line 5) was invalid JSON under `--deep`.
+//! A Lua table key that is a string in brackets leaves the record valid JSON,
+//! and the functions behind it are found.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
@@ -41,17 +37,14 @@ use deep_integration::Lang;
 const ROUTES: &str = "return {\n  [\"/cache/:key\"] = {\n    GET = function(self)\n      return 1\n    end,\n  },\n}\n";
 
 #[test]
-fn lua_bracketed_string_key_target_is_escaped() {
+fn lua_bracketed_string_key_stays_out_of_the_events() {
     let bytes = ROUTES.as_bytes();
     let cst = deep_integration::parse_file(bytes, Lang::Lua).expect("deep parse");
     let record = deep_facts::extract(bytes, &cst, Lang::Lua);
     let events: String = record.symbols.iter().map(|s| s.events.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(!events.contains("/cache/:key"), "the text of a key reached the record: {events}");
     assert!(
-        !events.contains("\"[\"/cache/:key\"]\""),
-        "an unescaped target reached the record: {events}"
-    );
-    assert!(
-        events.contains("\"[\\\"/cache/:key\\\"]\""),
-        "the bracketed key is not written as an escaped JSON string: {events}"
+        record.symbols.iter().any(|symbol| symbol.name == "GET" && symbol.line == 3 && symbol.end_line == 5),
+        "the function in the table is not a symbol of its own"
     );
 }

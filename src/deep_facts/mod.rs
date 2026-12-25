@@ -55,6 +55,7 @@ mod javascript;
 mod julia;
 mod kotlin;
 mod lua;
+mod lua_walk;
 mod matlab;
 mod nim;
 mod objc;
@@ -417,7 +418,7 @@ const JS_SOFT: &[&str] = &["from", "of", "get", "set", "module", "global", "type
 const RS_SOFT: &[&str] = &["union", "default", "raw", "auto", "safe", "macro_rules"];
 
 
-// -- Wave 1 language tables (Dart, Haskell, Ruby, PHP, Lua, Crystal, F#, Tcl, R, PowerShell) --
+// -- Wave 1 language tables (Dart, Haskell, Ruby, PHP, Crystal, F#, Tcl, R, PowerShell) --
 
 const DART_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -442,14 +443,6 @@ const PHP_DEFS: &[Def] = &[
 ];
 const PHP_CALLS: &[&str] = &["function_call_expression", "new_expression"];
 const PHP_IMPORTS: &[&str] = &["use_declaration", "trait_use_declaration", "include_expression"];
-
-const LUA_DEFS: &[Def] = &[
-    Def { kind: "function_declaration", name: &["function_name", "identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "local_function", name: &["identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "function_expression", name: &[], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const LUA_CALLS: &[&str] = &["call", "method_call"];
-
 
 const FS_DEFS: &[Def] = &[
     Def { kind: "module_declaration", name: &["qualified_name", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -552,7 +545,7 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: PHP_DEFS, calls: PHP_CALLS, imports: PHP_IMPORTS, soft: &[], family: Family::Plain }
         }
         Lang::Lua => {
-            Kinds { definitions: LUA_DEFS, calls: LUA_CALLS, imports: &[], soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Crystal => {
             Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
@@ -854,6 +847,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_cobol();
     } else if lang == Lang::Solidity {
         walker.run_solidity();
+    } else if lang == Lang::Lua {
+        walker.run_lua();
     } else if lang == Lang::Haskell {
         walker.run_haskell();
     } else if lang == Lang::Elm {
@@ -871,9 +866,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::PowerShell {
         walker.augment_powershell();
         walker.augment_powershell_r47();
-    }
-    if lang == Lang::Lua {
-        walker.augment_lua_r34();
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r34();
@@ -893,11 +885,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Shell {
         walker.augment_bash_r39();
-    }
-    if lang == Lang::Lua {
-        walker.augment_lua_r39();
-        walker.augment_lua_r46();
-        walker.augment_lua_r51();
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
@@ -931,11 +918,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Scala {
         walker.augment_scala_v2();
         walker.augment_scala_r2();
-    }
-    if lang == Lang::Lua {
-        let (lt, sb) = walker.augment_lua_host_a();
-        let st = walker.augment_lua_host_b(&lt);
-        walker.augment_lua_host_c(&lt, &sb, st);
     }
     if lang == Lang::Dart {
         walker.augment_dart();

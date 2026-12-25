@@ -264,7 +264,7 @@ const MALFORMED: &[(&str, &str, &str)] = &[
     ("html_malformed.html", "html", "element"),
     ("json_broken_array.json", "json", "object"),
     ("julia_broken.jl", "julia", "function_definition"),
-    ("lua_broken.lua", "lua", "local_function"),
+    ("lua_broken.lua", "lua", "local_function return_statement"),
     ("perl_broken.pl", "perl", "package_statement sub_definition"),
     ("r_broken.R", "r", "expression_statement"),
     ("shell_broken_if.sh", "shell", "simple_command if_clause"),
