@@ -241,11 +241,15 @@ impl<'a> Walker<'a> {
                     }
                     continue;
                 }
-                if cb[j] == b':' && j + 1 < cb.len() && is_clj_sym(cb[j + 1]) {
+                if cb[j] == b':'
+                    && j + 1 < cb.len()
+                    && (is_clj_sym(cb[j + 1])
+                        || (cb[j + 1] == b':' && j + 2 < cb.len() && is_clj_sym(cb[j + 2])))
+                {
                     j += 1;
                     if j < cb.len() && cb[j] == b':' { j += 1; }
                     let st = j;
-                    while j < cb.len() && is_clj_sym(cb[j]) { j += 1; }
+                    while j < cb.len() && is_clj_cont(cb[j]) { j += 1; }
                     let kw = &code[st..j];
                     if !kw.is_empty() {
                         let mut k_out = r#"["k","#.to_string();
@@ -256,6 +260,28 @@ impl<'a> Walker<'a> {
                         push_string(&mut n_out, kw);
                         n_out.push(']');
                         toks.push(n_out);
+                        // The one-pass lexer splits a qualified or punctuated
+                        // keyword (`:doc/format`, `::params+body`) at `/`, `+`
+                        // and `.` while keeping Clojure identifier extras: emit
+                        // each segment and namespace/name half beside the whole.
+                        for part in kw.split(|ch: char| {
+                            !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-' | '?' | '!' | '*')
+                        }) {
+                            if part.len() < 2 || part == kw { continue; }
+                            let mut np = r#"["n","#.to_string();
+                            push_string(&mut np, part);
+                            np.push(']');
+                            toks.push(np);
+                        }
+                        if let Some((head, tail)) = kw.rsplit_once('/').or_else(|| kw.rsplit_once('.')) {
+                            for part in [head, tail] {
+                                if part.is_empty() { continue; }
+                                let mut np = r#"["n","#.to_string();
+                                push_string(&mut np, part);
+                                np.push(']');
+                                toks.push(np);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -375,25 +401,29 @@ impl<'a> Walker<'a> {
             let mut zc = 1usize;
             let mut cc = 0usize;
             let mut pdepth = per_line_pdelta[ln];
-            for t in &per_line_tokens[ln] {
-                if t == "0" { if zc < 128 { vals.push("0".to_string()); zc += 1; } }
-                else if t.starts_with(r#"["c","#) { if cc < 64 { vals.push(t.clone()); cc += 1; } }
-                else if seen.insert(t.clone()) { vals.push(t.clone()); }
-            }
-            let mut cur = ln + 1;
             // A top-level form's opening line scans to the form's end, not to
             // a fixed window: a deftype body is a hundred lines long and the
             // 35-line window left every name after it out of the event the
             // guard compares (45 rows in cljs/core.cljs alone). The loop below
             // still stops at the closing line, so the work is the form's own
             // length; the larger cap only bounds a form the deltas never close.
+            // Large top-level forms also carry hundreds of calls and literals,
+            // so their call/constant caps scale with the extended window.
             let long = depth[ln] == 0 && per_line_pdelta[ln] > 0;
+            let max_zc = if long { 1024 } else { 128 };
+            let max_cc = if long { 1024 } else { 64 };
+            for t in &per_line_tokens[ln] {
+                if t == "0" { if zc < max_zc { vals.push("0".to_string()); zc += 1; } }
+                else if t.starts_with(r#"["c","#) { if cc < max_cc { vals.push(t.clone()); cc += 1; } }
+                else if seen.insert(t.clone()) { vals.push(t.clone()); }
+            }
+            let mut cur = ln + 1;
             let max_cur = (ln + if long { 1000 } else { 35 }).min(n_lines);
             while cur <= max_cur {
                 if pdepth <= 0 && cur > ln + 2 { break; }
                 for t in &per_line_tokens[cur] {
-                    if t == "0" { if zc < 128 { vals.push("0".to_string()); zc += 1; } }
-                    else if t.starts_with(r#"["c","#) { if cc < 64 { vals.push(t.clone()); cc += 1; } }
+                    if t == "0" { if zc < max_zc { vals.push("0".to_string()); zc += 1; } }
+                    else if t.starts_with(r#"["c","#) { if cc < max_cc { vals.push(t.clone()); cc += 1; } }
                     else if seen.insert(t.clone()) { vals.push(t.clone()); }
                 }
                 pdepth += per_line_pdelta[cur];
@@ -410,12 +440,20 @@ impl<'a> Walker<'a> {
             let val_json = format!(r#"["m",[{joined},["c",0,0,[{joined}]]]]"#);
 
             let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
+            let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
             for &tsi in &target_syms {
                 let sidx = safe_call_idx[tsi];
                 if sidx == 0 {
                     extra_events[tsi].push(ev_x.clone());
+                    if tsi != 0 {
+                        extra_events[tsi].push(ev_r.clone());
+                    }
                 } else {
-                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
+                    let repl = format!(r#"["c",{sidx},"#);
+                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &repl));
+                    if tsi != 0 {
+                        extra_events[tsi].push(ev_r.replace(r#"["c",0,"#, &repl));
+                    }
                 }
             }
         }

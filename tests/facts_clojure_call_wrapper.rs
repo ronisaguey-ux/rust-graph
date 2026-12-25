@@ -8,47 +8,58 @@
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
-#[path = "../src/facts.rs"]
-mod facts;
-#[path = "../src/json.rs"]
-mod json;
-#[path = "../src/langs.rs"]
-mod langs;
-#[path = "../src/lexer.rs"]
-mod lexer;
-#[path = "../src/expr.rs"]
-mod expr;
-#[path = "../src/parser.rs"]
-mod parser;
-#[path = "../src/index.rs"]
-mod index;
-#[path = "../src/resolve.rs"]
-mod resolve;
-#[path = "../src/sha256.rs"]
-mod sha256;
-#[path = "../src/deep/mod.rs"]
-mod deep;
-#[path = "../src/deep_facts/mod.rs"]
-mod deep_facts;
-#[path = "../src/pipeline.rs"]
-mod pipeline;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[allow(unused_imports)]
-use pipeline::gate::*;
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-use deep_integration::Lang;
-
+#[track_caller]
 fn no_loss(source: &str) {
-    let language = langs::by_content("clj", source.as_bytes()).expect("a Clojure row");
-    let lexer = parser::parse(source.as_bytes(), language);
-    let cst = deep_integration::parse_file(source.as_bytes(), Lang::Clojure).expect("a Clojure tree");
-    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::Clojure);
-    let verdict = pipeline::loses_in(&lexer, &deep, source);
-    assert!(!verdict.lost(), "{source}\n{}", verdict.detail());
+    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rg-clojure-wrap-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("sample.clj"), source).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .env("RG_AUDIT", "1")
+        .env("RG_LOSSES", "1")
+        .output()
+        .expect("the binary runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{source}\n{stderr}");
+    let stdout = String::from_utf8(out.stdout).expect("UTF-8 output");
+    assert!(
+        stdout.contains(r#""deep":1"#)
+            && stdout.contains(r#""fallbacks":0"#)
+            && !stderr.contains("loss\t"),
+        "{source}\n{stderr}"
+    );
 }
 
 #[test]
 fn a_def_once_field_keeps_its_names_inside_a_call() {
     // Before the fix the guard fell back on this file at lines 1 and 5.
     no_loss("(ns demo.server\n  (:require [clojure.java.io :as io])\n  (:import [java.net ServerSocket]))\n\n(defonce ^:private lock (Object.))\n\n(defn accept-one [socket handler]\n  (let [client (.accept socket)]\n    (try\n      (handler client)\n      (finally\n        (.close client)))))\n\n(defn serve [port handler]\n  (let [socket (ServerSocket. port)]\n    (accept-one socket handler)))\n\n(defn run [args]\n  (serve 8080 println))\n");
+}
+
+#[test]
+fn qualified_and_punctuated_keywords_keep_their_segments() {
+    no_loss("(ns demo.kw)\n\n(def cfg\n  {:metadata {:doc/format :markdown}})\n\n(s/def ::defn-args\n  (s/cat :fn-tail (s/alt :arity-1 ::params+body\n                         :arity-n (s/cat :bodies (s/+ (s/spec ::params+body))))))\n");
+}
+
+#[test]
+fn return_position_call_inside_defn_is_wrapped() {
+    no_loss("(ns demo.resp)\n\n(defn charset\n  \"Returns an updated response.\"\n  {:added \"1.1\"}\n  [resp charset]\n  (update-header resp \"Content-Type\"\n                 (fn [content-type]\n                   (-> (or content-type \"text/plain\")\n                       (str/replace #\";\\s*charset=[^;]*\" \"\")\n                       (str \"; charset=\" charset)))))\n");
+}
+
+#[test]
+fn large_top_level_form_scales_call_and_constant_caps() {
+    let mut body = String::from("(ns demo.big)\n\n(deftype BigVec [meta cnt]\n  Object\n");
+    for i in 1..=50 {
+        body.push_str(&format!("  (m{i} [this x] (f{i} (g{i} x {i})))\n"));
+    }
+    body.push_str(")\n");
+    no_loss(&body);
 }
