@@ -16,7 +16,12 @@
 //! in. That is done in the step functions with `Cursor::pos` and a line-start
 //! lookup, not with lexer modes the DSL cannot drive.
 
+#[path = "cobol_rules.rs"]
 pub mod cobol;
+pub mod cobol_lines;
+pub mod cobol_scan;
+pub mod cobol_tokens;
+pub mod cobol_words;
 pub mod elm;
 pub mod matlab;
 pub mod dart;
