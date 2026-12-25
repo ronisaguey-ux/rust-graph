@@ -63,7 +63,6 @@ mod pascal;
 mod perl;
 mod php;
 mod powershell;
-mod python;
 mod r;
 mod scala;
 mod shell;
