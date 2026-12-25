@@ -23,6 +23,7 @@ pub mod dart;
 pub mod fortran;
 pub mod fortran_lines;
 pub mod fsharp;
+#[path = "groovy_rules.rs"]
 pub mod groovy;
 pub mod groovy_scan;
 pub mod groovy_tokens;

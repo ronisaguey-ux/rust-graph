@@ -49,6 +49,7 @@ mod elm;
 mod erlang;
 mod fortran;
 mod fsharp;
+#[path = "groovy_walk.rs"]
 mod groovy;
 mod haskell;
 mod javascript;
@@ -522,17 +523,6 @@ const ZIG_CALLS: &[&str] = &["call", "builtin_call"];
 
 const PS1_IMPORTS: &[&str] = &["using_statement"];
 
-const GROOVY_DEFS: &[Def] = &[
-    Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "interface_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "trait_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "enum_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "definition", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: true, receiver: false, container: false },
-    Def { kind: "field_or_method", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: true, receiver: false, container: false },
-];
-const GROOVY_CALLS: &[&str] = &["call", "constructor_call"];
-const GROOVY_IMPORTS: &[&str] = &[];
-
 fn kinds(lang: Lang) -> Kinds {
     match lang {
         Lang::Python => {
@@ -615,9 +605,6 @@ fn kinds(lang: Lang) -> Kinds {
         }
         Lang::Shell => {
             Kinds { definitions: SH_DEFS, calls: SH_CALLS, imports: &[], soft: &[], family: Family::Plain }
-        }
-        Lang::Groovy => {
-            Kinds { definitions: GROOVY_DEFS, calls: GROOVY_CALLS, imports: GROOVY_IMPORTS, soft: &[], family: Family::Plain }
         }
         // The other grammars have no definition table here yet; the walk still
         // returns a record with the module symbol, which is what the caller
@@ -882,6 +869,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_erlang();
     } else if lang == Lang::D {
         walker.run_d();
+    } else if lang == Lang::Groovy {
+        walker.run_groovy();
     } else if lang == Lang::Haskell {
         walker.run_haskell();
     } else {
@@ -1050,9 +1039,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Swift {
         walker.augment_swift();
         walker.augment_swift_r43();
-    }
-    if lang == Lang::Groovy {
-        walker.augment_groovy_annotations();
     }
     #[cfg(feature = "coroner-facts")]
     coroner::annotate(&mut walker.facts, walker.src, tree, lang);
@@ -2881,82 +2867,9 @@ impl<'a> Walker<'a> {
             return;
         }
         if let Some(def) = self.kinds.definitions.iter().find(|def| def.kind == kind) {
-            if self.facts.tag == "GROOVY"
-                && kind == "field_or_method"
-                && self.child_of_kind(id, "parameter_list").is_none()
-            {
-                if let Some(init) = self.child_of_kind(id, "initializer") {
-                    let line = self.line(id);
-                    let children = self.children(id);
-                    let init_pos = children.iter().position(|&c| c == init).unwrap_or(children.len());
-                    let target = children[..init_pos]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|&c| self.kind(c) == "identifier")
-                        .map(|c| self.text_string(c));
-                    if let (Some(target), Some(rhs)) = (
-                        target,
-                        self.children(init).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "="),
-                    ) {
-                        let ctor = if self.kind(rhs) == "constructor_call" {
-                            Some(rhs)
-                        } else if self.kind(rhs) == "call" {
-                            self.children(rhs).first().copied().filter(|&c| self.kind(c) == "constructor_call")
-                        } else {
-                            None
-                        };
-                        if let Some(ctor) = ctor {
-                            if let Some(t) = self.children(ctor).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "new") {
-                                let cname = if self.kind(t) == "call" {
-                                    self.children(t).first().copied().and_then(|c| self.leaf_name(c))
-                                } else {
-                                    self.leaf_name(t)
-                                };
-                                if let Some(cname) = cname {
-                                    self.facts.vars.push((target.clone(), cname));
-                                }
-                            }
-                        } else if self.kind(rhs) == "call" {
-                            if let Some(callee) = self.children(rhs).first().copied().and_then(|c| self.leaf_name(c)) {
-                                if callee.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
-                                    self.facts.vars.push((target.clone(), callee));
-                                }
-                            }
-                        }
-                        let val = self.form(rhs);
-                        self.lexer_event(b'a', line, &[target], &val, false);
-                    }
-                    return;
-                }
-            } else {
-                self.open_definition(id, def);
-                if self.language.name == "csharp" && !def.container {
-                    self.csharp_arrow_body(id);
-                }
-                return;
-            }
-        }
-        if self.facts.tag == "GROOVY" && kind == "annotation" {
-            let line = self.line(id);
-            let names: Vec<String> = self
-                .children(id)
-                .into_iter()
-                .filter(|&c| self.kind(c) == "identifier")
-                .map(|c| self.text_string(c))
-                .collect();
-            if !names.is_empty() {
-                let full = names.join(".");
-                if let Some(arg_list) = self.child_of_kind(id, "argument_list") {
-                    let idx = self.push_call(full, line);
-                    let args = self.arguments(arg_list);
-                    self.lexer_event(b'x', line, &[], &format!("[\"c\",{idx},0,{args}]"), false);
-                } else {
-                    let mut val = String::from("[\"n\",");
-                    push_string(&mut val, &full);
-                    val.push(']');
-                    self.lexer_event(b'x', line, &[], &val, false);
-                }
+            self.open_definition(id, def);
+            if self.language.name == "csharp" && !def.container {
+                self.csharp_arrow_body(id);
             }
             return;
         }
@@ -3473,59 +3386,7 @@ impl<'a> Walker<'a> {
                     self.expression_statement(id);
                 }
             }
-            "expression_statement" if self.facts.tag == "GROOVY" => {
-                if let Some(assign) = self.child_of_kind(id, "assignment") {
-                    if self.groovy_assignment(assign) {
-                        return;
-                    }
-                }
-                self.expression_statement(id);
-            }
             "expression_statement" => self.expression_statement(id),
-            // `[a(), b()]`, `[k: a(), j: b()]`: a list or map literal holds
-            // every element, but only one call under it was formed, so all
-            // but the first were fallbacks.
-            "list_literal" | "map_literal" if self.facts.tag == "GROOVY" => {
-                let mut stack: Vec<u32> = self.children(id);
-                stack.reverse();
-                while let Some(child) = stack.pop() {
-                    if matches!(self.kind(child), "call" | "constructor_call") {
-                        let _ = self.form(child);
-                        continue;
-                    }
-                    let kids = self.children(child);
-                    for kid in kids.into_iter().rev() {
-                        stack.push(kid);
-                    }
-                }
-            }
-            // Groovy's `println x.y()`, `includeBuild(x)`: a command is a call
-            // without parentheses, and the one-pass reader records the calls
-            // of its arguments (`x.y`), not the command name. Nothing formed
-            // them here, so every such call was a fallback.
-            "command_statement" if self.facts.tag == "GROOVY" => {
-                let mut stack: Vec<u32> = self.children(id);
-                stack.reverse();
-                while let Some(child) = stack.pop() {
-                    match self.kind(child) {
-                        "call" => {
-                            let _ = self.form(child);
-                            continue;
-                        }
-                        // `CacheBuilder cacheBuilder = Mock()`: the argument is
-                        // an assignment the one-pass reader binds as a var.
-                        "assignment" => {
-                            let _ = self.groovy_assignment(child);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    let kids = self.children(child);
-                    for kid in kids.into_iter().rev() {
-                        stack.push(kid);
-                    }
-                }
-            }
             // `for my $x (@list)` reads like `foreach` in the one-pass reader;
             // `for (;;)` is classic_for and keeps its own arm.
             "foreach_statement" | "for_statement"
@@ -3643,107 +3504,6 @@ impl<'a> Walker<'a> {
                             ..Import::default()
                         });
                     }
-                }
-            }
-            "import_declaration" if self.facts.tag == "GROOVY" => {
-                let line = self.line(id);
-                if let Some(dn) = self.child_of_kind(id, "dotted_name") {
-                    let module = self.text_string(dn);
-                    let children = self.children(id);
-                    let star = children.iter().any(|&c| self.kind(c) == "*");
-                    let alias = if star {
-                        String::new()
-                    } else if let Some(as_pos) = children.iter().position(|&c| self.kind(c) == "as") {
-                        children[as_pos + 1..]
-                            .iter()
-                            .copied()
-                            .find(|&c| self.kind(c) == "identifier")
-                            .map(|c| self.text_string(c))
-                            .unwrap_or_default()
-                    } else {
-                        module.rsplit('.').next().unwrap_or(&module).to_string()
-                    };
-                    if !module.is_empty() {
-                        self.facts.imports.push(Import {
-                            line,
-                            module,
-                            name: String::new(),
-                            alias,
-                            kind: if star { IMPORT_STAR } else { Import::default().kind },
-                            ..Import::default()
-                        });
-                    }
-                }
-            }
-            "field_or_method" if self.facts.tag == "GROOVY" && self.child_of_kind(id, "initializer").is_some() => {
-                let line = self.line(id);
-                let children = self.children(id);
-                if let Some(init_pos) = children.iter().position(|&c| self.kind(c) == "initializer") {
-                    let target = children[..init_pos]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|&c| self.kind(c) == "identifier")
-                        .map(|c| self.text_string(c));
-                    let init = children[init_pos];
-                    if let (Some(target), Some(rhs)) = (
-                        target,
-                        self.children(init).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "="),
-                    ) {
-                        let ctor = if self.kind(rhs) == "constructor_call" {
-                            Some(rhs)
-                        } else if self.kind(rhs) == "call" {
-                            self.children(rhs).first().copied().filter(|&c| self.kind(c) == "constructor_call")
-                        } else {
-                            None
-                        };
-                        if let Some(ctor) = ctor {
-                            if let Some(t) = self.children(ctor).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "new") {
-                                let cname = if self.kind(t) == "call" {
-                                    self.children(t).first().copied().and_then(|c| self.leaf_name(c))
-                                } else {
-                                    self.leaf_name(t)
-                                };
-                                if let Some(cname) = cname {
-                                    self.facts.vars.push((target.clone(), cname));
-                                }
-                            }
-                        }
-                        let val = self.form(rhs);
-                        self.lexer_event(b'a', line, &[target], &val, false);
-                    }
-                }
-            }
-            "annotation" if self.facts.tag == "GROOVY" => {
-                let line = self.line(id);
-                let names: Vec<String> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&c| self.kind(c) == "identifier")
-                    .map(|c| self.text_string(c))
-                    .collect();
-                if !names.is_empty() {
-                    let full = names.join(".");
-                    if let Some(arg_list) = self.child_of_kind(id, "argument_list") {
-                        let idx = self.push_call(full, line);
-                        let args = self.arguments(arg_list);
-                        self.lexer_event(b'x', line, &[], &format!("[\"c\",{idx},0,{args}]"), false);
-                    } else {
-                        let mut val = String::from("[\"n\",");
-                        push_string(&mut val, &full);
-                        val.push(']');
-                        self.lexer_event(b'x', line, &[], &val, false);
-                    }
-                }
-            }
-            "package_declaration" if self.facts.tag == "GROOVY" => {
-                let line = self.line(id);
-                if let Some(dn) = self.child_of_kind(id, "dotted_name") {
-                    let path = self.text_string(dn);
-                    let mut val = String::from("[\"m\",[[\"n\",\"package\"],[\"n\",");
-                    push_string(&mut val, &path);
-                    val.push_str("]]]");
-                    self.lexer_event(b'x', line, &[], &val, false);
                 }
             }
             "pragma_directive" if self.facts.tag == "SOL" => {
