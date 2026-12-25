@@ -1748,6 +1748,22 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
             }
+            // `0x1.fffp-1`: the letters behind the point of a hexadecimal
+            // number are its digits, and its exponent carries a sign.
+            if matches!(self.lang.tag, "JAVA" | "C" | "CPP" | "OBJC") && byte == b'0' && matches!(self.src.get(start + 1), Some(b'x' | b'X')) {
+                if self.peek(0) == b'.' && self.peek(1).is_ascii_hexdigit() {
+                    self.pos += 1;
+                    while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
+                        self.pos += 1;
+                    }
+                }
+                if matches!(self.src[self.pos - 1], b'p' | b'P') && matches!(self.peek(0), b'+' | b'-') {
+                    self.pos += 1;
+                    while self.peek(0).is_ascii_alphanumeric() {
+                        self.pos += 1;
+                    }
+                }
+            }
             return self.token(Kind::Num, start, line, col);
         }
         if self.lang.quotes.contains(&byte) || (self.lang.tag == "EX" && byte == b'\'') {
@@ -1905,6 +1921,11 @@ impl<'a> Lexer<'a> {
         // operator atoms (not `:=` followed by `=`).
         let width = if self.lang.tag == "EX" && rest.starts_with(b":==") {
             1
+        } else if self.lang.tag == "JAVA" && rest.starts_with(b"=~") {
+            // `int q=~p;` assigns a complement: Java has no match operator.
+            1
+        } else if self.lang.tag == "JAVA" && rest.starts_with(b">>>=") {
+            4
         } else if OPS3.iter().any(|op| rest.starts_with(op)) {
             3
         } else if OPS2.iter().any(|op| rest.starts_with(op)) {

@@ -1574,7 +1574,9 @@ impl<'a> Walker<'a> {
     /// the flow form's `["c",id,...]` names.
     pub(crate) fn decl_call(&mut self, id: u32) -> usize {
         let callee = self.decl_callee(id);
-        let path = self.decl_path(callee);
+        // `list.<T>get(x)`: the call holds the object, so its name does too.
+        let named = if self.java_generic_call_object(id).is_some() { id } else { callee };
+        let path = self.decl_path(named);
         // `"content".getBytes()`, `"/echo".length()`: a Java member call whose
         // base names nothing has no qualified path, and the one-pass reader
         // spells that `.getBytes` - the marker the value check reads as "the
@@ -1670,30 +1672,14 @@ impl<'a> Walker<'a> {
         }
         // `Collections.<Class<?>>emptySet()`: Java keeps the type-argument list
         // between the receiver and the method name, inside the invocation's own
-        // children. The one-pass reader merges the receiver's name and the type
-        // argument into the call's receiver (`c(0;m:[n:Collections,n:Class];[])`),
-        // and read from the callee's path alone the receiver was the constant 0
-        // with the type argument nowhere in the record (mockito's
-        // TypeCachingMockBytecodeGeneratorTest: 2 rows).
-        if self.language.name == "java"
-            && self.kind(call) == "method_invocation"
-            && self.child_of_kind(call, "type_arguments").is_some()
-        {
-            let mut parts: Vec<String> = Vec::new();
-            for child in self.children(call) {
-                if child == callee || matches!(self.kind(child), "arguments" | ".") {
-                    continue;
-                }
-                let value = self.decl_value(child);
-                if !value.is_empty() && value != "0" {
-                    parts.push(value);
-                }
-            }
-            return match parts.len() {
-                0 => "0".to_string(),
-                1 => parts.pop().unwrap_or_else(|| "0".to_string()),
-                _ => format!("[\"m\",[{}]]", parts.join(",")),
-            };
+        // children. Read from the callee's path alone the receiver was the
+        // constant 0 (mockito's TypeCachingMockBytecodeGeneratorTest: 2 rows).
+        if let Some(object) = self.java_generic_call_object(call) {
+            let path = self.decl_path(object);
+            let mut out = "[\"n\",".to_string();
+            push_string(&mut out, &path);
+            out.push(']');
+            return out;
         }
         let path = self.decl_path(callee);
         match path.rsplit_once('.') {
@@ -1792,6 +1778,7 @@ impl<'a> Walker<'a> {
                 for child in self.children(id) {
                     let part = match self.kind(child) {
                         "identifier" | "type_identifier" | "super" => self.text_string(child),
+                        "field_access" => self.decl_path_seg(child, false),
                         _ => continue,
                     };
                     parts.push(part);
@@ -1812,6 +1799,7 @@ impl<'a> Walker<'a> {
                 for child in self.children(id) {
                     let part = match self.kind(child) {
                         "identifier" | "type_identifier" | "this" => self.text_string(child),
+                        "field_access" => self.decl_path_seg(child, false),
                         _ => continue,
                     };
                     parts.push(part);
@@ -1851,6 +1839,11 @@ impl<'a> Walker<'a> {
                 format!("{base}{name}")
             }
             "method_invocation" | "invocation_expression" | "object_creation" | "object_creation_expression" => {
+                if let Some(object) = self.java_generic_call_object(id) {
+                    let base = self.decl_path_seg(object, root);
+                    let name = self.text_string(self.decl_callee(id));
+                    return format!("{base}.{name}");
+                }
                 // A call has no name of its own: the name belongs to its callee.
                 let callee = self.decl_callee(id);
                 if callee == id {
@@ -12412,6 +12405,7 @@ fn dotted_piece(text: &str) -> bool {
                 let inner = parts
                     .last()
                     .map(|&node| if self.kinds.family == Family::Java { self.decl_value(node) } else { self.form(node) })
+                    .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| "0".to_string());
                 let mut out = "[\"k\",".to_string();
                 push_string(&mut out, &name);

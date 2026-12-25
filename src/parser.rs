@@ -92,6 +92,9 @@ const JAVA_CONTROL: [&str; 9] = ["if", "else", "for", "while", "do", "switch", "
 const ARMS: [&str; 11] =
     ["else", "elif", "elsif", "elseif", "catch", "except", "finally", "rescue", "ensure", "when", "case"];
 const NOT_A_NAME: [&str; 10] = ["return", "sizeof", "new", "function", "throw", "await", "yield", "assert", "print", "defined"];
+/// The words of `NOT_A_NAME` Java reserves: `void print(String s) {` and
+/// `boolean defined(Object o) {` are methods like any other there.
+const JAVA_NOT_A_NAME: [&str; 4] = ["return", "new", "throw", "assert"];
 /// A `{` straight after one of these is a value or a destructuring pattern.
 const VALUE_FOLLOWS: [&str; 7] = ["return", "import", "export", "const", "let", "var", "type"];
 /// Words after which a `{` opens statements even in expression position, where
@@ -1388,6 +1391,12 @@ impl<'a> Parser<'a> {
             b';' if self.brackets.is_empty() && !self.go_header_open() => {
                 self.declaring = false;
                 self.end_statement();
+                // The constants of a Java enum end here; members follow.
+                if self.lang.tag == "JAVA" {
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.enumerators = false;
+                    }
+                }
             }
             // A match arm ends at its comma, not at the closing brace: without
             // this the whole match is one statement and every arm's value is
@@ -1428,6 +1437,11 @@ impl<'a> Parser<'a> {
             b'>' if self.lang.tag == "CPP" => {
                 self.stmt.push(token);
                 self.cpp_template_header();
+            }
+            // `outer: for (…) {`: a Java label names the statement behind it
+            // and holds no value.
+            b':' if self.lang.tag == "JAVA" && self.brackets.is_empty() && self.java_label() => {
+                self.stmt.pop();
             }
             _ => self.stmt.push(token),
         }
@@ -1784,6 +1798,49 @@ impl<'a> Parser<'a> {
             && self.stmt.iter().rev().take(6).any(|token| token.kind == Kind::Ident && self.raw(token) == b"enum")
     }
 
+    /// Whether the last word of the statement stands where a Java statement
+    /// begins: alone, or behind the header of an `if (…)`, an `else` or a loop.
+    fn java_label(&self) -> bool {
+        let Some((label, header)) = self.stmt.split_last() else { return false };
+        let word = self.word_at(header, 0);
+        label.kind == Kind::Ident
+            && self.raw(label) != b"default"
+            && match (header.len(), word.as_deref()) {
+                (0, _) => true,
+                (1, Some("else" | "do")) => true,
+                (_, Some("if" | "while" | "for")) => self.matching_close(header, 1) == Some(header.len() - 1),
+                _ => false,
+            }
+    }
+
+    /// `public enum Level implements Named {`
+    fn java_enum_head(&self) -> bool {
+        self.lang.tag == "JAVA"
+            && self.brackets.is_empty()
+            && self.word_at(&self.stmt, self.skip_java_annotations(&self.stmt)).as_deref() == Some("enum")
+    }
+
+    /// `RED(255) {` in a Java enum: where the name of the constant whose body
+    /// the brace opens stands.
+    fn java_enum_constant(&self, stmt: &[Token]) -> Option<usize> {
+        if self.lang.tag != "JAVA" || !self.top().enumerators {
+            return None;
+        }
+        let at = self.skip_java_annotations(stmt);
+        stmt.get(at).is_some_and(|token| token.kind == Kind::Ident).then_some(at)
+    }
+
+    /// The values a Java enum constant is made with, when they call something.
+    fn java_enum_arguments(&mut self, stmt: &[Token], at: usize) {
+        let Some((inner, close)) = self.group_at(stmt, at + 1).filter(|_| self.is_op(&stmt[at + 1], b"(")) else {
+            return;
+        };
+        let value = self.values(&stmt[inner..close]);
+        if value.contains("[\"c\",") {
+            self.event(&format!("[\"x\",{},{value}]", stmt[at].line));
+        }
+    }
+
     fn on_open_brace(&mut self, token: Token) {
         // `r.(interface{ ForceFlush(ctx) error })`: the interface type of a
         // type assertion. Its members are method specifications, not calls,
@@ -1839,9 +1896,14 @@ impl<'a> Parser<'a> {
             }
             let macro_body = self.macro_rules_head();
             let initialiser = self.lang.tag == "CS" && self.cs_new_initialiser();
-            let enumerators = self.cs_enum_head();
+            let enumerators = self.cs_enum_head() || self.java_enum_head();
             let before = self.frames.len();
+            let bound = self.facts.vars.len();
             self.open_block();
+            // `v = new T() { … }.next();`: `v` holds what `next` returns.
+            if self.lang.tag == "JAVA" && self.facts.vars.len() > bound && self.brace_closes_before(b".") {
+                self.facts.vars.truncate(bound);
+            }
             // `const a = 1, d = function (e, t) { this.type = e, this.x = t; };`:
             // a body starts outside the declarator list its function is a value
             // in. Left set, the body's comma operator was split as declarators,
@@ -2444,6 +2506,14 @@ impl<'a> Parser<'a> {
         {
             return true;
         }
+        // `case Box b -> { … }`: the arrow of a Java arm labels a block as well.
+        if self.lang.tag == "JAVA"
+            && self.is_op(&last, b"->")
+            && matches!(self.word_at(&self.stmt, 0).as_deref(), Some("case" | "default"))
+            && self.case_label_end(&self.stmt) == Some(self.stmt.len() - 1)
+        {
+            return true;
+        }
         if !self.brackets.is_empty() {
             return (self.is_op(&last, b")") && self.function_word_in_tail())
                 || (self.lang.tag == "CS" && self.raw(&last) == b"delegate")
@@ -2545,7 +2615,7 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "GO"
             && self.word_at(&self.stmt, 0).as_deref() == Some("for")
             && self.stmt.iter().any(|token| token.kind == Kind::Ident && self.raw(token) == b"range")
-            && self.brace_closes_before_a_brace()
+            && self.brace_closes_before(b"{")
         {
             return false;
         }
@@ -2644,7 +2714,8 @@ impl<'a> Parser<'a> {
                         && self.stmt[self.stmt.len() - 2].kind == Kind::Ident));
             if raw != b")"
                 && raw != b">"
-                && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS") && raw == b">>")
+                && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS" | "JAVA") && raw == b">>")
+                && !(self.lang.tag == "JAVA" && raw == b">>>")
                 // `where T : IStore? {`: no C# value opens with a brace.
                 && !(self.lang.tag == "CS" && raw == b"?")
                 && !dart_block_op
@@ -2919,10 +2990,10 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// Whether the brace just read closes before another `{` at its own level:
-    /// a composite literal written where a block could also start, whose `}`
-    /// is followed by that block's brace (`range []T{ … } {`).
-    fn brace_closes_before_a_brace(&mut self) -> bool {
+    /// Whether `follower` stands behind the brace that closes the one just read.
+    /// `{` does behind a composite literal written where a block could also
+    /// start (`range []T{ … } {`), `.` behind an anonymous class's body.
+    fn brace_closes_before(&mut self, follower: &[u8]) -> bool {
         let mut depth = 1i32;
         for at in 0..MAX_BRACE_SCAN {
             let token = self.peek_token(at);
@@ -2938,7 +3009,7 @@ impl<'a> Parser<'a> {
                     depth -= 1;
                     if depth == 0 {
                         let next = self.peek_token(at + 1);
-                        return next.kind == Kind::Op && self.raw(&next) == b"{";
+                        return next.kind == Kind::Op && self.raw(&next) == follower;
                     }
                 }
                 _ => {}
@@ -3330,6 +3401,22 @@ impl<'a> Parser<'a> {
         {
             stmt.drain(..2);
         }
+        // `case 1: if (x) {`: the block belongs to the statement behind the label.
+        if self.lang.tag == "JAVA" && matches!(self.word_at(&stmt, 0).as_deref(), Some("case" | "default")) {
+            if let Some(end) = self.case_label_end(&stmt).filter(|&end| end + 1 < stmt.len()) {
+                if self.top().kind == FrameKind::Control {
+                    self.event("[\"e\"]");
+                }
+                stmt.drain(..=end);
+            }
+        }
+        // `if (path != null) try (…) {`: the block is the inner statement's, and
+        // the headers in front of it are read as if they stood alone.
+        while self.lang.tag == "JAVA" && !self.rearmed && matches!(self.word_at(&stmt, 0).as_deref(), Some("if" | "while" | "for")) {
+            let Some(end) = self.matching_close(&stmt, 1).filter(|&end| end + 1 < stmt.len()) else { break };
+            let header: Vec<Token> = stmt.drain(..=end).collect();
+            self.control_condition(&header);
+        }
         let in_expression = !self.brackets.is_empty();
         let rearmed = std::mem::take(&mut self.rearmed);
         let start_col = stmt.first().map_or(0, |token| token.col);
@@ -3448,7 +3535,24 @@ impl<'a> Parser<'a> {
         if !label_only {
             self.import_of(&stmt);
         }
-        if label_only {
+        if let Some(at) = self.java_enum_constant(&stmt) {
+            // `RED(255) { int hue() { … } }`: the members of the constant are
+            // members of the enum.
+            self.java_enum_arguments(&stmt, at);
+            let symbol = self.top().symbol;
+            let class = self.top().class.clone();
+            self.frames.push(Frame { kind: FrameKind::Class, symbol, class, receiver: String::new(), col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
+        } else if self.lang.tag == "JAVA"
+            && self.word_at(&stmt, 0).as_deref() == Some("synchronized")
+            && stmt.get(1).is_some_and(|token| self.is_op(token, b"("))
+        {
+            // `synchronized (lock) {` reads the lock and runs its block.
+            self.expression_event_at("x", &stmt[1..], stmt[0].line);
+            let symbol = self.top().symbol;
+            let class = self.top().class.clone();
+            let receiver = self.top().receiver.clone();
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
+        } else if label_only {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
@@ -3584,6 +3688,31 @@ impl<'a> Parser<'a> {
         at
     }
 
+    /// `try (Reader in = open(path); lock) {`: a declared resource is the
+    /// assignment it reads like, and a bare one states its name.
+    fn java_resources(&mut self, header: &[Token]) {
+        let mut depth = 0i32;
+        let ends = header.split(|token| {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" => depth -= 1,
+                    _ => {}
+                }
+            }
+            depth == 0 && self.is_op(token, b";")
+        });
+        let resources: Vec<&[Token]> = ends.filter(|resource| !resource.is_empty()).collect();
+        for resource in resources {
+            match resource.iter().position(|token| self.is_op(token, b"=")) {
+                Some(equal) if equal > 0 => {
+                    self.assignment(&resource[equal - 1..equal], &resource[equal + 1..], resource[0].line, false);
+                }
+                _ => self.expression_event("x", resource),
+            }
+        }
+    }
+
     fn open_control(&mut self, mut stmt: &[Token], col: u32) {
         let mut peeled = false;
         while matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX" | "CS")
@@ -3664,11 +3793,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The colon of `(Item item : items)`, with or without its parentheses.
+    /// The one of `(int i = a ? b : c; …)` stands behind an assignment.
+    fn java_each_colon(&self, header: &[Token]) -> Option<usize> {
+        let at = header.iter().position(|token| self.is_op(token, b":") || self.is_op(token, b"=") || self.is_op(token, b";"))?;
+        (at > 0 && header[at - 1].kind == Kind::Ident && self.is_op(&header[at], b":")).then_some(at)
+    }
+
     fn binding_index(&self, stmt: &[Token]) -> Option<usize> {
         // Zig loops bind via `|capture|`, never via `in`/`of`/`as`; identifiers
         // like `in.len` or `@as(...)` inside `for (...)` are expressions.
         if self.lang.tag == "ZIG" {
             return None;
+        }
+        // `for (Item item : items)`: a Java loop binds across its colon, and
+        // `in`, `of` and `as` are names (`: List.of(a, b)`).
+        if self.lang.tag == "JAVA" {
+            return (self.word_at(stmt, 0).as_deref() == Some("for")).then(|| self.java_each_colon(&stmt[1..])).flatten().map(|at| at + 1);
         }
         // `if x in y` and `while x in y` test membership; only a loop, a
         // context manager or a handler binds a name across `in`/`of`/`as`.
@@ -3772,6 +3913,12 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "JAVA" && self.word_at(stmt, 0).as_deref() == Some("catch") {
             return;
         }
+        if self.lang.tag == "JAVA" && self.word_at(stmt, 0).as_deref() == Some("try") {
+            if let Some(end) = self.matching_close(stmt, 1) {
+                self.java_resources(&stmt[2..end]);
+            }
+            return;
+        }
         // Python's `match subject:` is a switch and `case pattern:` is a label:
         // neither writes a value the CST records, and the guard read both
         // events as lost the moment the CST (rightly) wrote nothing.
@@ -3858,6 +4005,12 @@ impl<'a> Parser<'a> {
         } else {
             (&stmt[head + 1..at], &stmt[at + 1..])
         };
+        if self.lang.tag == "JAVA" {
+            // The type in front of the name binds nothing.
+            let end = value.len() - usize::from(value.last().is_some_and(|token| self.is_op(token, b")")));
+            self.assignment(&stmt[at - 1..at], &value[..end], stmt[0].line, false);
+            return;
+        }
         let items: Vec<Token>;
         if is_with && self.lang.tag == "PY" {
             items = self.with_targets(stmt, at);
@@ -3961,6 +4114,14 @@ impl<'a> Parser<'a> {
             return KT_CONTROL.contains(&word);
         }
         CONTROL.contains(&word) || (self.lang.tag == "SWIFT" && word == "guard") || (self.lang.tag == "CS" && word == "lock")
+    }
+
+    /// Whether `word` in front of a parameter list and a body defines nothing.
+    fn names_nothing(&self, word: &str) -> bool {
+        if self.lang.tag == "JAVA" {
+            return JAVA_NOT_A_NAME.contains(&word);
+        }
+        NOT_A_NAME.contains(&word)
     }
 
     fn head_word(&self, toks: &[Token]) -> Option<String> {
@@ -4575,6 +4736,34 @@ impl<'a> Parser<'a> {
         stmt.get(at + 1).is_some_and(|next| next.kind == Kind::Ident)
     }
 
+    /// The token that ends the label of a `case` or a `default`.
+    ///
+    /// The colon that opens the arm is the first one at the statement's own
+    /// level: `case g(s[2:], flags):` carries the slice's `:` in `[2:]`, and
+    /// reading that as the label's end filed the tail (`], flags)`) as a tuple
+    /// the CST never writes (cobra: 2 rows). Java's `case X ->` has an arrow.
+    fn case_label_end(&self, stmt: &[Token]) -> Option<usize> {
+        let mut depth = 0i32;
+        stmt.iter().position(|token| {
+            if token.kind != Kind::Op {
+                return false;
+            }
+            match self.raw(token) {
+                b"(" | b"[" | b"{" => {
+                    depth += 1;
+                    false
+                }
+                b")" | b"]" | b"}" => {
+                    depth -= 1;
+                    false
+                }
+                b":" => depth == 0,
+                b"->" => depth == 0 && self.lang.tag == "JAVA",
+                _ => false,
+            }
+        })
+    }
+
     fn brace_statement(&mut self, stmt: &[Token]) {
         let rearmed = std::mem::take(&mut self.rearmed);
         let scoped = self.cs_scoped_headers(stmt);
@@ -4587,29 +4776,7 @@ impl<'a> Parser<'a> {
             if self.top().kind == FrameKind::Control {
                 self.event("[\"e\"]");
             }
-            // The colon that opens the arm is the first one at the statement's
-            // own level: `case g(s[2:], flags):` carries the slice's `:` in
-            // `[2:]`, and reading that as the label's end filed the tail
-            // (`], flags)`) as a tuple the CST never writes (cobra: 2 rows).
-            let mut depth = 0i32;
-            let colon = stmt.iter().position(|token| {
-                if token.kind != Kind::Op {
-                    return false;
-                }
-                match self.raw(token) {
-                    b"(" | b"[" | b"{" => {
-                        depth += 1;
-                        false
-                    }
-                    b")" | b"]" | b"}" => {
-                        depth -= 1;
-                        false
-                    }
-                    b":" => depth == 0,
-                    _ => false,
-                }
-            });
-            if let Some(colon) = colon {
+            if let Some(colon) = self.case_label_end(stmt) {
                 self.brace_statement(&stmt[colon + 1..]);
             }
             return;
@@ -4682,8 +4849,14 @@ impl<'a> Parser<'a> {
             at = 1;
         }
         let rest = &header[at..];
+        if self.lang.tag == "JAVA" {
+            if let Some(colon) = self.java_each_colon(rest) {
+                self.assignment(&rest[colon - 1..colon], &rest[colon + 1..], line, false);
+                return;
+            }
+        }
         let semi = rest.iter().position(|token| self.is_op(token, b";")).unwrap_or(rest.len());
-        let bound = (semi == rest.len())
+        let bound = (semi == rest.len() && self.lang.tag != "JAVA")
             .then(|| rest.iter().position(|token| token.kind == Kind::Ident && matches!(self.raw(token), b"in" | b"of")))
             .flatten();
         match bound {
@@ -6228,7 +6401,7 @@ impl<'a> Parser<'a> {
                 && matches!(
                     self.raw(token),
                     b"=" | b"+=" | b"-=" | b".=" | b"|=" | b"||=" | b"&&=" | b"??=" | b"<-" | b"*=" | b"/=" | b"%="
-                    | b"&=" | b"^=" | b"<<=" | b">>=" | b"&^="
+                    | b"&=" | b"^=" | b"<<=" | b">>=" | b">>>=" | b"&^="
                 )
             {
                 continue;
@@ -6333,7 +6506,7 @@ impl<'a> Parser<'a> {
                     continue
                 }
                 b"=" | b":=" | b"+=" | b"-=" | b".=" | b"|=" | b"||=" | b"&&=" | b"??=" | b"<-" | b"*=" | b"/=" | b"%="
-                | b"&=" | b"^=" | b"<<=" | b">>=" | b"&^="
+                | b"&=" | b"^=" | b"<<=" | b">>=" | b">>>=" | b"&^="
                     if depth == 0
                         && found.is_none()
                         // `var respHeaderTimer <-chan time.Time` declares a
@@ -7332,7 +7505,7 @@ impl<'a> Parser<'a> {
             name_before(open).is_some_and(|at| {
                 self.word_at(toks, at).is_some_and(|name| {
                     !self.is_control(name.as_str())
-                        && !NOT_A_NAME.contains(&name.as_str())
+                        && !self.names_nothing(name.as_str())
                         && !(matches!(self.lang.tag, "C" | "CPP" | "OBJC")
                             && matches!(name.as_str(), "__attribute__" | "__attribute" | "__declspec"))
                         && !(self.lang.tag == "PHP"
@@ -7348,7 +7521,7 @@ impl<'a> Parser<'a> {
             String::new()
         } else {
             let name = self.word_at(toks, name_at)?;
-            if self.is_control(name.as_str()) || NOT_A_NAME.contains(&name.as_str()) {
+            if self.is_control(name.as_str()) || self.names_nothing(name.as_str()) {
                 return None;
             }
             name
@@ -7365,6 +7538,10 @@ impl<'a> Parser<'a> {
             && name_at > 0
             && self.word_at(toks, name_at - 1).as_deref() == Some("new")
         {
+            return None;
+        }
+        // `return new Outer.Visitor() {`: the body of an anonymous Java class.
+        if self.lang.tag == "JAVA" && toks[..name_at].iter().any(|token| token.kind == Kind::Ident && self.raw(token) == b"new") {
             return None;
         }
         // `go func() { … }()` and `defer f.Close()`: the Go statement keyword
@@ -7532,6 +7709,10 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
+        }
+        if let Some(at) = self.java_enum_constant(stmt) {
+            self.java_enum_arguments(stmt, at);
+            return;
         }
         // A Java member declares; it never assigns by expression. An enum
         // constant with arguments (`ALL(Integer.MIN_VALUE),`) and an annotation
@@ -7830,7 +8011,10 @@ impl<'a> Parser<'a> {
         // Elixir has no `return` keyword: `return = {:ok, x}` is an ordinary
         // variable assignment.
         if self.lang.tag != "EX" && matches!(word.as_deref(), Some("return")) {
-            self.expression_event("r", &stmt[1..]);
+            // A comment may part a Java `return` from its value, and the
+            // statement is on the line of the word.
+            let line = if self.lang.tag == "JAVA" { first.line } else { stmt.get(1).map_or(first.line, |token| token.line) };
+            self.expression_event_at("r", &stmt[1..], line);
             return;
         }
         // C# `yield return v;` hands `v` out of the body exactly as `return v;`
@@ -8467,7 +8651,7 @@ impl<'a> Parser<'a> {
     /// MustNew(...)` (Go) is a channel send: it stores nothing in `ch`. R's
     /// `<-` is a plain assignment, so only Go's send is excluded.
     fn stores_no_class(lang: &str, op: &[u8]) -> bool {
-        matches!(op, b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"|=" | b"&=" | b"^=" | b"<<=" | b">>=" | b".=")
+        matches!(op, b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"|=" | b"&=" | b"^=" | b"<<=" | b">>=" | b">>>=" | b".=")
             || (lang == "GO" && op == b"<-")
     }
 
@@ -8758,6 +8942,32 @@ impl<'a> Parser<'a> {
         toks[..end].last().is_some_and(|token| self.is_op(token, b"]"))
     }
 
+    /// `((Node<K, V>) root).next = n` binds a member of `root`: the tokens
+    /// without the types they are cast to.
+    fn java_uncast(&self, toks: &[Token]) -> Vec<Token> {
+        let mut kept: Vec<Token> = Vec::with_capacity(toks.len());
+        let mut at = 0;
+        while at < toks.len() {
+            let opens = self.is_op(&toks[at], b"(")
+                && !kept.last().is_some_and(|last| last.kind == Kind::Ident || self.is_op(last, b")") || self.is_op(last, b"]"));
+            if let Some((inner, close)) = self.group_at(toks, at).filter(|_| opens) {
+                let typed = inner < close
+                    && toks[inner..close].iter().all(|token| {
+                        token.kind == Kind::Ident
+                            || matches!(self.raw(token), b"." | b"," | b"<" | b">" | b">>" | b">>>" | b"[" | b"]" | b"?" | b"&")
+                    });
+                let casts = toks.get(close + 1).is_some_and(|next| next.kind == Kind::Ident || self.is_op(next, b"("));
+                if typed && casts {
+                    at = close + 1;
+                    continue;
+                }
+            }
+            kept.push(toks[at].clone());
+            at += 1;
+        }
+        kept
+    }
+
     fn target_path(&self, toks: &[Token]) -> Option<String> {
         // `swatch.textBlock!.verticalAlignment = v`: TypeScript's non-null
         // assertion is erased at runtime, so the binding is
@@ -8827,6 +9037,9 @@ impl<'a> Parser<'a> {
                 i += 1;
             }
             unasserted = stripped;
+            unasserted.as_slice()
+        } else if self.lang.tag == "JAVA" && toks.first().is_some_and(|token| self.is_op(token, b"(")) {
+            unasserted = self.java_uncast(toks);
             unasserted.as_slice()
         } else {
             toks

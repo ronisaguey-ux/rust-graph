@@ -35,12 +35,14 @@ pub mod batch_f;
 // and every test in this package writes `crate::deep::…`.
 pub use deep_rt::{budget, lexer, pairs, parser, syntax, tree};
 
-// The one Go grammar: the copy `deep-grammars` compiles. Its tests against
-// this package's invariants are in `go_tests`.
-pub use batch_a::go;
+// The one Go and the one Java grammar: the copies `deep-grammars` compiles.
+// Their tests against this package's invariants are in `go_tests` and
+// `java_tests`.
+pub use batch_a::{go, java};
 #[cfg(test)]
 mod go_tests;
-pub mod java;
+#[cfg(test)]
+mod java_tests;
 // The one JavaScript grammar: the same file `deep-grammars` compiles against
 // its runtime shim, so the two paths can never drift apart again. Its own
 // tests are in `javascript_tests`, beside this include.

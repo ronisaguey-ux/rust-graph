@@ -353,7 +353,12 @@ rust_graph_deep::grammar! { JAVA {
     type_pattern: [_local_modifiers] _type _name,
     record_pattern: _type record_pattern_body,
     record_pattern_body: "(" (_pattern %? ",") ")",
-    _pattern: &(_type record_pattern_body) record_pattern | type_pattern,
+    _pattern:
+        &(_type record_pattern_body) record_pattern
+        | &([_local_modifiers] _type _name) type_pattern
+        | unnamed_pattern,
+    /// `case Pair(_, var b)`: a component nobody reads.
+    unnamed_pattern: IDENT,
 
     // ---- expressions ----
 

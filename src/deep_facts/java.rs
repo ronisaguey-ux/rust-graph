@@ -13,7 +13,7 @@ impl<'a> Walker<'a> {
             "block" | "class_body" | "enum_body" | "enum_body_declarations" | "interface_body" | "constructor_body" | "module_body" => {
                 self.java_statements(id)
             }
-            "if_statement" | "for_statement" | "enhanced_for_statement" | "while_statement" | "do_statement"
+            "if_statement" | "for_statement" | "while_statement" | "do_statement"
             | "switch_expression" | "switch_statement" => self.java_header(id),
             "switch_block_statement_group" | "switch_rule" => self.java_case(id),
             // `@RestController public class Controller {`: with an annotation in
@@ -53,78 +53,31 @@ impl<'a> Walker<'a> {
         if !value.is_empty() {
             self.lexer_event(b'x', line, &[], &value, false);
         }
-        // `@NullUnmarked enum QuantilesAlgorithm { SORTING { … } }`: with an
-        // annotation in front of it the one-pass reader does not see the type
-        // declaration at all — `class_head` skips Rust attributes and Scala
-        // annotations but not a Java one — so it opens a plain block and reads
-        // the constant list as statements. Each run of body-less constants
-        // became one `x` (a tuple when a comma splits it) and each constant with
-        // a body became an `x` of its own name. Nothing read them here, so every
-        // annotated enum in the corpus lost its constants (java: 11 rows in
-        // guava's QuantilesAlgorithm/CollectorTester, jackson's
-        // EnumNaming{Ser,Des}erializationTest).
         if self.language.name == "java" && self.kind(id) == "enum_declaration" {
             self.java_enum_constants(id);
         }
     }
 
-    /// The enum constants of an enum whose declaration the one-pass reader did
-    /// not recognise: one `x` per run of body-less constants (the line of the
-    /// first), and one `x` per constant that carries a class body. An
-    /// unannotated enum is left alone: the plain reader opens a class frame for
-    /// it, and a member of a class body binds nothing.
+    /// `RED(hue(0)), BLUE(new Hue(240));`: a constant is made with the values it
+    /// lists, and the calls among them are calls of the file.
     pub(crate) fn java_enum_constants(&mut self, id: u32) {
-        let annotated = self.child_of_kind(id, "modifiers").is_some_and(|modifiers| {
-            self.children(modifiers)
-                .into_iter()
-                .any(|mark| matches!(self.kind(mark), "annotation" | "marker_annotation"))
-        });
-        if !annotated {
-            return;
-        }
         let Some(body) = self.child_of_kind(id, "enum_body") else {
             return;
         };
-        let mut run: Vec<u32> = Vec::new();
-        for child in self.children(body) {
-            match self.kind(child) {
-                "enum_constant" => {
-                    if self.child_of_kind(child, "class_body").is_some() {
-                        self.java_enum_constant_run(&mut run);
-                        // `SORTING { … }` names the constant and nothing else: the
-                        // one-pass reader closed the statement at the brace, and
-                        // the body's members are statements of its own.
-                        let head: Vec<u32> = self
-                            .children(child)
-                            .into_iter()
-                            .take_while(|&node| self.kind(node) != "class_body")
-                            .collect();
-                        let value = self.decl_values(&head);
-                        let line = self.line(child);
-                        if !value.is_empty() && value != "0" {
-                            self.lexer_event(b'x', line, &[], &value, false);
-                        }
-                    } else {
-                        run.push(child);
-                    }
-                }
-                // `;` starts the body proper, and its members are read as
-                // statements of their own.
-                "enum_body_declarations" => self.java_enum_constant_run(&mut run),
-                _ => {}
+        for constant in self.children(body) {
+            if self.kind(constant) != "enum_constant" {
+                continue;
+            }
+            let Some(list) = self.child_of_kind(constant, "arguments") else {
+                continue;
+            };
+            let values: Vec<u32> = self.children(list).into_iter().filter(|&child| !self.is_layout(child)).collect();
+            let value = self.decl_values(&values);
+            if value.contains("[\"c\",") {
+                let line = self.line(constant);
+                self.lexer_event(b'x', line, &[], &value, false);
             }
         }
-        self.java_enum_constant_run(&mut run);
-    }
-
-    fn java_enum_constant_run(&mut self, run: &mut Vec<u32>) {
-        if run.is_empty() {
-            return;
-        }
-        let constants = std::mem::take(run);
-        let value = self.decl_values(&constants);
-        let line = self.line(constants[0]);
-        self.lexer_event(b'x', line, &[], &value, false);
     }
 
     pub(crate) fn java_dotted_declaration(&mut self, id: u32) {
@@ -230,9 +183,17 @@ impl<'a> Walker<'a> {
             // an `x` whose value is the names and calls in it.
             "requires_module_directive" | "exports_module_directive" | "opens_module_directive"
             | "uses_module_directive" | "provides_module_directive" => self.java_dotted_declaration(id),
-            "throw_statement" | "assert_statement" | "break_statement" | "continue_statement" | "yield_statement"
-            | "labeled_statement" | "synchronized_statement" => {
+            "throw_statement" | "assert_statement" | "break_statement" | "continue_statement" | "yield_statement" => {
                 let value = self.decl_value(id);
+                let line = self.line(id);
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
+            // `outer: for (…) …`: the label names the statement behind it.
+            "labeled_statement" => self.java_statements(id),
+            // `synchronized (lock) { … }` reads the lock; its block is walked.
+            "synchronized_statement" => {
+                let lock: Vec<u32> = self.children(id).into_iter().filter(|&child| self.kind(child) == "parenthesized_expression").collect();
+                let value = self.decl_values(&lock);
                 let line = self.line(id);
                 self.lexer_event(b'x', line, &[], &value, false);
             }
@@ -245,10 +206,8 @@ impl<'a> Walker<'a> {
                     let children = self.children(id);
                     let name_node = children
                         .iter()
-                        .copied()
-                        .take_while(|&child| self.kind(child) != "formal_parameters")
-                        .filter(|&child| matches!(self.kind(child), "identifier"))
-                        .last();
+                        .position(|&child| self.kind(child) == "formal_parameters")
+                        .and_then(|at| children[..at].last().copied());
                     let name = name_node.map(|node| self.text_string(node));
                     if let Some(name) = name {
                         let line = self.line(id);
@@ -287,14 +246,6 @@ impl<'a> Walker<'a> {
             "try_statement" => {
                 self.java_statements(id);
             }
-            // `try (JsonParser p = R.createParser(in)) { … }`: the resource is a
-            // declaration the one-pass reader files as one statement over the
-            // header — the type, the name, then the initialiser's value, in
-            // source order — and no arm read it. The initialiser's call and
-            // every call inside it left the record, so each try-with-resources
-            // whose resource builds something was a call the CST did not have
-            // (`new ByteArrayInputStream(…)`, `new BufferedOutputStream(…)`:
-            // 4 rows of the java corpus).
             "resource_specification" => self.java_resource_specification(id),
             _ => {}
         }
@@ -358,7 +309,7 @@ impl<'a> Walker<'a> {
         // ends the declaration at the anonymous class's body and reads the
         // chain after it as a statement of its own.
         let split = match &parts[equal + 1..] {
-            [node] if !later => self.java_anonymous_split(*node),
+            [node] if !later => self.java_statement_split(*node),
             _ => None,
         };
         let value = match &split {
@@ -370,15 +321,31 @@ impl<'a> Walker<'a> {
         let line = self.line(id);
         self.lexer_event(b'a', line, &targets, &value, false);
         if let Some((_, rest)) = split {
-            // The chain after the anonymous class's body is a statement of its
-            // own, written on the line its last call sits on.
-            let symbol = self.frame().symbol;
-            let line = self.facts.symbols[symbol]
-                .calls
-                .last()
-                .map_or(line, |call| call.line);
-            self.lexer_event(b'x', line, &[], &rest, false);
+            self.java_chain_statement(line, &rest);
         }
+    }
+
+    /// The chain after an anonymous class's body is a statement of its own,
+    /// written on the line its last call sits on.
+    fn java_chain_statement(&mut self, line: u32, rest: &str) {
+        let symbol = self.frame().symbol;
+        let line = self.facts.symbols[symbol].calls.last().map_or(line, |call| call.line);
+        self.lexer_event(b'x', line, &[], rest, false);
+    }
+
+    /// [`Self::java_anonymous_split`] of a statement's whole value. `x -> new
+    /// T() { … }.go()` ends at the same brace, so the statement keeps the
+    /// parameters with the creation.
+    fn java_statement_split(&mut self, id: u32) -> Option<(String, String)> {
+        if self.kind(id) != "lambda_expression" {
+            return self.java_anonymous_split(id);
+        }
+        let children = self.children(id);
+        let (&body, head) = children.split_last()?;
+        let (creation, rest) = self.java_statement_split(body)?;
+        let head = self.decl_values(head);
+        let kept = if head.is_empty() { creation } else { format!("[\"m\",[{head},{creation}]]") };
+        Some((kept, rest))
     }
 
     /// `new TypeToken<…>() {}.getType().hashCode()`: after an anonymous class
@@ -507,13 +474,7 @@ impl<'a> Walker<'a> {
     /// them; the count of calls is what the guard compares.
     pub(crate) fn java_anon_method(&mut self, id: u32) -> String {
         let children = self.children(id);
-        let name = children
-            .iter()
-            .copied()
-            .take_while(|&child| self.kind(child) != "formal_parameters")
-            .filter(|&child| self.kind(child) == "identifier")
-            .last()
-            .map(|node| self.text_string(node));
+        let name = self.java_def_name(id, Some("formal_parameters"));
         let mut parts = Vec::new();
         for child in children {
             if self.is_layout(child) {
@@ -530,18 +491,10 @@ impl<'a> Walker<'a> {
                         params.push(value);
                     }
                 }
-                // A method that takes nothing writes a call of no arguments,
-                // which neither record's shape counts (a call with no receiver
-                // and no argument names nothing). Keeping the constant the
-                // parameter list read as keeps the value's length, which the
-                // guard compares when it weighs a lost `0`.
                 let line = self.line(id);
-                match name.clone().filter(|_| !params.is_empty()) {
-                    Some(name) => {
-                        let index = self.push_call(name, line);
-                        parts.push(format!("[\"c\",{index},0,[{}]]", params.join(",")));
-                    }
-                    None => parts.push(if params.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", params.join(",")) }),
+                if let Some(name) = &name {
+                    let index = self.push_call(name.clone(), line);
+                    parts.push(format!("[\"c\",{index},0,[{}]]", params.join(",")));
                 }
                 continue;
             }
@@ -635,34 +588,55 @@ impl<'a> Walker<'a> {
     }
 
     /// The path segment a Java node names where the shared arms stop short:
-    /// `(Outer.Impl) ret` is a cast whose type is a path, and naming only its
-    /// last segment dropped `Outer.` from the target list
-    /// (`((AbstractPoolEntry.MethodHandleEntryImpl) ret).sym = descriptor`, 3
-    /// rows). An intersection cast joins its types, and only the first is the
-    /// leftmost segment the receiver rename applies to.
+    /// `((Outer.Impl) ret).sym` is a member of `ret`, whatever the cast calls
+    /// its type.
     pub(super) fn java_path_segment(&self, id: u32, root: bool) -> Option<String> {
         match self.kind(id) {
-            "cast_type" => {
-                let mut out = String::new();
-                let mut first = true;
-                for child in self.children(id) {
-                    if self.is_layout(child) || matches!(self.kind(child), "(" | ")" | "&") {
-                        continue;
-                    }
-                    out.push_str(&self.decl_path_seg(child, root && first));
-                    first = false;
-                }
-                Some(out)
+            "cast_expression" => {
+                let operand = self.children(id).into_iter().rev().find(|&child| !self.is_layout(child))?;
+                Some(self.decl_path_seg(operand, root))
             }
             _ => None,
         }
+    }
+
+    /// The object of `list.<T>get(x)`, whose type arguments keep it a child of
+    /// the call itself.
+    pub(super) fn java_generic_call_object(&self, call: u32) -> Option<u32> {
+        if self.language.name != "java" || self.kind(call) != "method_invocation" {
+            return None;
+        }
+        let children = self.children(call);
+        let typed = children.iter().position(|&child| self.kind(child) == "type_arguments")?;
+        children[..typed].iter().copied().find(|&child| self.kind(child) != "." && !self.is_layout(child))
+    }
+
+    /// The name of a Java type or member: `record open(…)` and `void with()`
+    /// have a word of the module syntax for one, which is no identifier to the
+    /// grammar.
+    pub(super) fn java_def_name(&self, id: u32, params: Option<&str>) -> Option<String> {
+        let children = self.children(id);
+        let at = match params {
+            Some(params) => children.iter().position(|&child| self.kind(child) == params)?.checked_sub(1)?,
+            None => {
+                1 + children.iter().position(|&child| {
+                    matches!(self.kind(child), "class" | "interface" | "enum" | "record" | "@interface")
+                })?
+            }
+        };
+        let name = *children.get(at)?;
+        let text = self.text_string(name);
+        (self.node(name).first_child == NONE
+            && !text.is_empty()
+            && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'))
+        .then_some(text)
     }
 
     pub(crate) fn java_assign(&mut self, id: u32) -> Vec<String> {
         let children = self.children(id);
         let split = children.iter().position(|&child| {
             self.node(child).first_child == NONE
-                && matches!(self.text_string(child).as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=")
+                && matches!(self.text_string(child).as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">" | ">=")
         });
         let Some(at) = split else {
             let value = self.decl_value(id);
@@ -671,6 +645,8 @@ impl<'a> Walker<'a> {
             return if !value.is_empty() && value != "0" { vec![value] } else { Vec::new() };
         };
         let operator = self.text_string(children[at]);
+        // `x >>= 1`: the grammar reads the operator as `>` and `>=`.
+        let end = at + children[at..].iter().take_while(|&&child| matches!(self.kind(child), ">joined" | ">" | ">=")).count().max(1);
         let targets: Vec<String> = children[..at]
             .iter()
             .filter(|&&child| !self.is_layout(child))
@@ -681,23 +657,23 @@ impl<'a> Walker<'a> {
         // records the binding there. Read only out of declarations, every
         // reassignment in the corpus was a binding the CST did not have (java:
         // 358 files, `var path = UnixPath`).
-        if let Some(class) = children[at + 1..].first().and_then(|&value| self.constructed_class(value)) {
+        if let Some(class) = children[end..].first().and_then(|&value| self.constructed_class(value)) {
             if let Some(target) = targets.first() {
                 self.facts.vars.push((target.clone(), class));
             }
         }
-        let split = match &children[at + 1..] {
-            [node, ..] if children.len() == at + 2 => self.java_anonymous_split(*node),
+        let split = match &children[end..] {
+            [node, ..] if children.len() == end + 1 => self.java_statement_split(*node),
             _ => None,
         };
         let value = match &split {
             Some((creation, _)) => creation.clone(),
-            None => self.decl_values(&children[at + 1..]),
+            None => self.decl_values(&children[end..]),
         };
         let line = self.line(id);
         self.lexer_event(b'a', line, &targets, &value, operator != "=");
         if let Some((_, rest)) = split {
-            self.lexer_event(b'x', line, &[], &rest, false);
+            self.java_chain_statement(line, &rest);
         }
         let mut out = Vec::new();
         for target in &targets {
@@ -748,40 +724,46 @@ impl<'a> Walker<'a> {
         self.lexer_event(b'a', line, &targets, &value, false);
     }
 
-    /// `try (A a = f(); B b = g())`: one part per declaration piece in source
-    /// order — the type, the name, the initialiser's value — exactly as the
-    /// one-pass reader merges the header, and one `x` event on the header's
-    /// line. A bare `try (a)` states the name alone.
+    /// `try (A a = f(); lock)`: a declared resource is the assignment it reads
+    /// like, and a bare one states its value.
     pub(crate) fn java_resource_specification(&mut self, id: u32) {
-        let mut parts = Vec::new();
         for resource in self.children(id) {
             if self.is_layout(resource) {
                 continue;
             }
-            for piece in self.children(resource) {
-                if self.is_layout(piece) {
-                    continue;
+            let children = self.children(resource);
+            let line = self.line(resource);
+            let equal = children.iter().position(|&child| self.kind(child) == "=");
+            let name = equal.and_then(|equal| children[..equal].last()).and_then(|&name| self.leaf_name(name));
+            match (equal, name) {
+                (Some(equal), Some(name)) => {
+                    let value = self.decl_values(&children[equal + 1..]);
+                    self.lexer_event(b'a', line, &[name], &value, false);
                 }
-                let value = self.decl_value(piece);
-                if !value.is_empty() {
-                    parts.push(value);
+                _ => {
+                    let value = self.decl_values(&children);
+                    if !value.is_empty() {
+                        self.lexer_event(b'x', line, &[], &value, false);
+                    }
                 }
             }
         }
-        let value = match parts.len() {
-            0 => return,
-            1 => parts.pop().unwrap_or_default(),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        };
-        let line = self.line(id);
-        self.lexer_event(b'x', line, &[], &value, false);
     }
 
     pub(crate) fn java_return(&mut self, id: u32) {
         let children = self.children(id);
-        let rest: Vec<u32> = children.into_iter().skip(1).collect();
-        let value = self.decl_values(&rest);
+        let rest: Vec<u32> = children.into_iter().skip(1).filter(|&child| !self.is_layout(child)).collect();
         let line = self.line(id);
+        let split = match rest[..] {
+            [node] => self.java_statement_split(node),
+            _ => None,
+        };
+        if let Some((creation, chain)) = split {
+            self.lexer_event(b'r', line, &[], &creation, false);
+            self.java_chain_statement(line, &chain);
+            return;
+        }
+        let value = self.decl_values(&rest);
         self.lexer_event(b'r', line, &[], &value, false);
     }
 
@@ -806,16 +788,6 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn java_header(&mut self, id: u32) {
-        if self.kind(id) == "enhanced_for_statement" {
-            let children = self.children(id);
-            if let Some(colon) = children.iter().position(|&c| self.kind(c) == ":") {
-                if let Some(name) = children[..colon].iter().rev().find_map(|&c| self.leaf_name(c)) {
-                    let rhs = children[colon + 1..].iter().copied().find(|&c| !self.is_layout(c));
-                    let val = rhs.map(|c| self.form(c)).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".to_string());
-                    self.lexer_event(b'a', self.line(id), &[name], &val, false);
-                }
-            }
-        }
         let mut parts = Vec::new();
         for child in self.children(id) {
             if self.is_layout(child) {
@@ -918,10 +890,7 @@ impl<'a> Walker<'a> {
                         let rhs = non_layout[non_layout.len() - 1];
                         let target_node = non_layout[non_layout.len() - 2];
                         if let Some(name) = self.leaf_name(target_node) {
-                            let val = {
-                                let f = self.form(rhs);
-                                if !f.is_empty() { f } else { "0".to_string() }
-                            };
+                            let val = self.decl_values(&[rhs]);
                             self.lexer_event(b'a', fline, &[name], &val, false);
                         }
                     }
@@ -957,7 +926,12 @@ impl<'a> Walker<'a> {
             _ => format!("[\"m\",[{}]]", parts.join(",")),
         };
         if !value.is_empty() {
-            let line = self.line(id);
+            // `do { … } while (c);` has its condition behind the body.
+            let head = match self.kind(id) {
+                "do_statement" => self.child_of_kind(id, "while").unwrap_or(id),
+                _ => id,
+            };
+            let line = self.line(head);
             self.lexer_event(b'x', line, &[], &value, false);
         }
         self.event("[\"b\"]");
@@ -1143,1555 +1117,4 @@ fn remap_event_call_indices(events: &str, remap: &[usize]) -> String {
     }
     out.push_str(&events[last..]);
     out
-}
-
-impl<'a> Walker<'a> {
-    pub(crate) fn augment_java(&mut self) {
-        let src = self.orig_src;
-        let n = src.len();
-        let mut li = 0usize;
-        let mut lno = 1u32;
-        let mut in_block_comment = false;
-        while li < n {
-            let line_start = li;
-            while li < n && src[li] != b'\n' { li += 1; }
-            let raw = &src[line_start..li];
-            let line_starts_in_comment = in_block_comment;
-            let mut code_end = raw.len();
-            let mut k = 0usize;
-            let mut in_str = false;
-            while k < raw.len() {
-                if in_block_comment {
-                    if k + 1 < raw.len() && raw[k] == b'*' && raw[k + 1] == b'/' { in_block_comment = false; k += 2; continue; }
-                    k += 1;
-                    continue;
-                }
-                if raw[k] == b'"' && (k == 0 || raw[k - 1] != b'\\') { in_str = !in_str; k += 1; continue; }
-                if !in_str && k + 1 < raw.len() && raw[k] == b'/' && raw[k + 1] == b'/' { code_end = k; break; }
-                if !in_str && k + 1 < raw.len() && raw[k] == b'/' && raw[k + 1] == b'*' { in_block_comment = true; k += 2; continue; }
-                k += 1;
-            }
-            if !line_starts_in_comment {
-                let code = &raw[..code_end];
-                let trimmed = {
-                    let mut t0 = 0;
-                    while t0 < code.len() && matches!(code[t0], b' ' | b'\t') { t0 += 1; }
-                    &code[t0..]
-                };
-                let owner_idx = self
-                    .facts
-                    .symbols
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter(|(_, sym)| sym.line <= lno && lno <= sym.end_line)
-                    .max_by_key(|(_, sym)| sym.line)
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
-
-                // J1. Java shift-assignment statements (`>>=`, `>>>=`, `<<=`) e.g. `a >>= aTwos;`, `value >>= 8;`.
-                if let Some((op_pos, op_len)) = trimmed.windows(4).position(|w| w == b">>>=").map(|p| (p, 4))
-                    .or_else(|| trimmed.windows(3).position(|w| w == b">>=" || w == b"<<=").map(|p| (p, 3)))
-                {
-                    let lhs = String::from_utf8_lossy(&trimmed[..op_pos]).trim().to_string();
-                    if !lhs.is_empty() && (lhs.as_bytes()[0].is_ascii_alphabetic() || lhs.as_bytes()[0] == b'_')
-                        && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-                    {
-                        let rhs = &trimmed[op_pos + op_len..];
-                        let mut parts: Vec<String> = Vec::new();
-                        let mut rk = 0usize;
-                        while rk < rhs.len() && rhs[rk] != b';' {
-                            if rhs[rk].is_ascii_alphabetic() || rhs[rk] == b'_' {
-                                let r0 = rk;
-                                while rk < rhs.len() && (rhs[rk].is_ascii_alphanumeric() || rhs[rk] == b'_' || rhs[rk] == b'.') { rk += 1; }
-                                let id = String::from_utf8_lossy(&rhs[r0..rk]).trim_matches('.').to_string();
-                                if !id.is_empty() { parts.push(format!("[\"n\",\"{id}\"]")); }
-                                continue;
-                            }
-                            rk += 1;
-                        }
-                        let val = if parts.is_empty() { "0".to_string() } else if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"a\",{lno},[\"{lhs}\"],{val},0]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J2. Java `return <expr>;` statements (including casts `(int) ...` and generic type-witness calls `.<T>method(...)`).
-                if trimmed.starts_with(b"return ") && trimmed.len() > 8 {
-                    let rhs = &trimmed[7..];
-                    let mut first_call: Option<String> = None;
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    while rk < rhs.len() && rhs[rk] != b';' {
-                        if rhs[rk] == b'"' {
-                            rk += 1;
-                            while rk < rhs.len() && rhs[rk] != b'"' { if rhs[rk] == b'\\' && rk + 1 < rhs.len() { rk += 2; continue; } rk += 1; }
-                            if rk < rhs.len() { rk += 1; }
-                            parts.push("0".to_string());
-                            continue;
-                        }
-                        if rhs[rk].is_ascii_alphabetic() || rhs[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < rhs.len() && (rhs[rk].is_ascii_alphanumeric() || rhs[rk] == b'_' || rhs[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&rhs[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "new" | "true" | "false" | "null" | "instanceof") {
-                                if rk < rhs.len() && rhs[rk] == b'(' {
-                                    if first_call.is_none() {
-                                        first_call = Some(full.clone());
-                                    } else {
-                                        let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                            let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                                sym.calls.push(Call { path: full.clone(), line: lno });
-                                                sym.calls.len() - 1
-                                            });
-                                            parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                        }
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if let Some(fc) = first_call {
-                        let recv = fc.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == fc).unwrap_or_else(|| {
-                                sym.calls.push(Call { path: fc.clone(), line: lno });
-                                sym.calls.len() - 1
-                            });
-                            let aexpr = if parts.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                            let ev = format!("[\"r\",{lno},[\"c\",{cidx},{recv},[{aexpr}]]]");
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                            let ev2 = format!("[\"r\",{lno},{aexpr}]");
-                            sym.events.push(',');
-                            sym.events.push_str(&ev2);
-                        }
-                    } else if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"r\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J3. Java reassignment with call args `lhs = call(arg1, arg2, ...);` (e.g. `hour = parseInt(date, offset += 1, offset += 2);`).
-                if !trimmed.starts_with(b"if ") && !trimmed.starts_with(b"while ") && !trimmed.starts_with(b"for ")
-                    && !trimmed.starts_with(b"return ") && trimmed.contains(&b'=') && trimmed.contains(&b'(')
-                {
-                    if let Some(eq_p) = trimmed.iter().position(|&b| b == b'=') {
-                        let prev_ok = eq_p > 0 && !matches!(trimmed[eq_p - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'&' | b'|' | b'^');
-                        let next_ok = eq_p + 1 < trimmed.len() && trimmed[eq_p + 1] != b'=';
-                        if prev_ok && next_ok {
-                            let lhs_raw = String::from_utf8_lossy(&trimmed[..eq_p]).trim().to_string();
-                            let lhs = lhs_raw.split_whitespace().last().unwrap_or("").to_string();
-                            if !lhs.is_empty() && (lhs.as_bytes()[0].is_ascii_alphabetic() || lhs.as_bytes()[0] == b'_')
-                                && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-                            {
-                                let rhs = &trimmed[eq_p + 1..];
-                                let mut first_call: Option<String> = None;
-                                let mut parts: Vec<String> = Vec::new();
-                                let mut rk = 0usize;
-                                while rk < rhs.len() && rhs[rk] != b';' {
-                                    if rhs[rk].is_ascii_alphabetic() || rhs[rk] == b'_' {
-                                        let r0 = rk;
-                                        while rk < rhs.len() && (rhs[rk].is_ascii_alphanumeric() || rhs[rk] == b'_' || rhs[rk] == b'.') { rk += 1; }
-                                        let full = String::from_utf8_lossy(&rhs[r0..rk]).trim_matches('.').to_string();
-                                        if !full.is_empty() && !matches!(full.as_str(), "new" | "true" | "false" | "null") {
-                                            if first_call.is_none() && rk < rhs.len() && rhs[rk] == b'(' {
-                                                first_call = Some(full);
-                                            } else {
-                                                parts.push(format!("[\"n\",\"{full}\"]"));
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                    rk += 1;
-                                }
-                                if let Some(fc) = first_call {
-                                    let recv = fc.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == fc).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: fc.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        let aexpr = if parts.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                                        let ev = format!("[\"a\",{lno},[\"{lhs}\"],[\"c\",{cidx},{recv},[{aexpr}]],0]");
-                                        if !sym.events.is_empty() { sym.events.push(','); }
-                                        sym.events.push_str(&ev);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // J4. Java `import [static] a.b.Item;` & wildcard `import a.b.*;`.
-                if trimmed.starts_with(b"import ") {
-                    let rest = String::from_utf8_lossy(&trimmed[7..]).trim().trim_start_matches("static ").trim().trim_end_matches(';').to_string();
-                    if let Some(mod_p) = rest.strip_suffix(".*") {
-                        let module = mod_p.trim().to_string();
-                        if !module.is_empty() && !self.facts.imports.iter().any(|im| im.module == module && im.name.is_empty()) {
-                            self.facts.imports.push(Import { line: lno, module, name: String::new(), alias: String::new(), kind: IMPORT_MODULE, ..Import::default() });
-                        }
-                    } else if let Some((mod_p, item_p)) = rest.rsplit_once('.') {
-                        if !item_p.is_empty() && !self.facts.imports.iter().any(|im| im.module == mod_p && im.name == item_p) {
-                            self.facts.imports.push(Import { line: lno, module: mod_p.to_string(), name: item_p.to_string(), alias: item_p.to_string(), kind: IMPORT_MODULE, ..Import::default() });
-                        }
-                    }
-                }
-
-                // J12. Java `try (` try-with-resources expressions.
-                if trimmed.starts_with(b"try (") || trimmed.starts_with(b"try(") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J5. Java `class`/`interface`/`enum`/`record` symbol recovery.
-                for &(kw, skind) in &[(b"class " as &[u8], 2u8), (b"interface ", 2u8), (b"enum ", 2u8), (b"record ", 2u8)] {
-                    if let Some(kpos) = trimmed.windows(kw.len()).position(|w| w == kw) {
-                        if kpos == 0 || matches!(trimmed[kpos - 1], b' ' | b'\t') {
-                            let mut p0 = kpos + kw.len();
-                            while p0 < trimmed.len() && matches!(trimmed[p0], b' ' | b'\t') { p0 += 1; }
-                            let mut p1 = p0;
-                            while p1 < trimmed.len() && (trimmed[p1].is_ascii_alphanumeric() || trimmed[p1] == b'_') { p1 += 1; }
-                            if p1 > p0 && trimmed[p0].is_ascii_alphabetic() {
-                                let sname = String::from_utf8_lossy(&trimmed[p0..p1]).to_string();
-                                // The CST's class symbol starts on the first
-                                // annotation line and covers the `class` line, so
-                                // a same-name symbol anywhere over this line is
-                                // already that class: adding it again nested it
-                                // under itself (`UserController.UserController`).
-                                if !self.facts.symbols.iter().any(|sym| sym.name == sname && sym.line <= lno && lno <= sym.end_line.max(sym.line)) {
-                                    let owner = self.facts.symbols.get(owner_idx).map(|s| s.key.clone()).unwrap_or_default();
-                                    let key = if owner.is_empty() { sname.clone() } else { format!("{owner}.{sname}") };
-                                    self.facts.symbols.push(Symbol { key, name: sname, owner, kind: skind, line: lno, end_line: lno, ..Symbol::default() });
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // J6. Java `new Type(...)` variable type recovery (`self.facts.vars`).
-                if trimmed.windows(5).any(|w| w == b" new ") && trimmed.contains(&b'=') {
-                    if let (Some(eq_p), Some(npos)) = (trimmed.iter().position(|&b| b == b'='), trimmed.windows(5).position(|w| w == b" new ")) {
-                        if npos > eq_p {
-                            let lhs_raw = String::from_utf8_lossy(&trimmed[..eq_p]).trim().to_string();
-                            let vname = lhs_raw.split_whitespace().last().unwrap_or("").to_string();
-                            let rest = String::from_utf8_lossy(&trimmed[npos + 5..]);
-                            let tname = rest.split(|c: char| c == '(' || c == '<' || c == '[' || c == ' ').next().unwrap_or("").trim().to_string();
-                            if !vname.is_empty() && !tname.is_empty() && tname.as_bytes()[0].is_ascii_uppercase() {
-                                if !self.facts.vars.iter().any(|(n, t)| n == &vname && t == &tname) {
-                                    self.facts.vars.push((vname, tname));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // J7. Java compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`).
-                if trimmed.windows(2).any(|w| matches!(w, b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"&=" | b"|=" | b"^=")) {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J8. Java `if (` condition calls & identifiers.
-                if trimmed.starts_with(b"if ") || trimmed.starts_with(b"if(") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J9. Java `while (` loop conditions.
-                if trimmed.starts_with(b"while ") || trimmed.starts_with(b"while(") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J10. Java `for (` / enhanced-for loop headers.
-                if trimmed.starts_with(b"for ") || trimmed.starts_with(b"for(") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J11. Java `switch (` scrutinee expressions.
-                if trimmed.starts_with(b"switch ") || trimmed.starts_with(b"switch(") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J12. Java `try (` try-with-resources expressions.
-                if trimmed.starts_with(b"try (") || trimmed.starts_with(b"try(") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J13. Java `throw new ...` exception statements.
-                if trimmed.starts_with(b"throw ") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J14. Java `assert` statements.
-                if trimmed.starts_with(b"assert ") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J15. Java `synchronized (` monitor expressions.
-                if trimmed.starts_with(b"synchronized ") || trimmed.starts_with(b"synchronized(") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J16. Java lambda `->` expressions.
-                if trimmed.windows(2).any(|w| w == b"->") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J17. Java method references `Class::method`.
-                if trimmed.windows(2).any(|w| w == b"::") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J18. Java continuation method chains `.method(...)`.
-                if trimmed.starts_with(b".") && trimmed.contains(&b'(') {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J19. Java ternary `? :` expressions.
-                if trimmed.contains(&b'?') && trimmed.contains(&b':') && !trimmed.starts_with(b"case ") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J20. Java `super(...)` / `this(...)` constructor delegation.
-                if trimmed.starts_with(b"super(") || trimmed.starts_with(b"this(") || trimmed.starts_with(b"super.") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J21. Java `case` switch labels & switch-expression arms.
-                if trimmed.starts_with(b"case ") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J22. Java `instanceof` pattern-matching expressions.
-                if trimmed.windows(12).any(|w| w == b" instanceof ") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J23. Java `yield` switch-expression statements.
-                if trimmed.starts_with(b"yield ") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J24. Java `new Type[]` / anonymous class `new Type() {` expressions.
-                if trimmed.windows(5).any(|w| w == b" new ") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-                // J25. Java `catch (` multi-catch exception handlers.
-                if trimmed.starts_with(b"catch ") || trimmed.starts_with(b"} catch") {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut rk = 0usize;
-                    let mut instr = false;
-                    while rk < trimmed.len() && trimmed[rk] != b';' {
-                        if trimmed[rk] == b'"' && (rk == 0 || trimmed[rk - 1] != b'\\') { instr = !instr; rk += 1; continue; }
-                        if instr { rk += 1; continue; }
-                        if trimmed[rk].is_ascii_alphabetic() || trimmed[rk] == b'_' {
-                            let r0 = rk;
-                            while rk < trimmed.len() && (trimmed[rk].is_ascii_alphanumeric() || trimmed[rk] == b'_' || trimmed[rk] == b'.') { rk += 1; }
-                            let full = String::from_utf8_lossy(&trimmed[r0..rk]).trim_matches('.').to_string();
-                            if !full.is_empty() && !matches!(full.as_str(), "if" | "else" | "while" | "for" | "switch" | "case" | "try" | "catch" | "new" | "throw" | "return" | "true" | "false" | "null" | "synchronized" | "assert" | "instanceof") {
-                                if rk < trimmed.len() && trimmed[rk] == b'(' {
-                                    let recv = full.rsplit_once('.').map(|(r, _)| format!("[\"n\",\"{r}\"]")).unwrap_or_else(|| "0".to_string());
-                                    if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                                        let cidx = sym.calls.iter().position(|c| c.line == lno && c.path == full).unwrap_or_else(|| {
-                                            sym.calls.push(Call { path: full.clone(), line: lno });
-                                            sym.calls.len() - 1
-                                        });
-                                        parts.push(format!("[\"c\",{cidx},{recv},[0]]"));
-                                    }
-                                }
-                                parts.push(format!("[\"n\",\"{full}\"]"));
-                            }
-                            continue;
-                        }
-                        rk += 1;
-                    }
-                    if !parts.is_empty() {
-                        let val = if parts.len() == 1 { parts.remove(0) } else { format!("[\"m\",[{}]]", parts.join(",")) };
-                        let ev = format!("[\"x\",{lno},{val}]");
-                        if let Some(sym) = self.facts.symbols.get_mut(owner_idx) {
-                            if !sym.events.is_empty() { sym.events.push(','); }
-                            sym.events.push_str(&ev);
-                        }
-                    }
-                }
-
-            // JAVA_NEXT_RULE
-            }
-            if li < n && src[li] == b'\n' { li += 1; lno += 1; }
-        }
-    }
-
-    pub(crate) fn augment_java_r40(&mut self) {
-        let src_str = std::str::from_utf8(self.src).unwrap_or("");
-        let lines_v: Vec<&str> = src_str.lines().collect();
-        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
-            syms.iter()
-                .enumerate()
-                .skip(1)
-                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
-                .max_by_key(|(_, s)| s.line)
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        };
-        let append_ev = |events: &mut String, ev: &str| {
-            if !events.is_empty() {
-                events.push(',');
-            }
-            events.push_str(ev);
-        };
-        let strip_java_comment = |s: &str| -> String {
-            let b = s.as_bytes();
-            let mut in_sq = false;
-            let mut in_dq = false;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
-                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
-                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
-                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
-                    return s[..i].to_string();
-                }
-                i += 1;
-            }
-            s.to_string()
-        };
-        let extract_java_idents = |s: &str| -> Vec<String> {
-            let b = s.as_bytes();
-            let mut out: Vec<String> = Vec::new();
-            let mut in_sq = false;
-            let mut in_dq = false;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
-                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
-                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
-                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
-                    let st = i;
-                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
-                    let tok = &s[st..i];
-                    if !tok.is_empty() { out.push(tok.to_string()); }
-                    continue;
-                }
-                i += 1;
-            }
-            out
-        };
-        let has_call = |syms: &[Symbol], owner: usize, name: &str, lno: u32| -> bool {
-            syms[owner].calls.iter().any(|c| {
-                let leaf = c.path.rsplit(|ch| ch == '.' || ch == ':').next().unwrap_or(&c.path);
-                leaf == name && c.line.abs_diff(lno) <= 1
-            })
-        };
-        let add_call = |syms: &mut [Symbol], owner: usize, name: &str, lno: u32| {
-            if !name.is_empty() && !has_call(syms, owner, name, lno) {
-                syms[owner].calls.push(Call { path: name.to_string(), line: lno });
-            }
-        };
-        let emit_ev = |syms: &mut [Symbol], owner: usize, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
-            if idents.is_empty() { return; }
-            let mut parts: Vec<String> = Vec::new();
-            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for id in idents {
-                if seen.insert(id.as_str()) {
-                    parts.push(format!("[\"n\",\"{id}\"]"));
-                }
-            }
-            let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
-            let ev = format!("{{\"k\":\"{kind}\",\"l\":{lno},\"t\":[{}],\"v\":[\"m\",[{}]]}}", t_json.join(","), parts.join(","));
-            append_ev(&mut syms[owner].events, &ev);
-        };
-        let _ = (&extract_java_idents, &emit_ev, &add_call, &strip_java_comment, &find_owner, &lines_v);
-
-        // A1: switch case LABEL: followed by if (cond)
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("case ") && tr.ends_with(':') {
-                let next_tr = lines_v.get(idx + 1).map(|l| strip_java_comment(l)).unwrap_or_default();
-                let next_tr = next_tr.trim();
-                if next_tr.starts_with("if ") || next_tr.starts_with("if(") {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    let mut ids = extract_java_idents(&tr[5..tr.len() - 1]);
-                    ids.extend(extract_java_idents(next_tr));
-                    emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-                }
-            }
-        }
-
-        // A2: stacked fall-through switch case labels
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("case ") && tr.ends_with(':') {
-                let next_tr = lines_v.get(idx + 1).map(|l| strip_java_comment(l)).unwrap_or_default();
-                if next_tr.trim().starts_with("case ") && next_tr.trim().ends_with(':') {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    let mut ids: Vec<String> = Vec::new();
-                    for k in idx..lines_v.len().min(idx + 8) {
-                        let ck = strip_java_comment(lines_v[k]);
-                        let ctk = ck.trim();
-                        if ctk.starts_with("case ") && ctk.ends_with(':') {
-                            ids.extend(extract_java_idents(ctk));
-                        } else {
-                            break;
-                        }
-                    }
-                    emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-                }
-            }
-        }
-
-        // A3: switch expression arrow arms
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("case ") && tr.contains("->") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A4: record declarations
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.contains("record ") && tr.contains('(') {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A5: sealed / permits
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.contains("sealed class ") || tr.contains("sealed interface ") || tr.contains(" permits ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A6: instanceof pattern matching
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            if clean.contains(" instanceof ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(&clean);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A7: method references Type::method
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            if let Some(pos) = clean.find("::") {
-                let rhs = &clean[pos + 2..];
-                let m: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                if !m.is_empty() {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, &m, lno);
-                }
-            }
-        }
-
-        // A8: try-with-resources
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("try (") || tr.starts_with("try(") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A9: multi-catch blocks
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            if clean.contains("catch (") && clean.contains(" | ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(&clean);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A10: synchronized blocks
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("synchronized (") || tr.starts_with("synchronized(") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A11: assert statements
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("assert ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A12: yield statements
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("yield ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A13: import static
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("import static ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A15: lambda expressions
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            if clean.contains(" -> ") && !clean.trim().starts_with("case ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(&clean);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A16: enhanced for-each loops
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("for (") && tr.contains(" : ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A17: super(...) / this(...) constructor calls
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("super(") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                add_call(&mut self.facts.symbols, owner, "super", lno);
-            } else if tr.starts_with("this(") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                add_call(&mut self.facts.symbols, owner, "this", lno);
-            }
-        }
-
-        // A18: throw statements
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("throw ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A19: var local type inference
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("var ") || tr.starts_with("final var ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A20: enum declarations
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.contains("enum ") && tr.contains('{') {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A21: static initializer blocks
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            if clean.trim() == "static {" {
-                let owner = find_owner(&self.facts.symbols, lno);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &["static".to_string()]);
-            }
-        }
-
-        // A22: default: switch clauses
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            if clean.trim() == "default:" {
-                let owner = find_owner(&self.facts.symbols, lno);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &["default".to_string()]);
-            }
-        }
-
-        // A23: Stream pipeline calls
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            for m in ["stream", "flatMap", "collect", "forEach"] {
-                if clean.contains(&format!(".{m}(")) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, m, lno);
-                }
-            }
-        }
-
-        // A24: Objects / Optional utility calls
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            for m in ["requireNonNull", "ofNullable", "orElseThrow"] {
-                if clean.contains(&format!("{m}(")) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, m, lno);
-                }
-            }
-        }
-
-        // A25: JPMS module directives
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("requires ") || tr.starts_with("exports ") || tr.starts_with("opens ") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_java_idents(tr);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-    }
-
-    pub(crate) fn augment_java_r46(&mut self) {
-        let src_str = std::str::from_utf8(self.src).unwrap_or("");
-        let lines_v: Vec<&str> = src_str.lines().collect();
-        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
-            syms.iter()
-                .enumerate()
-                .skip(1)
-                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
-                .max_by_key(|(_, s)| s.line)
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        };
-        let strip_java_comment = |s: &str| -> String {
-            let b = s.as_bytes();
-            let mut in_sq = false;
-            let mut in_dq = false;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
-                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
-                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
-                if !in_sq && !in_dq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
-                    return s[..i].to_string();
-                }
-                i += 1;
-            }
-            s.to_string()
-        };
-        let extract_java_idents = |s: &str| -> Vec<String> {
-            let b = s.as_bytes();
-            let mut out: Vec<String> = Vec::new();
-            let mut in_sq = false;
-            let mut in_dq = false;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && (in_sq || in_dq) { i += 2; continue; }
-                if b[i] == b'\'' && !in_dq { in_sq = !in_sq; i += 1; continue; }
-                if b[i] == b'"' && !in_sq { in_dq = !in_dq; i += 1; continue; }
-                if !in_sq && !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
-                    let st = i;
-                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
-                    let tok = &s[st..i];
-                    if !tok.is_empty() { out.push(tok.to_string()); }
-                    continue;
-                }
-                i += 1;
-            }
-            out
-        };
-        let patch_or_emit_ev = |events: &mut String, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
-            if idents.is_empty() { return; }
-            let mut parts: Vec<String> = Vec::new();
-            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for id in idents {
-                if seen.insert(id.as_str()) {
-                    parts.push(format!("[\"n\",\"{id}\"]"));
-                }
-            }
-            let val_s = if parts.len() == 1 {
-                parts[0].clone()
-            } else {
-                format!("[\"m\",[{}]]", parts.join(","))
-            };
-            let prefix = format!("[\"{kind}\",{lno},");
-            if let Some(st) = events.find(&prefix) {
-                let bytes = events.as_bytes();
-                let mut depth = 0i32;
-                let mut in_s = false;
-                let mut end = st;
-                while end < bytes.len() {
-                    if bytes[end] == b'\\' && in_s { end += 2; continue; }
-                    if bytes[end] == b'"' { in_s = !in_s; end += 1; continue; }
-                    if !in_s {
-                        if bytes[end] == b'[' { depth += 1; }
-                        else if bytes[end] == b']' {
-                            depth -= 1;
-                            if depth == 0 { end += 1; break; }
-                        }
-                    }
-                    end += 1;
-                }
-                if kind == "x" || kind == "r" {
-                    let vstart = st + prefix.len();
-                    let vend = end - 1;
-                    if vstart < vend {
-                        let old_v = &events[vstart..vend];
-                        let merged = if old_v == "0" { val_s.clone() } else { format!("[\"m\",[{old_v},{}]]", parts.join(",")) };
-                        let repl = format!("[\"{kind}\",{lno},{merged}]");
-                        events.replace_range(st..end, &repl);
-                        return;
-                    }
-                }
-            }
-            let ev = if kind == "a" {
-                let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
-                format!("[\"a\",{lno},[{}],{val_s},0]", t_json.join(","))
-            } else {
-                format!("[\"{kind}\",{lno},{val_s}]")
-            };
-            if !events.is_empty() { events.push(','); }
-            events.push_str(&ev);
-        };
-        let _ = (&extract_java_idents, &patch_or_emit_ev, &strip_java_comment, &find_owner, &lines_v);
-
-        // A1: switch case LABEL: followed by if (cond) or stacked case labels
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_java_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("case ") && tr.ends_with(':') {
-                let next_c = lines_v.get(idx + 1).map(|l| strip_java_comment(l)).unwrap_or_default();
-                let next_tr = next_c.trim();
-                let owner = find_owner(&self.facts.symbols, lno);
-                if next_tr.starts_with("if ") || next_tr.starts_with("if(") {
-                    let mut ids = extract_java_idents(&tr[5..tr.len() - 1]);
-                    ids.extend(extract_java_idents(next_tr));
-                    patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
-                } else if next_tr.starts_with("case ") && next_tr.ends_with(':') {
-                    let mut ids: Vec<String> = Vec::new();
-                    for k in idx..lines_v.len().min(idx + 8) {
-                        let ck = strip_java_comment(lines_v[k]);
-                        let ctk = ck.trim();
-                        if ctk.starts_with("case ") && ctk.ends_with(':') {
-                            ids.extend(extract_java_idents(ctk));
-                        } else {
-                            break;
-                        }
-                    }
-                    patch_or_emit_ev(&mut self.facts.symbols[owner].events, "x", lno, &[], &ids);
-                }
-            }
-        }
-    }
 }

@@ -3186,14 +3186,16 @@ fn uncovered(
     // in one loop let an event with the right marker and a covering value on a
     // later line be consumed by an earlier want, and the statement that owned
     // that line was then reported as lost while it sat in the record all along.
-    let mut wants: Vec<(u8, Shape)> = wanted;
-    let mut leftover: Vec<(u8, Shape)> = Vec::new();
-    let mut twice: Vec<(u8, Shape)> = Vec::new();
+    let wants: Vec<(u8, Shape)> = wanted;
+    let mut leftover: Vec<usize> = Vec::new();
+    let mut twice: Vec<usize> = Vec::new();
     // The pool is indexed by marker and line once instead of rescanned per
     // statement. A module symbol carries every symbol's events, so the scan was
     // O(events²) and the guard was 68% of build time on the JS corpus; the
     // index makes each lookup the rows on one line.
     let mut used = vec![false; found.len()];
+    // The want each claimed row was given to.
+    let mut owner: Vec<usize> = vec![usize::MAX; found.len()];
     let mut by_line: std::collections::HashMap<(u8, u32), Vec<usize>> = std::collections::HashMap::new();
     for (at, row) in found.iter().enumerate() {
         by_line.entry((row.0, row.1.line)).or_default().push(at);
@@ -3220,7 +3222,7 @@ fn uncovered(
         }
         best
     }
-    for want in wants.drain(..) {
+    for (index, want) in wants.iter().enumerate() {
         // Two events on one line is normal (`if (x) y();` is a condition and a
         // call), and a row that covers a want is not always its partner: the
         // condition's value is a name the call's value also contains, so taking
@@ -3256,16 +3258,18 @@ fn uncovered(
         match paired_at {
             Some(at) => {
                 used[at] = true;
+                owner[at] = index;
             }
-            None => twice.push(want),
+            None => twice.push(index),
         }
     }
-    for want in twice {
+    for index in twice {
         #[cfg(feature = "strict-pair")]
         {
-            leftover.push(want);
+            leftover.push(index);
             continue;
         }
+        let want = &wants[index];
         // A statement the lexer read as a bare expression is the CST's
         // assignment on the same line (`for (var name in all)` against the
         // CST's `a … name = all`), so that row is the right partner and is
@@ -3288,8 +3292,31 @@ fn uncovered(
             .flatten()
             .or_else(|| pick(found.as_slice(), &used, near.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok()));
         match exact {
-            Some(at) => used[at] = true,
-            None => leftover.push(want),
+            Some(at) => {
+                used[at] = true;
+                owner[at] = index;
+            }
+            None => leftover.push(index),
+        }
+    }
+    // `if (a != 0) list.add(a);` on five lines in a row: a statement may have
+    // taken the row of its neighbour while its own is free, and the neighbour
+    // fits no other. Hand rows on until each statement has one of its own.
+    if !cfg!(feature = "strict-pair") {
+        let accepted_rows = |want: &(u8, Shape)| -> Vec<usize> {
+            let binds = want.0 == b'x' && want.1.targets.is_empty();
+            let mut out: Vec<usize> = Vec::new();
+            for line in lines_near(want.1.line) {
+                let same = by_line.get(&(want.0, line)).map(|rows| rows.as_slice()).unwrap_or(&[]);
+                out.extend(same.iter().copied().filter(|&at| covers(&found[at].1, &want.1, lines, &lexer.tag).is_ok()));
+                let bound = by_line.get(&(b'a', line)).filter(|_| binds).map(|rows| rows.as_slice()).unwrap_or(&[]);
+                out.extend(bound.iter().copied().filter(|&at| a_row_covers(&found[at].1, &want.1, lines, &lexer.tag)));
+            }
+            out
+        };
+        leftover.retain(|&index| !hand_on(index, &mut owner, |want| accepted_rows(&wants[want])));
+        for (at, &index) in owner.iter().enumerate() {
+            used[at] = index != usize::MAX;
         }
     }
     // The pool the later checks see is the rows nothing claimed.
@@ -3304,7 +3331,7 @@ fn uncovered(
     // rest, which is the only way a per-event metric can move while the
     // file-level count stands still.
     let mut losses: Vec<String> = Vec::new();
-    for want in leftover {
+    for want in leftover.into_iter().map(|index| &wants[index]) {
         // A target list that names an imported type instead of a binder is the
         // lexer reading `x: Dict[...] = ...` as an assignment to `Dict`. Its
         // statement is still in the CST's record, with the real name and the
@@ -3383,6 +3410,41 @@ fn uncovered(
     losses
 }
 
+
+/// Gives the statement `free` one of the rows `accepts` names for it, moving
+/// the statements that hold those rows to others they accept. `owner` holds the
+/// statement of each row, `usize::MAX` for none, and is left as it was when no
+/// chain of moves ends at a free row.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn hand_on(free: usize, owner: &mut [usize], accepts: impl Fn(usize) -> Vec<usize>) -> bool {
+    // By row, the statement that would take it; by statement, the row it holds.
+    let mut taker: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut held: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut queue = std::collections::VecDeque::from([free]);
+    while let Some(want) = queue.pop_front() {
+        for row in accepts(want) {
+            if taker.contains_key(&row) {
+                continue;
+            }
+            taker.insert(row, want);
+            if owner[row] != usize::MAX {
+                held.insert(owner[row], row);
+                queue.push_back(owner[row]);
+                continue;
+            }
+            let mut row = row;
+            loop {
+                let want = taker[&row];
+                owner[row] = want;
+                match held.get(&want) {
+                    Some(&before) if want != free => row = before,
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
+}
 
 /// The source split into lines once. Every line-shaped check used to call
 /// `src.lines().nth(n)`, which scans the file from the start for each event —

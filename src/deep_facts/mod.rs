@@ -933,10 +933,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
     }
-    if lang == Lang::Java {
-        walker.augment_java_r40();
-        if lang == Lang::Java { walker.augment_java_r46(); }
-    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
             walker.augment_solidity_r52();
@@ -1049,7 +1045,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_objc_r42();
     }
     if lang == Lang::Java {
-        walker.augment_java();
         // Every Java reader above can emit an import; the last one has run, so
         // this is the only place the prefixes can be dropped once and for all.
         walker.prune_java_import_prefixes();
@@ -7251,32 +7246,18 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        // Java's contextual keywords (`open`, `module`, `record`, `to`, `with`)
+        // are legal names, but the grammar gives the word its own token rather
+        // than an identifier, so the name is found by where it stands. That is
+        // also why `public TestCompiler with(…)` was named after its return type.
+        if self.kinds.family == Family::Java {
+            if let Some(name) = self.java_def_name(id, def.params) {
+                return Some(name);
+            }
+        }
         if def.name_last {
             // Java writes the return type before the name: `Item find(int id)`.
             let children = self.children(id);
-            // Java's contextual keywords (`open`, `module`, `record`, `sealed`,
-            // `permits`, `to`, `exports`, `with`) are legal method names, but the
-            // grammar gives the word its own anonymous token rather than an
-            // identifier, so no identifier child exists for them. The name is
-            // then the leaf right before the parameter list — and it is the name
-            // even when the return type is an identifier, which is why
-            // `public TestCompiler with(…)` was named after its return type
-            // (`TestCompiler`) and the method itself left the record.
-            if self.kinds.family == Family::Java {
-                if let Some(params) = def.params {
-                    if let Some(at) = children.iter().position(|&child| self.kind(child) == params) {
-                        if let Some(&name) = at.checked_sub(1).and_then(|at| children.get(at)) {
-                            let text = self.text_string(name);
-                            if self.node(name).first_child == NONE
-                                && !text.is_empty()
-                                && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                            {
-                                return Some(text);
-                            }
-                        }
-                    }
-                }
-            }
             if let Some(node) = children.iter().copied().filter(|&child| def.name.contains(&self.kind(child))).next_back() {
                 return Some(self.text_string(node));
             }
