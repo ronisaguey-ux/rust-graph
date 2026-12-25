@@ -9,8 +9,8 @@
 //! neither reader has to and both cut a file at the same places.
 
 use super::crystal_scan::{
-    at, blanks_end, character_end, control, heredoc, infix, is_blank, line_end, mark_end, next_code, next_word, number_end,
-    operator_name, part_end, percent, starts_word, tag_end, text_stop, word_end, Level, Quotes, Stop,
+    arm_opens_block, at, blanks_end, character_end, control, heredoc, infix, is_blank, line_end, mark_end, next_code, next_word,
+    number_end, operator_name, part_end, percent, starts_word, tag_end, text_stop, word_end, Level, Quotes, Stop,
 };
 
 /// What a token is. Ruby is cut into the same classes by `ruby_tokens`.
@@ -730,14 +730,18 @@ impl Cutter {
         let value = !operand && !begins;
         let bracket = match word {
             b"if" | b"unless" | b"for" | b"begin" => {
-                let bracket = if value {
-                    Bracket::Choice
+                let (bracket, tag) = if value {
+                    if arm_opens_block(src, end) {
+                        (Bracket::Inner, Bracket::Tag)
+                    } else {
+                        (Bracket::Choice, Bracket::Choice)
+                    }
                 } else if operand && (self.unbracketed() || goes_on(src, end)) {
-                    Bracket::Inner
+                    (Bracket::Inner, Bracket::Inner)
                 } else {
-                    Bracket::Tag
+                    (Bracket::Tag, Bracket::Tag)
                 };
-                self.tags.push(Tag { bracket, frames: self.frames.len() });
+                self.tags.push(Tag { bracket: tag, frames: self.frames.len() });
                 bracket
             }
             b"else" | b"elsif" => match self.tags.last() {
@@ -1070,5 +1074,13 @@ mod tests {
         assert_eq!(count("x = {% if a %} 1 {% else %} 2 {% end %}\ny", Open(Bracket::Chosen)), 1);
         // One `end` closes the block both arms open.
         assert_eq!(count("{% if a %}\nif b\n{% else %}\nif c\n{% end %}\nd\nend\ne", Keyword), 2);
+        // A value-position macro arm opening an unclosed block uses Inner/Tag so its
+        // `{% end %}` does not prematurely terminate the block before the real `end`.
+        let split = "x =\n  {% if a %}\n    {% for r in rs %}\n      f(r) do\n    {% end %}\n  {% else %}\n    begin\n  {% end %}\n    y\n  {% if a %}\n    {% for r in rs %}\n      end\n    {% end %}\n  {% else %}\n    end\n  {% end %}\n";
+        assert_eq!(count(split, Open(Bracket::Chosen)), 0);
+        let kws: Vec<&str> = cut(split).into_iter().filter(|t| t.0 == Keyword).map(|t| t.1).collect();
+        assert_eq!(kws, ["in", "do", "in", "end"]);
+        // Modifier `if` in a value-position macro arm does not open a block.
+        assert_eq!(count("x = {% if a %} f if c {% else %} g {% end %}\n", Open(Bracket::Chosen)), 1);
     }
 }

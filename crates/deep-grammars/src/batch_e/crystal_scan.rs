@@ -313,3 +313,140 @@ pub fn tag_end(src: &[u8], start: usize) -> usize {
     }
     src.len()
 }
+
+fn tag_close(src: &[u8], mut pos: usize, limit: usize) -> usize {
+    while pos < limit {
+        match src[pos] {
+            b'"' => {
+                pos += 1;
+                while pos < limit && src[pos] != b'"' {
+                    pos += if src[pos] == b'\\' { 2 } else { 1 };
+                }
+                pos = (pos + 1).min(limit);
+            }
+            b'%' if at(src, pos + 1) == b'}' => return (pos + 2).min(limit),
+            _ => pos += 1,
+        }
+    }
+    limit
+}
+
+/// True when the first arm of a macro tag at `start` (right after `{%`) opens
+/// a block (`do`, `begin`, `if`, ...) that is still open at its matching
+/// `{% else %}`, `{% elsif %}` or `{% end %}`.
+pub fn arm_opens_block(src: &[u8], start: usize) -> bool {
+    let limit = (start + 4096).min(src.len());
+    let mut pos = tag_close(src, start, limit);
+    let (mut tag_depth, mut blocks) = (0u32, 0i32);
+    let (mut operand, mut after_dot, mut after_abstract) = (false, false, false);
+    while pos < limit {
+        match src[pos] {
+            b if is_blank(b) => pos += 1,
+            b'\n' | b';' => {
+                (operand, after_dot, after_abstract) = (false, false, false);
+                pos += 1;
+            }
+            b'#' => pos = line_end(src, pos),
+            b'"' | b'`' => {
+                let quote = src[pos];
+                pos += 1;
+                while pos < limit && src[pos] != quote {
+                    pos += if src[pos] == b'\\' { 2 } else { 1 };
+                }
+                pos = (pos + 1).min(limit);
+                (operand, after_dot, after_abstract) = (true, false, false);
+            }
+            b'\'' => {
+                pos = character_end(src, pos).unwrap_or(pos + 1);
+                (operand, after_dot, after_abstract) = (true, false, false);
+            }
+            b'%' if !operand => {
+                if let Some((mut quotes, from)) = percent(src, pos) {
+                    pos = match text_stop(&src[..limit], from, &mut quotes, false) {
+                        Stop::Close(_, end) | Stop::Code(end) => end,
+                        Stop::End => limit,
+                    };
+                    (operand, after_dot, after_abstract) = (true, false, false);
+                } else {
+                    (operand, after_dot, after_abstract) = (false, false, false);
+                    pos += 1;
+                }
+            }
+            b'{' if at(src, pos + 1) == b'{' => {
+                pos = src[pos + 2..limit].windows(2).position(|p| p == b"}}").map_or(limit, |i| pos + 4 + i);
+                (operand, after_dot, after_abstract) = (true, false, false);
+            }
+            b'{' if at(src, pos + 1) == b'%' => {
+                match control(src, pos + 2).map(|(w, _)| w) {
+                    Some(b"if" | b"unless" | b"for" | b"begin") => tag_depth += 1,
+                    Some(b"else" | b"elsif") if tag_depth == 0 => return blocks > 0,
+                    Some(b"end") if tag_depth == 0 => return blocks > 0,
+                    Some(b"end") => tag_depth -= 1,
+                    _ => {}
+                }
+                pos = tag_close(src, pos + 2, limit);
+            }
+            b'.' => {
+                after_dot = at(src, pos + 1) != b'.';
+                (operand, after_abstract) = (false, false);
+                pos += 1;
+            }
+            b':' if at(src, pos + 1) == b':' => {
+                (operand, after_dot, after_abstract) = (false, true, false);
+                pos += 2;
+            }
+            b':' if !operand && starts_word(src, pos + 1) => {
+                pos = mark_end(src, part_end(src, pos + 1));
+                (operand, after_dot, after_abstract) = (true, false, false);
+            }
+            b'0'..=b'9' => {
+                pos = number_end(src, pos);
+                (operand, after_dot, after_abstract) = (true, false, false);
+            }
+            b')' | b']' | b'}' => {
+                (operand, after_dot, after_abstract) = (true, false, false);
+                pos += 1;
+            }
+            _ if starts_word(src, pos) => {
+                let end = word_end(src, pos);
+                let w = &src[pos..end];
+                let is_label = at(src, end) == b':' && at(src, end + 1) != b':';
+                if is_label {
+                    (operand, after_dot, after_abstract) = (false, false, false);
+                } else if after_dot {
+                    (operand, after_dot, after_abstract) = (true, false, false);
+                } else {
+                    match w {
+                        b"end" => {
+                            blocks -= 1;
+                            (operand, after_abstract) = (true, false);
+                        }
+                        b"do" | b"begin" | b"case" | b"class" | b"struct" | b"module" | b"macro" => {
+                            blocks += 1;
+                            (operand, after_abstract) = (false, false);
+                        }
+                        b"def" if !after_abstract => {
+                            blocks += 1;
+                            (operand, after_abstract) = (false, false);
+                        }
+                        b"if" | b"unless" | b"while" | b"until" if !operand => {
+                            blocks += 1;
+                            (operand, after_abstract) = (false, false);
+                        }
+                        b"abstract" => (operand, after_abstract) = (false, true),
+                        b"else" | b"elsif" | b"when" | b"then" | b"rescue" | b"ensure" | b"return" | b"break" | b"next" => {
+                            (operand, after_abstract) = (false, false);
+                        }
+                        _ => (operand, after_abstract) = (true, false),
+                    }
+                }
+                pos = end;
+            }
+            _ => {
+                (operand, after_dot, after_abstract) = (false, false, false);
+                pos += 1;
+            }
+        }
+    }
+    false
+}
