@@ -340,3 +340,317 @@ impl Default for Cutter {
     }
 }
 
+impl Cutter {
+    /// The token at `start`, which is where the last one ended.
+    pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        if let Some(bracket) = self.owed.pop() {
+            (self.last, self.operand) = (Class::Close(bracket), false);
+            return (self.last, start);
+        }
+        let (class, end) = self.cut(src, start);
+        if !matches!(class, Class::Blank | Class::Comment) {
+            self.follow(class);
+            self.finish(src, end);
+        }
+        if end >= src.len() {
+            self.abandon(self.frames.len());
+        }
+        (class, end)
+    }
+
+    /// How many tokens with no bytes come next.
+    pub fn owes(&self) -> usize {
+        self.owed.len()
+    }
+
+    /// Closes the statement and the `count` innermost blocks around it, with the
+    /// brackets that are open in each.
+    fn abandon(&mut self, count: usize) {
+        let mut closes = Vec::new();
+        for _ in 0..count {
+            closes.extend(self.now.brackets.iter().rev().map(|place| place.bracket));
+            let Some((_, outer)) = self.frames.pop() else { break };
+            closes.push(Bracket::Block);
+            self.now = outer;
+        }
+        if self.frames.is_empty() || count > 0 {
+            closes.extend(self.now.brackets.iter().rev().map(|place| place.bracket));
+            self.now = Statement::new(false);
+        }
+        closes.reverse();
+        self.owed = closes;
+    }
+
+    /// Closes the brackets that the statement leaves open, when its line ends at
+    /// `end` and the next one does not go on with it.
+    fn finish(&mut self, src: &[u8], end: usize) {
+        if self.now.brackets.is_empty() || self.now.place().lambda != Lambda::None {
+            return;
+        }
+        let blanks = blanks_end(src, end);
+        let line = if at(src, blanks) == b'\'' { line_end(src, blanks) } else { blanks };
+        if !is_break(at(src, line)) || self.joins(src, break_end(src, line)) {
+            return;
+        }
+        let leads = self.now.brackets[0].leads;
+        self.owed = self.now.brackets.drain(..).map(|place| place.bracket).collect();
+        self.now.queried = false;
+        (self.now.fresh, self.now.path) = (leads, leads);
+    }
+
+    fn top(&self) -> Option<Block> {
+        self.frames.last().map(|(block, _)| *block)
+    }
+
+    /// Closes the innermost block. What a lambda stood in goes on.
+    fn leave(&mut self) {
+        let Some((block, outer)) = self.frames.pop() else { return };
+        self.operand = block == Block::Lambda;
+        if self.operand {
+            self.now = outer;
+            return;
+        }
+        self.now = Statement::new(outer.inline);
+        self.now.fresh = false;
+        self.now.mode = match block {
+            Block::For => Mode::Next,
+            Block::Do => Mode::Do,
+            _ => Mode::Plain,
+        };
+    }
+
+    /// How many blocks are open in the nearest of `blocks`, if words that close
+    /// one or go on with one can reach it.
+    fn above(&self, blocks: &[Block]) -> Option<usize> {
+        let rank = blocks[0].rank();
+        let mut open = self.frames.iter().rev().map(|(block, _)| *block).enumerate();
+        open.find(|(_, block)| blocks.contains(block) || block.rank() > rank).filter(|(_, block)| blocks.contains(block)).map(|(above, _)| above)
+    }
+
+    /// Closes the blocks that the statement behind `end` cannot stand in.
+    fn settle(&mut self, src: &[u8], end: usize) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let (next, branch) = code(src, end);
+        if branch {
+            return;
+        }
+        let (text, length) = lower(src, next);
+        let within = match &text[..length] {
+            b"else" | b"elseif" => self.above(&[Block::If]),
+            b"case" => self.above(&[Block::Select]),
+            b"catch" | b"finally" => self.above(&[Block::Try]),
+            _ => match closer(src, next) {
+                Some((blocks, _)) => self.above(blocks),
+                None if declares(src, next) => {
+                    let outer = self.frames.iter().rposition(|(block, _)| block.rank() > 2).map_or(0, |at| at + 1);
+                    let routine = self.frames[outer..].iter().any(|(block, _)| block.rank() > 0);
+                    routine.then(|| self.frames.len() - outer)
+                }
+                None => None,
+            },
+        };
+        if let Some(count) = within.filter(|count| *count > 0) {
+            self.abandon(count);
+        }
+    }
+
+    fn cut(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let one = start + 1;
+        let blanks = blanks_end(src, start);
+        if blanks > start {
+            return (if self.takes(src, blanks) { Class::Argument } else { Class::Blank }, blanks);
+        }
+        if let Some(end) = continuation(src, start) {
+            return (Class::Blank, end);
+        }
+        let (byte, next) = (at(src, start), at(src, one));
+        match byte {
+            b'\n' | b'\r' => return self.line(src, start),
+            b'\'' => return (Class::Comment, line_end(src, start)),
+            _ => {}
+        }
+        if self.now.place().lambda == Lambda::Body {
+            let place = self.now.place();
+            place.lambda = Lambda::None;
+            place.assigns = place.procedure;
+            self.starting = place.procedure;
+        }
+        let starting = std::mem::take(&mut self.starting);
+        if self.last == Class::Dot && matches!(byte, b'@' | b'<') {
+            let width = src[start..line_end(src, start)].iter().position(|byte| *byte == b'>').map_or(1, |close| close + 1);
+            return (Class::Name, if byte == b'@' { word_end(src, one) } else { start + width });
+        }
+        if starts_word(src, start) {
+            return self.word(src, start, starting);
+        }
+        if std::mem::take(&mut self.now.naming) && byte != b'(' {
+            // `Operator <>(a As T, b As T)`
+            let width = src[start..].iter().take_while(|byte| !matches!(byte, b' ' | b'(' | b'\r' | b'\n')).count();
+            return (Class::Name, start + width.max(1));
+        }
+        let assigns = self.now.place().assigns;
+        match byte {
+            b'"' => self.text(src, start, start),
+            b'$' if next == b'"' => self.text(src, start, one),
+            b'0'..=b'9' => {
+                let end = number_end(src, start);
+                let label = self.first && self.now.fresh && !self.now.modified;
+                (if label { Class::Label } else { Class::Constant }, end)
+            }
+            b'&' if !self.operand && matches!(next, b'h' | b'H' | b'o' | b'O' | b'b' | b'B') => (Class::Constant, number_end(src, start)),
+            b'.' if !self.operand && next.is_ascii_digit() => (Class::Constant, number_end(src, start)),
+            b'.' if src[start..].starts_with(b"...") => (Class::Dot, start + 3),
+            b'.' => (Class::Dot, one),
+            b'!' if self.operand && starts_word(src, one) => (Class::Dot, one),
+            b'?' if self.operand && next == b'.' => (Class::Dot, start + 2),
+            b'?' if self.operand && next == b'(' => self.open(src, one),
+            b'?' if self.operand => (Class::Nullable, one),
+            b'(' | b'{' => self.open(src, start),
+            b')' | b'}' => (self.close(src, byte, one), one),
+            b'<' if self.leads(src, one) => {
+                let leads = self.now.fresh;
+                self.now.brackets.push(Place { leads, ..Place::new(Bracket::Attribute) });
+                (Class::Open(Bracket::Attribute), one)
+            }
+            b'<' if !self.operand && (next.is_ascii_alphabetic() || matches!(next, b'!' | b'?')) => self.xml(src, start),
+            b'>' if self.now.place().bracket == Bracket::Attribute => (self.close(src, byte, one), one),
+            // `Print a; b` divides what it prints.
+            b',' | b';' => (self.comma(), one),
+            b':' if next == b'=' => (Class::Named, start + 2),
+            b':' if self.now.fresh || self.last == Class::Label => (Class::Blank, one),
+            b':' if !self.now.brackets.is_empty() => (Class::Other, one),
+            b':' => (self.separate(src, one, false), one),
+            b'=' if assigns => {
+                self.now.place().assigns = false;
+                (Class::Assign, one)
+            }
+            b'#' => self.hash(src, start),
+            b'@' if !self.operand => (Class::Prefix, one),
+            _ => self.operator(src, start, assigns),
+        }
+    }
+
+    /// A string at `quote`, which may be interpolated.
+    fn text(&mut self, src: &[u8], start: usize, quote: usize) -> (Class, usize) {
+        let src = if self.broken { &src[..line_end(src, start)] } else { src };
+        match if quote > start { interpolated(src, start).0 } else { string_end(src, start) } {
+            Ok(end) => (Class::Text, end),
+            Err(end) => {
+                self.broken = true;
+                (Class::Broken, end)
+            }
+        }
+    }
+
+    fn xml(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let line = line_end(src, start);
+        let found = match src[start..line].starts_with(b"<xmlns") {
+            true => src[start..line].iter().position(|byte| *byte == b'>').map(|close| start + close + 1),
+            false if self.broken => None,
+            false => xml_end(src, start),
+        };
+        self.broken |= found.is_none();
+        found.map_or((Class::Other, start + 1), |end| (Class::Constant, end))
+    }
+
+    /// A `#`: the line of a directive, or a date.
+    fn hash(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let line = line_end(src, start);
+        if let Some(word) = directive(src, start).filter(|_| self.first) {
+            if is(src, word, b"if") {
+                self.branches.push(self.frames.len());
+            } else if ends_branch(src, word) {
+                self.branches.pop();
+            } else if starts_branch(src, word) && self.branches.last().is_some_and(|open| *open != self.frames.len()) {
+                return (Class::Comment, branches_end(src, start));
+            }
+            return (Class::Comment, line);
+        }
+        let text = &src[start + 1..line];
+        let width = text.iter().position(|byte| !byte.is_ascii_alphanumeric() && !b"/-: ".contains(byte)).unwrap_or(0);
+        match text.get(width) {
+            Some(b'#') if !self.operand => (Class::Constant, start + width + 2),
+            // The number of a file: `Print #1, a`.
+            _ if !self.operand && at(src, start + 1).is_ascii_alphanumeric() => (Class::Prefix, start + 1),
+            _ => (Class::Other, start + 1),
+        }
+    }
+
+    fn operator(&mut self, src: &[u8], start: usize, assigns: bool) -> (Class, usize) {
+        let (next, third) = (at(src, start + 1), at(src, start + 2));
+        let (level, width) = match (at(src, start), next) {
+            (b'<', b'<') | (b'>', b'>') => (Level::Shift, 2),
+            (b'<', b'=' | b'>') | (b'>', b'=') | (b'=', b'<' | b'>') => (Level::Compare, 2),
+            (b'<' | b'>' | b'=', _) => (Level::Compare, 1),
+            (b'&', _) => (Level::Join, 1),
+            (b'+' | b'-', _) => (Level::Plus, 1),
+            (b'*' | b'/', _) => (Level::Times, 1),
+            (b'\\', _) => (Level::Quotient, 1),
+            (b'^', _) => (Level::Power, 1),
+            _ => return (Class::Other, start + 1),
+        };
+        let updates = if level == Level::Shift { third == b'=' } else { level != Level::Compare && next == b'=' };
+        if updates && assigns && self.operand {
+            self.now.place().assigns = false;
+            return (Class::Update, start + width + 1);
+        }
+        (if self.operand { Class::Infix(level) } else { Class::Prefix }, start + width)
+    }
+
+    /// True for the space after which the arguments of a call begin.
+    fn takes(&self, src: &[u8], end: usize) -> bool {
+        self.last == Class::Name
+            && self.now.mode == Mode::Expression
+            && self.now.path
+            && !self.now.fresh
+            && self.now.brackets.is_empty()
+            && begins(src, end)
+    }
+
+    /// True when the `<` before `next` opens an attribute.
+    fn leads(&mut self, src: &[u8], next: usize) -> bool {
+        let head = self.last == Class::Keyword && self.now.place().typing;
+        let place = self.now.place().bracket == Bracket::Params;
+        starts_word(src, blanks_end(src, next)) && (self.now.fresh || !self.operand && (place || head))
+    }
+
+    /// The line break at `start`.
+    fn line(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let end = break_end(src, start);
+        self.first = true;
+        if self.now.fresh && !self.now.inline || self.joins(src, end) {
+            return (Class::Blank, end);
+        }
+        (self.separate(src, end, true), end)
+    }
+
+    /// True when the line at `end` goes on with the statement.
+    fn joins(&mut self, src: &[u8], end: usize) -> bool {
+        let unfinished = match self.last {
+            // `a.Next` names a member.
+            Class::Dot => return true,
+            Class::Comma | Class::ArgumentComma | Class::Infix(_) | Class::Assign | Class::Update | Class::Named => true,
+            Class::Prefix | Class::Not | Class::TypeTest | Class::Close(Bracket::Attribute) => true,
+            Class::Open(bracket) => bracket != Bracket::Block,
+            Class::Query => self.clause != Clause::Ends,
+            Class::Keyword => self.now.holds || self.now.members,
+            _ => false,
+        };
+        if unfinished {
+            // Words that close a block end what was left unfinished before them.
+            return closer(src, code(src, end).0).is_none();
+        }
+        let closes = match self.now.brackets.last().map(|place| place.bracket) {
+            None if !self.now.queried => return false,
+            Some(Bracket::Array | Bracket::Members) => b'}',
+            Some(Bracket::Attribute) => b'>',
+            _ => b')',
+        };
+        let next = code(src, end).0;
+        at(src, next) == closes && !self.now.brackets.is_empty() || self.now.queried && goes_on(src, next)
+    }
+
+    /// Ends the statement before `end`, at a line break or a `:`.
+}
