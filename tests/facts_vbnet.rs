@@ -1,0 +1,188 @@
+//! Visual Basic facts: what the line reader and the CST write for the same
+//! source, and that the audit finds nothing the CST lost.
+//!
+//! Run with `cargo test --features "deep parser" --test facts_vbnet`.
+#![cfg(all(feature = "deep", feature = "parser"))]
+
+use std::process::Command;
+
+/// The rows of the graph of one file, read by `reader`. The default reader
+/// compares both and falls back to the lines if the tree lost a fact.
+fn build(name: &str, body: &str, reader: Option<&str>) -> String {
+    let folder = format!("rg-vbnet-{}-{name}{}", std::process::id(), reader.unwrap_or("--both"));
+    let dir = std::env::temp_dir().join(folder);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("a.vb"), body).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .args(reader)
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+/// The CST reader is chosen for `body`, both readers write `facts`, and
+/// neither writes one of `absent`.
+#[track_caller]
+fn both(name: &str, body: &str, facts: &[&str], absent: &[&str]) {
+    let audited = build(name, body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "{name} falls back:\n{audited}");
+    for reader in ["--lexer", "--deep"] {
+        let graph = build(name, body, Some(reader));
+        for fact in facts {
+            assert!(graph.contains(fact), "{reader} writes no {fact} in:\n{graph}");
+        }
+        for fact in absent {
+            assert!(!graph.contains(fact), "{reader} writes {fact} in:\n{graph}");
+        }
+    }
+}
+
+#[test]
+fn a_conversion_is_what_it_converts_and_an_element_is_its_array() {
+    let body = "Class A
+    Private items(4) As Byte
+    Function F(ByVal x As Object) As Integer
+        Dim n = CType(x, Integer)
+        items(1) = CByte(n)
+        F = G(items(2))
+    End Function
+End Class
+";
+    let facts = [
+        r#"["a",4,["n"],["n","x"],0],["a",5,["items"],["n","n"],1],["a",6,["f"],["c",0,0,[["n","items"]]],0],["r",7,["n","f"]]"#,
+        r#""calls":[["g",6,null,null,0]]"#,
+    ];
+    both("convert", body, &facts, &["ctype", "cbyte", r#"["items",5"#]);
+}
+
+#[test]
+fn a_call_after_an_operator_word_is_only_the_call() {
+    let body = "Class A
+    Protected Overrides Sub Dispose(ByVal disposing As Boolean)
+        If disposing AndAlso (part IsNot Nothing) Then part.Dispose()
+        MyBase.Dispose(disposing)
+        Me.Owner.Text = \"a\"
+        Part(Num).Name = [Default]
+    End Sub
+End Class
+";
+    let facts = [
+        r#"["b"],["x",3,["c",0,["n","part"],[]]],["j"],["x",4,["c",1,["n","mybase"],[["n","disposing"]]]],["a",5,["self.owner.text"],0,0]"#,
+        r#"["a",6,["part.name"],["n","default"],1]"#,
+        r#""calls":[["part.dispose",3,null,null,0],["mybase.dispose",4,null,null,0],["part",6,null,null,0]]"#,
+    ];
+    both("words", body, &facts, &["andalso"]);
+}
+
+#[test]
+fn a_property_is_one_symbol_and_its_accessors_are_arms() {
+    let body = "Class A
+    Property P As Integer
+        Get
+            Return Read()
+        End Get
+        Set(value As Integer)
+            Store(value)
+        End Set
+    End Property
+    Property Q As New List(Of Integer)
+End Class
+";
+    let facts = [
+        r#""a.vb:a.p","events":[["b"],["r",4,["c",0,0,[]]],["e"],["x",7,["c",1,0,[["n","value"]]]],["j"]]"#,
+        r#"["a",10,["q"],["c",0,0,[]],0]"#,
+    ];
+    both("property", body, &facts, &[]);
+}
+
+#[test]
+fn a_method_belongs_to_its_class_and_a_call_finds_it() {
+    let body = "Namespace N.M
+    Public Class C
+        Public Sub New(a As Integer)
+        End Sub
+        Function G(x) As Integer
+            Return x
+        End Function
+    End Class
+    Module Demo
+        Sub Q()
+            Dim c = New C(1)
+            c.G(2)
+        End Sub
+    End Module
+End Namespace
+";
+    both("resolve", body, &[r#""a.vb:demo.q""#, r#"["c",11,"a.vb:c.new",null,1],["c.g",12,"a.vb:c.g",null,0]"#], &[]);
+}
+
+#[test]
+fn strings_handlers_lambdas_and_queries_hold_calls() {
+    let body = "Sub Run()
+    Dim s = $\"{Name(1)} and {Other(2):N2}\"
+    Try
+        Open()
+    Catch ex As IOException When Retry(ex)
+        Log(ex)
+    Finally
+        Close()
+    End Try
+    Visit(Sub(x)
+              Use(x)
+          End Sub)
+    Dim q = From a In Load() Where Test(a) Select a.Name
+    AddHandler b.Click, AddressOf OnClick
+End Sub
+";
+    let facts = [
+        r#"["a",2,["s"],["m",[["c",0,0,[0]],["c",1,0,[0]]]],0]"#,
+        r#"["b"],["x",4,["c",2,0,[]]],["e"],["a",5,["ex"],0,0],["x",5,["c",3,0,[["n","ex"]]]],["x",6,["c",4,0,[["n","ex"]]]],["e"],["x",8,["c",5,0,[]]],["j"]"#,
+        r#"["a",13,["a"],["c",7,0,[]],0]"#,
+        r#"["a",14,["b.click"],["n","onclick"],1]"#,
+        r#""a.vb:<anonymous>@10","events":[["x",11,["c",0,0,[["n","x"]]]]]"#,
+    ];
+    both("values", body, &facts, &[]);
+}
+
+#[test]
+fn one_of_two_directive_branches_opens_the_block() {
+    let body = "Sub Run()
+#If DEBUG Then
+    If One() Then
+#Else
+    If Two() Then
+#End If
+        Three()
+    End If
+    x = 1 : y = Four()
+    Using r = OpenFile(\"a\")
+        r.Read
+    End Using
+End Sub
+";
+    let calls = r#""calls":[["one",3,null,null,0],["three",7,null,null,0],["four",9,null,null,0],["openfile",10,null,null,0],["r.read",11,null,null,0]]"#;
+    both("branches", body, &[calls], &[]);
+}
+
+/// Clauses outside the statement they divide, as in a file cut in two. The tree
+/// has an error there, so the default reader takes the lines.
+#[test]
+fn clauses_without_a_block_are_read() {
+    let body = "Else
+    One()
+Case Two()
+    Three()
+Catch
+End If
+End Sub
+";
+    for reader in ["--lexer", "--deep"] {
+        let graph = build("stray", body, Some(reader));
+        let calls = r#""calls":[["one",2,null,null,0],["two",3,null,null,0],["three",4,null,null,0]]"#;
+        assert!(graph.contains(calls), "{reader} writes no {calls} in:\n{graph}");
+    }
+}
