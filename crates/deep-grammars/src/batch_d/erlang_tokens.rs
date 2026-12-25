@@ -84,50 +84,42 @@ pub enum Level {
     Times,
 }
 
-const OPERATORS: &[(&[u8], Class)] = &[
-    (b"<:-", Class::Infix(Level::Generator)),
-    (b"<:=", Class::Infix(Level::Generator)),
-    (b"=:=", Class::Infix(Level::Compare)),
-    (b"=/=", Class::Infix(Level::Compare)),
-    (b"...", Class::Constant),
-    (b"<<", Class::Open(Bracket::Binary)),
-    (b">>", Class::Close(Bracket::Binary)),
-    (b"<-", Class::Infix(Level::Generator)),
-    (b"<=", Class::Infix(Level::Generator)),
-    (b"=>", Class::Infix(Level::Field)),
-    (b":=", Class::Infix(Level::Field)),
-    (b"::", Class::Infix(Level::Typed)),
-    (b"||", Class::Bars),
-    (b"&&", Class::Bars),
-    (b"?=", Class::Infix(Level::Match)),
-    (b"==", Class::Infix(Level::Compare)),
-    (b"/=", Class::Infix(Level::Compare)),
-    (b"=<", Class::Infix(Level::Compare)),
-    (b">=", Class::Infix(Level::Compare)),
-    (b"..", Class::Infix(Level::Range)),
-    (b"++", Class::Infix(Level::Join)),
-    (b"--", Class::Infix(Level::Join)),
-    (b"->", Class::Arrow),
-    (b"(", Class::Open(Bracket::Group)),
-    (b")", Class::Close(Bracket::Group)),
-    (b"[", Class::Open(Bracket::List)),
-    (b"]", Class::Close(Bracket::List)),
-    (b"{", Class::Open(Bracket::Tuple)),
-    (b"}", Class::Close(Bracket::Tuple)),
-    (b",", Class::Comma),
-    (b";", Class::Semicolon),
-    (b":", Class::Colon),
-    (b"#", Class::Hash),
-    (b"|", Class::Infix(Level::Union)),
-    (b"=", Class::Infix(Level::Match)),
-    (b"!", Class::Infix(Level::Match)),
-    (b"<", Class::Infix(Level::Compare)),
-    (b">", Class::Infix(Level::Compare)),
-    (b"+", Class::Sign),
-    (b"-", Class::Sign),
-    (b"*", Class::Infix(Level::Times)),
-    (b"/", Class::Infix(Level::Times)),
-];
+fn operator(src: &[u8], start: usize) -> Option<(Class, usize)> {
+    let pair = match (byte(src, start), byte(src, start + 1), byte(src, start + 2)) {
+        (b'<', b':', b'-') | (b'<', b':', b'=') => (Class::Infix(Level::Generator), 3),
+        (b'=', b':', b'=') | (b'=', b'/', b'=') => (Class::Infix(Level::Compare), 3),
+        (b'.', b'.', b'.') => (Class::Constant, 3),
+        (b'<', b'<', _) => (Class::Open(Bracket::Binary), 2),
+        (b'>', b'>', _) => (Class::Close(Bracket::Binary), 2),
+        (b'<', b'-', _) | (b'<', b'=', _) => (Class::Infix(Level::Generator), 2),
+        (b'=', b'>', _) | (b':', b'=', _) => (Class::Infix(Level::Field), 2),
+        (b':', b':', _) => (Class::Infix(Level::Typed), 2),
+        (b'|', b'|', _) | (b'&', b'&', _) => (Class::Bars, 2),
+        (b'?', b'=', _) => (Class::Infix(Level::Match), 2),
+        (b'=', b'=', _) | (b'/', b'=', _) | (b'=', b'<', _) | (b'>', b'=', _) => (Class::Infix(Level::Compare), 2),
+        (b'.', b'.', _) => (Class::Infix(Level::Range), 2),
+        (b'+', b'+', _) | (b'-', b'-', _) => (Class::Infix(Level::Join), 2),
+        (b'-', b'>', _) => (Class::Arrow, 2),
+        (b'(', _, _) => (Class::Open(Bracket::Group), 1),
+        (b')', _, _) => (Class::Close(Bracket::Group), 1),
+        (b'[', _, _) => (Class::Open(Bracket::List), 1),
+        (b']', _, _) => (Class::Close(Bracket::List), 1),
+        (b'{', _, _) => (Class::Open(Bracket::Tuple), 1),
+        (b'}', _, _) => (Class::Close(Bracket::Tuple), 1),
+        (b',', _, _) => (Class::Comma, 1),
+        (b';', _, _) => (Class::Semicolon, 1),
+        (b':', _, _) => (Class::Colon, 1),
+        (b'#', _, _) => (Class::Hash, 1),
+        (b'|', _, _) => (Class::Infix(Level::Union), 1),
+        (b'=', _, _) | (b'!', _, _) => (Class::Infix(Level::Match), 1),
+        (b'<', _, _) | (b'>', _, _) => (Class::Infix(Level::Compare), 1),
+        (b'+', _, _) | (b'-', _, _) => (Class::Sign, 1),
+        (b'*', _, _) | (b'/', _, _) => (Class::Infix(Level::Times), 1),
+        (b'.', _, _) => (Class::Dot, 1),
+        _ => return None,
+    };
+    Some(pair)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opened {
@@ -172,7 +164,7 @@ impl Cutter {
         if is_blank(first) {
             return (Class::Blank, run(src, start, is_blank));
         }
-        if character_at(src, start) == Some('\u{a0}') {
+        if first >= 0x80 && character_at(src, start) == Some('\u{a0}') {
             return (Class::Blank, start + width(src, start));
         }
         if first == b'%' || (start == 0 && src.starts_with(b"#!")) {
@@ -303,9 +295,8 @@ impl Cutter {
                 let end = run(src, start, is_word);
                 (if is_atom(src, start) { self.word(src, start, end) } else { Class::Variable }, end)
             }
-            _ => match OPERATORS.iter().find(|(text, _)| src[start..].starts_with(text)) {
-                Some((text, class)) => (*class, start + text.len()),
-                None if src[start] == b'.' => (Class::Dot, start + 1),
+            _ => match operator(src, start) {
+                Some((class, len)) => (class, start + len),
                 None => (Class::Other, start + width(src, start)),
             },
         }
@@ -434,11 +425,21 @@ fn character_at(src: &[u8], at: usize) -> Option<char> {
 }
 
 fn is_name(src: &[u8], at: usize) -> bool {
-    byte(src, at) == b'_' || character_at(src, at).is_some_and(char::is_alphabetic)
+    let first = byte(src, at);
+    if first < 0x80 {
+        first.is_ascii_alphabetic() || first == b'_'
+    } else {
+        character_at(src, at).is_some_and(char::is_alphabetic)
+    }
 }
 
 fn is_atom(src: &[u8], at: usize) -> bool {
-    character_at(src, at).is_some_and(|first| first.is_alphabetic() && !first.is_uppercase())
+    let first = byte(src, at);
+    if first < 0x80 {
+        first.is_ascii_lowercase()
+    } else {
+        character_at(src, at).is_some_and(|first| first.is_alphabetic() && !first.is_uppercase())
+    }
 }
 
 /// The first byte after `at` that is neither blank nor in a comment.
@@ -475,18 +476,21 @@ fn takes_body(src: &[u8], next: usize) -> bool {
         b'<' => byte(src, next + 1) == b'<',
         _ if is_name(src, next) => {
             let word = &src[next..run(src, next, is_word)];
-            let infix: &[&[u8]] =
-                &[b"orelse", b"andalso", b"or", b"xor", b"and", b"div", b"rem", b"band", b"bor", b"bxor", b"bsl", b"bsr"];
-            !infix.contains(&word) && !matches!(word, b"of" | b"end" | b"when" | b"after" | b"else" | b"catch")
+            !matches!(
+                word,
+                b"orelse" | b"andalso" | b"or" | b"xor" | b"and" | b"div" | b"rem" | b"band" | b"bor" | b"bxor" | b"bsl"
+                    | b"bsr" | b"of" | b"end" | b"when" | b"after" | b"else" | b"catch"
+            )
         }
         _ => false,
     }
 }
 
 fn is_keyword(word: &[u8]) -> bool {
-    let words: &[&[u8]] =
-        &[b"after", b"begin", b"case", b"catch", b"else", b"end", b"if", b"maybe", b"of", b"receive", b"try", b"when"];
-    words.contains(&word)
+    matches!(
+        word,
+        b"after" | b"begin" | b"case" | b"catch" | b"else" | b"end" | b"if" | b"maybe" | b"of" | b"receive" | b"try" | b"when"
+    )
 }
 
 /// `1_000`, `16#FF`, `1.5e-3`, `2#1.01#e-3`
@@ -527,6 +531,9 @@ fn character(src: &[u8], start: usize) -> usize {
 
 /// How many bytes the character at `at` takes: one where it is no UTF-8.
 fn width(src: &[u8], at: usize) -> usize {
+    if byte(src, at) < 0x80 {
+        return 1;
+    }
     (1..=4).find(|len| src.get(at..at + len).is_some_and(|text| std::str::from_utf8(text).is_ok())).unwrap_or(1)
 }
 

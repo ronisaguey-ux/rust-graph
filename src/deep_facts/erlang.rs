@@ -73,19 +73,27 @@ impl Walker<'_> {
 
     /// True for all but the words, the operators and the brackets of a shape.
     fn erl_is_value(&self, id: u32) -> bool {
-        matches!(self.kind(id), "atom" | "variable" | "constant" | "string") || !self.children(id).is_empty()
+        self.node(id).first_child != NONE || matches!(self.kind(id), "atom" | "variable" | "constant" | "string")
     }
 
     fn erl_pieces(&self, parts: &[u32], depth: u32) -> Vec<Piece> {
-        let brackets = ["(", ")", "[", "]", "{", "}", "<<", ">>", "."];
-        let inner = parts.iter().filter(|part| !brackets.contains(&self.kind(**part)));
-        let piece = |part: &u32| match self.kind(*part) {
-            _ if self.erl_is_value(*part) => Piece::Value(self.erl_nested(*part, depth)),
-            "," => Piece::Comma,
-            "||" => Piece::Bars,
-            _ => Piece::Other,
-        };
-        inner.map(piece).collect()
+        let mut out = Vec::with_capacity(parts.len());
+        for &part in parts {
+            let kind = self.kind(part);
+            if matches!(kind, "(" | ")" | "[" | "]" | "{" | "}" | "<<" | ">>" | ".") {
+                continue;
+            }
+            out.push(if self.node(part).first_child != NONE || matches!(kind, "atom" | "variable" | "constant" | "string") {
+                Piece::Value(self.erl_nested(part, depth))
+            } else {
+                match kind {
+                    "," => Piece::Comma,
+                    "||" => Piece::Bars,
+                    _ => Piece::Other,
+                }
+            });
+        }
+        out
     }
 
     fn erl_values(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
