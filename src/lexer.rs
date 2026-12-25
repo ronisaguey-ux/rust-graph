@@ -382,48 +382,6 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             let rest = &self.src[self.pos..];
-            // Perl POD (`=head1`..`=cut`, `=pod`, `=encoding`, etc.) and `__END__`/`__DATA__`
-            // are documentation/data sections, not executable Perl statements.
-            if self.lang.tag == "PL" && self.pos == self.line_start {
-                if rest.starts_with(b"=") && rest.get(1).is_some_and(|b| b.is_ascii_alphabetic()) {
-                    loop {
-                        while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
-                            self.pos += 1;
-                        }
-                        if self.pos >= self.src.len() {
-                            break;
-                        }
-                        self.newline();
-                        let next_line = &self.src[self.pos..];
-                        if next_line.starts_with(b"=cut")
-                            && !next_line.get(4).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                        {
-                            while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
-                                self.pos += 1;
-                            }
-                            if self.pos < self.src.len() {
-                                self.newline();
-                            }
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                if (rest.starts_with(b"__END__")
-                    && !rest.get(7).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
-                    || (rest.starts_with(b"__DATA__")
-                        && !rest.get(8).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
-                {
-                    while self.pos < self.src.len() {
-                        if self.src[self.pos] == b'\n' {
-                            self.newline();
-                        } else {
-                            self.pos += 1;
-                        }
-                    }
-                    return;
-                }
-            }
             if self.lang.tag == "PHP" && rest.starts_with(b"?>") {
                 self.pos += 2;
                 self.in_html = true;
@@ -1464,53 +1422,6 @@ impl<'a> Lexer<'a> {
         Some(token)
     }
 
-    /// Perl's `q(...)`, `qq{...}`, `m/.../`, `s/.../.../` and kin.
-    fn try_perl_quote(&mut self, word: &[u8]) -> bool {
-        let sections = match word {
-            b"q" | b"qq" | b"qw" | b"qx" | b"qr" | b"m" => 1,
-            b"s" | b"tr" | b"y" => 2,
-            _ => return false,
-        };
-        let open = self.peek(0);
-        if !matches!(open, b'(' | b'{' | b'[' | b'/' | b'|' | b'!' | b'#') || (word != b"m" && word != b"s" && open == b'/' && word.len() == 1) {
-            return false;
-        }
-        let close = match open {
-            b'(' => b')',
-            b'{' => b'}',
-            b'[' => b']',
-            other => other,
-        };
-        for section in 0..sections {
-            if section == 0 || open == close {
-                self.pos += 1;
-            } else {
-                while self.peek(0).is_ascii_whitespace() {
-                    self.pos += 1;
-                }
-                self.pos += 1;
-            }
-            if open == close {
-                while self.pos < self.src.len() && self.src[self.pos] != close {
-                    self.pos += if self.src[self.pos] == b'\\' { 2 } else { 1 };
-                }
-            } else {
-                self.balanced(open, close);
-                self.pos -= 1;
-            }
-            if open != close {
-                self.pos += 1;
-            }
-        }
-        if open == close {
-            self.pos += 1;
-        }
-        while self.peek(0).is_ascii_alphabetic() {
-            self.pos += 1;
-        }
-        true
-    }
-
     /// The next R token. A newline is always written: whether it ends anything
     /// depends on the bracket it stands in, which the parser knows.
     fn r_next(&mut self) -> Token {
@@ -1713,9 +1624,6 @@ impl<'a> Lexer<'a> {
             }
             let word = &self.src[start..self.pos];
             let next = self.peek(0);
-            if self.lang.tag == "PL" && self.try_perl_quote(word) {
-                return self.token(Kind::Str, start, line, col);
-            }
             // `r"…"` is a raw string: a backslash is a literal byte, so reading
             // it as an escape never found the closing quote and the rest of the
             // file became code — a `linear-gradient(` inside a stylesheet
