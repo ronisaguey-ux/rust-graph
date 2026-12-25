@@ -340,4 +340,233 @@ impl<'a> Reader<'a> {
         }
         Node::Try(Box::new(Try { body, handlers, last: None }))
     }
+
+    fn keyword(&mut self, line: u32) -> Node {
+        match self.bump() {
+            b"let" | b"var" => self.properties(),
+            b"func" | b"macro" => self.routine(line),
+            b"if" => self.branches(),
+            b"guard" => {
+                let test = self.test();
+                let other = self.accept_word(b"else").then(|| self.body());
+                guarded(test, other, line)
+            }
+            b"while" => {
+                let test = self.test();
+                Node::While(Box::new(test), Box::new(self.body()))
+            }
+            b"repeat" => {
+                let body = self.body();
+                let test = if self.accept_word(b"while") { self.maybe() } else { None };
+                Expr::repeated(body, test, line)
+            }
+            b"for" => {
+                let targets = self.test();
+                let list = if self.accept(Class::In) { self.maybe() } else { None };
+                let test = self.clause();
+                walked(targets, list, test, self.body(), line)
+            }
+            b"switch" => self.choices(line),
+            b"do" => self.attempt(),
+            b"defer" => Node::Body(vec![self.body()]),
+            b"return" => Node::Return(self.maybe().map(Box::new)),
+            b"throw" => {
+                let value = self.maybe();
+                thrown(value, line, self.line)
+            }
+            _ => self.header(),
+        }
+    }
+
+    /// `a: A = b, c = d { ... }`, after `let` or `var`.
+    fn properties(&mut self) -> Node {
+        let mut items = Vec::new();
+        loop {
+            if let Some(binding) = self.maybe() {
+                let code = self.code();
+                items.extend(property(binding, code, self.line));
+            }
+            if !self.accept(Class::Comma) {
+                return Node::Body(items);
+            }
+        }
+    }
+
+    fn code(&mut self) -> Option<Code> {
+        match self.class() {
+            Some(Class::Open(Bracket::Accessors)) => self.block(Bracket::Accessors).map(Code::Accessors),
+            _ => self.block(Bracket::Block).map(Code::Block),
+        }
+    }
+
+    /// `Name<T>: Base { ... }`
+    fn header(&mut self) -> Node {
+        let name = (self.class() == Some(Class::Declared)).then(|| self.bump());
+        let mut bases = Vec::new();
+        while matches!(self.class(), Some(Class::Bounds | Class::Colon | Class::Comma | Class::Type)) {
+            let line = self.here();
+            if self.class() == Some(Class::Type) {
+                bases.push(kind(self.text(), line));
+            }
+            self.bump();
+        }
+        header(name, bases, self.block(Bracket::Members).unwrap_or_default())
+    }
+
+    /// The name of a function and what follows it.
+    fn routine(&mut self, line: u32) -> Node {
+        let name = if self.class() == Some(Class::Routine) { self.bump() } else { b"" };
+        let (mut params, mut result) = (Vec::new(), None);
+        loop {
+            match self.class() {
+                Some(Class::Open(Bracket::Params)) => params.append(&mut self.params()),
+                Some(Class::Result) => result = Some(self.bump()),
+                Some(Class::Bounds | Class::Modifier) => {
+                    self.bump();
+                }
+                _ => break,
+            }
+        }
+        if self.accept(Class::Assign) {
+            self.maybe();
+        }
+        let code = self.code();
+        routine(name, params, result, code, line, self.line)
+    }
+
+    fn expression(&mut self, least: u8) -> Expr {
+        let line = self.here();
+        if self.depth >= MAX_DEPTH {
+            self.bump();
+            return Expr::nothing(line, line);
+        }
+        self.depth += 1;
+        let mut left = self.operand();
+        while let Some(class) = self.class() {
+            left = match class {
+                Class::Pair if PAIR >= least => {
+                    self.bump();
+                    let right = self.expression(PAIR + 1);
+                    Expr::pair(left, right)
+                }
+                Class::Assign if VALUE >= least => {
+                    let op = self.bump();
+                    let right = self.expression(VALUE);
+                    assign(op, left, right)
+                }
+                Class::Choice if CHOICE >= least => {
+                    self.bump();
+                    let chosen = self.expression(ANY);
+                    self.accept(Class::Otherwise);
+                    let other = self.expression(CHOICE);
+                    Expr::choice(left, chosen, other)
+                }
+                Class::Infix(level) if power(level) >= least => {
+                    self.bump();
+                    let right = self.expression(power(level) + u8::from(level != Level::Fallback));
+                    Expr::infix(left, right)
+                }
+                Class::Postfix => {
+                    let op = self.bump();
+                    left.marked(op, line, self.line)
+                }
+                Class::Kind => {
+                    let of = self.bump();
+                    typed(left, of, self.line)
+                }
+                Class::Dot => {
+                    self.bump();
+                    let at = self.here();
+                    if self.class() == Some(Class::Name) { member(left, self.bump(), at) } else { left }
+                }
+                Class::Open(Bracket::Call) => {
+                    let args = self.items(Bracket::Call);
+                    Expr::call(left, args, self.line)
+                }
+                Class::Open(Bracket::Closure | Bracket::Taking) => {
+                    let closure = self.closure();
+                    trailed(left, closure)
+                }
+                Class::Label => {
+                    let (label, at) = (self.bump(), self.here());
+                    let closes = matches!(self.class(), Some(Class::Open(Bracket::Closure | Bracket::Taking)));
+                    let closure = closes.then(|| self.closure());
+                    trailed(left, argument(label, closure, at))
+                }
+                Class::Open(Bracket::Index) => {
+                    let inner = self.items(Bracket::Index);
+                    self.expr(Node::Index(Box::new(left), inner), line)
+                }
+                _ => break,
+            };
+        }
+        self.depth -= 1;
+        left
+    }
+
+    fn closure(&mut self) -> Expr {
+        let line = self.here();
+        let (mut captures, mut params) = (Vec::new(), Vec::new());
+        let taking = self.class() == Some(Class::Open(Bracket::Taking));
+        self.bump();
+        while taking && !matches!(self.class(), None | Some(Class::Close(_))) && !self.accept(Class::In) {
+            let at = self.here();
+            match self.class() {
+                Some(Class::Open(Bracket::Captures)) => captures.append(&mut self.items(Bracket::Captures)),
+                Some(Class::Open(Bracket::Params)) => params.append(&mut self.params()),
+                Some(Class::Attribute) => drop(self.attribute()),
+                Some(Class::Declared) => params.push(Expr::declared(bare(self.bump()), at)),
+                _ => self.at += 1,
+            }
+        }
+        let body = self.lines();
+        self.accept(Class::Close(if taking { Bracket::Taking } else { Bracket::Closure }));
+        closure(captures, params, body, line, self.line)
+    }
+
+    fn string(&mut self) -> Node {
+        let mut parts = Vec::new();
+        self.bump();
+        while !self.accept(Class::Unquote) && self.class().is_some() {
+            if self.class() == Some(Class::Open(Bracket::Code)) {
+                parts.append(&mut self.items(Bracket::Code));
+            } else {
+                self.at += 1;
+            }
+        }
+        Node::Merge(parts)
+    }
+
+    fn operand(&mut self) -> Expr {
+        let line = self.here();
+        if !self.starts() {
+            return Expr::nothing(line, line);
+        }
+        let node = match self.class() {
+            Some(Class::Name | Class::Implicit) => name(self.bump()),
+            Some(Class::Declared) => return Expr::declared(bare(self.bump()), line),
+            Some(Class::Selector) => return selector(self.bump(), line),
+            Some(Class::Quote) => self.string(),
+            Some(Class::Prefix) => {
+                self.bump();
+                return self.expression(PREFIX).marked(b"", line, self.line);
+            }
+            Some(Class::Open(Bracket::Closure | Bracket::Taking)) => return self.closure(),
+            Some(Class::Open(Bracket::Group)) => {
+                let items = self.items(Bracket::Group);
+                return Expr::list(items, false, line, self.line);
+            }
+            Some(Class::Open(bracket)) => Node::Merge(self.items(bracket)),
+            Some(Class::Inline) => match self.bump() {
+                b"if" => self.branches(),
+                b"switch" => self.choices(line),
+                _ => self.attempt(),
+            },
+            _ => {
+                self.bump();
+                Node::Constant
+            }
+        };
+        self.expr(node, line)
+    }
 }
