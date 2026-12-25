@@ -28,6 +28,7 @@ pub mod pascal;
 pub mod powershell;
 pub mod visual_basic;
 pub mod visual_basic_scan;
+pub mod visual_basic_tokens;
 
 // Not `#[cfg(test)]`: the grammars are also compiled by path into the binary's
 // integration tests, where the module's own cfg(test) does not reach, and every

@@ -1015,4 +1015,218 @@ impl Cutter {
     }
 
     /// What the token asks of the ones after it.
+    fn follow(&mut self, class: Class) {
+        self.operand = match class {
+            Class::Name | Class::Constant | Class::Text | Class::Broken | Class::Nullable => true,
+            // What a lambda stood in goes on.
+            Class::Close(Bracket::Block) => self.operand,
+            Class::Close(bracket) => !matches!(bracket, Bracket::Attribute | Bracket::Params),
+            Class::Query => self.clause == Clause::Ends,
+            _ => false,
+        };
+        self.first &= matches!(class, Class::Newline | Class::Open(Bracket::Block));
+        self.last = class;
+        if std::mem::take(&mut self.keep) {
+            return;
+        }
+        self.now.fresh = false;
+        if self.now.brackets.is_empty() {
+            self.now.path &= matches!(class, Class::Name | Class::Dot | Class::Close(Bracket::Call));
+        }
+        let place = self.now.place();
+        match class {
+            Class::Argument => {
+                place.assigns = false;
+                self.now.commanded = true;
+            }
+            Class::Assign | Class::Update | Class::Named | Class::Infix(_) | Class::Not => {
+                (place.typing, place.creating) = (place.bracket == Bracket::Types, false);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The blocks that the words at `start` close, and where the words end.
+fn closer(src: &[u8], start: usize) -> Option<(&'static [Block], usize)> {
+    let (text, length) = lower(src, start);
+    let end = start + length;
+    let what = blanks_end(src, end);
+    let (blocks, end): (&[Block], usize) = match &text[..length] {
+        b"next" => (&[Block::For], end),
+        b"loop" => (&[Block::Do], end),
+        b"wend" => (&[Block::While], end),
+        b"endif" => (&[Block::If], end),
+        b"end" => {
+            let (text, length) = lower(src, what);
+            let blocks: &[Block] = match &text[..length] {
+                b"if" => &[Block::If],
+                b"select" => &[Block::Select],
+                b"try" => &[Block::Try],
+                b"while" => &[Block::While],
+                b"with" => &[Block::With],
+                b"using" => &[Block::Using],
+                b"synclock" => &[Block::SyncLock],
+                b"sub" | b"function" => &[Block::Lambda, Block::Routine],
+                b"operator" => &[Block::Routine],
+                b"get" | b"set" | b"addhandler" | b"removehandler" | b"raiseevent" => &[Block::Accessor],
+                b"property" => &[Block::Property, Block::Routine],
+                b"event" => &[Block::Event],
+                b"class" | b"module" | b"structure" | b"type" => &[Block::Type],
+                b"interface" => &[Block::Interface],
+                b"enum" => &[Block::Enum],
+                b"namespace" => &[Block::Namespace],
+                _ => return None,
+            };
+            (blocks, what + length)
+        }
+        _ => return None,
+    };
+    Some((blocks, end))
+}
+
+/// What stands behind a word that starts a statement, and the block it opens.
+fn heads(word: &[u8]) -> Option<(Mode, Option<Block>)> {
+    Some(match word {
+        b"if" => (Mode::If, Some(Block::If)),
+        b"elseif" => (Mode::If, None),
+        b"for" => (Mode::For, Some(Block::For)),
+        b"do" => (Mode::Do, Some(Block::Do)),
+        b"while" => (Mode::Plain, Some(Block::While)),
+        b"select" => (Mode::Plain, Some(Block::Select)),
+        b"case" => (Mode::Case, None),
+        b"try" => (Mode::Plain, Some(Block::Try)),
+        b"catch" => (Mode::Catch, None),
+        b"with" => (Mode::Plain, Some(Block::With)),
+        b"using" => (Mode::Names, Some(Block::Using)),
+        b"synclock" => (Mode::Plain, Some(Block::SyncLock)),
+        b"imports" => (Mode::Names, None),
+        b"redim" => (Mode::ReDim, None),
+        b"inherits" | b"implements" | b"return" | b"throw" | b"yield" | b"erase" | b"error" | b"addhandler"
+        | b"removehandler" | b"raiseevent" => (Mode::Plain, None),
+        b"exit" | b"continue" | b"goto" | b"gosub" | b"resume" | b"on" | b"option" | b"stop" | b"end" => (Mode::Words, None),
+        _ => return None,
+    })
+}
+
+/// True for a word that only modifies what is declared behind it.
+fn modifies(word: &[u8]) -> bool {
+    exposes(word)
+        || matches!(
+            word,
+            b"dim" | b"const" | b"static" | b"shared" | b"shadows" | b"readonly" | b"writeonly" | b"withevents" | b"overrides"
+                | b"overridable" | b"notoverridable" | b"mustoverride" | b"mustinherit" | b"notinheritable" | b"overloads"
+                | b"default" | b"widening" | b"narrowing"
+        )
+}
+
+fn exposes(word: &[u8]) -> bool {
+    matches!(word, b"public" | b"private" | b"protected" | b"friend")
+}
+
+/// True for a word that modifies only when another word follows.
+fn may_modify(word: &[u8]) -> bool {
+    matches!(word, b"async" | b"iterator" | b"custom" | b"partial" | b"delegate" | b"declare" | b"global")
+}
+
+/// The first word at or after `start` that is no modifier and stands in no
+/// attribute, and whether a modifier before it says who sees what it declares.
+fn declared(src: &[u8], start: usize) -> (usize, bool) {
+    let (mut word, mut exposed) = (start, false);
+    loop {
+        if at(src, word) == b'<' {
+            let Some(end) = attribute_end(src, word) else { return (word, exposed) };
+            word = code(src, end).0;
+            continue;
+        }
+        let (text, length) = lower(src, word);
+        if length == 0 || !modifies(&text[..length]) && !may_modify(&text[..length]) {
+            return (word, exposed);
+        }
+        exposed |= exposes(&text[..length]);
+        word = blanks_end(src, word + length);
+    }
+}
+
+/// True when the statement at `start` is an accessor of a property or the end
+/// of one.
+fn accessor(src: &[u8], start: usize) -> bool {
+    let word = declared(src, start).0;
+    is(src, word, b"get") || is(src, word, b"set") || is(src, start, b"end") && is(src, blanks_end(src, start + 3), b"property")
+}
+
+/// True when the statement at `start` cannot stand in a routine.
+fn declares(src: &[u8], start: usize) -> bool {
+    let (word, exposed) = declared(src, start);
+    let (text, length) = lower(src, word);
+    match &text[..length] {
+        b"get" | b"set" => false,
+        b"sub" | b"function" | b"property" | b"operator" | b"class" | b"module" | b"structure" | b"interface" | b"enum"
+        | b"namespace" => starts_word(src, blanks_end(src, word + length)),
+        _ => exposed,
+    }
+}
+
+/// True when an operand starts at `start`, and not the rest of an expression.
+fn begins(src: &[u8], start: usize) -> bool {
+    let next = at(src, start + 1);
+    match at(src, start) {
+        b'0'..=b'9' | b'"' => true,
+        // `Locate , 2` leaves out the first.
+        b',' => true,
+        b'#' => next.is_ascii_alphanumeric(),
+        b'$' => next == b'"',
+        b'&' => matches!(next, b'h' | b'H' | b'o' | b'O'),
+        b'-' => !is_break(next) && next != b'=' && blanks_end(src, start + 1) == start + 1,
+        _ if continuation(src, start).is_some() => false,
+        _ if starts_word(src, start) => {
+            let (text, length) = lower(src, start);
+            level(&text[..length]).is_none()
+                && !matches!(
+                    &text[..length],
+                    b"as" | b"in" | b"then" | b"else" | b"when" | b"handles" | b"implements" | b"rem" | b"with"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// The level of an operator that is a word.
+fn level(word: &[u8]) -> Option<Level> {
+    Some(match word {
+        b"to" | b"step" => Level::Range,
+        b"xor" => Level::Xor,
+        b"or" | b"orelse" => Level::Or,
+        b"and" | b"andalso" => Level::And,
+        b"is" | b"isnot" | b"like" => Level::Compare,
+        b"mod" => Level::Modulo,
+        _ => return None,
+    })
+}
+
+/// What stands behind a word that starts a clause of a query.
+fn clause(word: &[u8]) -> Option<Clause> {
+    Some(match word {
+        b"where" | b"on" | b"equals" | b"join" | b"in" | b"while" => Clause::Values,
+        b"let" | b"select" | b"by" | b"into" | b"from" | b"aggregate" => Clause::Stores,
+        b"order" | b"group" | b"skip" | b"take" => Clause::Words,
+        b"distinct" | b"ascending" | b"descending" => Clause::Ends,
+        _ => return None,
+    })
+}
+
+/// True when a line that starts at `start` goes on with a query.
+fn goes_on(src: &[u8], start: usize) -> bool {
+    let (text, length) = lower(src, start);
+    let next = blanks_end(src, start + length);
+    let what = match &text[..length] {
+        b"while" | b"ascending" | b"descending" => return false,
+        word => clause(word),
+    };
+    match what {
+        None => false,
+        Some(Clause::Ends) => ends_line(src, next) || starts_word(src, next),
+        Some(_) if is(src, next, b"case") => false,
+        Some(_) => next > start + length && !matches!(at(src, next), b'=' | b'.' | b')') || ends_line(src, next),
+    }
 }
