@@ -7502,112 +7502,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    pub(crate) fn lua_local_declaration(&mut self, id: u32) {
-        let line = self.line(id);
-        let raw = self.text_string(id);
-        if raw.contains("require") {
-            if let Some((lhs, rhs)) = raw.split_once('=') {
-                let rhs_t = rhs.trim();
-                if rhs_t.starts_with("require") {
-                    let bytes = rhs_t.as_bytes();
-                    let mut i = 0;
-                    while i < bytes.len() {
-                        if bytes[i] == b'"' || bytes[i] == b'\'' {
-                            let q = bytes[i];
-                            i += 1;
-                            let mut val = String::new();
-                            while i < bytes.len() && bytes[i] != q {
-                                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                                    i += 1;
-                                }
-                                val.push(bytes[i] as char);
-                                i += 1;
-                            }
-                            let alias = lhs
-                                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                                .filter(|s| !s.is_empty() && *s != "local")
-                                .last()
-                                .unwrap_or("")
-                                .to_string();
-                            if !val.is_empty() && !alias.is_empty() {
-                                self.facts.imports.push(Import {
-                                    line,
-                                    module: val,
-                                    alias,
-                                    kind: IMPORT_MODULE,
-                                    ..Import::default()
-                                });
-                                return;
-                            }
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-        }
-        // Emit assignment event for `local a, b = expr1, expr2`
-        let children = self.children(id);
-        let namelist = children.iter().copied().find(|&c| self.kind(c) == "namelist");
-        let exprlist = children.iter().copied().find(|&c| self.kind(c) == "expression_list");
-        if let (Some(nl), Some(el)) = (namelist, exprlist) {
-            let targets: Vec<String> = self
-                .children(nl)
-                .into_iter()
-                .filter_map(|c| self.leaf_name(c))
-                .collect();
-            let mut vals: Vec<String> = Vec::new();
-            for ec in self.children(el) {
-                let eck = self.kind(ec);
-                if matches!(eck, "nil" | "true" | "false") {
-                    vals.push(format!("[\"n\",\"{eck}\"]"));
-                    continue;
-                }
-                if self.is_layout(ec) || eck == "," {
-                    continue;
-                }
-                if eck == "function_expression" {
-                    if let Some(t) = targets.get(vals.len()) {
-                        self.bound.push((ec, t.clone()));
-                    }
-                }
-                let f = self.form(ec);
-                vals.push(if f.is_empty() { "0".to_string() } else { f });
-            }
-            if !targets.is_empty() && !vals.is_empty() {
-                let val = if vals.len() == 1 {
-                    vals.remove(0)
-                } else {
-                    format!("[\"t\",[{}]]", vals.join(","))
-                };
-                self.lexer_event(b'a', line, &targets, &val, false);
-                return;
-            }
-        } else if let Some(nl) = namelist {
-            let names: Vec<String> = self
-                .children(nl)
-                .into_iter()
-                .filter_map(|c| self.leaf_name(c))
-                .map(|nm| {
-                    let mut n = String::from("[\"n\",");
-                    push_string(&mut n, &nm);
-                    n.push(']');
-                    n
-                })
-                .collect();
-            if !names.is_empty() {
-                let val = if names.len() == 1 {
-                    names.into_iter().next().unwrap()
-                } else {
-                    format!("[\"t\",[{}]]", names.join(","))
-                };
-                self.lexer_event(b'x', line, &[], &val, false);
-                return;
-            }
-        }
-        self.expression_statement(id);
-    }
-
     pub(crate) fn cs_using(&mut self, id: u32) {
         let line = self.line(id);
         let raw = self.text_string(id);
@@ -8500,37 +8394,6 @@ fn dotted_piece(text: &str) -> bool {
                 return format!("[\"c\",{idx},0,{args}]");
             }
         }
-        if self.facts.tag == "LUA" && kind == "method_call" {
-            if let Some(cached) = self.call_texts.get(&id) {
-                return cached.clone();
-            }
-            let ch = self.children(id);
-            let recv = ch.first().copied();
-            let tail = ch.iter().copied().find(|&c| self.kind(c) == "method_call_tail");
-            let tail_ch = tail.map(|t| self.children(t)).unwrap_or_else(|| ch.clone());
-            let method = tail_ch
-                .iter()
-                .copied()
-                .skip_while(|&c| self.kind(c) != ":")
-                .find(|&c| self.kind(c) == "identifier")
-                .map(|n| self.text_string(n))
-                .unwrap_or_default();
-            let ca = tail_ch.iter().copied().find(|&c| self.kind(c) == "call_arguments");
-            let recv_form = recv.map(|r| self.form(r)).filter(|s| !s.is_empty()).unwrap_or_else(|| "0".to_string());
-            let recv_path = recv.map(|r| self.path_of(r)).unwrap_or_default();
-            let full_path = if method.is_empty() {
-                recv_path
-            } else if recv_path.is_empty() {
-                method
-            } else {
-                format!("{recv_path}.{method}")
-            };
-            let index = self.push_call(full_path, self.line(id));
-            let args = ca.map(|a| self.arguments(a)).unwrap_or_else(|| "[]".to_string());
-            let out = format!("[\"c\",{index},{recv_form},{args}]");
-            self.call_texts.insert(id, out.clone());
-            return out;
-        }
         if self.kinds.calls.contains(&kind) {
             if self.facts.tag == "PHP" {
                 if let Some(out) = self.php_qualified_call(id) {
@@ -8877,168 +8740,10 @@ fn dotted_piece(text: &str) -> bool {
             }
             return format!("[\"m\",[{}]]", parts.join(","));
         }
-        if self.facts.tag == "LUA" && matches!(kind, "true" | "false" | "nil") {
-            return format!("[\"n\",\"{kind}\"]");
-        }
-        if self.facts.tag == "LUA"
-            && matches!(
-                kind,
-                "concatenation" | "arithmetic" | "comparison" | "binary_expression" | "unary_expression" | "paren_expression"
-            )
-        {
-            let mut parts = Vec::new();
-            for c in self.children(id) {
-                let ck = self.kind(c);
-                if matches!(ck, "nil" | "true" | "false") {
-                    parts.push(format!("[\"n\",\"{ck}\"]"));
-                    continue;
-                }
-                if matches!(ck, "string" | "number") {
-                    parts.push("0".to_string());
-                    continue;
-                }
-                if self.is_layout(c)
-                    || matches!(
-                        ck,
-                        "+" | "-" | "*" | "/" | "//" | "%" | "^" | ".." | "==" | "~=" | "<" | ">" | "<=" | ">=" | "&" | "|" | "~" | "<<" | ">>" | "#" | "and" | "or" | "not" | "(" | ")"
-                    )
-                {
-                    continue;
-                }
-                let v = self.form(c);
-                if !v.is_empty() {
-                    parts.push(v);
-                }
-            }
-            if parts.is_empty() {
-                return "0".to_string();
-            }
-            if parts.len() == 1 {
-                return parts.into_iter().next().unwrap();
-            }
-            return format!("[\"m\",[{}]]", parts.join(","));
-        }
-        if self.facts.tag == "LUA" && kind == "index" {
-            let mut parts = Vec::new();
-            for c in self.children(id) {
-                let ck = self.kind(c);
-                if ck == "index_expression" {
-                    for ic in self.children(c) {
-                        let ick = self.kind(ic);
-                        if matches!(ick, "nil" | "true" | "false") {
-                            parts.push(format!("[\"n\",\"{ick}\"]"));
-                        } else if !self.is_layout(ic) && !matches!(ick, "[" | "]") {
-                            let f = self.form(ic);
-                            if !f.is_empty() && f != "0" {
-                                parts.push(f);
-                            }
-                        }
-                    }
-                } else if !self.is_layout(c) {
-                    let f = self.form(c);
-                    if !f.is_empty() && f != "0" {
-                        parts.push(f);
-                    }
-                }
-            }
-            if parts.is_empty() {
-                return "0".to_string();
-            }
-            if parts.len() == 1 {
-                return parts.into_iter().next().unwrap();
-            }
-            return format!("[\"m\",[{}]]", parts.join(","));
-        }
-        if self.facts.tag == "LUA" && kind == "table_constructor" {
-            let mut parts = Vec::new();
-            for child in self.children(id) {
-                let ck = self.kind(child);
-                if matches!(ck, "nil" | "true" | "false") {
-                    parts.push(format!("[\"n\",\"{ck}\"]"));
-                    continue;
-                }
-                if matches!(ck, "string" | "number") {
-                    parts.push("0".to_string());
-                    continue;
-                }
-                if self.is_layout(child) || matches!(ck, "{" | "}" | "," | ";") {
-                    continue;
-                }
-                if ck == "named_field" {
-                    let fch = self.children(child);
-                    let key = fch.first().map(|&n| self.text_string(n)).unwrap_or_default();
-                    let rhs = fch.iter().rev().copied().find(|&n| {
-                        let nk = self.kind(n);
-                        Some(n) != fch.first().copied() && (matches!(nk, "nil" | "true" | "false" | "string" | "number") || (!self.is_layout(n) && nk != "="))
-                    });
-                    let val = rhs
-                        .map(|n| {
-                            let nk = self.kind(n);
-                            if matches!(nk, "nil" | "true" | "false") {
-                                format!("[\"n\",\"{nk}\"]")
-                            } else if matches!(nk, "string" | "number") {
-                                "0".to_string()
-                            } else {
-                                let f = self.form(n);
-                                if f.is_empty() { "0".to_string() } else { f }
-                            }
-                        })
-                        .unwrap_or_else(|| "0".to_string());
-                    if !key.is_empty() {
-                        let mut kf = String::from("[\"n\",");
-                        push_string(&mut kf, &key);
-                        kf.push(']');
-                        parts.push(format!("[\"m\",[{}]]", format!("{kf},{val}")));
-                    } else {
-                        parts.push(val);
-                    }
-                } else if ck == "keyed_field" {
-                    let fch = self.children(child);
-                    let mut fparts = Vec::new();
-                    for fc in fch {
-                        let fck = self.kind(fc);
-                        if matches!(fck, "nil" | "true" | "false") {
-                            fparts.push(format!("[\"n\",\"{fck}\"]"));
-                        } else if matches!(fck, "string" | "number") {
-                            fparts.push("0".to_string());
-                        } else if !self.is_layout(fc) && !matches!(fck, "=" | "[" | "]") {
-                            // `[expr] = value`: the key is the expression inside
-                            // the brackets, and a bare name there is a name the
-                            // lexer reads. Read as the bracket_key's opaque child
-                            // it wrote the constant 0 and every `[ERROR] = ...`
-                            // entry lost its key.
-                            let v = if fck == "bracket_key" {
-                                self.children(fc)
-                                    .into_iter()
-                                    .find(|&n| !self.is_layout(n) && !matches!(self.kind(n), "[" | "]"))
-                                    .map(|n| self.form(n))
-                                    .unwrap_or_default()
-                            } else {
-                                self.form(fc)
-                            };
-                            fparts.push(if v.is_empty() { "0".to_string() } else { v });
-                        }
-                    }
-                    if fparts.len() == 1 {
-                        parts.push(fparts.remove(0));
-                    } else if fparts.len() > 1 {
-                        parts.push(format!("[\"m\",[{}]]", fparts.join(",")));
-                    }
-                } else {
-                    let v = self.form(child);
-                    parts.push(if v.is_empty() { "0".to_string() } else { v });
-                }
-            }
-            return if parts.is_empty() {
-                "0".to_string()
-            } else {
-                format!("[\"m\",[{}]]", parts.join(","))
-            };
-        }
         if matches!(
             kind,
             "member" | "safe_member" | "scope" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression"
-        ) && matches!(self.facts.tag.as_str(), "PHP" | "LUA" | "DART" | "R") {
+        ) && matches!(self.facts.tag.as_str(), "PHP" | "DART" | "R") {
             let p = self.path_of(id);
             if !p.is_empty() && !p.starts_with('.') {
                 let mut out = String::from("[\"n\",");
@@ -10792,22 +10497,6 @@ fn dotted_piece(text: &str) -> bool {
             }
         }
         let (path, mut receiver) = self.call_target(callee, receiver_call);
-        // `concat { ... }` / `require "mod"`: a Lua call without parentheses is
-        // read by the one-pass lexer as the callee's name beside its argument,
-        // never as a call with a receiver. Write the name into the receiver
-        // slot so the two records agree on it.
-        if self.facts.tag == "LUA" && receiver == "0" && matches!(self.kind(callee), "identifier" | "property_identifier") {
-            if let Some(list) = children.iter().copied().find(|&child| self.kind(child) == "call_arguments") {
-                let parenthesised = self.children(list).first().is_some_and(|&c| self.kind(c) == "paren_arguments");
-                if !parenthesised {
-                    let name = self.text_string(callee);
-                    let mut out = String::from("[\"n\",");
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    receiver = out;
-                }
-            }
-        }
         // A function literal is not a name: `go func() { … }()` has no callee to
         // record, and writing a call with an empty path invented an entry the
         // lexer never had — the literal's own invocation is not an edge.
@@ -11225,36 +10914,6 @@ fn dotted_piece(text: &str) -> bool {
     }
 
     pub(crate) fn arguments(&mut self, list: u32) -> String {
-        if self.facts.tag == "LUA" && self.kind(list) == "call_arguments" {
-            self.delim_depth += 1;
-            let mut items: Vec<String> = Vec::new();
-            let ch = self.children(list);
-            if let Some(&first_c) = ch.first() {
-                let fk = self.kind(first_c);
-                if fk == "paren_arguments" {
-                    if let Some(el) = self.children(first_c).into_iter().find(|&c| self.kind(c) == "expression_list") {
-                        for ec in self.children(el) {
-                            let eck = self.kind(ec);
-                            if matches!(eck, "nil" | "true" | "false") {
-                                items.push(format!("[\"n\",\"{eck}\"]"));
-                            } else if matches!(eck, "string" | "number" | "...") {
-                                items.push("0".to_string());
-                            } else if !self.is_layout(ec) && eck != "," {
-                                let f = self.form(ec);
-                                items.push(if f.is_empty() { "0".to_string() } else { f });
-                            }
-                        }
-                    }
-                } else if fk == "string" {
-                    items.push("0".to_string());
-                } else {
-                    let f = self.form(first_c);
-                    items.push(if f.is_empty() { "0".to_string() } else { f });
-                }
-            }
-            self.delim_depth -= 1;
-            return format!("[{}]", items.join(","));
-        }
         self.delim_depth += 1;
         let mut out = "[".to_string();
         let mut first = true;
@@ -11431,7 +11090,7 @@ fn dotted_piece(text: &str) -> bool {
                     format!("{base}.{name}")
                 }
             }
-            "index" if matches!(self.facts.tag.as_str(), "PAS" | "LUA") => {
+            "index" if self.facts.tag == "PAS" => {
                 self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default()
             }
             // `std::chrono::steady_clock::now()`: a C++ qualified name is its
