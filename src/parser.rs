@@ -88,6 +88,8 @@ const KT_CONTROL: [&str; 9] = ["if", "else", "for", "while", "do", "when", "try"
 /// opened as a symbol and its whole body was written on the module
 /// (QuantilesAlgorithm's `select`, 8 rows twice over).
 const JAVA_CONTROL: [&str; 9] = ["if", "else", "for", "while", "do", "switch", "try", "catch", "finally"];
+/// Python's own control words: `when`, `select` and `do` are names there.
+const PY_CONTROL: [&str; 10] = ["if", "elif", "else", "for", "while", "try", "except", "finally", "with", "match"];
 /// A word that continues the branch just closed instead of following it.
 const ARMS: [&str; 11] =
     ["else", "elif", "elsif", "elseif", "catch", "except", "finally", "rescue", "ensure", "when", "case"];
@@ -3831,7 +3833,12 @@ impl<'a> Parser<'a> {
             // Go's loop binds across `range`; `in` is an ordinary name there
             // (`for _, c := range in.comments` read the receiver `in` as the
             // keyword and bound `range` as the variable).
-            let binders: &[&[u8]] = if self.lang.tag == "GO" { &[b"range"] } else { &[b"in", b"of", b"as"] };
+            // Python's `with f(lambda r: r in xs) as g:` binds across `as` alone.
+            let binders: &[&[u8]] = match self.lang.tag {
+                "GO" => &[b"range"],
+                "PY" if self.word_at(stmt, head).as_deref() != Some("for") => &[b"as"],
+                _ => &[b"in", b"of", b"as"],
+            };
             if depth <= 1 && token.kind == Kind::Ident && index > head && binders.contains(&self.raw(token)) {
                 return Some(index);
             }
@@ -4087,21 +4094,22 @@ impl<'a> Parser<'a> {
     /// from the `with`, the value was a tuple of every item and the CST's one
     /// call had no partner. The last comma at the clause's own depth is the
     /// boundary, so commas inside an item's call or literal do not split it.
+    /// `with (a(), b() as c):` keeps its items in one group, which the item
+    /// does not close.
     fn with_item_start(&self, clause: &[Token]) -> usize {
         let mut depth = 0i32;
-        let mut start = 0;
-        for (index, token) in clause.iter().enumerate() {
+        for (index, token) in clause.iter().enumerate().rev() {
             if token.kind != Kind::Op {
                 continue;
             }
             match self.raw(token) {
-                b"(" | b"[" | b"{" => depth += 1,
-                b")" | b"]" | b"}" => depth -= 1,
-                b"," if depth == 0 => start = index + 1,
+                b")" | b"]" | b"}" => depth += 1,
+                b"(" | b"[" | b"{" if depth > 0 => depth -= 1,
+                b"," | b"(" if depth == 0 => return index + 1,
                 _ => {}
             }
         }
-        start
+        0
     }
 
     /// A word that opens a control header. Swift's `guard` and C#'s `lock` are
@@ -4112,6 +4120,9 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "KT" {
             return KT_CONTROL.contains(&word);
+        }
+        if self.lang.tag == "PY" {
+            return PY_CONTROL.contains(&word);
         }
         CONTROL.contains(&word) || (self.lang.tag == "SWIFT" && word == "guard") || (self.lang.tag == "CS" && word == "lock")
     }
@@ -5024,7 +5035,9 @@ impl<'a> Parser<'a> {
     fn indent_statement(&mut self, stmt: &[Token]) {
         let col = stmt[0].col;
         let word = self.head_word(stmt);
-        let arm = word.as_deref().is_some_and(|word| ARMS.contains(&word));
+        let colon = self.suite_colon(stmt);
+        // `case = 1` after a block assigns: a Python arm has its colon.
+        let arm = word.as_deref().is_some_and(|word| ARMS.contains(&word)) && (colon.is_some() || self.lang.tag != "PY");
         while self.frames.len() > 1 && self.top().col >= col {
             if self.top().col == col && arm && self.top().kind == FrameKind::Control {
                 self.event("[\"e\"]");
@@ -5039,7 +5052,6 @@ impl<'a> Parser<'a> {
         if self.import_of(stmt) {
             return;
         }
-        let colon = self.suite_colon(stmt);
         let header = &stmt[..colon.unwrap_or(stmt.len())];
         // A Python `case pattern:` is a branch label, not a statement: it opens
         // the arm's suite and writes no value. Falling through to
@@ -5053,6 +5065,11 @@ impl<'a> Parser<'a> {
         }
         if let Some((name, bases)) = self.class_head(header) {
             self.push_class(name, bases, col, None);
+        } else if self.lang.tag == "PY" && colon.is_none() {
+            // A Python block has a colon. `f = lambda a: a; b = 1` names a
+            // function that ends with its value, not with the line.
+            self.simple_statement(stmt);
+            return;
         } else if let Some(mut head) = self.function_head(header, true) {
             head.body = None;
             self.push_function(head, col, None);
@@ -5093,7 +5110,9 @@ impl<'a> Parser<'a> {
         let mut depth = 0;
         let mut lambda = 0;
         for (index, token) in stmt.iter().enumerate() {
-            if token.kind == Kind::Ident && self.raw(token) == b"lambda" {
+            // A lambda inside a bracket keeps its colon there: counted, it took
+            // the header's (`with p(o, lambda c: "D") as x:`).
+            if depth == 0 && token.kind == Kind::Ident && self.raw(token) == b"lambda" {
                 lambda += 1;
             }
             if token.kind != Kind::Op {
@@ -5105,6 +5124,10 @@ impl<'a> Parser<'a> {
                 b":" if depth == 0 && lambda > 0 => lambda -= 1,
                 b":" if depth == 0 => {
                     let first = self.head_word(stmt)?;
+                    // `match: str = "a"`: the soft keyword is a name here.
+                    if self.lang.tag == "PY" && index == 1 && matches!(first.as_str(), "match" | "case") {
+                        return None;
+                    }
                     let opens = self.is_control(first.as_str())
                         || self.lang.defs.contains(&first.as_str())
                         || self.lang.classes.contains(&first.as_str())
@@ -6381,7 +6404,16 @@ impl<'a> Parser<'a> {
                     sql_set = false;
                 }
             }
+            // `lambda *, k=v: None`: the `=` behind the word gives a parameter
+            // its default. An assigned lambda has its own `=` in front.
+            if self.lang.tag == "PY" && depth == 0 && token.kind == Kind::Ident && self.raw(token) == b"lambda" {
+                break;
+            }
             if token.kind != Kind::Op {
+                continue;
+            }
+            // `@d := null`: only `=` assigns in a Python statement.
+            if self.lang.tag == "PY" && self.raw(token) == b":=" {
                 continue;
             }
             // OCaml's `=` compares unless a keyword binds with it, and only
@@ -7023,6 +7055,22 @@ impl<'a> Parser<'a> {
         Some((name, bases))
     }
 
+    /// The colon of `name: Type`, outside every bracket.
+    fn annotation_colon(&self, toks: &[Token]) -> Option<usize> {
+        let mut depth = 0i32;
+        toks.iter().position(|token| {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" => depth -= 1,
+                    b":" => return depth == 0,
+                    _ => {}
+                }
+            }
+            false
+        })
+    }
+
     /// `name = function (a) {`, `name = (a) => ...`, `name <- function(a)`.
     fn assigned_head(&self, toks: &[Token]) -> Option<Head> {
         // `type Fn = (x: number) => void` is an assignment shape with a type on
@@ -7054,6 +7102,11 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "GO" && self.go_has_top_level_comma(&toks[..equal]) {
             return None;
         }
+        // Python: `f, g = lambda: 1, lambda: 2` and `f = lambda: 1, 2` bind
+        // tuples. A comma in front of a lambda's own colon is a parameter's.
+        if self.lang.tag == "PY" && (self.python_tuple(&toks[..equal]) || self.python_tuple(&toks[equal + 1..])) {
+            return None;
+        }
         // `if done := func() bool { … }(); done {`: the body of the function is
         // read, and the brace here is the header's.
         if self.go_header(toks) && toks.iter().any(|token| token.kind == Kind::Lambda) {
@@ -7071,11 +7124,14 @@ impl<'a> Parser<'a> {
         let go_typed_var = self.lang.tag == "GO"
             && self.word_at(toks, 0).as_deref() == Some("var")
             && toks.get(1).is_some_and(|t| t.kind == Kind::Ident);
+        // `on: Callable[[int], int] = lambda a: a`: the name of a Python lambda
+        // stands in front of its annotation, whatever that ends with.
+        let colon = if self.lang.tag == "PY" { self.annotation_colon(&toks[..equal]) } else { None };
         // Only the chain touching the `=`: `export const f`, `const f: T` name `f`.
         let mut start = if go_typed_var {
             1
         } else {
-            match equal.checked_sub(1).filter(|at| toks[*at].kind == Kind::Ident) {
+            match colon.unwrap_or(equal).checked_sub(1).filter(|at| toks[*at].kind == Kind::Ident) {
                 Some(at) => at,
                 // `const UPlotChart: FC<Props> = ({ data }) => {`: the token
                 // before the `=` is the annotation's own closing `>`, so the
@@ -7150,7 +7206,7 @@ impl<'a> Parser<'a> {
             }
         }
         let annotated = self.lang.tag != "LUA" && toks[start..equal].iter().any(|token| self.is_op(token, b":"));
-        let end = if annotated || go_typed_var { start + 1 } else { equal };
+        let end = colon.unwrap_or(if annotated || go_typed_var { start + 1 } else { equal });
         let (name, owner, _) = self.name_chain(&toks[..end], start);
         let rhs = &toks[equal + 1..];
         let mut skip = 0;
@@ -7171,7 +7227,7 @@ impl<'a> Parser<'a> {
         }
         if first.as_deref().is_some_and(|word| self.lang.defs.contains(&word) || word == "lambda") {
             let mut head = if first.as_deref() == Some("lambda") {
-                let colon = rhs.iter().position(|token| self.is_op(token, b":"))?;
+                let colon = self.lambda_colon(rhs, skip)?;
                 let params = self.params(&rhs[skip + 1..colon]);
                 Head { params, body: Some(equal + 1 + colon + 1), ..Head::default() }
             } else {
@@ -7243,6 +7299,44 @@ impl<'a> Parser<'a> {
             Some(token) if token.kind == Kind::Ident => vec![self.text(token)],
             _ => Vec::new(),
         }
+    }
+
+    /// The `:` that ends the parameters of the Python lambda at `at`. A default
+    /// may hold a lambda or a slice of its own (`lambda a=lambda: 1, b=c[1:]: a`).
+    fn lambda_colon(&self, toks: &[Token], at: usize) -> Option<usize> {
+        let (mut depth, mut open) = (0i32, 0);
+        for (index, token) in toks.iter().enumerate().skip(at) {
+            match self.raw(token) {
+                b"lambda" if token.kind == Kind::Ident && depth == 0 => open += 1,
+                b"(" | b"[" | b"{" if token.kind == Kind::Op => depth += 1,
+                b")" | b"]" | b"}" if token.kind == Kind::Op => depth -= 1,
+                b":" if token.kind == Kind::Op && depth == 0 => {
+                    open -= 1;
+                    if open == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether a comma outside every bracket and lambda's parameters makes the
+    /// value a tuple.
+    fn python_tuple(&self, toks: &[Token]) -> bool {
+        let (mut depth, mut at) = (0i32, 0);
+        while let Some(token) = toks.get(at) {
+            match self.raw(token) {
+                b"lambda" if token.kind == Kind::Ident && depth == 0 => at = self.lambda_colon(toks, at).unwrap_or(at),
+                b"(" | b"[" | b"{" if token.kind == Kind::Op => depth += 1,
+                b")" | b"]" | b"}" if token.kind == Kind::Op => depth -= 1,
+                b"," if token.kind == Kind::Op && depth == 0 => return true,
+                _ => {}
+            }
+            at += 1;
+        }
+        false
     }
 
     fn lambda_head(&self, stmt: &[Token]) -> Head {
@@ -9346,6 +9440,14 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "CS" && self.is_op(&inner[0], b"(") {
             return false;
         }
+        // `(await db.get(k)).private = True`: a Python group that calls or
+        // holds an operator word is a value without a name.
+        if self.lang.tag == "PY"
+            && (inner.iter().any(|token| self.is_op(token, b"("))
+                || inner.windows(2).any(|pair| pair[0].kind == Kind::Ident && pair[1].kind == Kind::Ident))
+        {
+            return false;
+        }
         let mut i = 0;
         while i < inner.len() {
             let token = &inner[i];
@@ -9565,8 +9667,9 @@ impl<'a> Parser<'a> {
         }
         let bound = self.target_path(target);
         // `{ a = true, b = null }`: a literal default is not a bound name, so
-        // the CST keeps neither. `undefined` is an identifier and it does.
-        if matches!(bound.as_deref(), Some("true" | "false" | "null")) {
+        // the CST keeps neither. `undefined` is an identifier and it does, and
+        // so are all three words in Python.
+        if self.lang.tag != "PY" && matches!(bound.as_deref(), Some("true" | "false" | "null")) {
             return Vec::new();
         }
         bound.into_iter().collect()
@@ -9740,47 +9843,11 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "SWIFT" | "ZIG") {
-            let mut depth = 0i32;
-            for (index, token) in targets.iter().enumerate() {
-                if token.kind != Kind::Op {
-                    continue;
-                }
-                match self.raw(token) {
-                    b"(" | b"[" | b"{" => depth += 1,
-                    b")" | b"]" | b"}" => depth -= 1,
-                    b":" if depth == 0 => {
-                        trimmed = targets[..index].to_vec();
-                        targets = &trimmed;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        } else if matches!(self.lang.tag, "TS" | "TSX") {
-            // `const Proto: Omit<ValueMatcher<any, any>, "value"> = {`: the
-            // annotation is a type, not a target, and the commas inside its
-            // generic argument list sit at depth 0 for a reader that counts
-            // only brackets. One binding was read as four names the CST never
-            // writes. A colon inside a destructuring pattern is at depth 1 and
-            // is left for `unpack_one` to read as a rename.
-            let mut depth = 0i32;
-            let mut colon = None;
-            for (index, token) in targets.iter().enumerate() {
-                if token.kind == Kind::Op {
-                    match self.raw(token) {
-                        b"(" | b"[" | b"{" => depth += 1,
-                        b")" | b"]" | b"}" => depth -= 1,
-                        b":" if depth == 0 => {
-                            colon = Some(index);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(at) = colon {
-                trimmed = targets[..at].to_vec();
+        // `a: dict[str, int] = {}`: Python's annotation names no target either.
+        // A one-line suite (`if c: x = 1`) was split at its colon before this.
+        if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "SWIFT" | "ZIG" | "PY") {
+            if let Some(colon) = self.annotation_colon(targets) {
+                trimmed = targets[..colon].to_vec();
                 targets = &trimmed;
             }
         }
