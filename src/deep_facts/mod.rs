@@ -38,7 +38,6 @@ mod awk;
 mod bash;
 mod c;
 mod clojure;
-#[path = "cobol_walk.rs"]
 mod cobol;
 mod cpp;
 mod crystal;
