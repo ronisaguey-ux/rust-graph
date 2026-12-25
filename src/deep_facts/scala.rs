@@ -2632,7 +2632,93 @@ impl<'a> Walker<'a> {
                 Some(callee) => self.form(callee),
                 None => "0".to_string(),
             }),
+            "type_ascription" | "annotation" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), ":" | "@" | "type_arguments"))
+                    .collect();
+                Some(match items.len() {
+                    0 => "0".to_string(),
+                    1 => self.form(items[0]),
+                    _ => self.merge_form(&items),
+                })
+            }
+            "lambda_expression" => {
+                let children = self.children(id);
+                let body = children
+                    .iter()
+                    .position(|&child| self.kind(child) == "=>")
+                    .and_then(|at| children.get(at + 1).copied());
+                Some(match body {
+                    Some(node) => self.form(node),
+                    None => "0".to_string(),
+                })
+            }
             _ => None,
+        }
+    }
+
+    /// Form the right-hand side of a Scala `val`/`var` definition, descending
+    /// through block/try/if/val initializer wrappers that `form()` treats as
+    /// statements elsewhere.
+    fn scala_val_form(&mut self, id: u32) -> String {
+        match self.kind(id) {
+            "expression_statement" | "try_body" | "catch_clause" | "catch_block" | "finally_clause" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| !self.is_layout(c) && !matches!(self.kind(c), "catch" | "finally" | "{" | "}"))
+                    .collect();
+                self.scala_merge_val_forms(&items)
+            }
+            "block" | "try_statement" | "if_statement" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| {
+                        !self.is_layout(c)
+                            && !matches!(self.kind(c), "{" | "}" | ";" | "try" | "if" | "else")
+                    })
+                    .collect();
+                self.scala_merge_val_forms(&items)
+            }
+            "case_clause" => {
+                let children = self.children(id);
+                let body: Vec<u32> = children
+                    .iter()
+                    .position(|&c| self.kind(c) == "=>")
+                    .map(|at| children[at + 1..].iter().copied().filter(|&c| !self.is_layout(c)).collect())
+                    .unwrap_or_default();
+                self.scala_merge_val_forms(&body)
+            }
+            "val_definition" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| {
+                        !self.is_layout(c)
+                            && !matches!(self.kind(c), "definition_modifiers" | "val" | "var" | ":" | "=" | ",")
+                    })
+                    .collect();
+                self.scala_merge_val_forms(&items)
+            }
+            _ => self.form(id),
+        }
+    }
+
+    fn scala_merge_val_forms(&mut self, items: &[u32]) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for &item in items {
+            let part = self.scala_val_form(item);
+            if part != "0" {
+                parts.push(part);
+            }
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.remove(0),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
         }
     }
 }
@@ -2713,7 +2799,7 @@ impl<'a> Walker<'a> {
         let children = self.children(id);
         if let Some(at) = children.iter().position(|&child| self.text_string(child) == "=") {
             if let Some(&value) = children.get(at + 1) {
-                let form = self.form(value);
+                let form = self.scala_val_form(value);
                 // The one-pass reader files a `val`/`var` with an initialiser
                 // as an `a` event naming the bound identifier. Reading only the
                 // value left every member of a trait/object body without that
@@ -2727,13 +2813,39 @@ impl<'a> Walker<'a> {
                 // Only the first was read, so `b` was missing from every such
                 // line.
                 let colon = children[..at].iter().position(|&child| self.text_string(child) == ":").unwrap_or(at);
-                let names: Vec<String> = children[..colon]
-                    .iter()
-                    .filter(|&&child| self.kind(child) == "identifier")
-                    .map(|&child| self.text_string(child))
-                    .collect();
+                let mut names: Vec<String> = Vec::new();
+                for &child in &children[..colon] {
+                    match self.kind(child) {
+                        "identifier" => names.push(self.text_string(child)),
+                        "parenthesized_expression" => {
+                            for item in self.children(child) {
+                                match self.kind(item) {
+                                    "identifier" => names.push(self.text_string(item)),
+                                    "typed_binding" => {
+                                        if let Some(ident) = self.children(item).into_iter().find(|&c| self.kind(c) == "identifier") {
+                                            names.push(self.text_string(ident));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "binary" => {
+                            let parts: Vec<String> = self
+                                .children(child)
+                                .into_iter()
+                                .filter(|&c| self.kind(c) == "identifier")
+                                .map(|c| self.text_string(c))
+                                .collect();
+                            if parts.len() >= 2 && self.children(child).into_iter().any(|c| self.kind(c) == "::") {
+                                names.push(parts.join("."));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let line = self.line(id);
                 if !names.is_empty() {
-                    let line = self.line(id);
                     // The lexer also binds a val whose initialiser is a
                     // constructor call to the class it builds
                     // (`val bldr = new JLSBuilder(..)` binds `bldr` to
@@ -2745,6 +2857,8 @@ impl<'a> Walker<'a> {
                         }
                     }
                     self.lexer_event(b'a', line, &names, &form, false);
+                } else if form != "0" {
+                    self.lexer_event(b'x', line, &[], &form, false);
                 }
             }
         }

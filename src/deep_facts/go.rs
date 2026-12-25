@@ -8061,9 +8061,65 @@ impl<'a> Walker<'a> {
         let line = self.line(id);
         let mut parts: Vec<String> = Vec::new();
         let mut selectors: Vec<u32> = Vec::new();
+        let flush = |this: &mut Self, parts: &mut Vec<String>, selectors: &mut Vec<u32>| {
+            if selectors.is_empty() {
+                if parts.is_empty() {
+                    return;
+                }
+                let alias = parts.last().cloned().unwrap_or_default();
+                this.facts.imports.push(Import {
+                    line,
+                    module: parts.join("."),
+                    name: String::new(),
+                    alias,
+                    kind: IMPORT_MODULE,
+                });
+                parts.clear();
+                return;
+            }
+            let module = parts.join(".");
+            for &selector in selectors.iter() {
+                if this.is_layout(selector) || matches!(this.kind(selector), "import_selectors" | "," | "{" | "}") {
+                    continue;
+                }
+                // `{Failure => Bad}`: one selector node carrying both names. Emitted as
+                // two imports before, which is not what the source states and left every
+                // Scala rename disagreeing with the lexer.
+                if this.kind(selector) == "import_selector" {
+                    let names: Vec<String> = this
+                        .children(selector)
+                        .into_iter()
+                        .filter(|&child| !this.is_layout(child) && this.kind(child) != "=>")
+                        .map(|child| this.text_string(child))
+                        .collect();
+                    if let Some(name) = names.first().cloned() {
+                        let alias = names.get(1).cloned().unwrap_or_else(|| name.clone());
+                        this.facts.imports.push(Import {
+                            line,
+                            module: module.clone(),
+                            name,
+                            alias,
+                            kind: IMPORT_MODULE,
+                        });
+                        continue;
+                    }
+                }
+                let name = this.text_string(selector);
+                this.facts.imports.push(Import {
+                    line,
+                    module: module.clone(),
+                    name: name.clone(),
+                    alias: name,
+                    kind: IMPORT_MODULE,
+                });
+            }
+            parts.clear();
+            selectors.clear();
+        };
         for child in self.children(id) {
             match self.kind(child) {
                 "import" => {}
+                "," => flush(self, &mut parts, &mut selectors),
                 "import_selectors" => selectors = self.children(child),
                 "identifier" | "simple_identifier" | "type_identifier" | "_" | "wildcard" => {
                     parts.push(self.text_string(child))
@@ -8071,56 +8127,7 @@ impl<'a> Walker<'a> {
                 _ => {}
             }
         }
-        if selectors.is_empty() {
-            if parts.is_empty() {
-                return;
-            }
-            let alias = parts.last().cloned().unwrap_or_default();
-            self.facts.imports.push(Import {
-                line,
-                module: parts.join("."),
-                name: String::new(),
-                alias,
-                kind: IMPORT_MODULE,
-            });
-            return;
-        }
-        let module = parts.join(".");
-        for selector in selectors {
-            if self.is_layout(selector) || matches!(self.kind(selector), "import_selectors" | "," | "{" | "}") {
-                continue;
-            }
-            // `{Failure => Bad}`: one selector node carrying both names. Emitted as
-            // two imports before, which is not what the source states and left every
-            // Scala rename disagreeing with the lexer.
-            if self.kind(selector) == "import_selector" {
-                let names: Vec<String> = self
-                    .children(selector)
-                    .into_iter()
-                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "=>")
-                    .map(|child| self.text_string(child))
-                    .collect();
-                if let Some(name) = names.first().cloned() {
-                    let alias = names.get(1).cloned().unwrap_or_else(|| name.clone());
-                    self.facts.imports.push(Import {
-                        line,
-                        module: module.clone(),
-                        name,
-                        alias,
-                        kind: IMPORT_MODULE,
-                    });
-                    continue;
-                }
-            }
-            let name = self.text_string(selector);
-            self.facts.imports.push(Import {
-                line,
-                module: module.clone(),
-                name: name.clone(),
-                alias: name,
-                kind: IMPORT_MODULE,
-            });
-        }
+        flush(self, &mut parts, &mut selectors);
     }
 
     /// `import a.b.C` and `import a.b.C as D`: one module, and the alias the
