@@ -39,7 +39,7 @@ PROSE = (
     (
         "The C family",
         "tests/c_family_reader.rs",
-        "C, C++, Java, C#, Go, Kotlin, Scala and Swift read through one walk and one",
+        "C, C++, Java, C#, Go, Kotlin and Scala read through one walk and one",
     ),
     (
         "Go and Java",

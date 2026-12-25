@@ -11,7 +11,7 @@ test claims is listed here, and every listed construct is claimed by a test.
 
 ## JavaScript — `tests/js_coverage.rs`
 
-Covered (44):
+Covered (45):
 
 - private field holding a function keeps its marker
 - require in a comparison is not an import
@@ -57,10 +57,11 @@ Covered (44):
 - labelled statement
 - jQuery $this is a name, not this
 - a multi-line var list is one statement
+- a minified require after an object takes the name after the comma
 
-Known gaps (1):
+Known gaps (0):
 
-- arrow returning a class expression
+- none: every construct the table claims reads the same on both paths
 
 ## TypeScript — `tests/ts_coverage.rs`
 
@@ -104,7 +105,7 @@ Rows the guard excuses by reading its line (3):
 
 ## Python — `tests/python_coverage.rs`
 
-Covered (16):
+Covered (17):
 
 - indentation suites: if, for, with and try/except/else/finally
 - decorators: a plain one and a stacked one with arguments
@@ -122,10 +123,11 @@ Covered (16):
 - f-string: a named Unicode escape beside a field
 - f-string: an escaped brace pair reads the literal text as a name
 - f-string: a triple-quoted string inside a field
-
-Known gaps (1):
-
 - with: several items, continued, parenthesised and partly unbound
+
+Known gaps (0):
+
+- none: every construct the table claims reads the same on both paths
 
 ## Rust — `tests/rust_coverage.rs`
 
@@ -194,7 +196,7 @@ readers go through, never a per-language guard.
 
 ## Languages claimed by named tests
 
-- **The C family** (`tests/c_family_reader.rs`): C, C++, Java, C#, Go, Kotlin, Scala and Swift read through one walk and one.
+- **The C family** (`tests/c_family_reader.rs`): C, C++, Java, C#, Go, Kotlin and Scala read through one walk and one.
 - **Go and Java** (`tests/facts_go_java.rs`): the facts a Go or Java file must produce, asserted by named tests.
 
 ## What neither reader claims
