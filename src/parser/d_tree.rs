@@ -1,6 +1,7 @@
-//! The tree both readers of D and of Groovy build: `src/parser/d.rs` from tokens
-//! and `src/deep_facts/d.rs` from the CST. What it records is in `d_record.rs`
-//! and in `groovy_record.rs`.
+//! The tree both readers of D, Groovy, Swift and Perl build, each pair for its own
+//! language: `src/parser/d.rs` from tokens and `src/deep_facts/d.rs` from the CST.
+//! What it records is in `d_record.rs`, `groovy_record.rs`, `swift_record.rs` and
+//! `perl_record.rs`.
 
 use super::fortran::MAX_DEPTH;
 
@@ -11,12 +12,14 @@ pub(crate) struct Expr {
     pub end: u32,
     /// It is declared public. Only Swift says so.
     pub shown: bool,
-    height: u32,
+    pub(super) height: u32,
 }
 
 pub(crate) enum Node {
     /// A number, a string, a basic type, `null`: names nothing.
     Constant,
+    /// What a text says, where it may name something. Only Perl keeps it.
+    Text(String),
     Name(String),
     /// A name that is declared, and its type if there is one.
     Declared(Option<Box<Expr>>, String),
@@ -88,7 +91,7 @@ pub(crate) struct Module {
 impl Node {
     pub(crate) fn each(&self, see: &mut dyn FnMut(&Expr)) {
         match self {
-            Node::Constant | Node::Name(_) | Node::Declared(None, _) | Node::Import(_) | Node::Return(None) => {}
+            Node::Constant | Node::Text(_) | Node::Name(_) | Node::Declared(None, _) | Node::Import(_) | Node::Return(None) => {}
             Node::Merge(items) | Node::Body(items) | Node::Case(items) => items.iter().for_each(see),
             Node::Member(inner, ..) | Node::Declared(Some(inner), _) | Node::Return(Some(inner)) => see(inner),
             Node::Call(base, items) | Node::Index(base, items) | Node::Instance(base, items) => {

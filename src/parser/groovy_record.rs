@@ -191,7 +191,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// on the way there is written first.
     fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
         match &expr.node {
-            Node::Constant | Node::Case(_) => {}
+            Node::Constant | Node::Text(_) | Node::Case(_) => {}
             Node::Name(name) => atoms.push(atom(name)),
             Node::Declared(of, name) => {
                 self.typed(name, of.as_deref().and_then(Expr::path));

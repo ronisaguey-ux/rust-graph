@@ -221,7 +221,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// on the way there is written first.
     fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
         match &expr.node {
-            Node::Constant | Node::Case(_) => {}
+            Node::Constant | Node::Text(_) | Node::Case(_) => {}
             Node::Name(_) | Node::Member(..) if refers(expr) => self.called(expr, &[], atoms),
             Node::Name(name) if name.starts_with('.') => {}
             Node::Name(name) => atoms.push(atom(&own(name))),

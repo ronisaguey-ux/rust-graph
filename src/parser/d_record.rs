@@ -116,7 +116,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// on the way there is written first.
     fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
         match &expr.node {
-            Node::Constant => {}
+            Node::Constant | Node::Text(_) => {}
             Node::Name(name) => atoms.push(atom(name)),
             Node::Declared(of, name) => {
                 self.declare(of.as_deref(), name, atoms);
