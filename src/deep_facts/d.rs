@@ -167,7 +167,7 @@ impl Walker<'_> {
             "lambda" => {
                 let given = self.d_find(&parts, "parameter_name").map(|name| Expr::declared(self.text(name), line));
                 let params = given.map_or_else(|| self.d_inside(&parts, "lambda_parameters", depth), |name| vec![name]);
-                Node::Routine(Box::new(Routine { name: None, params, body: self.d_definition(&parts, depth) }))
+                Node::Routine(Box::new(Routine { params, body: self.d_definition(&parts, depth), ..Routine::default() }))
             }
             "function_body" => Node::Routine(Box::new(Routine { body: self.d_definition(&[id], depth), ..Routine::default() })),
             "block" => Node::Body(items()),

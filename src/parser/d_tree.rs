@@ -1,5 +1,6 @@
-//! The tree both readers of D build: `src/parser/d.rs` from tokens and
-//! `src/deep_facts/d.rs` from the CST. What it records is in `d_record.rs`.
+//! The tree both readers of D and of Groovy build: `src/parser/d.rs` from tokens
+//! and `src/deep_facts/d.rs` from the CST. What it records is in `d_record.rs`
+//! and in `groovy_record.rs`.
 
 use super::fortran::MAX_DEPTH;
 
@@ -51,6 +52,8 @@ pub(crate) struct Routine {
     pub params: Vec<Expr>,
     /// The contracts, and what stands in braces or after `=>`.
     pub body: Vec<Expr>,
+    /// It is declared to result in nothing. Only Groovy says so.
+    pub silent: bool,
 }
 
 /// `struct`, `class`, `interface`, `union`, `template`, `enum`.
@@ -81,7 +84,7 @@ pub(crate) struct Module {
 }
 
 impl Node {
-    fn each(&self, see: &mut dyn FnMut(&Expr)) {
+    pub(crate) fn each(&self, see: &mut dyn FnMut(&Expr)) {
         match self {
             Node::Constant | Node::Name(_) | Node::Declared(None, _) | Node::Import(_) | Node::Return(None) => {}
             Node::Merge(items) | Node::Body(items) | Node::Case(items) => items.iter().for_each(see),
