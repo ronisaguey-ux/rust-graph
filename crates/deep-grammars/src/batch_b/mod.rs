@@ -16,7 +16,6 @@ pub mod ruby;
 pub mod ruby_scan;
 pub mod ruby_tokens;
 pub mod scala;
-#[path = "swift_rules.rs"]
 pub mod swift;
 pub mod swift_scan;
 pub mod swift_tokens;
