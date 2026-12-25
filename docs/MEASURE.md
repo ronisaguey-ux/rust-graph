@@ -305,7 +305,7 @@ five files have no p95 worth failing a phase on.
 ## LOC-weighted fallback (added 2026-11-24)
 
 A file-weighted percentage treats a 40-line fixture like a 3,000-line module, and the
-45-language corpora are dominated by small files: median 9 non-blank lines in awk, 101 in
+43-language corpora are dominated by small files: median 9 non-blank lines in awk, 101 in
 powershell, 125 in tcl. Two numbers are now reported together, never one alone:
 
 - **file %** — files with at least one `loss` row / files in the corpus (what every earlier
