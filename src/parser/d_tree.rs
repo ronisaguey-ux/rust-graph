@@ -9,6 +9,8 @@ pub(crate) struct Expr {
     pub line: u32,
     /// The last line it stands on.
     pub end: u32,
+    /// It is declared public. Only Swift says so.
+    pub shown: bool,
     height: u32,
 }
 
@@ -120,11 +122,11 @@ impl Expr {
         if below >= MAX_DEPTH {
             return Expr::nothing(line, end);
         }
-        Expr { node, line, end, height: below + 1 }
+        Expr { node, line, end, height: below + 1, shown: false }
     }
 
     pub(crate) fn nothing(line: u32, end: u32) -> Expr {
-        Expr { node: Node::Constant, line, end, height: 1 }
+        Expr { node: Node::Constant, line, end, height: 1, shown: false }
     }
 
     pub(crate) fn body(items: Vec<Expr>, line: u32, end: u32) -> Expr {
@@ -147,7 +149,7 @@ impl Expr {
             Node::Merge(mut items) if right.height < MAX_DEPTH => {
                 let height = left.height.max(right.height + 1);
                 items.push(right);
-                Expr { node: Node::Merge(items), line, end, height }
+                Expr { node: Node::Merge(items), line, end, height, shown: false }
             }
             node => Expr::new(Node::Merge(vec![Expr { node, ..left }, right]), line, end),
         }
