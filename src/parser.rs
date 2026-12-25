@@ -55,6 +55,12 @@ mod nim;
 pub(crate) mod nim_record;
 #[path = "parser/nim_tree.rs"]
 pub(crate) mod nim_tree;
+#[path = "parser/swift.rs"]
+mod swift;
+#[path = "parser/swift_record.rs"]
+pub(crate) mod swift_record;
+#[path = "parser/swift_tree.rs"]
+pub(crate) mod swift_tree;
 #[path = "parser/vbnet.rs"]
 pub(crate) mod vbnet;
 #[path = "parser/vbnet_record.rs"]
@@ -475,6 +481,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "GROOVY" {
             self.run_groovy();
+            return self.facts;
+        }
+        if self.lang.tag == "SWIFT" {
+            self.run_swift();
             return self.facts;
         }
         if self.lang.tag == "HS" {
@@ -10012,11 +10022,13 @@ end
         let swift_facts = parse(swift_src, swift_lang);
         let f = swift_facts.symbols.iter().find(|s| s.name == "f").expect("f");
         assert_eq!(f.end_line, 18, "f frame broken: {:?}", f);
-        assert!(
-            !f.events.contains("[\"a\","),
-            "multi-line Swift condition misread as assignment: {}",
-            f.events
-        );
+        // Each condition, and what it binds, stands before the block it guards.
+        let guarded = r#"["a",3,["x"],["n","b"],0],["b"],["e"],["f"],["r",5,0],["j"]"#;
+        let own_line = r#"["a",8,["y"],["n","b"],0],["b"],["x",10,["c",0,0,[["n","y"]]]],["j"]"#;
+        let last = r#"["x",14,["m",[["n","a"],["n","z"]]]],["b"],["x",16,["c",1,0,[["n","z"]]]],["j"]"#;
+        for part in [guarded, own_line, last] {
+            assert!(f.events.contains(part), "no {part} in {}", f.events);
+        }
     }
 
     #[test]
