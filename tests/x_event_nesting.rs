@@ -54,7 +54,7 @@ const FIXTURES: &[Fixture] = &[
     Fixture { name: "d", suffix: "d", deep_lang: None, expected_calls: &["outer", "inner"], src: "int run(int x) {\n    return outer(inner(x));\n}\n" },
     Fixture { name: "dart", suffix: "dart", deep_lang: Some(Lang::Dart), expected_calls: &["outer", "inner"], src: "int run(int x) {\n  return outer(inner(x));\n}\n" },
     Fixture { name: "elixir", suffix: "ex", deep_lang: None, expected_calls: &["outer", "inner"], src: "defmodule Demo do\n  def run(x) do\n    outer(inner(x))\n  end\nend\n" },
-    Fixture { name: "elm", suffix: "elm", deep_lang: None, expected_calls: &["outer", "inner"], src: "run x =\n    outer (inner x) y\n" },
+    Fixture { name: "elm", suffix: "elm", deep_lang: None, expected_calls: &["outer", "inner"], src: "run x y =\n    outer (inner x) y\n" },
     Fixture { name: "erlang", suffix: "erl", deep_lang: Some(Lang::Erlang), expected_calls: &["outer", "inner"], src: "-module(demo).\n-export([run/1]).\nrun(X) ->\n    outer(inner(X)).\n" },
     Fixture { name: "fortran", suffix: "f90", deep_lang: None, expected_calls: &["outer", "inner"], src: "subroutine run(x)\n  call outer(inner(x))\nend subroutine run\n" },
     Fixture { name: "fsharp", suffix: "fs", deep_lang: None, expected_calls: &["outer", "inner"], src: "let run x =\n    outer (inner x) y\n" },
