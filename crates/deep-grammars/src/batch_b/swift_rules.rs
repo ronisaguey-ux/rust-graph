@@ -272,3 +272,132 @@ rust_graph_deep::grammar! { SWIFT {
         | switch_expression
         | do_expression,
 } }
+
+thread_local! {
+    /// The tokens of the file being lexed, and how many have been handed out. A
+    /// file is lexed in one pass from its first byte, where it is cut anew.
+    static TOKENS: RefCell<(Vec<Token>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+}
+
+pub fn lex_swift(c: &mut Cursor) -> Kind {
+    let token = TOKENS.with(|tokens| {
+        let (tokens, at) = &mut *tokens.borrow_mut();
+        if c.pos() == 0 {
+            (*tokens, *at) = (cut(c.source()), 0);
+        }
+        *at += 1;
+        tokens.get(*at - 1).copied()
+    });
+    let Some(Token { class, start, end }) = token else { return UNKNOWN };
+    let text = &c.source()[start..end];
+    c.bump_n(end - start);
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Comment => COMMENT,
+        Class::End => LINE_END,
+        Class::Name => IDENT,
+        Class::Constant => CONSTANT,
+        Class::Text => STRING,
+        Class::Broken => BAD_STRING,
+        Class::Quote => QUOTE_OPEN,
+        Class::Unquote => QUOTE_CLOSE,
+        Class::Piece => PIECE,
+        Class::Keyword => keyword(text),
+        Class::Inline => match text {
+            b"if" => IF_VALUE,
+            b"switch" => SWITCH_VALUE,
+            _ => DO_VALUE,
+        },
+        Class::Import => KW_IMPORT,
+        Class::Alias => ALIAS,
+        Class::Modifier => MODIFIER,
+        Class::Attribute => MARK,
+        Class::Label => LABEL,
+        Class::Type => TYPE,
+        Class::Kind => TYPE_ANNOTATION,
+        Class::Result => RESULT,
+        Class::Bounds => BOUNDS,
+        Class::Declared => DECLARED,
+        Class::Routine => ROUTINE,
+        Class::Item => ITEM,
+        Class::Accessor => ACCESSOR_NAME,
+        Class::Implicit => IMPLICIT,
+        Class::KeyPath => KEY_PATH,
+        Class::Selector => SELECTOR,
+        Class::Open(bracket) => pair(bracket).0,
+        Class::Close(bracket) => pair(bracket).1,
+        Class::Comma => COMMA,
+        Class::Colon => COLON,
+        Class::Pair => PAIR_COLON,
+        Class::Choice => CHOICE,
+        Class::Otherwise => OTHERWISE,
+        Class::In => KW_IN,
+        Class::Where => KW_WHERE,
+        Class::Assign => ASSIGN,
+        Class::Infix(level) => infix(level),
+        Class::Prefix => PREFIX,
+        Class::Postfix => POSTFIX,
+        Class::Dot => DOT,
+        Class::Other => UNKNOWN,
+    }
+}
+
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Group => (LPAREN, RPAREN),
+        Bracket::Call => (CALL_OPEN, CALL_CLOSE),
+        Bracket::Given => (GIVEN_OPEN, GIVEN_CLOSE),
+        Bracket::List => (LBRACKET, RBRACKET),
+        Bracket::Index => (INDEX_OPEN, INDEX_CLOSE),
+        Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
+        Bracket::Block => (LBRACE, RBRACE),
+        Bracket::Members => (MEMBERS_OPEN, MEMBERS_CLOSE),
+        Bracket::Accessors => (ACCESSORS_OPEN, ACCESSORS_CLOSE),
+        Bracket::Closure => (CLOSURE_OPEN, CLOSURE_CLOSE),
+        Bracket::Taking => (TAKING_OPEN, TAKING_CLOSE),
+        Bracket::Captures => (CAPTURES_OPEN, CAPTURES_CLOSE),
+        Bracket::Code => (CODE_OPEN, CODE_CLOSE),
+    }
+}
+
+fn infix(level: Level) -> Kind {
+    match level {
+        Level::Own => OWN,
+        Level::Either => EITHER,
+        Level::Both => BOTH,
+        Level::Compare => COMPARE,
+        Level::Fallback => FALLBACK,
+        Level::Range => RANGE,
+        Level::Plus => PLUS,
+        Level::Times => TIMES,
+        Level::Shift => SHIFT,
+    }
+}
+
+fn keyword(text: &[u8]) -> Kind {
+    match text {
+        b"class" => KW_CLASS,
+        b"struct" => KW_STRUCT,
+        b"enum" => KW_ENUM,
+        b"protocol" => KW_PROTOCOL,
+        b"extension" => KW_EXTENSION,
+        b"actor" => KW_ACTOR,
+        b"let" => KW_LET,
+        b"var" => KW_VAR,
+        b"if" => KW_IF,
+        b"else" => KW_ELSE,
+        b"guard" => KW_GUARD,
+        b"while" => KW_WHILE,
+        b"repeat" => KW_REPEAT,
+        b"for" => KW_FOR,
+        b"switch" => KW_SWITCH,
+        b"case" => KW_CASE,
+        b"default" => KW_DEFAULT,
+        b"do" => KW_DO,
+        b"catch" => KW_CATCH,
+        b"defer" => KW_DEFER,
+        b"return" => KW_RETURN,
+        b"throw" => KW_THROW,
+        _ => KW_FUNC,
+    }
+}
