@@ -1704,7 +1704,7 @@ impl<'a> Walker<'a> {
         // through: `U u; u.a` needs `u -> U`, exactly as the shared walk does
         // for the languages it reads.
         if let Some(list) = parameter_list {
-            let typed = self.param_types(list);
+            let typed = if self.language.name == "cpp" { self.cpp_param_types(list) } else { self.param_types(list) };
             self.facts.vars.extend(typed);
         }
         // `Foo::bar()` outside the class still belongs to Foo: the scoped name
