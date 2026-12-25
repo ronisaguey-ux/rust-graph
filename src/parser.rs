@@ -41,6 +41,10 @@ mod solidity;
 pub(crate) mod solidity_record;
 #[path = "parser/solidity_tree.rs"]
 pub(crate) mod solidity_tree;
+#[path = "parser/elm.rs"]
+mod elm;
+#[path = "parser/elm_tree.rs"]
+pub(crate) mod elm_tree;
 #[path = "parser/haskell.rs"]
 mod haskell;
 #[path = "parser/haskell_record.rs"]
@@ -518,6 +522,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "HS" {
             self.run_haskell();
+            return self.facts;
+        }
+        if self.lang.tag == "ELM" {
+            self.run_elm();
             return self.facts;
         }
         loop {
