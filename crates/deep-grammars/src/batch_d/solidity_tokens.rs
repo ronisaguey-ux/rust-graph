@@ -349,4 +349,301 @@ impl<'a> Cutter<'a> {
             _ => Class::Name,
         }
     }
+
+    fn word(&mut self, index: usize, start: bool) -> (Class, usize) {
+        let (word, after) = (self.text(index), self.text(index + 1));
+        let (bracket, mode, name) = (self.top().bracket, self.top().mode, self.top().name);
+        let follows = |keyword: &[u8]| self.last == Class::Keyword && self.text(index - 1) == keyword;
+        if name == Some(index) {
+            return (Class::Declared, 1);
+        }
+        if follows(b"function") || follows(b"modifier") {
+            return (Class::Routine, 1);
+        }
+        if follows(b"catch") || bracket == Bracket::Items {
+            return (if bracket == Bracket::Items { Class::Constant } else { Class::Attribute }, 1);
+        }
+        if is_attribute(word) && !(word == b"payable" && after == b"(") {
+            // `transient` alone is a name.
+            if mode == Mode::Signature || name.is_some() || bracket == Bracket::Params || word != b"transient" {
+                let end = if word == b"override" { self.enclosed(index) } else { index + 1 };
+                return (Class::Attribute, end - index);
+            }
+        }
+        if start && matches!(bracket, Bracket::Options | Bracket::Fields) && after == b":" {
+            return (Class::Key, 1);
+        }
+        if start && matches!(bracket, Bracket::Block | Bracket::Members) {
+            if let Some(found) = self.statement(index) {
+                return found;
+            }
+        }
+        if start && !matches!(bracket, Bracket::Call | Bracket::Index | Bracket::Array | Bracket::Options | Bracket::Fields) {
+            if let Some(found) = self.typed(index) {
+                return found;
+            }
+        }
+        match word {
+            b"contract" | b"interface" | b"library" | b"struct" | b"enum" | b"event" => {
+                self.top().name = Some(index + 1);
+                self.top().mode = match word {
+                    b"enum" => Mode::Header(Bracket::Items),
+                    b"event" => Mode::Signature,
+                    _ => Mode::Header(Bracket::Members),
+                };
+                self.head = Some(Bracket::Params).filter(|_| word == b"event");
+                (Class::Keyword, 1)
+            }
+            b"function" | b"modifier" => {
+                (self.top().mode, self.head) = (Mode::Signature, Some(Bracket::Params));
+                (Class::Keyword, 1)
+            }
+            b"if" | b"while" | b"for" => {
+                self.head = Some(Bracket::Head);
+                (Class::Keyword, 1)
+            }
+            b"catch" | b"returns" => {
+                self.head = Some(Bracket::Params);
+                (Class::Keyword, 1)
+            }
+            b"else" | b"do" | b"try" | b"return" | b"is" => (Class::Keyword, 1),
+            b"abstract" => (Class::Attribute, 1),
+            b"layout" if after == b"at" && matches!(mode, Mode::Header(_)) => {
+                let mut end = index + 1;
+                while end < self.code.len() && !matches!(self.text(end), b"is" | b"{" | b"}") {
+                    end = self.past(end);
+                }
+                (Class::Attribute, end - index)
+            }
+            b"new" | b"delete" => (Class::Prefix, 1),
+            b"emit" if self.is_word(index + 1) => (Class::Prefix, 1),
+            b"break" | b"continue" | b"throw" | b"true" | b"false" => (Class::Constant, 1),
+            b"type" | b"mapping" if after == b"(" => (Class::Constant, self.enclosed(index) - index),
+            b"payable" => (Class::Constant, 1),
+            b"address" if after == b"payable" => (Class::Constant, 2),
+            _ if is_basic(word) => {
+                // `new uint256[](a)` makes no call.
+                let end = if self.text(index.wrapping_sub(1)) == b"new" { self.type_end(index) } else { None };
+                (Class::Constant, end.map_or(1, |end| end - index))
+            }
+            _ if self.last == Class::Prefix && self.text(index - 1) == b"new" => match self.type_end(index) {
+                Some(end) if self.text(end - 1) == b"]" => (Class::Constant, end - index),
+                _ => (Class::Name, 1),
+            },
+            _ => (Class::Name, 1),
+        }
+    }
+
+    /// The words only a statement begins with, some of which are names
+    /// elsewhere.
+    fn statement(&mut self, index: usize) -> Option<(Class, usize)> {
+        let after = self.text(index + 1);
+        Some(match self.text(index) {
+            b"pragma" => (Class::Pragma, self.directive_end(index) - index),
+            b"import" => (Class::Import, self.directive_end(index) - index),
+            b"using" => (Class::Using, self.directive_end(index) - index),
+            b"constructor" | b"fallback" | b"receive" if after == b"(" && self.top().bracket == Bracket::Members => {
+                (self.top().mode, self.head) = (Mode::Signature, Some(Bracket::Params));
+                (Class::Routine, 1)
+            }
+            b"error" if self.is_word(index + 1) && self.text(index + 2) == b"(" => {
+                (self.top().mode, self.top().name, self.head) = (Mode::Signature, Some(index + 1), Some(Bracket::Params));
+                (Class::Keyword, 1)
+            }
+            b"type" if self.text(index + 2) == b"is" => {
+                self.top().name = Some(index + 1);
+                (Class::Keyword, 1)
+            }
+            b"revert" if self.is_word(index + 1) => (Class::Prefix, 1),
+            b"unchecked" => (Class::Attribute, 1),
+            b"var" if after == b"(" => (Class::Attribute, 1),
+            b"assembly" => {
+                let mut end = index + 1;
+                while end < self.code.len() && (self.code[end].sort == Sort::Text || self.text(end) == b"(") {
+                    end = self.past(end);
+                }
+                self.assembly = true;
+                (Class::Attribute, end - index)
+            }
+            b"_" if after == b";" => (Class::Constant, 1),
+            _ => return None,
+        })
+    }
+
+    fn operator(&mut self, index: usize) -> Class {
+        let op = self.text(index);
+        match op {
+            b"(" | b"[" if self.mates[index] == index => Class::Other,
+            b"(" | b"[" | b"{" => self.open(index),
+            b")" | b"]" | b"}" => self.close(index),
+            b"," => Class::Comma,
+            b";" => Class::Semicolon,
+            b"." => Class::Dot,
+            b"->" => Class::Arrow,
+            b"?" => Class::Choice,
+            b":" if self.last == Class::Key => Class::Pair,
+            b":" if self.top().choices > 0 => Class::Otherwise,
+            b":" if self.top().bracket == Bracket::Index => Class::Comma,
+            b"++" | b"--" => if self.operand { Class::Postfix } else { Class::Prefix },
+            b"!" | b"~" => Class::Prefix,
+            b"-" | b"+" if !self.operand => Class::Prefix,
+            b"=" | b":=" => Class::Assign,
+            _ => match level(op) {
+                Some(level) => Class::Infix(level),
+                None if op.len() > 1 && op.ends_with(b"=") => Class::Assign,
+                None => Class::Other,
+            },
+        }
+    }
+
+    fn open(&mut self, index: usize) -> Class {
+        let (head, assembly) = (self.head.take(), self.text(index) == b"{" && std::mem::take(&mut self.assembly));
+        let (around, mode, yul) = (self.top().bracket, self.top().mode, self.top().yul);
+        let empty = self.mates[index] == index + 1;
+        let bracket = match self.text(index) {
+            b"(" => match head {
+                Some(head) => head,
+                None if self.operand => Bracket::Call,
+                None => Bracket::Group,
+            },
+            b"[" if self.operand => Bracket::Index,
+            b"[" => Bracket::Array,
+            _ if yul || assembly => Bracket::Block,
+            _ => match mode {
+                Mode::Header(bracket) => bracket,
+                Mode::Signature => Bracket::Block,
+                Mode::Plain if matches!(around, Bracket::Call | Bracket::Group) && !self.operand => Bracket::Fields,
+                Mode::Plain if self.operand && (self.text(index + 2) == b":" || empty && self.text(index + 2) == b"(") => {
+                    Bracket::Options
+                }
+                Mode::Plain => Bracket::Block,
+            },
+        };
+        self.frames.push(Frame::new(bracket, index, yul || assembly));
+        Class::Open(bracket)
+    }
+
+    fn close(&mut self, index: usize) -> Class {
+        let open = self.mates[index];
+        if open == index {
+            return Class::Other;
+        }
+        // What was left open in it ends here too.
+        while self.frames.len() > 1 {
+            let Some(frame) = self.frames.pop() else { break };
+            if frame.open == open {
+                return Class::Close(frame.bracket);
+            }
+        }
+        Class::Other
+    }
+
+    /// What `class`, the token at `index`, means for the next one.
+    fn follow(&mut self, class: Class, index: usize) {
+        self.operand = match class {
+            Class::Name | Class::Constant | Class::Text | Class::Broken | Class::Declared | Class::Postfix => true,
+            Class::Close(bracket) => {
+                matches!(bracket, Bracket::Group | Bracket::Call | Bracket::Array | Bracket::Index | Bracket::Options | Bracket::Fields)
+            }
+            Class::Attribute => self.operand,
+            _ => false,
+        };
+        self.last = class;
+        let word = self.text(index);
+        let top = self.frames.last_mut().expect("the file has a frame");
+        top.declares &= matches!(class, Class::Declared | Class::Comma | Class::Open(_));
+        match class {
+            Class::Attribute if top.yul => top.declares = true,
+            Class::Arrow => top.declares = true,
+            Class::Choice => top.choices += 1,
+            Class::Otherwise => top.choices -= 1,
+            Class::Keyword if matches!(word, b"else" | b"do") => top.start = true,
+            Class::Close(Bracket::Head) => top.start = true,
+            Class::Semicolon | Class::Close(Bracket::Block | Bracket::Members | Bracket::Items) => {
+                top.begin();
+                (self.head, self.assembly) = (None, false);
+            }
+            Class::Comma => (top.start, top.name, top.choices) = (true, None, 0),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cut, Class};
+
+    /// The tokens of `src` whose class is one of `wanted`.
+    fn only(src: &str, wanted: &[Class]) -> Vec<String> {
+        let found = cut(src.as_bytes()).into_iter().filter(|token| wanted.contains(&token.class));
+        found.map(|token| src[token.start..token.end].to_string()).collect()
+    }
+
+    /// The brackets that `src` opens.
+    fn opened(src: &str) -> String {
+        let found = cut(src.as_bytes()).into_iter().filter_map(|token| match token.class {
+            Class::Open(bracket) => Some(format!("{bracket:?}")),
+            _ => None,
+        });
+        found.collect::<Vec<String>>().join(" ")
+    }
+
+    #[test]
+    fn the_tokens_cover_the_file() {
+        let src = "import {A, /* b */ B} from \"c\"; contract C is A(1) { mapping(A /* d */ => B) e; } } ( [ {";
+        let tokens = cut(src.as_bytes());
+        assert_eq!(tokens.first().map(|token| token.start), Some(0));
+        assert_eq!(tokens.last().map(|token| token.end), Some(src.len()));
+        assert!(tokens.windows(2).all(|pair| pair[0].end == pair[1].start));
+    }
+
+    #[test]
+    fn a_name_after_a_type_is_declared() {
+        let src = "function f(A.B[2] memory a, address payable) { uint b = c; A d; (A e, , f) = g; h.i; j[1] = k; revert L(m); emit N(o); }";
+        assert_eq!(only(src, &[Class::Declared]), ["a", "b", "d", "e"]);
+        assert_eq!(only(src, &[Class::Type]), ["A.B[2]", "address payable", "uint", "A", "A"]);
+    }
+
+    #[test]
+    fn words_are_names_where_they_begin_nothing() {
+        let src = "contract A { error B(uint a); uint transient; uint transient c; function f(address from, uint error) { error = type(uint).max; } }";
+        assert_eq!(only(src, &[Class::Declared]), ["A", "B", "a", "transient", "c", "from", "error"]);
+        assert_eq!(only(src, &[Class::Name]), ["error", "max"]);
+        assert_eq!(only("type A is uint; type(B).c;", &[Class::Declared, Class::Name]), ["A", "c"]);
+    }
+
+    #[test]
+    fn a_function_type_is_one_token() {
+        let src = "contract A { function(uint) external returns (uint) f; function () external payable { } function g() h { } }";
+        assert_eq!(only(src, &[Class::Type]), ["function(uint) external returns (uint)"]);
+        assert_eq!(only(src, &[Class::Routine, Class::Name]), ["g", "h"]);
+    }
+
+    #[test]
+    fn a_brace_opens_what_stands_before_it() {
+        assert_eq!(opened("a.b{value: 1}(c); f({a: 1}); f{}();"), "Options Call Call Fields Options Call");
+        assert_eq!(opened("contract A { struct B { uint a; } enum C { D } }"), "Members Members Items");
+        assert_eq!(opened("try a.b(1) returns (uint c) { } catch Error(string memory d) { } catch { }"), "Call Params Block Params Block Block");
+        assert_eq!(only("a[b ? c : d:e]", &[Class::Otherwise, Class::Comma]), [":", ":"]);
+        assert_eq!(opened("if (a) { } for (;;) { } while (b) { } (c);"), "Head Block Head Block Head Block Group");
+    }
+
+    #[test]
+    fn the_words_of_an_assembly_block_are_those_of_yul() {
+        let src = "assembly (\"memory-safe\") { let a, b := f(add(c, 1)) function g(d, e) -> h, i { h := d leave } return(a, b) } return a;";
+        assert_eq!(only(src, &[Class::Declared]), ["a", "b", "d", "e", "h", "i"]);
+        assert_eq!(only(src, &[Class::Attribute, Class::Prefix, Class::Routine]), ["assembly (\"memory-safe\")", "let", "add", "g"]);
+        assert_eq!(only(src, &[Class::Keyword]), ["function", "return"]);
+    }
+
+    #[test]
+    fn a_directive_without_an_end_stops_at_the_next_declaration() {
+        let src = "import \"a\" contract A { using B for C } pragma solidity ^0.8.0; using {d as +} for E global;";
+        assert_eq!(only(src, &[Class::Import, Class::Using, Class::Pragma]), [
+            "import \"a\"",
+            "using B for C",
+            "pragma solidity ^0.8.0",
+            "using {d as +} for E global",
+        ]);
+    }
 }
