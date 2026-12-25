@@ -3,7 +3,7 @@
 //! pack a file at a time, resolves calls, and writes each section to its own
 //! spool; the spools are then concatenated into one sorted document.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use crate::index::{hash, Index, Row};
 use crate::json::{push_list, push_optional, push_string};
 use crate::langs::{self, Language};
 use crate::parser;
-use crate::resolve::{import_target, Cached, ImportSource, Links, Outcome, Resolver, Tag, Scope};
+use crate::resolve::{import_file, import_target, Cached, ImportSource, Links, Outcome, Resolver, Tag, Scope};
 use crate::sha256;
 
 const SKIPPED_DIRS: [&str; 14] = [
@@ -194,9 +194,14 @@ struct PackReader {
     entries: Vec<Entry>,
     imports: Cached<Vec<Import>>,
     classes: Cached<Vec<(String, Vec<String>)>>,
+    barrels: Cached<Barrel>,
     links: Rc<Links>,
 }
 
+/// Files whose re-exports are kept. One takes a few bytes for each name and import
+/// of its file, and a tree where every module requires the next one asks all of
+/// them again for each file: the limit is there for the memory, not to be reached.
+const MAX_BARRELS: usize = 1 << 14;
 /// What is read of a record at first for the imports at its head.
 const RECORD_HEAD: usize = 4096;
 
@@ -221,6 +226,18 @@ impl PackReader {
     fn keep(&mut self, file: u32, facts: &Facts) {
         self.imports.get_or(file, || facts.imports.clone());
         self.classes.get_or(file, || classes_of(&facts.symbols));
+    }
+
+    /// What `file` hands on, read from `facts` or else from its record.
+    fn barrel(&mut self, file: u32, facts: Option<&Facts>, index: &Index) -> Rc<Barrel> {
+        if let Some(known) = self.barrels.entries.get(&file) {
+            return known.clone();
+        }
+        let read = match facts {
+            Some(facts) => Barrel::read(file, facts, self, index),
+            None => Barrel::read(file, &self.facts(file).unwrap_or_default(), self, index),
+        };
+        self.barrels.get_or(file, || read)
     }
 }
 
@@ -917,120 +934,101 @@ fn is_reexport_import(import: &Import, facts: &Facts) -> bool {
         || facts.exports.iter().any(|(name, _)| *name == import.alias || *name == import.name)
 }
 
-/// The file id of a resolved module path.
-fn barrel_file(index: &Index, path: &str) -> Option<u32> {
-    index.paths.iter().position(|known| known == path).map(|at| at as u32)
+/// What a barrel that leads to a file takes from it. A row goes by its place
+/// among those of the file.
+struct Barrel {
+    /// Each exported top-level name: the row it stands for, and its line.
+    names: Vec<(u32, u32)>,
+    /// The same for the default export.
+    default: Option<(u32, u32)>,
+    forwards: Vec<Forward>,
 }
 
-/// Every symbol a barrel exports, followed through its own re-exports:
-/// (file, symbol name, owner, line). `* as ns` is the target's module row,
-/// spelled `<module>`.
+/// A re-export of a file that is in the tree, its names as hashes.
+struct Forward {
+    target: u32,
+    line: u32,
+    name: u64,
+    alias: u64,
+    star: bool,
+}
+
+impl Barrel {
+    fn read(file: u32, facts: &Facts, reader: &mut PackReader, index: &Index) -> Barrel {
+        let (unnamed, default) = (hash(""), hash("default"));
+        let rows = index.rows_in(file);
+        // The first row of a name stands for it, whatever its owner.
+        let mut first: HashMap<u64, u32> = HashMap::new();
+        for (at, row) in (0..).zip(rows) {
+            first.entry(row.name).or_insert(at);
+        }
+        let top_level = || rows.iter().filter(|row| row.owner == 0 && row.name != unnamed);
+        let exported: HashSet<u64> = facts.exports.iter().map(|(name, _)| hash(name)).collect();
+        // A star re-export takes every public/exported top-level symbol, but
+        // never the default export.
+        let public = top_level().filter(|row| row.name != default && (row.visibility == VIS_PUBLIC || exported.contains(&row.name)));
+        let names = public.map(|row| (first[&row.name], row.line)).collect();
+        let stated = facts.exports.iter().find_map(|(name, _)| first.get(&hash(name)));
+        let default = stated.map(|at| (*at, rows[*at as usize].line)).or_else(|| {
+            let mut rows = top_level();
+            let only = rows.next().filter(|_| rows.next().is_none())?;
+            Some((first[&only.name], only.line))
+        });
+        let resolver = Resolver::new(index, reader);
+        let reexports = facts.imports.iter().filter(|import| is_reexport_import(import, facts));
+        let forwards = reexports.filter_map(|import| {
+            Some(Forward {
+                target: import_file(&resolver, import, file)?,
+                line: import.line,
+                name: hash(&import.name),
+                alias: hash(&import.alias),
+                star: import.kind == IMPORT_STAR,
+            })
+        });
+        Barrel { names, default, forwards: forwards.collect() }
+    }
+}
+
+/// Every symbol a barrel exports, followed through its own re-exports: its
+/// file, its row and its line. `* as ns` is the target's module, which has no
+/// row. With a `name`, only what the file exports as that.
 fn barrel_exports(
     file: u32,
-    current: Option<&Facts>,
-    name: Option<&str>,
+    name: Option<u64>,
     reader: &mut PackReader,
     index: &Index,
     depth: usize,
-    seen: &mut std::collections::HashSet<(u32, Option<String>)>,
-) -> Vec<(u32, String, String, u32)> {
-    if depth > 8 || !seen.insert((file, name.map(str::to_string))) {
-        return Vec::new();
+    seen: &mut HashSet<(u32, Option<u64>)>,
+    rows: &mut Vec<(u32, Option<Row>, u32)>,
+) {
+    if depth > 8 || !seen.insert((file, name)) {
+        return;
     }
-    let loaded;
-    let facts = match current {
-        Some(facts) => facts,
-        None => {
-            loaded = reader.facts(file).unwrap_or_default();
-            &loaded
-        }
-    };
-    let mut rows = Vec::new();
-    let exported: std::collections::HashSet<&str> = facts.exports.iter().map(|(name, _)| name.as_str()).collect();
+    let (unnamed, default) = (hash(""), hash("default"));
+    let barrel = reader.barrel(file, None, index);
+    let exported = |(at, line): (u32, u32)| (file, Some(index.rows_in(file)[at as usize]), line);
     match name {
-        // A star re-export takes every public/exported top-level symbol, but
-        // never the default export.
-        None => {
-            for symbol in &facts.symbols {
-                if symbol.kind == KIND_MODULE
-                    || !symbol.owner.is_empty()
-                    || symbol.name.is_empty()
-                    || symbol.name == "default"
-                {
-                    continue;
-                }
-                if symbol.visibility == VIS_PUBLIC || exported.contains(symbol.name.as_str()) {
-                    rows.push((file, symbol.name.clone(), symbol.owner.clone(), symbol.line));
-                }
-            }
-        }
-        Some("default") => {
-            let target = facts
-                .exports
-                .iter()
-                .find_map(|(name, _)| facts.symbols.iter().find(|symbol| symbol.kind != KIND_MODULE && symbol.name == *name))
-                .or_else(|| {
-                    let mut hits = facts
-                        .symbols
-                        .iter()
-                        .filter(|symbol| symbol.kind != KIND_MODULE && symbol.owner.is_empty() && !symbol.name.is_empty());
-                    let first = hits.next()?;
-                    hits.next().is_none().then_some(first)
-                });
-            if let Some(symbol) = target {
-                rows.push((file, symbol.name.clone(), symbol.owner.clone(), symbol.line));
-            }
-        }
-        Some(name) => {
-            if let Some(symbol) = facts
-                .symbols
-                .iter()
-                .find(|symbol| symbol.kind != KIND_MODULE && symbol.name == name)
-            {
-                rows.push((file, symbol.name.clone(), symbol.owner.clone(), symbol.line));
-            }
-        }
+        None => rows.extend(barrel.names.iter().copied().map(exported)),
+        Some(name) if name == default => rows.extend(barrel.default.map(exported)),
+        Some(name) => rows.extend(index.named_in(file, name).next().map(|row| (file, Some(*row), row.line))),
     }
-
-    // The re-exports this file writes, resolved to their target files. A
-    // temporary resolver answers the module path; the facts are read after it
-    // is dropped.
-    let targets: Vec<(Import, String)> = {
-        let mut resolver = Resolver::new(index, reader);
-        facts
-            .imports
-            .iter()
-            .filter(|import| is_reexport_import(import, facts))
-            .filter_map(|import| import_target(&resolver, import, file).map(|target| (import.clone(), target)))
-            .collect()
-    };
-    for (import, target) in targets {
-        let Some(target_file) = barrel_file(index, &target) else { continue };
-        let target_name = if import.name.is_empty() { "default" } else { import.name.as_str() };
-        let wanted = match name {
-            None => true,
-            Some("default") => import.name == "default" || import.alias == "default",
-            Some(name) => import.alias == name || import.name == name,
-        };
-        if !wanted {
-            continue;
-        }
-        // `export * as ns`: the namespace binding references the module.
-        if name.is_none() && import.kind != IMPORT_STAR && import.name.is_empty() && !import.alias.is_empty() {
-            rows.push((target_file, "<module>".to_string(), String::new(), import.line));
-            continue;
-        }
-        if import.kind == IMPORT_STAR && name.is_none() {
-            if import.alias.is_empty() {
-                rows.extend(barrel_exports(target_file, None, None, reader, index, depth + 1, seen));
-            } else {
-                rows.push((target_file, "<module>".to_string(), String::new(), import.line));
+    for forward in &barrel.forwards {
+        match name {
+            None if forward.star && forward.alias == unnamed => {
+                barrel_exports(forward.target, None, reader, index, depth + 1, seen, rows);
+                continue;
             }
-            continue;
+            // `export * as ns`: the namespace binding references the module.
+            None if forward.star || (forward.name == unnamed && forward.alias != unnamed) => {
+                rows.push((forward.target, None, forward.line));
+                continue;
+            }
+            Some(name) if forward.alias != name && forward.name != name => continue,
+            _ => {}
         }
-        rows.extend(barrel_exports(target_file, None, Some(target_name), reader, index, depth + 1, seen));
+        let wanted = if forward.name == unnamed { default } else { forward.name };
+        barrel_exports(forward.target, Some(wanted), reader, index, depth + 1, seen, rows);
     }
-    rows
 }
 
 /// Write the barrel's reference edges: one include edge from the barrel module
@@ -1051,32 +1049,20 @@ fn emit_barrel_edges(
     let Some(module_key) = facts.symbols.iter().find(|symbol| symbol.kind == KIND_MODULE).map(|symbol| symbol.key.clone()) else {
         return Ok(());
     };
-    let mut seen = std::collections::HashSet::new();
-    let rows = barrel_exports(id, Some(facts), None, reader, index, 0, &mut seen);
-    if rows.is_empty() {
-        return Ok(());
-    }
+    reader.barrel(id, Some(facts), index);
+    let mut rows = Vec::new();
+    barrel_exports(id, None, reader, index, 0, &mut HashSet::new(), &mut rows);
     let caller = format!("{path}:{module_key}");
-    let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (file, name, owner, line) in rows {
-        let target = if name == "<module>" {
-            format!("{}:<module>", index.paths[file as usize])
-        } else {
-            let rows = index.rows_in(file);
-            let Some(row) = rows.iter().find(|row| {
-                row.name == hash(&name) && (owner.is_empty() || row.owner == hash(&owner))
-            }) else {
-                continue;
-            };
-            index.id(row)
-        };
-        if target == caller || !written.insert(target.clone()) {
+    let mut written: HashSet<(u32, &str)> = HashSet::new();
+    for (file, row, line) in &rows {
+        let key = row.as_ref().map_or("<module>", |row| index.key(row));
+        if (*file == id && key == module_key) || !written.insert((*file, key)) {
             continue;
         }
         let mut edge = String::from("{\"caller\":");
         push_string(&mut edge, &caller);
         edge.push_str(",\"callee\":");
-        push_string(&mut edge, &target);
+        push_string(&mut edge, &format!("{}:{key}", index.paths[*file as usize]));
         edge.push_str(&format!(",\"line\":{line},\"kind\":\"include\",\"tag\":\"EXTRACTED\",\"strategy\":\"barrel\"}}"));
         out.edges.row(&edge)?;
     }
@@ -1658,6 +1644,7 @@ pub fn build(options: &Options) -> io::Result<()> {
         entries,
         imports: Cached::new(256),
         classes: Cached::new(256),
+        barrels: Cached::new(MAX_BARRELS),
         links: Rc::default(),
     };
     let mut sections = Sections {
