@@ -680,4 +680,345 @@ impl<'a> Cutter<'a> {
         }
         self.value(index)
     }
+
+    /// The words inside a statement that has begun.
+    fn goes_on(&mut self, index: usize) -> Option<(Class, usize)> {
+        let (word, after) = (self.text(index), self.text(index + 1));
+        let (mode, operand) = (self.top().mode, self.operand);
+        let head = matches!(mode, Mode::Head | Mode::Guard);
+        let until = word == b"while" && self.untils.pop_if(|until| *until == index).is_some();
+        // `for try await a in b`
+        let tries = head && !operand && self.last != Class::Assign && self.starts_value(index + 1);
+        let top = self.top();
+        let found = match word {
+            b"while" if until => {
+                top.begin();
+                top.start = false;
+                Class::Keyword
+            }
+            b"else" => {
+                top.begin();
+                top.mode = Mode::Head;
+                top.start = after == b"if";
+                Class::Keyword
+            }
+            b"catch" => {
+                top.begin();
+                (top.start, top.mode) = (false, Mode::Head);
+                Class::Keyword
+            }
+            b"in" if head => {
+                top.binds = false;
+                Class::In
+            }
+            b"where" if head || mode == Mode::Case => {
+                top.binds = false;
+                Class::Where
+            }
+            b"where" if matches!(mode, Mode::Signature | Mode::Header) => {
+                return Some((Class::Bounds, self.bounds_end(index + 1) - index));
+            }
+            b"case" if head => {
+                top.binds = false;
+                Class::Modifier
+            }
+            b"let" | b"var" if !(top.start && top.holds_statements()) => {
+                (top.binds, top.start) = (true, false);
+                Class::Modifier
+            }
+            b"try" | b"await" | b"unsafe" if tries && top.binds => {
+                Class::Modifier
+            }
+            _ => return None,
+        };
+        Some((found, 1))
+    }
+
+    /// The word a statement begins with.
+    fn opening(&mut self, index: usize) -> Option<(Class, usize)> {
+        let (word, after) = (self.text(index), self.text(index + 1));
+        let next = index + 1;
+        let bracket = self.top().bracket;
+        if self.modifies(index) {
+            let count = if after == b"(" { self.past(next) - index } else { 1 };
+            return Some((Class::Modifier, count));
+        }
+        if bracket == Bracket::Accessors && is_accessor(word) {
+            let top = self.top();
+            (top.start, top.mode) = (false, Mode::Signature);
+            return Some((Class::Accessor, 1));
+        }
+        let (mut mode, mut binds, mut start, mut class, mut count) = (Mode::Plain, false, false, Class::Keyword, 1);
+        match word {
+            b"import" if self.is_word(next) => (class, count) = (Class::Import, self.line_end(index) - index),
+            b"typealias" | b"associatedtype" | b"operator" | b"precedencegroup" if self.is_word(next) => {
+                (class, count) = (Class::Alias, self.alias_end(index) - index);
+            }
+            b"let" | b"var" => (mode, binds) = (Mode::Binding, true),
+            b"func" => (mode, self.names) = (Mode::Signature, Some(Class::Routine)),
+            b"macro" if self.declares_too(index) => (mode, self.names) = (Mode::Signature, Some(Class::Routine)),
+            b"init" | b"subscript" | b"deinit" if bracket == Bracket::Members => {
+                (mode, class) = (Mode::Signature, Class::Routine);
+                count += usize::from(word == b"init" && self.sort(next) == Sort::Postfix);
+            }
+            b"class" | b"struct" | b"enum" | b"protocol" | b"extension" | b"actor"
+                if word != b"actor" || self.declares_too(index) =>
+            {
+                (mode, self.names, self.items) = (Mode::Header, Some(Class::Declared), word == b"enum");
+            }
+            b"case" if self.top().items => (mode, class) = (Mode::Items, Class::Modifier),
+            b"case" => mode = Mode::Case,
+            b"default" if after == b":" => mode = Mode::Case,
+            b"if" | b"while" | b"switch" => mode = Mode::Head,
+            b"guard" => mode = Mode::Guard,
+            b"for" => (mode, binds) = (Mode::Head, true),
+            b"do" | b"defer" => mode = Mode::Head,
+            b"repeat" if after == b"{" => {
+                mode = Mode::Head;
+                self.untils.push(self.past(next));
+            }
+            b"return" | b"throw" => {}
+            b"break" | b"continue" => {
+                class = Class::Constant;
+                count += usize::from(self.is_name(next) && !self.is_fresh(next));
+            }
+            b"fallthrough" => class = Class::Constant,
+            // `yield a` in an accessor, `discard self`
+            b"yield" | b"discard" if self.is_name(next) && self.starts_value(next) || word == b"yield" && after == b"&" => {
+                class = Class::Prefix;
+            }
+            _ if after == b":" && matches!(self.text(index + 2), b"for" | b"while" | b"repeat" | b"if" | b"switch" | b"do") => {
+                (class, count, start) = (Class::Modifier, 2, true);
+            }
+            _ => return None,
+        }
+        let top = self.top();
+        (top.start, top.mode, top.binds, top.valued) = (start, mode, binds, false);
+        Some((class, count))
+    }
+
+    /// The end of a declaration that runs nothing.
+    fn alias_end(&self, index: usize) -> usize {
+        let word = self.text(index);
+        if word == b"precedencegroup" {
+            return self.past(index + 2).max(index + 2);
+        }
+        if word == b"operator" {
+            return self.line_end(index);
+        }
+        let mut end = index + 2;
+        end += usize::from(self.sort(end) == Sort::Generics);
+        if self.text(end) == b":" {
+            end = self.type_end(end + 1).unwrap_or(end + 1);
+            while self.text(end) == b"," {
+                end = self.type_end(end + 1).unwrap_or(end + 1);
+            }
+        }
+        if self.text(end) == b"=" {
+            end = self.type_end(end + 1).unwrap_or_else(|| self.line_end(end));
+        }
+        if self.text(end) == b"where" { self.bounds_end(end + 1) } else { end }
+    }
+
+    /// `to a: A`, `_ a: A`, `a: A`, and `A` in a case of an `enum`.
+    fn parameter(&mut self, index: usize) -> Option<(Class, usize)> {
+        let binds = self.top().binds;
+        let second = self.is_word(index + 1) && matches!(self.text(index + 2), b":" | b"," | b")");
+        if second && (binds || self.text(index + 2) == b":") {
+            return Some((Class::Modifier, 1));
+        }
+        let alone = matches!(self.text(index + 1), b":" | b"," | b")" | b"=");
+        if self.text(index + 1) != b":" && !(binds && alone) {
+            return None;
+        }
+        self.top().start = false;
+        Some((if self.text(index) == b"_" { Class::Constant } else { Class::Declared }, 1))
+    }
+
+    /// A word where a value may stand.
+    fn value(&mut self, index: usize) -> (Class, usize) {
+        let (word, after) = (self.text(index), self.text(index + 1));
+        let (operand, next) = (self.operand, index + 1);
+        let marked = self.sort(next) == Sort::Postfix && matches!(after, b"?" | b"!");
+        let class = match word {
+            b"as" | b"is" => {
+                let of = next + usize::from(word == b"as" && marked);
+                let class = if operand { Class::Postfix } else { Class::Constant };
+                return (class, self.type_end(of).unwrap_or(of) - index);
+            }
+            b"try" => return (Class::Prefix, 1 + usize::from(marked)),
+            b"await" | b"consume" | b"copy" | b"borrow" | b"unsafe" | b"each" | b"repeat"
+                if self.starts_value(next) && (word == b"await" || self.starts_name(next)) =>
+            {
+                Class::Prefix
+            }
+            b"if" | b"switch" | b"do" => {
+                self.top().mode = Mode::Head;
+                Class::Inline
+            }
+            b"nil" | b"true" | b"false" | b"_" => Class::Constant,
+            // `any A.Type`
+            b"any" | b"some" if self.is_name(next) && self.starts_value(next) => {
+                return (Class::Constant, self.type_end(index).unwrap_or(next) - index);
+            }
+            _ if self.top().binds && !operand && !matches!(after, b"." | b"(") && self.is_name(index) => Class::Declared,
+            _ if is_reserved(word) => Class::Other,
+            _ => Class::Name,
+        };
+        (class, 1)
+    }
+
+    /// `#selector(a.b(_:))`, `#available(iOS 15, *)`, `#expect(a == b)`
+    fn macro_name(&mut self, index: usize) -> (Class, usize) {
+        let whole = self.past(index + 1).max(index + 1) - index;
+        match self.text(index) {
+            b"#selector" => (Class::Selector, whole),
+            b"#available" | b"#unavailable" | b"#keyPath" | b"#hasSymbol" => (Class::Constant, whole),
+            b"#file" | b"#fileID" | b"#filePath" | b"#line" | b"#column" | b"#function" | b"#dsohandle" | b"#isolation" => {
+                (Class::Constant, 1)
+            }
+            _ => (Class::Name, 1),
+        }
+    }
+
+    fn operator(&mut self, index: usize) -> (Class, usize) {
+        let (op, sort, operand) = (self.text(index), self.sort(index), self.operand);
+        // `reduce(0, +)`, `sorted(by: <)`
+        let alone = !operand && matches!(self.text(index + 1), b")" | b"," | b"]");
+        let class = match sort {
+            _ if alone => Class::Constant,
+            Sort::Postfix if operand && !(self.starts_value(index + 1) && !matches!(op, b"!" | b"?" | b"...")) => Class::Postfix,
+            Sort::Prefix if !operand => Class::Prefix,
+            _ if op == b"?" && operand => Class::Choice,
+            _ if operand && op.ends_with(b"=") && level(op) == Level::Own => Class::Assign,
+            _ if operand => Class::Infix(level(op)),
+            _ if op == b"..." => Class::Constant,
+            _ => Class::Prefix,
+        };
+        (class, 1)
+    }
+
+    fn mark(&mut self, index: usize) -> (Class, usize) {
+        let (op, next, operand) = (self.text(index), index + 1, self.operand);
+        let (mode, choices, bracket) = (self.top().mode, self.top().choices, self.top().bracket);
+        if op != b"{" {
+            if let Some(end) = self.extended(index) {
+                self.top().start = false;
+                return (Class::Type, end - index);
+            }
+        }
+        if op == b"@" && self.is_word(next) {
+            // `(@convention(c) () -> Int).self`
+            let valued = matches!(bracket, Bracket::Group | Bracket::Call | Bracket::Index | Bracket::List);
+            return match valued.then(|| self.type_end(index)).flatten() {
+                Some(end) => (Class::Constant, end - index),
+                None => self.attribute(index),
+            };
+        }
+        let begins = std::mem::replace(&mut self.top().start, false);
+        let class = match op {
+            b"(" | b"[" | b"{" => {
+                self.top().start = begins;
+                return self.open(index);
+            }
+            b")" | b"]" | b"}" => self.close(index),
+            b"," => Class::Comma,
+            b";" => Class::End,
+            b"=" => Class::Assign,
+            b"->" => {
+                let end = self.type_end(next).unwrap_or(next);
+                return (Class::Result, end - index);
+            }
+            b"." if operand => Class::Dot,
+            b"." if self.is_word(next) => return (Class::Implicit, 2),
+            b"\\" => return (Class::KeyPath, self.path_end(index) - index),
+            b":" if mode == Mode::Header => Class::Colon,
+            b":" if choices > 0 => Class::Otherwise,
+            b":" if mode == Mode::Case => Class::Colon,
+            b":" if self.top().binds || bracket == Bracket::Params => {
+                return (Class::Kind, self.type_end(next).unwrap_or(next) - index);
+            }
+            // `[:]`
+            b":" if self.text(next) == b"]" && !operand => Class::Constant,
+            b":" => Class::Pair,
+            _ => Class::Other,
+        };
+        (class, 1)
+    }
+
+    /// The end of `\A.b?.c[0]`, whose parts all touch.
+    fn path_end(&self, index: usize) -> usize {
+        let mut end = index + 1;
+        while self.touches(end) {
+            end = match self.sort(end) {
+                Sort::Word | Sort::Generics | Sort::Postfix => end + 1,
+                Sort::Mark if self.text(end) == b"." => end + 1,
+                Sort::Mark if self.text(end) == b"[" => self.past(end).max(end + 1),
+                Sort::Mark if self.text(end) == b"(" && end == index + 1 => self.past(end).max(end + 1),
+                _ => break,
+            };
+        }
+        end
+    }
+
+    /// `@A.b`, and `@objc(a)`. Only what has a capital letter is declared in
+    /// Swift itself, and only that takes values.
+    fn attribute(&mut self, index: usize) -> (Class, usize) {
+        let end = self.attribute_end(index);
+        let mut open = index + 2;
+        while open < end && self.text(open) != b"(" {
+            open += 1;
+        }
+        let last = self.text(open - 1);
+        let takes = open < end && (last.first().is_some_and(u8::is_ascii_uppercase) || self.sort(open - 1) == Sort::Generics);
+        (Class::Attribute, if takes { open } else { end } - index)
+    }
+
+    /// True for `(_:to:)`, which tells functions of one name apart.
+    fn labels_only(&self, index: usize) -> bool {
+        let (mut at, end) = (index + 1, self.past(index));
+        while at + 2 < end && self.is_word(at) && self.text(at + 1) == b":" {
+            at += 2;
+        }
+        at > index + 1 && at + 1 == end
+    }
+
+    fn open(&mut self, index: usize) -> (Class, usize) {
+        let (operand, last, end) = (self.operand && !self.is_fresh(index), self.last, self.past(index));
+        let count = end.max(index + 1) - index;
+        let top = self.top();
+        let (mode, turn, binds, outer) = (top.mode, top.turn, top.binds, top.bracket);
+        let start = std::mem::replace(&mut top.start, false);
+        let inner = match self.text(index) {
+            // `{ @MainActor (a) in }` takes `a`; `@A(a)` is given it.
+            b"(" if last == Class::Attribute && (turn.is_none() || self.touches(index)) => {
+                self.top().start = start;
+                Bracket::Given
+            }
+            b"(" if mode == Mode::Signature && matches!(last, Class::Routine | Class::Bounds | Class::Accessor) => Bracket::Params,
+            b"(" if mode == Mode::Items && last == Class::Item || turn.is_some() => Bracket::Params,
+            b"(" if operand && self.labels_only(index) => return (Class::Postfix, count),
+            b"(" if operand => Bracket::Call,
+            // `(Int) -> Void` as a value
+            b"(" if matches!(self.text(self.effects_end(end)), b"->") => {
+                return (Class::Constant, self.type_end(index).unwrap_or(end) - index);
+            }
+            b"(" => Bracket::Group,
+            b"[" if outer == Bracket::Taking && turn.is_some() => Bracket::Captures,
+            b"[" if operand => Bracket::Index,
+            // `[Int]()`, `[Int].self`
+            b"[" if self.touches(end) && matches!(self.text(end), b"(" | b".") && self.lists_types(index) => return (Class::Constant, count),
+            b"[" => Bracket::List,
+            _ => return (self.brace(index), 1),
+        };
+        let mut frame = Frame::new(inner, index);
+        match inner {
+            Bracket::Params => frame.binds = mode != Mode::Items,
+            Bracket::Group | Bracket::Call | Bracket::List => frame.binds = binds && turn.is_none(),
+            _ => {}
+        }
+        frame.rebinds = frame.binds;
+        self.frames.push(frame);
+        (Class::Open(inner), 1)
+    }
 }
