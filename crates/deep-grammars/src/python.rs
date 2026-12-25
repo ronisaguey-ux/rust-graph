@@ -139,6 +139,9 @@ rust_graph_deep::grammar! { PYTHON {
         KW_MATCH = "match",
         KW_CASE = "case",
         KW_TYPE = "type",
+        /// Names too, except in Python 2's statements (`starts_statement`).
+        KW_PRINT = "print",
+        KW_EXEC = "exec",
 
         COMMA = ",",
         COLON = ":",
@@ -216,6 +219,7 @@ rust_graph_deep::grammar! { PYTHON {
         | global_statement
         | nonlocal_statement
         | type_alias_statement
+        | print_statement
         | expression_statement,
 
     import_statement: "import" _import_names,
@@ -228,7 +232,10 @@ rust_graph_deep::grammar! { PYTHON {
     assert_statement: "assert" _expression ["," _expression],
     return_statement: "return" [_expressions],
     delete_statement: "del" _expressions,
-    raise_statement: "raise" [_expression ["from" _expression]],
+    /// `raise E, "text", trace` is Python 2's.
+    raise_statement: "raise" [_expression ["from" _expression | ("," _expression)+]],
+    /// Python 2's `print "a", b` and `exec code in names`.
+    print_statement: ("print" | "exec") _expressions,
     pass_statement: "pass",
     break_statement: "break",
     continue_statement: "continue",
@@ -236,7 +243,7 @@ rust_graph_deep::grammar! { PYTHON {
     nonlocal_statement: "nonlocal" _name ("," _name)*,
     type_alias_statement: "type" _name [type_parameters] "=" _expression,
 
-    expression_statement: &(_name "=" "lambda") function_definition | &(_targets ":") annotated | &(_targets "=") assignment | _assignment_chain,
+    expression_statement: &(_name "=" lambda (NEWLINE | ";")) function_definition | &(_targets ":") annotated | &(_targets "=") assignment | _assignment_chain,
     /// `a: int`, `a: int = 1`, `a: int = b = 1`: the annotation's target keeps
     /// its node, so a reader can name what is declared.
     annotated: _targets ":" _expression ["=" _assignment_rhs],
@@ -284,21 +291,26 @@ rust_graph_deep::grammar! { PYTHON {
     case_block: INDENT case_clause* DEDENT,
     case_clause: "case" _patterns ["if" _expression] ":" _suite,
     _patterns: precedence _pattern { postfix ("," [_pattern])+ => pattern_list, },
-    _pattern: list_splat | _expression@as_pattern,
+    _pattern: precedence _pattern_value { postfix "as" _name => as_pattern, },
+    _pattern_value: list_splat_pattern | _expression@disjunction,
 
     /// Targets of `for` and comprehensions: no comparison, so `in` ends them.
     _targets: precedence _target { postfix ("," [_target])+ => pattern_list, },
-    _target: list_splat | _expression@bitwise_or,
+    _target: list_splat_pattern | _expression@bitwise_or,
 
     _expressions: precedence _star_expression { postfix ("," [_star_expression])+ => expression_list, },
     _star_expression: list_splat | _expression,
-    list_splat: "*" _expression@bitwise_or,
-    dictionary_splat: "**" _expression@bitwise_or,
+    /// `f(*a or b, **c if d else e)`: a splat takes a whole expression, but
+    /// the target `*a` of `for *a in b` ends at the `in`.
+    list_splat: "*" _expression,
+    list_splat_pattern: "*" _expression@bitwise_or,
+    dictionary_splat: "**" _expression,
 
     _expression: precedence _primary {
+        // `with a() if c else b() as x:` binds the whole conditional.
+        left "as" => as_pattern,
         named: right ":=" => named_expression,
         cond: right "if" _expression@disjunction "else" => conditional_expression,
-        as_pattern: left "as" => as_pattern,
         disjunction: left "or" => boolean_operator,
         left "and" => boolean_operator,
         prefix "not" => not_operator,
@@ -473,7 +485,24 @@ fn word(c: &mut Cursor) -> Kind {
             None => {}
         }
     }
-    keyword(text)
+    match text {
+        b"print" if starts_statement(c) => KW_PRINT,
+        b"exec" if starts_statement(c) => KW_EXEC,
+        _ => keyword(text),
+    }
+}
+
+/// Whether the `print` or `exec` just read is Python 2's statement: a literal
+/// or a name follows it on its line. No name is followed by either, only by a
+/// word that is an operator.
+fn starts_statement(c: &Cursor) -> bool {
+    let rest = c.rest();
+    let after = &rest[rest.iter().take_while(|&&byte| byte == b' ').count()..];
+    let length = after.iter().take_while(|&&byte| is_word_byte(byte)).count();
+    match keyword(&after[..length]) {
+        KW_AND | KW_AS | KW_ELSE | KW_FOR | KW_FROM | KW_IF | KW_IN | KW_IS | KW_NOT | KW_OR => false,
+        _ => length > 0 || matches!(after.first(), Some(b'\'' | b'"')),
+    }
 }
 
 thread_local! {

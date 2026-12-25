@@ -73,6 +73,17 @@ fn parse_path(path: &Path) -> Parsed {
     Parsed { src, workspace }
 }
 
+/// `source`, which must parse without an error node.
+#[track_caller]
+fn clean(source: &str) -> Parsed {
+    let src = source.as_bytes().to_vec();
+    let mut workspace = Workspace::default();
+    workspace.parse(&src, &PYTHON, &Budget::default()).unwrap_or_else(|_| panic!("too large"));
+    let parsed = Parsed { src, workspace };
+    assert_eq!(parsed.error_nodes(), 0, "{source}\n{}", parsed.workspace.tree.sexp(&PYTHON, true));
+    parsed
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/python").join(name)
 }
@@ -266,3 +277,34 @@ fn the_gap_fixtures_are_the_shipped_files() {
     }
 }
 
+#[test]
+fn python_two_statements_parse_and_their_words_stay_names() {
+    let parsed = clean("print 'a', b\nexec code in names\nraise E, 'text', trace\n");
+    let texts: Vec<&str> = parsed.of_kind("print_statement").into_iter().map(|index| parsed.text(index)).collect();
+    assert_eq!(texts, ["print 'a', b", "exec code in names"]);
+    let parsed = clean("print(a)\nprint = exec\nx = print if print in y else exec\nprint.flush\n");
+    assert!(parsed.of_kind("print_statement").is_empty());
+}
+
+#[test]
+fn as_binds_a_whole_conditional() {
+    let parsed = clean("with a() if c else b() as x, d as y:\n    pass\nmatch p:\n    case A() | B() as q:\n        pass\n");
+    let texts: Vec<&str> = parsed.of_kind("as_pattern").into_iter().map(|index| parsed.text(index)).collect();
+    assert_eq!(texts, ["a() if c else b() as x", "d as y", "A() | B() as q"]);
+}
+
+#[test]
+fn a_splat_takes_a_whole_expression_but_not_the_word_in() {
+    let parsed = clean("f(*a or b, **c if d else e)\nfor x, *y in z:\n    pass\n");
+    let text = |kind: &str| parsed.of_kind(kind).into_iter().map(|index| parsed.text(index)).collect::<Vec<_>>();
+    assert_eq!(text("list_splat"), ["*a or b"]);
+    assert_eq!(text("dictionary_splat"), ["**c if d else e"]);
+    assert_eq!(text("list_splat_pattern"), ["*y"]);
+}
+
+#[test]
+fn a_lambda_in_a_tuple_names_no_function() {
+    let parsed = clean("f = lambda: 1, 2\ng = lambda: 3\nh = lambda: 4; i = 5\n");
+    let texts: Vec<&str> = parsed.of_kind("function_definition").into_iter().map(|index| parsed.text(index)).collect();
+    assert_eq!(texts, ["g = lambda: 3", "h = lambda: 4"]);
+}
