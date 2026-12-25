@@ -36,6 +36,7 @@ impl<'a> Walker<'a> {
             | "scoped_user_function"
             | "specified_scoped_function"
             | "destructor_definition"
+            | "scoped_member_definition"
             | "scoped_destructor_definition" => self.c_function(id),
             // C spells it `struct_or_union_specifier`, C++ `class_specifier`;
             // both carry a body and a name, and the lexer files both as a class.
@@ -1036,14 +1037,6 @@ impl<'a> Walker<'a> {
                 for call in calls {
                     self.form(call);
                 }
-                // `struct althost { … };` sits inside the declaration statement,
-                // which this arm claims, so the walk never descends to it and
-                // the struct had no symbol at all.
-                let mut bodies = Vec::new();
-                self.c_specifiers_in(id, &mut bodies);
-                for body in bodies {
-                    self.c_class(body);
-                }
                 // `int g(void);` — the lexer reads a declared name followed by
                 // its parameter list as a call, and a header is mostly
                 // prototypes, so every one of them was a loss.
@@ -1249,7 +1242,7 @@ impl<'a> Walker<'a> {
     /// The enum body this declaration declares, when the declaration is an
     /// enum's own. A struct's fields are not descended into: their enums are
     /// their own declarations.
-    fn c_enum_body(&self, id: u32) -> Option<u32> {
+    pub(crate) fn c_enum_body(&self, id: u32) -> Option<u32> {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
             for child in self.children(node) {
@@ -1520,7 +1513,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The first descendant of `id` of `kind`, in source order.
-    fn c_descendant(&self, id: u32, kind: &str) -> Option<u32> {
+    pub(crate) fn c_descendant(&self, id: u32, kind: &str) -> Option<u32> {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
             for child in self.children(node).into_iter().rev() {
@@ -1552,7 +1545,7 @@ impl<'a> Walker<'a> {
     }
 
     /// Whether any descendant of `id` is of `kind`.
-    fn c_has_kind(&self, id: u32, kind: &str) -> bool {
+    pub(crate) fn c_has_kind(&self, id: u32, kind: &str) -> bool {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
             for child in self.children(node) {
@@ -1566,13 +1559,15 @@ impl<'a> Walker<'a> {
     }
 
     /// The name inside a `direct_declarator` node itself.
-    fn declarator_of(&self, id: u32) -> Option<String> {
+    pub(crate) fn declarator_of(&self, id: u32) -> Option<String> {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
             for child in self.children(node).into_iter().rev() {
                 match self.kind(child) {
                     "parameter_list" | "compound_statement" | "initializer_list" => {}
                     "identifier" => return Some(self.text_string(child)),
+                    // `int Counter::total = 0;` defines the member it names.
+                    "scoped_type_name" => return self.c_path(child),
                     _ => stack.push(child),
                 }
             }
@@ -1582,7 +1577,7 @@ impl<'a> Walker<'a> {
 
     /// The declared name of a declaration: the first identifier under a
     /// `direct_declarator`, never one inside its parameter list.
-    fn declarator_name(&self, id: u32) -> Option<String> {
+    pub(crate) fn declarator_name(&self, id: u32) -> Option<String> {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
             for child in self.children(node).into_iter().rev() {
@@ -1610,19 +1605,6 @@ impl<'a> Walker<'a> {
             }
         }
         None
-    }
-
-    /// Every `struct`/`union`/`enum` specifier inside `id`.
-    fn c_specifiers_in(&self, id: u32, out: &mut Vec<u32>) {
-        for child in self.children(id) {
-            match self.kind(child) {
-                "struct_or_union_specifier" | "struct_specifier" | "enum_specifier" | "class_specifier" => {
-                    out.push(child)
-                }
-                "compound_statement" | "function_definition" => {}
-                _ => self.c_specifiers_in(child, out),
-            }
-        }
     }
 
     /// Every `call_expression` inside `id`, in source order, not descending
@@ -1678,31 +1660,36 @@ impl<'a> Walker<'a> {
                 self.child_of_kind(id, "scoped_type_name")
                     .and_then(|node| self.c_path(node))
                     .and_then(|path| path.rsplit('.').next().map(str::to_string))
-            });
-        let Some(name) = name else { return };
+            })
+            .unwrap_or_default();
         // `operator+` and `~Num` are the names, not the type or parameter inside
         // the declarator: a reader that took the first identifier called every
         // operator after its argument type and the destructor after its class.
-        let name = if let Some(operator) = declarator
-            .and_then(|node| self.c_descendant(node, "operator_name"))
-            .or_else(|| self.c_descendant(id, "operator_name"))
-        {
+        // An operator that the body calls names nothing here.
+        let scoped = children.iter().copied().find(|&child| self.kind(child) == "scoped_type_name");
+        let named = |kind: &str| {
+            let direct = children.iter().copied().find(|&child| self.kind(child) == kind);
+            direct.or_else(|| declarator.or(scoped).and_then(|node| self.c_descendant(node, kind)))
+        };
+        let name = if let Some(operator) = named("operator_name") {
             self.text_string(operator).split_whitespace().collect::<String>()
-        } else if let Some(destructor) = declarator
-            .and_then(|node| self.c_descendant(node, "destructor_name"))
-            .or_else(|| self.c_descendant(id, "destructor_name"))
-        {
+        } else if let Some(destructor) = named("destructor_name") {
             self.text_string(destructor).trim().to_string()
         } else if matches!(self.kind(id), "destructor_definition" | "scoped_destructor_definition") && !name.starts_with('~') {
             format!("~{name}")
         } else {
             name
         };
+        if name.is_empty() {
+            return;
+        }
         let line = self.line(id);
         // `int Guard::level() const { … }`: the lexer reads the qualified name
         // as a call, and the definition's own node never wrote one, so every
         // out-of-line member definition lost the call (cpp: 108 call rows).
-        if let Some(scoped) = self.child_of_kind(id, "scoped_type_name") {
+        // Before a declarator the scoped name is the type that is returned.
+        let scoped = scoped.filter(|_| declarator.is_none());
+        if let Some(scoped) = scoped {
             let text = self.text_string(scoped).replace("::", ".");
             let path = text.trim().trim_start_matches('.').to_string();
             if !path.is_empty() {
@@ -1725,10 +1712,12 @@ impl<'a> Walker<'a> {
         // the field.
         let mut owner = if self.frame().container { self.frame().class.clone() } else { String::new() };
         if owner.is_empty() {
-            if let Some(scoped) = self.child_of_kind(id, "scoped_type_name") {
+            if let Some(scoped) = scoped {
                 if let Some(path) = self.c_path(scoped) {
-                    owner = path.split('.').next().unwrap_or("").to_string();
+                    owner = path.rsplit('.').nth(1).unwrap_or("").to_string();
                 }
+            } else if self.kind(id) == "scoped_destructor_definition" {
+                owner = self.child_of_kind(id, "identifier").map(|class| self.text_string(class)).unwrap_or_default();
             }
         }
         let index = self.add_symbol(name.clone(), owner.clone(), KIND_FUNCTION, line, params);
@@ -1776,7 +1765,7 @@ impl<'a> Walker<'a> {
     /// The parameter types of a C-family parameter list, joined by commas: the
     /// words of each group without the parameter's own name. `int x` and
     /// `int y` are one signature, `int x` and `char x` are not.
-    fn c_signature(&self, list: u32) -> String {
+    pub(crate) fn c_signature(&self, list: u32) -> String {
         let mut groups: Vec<Vec<String>> = vec![Vec::new()];
         for child in self.children(list) {
             if self.kind(child) == "," {
@@ -1880,7 +1869,11 @@ impl<'a> Walker<'a> {
         {
             return;
         }
-        let Some(name_node) = self.child_of_kind(id, "identifier") else {
+        // `struct ns::B { … };` is `B`, wherever it was declared first.
+        let scoped = self.child_of_kind(id, "scoped_type_name").and_then(|name| {
+            self.children(name).into_iter().rev().find(|&part| self.kind(part) == "identifier")
+        });
+        let Some(name_node) = self.child_of_kind(id, "identifier").or(scoped) else {
             // `typedef struct { uint32_t size; } Foo;`: the specifier carries no
             // name - the declarator after it does - so the body was never read
             // and every member line lost its event. The members are still
@@ -2577,19 +2570,26 @@ impl<'a> Walker<'a> {
                     (!path.is_empty()).then_some(path)
                 })
             }
-            "plain_type_name" | "user_type_name" => {
+            "functional_type" | "declaration_specifiers" => {
+                let named = self.children(id).into_iter().filter(|&child| self.kind(child).ends_with("type_name")).find_map(|child| self.c_path(child));
+                named.or_else(|| self.text_string(id).split_whitespace().last().map(str::to_string))
+            }
+            "destructor_name" => Some(self.text_string(id).split_whitespace().collect()),
+            "plain_type_name" => {
                 let child = self.children(id).into_iter().next()?;
                 let path = self.path_of(child);
                 (!path.is_empty()).then_some(path)
             }
-            "scoped_type_name" => {
+            "user_type_name" | "scoped_type_name" => {
                 let mut out = String::new();
                 for child in self.children(id) {
-                    if self.kind(child) == "template_arguments" {
+                    if matches!(self.kind(child), "template_arguments" | "template") {
                         continue;
                     }
                     let part = if matches!(self.kind(child), "::") {
                         ".".to_string()
+                    } else if self.kind(child) == "destructor_name" {
+                        self.c_path(child).unwrap_or_default()
                     } else {
                         self.path_of(child)
                     };
@@ -2598,6 +2598,8 @@ impl<'a> Walker<'a> {
                     }
                     out.push_str(&part);
                 }
+                // `::std::string` is the same name from anywhere.
+                let out = out.trim_start_matches('.').to_string();
                 (!out.is_empty()).then_some(out)
             }
             _ => None,
