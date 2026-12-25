@@ -737,8 +737,9 @@ impl<'a> Walker<'a> {
         let find_enc = |ln32: u32| -> usize {
             let mut best = top_si;
             let mut best_span = u32::MAX;
-            for &(st, en, si) in &sym_spans {
-                if st <= ln32 && ln32 <= en {
+            let end_pos = sym_spans.partition_point(|&(st, _, _)| st <= ln32);
+            for &(st, en, si) in &sym_spans[..end_pos] {
+                if ln32 <= en {
                     let span = en.saturating_sub(st);
                     if span <= best_span { best_span = span; best = si; }
                 }
@@ -748,8 +749,8 @@ impl<'a> Walker<'a> {
 
         let mut existing_syms: std::collections::HashSet<(String, u32)> = self.facts.symbols.iter()
             .map(|s| (s.name.clone(), s.line)).collect();
-        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
-            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
+        let mut existing_calls_top: std::collections::HashSet<(String, u32)> = self.facts.symbols[top_si]
+            .calls.iter().map(|c| (c.path.clone(), c.line)).collect();
         let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
         let mut new_syms: Vec<Symbol> = Vec::new();
 
@@ -757,7 +758,6 @@ impl<'a> Walker<'a> {
             let ln32 = (idx + 1) as u32;
             let tr = raw.trim();
             if tr.is_empty() || tr.starts_with("//") { continue; }
-            let enc_si = find_enc(ln32);
             let sidx_top = safe_idx[top_si];
 
             // 1. Typed let binding calling unit function: `let x: Type = fn ()` (CsvRuntime.fs:141)
@@ -789,11 +789,13 @@ impl<'a> Walker<'a> {
                 }
             }
 
-            // 2. Inline function/member with `= let (` on same line: `let inline f a b = let (...) = ...` (Lens.fs:219, Foldable.fs:169)
+            // 2. Inline function/member with `= let (` on same line: `let inline f a b = let (...) = ...`, `member x.CanImplement = let (...) = ...`
             if (tr.starts_with("let ") || tr.starts_with("static member ") || tr.starts_with("member ")) && tr.contains(" = let (") {
                 if let Some((before_eq, _)) = tr.split_once(" = let (") {
-                    if let Some(last_param) = before_eq.split_whitespace().last() {
-                        if !last_param.is_empty() && last_param.as_bytes()[0].is_ascii_lowercase()
+                    if let Some(last_tok) = before_eq.split_whitespace().last() {
+                        let last_param = last_tok.rsplit('.').next().unwrap_or(last_tok);
+                        if !last_param.is_empty()
+                            && (last_param.as_bytes()[0].is_ascii_alphabetic() || last_param.as_bytes()[0] == b'_')
                             && last_param.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'')
                             && existing_syms.insert((last_param.to_string(), ln32))
                         {
@@ -826,7 +828,7 @@ impl<'a> Walker<'a> {
                         while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') { i += 1; }
                         let tok = &tr[st..i];
                         if tok.contains('.') && i < bytes.len() && bytes[i] == b'(' {
-                            if existing_calls[top_si].insert((tok.to_string(), ln32)) {
+                            if existing_calls_top.insert((tok.to_string(), ln32)) {
                                 self.facts.symbols[top_si].calls.push(Call { path: tok.to_string(), line: ln32 });
                             }
                         }
@@ -841,7 +843,7 @@ impl<'a> Walker<'a> {
                 let before = tr[..pos].trim_end();
                 if let Some(tok) = before.split_whitespace().last() {
                     if tok.contains('.') && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
-                        if existing_calls[top_si].insert((tok.to_string(), ln32)) {
+                        if existing_calls_top.insert((tok.to_string(), ln32)) {
                             self.facts.symbols[top_si].calls.push(Call { path: tok.to_string(), line: ln32 });
                         }
                     }
@@ -860,6 +862,7 @@ impl<'a> Walker<'a> {
                         }
                     }
                 } else if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let enc_si = find_enc(ln32);
                     let rhs_w: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                     let val_s = if !rhs_w.is_empty() && rhs_w.as_bytes()[0].is_ascii_alphabetic() {
                         let mut nw = r#"["n","#.to_string(); push_string(&mut nw, &rhs_w); nw.push(']'); nw
