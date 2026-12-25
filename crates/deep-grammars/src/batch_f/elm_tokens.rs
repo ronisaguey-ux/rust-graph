@@ -291,4 +291,145 @@ impl Cutter {
         *self.top() = Frame::new(Bracket::Block, column);
         self.header &= self.frames.len() > 1;
     }
+
+    /// Opens, closes and goes on with blocks before the token after `end`.
+    fn settle(&mut self, src: &[u8], end: usize) {
+        let (mut start, mut column, mut fresh) = (end, self.column, false);
+        while let Some((end, _)) = trivia_end(src, start) {
+            fresh |= src[start..end].contains(&b'\n');
+            column = column_after(column, &src[start..end]);
+            start = end;
+        }
+        let over = start >= src.len();
+        if std::mem::take(&mut self.opening) {
+            self.queue.push_back(Class::Open(Bracket::Block));
+            let around = self.frames.iter().rfind(|frame| frame.bracket == Bracket::Block).map_or(0, |frame| frame.column);
+            if !over && column > around && self.frames.len() < MAX_FRAMES {
+                self.frames.push(Frame::new(Bracket::Block, column));
+                fresh = false;
+            } else {
+                self.queue.push_back(Class::Close(Bracket::Block));
+            }
+        }
+        if over {
+            while self.frames.len() > 1 {
+                self.shut();
+            }
+            return;
+        }
+        if fresh {
+            self.lines(column, joins(src, start));
+        }
+        self.interrupted(src, start);
+    }
+
+    /// The next token is the first of its line, and stands in `column`.
+    fn lines(&mut self, column: u32, joins: bool) {
+        // Nothing but the file goes on there: a bracket has been left open.
+        if column <= self.frames[0].column && !joins {
+            while self.frames.len() > 1 {
+                self.shut();
+            }
+            return self.line();
+        }
+        while self.frames.len() > 1 && self.top().bracket == Bracket::Block && column < self.top().column {
+            self.shut();
+        }
+        if self.top().bracket == Bracket::Block && column == self.top().column && !joins {
+            self.line();
+        }
+    }
+
+    /// Closes the blocks that the token at `start` cannot go on with.
+    fn interrupted(&mut self, src: &[u8], start: usize) {
+        if let Some(found) = self.closes(src, start) {
+            while self.frames.len() > found + 1 {
+                self.shut();
+            }
+            return;
+        }
+        match at(src, start) {
+            b',' => {
+                if let Some(found) = self.bracket() {
+                    while self.frames.len() > found + 1 {
+                        self.shut();
+                    }
+                }
+            }
+            b't' | b'e' | b'o' | b'i' => match &src[start..word_end(src, start)] {
+                b"then" | b"else" => self.until(|frame| frame.ifs > 0),
+                b"of" => self.until(|frame| frame.cases > 0),
+                b"in" => self.until(|frame| frame.lets > 0),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Closes the blocks above the nearest one that `wanted` holds for, if no
+    /// bracket stands between.
+    fn until(&mut self, wanted: impl Fn(&Frame) -> bool) {
+        let around = self.bracket().unwrap_or(0);
+        let from = around.max(self.frames.len().saturating_sub(64));
+        if let Some(found) = self.frames[from..].iter().rposition(wanted) {
+            while self.frames.len() > from + found + 1 {
+                self.shut();
+            }
+        }
+    }
+}
+
+/// True if the token at `start` goes on with the line before it.
+fn joins(src: &[u8], start: usize) -> bool {
+    match at(src, start) {
+        b',' | b')' | b']' | b'}' => true,
+        b'-' | b'.' => at(src, operator_end(src, start)) == b' ',
+        byte if is_symbol(byte) => true,
+        _ if starts_word(src, start) => matches!(&src[start..word_end(src, start)], b"then" | b"else" | b"of" | b"in" | b"exposing"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tokens of `src` as text, with `{`, `;` and `}` for those without bytes.
+    fn cut(src: &str) -> String {
+        let (mut cutter, mut start, mut found) = (Cutter::default(), 0, Vec::new());
+        while start < src.len() || cutter.owes() > 0 {
+            let (class, end) = cutter.next(src.as_bytes(), start);
+            match class {
+                Class::Blank | Class::Comment => {}
+                Class::Open(Bracket::Block) => found.push("{"),
+                Class::Close(Bracket::Block) => found.push("}"),
+                Class::Semicolon => found.push(";"),
+                _ => found.push(&src[start..end]),
+            }
+            start = end;
+        }
+        found.join(" ")
+    }
+
+    #[test]
+    fn a_block_ends_with_its_column_or_before_what_cannot_go_on() {
+        assert_eq!(cut("f =\n    let\n        a = 1\n        b = 2\n    in\n    a\ng = 1"), "f = let { a = 1 ; b = 2 } in a ; g = 1");
+        assert_eq!(cut("f = let a = let b = 1 in b in a"), "f = let { a = let { b = 1 } in b } in a");
+        assert_eq!(cut("f = [ case x of A -> 1, 2 ]"), "f = [ case x of { A -> 1 } , 2 ]");
+        assert_eq!(cut("f = if a then case x of A -> 1 else 2"), "f = if a then case x of { A -> 1 } else 2");
+        assert_eq!(cut("f = (case x of\n    A ->\n        1\n    B -> 2\n    )"), "f = ( case x of { A -> 1 ; B -> 2 } )");
+    }
+
+    #[test]
+    fn a_bracket_left_open_ends_with_its_declaration() {
+        assert_eq!(cut("f = (a\ng = 1"), "f = ( a ; g = 1");
+        assert_eq!(cut("f = g (\\x ->\n  x\n)\nh = 1"), "f = g ( \\ x -> x ) ; h = 1");
+    }
+
+    #[test]
+    fn names_keep_their_modules_and_fields() {
+        assert_eq!(cut("a = Html.Attributes.class model.user.name (f x).y .z"), "a = Html.Attributes.class model.user.name ( f x ) .y .z");
+        assert_eq!(cut("a = [1..5] n-1 n -1"), "a = [ 1 .. 5 ] n - 1 n - 1");
+        assert_eq!(cut("a = \"\"\"b \" \\\"\"\" c\"\"\" '\\u{00A0}' '\"'"), "a = \"\"\"b \" \\\"\"\" c\"\"\" '\\u{00A0}' '\"'");
+    }
 }
