@@ -22,6 +22,8 @@ pub mod cobol_scan;
 pub mod cobol_tokens;
 pub mod cobol_words;
 pub mod elm;
+pub mod elm_scan;
+pub mod elm_tokens;
 pub mod matlab;
 pub mod dart;
 pub mod fortran;
@@ -35,6 +37,9 @@ pub mod powershell;
 pub mod visual_basic;
 pub mod visual_basic_scan;
 pub mod visual_basic_tokens;
+
+/// Elm reads its names, numbers and remarks as Haskell does.
+use super::batch_e::haskell_scan;
 
 // Not `#[cfg(test)]`: the grammars are also compiled by path into the binary's
 // integration tests, where the module's own cfg(test) does not reach, and every
