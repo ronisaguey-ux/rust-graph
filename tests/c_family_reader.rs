@@ -1,11 +1,12 @@
-//! The C-family reader: eight languages, one walk and one node table each.
+//! The C-family reader: seven languages, one walk and one node table each.
 //!
-//! C, C++, Java, C#, Go, Kotlin, Scala and Swift all read through
+//! C, C++, Java, C#, Go, Kotlin and Scala all read through
 //! `deep_facts::extract` — the single `Walker` — and differ only in the `Kinds`
 //! table selected by the language. This test is the structural claim in code:
 //! every tag resolves to a language, every language has a non-empty definition
 //! table, and the smallest source of each language yields the symbol and the
-//! call the reader is supposed to find.
+//! call the reader is supposed to find. Swift has a walk of its own and is held
+//! to the same facts.
 //!
 //! The reader arms themselves are tested where they live (`facts_c_cpp`,
 //! `facts_go_java`, `facts_rust`). This file is about the shared spine.
@@ -46,7 +47,7 @@ fn read(source: &str, lang: Lang) -> Facts {
     deep_facts::extract(source.as_bytes(), &cst, lang)
 }
 
-/// The eight languages the plan names, with the smallest source that declares
+/// The languages of the C family, with the smallest source that declares
 /// one container member and calls one function from it.
 const FAMILY: &[(&str, &str, Lang, &str)] = &[
     ("C", "C", Lang::C, "int add(int a, int b) {\n    return helper(a) + b;\n}\n"),
@@ -75,11 +76,12 @@ fn every_family_tag_resolves_to_a_language() {
     assert!(missing.is_empty(), "no deep language for: {missing:?}");
 }
 
+/// The shared walk reads by its tables. Swift has a walk of its own.
 #[test]
 fn every_family_language_has_a_node_table() {
     let mut empty: Vec<&str> = Vec::new();
     for (name, _, lang, _) in FAMILY {
-        if deep_facts::definition_kinds(*lang) == 0 {
+        if *lang != Lang::Swift && deep_facts::definition_kinds(*lang) == 0 {
             empty.push(name);
         }
     }
