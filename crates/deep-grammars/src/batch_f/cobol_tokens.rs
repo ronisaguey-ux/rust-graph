@@ -339,4 +339,374 @@ impl Cutter {
             Division::Unknown | Division::Procedure => self.paragraph(piece, ends),
         }
     }
+
+    fn open_plain(&mut self, class: Class) {
+        self.sentence();
+        self.push(class);
+        self.plain = true;
+    }
+
+    /// `PROCEDURE DIVISION USING a.`
+    fn division(&mut self, word: &str) -> bool {
+        self.division = match word {
+            "ENVIRONMENT" => Division::Environment,
+            "DATA" => Division::Data,
+            "PROCEDURE" => Division::Procedure,
+            "IDENTIFICATION" => Division::Identification,
+            _ if self.starts || self.is_name(self.at) => Division::Identification,
+            _ => return false,
+        };
+        self.open_plain(Class::Division);
+        self.push(Class::Word);
+        true
+    }
+
+    fn section(&mut self, word: &str) -> bool {
+        let heads = HEADINGS.contains(&word) || matches!(self.division, Division::Data | Division::Environment);
+        self.division = match word {
+            _ if !heads => Division::Procedure,
+            "CONFIGURATION" | "INPUT-OUTPUT" => Division::Environment,
+            _ => Division::Data,
+        };
+        self.open_plain(if heads { Class::Heading } else { Class::Section });
+        self.push(Class::Word);
+        true
+    }
+
+    /// `AUTHOR. ANY TEXT.`: up to the next word that is in its place.
+    fn remark(&mut self, word: &str, ends: bool) -> bool {
+        let from = self.at;
+        if REMARKS.contains(&word) && ends {
+            self.push(Class::Heading);
+            self.push(Class::Period);
+        }
+        while let Some(piece) = self.pieces.get(self.at) {
+            let next = self.word(self.at + 1);
+            let heads = matches!(next, "DIVISION" | "SECTION")
+                || REMARKS.contains(&piece.word)
+                || matches!(piece.word, "PROGRAM-ID" | "COPY" | "REPLACE" | "EXEC" | "END");
+            if piece.first && (heads || (self.fixed && piece.margin < 4)) {
+                break;
+            }
+            self.at += 1;
+        }
+        self.sentence();
+        // A word that is at the margin and heads nothing is of a remark too.
+        if self.at < self.pieces.len() && self.is_name(self.at) && !REMARKS.contains(&self.word(self.at)) {
+            let known = matches!(self.word(self.at + 1), "DIVISION" | "SECTION") || self.word(self.at) == "PROGRAM-ID";
+            self.at += usize::from(!known);
+        }
+        // `PROCEDURE.` stands in its place and is no header either.
+        self.at += usize::from(self.at == from);
+        true
+    }
+
+    fn is_level(&self) -> bool {
+        let Piece { start, end, sort, .. } = self.pieces[self.at];
+        sort == Sort::Number && end - start <= 2
+    }
+
+    /// `01`, and the name after it.
+    fn level(&mut self) -> bool {
+        self.open_plain(Class::Level);
+        if self.sort(self.at) == Some(Sort::Word) && !CLAUSES.contains(&self.word(self.at)) {
+            self.push(Class::Name);
+        }
+        true
+    }
+
+    fn entry(&mut self, word: &str, ends: bool) -> bool {
+        if self.is_level() {
+            return self.level();
+        }
+        if self.pieces[self.at].sort != Sort::Word {
+            return false;
+        }
+        let heads = ends && SETTINGS.contains(&word);
+        self.open_plain(if heads { Class::Heading } else { Class::Entry });
+        true
+    }
+
+    fn paragraph(&mut self, piece: Piece, ends: bool) -> bool {
+        let names = piece.sort == Sort::Number || self.is_name(self.at);
+        if piece.sort == Sort::Number && !ends && self.is_level() {
+            return self.level();
+        }
+        // A copybook starts with any part of a sentence.
+        let part = piece.group == Some(Group::Plain) && !piece.word.starts_with("END") && !matches!(piece.word, "ELSE" | "WHEN" | "NEXT" | "NOT");
+        if self.division == Division::Unknown && part {
+            return self.entry(piece.word, ends);
+        }
+        if !names {
+            return false;
+        }
+        if self.division == Division::Unknown {
+            if ends && SETTINGS.contains(&piece.word) {
+                self.division = Division::Environment;
+                return self.entry(piece.word, ends);
+            }
+            if !ends && matches!(piece.word, "FD" | "SD" | "RD" | "CD") {
+                return self.entry(piece.word, ends);
+            }
+        }
+        // `FINISH.` is a statement where statements are.
+        let alone = matches!(piece.word, "COMMIT" | "ROLLBACK" | "FINISH") && self.fixed && piece.margin >= 4;
+        let unended = self.is_verb(self.at + 1) && self.pieces[self.at + 1].first;
+        if (!ends && !unended) || alone {
+            return false;
+        }
+        self.sentence();
+        self.push(Class::Paragraph);
+        if ends {
+            self.push(Class::Period);
+        }
+        self.sentence();
+        true
+    }
+
+    /// A word in a sentence.
+    fn name(&mut self) {
+        let word = self.word(self.at);
+        let next = self.word(self.at + 1);
+        match word {
+            "COPY" | "REPLACE" => return self.copy(),
+            "EXEC" | "EXECUTE" if self.sort(self.at + 1) == Some(Sort::Word) => return self.exec(),
+            "FUNCTION" if self.sort(self.at + 1) == Some(Sort::Word) && !matches!(next, "ALL" | "TO") => {
+                self.push(Class::Word);
+                return self.push(Class::Function);
+            }
+            "OF" | "IN" if self.tokens.last().is_some_and(|last| last.class == Class::Name) && self.is_name(self.at + 1) => {
+                return self.push(Class::Of);
+            }
+            _ => {}
+        }
+        if self.plain && !self.is_verb(self.at) || (self.plain && self.division != Division::Procedure) {
+            return self.part();
+        }
+        self.plain = false;
+        self.statement(word, next);
+    }
+
+    /// Ends what is open in the statement at the top of `open`, up to `at`.
+    fn back_to(&mut self, at: usize) {
+        self.open.truncate(at + 1);
+    }
+
+    fn innermost(&self, is: impl Fn(&Open) -> bool) -> Option<usize> {
+        self.open.iter().rposition(is)
+    }
+
+    fn begin(&mut self, what: What, verb: &'static str, class: Class) {
+        self.unclosed();
+        if self.open.last().is_some_and(|open| open.what == What::Verb) {
+            self.open.pop();
+        }
+        self.open.push(Open { what, verb, token: self.tokens.len() });
+        self.push(class);
+        self.verb = verb;
+    }
+
+    fn statement(&mut self, word: &'static str, next: &'static str) {
+        match word {
+            "IF" => self.begin(What::If, word, Class::If),
+            "EVALUATE" => self.begin(What::Evaluate, word, Class::Evaluate),
+            "SEARCH" => self.begin(What::Search, word, Class::Search),
+            "THEN" if self.open.last().is_some_and(|open| open.what == What::If) => {
+                self.push(Class::Then);
+                self.fresh = true;
+            }
+            "ELSE" => {
+                let found = self.innermost(|open| open.what == What::If);
+                if let Some(at) = found {
+                    self.back_to(at);
+                    self.open[at].what = What::Else;
+                }
+                self.push(if found.is_some() { Class::Else } else { Class::Stray });
+                self.fresh = true;
+            }
+            // `XML GENERATE a FROM b SUPPRESS c WHEN SPACES`
+            "SUPPRESS" if matches!(self.verb, "XML" | "JSON") => {
+                self.part();
+                self.verb = word;
+            }
+            "WHEN" if self.verb == "SUPPRESS" && self.open.last().is_some_and(|open| open.what == What::Verb) => self.part(),
+            "WHEN" => {
+                let found = self.innermost(|open| matches!(open.what, What::Evaluate | What::Search));
+                if let Some(at) = found {
+                    self.back_to(at);
+                }
+                self.push(if found.is_some() { Class::When } else { Class::Stray });
+            }
+            "PERFORM" => self.perform(),
+            "ENTRY" if !self.fresh && self.sort(self.at + 1) != Some(Sort::Text) => self.part(),
+            "USE" if !self.fresh => self.part(),
+            "NEXT" if next == "SENTENCE" => self.begin(What::Verb, word, Class::Verb),
+            "XML" | "JSON" if matches!(next, "PARSE" | "GENERATE") => {
+                self.begin(What::Verb, word, Class::Verb);
+                self.push(Class::Word);
+            }
+            "EXIT" => {
+                self.begin(What::Verb, word, Class::Verb);
+                if matches!(self.word(self.at), "PERFORM" | "SECTION" | "PROGRAM" | "FUNCTION") || self.is_name(self.at) {
+                    self.push(Class::Word);
+                }
+            }
+            _ if word.starts_with("END-") && word != "END-OF-PAGE" => self.end(&word[4..]),
+            _ if self.phrase() => {}
+            _ if self.is_verb(self.at) || (self.fresh && self.is_name(self.at)) => self.begin(What::Verb, word, Class::Verb),
+            // `MOVE A TO` and nothing more.
+            "TO" | "BY" | "FROM" | "INTO" | "GIVING"
+                if self.verb != "GO" && next != "ENTRY" && (self.is_verb(self.at + 1) || self.sort(self.at + 1) == Some(Sort::Period)) =>
+            {
+                self.push(Class::Stray);
+            }
+            _ => self.part(),
+        }
+    }
+
+    /// `END-READ`
+    fn end(&mut self, verb: &str) {
+        let found = self.innermost(|open| match open.what {
+            What::Verb | What::Phrased | What::Search | What::Loop | What::Evaluate => open.verb == verb,
+            What::If | What::Else => verb == "IF",
+        });
+        let class = found.map_or(Class::Stray, |at| match self.open[at].what {
+            What::If | What::Else => Class::EndIf,
+            What::Evaluate => Class::EndEvaluate,
+            What::Search => Class::EndSearch,
+            What::Loop => Class::EndLoop,
+            What::Phrased => Class::EndPhrased,
+            What::Verb if at + 1 == self.open.len() => Class::EndVerb,
+            What::Verb => Class::Word,
+        });
+        if let Some(at) = found {
+            self.open.truncate(at);
+        }
+        self.push(class);
+        self.fresh = true;
+    }
+
+    /// `PERFORM a THRU b`, or one with the statements it repeats.
+    fn perform(&mut self) {
+        let mut at = self.at + 1;
+        let first = self.word(at);
+        let is_named = |at: usize| matches!(self.sort(at), Some(Sort::Word | Sort::Number));
+        // `PERFORM a OF b (1) TIMES`
+        while matches!(self.word(at + 1), "OF" | "IN") {
+            at += 2;
+        }
+        if self.sort(at + 1) == Some(Sort::Open) {
+            at += self.pieces[at..].iter().position(|piece| piece.sort == Sort::Close).unwrap_or(0);
+        }
+        let repeats = self.word(at + 1) == "TIMES";
+        if repeats || self.is_verb(at) || !is_named(at) && at == self.at + 1 || matches!(first, "UNTIL" | "VARYING" | "WITH" | "TEST" | "FOREVER") {
+            return self.begin(What::Loop, "PERFORM", Class::Loop);
+        }
+        self.begin(What::Verb, "PERFORM", Class::Perform);
+        self.push(Class::Name);
+    }
+
+    /// The pieces of the phrase that starts here, and what it is.
+    fn phrase_at(&self) -> Option<(usize, Phrase)> {
+        let mut at = self.at + usize::from(self.word(self.at) == "NOT");
+        at += usize::from(matches!(self.word(at), "ON" | "AT" | "WITH" | "NO"));
+        let (phrase, length) = match (self.word(at), self.word(at + 1)) {
+            ("SIZE", "ERROR") => (Phrase::Size, 2),
+            ("EXCEPTION" | "ESCAPE", _) => (Phrase::Exception, 1),
+            ("OVERFLOW", _) => (Phrase::Overflow, 1),
+            ("END", _) => (Phrase::End, 1),
+            ("END-OF-PAGE" | "EOP", _) => (Phrase::Page, 1),
+            ("INVALID", "KEY") => (Phrase::Invalid, 2),
+            ("INVALID", _) => (Phrase::Invalid, 1),
+            ("DATA", _) => (Phrase::Data, 1),
+            _ => return None,
+        };
+        Some((at + length, phrase))
+    }
+
+    fn phrase(&mut self) -> bool {
+        let Some((end, phrase)) = self.phrase_at() else { return false };
+        let is = |open: &Open| matches!(open.what, What::Verb | What::Phrased | What::Search) && phrase.follows(open.verb);
+        let Some(at) = self.innermost(is) else { return false };
+        self.back_to(at);
+        let Open { what, token, .. } = self.open[at];
+        if what == What::Verb {
+            self.open[at].what = What::Phrased;
+            self.tokens[token].class = Class::Phrased;
+        }
+        self.push(Class::Phrase);
+        while self.at < end {
+            self.push(Class::Word);
+        }
+        self.fresh = true;
+        true
+    }
+
+    /// `COPY a OF b REPLACING ==c== BY ==d==.`
+    fn copy(&mut self) {
+        let (starts, fresh) = (self.starts, self.fresh);
+        let all = self.word(self.at) == "REPLACE";
+        self.push(Class::Copy);
+        let mut parts = 0;
+        while let Some(piece) = self.pieces.get(self.at).copied() {
+            let goes_on = all || parts == 0 || matches!(piece.word, "OF" | "IN" | "REPLACING" | "SUPPRESS" | "PREFIXING" | "SUFFIXING");
+            match piece.sort {
+                Sort::Period => {
+                    self.push(Class::CopyEnd);
+                    break;
+                }
+                _ if !goes_on => break,
+                Sort::Word if parts == 0 && !all => self.push(Class::Name),
+                _ if matches!(piece.word, "OF" | "IN") => {
+                    self.push(Class::Word);
+                    if self.sort(self.at) == Some(Sort::Word) {
+                        self.push(Class::Name);
+                    }
+                }
+                _ if piece.word == "REPLACING" => {
+                    while self.sort(self.at).is_some_and(|sort| sort != Sort::Period) {
+                        self.part();
+                    }
+                }
+                _ => self.part(),
+            }
+            parts += 1;
+        }
+        (self.starts, self.fresh, self.copied) = (starts, fresh, true);
+    }
+
+    /// `EXEC SQL ... END-EXEC`: only what the program holds is a name in it.
+    fn exec(&mut self) {
+        if self.open.last().is_some_and(|open| open.what == What::Verb) {
+            self.open.pop();
+        }
+        let sql = self.word(self.at + 1).starts_with("SQL");
+        self.push(Class::Exec);
+        self.push(Class::Word);
+        self.unclosed();
+        let mut host = false;
+        while let Some(piece) = self.pieces.get(self.at).copied() {
+            // `:A.B` is of the program, `C.D` is of the tables.
+            let joins = self.pieces[self.at - 1].end == piece.start;
+            host = match piece.sort {
+                Sort::Colon => true,
+                _ => host && joins,
+            };
+            let held = if sql { host } else { !self.groups.is_empty() };
+            match piece.sort {
+                Sort::Period => break,
+                _ if piece.word == "END-EXEC" => {
+                    self.push(Class::EndExec);
+                    break;
+                }
+                Sort::Word if !held => self.push(Class::Word),
+                _ => self.part(),
+            }
+        }
+        self.unclosed();
+        self.fresh = true;
+        self.plain = false;
+        // `EXEC SQL INCLUDE a END-EXEC` among the data needs no period.
+        self.copied = matches!(self.division, Division::Environment | Division::Data);
+    }
 }
