@@ -374,8 +374,13 @@ impl Facts {
         out
     }
 
-    pub fn decode(bytes: &[u8]) -> Option<Facts> {
-        let mut reader = Reader::new(bytes);
+    /// The imports alone. They stand at the head of a record, before the events
+    /// that make it long: any part of it that holds them will do.
+    pub fn decode_imports(bytes: &[u8]) -> Option<Vec<Import>> {
+        Facts::decode_head(&mut Reader::new(bytes)).map(|facts| facts.imports)
+    }
+
+    fn decode_head(reader: &mut Reader) -> Option<Facts> {
         let mut facts = Facts { tag: reader.string()?, lines: reader.u32()?, ..Facts::default() };
         for _ in 0..reader.u32()? {
             let line = reader.u32()?;
@@ -386,6 +391,12 @@ impl Facts {
             reader.pos += 1;
             facts.imports.push(Import { line, module, name, alias, kind });
         }
+        Some(facts)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Facts> {
+        let mut reader = Reader::new(bytes);
+        let mut facts = Facts::decode_head(&mut reader)?;
         for _ in 0..reader.u32()? {
             facts.vars.push((reader.string()?, reader.string()?));
         }
@@ -773,6 +784,18 @@ mod tests {
         }));
         let back = Facts::decode(&facts.encode()).expect("the record decodes");
         assert_eq!(format!("{facts:?}"), format!("{back:?}"));
+    }
+
+    #[test]
+    fn the_imports_are_read_from_the_head_of_a_record() {
+        let mut facts = Facts { tag: "JS".into(), lines: 9, ..Facts::default() };
+        facts.imports.push(Import { line: 1, module: "./a".into(), name: "b".into(), alias: "c".into(), kind: 0 });
+        facts.imports.push(Import { line: 2, module: "./d".into(), kind: IMPORT_STAR, ..Import::default() });
+        facts.symbols.push(Symbol { key: "f".into(), events: "0".repeat(4096), ..Symbol::default() });
+        let bytes = facts.encode();
+        let read = Facts::decode_imports(&bytes[..bytes.len() / 2]).expect("the head is whole");
+        assert_eq!(format!("{read:?}"), format!("{:?}", facts.imports));
+        assert!(Facts::decode_imports(&bytes[..12]).is_none(), "a cut inside of the imports");
     }
 
     #[test]

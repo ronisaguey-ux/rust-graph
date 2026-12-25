@@ -17,7 +17,7 @@ use crate::index::{hash, Index, Row};
 use crate::json::{push_list, push_optional, push_string};
 use crate::langs::{self, Language};
 use crate::parser;
-use crate::resolve::{import_target, Cached, ImportSource, Outcome, Resolver, Tag, Scope};
+use crate::resolve::{import_target, Cached, ImportSource, Links, Outcome, Resolver, Tag, Scope};
 use crate::sha256;
 
 const SKIPPED_DIRS: [&str; 14] = [
@@ -194,15 +194,33 @@ struct PackReader {
     entries: Vec<Entry>,
     imports: Cached<Vec<Import>>,
     classes: Cached<Vec<(String, Vec<String>)>>,
+    links: Rc<Links>,
 }
+
+/// What is read of a record at first for the imports at its head.
+const RECORD_HEAD: usize = 4096;
 
 impl PackReader {
     fn facts(&mut self, id: u32) -> io::Result<Facts> {
+        let body = self.record(id, usize::MAX)?;
+        Facts::decode(&body).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("bad record for {}", self.entries[id as usize].path))
+        })
+    }
+
+    /// The first `length` bytes of a record, or all of it if it is shorter.
+    fn record(&mut self, id: u32, length: usize) -> io::Result<Vec<u8>> {
         let entry = &self.entries[id as usize];
-        let mut body = vec![0u8; entry.length as usize];
+        let mut body = vec![0u8; length.min(entry.length as usize)];
         self.file.seek(SeekFrom::Start(entry.offset))?;
         self.file.read_exact(&mut body)?;
-        Facts::decode(&body).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("bad record for {}", entry.path)))
+        Ok(body)
+    }
+
+    /// Keep what a resolver asks about the file it is on: the facts are at hand.
+    fn keep(&mut self, file: u32, facts: &Facts) {
+        self.imports.get_or(file, || facts.imports.clone());
+        self.classes.get_or(file, || classes_of(&facts.symbols));
     }
 }
 
@@ -211,8 +229,13 @@ impl ImportSource for PackReader {
         if let Some(found) = self.imports.entries.get(&file) {
             return found.clone();
         }
-        let loaded = self.facts(file).map(|facts| facts.imports).unwrap_or_default();
+        let head = self.record(file, RECORD_HEAD).ok().and_then(|head| Facts::decode_imports(&head));
+        let loaded = head.or_else(|| self.facts(file).ok().map(|facts| facts.imports)).unwrap_or_default();
         self.imports.get_or(file, || loaded)
+    }
+
+    fn links(&self) -> Rc<Links> {
+        self.links.clone()
     }
 
     fn bases_of(&mut self, file: u32, class: &str) -> Vec<String> {
@@ -220,8 +243,7 @@ impl ImportSource for PackReader {
             Some(found) => found.clone(),
             None => {
                 let symbols = self.facts(file).map(|facts| facts.symbols).unwrap_or_default();
-                let rows = symbols.into_iter().filter(|s| s.kind == KIND_CLASS).map(|s| (s.name, s.bases)).collect();
-                self.classes.get_or(file, || rows)
+                self.classes.get_or(file, || classes_of(&symbols))
             }
         };
         // A type and its impls are several rows of one name (`struct X;` and
@@ -238,6 +260,11 @@ impl ImportSource for PackReader {
         }
         bases
     }
+}
+
+/// Each class of a file and its bases.
+fn classes_of(symbols: &[Symbol]) -> Vec<(String, Vec<String>)> {
+    symbols.iter().filter(|s| s.kind == KIND_CLASS).map(|s| (s.name.clone(), s.bases.clone())).collect()
 }
 
 /// One section of the document, spooled so memory stays flat.
@@ -1631,6 +1658,7 @@ pub fn build(options: &Options) -> io::Result<()> {
         entries,
         imports: Cached::new(256),
         classes: Cached::new(256),
+        links: Rc::default(),
     };
     let mut sections = Sections {
         sources: Section::new(scratch.file("sources"))?,
@@ -1674,6 +1702,7 @@ pub fn build(options: &Options) -> io::Result<()> {
         let language = stats.languages.entry(facts.tag.clone()).or_default();
         language.0 += 1;
         language.1 += defined;
+        reader.keep(id, &facts);
         resolve_file(id, &facts, &path, &mut reader, &index, &mut sections, &mut stats, &mut jni)?;
     }
     jni_links(&jni, &mut sections)?;
