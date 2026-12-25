@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""corpus_table.py — publish the 45-language table from the readers themselves.
+"""corpus_table.py — publish the 43-language table from the readers themselves.
 
 The published table used to be typed by hand, which meant it was stale from the
-first commit after the measurement. This runs the binary over the 45-language
+first commit after the measurement. This runs the binary over the 43-language
 corpus and over the local corpora, groups the rows by language, and writes
 `docs/corpus45-table.md` with the numbers and the reason histogram of the
 fallbacks it found.
@@ -42,7 +42,7 @@ LOCAL = Path(os.environ.get("RG_SWEEP_ROOT", "/tmp/opencode/sweep-local"))
 DOC = Path(__file__).parent.parent / "docs" / "corpus45-table.md"
 CST_LANGUAGES = ("JS", "TS", "PY", "RS")
 LOCAL_HEADING = "Four-corpus comparison (larger local corpora, same binary):"
-HISTOGRAM_HEADING = "Reason histogram, all 45 languages:"
+HISTOGRAM_HEADING = "Reason histogram, all 43 languages:"
 
 
 def count_files(directory: Path) -> int:
@@ -156,7 +156,7 @@ def render_wide(table, reasons, files, notes) -> str:
     cst = [row for row in table if row[0] in CST_LANGUAGES]
     rest_files = sum(row[1] for row in table if row[0] not in CST_LANGUAGES)
     lines = [
-        f"# rust-graph — 45-language corpus table (generated {today})",
+        f"# rust-graph — 43-language corpus table (generated {today})",
         "",
         f"Corpora: `{WIDE}` ({files} files) and `{LOCAL}`.",
         "Engine: `rust-graph build <dir> --no-cache --stdout`.",

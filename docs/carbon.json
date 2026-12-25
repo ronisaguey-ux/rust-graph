@@ -6,7 +6,7 @@
     "issued": "2026-11-24",
     "who_this_is_for": "an agent with limited usage but strong reasoning: three problems, each one blocked a whole language lane and each one has already eaten multiple failed attempts. Do not start a fourth.",
     "state_snapshot": {
-      "languages_under_5pct": "15 of 45",
+      "languages_under_5pct": "15 of 43",
       "files_still_to_cut": 7540,
       "worst": ["ruby 62.19", "clojure 70.01", "r 63.29", "tcl 54.07", "bash 34.62"],
       "attempt_keep_rate": "about 35 percent (13/30, 4/16, 5/13, 11/29 across the last four rounds) - most attempts are reverted by the two rules below, which is why these three problems are worth more than any single language"
@@ -22,7 +22,7 @@
       ],
       "rules": [
         "files down and rows up = revert",
-        "one language measured at a time, never a 45-language sweep per attempt",
+        "one language measured at a time, never a 43-language sweep per attempt",
         "measure the language you touched plus the 7-corpus guard; nothing else"
       ]
     },
@@ -61,7 +61,7 @@
       "id": "H2",
       "priority": 2,
       "title": "Unmasking one fact kind makes the row count explode, so every attempt at it gets reverted - the x-event nesting invariant is not written down anywhere",
-      "affected": "all 45 languages, and it is the single biggest reason attempts are wasted",
+      "affected": "all 43 languages, and it is the single biggest reason attempts are wasted",
       "evidence": {
         "bash": "the -flag guard turned 468 files/1,010 rows into 4,914 rows and was reverted",
         "r": "generic call_arguments turned 7,194 rows into 8,636 and was reverted",
