@@ -2512,20 +2512,43 @@ impl<'a> Walker<'a> {
             };
             self.lexer_event(b'x', cont_line, &[], &v, false);
         }
-        // Right-nest command calls on the same line ONLY when followed by a value token (not { or [)
-        let mut acc = String::new();
+        // Right-nest command calls on the same line ONLY when followed by a value token (not { or [).
+        // Accumulate adjacent merge siblings into one flat `["m",[...]]` so multi-thousand-word
+        // lists stay O(N) in allocation and O(1) in AST depth instead of overflowing the guard stack.
+        let flush_merge = |pending: &mut Vec<String>| -> String {
+            if pending.is_empty() {
+                String::new()
+            } else if pending.len() == 1 {
+                pending.pop().unwrap_or_default()
+            } else {
+                pending.reverse();
+                let joined = pending.join(",");
+                pending.clear();
+                format!("[\"m\",[{joined}]]")
+            }
+        };
+        let mut pending: Vec<String> = Vec::new();
+        let mut call_depth = 0usize;
         for idx in (0..word_forms.len()).rev() {
             let (wline, ref ident_opt, ref form_str, _) = word_forms[idx];
             let next_is_val = idx + 1 < word_forms.len() && word_forms[idx + 1].3 && word_forms[idx + 1].0 == wline;
-            if acc.is_empty() {
-                acc = form_str.clone();
+            if pending.is_empty() {
+                pending.push(form_str.clone());
             } else if let Some(cname) = ident_opt {
                 if next_is_val {
                     let cid = self.push_call(cname.clone(), wline);
-                    if idx > 0 && form_str != "0" {
-                        acc = format!("[\"m\",[{form_str},[\"c\",{cid},0,[{acc}]]]]");
+                    if call_depth < 64 {
+                        call_depth += 1;
+                        let arg = flush_merge(&mut pending);
+                        pending.push(format!("[\"c\",{cid},0,[{arg}]]"));
+                        if idx > 0 && form_str != "0" {
+                            pending.push(form_str.clone());
+                        }
                     } else {
-                        acc = format!("[\"c\",{cid},0,[{acc}]]");
+                        pending.push(format!("[\"c\",{cid},0,[0]]"));
+                        if form_str != "0" {
+                            pending.push(form_str.clone());
+                        }
                     }
                 } else {
                     let next_is_bracket = idx + 1 < word_forms.len()
@@ -2534,13 +2557,13 @@ impl<'a> Walker<'a> {
                     if next_is_bracket {
                         let _ = self.push_call(cname.clone(), wline);
                     }
-                    acc = format!("[\"m\",[{form_str},{acc}]]");
+                    pending.push(form_str.clone());
                 }
             } else {
-                acc = format!("[\"m\",[{form_str},{acc}]]");
+                pending.push(form_str.clone());
             }
         }
-        acc
+        flush_merge(&mut pending)
     }
 
     fn tcl_scan_script(&mut self, text: &str, start_line: u32, depth: usize) {

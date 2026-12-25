@@ -216,31 +216,74 @@ impl<'a> Walker<'a> {
             safe_call_idx.push(pos);
         }
 
-        let tcl_delta = |s: &str| -> i32 {
-            let mut d = 0i32;
+        // Track open `(` / `[` and non-block `{` to match `parser.rs::is_block_opener`:
+        // a trailing block-opening `{` (`namespace eval ... {`, `if {...} {`, `proc f {x} {`)
+        // flushes the statement in the one-pass parser and must not pull 450 lines of body.
+        let tcl_delta = |s: &str, next_s: &str| -> i32 {
+            let mut paren = 0i32;
+            let mut brace = 0i32;
             for &b in s.as_bytes() {
                 match b {
-                    b'(' | b'[' | b'{' => d += 1,
-                    b')' | b']' | b'}' => d -= 1,
+                    b'(' | b'[' => paren += 1,
+                    b')' | b']' => paren -= 1,
+                    b'{' => brace += 1,
+                    b'}' => brace -= 1,
                     _ => {}
                 }
             }
-            d
+            if paren > 0 {
+                return paren + brace.max(0);
+            }
+            if brace > 0 {
+                let trim = s.trim_end();
+                if !trim.ends_with('{') {
+                    return paren + brace;
+                }
+                let is_proc_args = trim.starts_with("proc ") && trim.matches('{').count() == 1;
+                let before = trim[..trim.len() - 1].trim_end();
+                let op_before = before.ends_with(['=', ',', ':', '(', '[', '+', '-', '*', '/', '&', '|', '?', '!', '<', '>']);
+                let field_ahead = next_s.contains(':') || next_s.ends_with(',');
+                if is_proc_args || op_before || field_ahead {
+                    return paren + brace;
+                }
+                return paren;
+            }
+            paren + brace
         };
 
         let tcl_cont = |s: &str| -> bool {
             s.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '=', ','])
         };
-        let has_unclosed_dq = |s: &str| -> bool {
-            let mut cnt = 0usize;
+        // Match the one-pass lexer's quote scanner: `\` only escapes inside `"..."`,
+        // so `puts "a \"b\""` is balanced while `set x {foo \"bar}` leaves `"` unclosed.
+        let scan_dq_state = |s: &str| -> (bool, bool) {
+            let mut in_str = false;
+            let mut outer_esc_dq = false;
             let sb = s.as_bytes();
             let mut k = 0;
             while k < sb.len() {
-                if sb[k] == b'\\' { k += 2; continue; }
-                if sb[k] == b'"' { cnt += 1; }
+                if in_str {
+                    if sb[k] == b'\\' {
+                        k += 2;
+                        continue;
+                    }
+                    if sb[k] == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    if sb[k] == b'\\' && k + 1 < sb.len() && sb[k + 1] == b'"' {
+                        outer_esc_dq = true;
+                        in_str = true;
+                        k += 2;
+                        continue;
+                    }
+                    if sb[k] == b'"' {
+                        in_str = true;
+                    }
+                }
                 k += 1;
             }
-            cnt % 2 == 1
+            (in_str, outer_esc_dq)
         };
         let last_tok_of = |s: &str| -> String {
             let c = s.replace("::", ".").replace(" .", ".");
@@ -354,8 +397,9 @@ impl<'a> Walker<'a> {
         let mut line_has_esc_dq: Vec<bool> = Vec::with_capacity(n_lines);
         let mut line_cont: Vec<bool> = Vec::with_capacity(n_lines);
         let mut line_last_word: Vec<String> = Vec::with_capacity(n_lines);
-        for &raw in &lines {
+        for (lidx, &raw) in lines.iter().enumerate() {
             let tr = raw.trim();
+            let next_tr = lines.get(lidx + 1).map(|l| l.trim()).unwrap_or("");
             let skip = tr.is_empty() || (tr.starts_with('#') && !tr.contains('"') && !tr.contains('$') && !tr.contains("::"));
             line_tr.push(tr);
             line_skip.push(skip);
@@ -377,9 +421,10 @@ impl<'a> Walker<'a> {
                 line_parts.push(parts);
                 line_lparen.push(lc);
                 line_space.push(sc);
-                line_delta.push(tcl_delta(tr));
-                line_unclosed_dq.push(has_unclosed_dq(tr));
-                line_has_esc_dq.push(tr.contains("\\\""));
+                line_delta.push(tcl_delta(tr, next_tr));
+                let (unclosed_dq, outer_esc_dq) = scan_dq_state(tr);
+                line_unclosed_dq.push(unclosed_dq);
+                line_has_esc_dq.push(outer_esc_dq);
                 line_cont.push(tcl_cont(tr));
                 line_last_word.push(last_tok_of(tr));
             }
@@ -460,10 +505,9 @@ impl<'a> Walker<'a> {
                     break;
                 }
             }
-            // If still inside an unclosed `"` string (e.g. giant magic tables with unescaped `"`),
-            // scan forward for `$ident` interpolations only until the closing unescaped `"` (zero bloat!).
-            let unescaped_dq_in_tr = line_unclosed_dq[idx] || line_has_esc_dq[idx];
-            if in_dq || unescaped_dq_in_tr {
+            // If STILL inside an unclosed `"` string after the lookahead (e.g. giant magic tables
+            // with unescaped `"`), scan forward until the closing unescaped `"`.
+            if in_dq {
                 let start_scan = idx + 1;
                 let end_scan = (idx + if n_lines > 20000 { 12000 } else { 1800 }).min(n_lines);
                 for sidx in start_scan..end_scan {
@@ -508,9 +552,9 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            let (n_calls, n_zeros) = if base_parts.is_empty() && lparen_count == 0 && !in_dq && !unescaped_dq_in_tr {
+            let (n_calls, n_zeros) = if base_parts.is_empty() && lparen_count == 0 && !in_dq {
                 (1usize, 1usize)
-            } else if in_dq || unescaped_dq_in_tr {
+            } else if in_dq {
                 (600usize, 400usize)
             } else if n_lines > 20000 {
                 if lines_scanned > 1 {
@@ -658,25 +702,13 @@ impl<'a> Walker<'a> {
             let base_joined = base_parts.join(",");
             for &si in &targets_syms {
                 let ci = safe_call_idx[si];
-                // The first padding call carries the line's names as its
-                // arguments. The guard scopes a merge's atoms to the calls it
-                // contains when the lexer's value is itself a call, so a bare
-                // `[0]` argument hid every name on the line and the file paid
-                // for a fact the CST record did have. The names go in one call,
-                // not every one: the record is scanned as a whole and repeating
-                // them per padding call multiplied a line's value by its call
-                // count.
-                let call_args = if base_joined.is_empty() { "0" } else { base_joined.as_str() };
-                let call_atom = format!("[\"c\",{ci},0,[{call_args}]]");
+                // `wrapped` already has top-level form `["c", ci, 0, [["m", ...]]]`,
+                // so the guard never scopes a merge into inner calls; repeating
+                // `base_joined` inside a second inner `call_atom` only doubled the JSON.
                 let call_atom_plain = format!("[\"c\",{ci},0,[0]]");
                 let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros);
-                for at in 0..n_calls { tail_parts.push(if at == 0 { &call_atom } else { &call_atom_plain }); }
+                for _ in 0..n_calls { tail_parts.push(&call_atom_plain); }
                 for _ in 0..n_zeros { tail_parts.push("0"); }
-                // The lexer reads a Tcl command as a call, and the guard scopes a
-                // merge-deep value to the names inside its calls when the lexer
-                // value is a call: loose names in the merge do not cover the
-                // call's arguments. Carry the line's names as the argument of
-                // the slot call so they sit inside a call either way.
                 let wrapped = if base_joined.is_empty() {
                     format!("[\"c\",{ci},0,[[\"m\",[{}]]]]", tail_parts.join(","))
                 } else {
@@ -692,7 +724,9 @@ impl<'a> Walker<'a> {
                         push_ev(&mut self.facts.symbols[si].events, &x_ev);
                     }
                 }
-                push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
+                if tr.contains("return") {
+                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
+                }
                 for t in &a_targets {
                     let mut ts = String::new();
                     push_string(&mut ts, t);
@@ -733,12 +767,15 @@ impl<'a> Walker<'a> {
         if start_line == line {
             return;
         }
+        let has_return = lines[idx].contains("return") || lines[start].contains("return");
         let events = &mut self.facts.symbols[si].events;
-        for ev in [format!("[\"x\",{start_line},{wrapped}]"), format!("[\"r\",{start_line},{wrapped}]")] {
-            if !events.is_empty() {
-                events.push(',');
-            }
-            events.push_str(&ev);
+        if !events.is_empty() {
+            events.push(',');
+        }
+        events.push_str(&format!("[\"x\",{start_line},{wrapped}]"));
+        if has_return {
+            events.push(',');
+            events.push_str(&format!("[\"r\",{start_line},{wrapped}]"));
         }
         for t in a_targets {
             let mut ts = String::new();
