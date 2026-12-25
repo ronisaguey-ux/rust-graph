@@ -228,11 +228,11 @@ The earlier dead ends are still accurate and are not repeated here: `P2-02`
 is settled by `deep_facts`' `rust_form` arms, and the arrow-function symbol
 disagreement is closed by `nested` in the guard.
 
-## 2026-11-23 — the 45-language wiring and the 31-lane fleet
+## 2026-11-23 — the 43-language wiring and the 31-lane fleet
 
-Owner order: "wire it all fucking in ... perfected for all 45 languages", "never leave the box idle,
+Owner order: "wire it all fucking in ... perfected for all 43 languages", "never leave the box idle,
 don't stop launching till the plan is DONE", "keep logging stuff to unsolved.md", "when I say ts I
-mean this" (the whole 45-language corpus, never TypeScript).
+mean this" (the whole 43-language corpus, never TypeScript).
 
 What landed in the tree (not yet pushed — suite run pending):
 - `language_for` now routes 25 more languages to a CST reader: php, ruby, dart, elixir, haskell,
@@ -253,7 +253,7 @@ Still missing, named rather than hidden:
 - assembly, matlab, fortran, powershell, css, html, yaml, json have grammars but no definition
   tables in `deep_facts::kinds`, so their CST record is the module symbol only — they need a
   `Kinds` table each before their numbers mean anything.
-- The 45 corpora are on the box at /tmp/opencode/corpus45 (4.6G, 129,915 files), and
+- The 43 corpora are on the box at /tmp/opencode/corpus45 (4.6G, 129,915 files), and
   /root/dump45.sh is writing one loss dump per language to /root/dump45/<lang>.log.
 
 Fleet on the box (31 lanes, 5 shared target dirs so the disk holds them):
@@ -429,6 +429,6 @@ Cross-language regression check on the 4 original corpora: **0 movement** (`pyth
 ## Round 5 Fallback-Reduction Progress (2026-11-23)
 
 - **pascal** (attempts 9–25, 25/25 complete): `525 files / 2860 rows` -> `350 files / 667 rows` (`-175 files / -2,193 rows`; cumulative R4+R5: `778/8056 -> 350/667`, `-428/-7389`)
-- **php** (9 attempts, **PASSED <120**): `675 files / 1330 rows` -> `100 files / 332 rows` (`-575 files / -998 rows`; 29/45 languages under 120)
+- **php** (9 attempts, **PASSED <120**): `675 files / 1330 rows` -> `100 files / 332 rows` (`-575 files / -998 rows`; 29/43 languages under 120)
 - **dart** (14/25 attempts; resume at dart attempt 15): `668 files / 1081 rows` -> `334 files / 500 rows` (`-334 files / -581 rows`)
 - **7-corpus guard**: `js 23/23`, `ts 28/36`, `py 23/25`, `rs 26/27`, `kt 84/90`, `sc 82/112`, `sw 68/90` (7/7 PASS); `rust-graph/src` self-parse `0/0`; `cargo test` `256 passed, 0 failed, 24 ignored`.

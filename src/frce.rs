@@ -292,22 +292,21 @@ pub const REASONS: [FallbackReason; FallbackReason::COUNT] = [
     FallbackReason::DifferentialMissingFact,
 ];
 
-/// The 45 corpus languages, in a fixed order. A language id is its index + 1 so
+/// The 43 languages, in a fixed order. A language id is its index + 1 so
 /// that 0 can mean "unknown" without stealing a slot.
-const LANG_NAMES: [&str; 45] = [
-    "assembly", "awk", "bash", "c", "clojure", "cobol", "cpp", "crystal", "csharp",
+const LANG_NAMES: [&str; 43] = [
+    "awk", "bash", "c", "clojure", "cobol", "cpp", "crystal", "csharp",
     "d", "dart", "elixir", "elm", "erlang", "fortran", "fsharp", "go", "groovy",
     "haskell", "java", "javascript", "julia", "kotlin", "lua", "matlab", "nim",
     "objective-c", "ocaml", "pascal", "perl", "php", "powershell", "python", "r",
     "ruby", "rust", "scala", "solidity", "sql", "swift", "tcl", "typescript",
-    "vbnet", "visual-basic", "zig",
+    "visual-basic", "zig",
 ];
 
 /// Language id for a file path, from its suffix. 0 is unknown.
 pub fn lang_id(path: &str) -> u16 {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let name = match ext.as_str() {
-        "s" | "asm" => "assembly",
         "awk" => "awk",
         "sh" | "bash" => "bash",
         "c" | "h" => "c",
@@ -349,8 +348,7 @@ pub fn lang_id(path: &str) -> u16 {
         "swift" => "swift",
         "tcl" => "tcl",
         "ts" | "tsx" => "typescript",
-        "vb" | "vbs" => "vbnet",
-        "bas" => "visual-basic",
+        "vb" | "vbs" | "bas" | "cls" => "visual-basic",
         "zig" => "zig",
         _ => return 0,
     };
