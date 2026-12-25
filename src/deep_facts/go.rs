@@ -8743,7 +8743,11 @@ fn dotted_piece(text: &str) -> bool {
             return "0".to_string();
         }
         // A call is recorded once however many values it is part of.
-        let once = self.language.name == "csharp" && self.csharp_records_calls(id);
+        let once = match self.language.name {
+            "csharp" => self.csharp_records_calls(id),
+            "cpp" => matches!(self.kind(id), "call_expression" | "new_expression"),
+            _ => false,
+        };
         if once {
             if let Some(text) = self.call_texts.get(&id) {
                 return text.clone();
@@ -8776,6 +8780,11 @@ fn dotted_piece(text: &str) -> bool {
         }
         if let Some(out) = self.language_form(id) {
             return out;
+        }
+        if self.language.name == "cpp" {
+            if let Some(out) = self.cpp_form(id) {
+                return out;
+            }
         }
         if self.is_c() {
             if let Some(out) = self.c_designated_form(id) {
@@ -11746,10 +11755,17 @@ fn dotted_piece(text: &str) -> bool {
     pub(crate) fn call_form_link(&mut self, id: u32) -> (String, Option<(u32, String)>) {
         let children = self.children(id);
         let is_new = self.kind(id) == "new_expression";
-        let callee = children
-            .iter()
-            .copied()
-            .find(|&child| !matches!(self.kind(child), "new" | "argument_list" | "arguments" | "type_arguments" | "(" | ")" | "?."))
+        // `new typename T::type(1)`: the type is called, whatever qualifies it.
+        let class = children.iter().copied().find(|&child| {
+            is_new && self.language.name == "cpp" && matches!(self.kind(child), "plain_type_name" | "user_type_name" | "scoped_type_name")
+        });
+        let callee = class
+            .or_else(|| {
+                children.iter().copied().find(|&child| {
+                    !matches!(self.kind(child), "new" | "new_placement" | "argument_list" | "arguments" | "type_arguments" | "(" | ")" | "?." | "::global")
+                        && !(is_new && self.text(child).is_empty())
+                })
+            })
             .unwrap_or(id);
         // `type("H", (), {...})()`: the callee is a value produced by another
         // call. That inner call is the fact and its arguments are where the
@@ -11809,6 +11825,13 @@ fn dotted_piece(text: &str) -> bool {
                     }
                 }
             }
+        } else if self.is_c() && self.kind(callee) == "field_expression" && self.c_path(callee).is_some_and(|path| !path.is_empty() && !path.starts_with('.')) {
+            // `node->run(x)`: the member is called, not read. Only the calls in
+            // its object are facts of their own.
+            self.form_path(callee);
+        } else if self.language.name == "cpp" && !self.path_of(callee).is_empty() && !self.path_of(callee).starts_with('.') {
+            // `node->run(x)`: the callee is a name, and what is called in an
+            // index of it (`nodes[next()].run`) is read where it is written.
         } else if callee != id && !matches!(self.kind(callee), "identifier" | "property_identifier" | "type_identifier") {
             // `(_SockFilter * len(filters))(*filters)`, `handlers[k](x)` and
             // `f()()`: a callee that is not a plain name is an expression, and
@@ -11948,6 +11971,18 @@ fn dotted_piece(text: &str) -> bool {
             // call is named by the member alone. Read through the default arm
             // it had no name at all, so the call the lexer records was missing.
             "implicit_member_expression" => (self.member_name(callee), "0".to_string()),
+            // `new ns::Node(1)`, `typename T::type(1)`: the type is called.
+            "plain_type_name" | "user_type_name" | "scoped_type_name" | "functional_type" | "declaration_specifiers" if self.language.name == "cpp" => {
+                let path = self.c_path(callee).unwrap_or_default();
+                let owner = path.rsplit_once('.').map_or(String::from("0"), |(owner, _)| {
+                    let mut form = String::from("[\"n\",");
+                    push_string(&mut form, owner);
+                    form + "]"
+                });
+                (path, owner)
+            }
+            // `operator[](key)` calls the operator of the class it stands in.
+            "operator_name" => (self.text_string(callee).split_whitespace().collect(), "0".to_string()),
             // `s.go()` / `s->go()` in the C family: the grammar writes a field
             // access as `field_expression`, and read through the default arm
             // the call had no name at all.
@@ -12078,6 +12113,10 @@ fn dotted_piece(text: &str) -> bool {
     pub(super) fn member_name(&self, id: u32) -> String {
         for &child in self.children(id).iter().rev() {
             if self.node(child).first_child != NONE {
+                // `a.operator()(1)`, `it->~Node()`: the sign is in the name.
+                if matches!(self.kind(child), "operator_name" | "destructor_member") {
+                    return self.text_string(child).split_whitespace().collect();
+                }
                 // Swift's `.some(...)` parses `some` as an `ERROR` node inside
                 // `implicit_member_expression` because `some` is also a keyword.
                 if matches!(self.kind(child), "ERROR" | "member_expression" | "method_call_tail") {
@@ -12150,6 +12189,8 @@ fn dotted_piece(text: &str) -> bool {
             }
         }
         match self.kind(callee) {
+            // `mock.expect(x)` newline `.once()`: a call is where its name is.
+            "field_expression" if self.is_c() => self.children(callee).last().map_or(self.line(call), |&name| self.line(name)),
             // `ParametersBuilder().apply { … }.build()`: a chain broken over
             // lines is one navigation expression that starts on the first
             // line, and the lexer files the call on the line its member name
@@ -12247,6 +12288,8 @@ fn dotted_piece(text: &str) -> bool {
             // `vec!` from a bare identifier.
             "macro_invocation" | "macro_invocation_item" => {}
             "token_tree" | "token_tree_bracket" | "token_tree_brace" => {}
+            // What C++ writes in `<...>` is a type, which `cpp_type_uses` records.
+            "template_arguments" if self.facts.tag == "CPP" => {}
             // A member is a reference of its own (a dotted path), not a bare
             // name: `obj.method` without parens is not a call to `method`.
             "member_expression" | "attribute" | "field_expression" | "member_access"
@@ -12489,7 +12532,10 @@ fn dotted_piece(text: &str) -> bool {
             // scopes joined by dots, as the lexer records it. Read through the
             // default arm the call had no name at all.
             "qualified_identifier" | "qualified_expression" if self.language.name == "cpp" => {
-                self.text_string(id).split_whitespace().collect::<String>().replace("::", ".").trim_start_matches('.').to_string()
+                // `T::template rebind<U>`: the word only says what `<` is.
+                let text = self.text_string(id);
+                let words = text.split_whitespace().map(|word| if word == "template" { "" } else { word.strip_suffix("template").filter(|scope| scope.ends_with("::")).unwrap_or(word) });
+                words.collect::<String>().replace("::", ".").trim_start_matches('.').to_string()
             }
             "meta_property" => self.text_string(id).chars().filter(|ch| !ch.is_whitespace()).collect(),
             // `MainKtsScript::class.java`: a class literal as a navigation

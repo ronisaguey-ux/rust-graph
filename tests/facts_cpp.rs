@@ -1,0 +1,162 @@
+//! C++ and C facts: what the line reader and the CST write for the same
+//! source, and that the audit finds nothing the CST lost.
+//!
+//! Run with `cargo test --features "deep parser" --test facts_cpp`.
+#![cfg(all(feature = "deep", feature = "parser"))]
+
+use std::process::Command;
+
+/// The rows of the graph of one file, read by `reader`. The default reader
+/// compares both and falls back to the lines if the tree lost a fact.
+fn build(file: &str, body: &str, reader: Option<&str>) -> String {
+    let name = format!("rg-cpp-{}-{file}{}", std::process::id(), reader.unwrap_or("--both"));
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join(file), body).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .args(reader)
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+/// The CST reader is chosen for `body`, and both readers write `facts`.
+#[track_caller]
+fn both(file: &str, body: &str, facts: &[&str]) {
+    let audited = build(file, body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "{file} falls back:\n{audited}");
+    for reader in ["--lexer", "--deep"] {
+        let graph = build(file, body, Some(reader));
+        for fact in facts {
+            assert!(graph.contains(fact), "{reader} writes no {fact} in:\n{graph}");
+        }
+    }
+}
+
+#[test]
+fn an_angle_bracket_opens_arguments_or_compares() {
+    let body = r##"template <class T, bool = (sizeof(T) > 4)> struct Wide { };
+template <class... Ts> void pass(Ts &&...ts) { sink(std::forward<Ts>(ts)...); }
+bool less(int a, int b) { return a < b && b > size<int>(); }
+auto made = std::vector<std::pair<int, int>>{};
+"##;
+    both("angle.cpp", body, &[r#"["sink",2"#, r#"["std.forward",2"#, r#"["size",3"#, r#"["a",4,["made"]"#]);
+}
+
+#[test]
+fn operators_and_conversions_are_members_with_a_name() {
+    let body = r##"struct Reverse : base {
+  explicit operator bool() const { return check(); }
+  Reverse operator--(int) { return static_cast<Reverse>(base::operator--(1)); }
+  int &operator[](int n) const { return *(this->operator+(n)); }
+};
+"##;
+    both(
+        "operators.cpp",
+        body,
+        &[
+            r#""name":"operatorbool","owner":"Reverse""#,
+            r#""name":"operator--","owner":"Reverse""#,
+            r#""name":"operator[]","owner":"Reverse""#,
+            r#"["base.operator--",3"#,
+            r#"["self.operator+",4"#,
+        ],
+    );
+}
+
+#[test]
+fn every_declarator_has_its_own_value() {
+    let body = r##"void run() {
+  Matcher<const Set &> m = Contains(3);
+  const Param &matcher = GetParam(), other = Next(m);
+  std::array<int, 4> bytes = fill(1);
+  bool ::std::flag = ready();
+  size_t last = (size_t)0x7f;
+}
+"##;
+    both(
+        "declarators.cc",
+        body,
+        &[r#"["a",2,["m"]"#, r#"["a",3,["matcher"]"#, r#"["a",3,["other"]"#, r#"["a",4,["bytes"]"#, r#"["ready",5"#, r#"["a",6,["last"]"#],
+    );
+}
+
+#[test]
+fn macros_stand_where_no_declaration_would() {
+    let body = r##"NAMESPACE_BEGIN
+namespace detail
+{
+class Json {
+  PRIVATE_UNLESS_TESTED:
+  JSON_HEDLEY_NON_NULL(2)
+  static INLINE int size(const char *s) noexcept { return count(s); }
+  Q_DISABLE_COPY(Json)
+};
+}
+PUSH_WARNINGS(4100 4200)
+NAMESPACE_END
+"##;
+    both("macros.hpp", body, &[r#""name":"size","owner":"Json""#, r#"["count",7"#]);
+    let body = r##"TEST_F(VectorTest, Grows) {
+  EXPECT_CALL(mock, Bar(_)).WillOnce([](int n) { return n * 2; });
+  EXPECT_THROW({ grow(-1); }, std::bad_alloc);
+}
+"##;
+    both("test.cc", body, &[r#""name":"TEST_F""#, r#"["EXPECT_CALL",2"#, r#"["Bar",2"#, r#"["grow",3"#]);
+}
+
+#[test]
+fn an_object_is_made_where_no_parameter_can_stand() {
+    let body = r##"void run() {
+  Pack pack(data[at]);
+  llvm::Ref<const void *> args(first<const Key *>(pack), 2);
+  ::release(args);
+}
+"##;
+    both("objects.cpp", body, &[r#"["a",2,["pack"]"#, r#"["a",3,["args"]"#, r#"["first",3"#, r#"["release",4"#]);
+}
+
+/// Two headers of one function open one body.
+#[test]
+fn the_branches_of_an_if_may_be_pieces_of_a_function() {
+    let body = "#if WIDE\nint measure(long a) {\n#else\nint measure(int a) {\n#endif\n  return weigh(a);\n}\nint after() { return measure(1); }\n";
+    both("branches.cpp", body, &[r#""name":"measure""#, r#"["weigh",6"#, r#""name":"after""#, r#"["measure",8"#]);
+}
+
+/// `int (*done)(int early);` declares a field, and calls nothing named `int`.
+#[test]
+fn a_field_of_a_function_type_is_no_call() {
+    let body = r##"struct handler {
+  CURLcode (*setup)(struct easy *data, struct conn *c);
+  CURLcode (*done)(struct easy *data, bool early);
+};
+char *join(const char *fmt, ...) MUST_CHECK PRINTF_LIKE(1, 2);
+int run(struct handler *h) { return h->setup(h->data, sys$assign(0)); }
+"##;
+    both("handler.h", body, &[r#"["h.setup",6"#, r#"["sys$assign",6"#]);
+    assert!(!build("handler.h", body, Some("--lexer")).contains(r#"["CURLcode",2"#));
+}
+
+/// The callee of a member call is not one more use of the member.
+#[test]
+fn a_member_call_is_recorded_once() {
+    let body = "int all(Node *p) {\n  p->first(1);\n  int x = p->second(2);\n  return *(this->third(p->fourth(3)));\n}\n";
+    for reader in ["--lexer", "--deep"] {
+        let graph = build("member.cpp", body, Some(reader));
+        for call in [r#"["p.first",2"#, r#"["p.second",3"#, r#"["self.third",4"#, r#"["p.fourth",4"#] {
+            assert_eq!(graph.matches(call).count(), 1, "{reader}: {call} in:\n{graph}");
+        }
+    }
+}
+
+/// Neither reader recurses on template arguments or on `requires` terms.
+#[test]
+fn long_type_expressions_end() {
+    both("deep.cpp", &format!("int x = {}1{};\n", "a<".repeat(5000), ">".repeat(5000)), &[]);
+    let terms = "B<T> && ".repeat(4000);
+    both("wide.cpp", &format!("template <class T> requires A<T> && {terms}C<T> void f(T t) {{ g(t); }}\n"), &[r#"["g",1"#]);
+}

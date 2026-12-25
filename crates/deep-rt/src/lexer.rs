@@ -83,7 +83,8 @@ impl<'s> Cursor<'s> {
     /// Announces that the next `count` tokens have no bytes. A language whose
     /// step function tracks its own blocks opens and closes them this way, also
     /// where the file ends. [`lex`] ignores it from a step that did not advance,
-    /// so it still ends.
+    /// so it still ends; only at the start of the file such a step may announce
+    /// what comes before the first token.
     #[inline]
     pub fn owe(&mut self, count: usize) {
         self.owed = count;
@@ -222,20 +223,23 @@ pub fn lex(src: &[u8], language: &Language, tokens: &mut Tokens) {
     while !cursor.at_end() {
         let start = cursor.pos;
         let mut kind = (language.lex)(&mut cursor);
-        if cursor.pos <= start {
+        let owed = std::mem::take(&mut cursor.owed);
+        let opens = tokens.is_empty() && owed > 0;
+        if cursor.pos <= start && !opens {
             cursor.pos = start;
             cursor.bump_char();
             kind = UNKNOWN;
         }
         let end = cursor.pos as u32;
-        let owed = std::mem::take(&mut cursor.owed);
-        if !language.is_trivia(kind) {
-            cursor.previous = kind;
-        }
-        if kind == UNKNOWN && tokens.kind.last() == Some(&UNKNOWN) {
-            *tokens.end.last_mut().expect("a last kind has a last end") = end;
-        } else {
-            tokens.push(kind, end);
+        if cursor.pos > start {
+            if !language.is_trivia(kind) {
+                cursor.previous = kind;
+            }
+            if kind == UNKNOWN && tokens.kind.last() == Some(&UNKNOWN) {
+                *tokens.end.last_mut().expect("a last kind has a last end") = end;
+            } else {
+                tokens.push(kind, end);
+            }
         }
         for _ in 0..owed {
             let kind = (language.lex)(&mut cursor);

@@ -197,7 +197,7 @@ void use(Foo f) {
 "#;
     let json = Tree::new("member", &[("m.cpp", source)]).json();
     assert!(
-        json.lines().any(|line| line.contains(r#""caller":"m.cpp:Foo.use""#) && line.contains(r#""callee":"m.cpp:Foo.run""#)),
+        json.lines().any(|line| line.contains(r#""caller":"m.cpp:use""#) && line.contains(r#""callee":"m.cpp:Foo.run""#)),
         "the receiver type is declared in this file: {json}"
     );
 }
@@ -283,7 +283,7 @@ public:
 "#;
     let json = Tree::new("virtual", &[("v.cpp", source)]).json();
     assert!(has_edge(&json, "v.cpp:Base.run", "v.cpp:Derived.run"), "the override implements the base: {json}");
-    assert!(has_edge(&json, "v.cpp:Base.use", "v.cpp:Base.run"), "the call names the base method: {json}");
+    assert!(has_edge(&json, "v.cpp:use", "v.cpp:Base.run"), "the call names the base method: {json}");
 }
 
 #[test]
@@ -605,7 +605,7 @@ Foo::Foo() : y_(0) {}
 #[test]
 fn a_commented_qualified_call_is_ignored() {
     let source = "struct Foo { void bar(); };\n// Foo::bar()\n";
-    let json = Tree::new("comment", &[("k.cpp", source)]).json();
+    let json = Tree::new("commented-call", &[("k.cpp", source)]).json();
     assert!(!has_callee(&json, "k.cpp:Foo.bar"), "a comment is not a call: {json}");
 }
 

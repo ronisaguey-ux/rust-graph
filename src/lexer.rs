@@ -166,7 +166,7 @@ impl<'a> Lexer<'a> {
             || self.lang.ident_extra.contains(&byte)
             // Java's `$` is an identifier character anywhere in a name: `Ne$ted`
             // is one class, and the CST writes it whole.
-            || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA"))
+            || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA" | "C" | "CPP" | "OBJC"))
     }
 
     /// Whether the `/` at `start`, right after a `<`, closes a JSX tag:

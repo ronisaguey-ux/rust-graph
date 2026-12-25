@@ -761,6 +761,15 @@ impl<'a> Parser<'a> {
         {
             return;
         }
+        // `JSON_NAMESPACE_BEGIN` on its own line expands to whole declarations,
+        // or to a specifier of the one below. It names nothing in either case.
+        if let ([word], true) = (&self.stmt[..], self.cpp_declares()) {
+            let raw = self.raw(word);
+            if raw.len() > 1 && raw.iter().all(|&byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_') {
+                self.stmt.clear();
+                return;
+            }
+        }
         // `VALIDATE_THREAD_LOCAL_TYPE(T)` on its own line, then `T value;`: a
         // C macro call whose expansion ends in `;` needs no `;` of its own.
         // Kept open, the next line's declaration was folded into the call's
@@ -1212,7 +1221,33 @@ impl<'a> Parser<'a> {
                     && self.word_at(&self.stmt, 1).as_deref() == Some("if")))
     }
 
+    /// `operator==`, `operator()`, `operator[]`: the sign belongs to the name of
+    /// a C++ operator. Whether `token` was read as a part of it.
+    fn cpp_operator_sign(&mut self, token: &Token) -> bool {
+        let Some(last) = self.stmt.last().filter(|last| self.lang.tag == "CPP" && last.kind == Kind::Ident) else {
+            return false;
+        };
+        let Some(sign) = self.raw(last).strip_prefix(b"operator") else { return false };
+        let next = self.raw(token);
+        let joins = match sign.trim_ascii() {
+            b"" => next != b";" && next != b")" && next != b"::",
+            b"(" => next == b")",
+            b"[" => next == b"]",
+            b"<=" => next == b">",
+            b"->" => next == b"*",
+            _ => false,
+        };
+        if joins {
+            let end = token.end;
+            self.stmt.last_mut().expect("the name is there").end = end;
+        }
+        joins
+    }
+
     fn on_op(&mut self, token: Token) {
+        if self.cpp_operator_sign(&token) {
+            return;
+        }
         let raw = self.raw(&token);
         if raw.len() != 1 {
             if self.lang.tag == "KT" && raw == b"->" && self.brackets.is_empty() && self.kotlin_arrow_head() {
@@ -1220,7 +1255,21 @@ impl<'a> Parser<'a> {
                 return;
             }
             self.stmt.push(token);
+            if self.lang.tag == "CPP" && raw == b">>" {
+                self.cpp_template_header();
+            }
             return;
+        }
+        // `private:`, `public slots:`: a label opens no statement, and what
+        // follows it in the class stands alone.
+        if raw[0] == b':' && self.lang.tag == "CPP" && self.stmt.len() <= 2 {
+            let label = self.stmt.first().map_or(&b""[..], |first| self.raw(first));
+            // `PRIVATE_UNLESS_TESTED:`: a class holds no other label.
+            let alone = self.stmt.len() == 1 && self.top().kind == FrameKind::Class;
+            if alone || matches!(label, b"public" | b"protected" | b"private" | b"signals" | b"Q_SIGNALS") {
+                self.stmt.clear();
+                return;
+            }
         }
         // `NS_ASSUME_NONNULL_BEGIN` on its own line, then `@interface …`: an
         // Objective-C keyword never continues the statement before it, so the
@@ -1294,8 +1343,245 @@ impl<'a> Parser<'a> {
                 self.stmt.push(token);
                 self.end_statement();
             }
+            b'>' if self.lang.tag == "CPP" => {
+                self.stmt.push(token);
+                self.cpp_template_header();
+            }
             _ => self.stmt.push(token),
         }
+    }
+
+    /// `template <typename T, typename = decltype(make<T>())>`: parameters of
+    /// the declaration that follows, which is read as if it stood alone. A
+    /// default assigns nothing.
+    fn cpp_template_header(&mut self) {
+        let header = self.word_at(&self.stmt, 0).as_deref() == Some("template")
+            && self.stmt.get(1).is_some_and(|token| self.is_op(token, b"<"));
+        if header && self.brackets.is_empty() && self.cpp_angle_end(&self.stmt, 1) == Some(self.stmt.len()) {
+            self.stmt.clear();
+        }
+    }
+
+    /// Whether the statement in hand stands in a C++ class, namespace or file:
+    /// it declares something, and no code runs there.
+    fn cpp_declares(&self) -> bool {
+        let inner = self.frames.iter().rev().find(|frame| matches!(frame.kind, FrameKind::Function | FrameKind::Control | FrameKind::Class));
+        self.lang.tag == "CPP" && inner.is_none_or(|frame| frame.kind == FrameKind::Class)
+    }
+
+    /// Whether a C++ declaration gives a name its value. `= default`, `= delete`
+    /// and the `= 0` of a pure virtual function give none.
+    fn cpp_initialises(&self) -> bool {
+        let Some(equal) = self.top_level_assign(&self.stmt) else { return false };
+        match &self.stmt[equal + 1..] {
+            [value] if value.kind == Kind::Ident => !matches!(self.raw(value), b"default" | b"delete"),
+            [_] => !self.stmt[..equal].iter().any(|token| self.is_op(token, b"(")),
+            _ => true,
+        }
+    }
+
+    /// `Pair a(1, 2), b(3, 4);`: the names it declares, each with its call.
+    fn cpp_constructions(&self, stmt: &[Token]) -> Vec<(Token, Vec<Token>)> {
+        if self.lang.tag != "CPP" || !stmt.last().is_some_and(|last| self.is_op(last, b")")) {
+            return Vec::new();
+        }
+        let cuts = self.cpp_declarator_cuts(stmt);
+        let first = cuts.first().map_or(stmt.len(), |&cut| cut - 1);
+        let Some((name, value)) = self.cpp_construction(&stmt[..first]) else { return Vec::new() };
+        let open = value.iter().position(|token| self.is_op(token, b"(")).unwrap_or(value.len());
+        let class = value[..open].to_vec();
+        let mut out = vec![(name, value)];
+        for (index, &cut) in cuts.iter().enumerate() {
+            let end = cuts.get(index + 1).map_or(stmt.len(), |&next| next - 1);
+            if stmt.get(cut + 1).is_some_and(|open| self.is_op(open, b"(")) {
+                out.push((stmt[cut].clone(), class.iter().chain(&stmt[cut + 1..end]).cloned().collect()));
+            }
+        }
+        out
+    }
+
+    /// Where the second and later declarators of `toks` start: `b` and `c` in
+    /// `a = f<x, y>(1), b = 2, *c`.
+    fn cpp_declarator_cuts(&self, toks: &[Token]) -> Vec<usize> {
+        let (mut cuts, mut depth, mut at) = (Vec::new(), 0i32, 0);
+        while at < toks.len() {
+            match self.raw(&toks[at]) {
+                b"(" | b"[" | b"{" => depth += 1,
+                b")" | b"]" | b"}" => depth -= 1,
+                b"<" if depth == 0 => {
+                    let end = self.cpp_angle_end(toks, at);
+                    let names = |token: &Token| token.kind == Kind::Ident || matches!(self.raw(token), b"(" | b"{" | b"::" | b"*" | b"&");
+                    if let Some(end) = end.filter(|&end| toks.get(end).is_some_and(names)) {
+                        at = end;
+                        continue;
+                    }
+                }
+                b"," if depth == 0 => {
+                    let signs = toks[at + 1..].iter().take_while(|token| self.is_op(token, b"*") || self.is_op(token, b"&")).count();
+                    let name = at + 1 + signs;
+                    let ends = toks.get(name + 1).is_none_or(|next| matches!(self.raw(next), b"=" | b"(" | b"{" | b"[" | b","));
+                    if ends && toks.get(name).is_some_and(|token| token.kind == Kind::Ident) {
+                        cuts.push(name);
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        cuts
+    }
+
+    /// `Parser<A> parser(input, 3);`: the name it declares and the type it
+    /// constructs with those arguments. `None` for the declaration of a
+    /// function, whose brackets hold parameters.
+    fn cpp_construction(&self, stmt: &[Token]) -> Option<(Token, Vec<Token>)> {
+        let (mut at, mut value) = (0, Vec::new());
+        while !self.is_op(stmt.get(at)?, b"(") {
+            let token = &stmt[at];
+            if self.is_op(token, b"<") {
+                at = self.cpp_angle_end(stmt, at)?;
+                continue;
+            }
+            let word = self.text(token);
+            let part = match token.kind {
+                Kind::Ident => !crate::expr::c_declaration_word(&word) && !matches!(word.as_str(), "return" | "throw" | "new" | "delete" | "goto" | "case" | "else" | "typename" | "typedef" | "using" | "friend" | "co_return" | "co_await" | "co_yield"),
+                _ => word == "::" || word == "&",
+            };
+            if matches!(word.as_str(), "const" | "static" | "constexpr" | "thread_local") {
+                at += 1;
+                continue;
+            }
+            if !part {
+                return None;
+            }
+            value.push(token.clone());
+            at += 1;
+        }
+        let name = value.pop().filter(|name| name.kind == Kind::Ident)?;
+        value.retain(|token| !self.is_op(token, b"&"));
+        let typed = value.last().is_some_and(|last| last.kind == Kind::Ident);
+        if !typed || at + 2 == stmt.len() || self.matching_close(stmt, at) != Some(stmt.len() - 1) {
+            return None;
+        }
+        let parameter = |part: &&[Token]| {
+            let part = self.cpp_plain_names(part);
+            let names = part.windows(2).any(|pair| pair[0].kind == Kind::Ident && pair[1].kind == Kind::Ident);
+            let first = self.word_at(&part, 0).unwrap_or_default();
+            let valued = part.get(1).is_some_and(|next| self.is_op(next, b"{") || self.is_op(next, b"("));
+            let typed = crate::expr::c_declaration_word(&first) && !valued;
+            names && first != "new" || typed || part.last().is_some_and(|last| self.is_op(last, b"&") || self.is_op(last, b"*"))
+        };
+        if self.top_commas(&stmt[at + 1..stmt.len() - 1]).iter().any(parameter) {
+            return None;
+        }
+        value.extend_from_slice(&stmt[at..]);
+        Some((name, value))
+    }
+
+    /// The name of the class whose head is `toks`, after its keyword, and what
+    /// follows it: `class EXPORT [[nodiscard]] Name<int> final : public Base`.
+    /// `None` if the class is only the type of something else.
+    fn cpp_class_head(&self, toks: &[Token]) -> Option<(String, Vec<String>)> {
+        let mut at = 0;
+        let mut name = None;
+        while let Some(token) = toks.get(at) {
+            if self.is_op(token, b"(") {
+                at = self.matching_close(toks, at)? + 1;
+            } else if self.is_op(token, b"[") {
+                while toks.get(at).is_some_and(|token| !self.is_op(token, b"]")) {
+                    at += 1;
+                }
+                while toks.get(at).is_some_and(|token| self.is_op(token, b"]")) {
+                    at += 1;
+                }
+            } else if self.is_op(token, b"<") {
+                at = self.cpp_angle_end(toks, at)?;
+            } else if self.is_op(token, b":") {
+                break;
+            } else if let Some(word) = self.word_at(toks, at) {
+                if word != "final" || name.is_none() {
+                    name = Some(word);
+                }
+                at += 1;
+            } else if self.is_op(token, b"::") {
+                at += 1;
+            } else {
+                return None;
+            }
+        }
+        // `struct point origin()`: brackets after a name that no macro is.
+        if at > 0 && self.is_op(&toks[at - 1], b")") {
+            return None;
+        }
+        let mut bases = Vec::new();
+        let mut base = None;
+        at += 1;
+        while let Some(token) = toks.get(at) {
+            if self.is_op(token, b"<") {
+                at = self.cpp_angle_end(toks, at)?;
+                continue;
+            }
+            if self.is_op(token, b",") {
+                bases.extend(base.take());
+            } else if let Some(word) = self.word_at(toks, at) {
+                if !matches!(word.as_str(), "public" | "private" | "protected" | "virtual" | "typename") {
+                    base = Some(word);
+                }
+            }
+            at += 1;
+        }
+        bases.extend(base);
+        Some((name?, bases))
+    }
+
+    /// The index after the template arguments that open at `open`. A `<` that
+    /// nothing closes within 4096 tokens compares.
+    fn cpp_angle_end(&self, toks: &[Token], open: usize) -> Option<usize> {
+        let (mut depth, mut group) = (0i32, 0i32);
+        for (index, token) in toks.iter().enumerate().skip(open).take(4096) {
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.raw(token) {
+                b"(" | b"[" | b"{" => group += 1,
+                b")" | b"]" | b"}" => group -= 1,
+                b"<" if group == 0 => depth += 1,
+                b">" if group == 0 => depth -= 1,
+                b">>" if group == 0 => depth -= 2,
+                _ => {}
+            }
+            if depth <= 0 {
+                return Some(index + 1);
+            }
+        }
+        None
+    }
+
+    /// `toks` without template arguments.
+    fn cpp_plain_names(&self, toks: &[Token]) -> Vec<Token> {
+        let (mut plain, mut at) = (Vec::with_capacity(toks.len()), 0);
+        while at < toks.len() {
+            match self.is_op(&toks[at], b"<").then(|| self.cpp_angle_end(toks, at)).flatten() {
+                Some(end) => at = end,
+                None => {
+                    plain.push(toks[at].clone());
+                    at += 1;
+                }
+            }
+        }
+        plain
+    }
+
+    /// `operator bool(`: the name of the C++ conversion that `toks` define, where
+    /// its keyword is and where its parameters open.
+    fn cpp_conversion_head(&self, toks: &[Token]) -> Option<(String, usize, usize)> {
+        let at = toks.iter().position(|token| self.lang.tag == "CPP" && self.raw(token) == b"operator")?;
+        let mut open = at + 1;
+        while !self.is_op(toks.get(open)?, b"(") {
+            open = if self.is_op(&toks[open], b"<") { self.cpp_angle_end(toks, open)? } else { open + 1 };
+        }
+        let name = toks[at..open].iter().map(|token| String::from_utf8_lossy(self.raw(token))).collect();
+        Some((name, at, open))
     }
 
     fn at_sentence_end(&self, token: &Token) -> bool {
@@ -1854,6 +2140,16 @@ impl<'a> Parser<'a> {
     fn is_block(&mut self) -> bool {
         if self.classify_brace_context() != BraceContext::Block {
             return false;
+        }
+        // `class json { PRIVATE_UNLESS_TESTED: … }`: a macro that stands for an
+        // access label is no key of a value.
+        if self.lang.tag == "CPP" && self.class_head(&self.stmt).is_some() {
+            return true;
+        }
+        // `T take() && {`, `T peek() const& {`: a C++ method whose object is of
+        // that kind. No operand starts with a brace.
+        if self.lang.tag == "CPP" && self.stmt.last().is_some_and(|last| self.is_op(last, b"&&") || self.is_op(last, b"&")) {
+            return true;
         }
         // Go `return struct{}{}, nil`: the brace after a `struct{…}` or
         // `interface{…}` type is the composite literal's body, a value of the
@@ -2734,6 +3030,10 @@ impl<'a> Parser<'a> {
                     matches!(next.as_str(), "var" | "func" | "subscript" | "final" | "override" | "required" | "convenience" | "dynamic")
                 });
             if !swift_class_modifier && (self.lang.defs.contains(&word.as_str()) || self.lang.classes.contains(&word.as_str())) {
+                break;
+            }
+            // `data(int size)`: other languages' modifiers name things in C++.
+            if self.lang.tag == "CPP" && matches!(word.as_str(), "data" | "open" | "local" | "module" | "shared" | "view") {
                 break;
             }
             // Kotlin writes `actual fun`, `expect class`, `suspend fun` and
@@ -3987,6 +4287,21 @@ impl<'a> Parser<'a> {
             self.stmt.clear();
             return;
         }
+        if self.cpp_declares() && !self.cpp_initialises() {
+            self.brackets.clear();
+            self.stmt.clear();
+            return;
+        }
+        let constructions = self.cpp_constructions(&self.stmt);
+        if !constructions.is_empty() {
+            self.brackets.clear();
+            self.stmt.clear();
+            for (name, value) in constructions {
+                let line = name.line;
+                self.assignment(&[name], &value, line, false);
+            }
+            return;
+        }
         if matches!(self.lang.tag, "C" | "CPP" | "OBJC") && self.c_declaration() {
             self.brackets.clear();
             self.stmt.clear();
@@ -4097,6 +4412,13 @@ impl<'a> Parser<'a> {
             .get(at + 1)
             .is_some_and(|next| next.kind == Kind::Ident && crate::expr::c_declaration_word(&self.text(next)))
         {
+            return true;
+        }
+        // `CURLcode (*done)(struct job *job);`: a field that points to a
+        // function. Outside of a function nothing can be called.
+        let pointer = stmt[at..].windows(3).any(|part| self.is_op(&part[0], b"(") && self.is_op(&part[1], b"*") && part[2].kind == Kind::Ident);
+        let runs = self.frames.iter().any(|frame| matches!(frame.kind, FrameKind::Function | FrameKind::Control));
+        if pointer && !runs {
             return true;
         }
         // `size_t art_shrink_to_fit(art_t *art);`: the type is a name the
@@ -5991,10 +6313,13 @@ impl<'a> Parser<'a> {
         // belonged to a symbol the CST never writes — every event inside it
         // landed on the module and had to be paired against the whole file
         // (121 events on 68 musl files).
-        if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
+        if (matches!(self.lang.tag, "C" | "OBJC") || self.lang.tag == "CPP" && keyword == "enum")
             && toks.get(at + 1..).is_some_and(|rest| rest.iter().any(|token| self.is_op(token, b"(")))
         {
             return None;
+        }
+        if self.lang.tag == "CPP" && matches!(keyword.as_str(), "class" | "struct" | "union") {
+            return self.cpp_class_head(&toks[at..]);
         }
         let mut name = self.word_at(toks, at)?;
         // `impl tonic::client::X {`: a path names its type by its last segment.
@@ -6744,6 +7069,10 @@ impl<'a> Parser<'a> {
         if matches!(self.lang.tag, "GO" | "KT") {
             return None;
         }
+        // `T Table<K, V>::find(const std::map<K, V>& in)`: the arguments of a
+        // template name neither the function nor its owner nor a parameter.
+        let plain = if self.lang.tag == "CPP" { self.cpp_plain_names(toks) } else { Vec::new() };
+        let toks = if self.lang.tag == "CPP" { &plain } else { toks };
         // Skip leading modifiers (`private protected override (A, B) F()`):
         // otherwise a modifier before a tuple return type looks like `name(`.
         let mut mod_skip = self.skip_modifiers(toks);
@@ -6773,6 +7102,12 @@ impl<'a> Parser<'a> {
                 at += 1;
             }
             return Some(Head { name, params, ..Head::default() });
+        }
+        if let Some((name, at, open)) = self.cpp_conversion_head(toks) {
+            let scoped = at >= 2 && self.is_op(&toks[at - 1], b"::");
+            let owner = scoped.then(|| self.word_at(toks, at - 2)).flatten().unwrap_or_default();
+            let (inner, close) = self.group_at(toks, open)?;
+            return Some(Head { name, owner, params: self.params(&toks[inner..close]), ..Head::default() });
         }
         let js_class = matches!(self.lang.tag, "JS" | "JSX" | "TS" | "TSX") && self.top().kind == FrameKind::Class;
         let mut depth = 0;
@@ -6915,10 +7250,16 @@ impl<'a> Parser<'a> {
         {
             return None;
         }
+        // `Node::~Node() {`: the sign is part of the name.
+        let destructor = self.lang.tag == "CPP" && name_at > 0 && self.is_op(&toks[name_at - 1], b"~");
+        let name = if destructor { format!("~{name}") } else { name };
         let owner = if computed {
             String::new()
+        } else if destructor {
+            let scoped = name_at >= 3 && self.is_op(&toks[name_at - 2], b"::");
+            scoped.then(|| self.word_at(toks, name_at - 3)).flatten().unwrap_or_default()
         } else {
-            let mut chain_start = name_at;
+            let mut chain_start = name_at - usize::from(destructor);
             while chain_start >= 2
                 && toks[chain_start - 1].kind == Kind::Op
                 && matches!(self.raw(&toks[chain_start - 1]), b"::" | b".")
@@ -8901,6 +9242,34 @@ impl<'a> Parser<'a> {
                 let close = targets[open..].iter().position(|token| self.is_op(token, b"]")).map_or(targets.len(), |at| open + at + 1);
                 bare = targets[..open].iter().chain(&targets[close..]).cloned().collect();
                 targets = &bare;
+            }
+        }
+        // `std::array<int, 4> bytes = …`, `Table<T>::first = …`: the arguments of
+        // a template are types, and the comma between them parts no targets.
+        let named: Vec<Token>;
+        if self.lang.tag == "CPP" && targets.iter().any(|token| self.is_op(token, b"<") || self.is_op(token, b"::")) {
+            let mut plain = self.cpp_plain_names(targets);
+            // `bool ::std::flag = …`: the type is not a scope.
+            let typed = |token: &Token| crate::expr::c_declaration_word(&self.text(token)) || self.raw(token) == b"bool";
+            if let Some(at) = plain.windows(2).rposition(|pair| typed(&pair[0]) && self.is_op(&pair[1], b"::")) {
+                plain.drain(..at + 2);
+            }
+            named = plain;
+            targets = &named;
+        }
+        // `size_t a = 1, b = f(a);`: every declarator has its own value.
+        let mut value = value;
+        let declares = |pair: &[Token]| pair[1].kind == Kind::Ident && (pair[0].kind == Kind::Ident || matches!(self.raw(&pair[0]), b"*" | b"&"));
+        if self.lang.tag == "CPP" && !augmented && targets.windows(2).any(declares) {
+            let cuts = self.cpp_declarator_cuts(value);
+            if let Some(&first) = cuts.first() {
+                for (index, &cut) in cuts.iter().enumerate() {
+                    let end = cuts.get(index + 1).map_or(value.len(), |&next| next - 1);
+                    if value.get(cut + 1).is_some_and(|sign| self.is_op(sign, b"=")) {
+                        self.assignment(&value[cut..=cut], &value[cut + 2..end], value[cut].line, false);
+                    }
+                }
+                value = &value[..first - 1];
             }
         }
         if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
