@@ -39,6 +39,7 @@ mod bash;
 mod c;
 mod clojure;
 mod cobol;
+#[path = "cpp_walk.rs"]
 mod cpp;
 mod crystal;
 mod csharp;
@@ -384,9 +385,9 @@ const CPP_DEFS: &[Def] = &[
     Def { kind: "plain_user_function", name: &[], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "specified_user_function", name: &[], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "scoped_user_function", name: &[], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "scoped_member_definition", name: &[], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "scoped_destructor_definition", name: &[], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "constructor_definition", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
+    Def { kind: "specified_constructor_definition", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "destructor_definition", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
     Def { kind: "class_specifier", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "namespace_definition", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -749,6 +750,10 @@ struct Walker<'a> {
     /// one call and one index, which is what the text in the event refers to
     /// (P5-11).
     call_texts: std::collections::HashMap<u32, String>,
+    /// The type names C++ code uses, and how many arguments an object of the
+    /// type is made with. The class may be written after them, so they are told
+    /// from other types once all are read.
+    type_uses: Vec<cpp::TypeUse>,
     /// The same for Kotlin, by the symbol the call is written for: a block that
     /// is a value and holds a function of its own is read under both.
     kotlin_calls: std::collections::HashMap<(usize, u32), String>,
@@ -902,9 +907,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Perl {
         walker.augment_perl_r36();
     }
-    if lang == Lang::Cpp {
-        walker.augment_cpp_r37();
-    }
     if lang == Lang::C {
         walker.augment_c_r37();
     }
@@ -948,6 +950,9 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::C {
         walker.augment_c();
+    }
+    if lang == Lang::Cpp {
+        walker.cpp_type_uses();
     }
     if lang == Lang::Swift {
         walker.augment_swift_v2();
@@ -1018,9 +1023,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_vb();
         walker.augment_vb_r49();
         walker.augment_vbnet_r52();
-    }
-    if lang == Lang::Cpp {
-        walker.augment_cpp();
     }
     if lang == Lang::Cobol {
         walker.augment_cobol();
@@ -1099,6 +1101,7 @@ impl<'a> Walker<'a> {
             macro_prefix: None,
             statement_lines: std::collections::HashMap::new(),
             call_texts: std::collections::HashMap::new(),
+            type_uses: Vec::new(),
             kotlin_calls: std::collections::HashMap::new(),
             export_depth: 0,
             pending_annotations: Vec::new(),
@@ -1387,6 +1390,7 @@ impl<'a> Walker<'a> {
                 // the name `n:null`, so a return that read it as layout wrote
                 // the constant 0 and lost the value.
                 | "null"
+                | "nullptr"
                 // A number is a value, and Python writes `.01` with no digit
                 // before the dot: read as punctuation it left the record, so
                 // `time.sleep(.01)` formed as a call with no argument at all.
@@ -2858,6 +2862,9 @@ impl<'a> Walker<'a> {
         // C, C++: the declared name lives inside a declarator, so the node
         // cannot be read off a `Def` table. `enter_c` only claims the nodes it
         // actually reads, and the generic walk keeps everything else.
+        if self.language.name == "cpp" && self.enter_cpp(id) {
+            return;
+        }
         if self.is_c() && self.enter_c(id) {
             return;
         }
@@ -7683,7 +7690,7 @@ impl<'a> Walker<'a> {
 
     /// Whether the file can name the type: it declares a class of that name
     /// or imports one under it.
-    fn type_is_known(&self, ty: &str) -> bool {
+    pub(crate) fn type_is_known(&self, ty: &str) -> bool {
         self.facts.symbols.iter().any(|symbol| symbol.kind == KIND_CLASS && symbol.name == ty)
             || self.facts.imports.iter().any(|import| import.name == ty || import.alias == ty)
     }
