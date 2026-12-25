@@ -24,6 +24,8 @@ pub mod fortran;
 pub mod fortran_lines;
 pub mod fsharp;
 pub mod groovy;
+pub mod groovy_scan;
+pub mod groovy_tokens;
 pub mod pascal;
 pub mod powershell;
 pub mod visual_basic;
