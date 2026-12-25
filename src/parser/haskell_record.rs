@@ -1,4 +1,5 @@
-//! What a Haskell module records: one writer for both readers.
+//! What a Haskell module records: one writer for both readers, and for those
+//! of Elm, whose tree `elm_tree.rs` makes the same.
 //!
 //! The clauses of a function are the arms of one symbol. A name that nothing
 //! around it binds is a function of this module or of another one, so to read
@@ -70,6 +71,18 @@ fn bare(name: &str) -> &str {
         true => (0..name.len()).filter(|at| name.is_char_boundary(*at)).find(|at| symbol(*at)).map_or(".", |at| &name[at..]),
         false => name,
     }
+}
+
+/// The `model` of Elm's `model.user.name`, the `Page.model` of `Page.model.user`.
+fn without_fields(name: &str) -> &str {
+    let mut from = 0;
+    for part in name.split('.') {
+        if part.starts_with(|first: char| first.is_lowercase() || first == '_') {
+            return &name[..from + part.len()];
+        }
+        from += part.len() + 1;
+    }
+    name
 }
 
 /// True for an operator that no function of a program stands behind. The dots of
@@ -612,12 +625,14 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn named(&mut self, name: &str, line: u32, given: Vec<Part>, atoms: &mut Vec<String>) {
+        let base = without_fields(name);
         if matches!(name, "True" | "False" | "otherwise") {
             return self.hand(given, atoms);
         }
-        if given.is_empty() && self.bound.get(name).is_some_and(|count| *count > 0) {
+        if given.is_empty() && self.bound.get(base).is_some_and(|count| *count > 0) {
             return atoms.push(atom(name));
         }
+        let name = if given.is_empty() { base } else { name };
         let receiver = match name.rsplit_once('.') {
             Some((module, _)) if !module.is_empty() => atom(module),
             _ => "0".to_string(),
