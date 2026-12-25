@@ -1055,6 +1055,26 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
+            // `class Foo[...](...)` newline `extends Bar` / `with Baz` / `{`:
+            // keep a multiline Scala class/trait/object header intact until its
+            // body opens, and keep a curried `def f(...)\n (implicit ...)` header
+            // intact across parameter lists.
+            if self.lang.tag == "SCALA"
+                && self.class_head(&self.stmt).is_some()
+                && (self.next_starts_with_brace(last.end as usize)
+                    || self.next_starts_with_word(last.end as usize, b"extends")
+                    || self.next_starts_with_word(last.end as usize, b"with"))
+            {
+                return;
+            }
+            if self.lang.tag == "SCALA"
+                && !self.stmt.iter().any(|t| self.is_op(t, b"="))
+                && self.stmt.iter().any(|t| t.kind == Kind::Ident && self.raw(t) == b"def")
+                && (self.is_op(last, b")") || self.is_op(last, b"]"))
+                && self.next_line_start(last.end as usize).is_some_and(|at| self.src.get(at) == Some(&b'('))
+            {
+                return;
+            }
             // `interface A extends B` newline `{` or `interface A<T>` newline
             // `extends B`: the header of a type declaration spans the line
             // break; ending here leaves `{` in `<module>` and turns its type
@@ -1114,10 +1134,24 @@ impl<'a> Parser<'a> {
                 && self.stmt[self.stmt.len() - 2].end == last.start;
             let elixir_non_cont = self.lang.tag == "EX"
                 && (self.is_op(last, b"->") || self.is_op(last, b">>") || elixir_op_atom);
+            // Scala symbolic member references (`scala.collection.immutable.::`,
+            // `scala.collection.+:`, `scala.collection.:+`) end with an operator
+            // immediately following `.`, which is a value, not a trailing binary
+            // operator continuing onto the next line.
+            let scala_member_op = self.lang.tag == "SCALA"
+                && last.kind == Kind::Op
+                && ((self.stmt.len() >= 2
+                    && self.is_op(&self.stmt[self.stmt.len() - 2], b".")
+                    && self.stmt[self.stmt.len() - 2].end == last.start)
+                    || (self.stmt.len() >= 3
+                        && self.is_op(&self.stmt[self.stmt.len() - 3], b".")
+                        && self.stmt[self.stmt.len() - 3].end == self.stmt[self.stmt.len() - 2].start
+                        && self.stmt[self.stmt.len() - 2].end == last.start));
             let continues = self.lang.operator_continues
                 && last.kind == Kind::Op
                 && !kotlin_closing_angle
                 && !elixir_non_cont
+                && !scala_member_op
                 && !matches!(self.raw(last), b")" | b"]" | b"}" | b":" | b"++" | b"--" | b"=" | b"!" | b"?");
             let trailing_equal = last.kind == Kind::Op && self.raw(last) == b"=" && self.lang.blocks != Blocks::Indent;
             let trailing_nullish = self.stmt.len() >= 2
@@ -4662,9 +4696,9 @@ impl<'a> Parser<'a> {
     /// for-in/of, the iterable as the value; a classic `for` keeps only its
     /// declarator and writes the constant value the CST writes.
     fn loop_header(&mut self, header: &[Token], line: u32) {
-        // Zig `for (iter1, iter2) |v1, v2|` carries iterable expressions inside
-        // `(...)`, never C-style declarator assignments.
-        if self.lang.tag == "ZIG" {
+        // Zig `for (iter1, iter2) |v1, v2|` and Scala `for (j <- expr)` carry
+        // generator/iterable expressions inside `(...)`, never C-style declarators.
+        if matches!(self.lang.tag, "ZIG" | "SCALA") {
             self.expression_event("x", header);
             return;
         }
@@ -6368,6 +6402,11 @@ impl<'a> Parser<'a> {
             index += 1;
             if toks.get(index).is_some_and(|t| t.kind == Kind::Ident) {
                 index += 1;
+                while toks.get(index).is_some_and(|t| self.is_op(t, b"."))
+                    && toks.get(index + 1).is_some_and(|t| t.kind == Kind::Ident)
+                {
+                    index += 2;
+                }
             }
             if toks.get(index).is_some_and(|t| self.is_op(t, b"(")) {
                 let (_, close) = self.group_at(toks, index)?;
@@ -6864,10 +6903,10 @@ impl<'a> Parser<'a> {
 
     /// `name = function (a) {`, `name = (a) => ...`, `name <- function(a)`.
     fn assigned_head(&self, toks: &[Token]) -> Option<Head> {
-        // F# has no JS/TS `x = () => {}` or `x = let ...` inline function-expression
-        // assignments; a `module M =` followed by `let x: T = ...` must not steal
-        // `T` as a function symbol.
-        if self.lang.tag == "FS" {
+        // F# and Scala have no JS/TS inline function-expression assignments
+        // that declare named function symbols; in Scala only `def` declares a
+        // function, while `val f = () => x` / `padding = () => x` bind values.
+        if matches!(self.lang.tag, "FS" | "SCALA") {
             return None;
         }
         // `type Fn = (x: number) => void` is an assignment shape with a type on
@@ -6907,13 +6946,6 @@ impl<'a> Parser<'a> {
         // `if done := func() bool { … }(); done {`: the body of the function is
         // read, and the brace here is the header's.
         if self.go_header(toks) && toks.iter().any(|token| token.kind == Kind::Lambda) {
-            return None;
-        }
-        // Scala's `val f = () => x` binds a value that holds a function; only
-        // `def` declares one. The CST writes no symbol for a val, so a head here
-        // named a function the CST never had (`val doNothing: () => Unit = …`
-        // was named `Unit`).
-        if self.lang.tag == "SCALA" && toks[..equal].iter().any(|token| token.kind == Kind::Ident && matches!(self.raw(token), b"val" | b"var")) {
             return None;
         }
         // Go: `var f Type = func(...)` puts the type between the name and `=`,
@@ -7283,7 +7315,7 @@ impl<'a> Parser<'a> {
         // Neither do Kotlin's (`tasks.register("x") {`) or Tcl's
         // (`html::tag* div class $config(class.main) {`, where `$arr(key)`
         // before `{` is an array element, not a parameter list).
-        if matches!(self.lang.tag, "GO" | "KT" | "TCL") {
+        if matches!(self.lang.tag, "GO" | "KT" | "TCL" | "SCALA") {
             return None;
         }
         // `T Table<K, V>::find(const std::map<K, V>& in)`: the arguments of a
@@ -8824,7 +8856,12 @@ impl<'a> Parser<'a> {
         }
         let toks = &toks[..end];
         let mut at = toks.len();
-        if toks.last().is_some_and(|token| self.is_op(token, b"]")) {
+        // Scala `sysmsgQueue ::= msg` is lexed as `::` followed by `=`, so `::`
+        // is part of the compound assignment operator, not a path join.
+        if self.lang.tag == "SCALA" && at > 0 && self.is_op(&toks[at - 1], b"::") {
+            at -= 1;
+        }
+        if toks[..at].last().is_some_and(|token| self.is_op(token, b"]")) {
             // The subscript that ends the assignment, not the first `[` in the
             // target: `suite[0].children[a:b] = v` writes `suite[0].children`,
             // so the bracket to cut at is the one matching the final `]` and
@@ -9073,7 +9110,7 @@ impl<'a> Parser<'a> {
                 path.push('.');
             }
         }
-        (!path.is_empty()).then_some(path)
+        (!path.is_empty() && !(self.lang.tag == "SCALA" && path.bytes().all(|b| b == b'.'))).then_some(path)
     }
 
     /// `x!.y` / `f()![0]`: a `!` straight after a name or a closing bracket
@@ -9317,6 +9354,9 @@ impl<'a> Parser<'a> {
             }
         }
         let target = match colon {
+            // In Scala tuple destructuring `(l: NumericRange[T], carry: Int) = ...`,
+            // the colon introduces a type annotation on the binder to its left.
+            Some(at) if self.lang.tag == "SCALA" => &lhs[..at],
             Some(at) => &lhs[at + 1..],
             None => lhs,
         };
@@ -9509,6 +9549,15 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if self.lang.tag == "SCALA" {
+            let mut skip = self.skip_modifiers(targets);
+            while targets.get(skip).is_some_and(|t| t.kind == Kind::Ident && matches!(self.raw(t), b"val" | b"var")) {
+                skip += 1;
+            }
+            if skip > 0 {
+                targets = &targets[skip..];
+            }
+        }
         // `a: dict[str, int] = {}`: Python's annotation names no target either.
         // A one-line suite (`if c: x = 1`) was split at its colon before this.
         if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "ZIG" | "PY") {
@@ -9665,6 +9714,41 @@ end
         for part in [guarded, own_line, last] {
             assert!(f.events.contains(part), "no {part} in {}", f.events);
         }
+    }
+
+    #[test]
+    fn scala_headers_lambdas_for_loops_and_symbolic_vals() {
+        let src = b"\
+@meta.param class defaultArg(arg: Any) extends StaticAnnotation {
+  def this() = this(null)
+}
+sealed abstract class <:<[-From, +To] extends (From => To) {
+  def f(x: Int)
+    (implicit ord: Ordering[Int]): Int = x
+  def g(n: Int): Unit = {
+    padding = () => n
+    for (j <- 0 until n)
+      xs(j) = j
+  }
+}
+val :: = scala.collection.immutable.::
+val :+ = scala.collection.:+
+";
+        let lang = crate::langs::by_content("scala", src).unwrap();
+        let facts = parse(src, lang);
+        assert!(facts.symbols.iter().any(|s| s.name == "defaultArg" && s.kind == crate::facts::KIND_CLASS));
+        assert!(!facts.symbols.iter().any(|s| s.name == "extends"));
+        assert!(!facts.symbols.iter().any(|s| s.name == "padding"));
+        let g = facts.symbols.iter().find(|s| s.name == "g").expect("g symbol");
+        assert!(!g.events.contains("[\"a\",9,[\"n\"]"), "for header must not emit assignment: {}", g.events);
+        let root = &facts.symbols[0];
+        assert!(!root.events.contains("[\"val\"]") && !root.events.contains("[\"val.\"]"), "symbolic val must not target keyword val: {}", root.events);
+
+        let typed_tuple = b"class C {\n  private val (a: Array[Int], b: Int) = pair\n  def f(): Unit = { q ::= x }\n}\n";
+        let tfacts = parse(typed_tuple, lang);
+        assert!(tfacts.symbols[0].events.contains("[\"a\",\"b\"]"), "typed tuple must bind left-hand names: {}", tfacts.symbols[0].events);
+        let f_sym = tfacts.symbols.iter().find(|s| s.name == "f").expect("f method");
+        assert!(f_sym.events.contains("[\"q\"]") && !f_sym.events.contains("[\"q.\"]"), "::= must target q: {}", f_sym.events);
     }
 
     #[test]

@@ -1148,11 +1148,19 @@ impl<'a> Lexer<'a> {
         let closer = [quote; 3];
         let close: &[u8] = if triple { &closer } else { &closer[..1] };
         self.pos += close.len();
+        let scala_interpolated = self.lang.tag == "SCALA"
+            && (formatted
+                || (start > 0
+                    && (self.src[start - 1].is_ascii_alphanumeric() || self.src[start - 1] == b'_')
+                    && !(start >= 3
+                        && &self.src[start - 3..start] == b"raw"
+                        && (start == 3
+                            || !(self.src[start - 4].is_ascii_alphanumeric() || self.src[start - 4] == b'_')))));
         let interp = match self.lang.interp {
             Interp::PyFormat if formatted => Interp::PyFormat,
             Interp::Template if quote == b'`' => Interp::Template,
             Interp::Hash if quote == b'"' || (self.lang.tag == "EX" && quote == b'\'') => self.lang.interp,
-            Interp::Dollar if quote == b'"' && !is_dart_raw => self.lang.interp,
+            Interp::Dollar if quote == b'"' && !is_dart_raw && (self.lang.tag != "SCALA" || scala_interpolated) => self.lang.interp,
             _ => Interp::None,
         };
         // A Rust string literal may carry a raw newline, and the CST reads one
@@ -2142,6 +2150,29 @@ mod tests {
     fn tcl_pure_digit_dollar_is_num_while_alnum_stays_ident() {
         let src_text = "set x {$1$}\nputs $4 $2dhampm\n";
         assert_eq!(words("tcl", src_text), ["set", "x", "puts", "2dhampm"]);
+    }
+
+    #[test]
+    fn scala_plain_string_does_not_interpolate_dollar() {
+        let lang = crate::langs::by_content("scala", b"").unwrap();
+        let find_str = |src: &[u8]| {
+            let mut lx = Lexer::new(src, lang);
+            loop {
+                let t = lx.next();
+                if t.kind == Kind::Str {
+                    return t;
+                }
+                assert!(t.kind != Kind::Eof, "no string token found");
+            }
+        };
+        let plain_str = find_str(b"val s = \"$_setter_$\"\n");
+        assert!(plain_str.interp.is_none(), "plain Scala string must not interpolate $: {:?}", plain_str.interp);
+
+        let raw_str = find_str(b"val r = raw\"$name\"\n");
+        assert!(raw_str.interp.is_none(), "raw Scala string must not interpolate $: {:?}", raw_str.interp);
+
+        let interp_str = find_str(b"val t = s\"$name ${f(x)}\"\n");
+        assert_eq!(interp_str.interp.as_ref().map(|p| p.len()), Some(2), "s-string must keep both interpolations: {:?}", interp_str.interp);
     }
 
     #[test]
