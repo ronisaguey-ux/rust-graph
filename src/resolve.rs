@@ -745,7 +745,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     return Some((row, false));
                 }
             }
-            let imports = self.source.imports_of(file);
+            // A module of Elm hands on nothing that it imports.
+            let closed = self.index.families[file as usize] == family("ELM");
+            let imports = if closed { Default::default() } else { self.source.imports_of(file) };
             let default_first = first == "default";
             // A name this file imports is that binding, not a same-named local:
             // `export { missing } from './a'` beside a local `missing` still
@@ -785,8 +787,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 self.enqueue_through(import, rest, file, depth + 1, &mut queue);
             }
             // A module of Nim, D or Haskell hands on what it says it does, not
-            // what it imports for itself; one of Elm never does.
-            let kept = [family("NIM"), family("D"), family("HS"), family("ELM")].contains(&self.index.families[file as usize]);
+            // what it imports for itself.
+            let kept = [family("NIM"), family("D"), family("HS")].contains(&self.index.families[file as usize]);
             let stars = imports.iter().filter(|import| import.kind == IMPORT_STAR && (!kept || import.alias.is_empty()));
             let stars: Vec<Import> = stars.cloned().collect();
             // A bare name reached through globs: one candidate binds, two

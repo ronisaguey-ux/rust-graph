@@ -139,6 +139,7 @@ import Other as Many
 import More as Many
 main = show (User.fresh 1) |> name |> User.wrap (count 1) |> Many.join
 keep = Admin (List.map name [])
+text = String.join 1
 "),
         ("Data/User.elm", "module Data.User exposing (User(..), fresh, name, wrap)
 type User = Admin Int | Guest
@@ -146,12 +147,12 @@ fresh x = Admin x
 name u = u
 wrap n u = u
 "),
-        ("Data/Items.elm", "module Data.Items exposing (show)\nimport Data.User\ncount n = n\nshow u = u\n"),
+        ("Data/Items.elm", "module Data.Items exposing (show)\nimport More as String\ncount n = n\nshow u = u\n"),
         ("Other.elm", "module Other exposing (..)\nsplit a = a\n"),
         ("More.elm", "module More exposing (..)\njoin a = a\n"),
     ];
     // `Data.Items` keeps `count`, and `Admin` is not among the names that
-    // `exposing (User)` shows.
+    // `exposing (User)` shows. What `Data.Items` calls `String` is its own affair.
     let facts = [
         r#"["Many.join",6,"More.elm:join",null,0]"#,
         r#"["User.wrap",6,"Data/User.elm:wrap",null,0]"#,
@@ -160,6 +161,7 @@ wrap n u = u
         r#"["show",6,"Data/Items.elm:show",null,0]"#,
         r#"["User.fresh",6,"Data/User.elm:fresh",null,0]"#,
         r#"["Admin",7,null,null,0]"#,
+        r#"["String.join",8,null,null,0]"#,
     ];
     all("imports", &files, &facts, &[]);
 }
