@@ -263,4 +263,212 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.value(expr, &mut inner);
         atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
     }
+
+    fn branch(&mut self, arms: &[(Option<Expr>, Expr)]) {
+        for (at, (test, arm)) in arms.iter().enumerate() {
+            if at > 0 {
+                self.sink.event("[\"e\"]");
+            }
+            match test {
+                Some(test) => self.plain(test),
+                None if at > 0 => self.sink.event("[\"f\"]"),
+                None => {}
+            }
+            if at == 0 {
+                self.sink.event("[\"b\"]");
+            }
+            self.statement(arm);
+        }
+        if !arms.is_empty() {
+            self.sink.event("[\"j\"]");
+        }
+    }
+
+    fn attempt(&mut self, parts: &Try) {
+        self.sink.event("[\"b\"]");
+        self.statement(&parts.body);
+        for (error, handler) in &parts.handlers {
+            self.sink.event("[\"e\"]");
+            if let Some(error) = error {
+                self.statement(error);
+            }
+            self.statement(handler);
+        }
+        if let Some(last) = &parts.last {
+            self.sink.event("[\"e\"]");
+            self.statement(last);
+        }
+        self.sink.event("[\"j\"]");
+    }
+
+    /// A type holds its routines; what else runs in it belongs around it.
+    fn contain(&mut self, of: &Type, expr: &Expr) {
+        let bases = of.bases.iter().filter_map(Expr::path).collect();
+        self.sink.contain(of.name.clone(), bases, expr.line);
+        self.expose(of.private);
+        self.scopes.push(HashMap::new());
+        // A routine may stand before the variables it uses.
+        if let Node::Body(items) = &of.body.node {
+            for item in items {
+                if let Node::Declare(fields) = &item.node {
+                    fields.iter().for_each(|field| self.note(field, true));
+                }
+            }
+        }
+        self.statement(&of.body);
+        self.scopes.pop();
+        self.sink.close(expr.end);
+    }
+
+    /// Other files can use what was just opened unless it says otherwise.
+    fn expose(&mut self, private: bool) {
+        if let Some(symbol) = self.sink.facts().symbols.last_mut().filter(|_| !private) {
+            symbol.visibility = VIS_PUBLIC;
+        }
+    }
+
+    fn define(&mut self, routine: &Routine, expr: &Expr) {
+        let accessors: Vec<&Routine> = match &routine.body {
+            Some(Expr { node: Node::Body(items), .. }) if routine.property => {
+                items.iter().filter_map(|item| if let Node::Routine(inner) = &item.node { Some(&**inner) } else { None }).collect()
+            }
+            _ => Vec::new(),
+        };
+        let params: Vec<&Expr> = routine.params.iter().chain(accessors.iter().flat_map(|inner| &inner.params)).collect();
+        let names = params.iter().filter_map(|param| Some(variable(param)?.0)).collect();
+        let name = routine.name.clone().unwrap_or_else(|| format!("<anonymous>@{}", expr.line));
+        let owner = if routine.name.is_some() { self.sink.owner() } else { String::new() };
+        let around = std::mem::replace(&mut self.result, (name.clone(), false));
+        self.sink.open_in(name, owner, names, expr.line);
+        self.expose(routine.private);
+        self.scopes.push(HashMap::new());
+        for param in params {
+            self.note(param, false);
+            if let Node::Assign(target, value, _) = &param.node {
+                let (value, mut calls) = (self.merge(value), Vec::new());
+                let names: Vec<String> = self.stored(target, &mut calls).into_iter().collect();
+                if value != "0" {
+                    self.bind(&names, &value, param.line, true);
+                }
+            }
+        }
+        match &accessors[..] {
+            [] => routine.body.iter().for_each(|body| self.statement(body)),
+            // Only one of them runs.
+            [first, others @ ..] => {
+                let split = !others.is_empty();
+                if split {
+                    self.sink.event("[\"b\"]");
+                }
+                first.body.iter().for_each(|body| self.statement(body));
+                for other in others {
+                    self.sink.event("[\"e\"]");
+                    other.body.iter().for_each(|body| self.statement(body));
+                }
+                if split {
+                    self.sink.event("[\"j\"]");
+                }
+            }
+        }
+        self.scopes.pop();
+        let (name, stored) = std::mem::replace(&mut self.result, around);
+        if stored {
+            self.sink.event(&format!("[\"r\",{},{}]", expr.end, atom(&name)));
+        }
+        self.sink.close(expr.end);
+    }
+
+    /// `callee(args)`: a conversion, an element or a call.
+    fn applied(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
+        let path = self.path(callee);
+        match (&callee.node, path.as_deref()) {
+            (Node::Name(name), _) if converts(name) => args.iter().take(1).for_each(|arg| self.value(arg, atoms)),
+            // It evaluates one of them, but is no call.
+            (Node::Name(name), _) if matches!(&name[..], "if" | "nameof") => {
+                args.iter().for_each(|arg| self.value(arg, atoms));
+            }
+            (_, Some(path)) if self.is_array(path) => {
+                self.value(callee, atoms);
+                args.iter().for_each(|arg| self.calls_in(arg, atoms));
+            }
+            _ => self.called(callee, args, atoms),
+        }
+    }
+
+    fn called(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
+        let path = self.path(callee);
+        match (&callee.node, path) {
+            (Node::Name(name), _) => self.reach(name.clone(), callee.line, "0", args, atoms),
+            (Node::Member(base, name, line), path) => {
+                let receiver = self.path(base).map_or_else(|| self.merge(base), |path| atom(&path));
+                self.reach(path.unwrap_or_else(|| format!(".{name}")), *line, &receiver, args, atoms);
+            }
+            // `f(x)(y)`: what is called has no name to follow.
+            _ => {
+                self.value(callee, atoms);
+                args.iter().for_each(|arg| self.value(arg, atoms));
+            }
+        }
+    }
+
+    fn reach(&mut self, path: String, line: u32, receiver: &str, args: &[Expr], atoms: &mut Vec<String>) {
+        let index = self.sink.call(path, line);
+        let values: Vec<String> = args.iter().map(|arg| self.argument(arg)).collect();
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+    }
+
+    /// `value`, `name:=value`
+    fn argument(&mut self, arg: &Expr) -> String {
+        match &arg.node {
+            Node::Named(name, value) => {
+                let value = self.merge(value);
+                name.path().map_or(value.clone(), |name| format!("[\"k\",{},{value}]", quoted(&name)))
+            }
+            _ => self.merge(arg),
+        }
+    }
+
+    fn assign(&mut self, line: u32, target: &Expr, value: &Expr, keeps: bool) {
+        let value = self.merge(value);
+        let mut calls = Vec::new();
+        let name = self.stored(target, &mut calls);
+        self.effect(&merged(calls), line);
+        let whole = matches!(target.node, Node::Typed(..)) || self.path(target).is_some();
+        self.result.1 |= name.as_ref() == Some(&self.result.0);
+        let names: Vec<String> = name.into_iter().collect();
+        self.bind(&names, &value, line, keeps || !whole);
+    }
+
+    /// The name an assignment stores into: `a.b` for `a(1).b(2)`. The calls
+    /// made to get there are written to `calls`; the last brackets pick an
+    /// element.
+    fn stored(&mut self, target: &Expr, calls: &mut Vec<String>) -> Option<String> {
+        match &target.node {
+            Node::Typed(inner, _) => self.stored(inner, calls),
+            Node::Call(base, args) | Node::Array(base, args) => {
+                args.iter().for_each(|arg| self.calls_in(arg, calls));
+                self.stored(base, calls)
+            }
+            Node::Member(base, ..) if self.path(base).is_none() => {
+                self.calls_in(base, calls);
+                self.around(target)
+            }
+            _ => {
+                let path = self.path(target);
+                if path.is_none() {
+                    self.calls_in(target, calls);
+                }
+                path
+            }
+        }
+    }
+
+    /// The path of `a(1).b`, without its brackets.
+    fn around(&self, target: &Expr) -> Option<String> {
+        match &target.node {
+            Node::Member(base, name, _) => Some(format!("{}.{name}", self.around(base)?)),
+            Node::Call(base, _) | Node::Array(base, _) => self.around(base),
+            _ => self.path(target),
+        }
+    }
 }
