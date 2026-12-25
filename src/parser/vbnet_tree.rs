@@ -222,4 +222,236 @@ impl Expr {
         }
     }
 
+    /// The type of what `New a(b)` makes.
+    fn made(&self) -> Option<Node> {
+        match &self.node {
+            Node::New(Some(class), _) => Some(class.path().map_or(Node::Constant, Node::Name)),
+            Node::New(None, _) => Some(Node::Constant),
+            Node::Filled(made, _) => made.made(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn member(base: Expr, name: String, at: u32) -> Expr {
+        let line = base.line;
+        Expr::new(Node::Member(Box::new(base), name, at), line, at)
+    }
+
+    pub(crate) fn call(callee: Expr, args: Vec<Expr>, end: u32) -> Expr {
+        let line = callee.line;
+        Expr::new(Node::Call(Box::new(callee), args), line, end)
+    }
+
+    /// `(a)`, `(a, b)`
+    pub(crate) fn group(mut items: Vec<Expr>, line: u32, end: u32) -> Expr {
+        match items.len() {
+            1 => items.remove(0),
+            _ => Expr::new(Node::List(items), line, end),
+        }
+    }
+
+    /// `New a(b)`, `New a() {b}`, `New a With {.b = c}`. An array calls nothing.
+    pub(crate) fn made_by(class: Option<Expr>, args: Vec<Expr>, array: bool, values: Vec<Expr>, line: u32, end: u32) -> Expr {
+        if array {
+            return Expr::new(Node::Merge(args.into_iter().chain(values).collect()), line, end);
+        }
+        let made = Expr::new(Node::New(class.map(Box::new), args), line, end);
+        match values.is_empty() {
+            true => made,
+            false => Expr::new(Node::Filled(Box::new(made), values), line, end),
+        }
+    }
+
+    /// What modifiers say about what they stand before.
+    pub(crate) fn declared(modifiers: &[&[u8]], mut items: Vec<Expr>, line: u32, end: u32) -> Expr {
+        let has = |word: &[u8]| modifiers.iter().any(|modifier| modifier.eq_ignore_ascii_case(word));
+        let node = match items.pop() {
+            Some(Expr { node: Node::Routine(_), .. }) if has(b"delegate") => Node::Constant,
+            Some(Expr { node: Node::Routine(routine), .. }) => {
+                Node::Routine(Box::new(Routine { private: has(b"private"), ..*routine }))
+            }
+            Some(Expr { node: Node::Type(of), .. }) => Node::Type(Box::new(Type { private: has(b"private"), ..*of })),
+            Some(Expr { node: node @ (Node::Declare(_) | Node::Constant), .. }) => node,
+            Some(last) => {
+                items.push(last);
+                Node::Declare(items)
+            }
+            None => Node::Constant,
+        };
+        Expr::new(node, line, end)
+    }
+
+    /// What `Sub`, `Property`, `Event` or `Get` declares.
+    pub(crate) fn routine(word: &[u8], routine: Routine, value: Option<Expr>, line: u32, end: u32) -> Expr {
+        match word {
+            b"property" => Expr::property(routine, value, line, end),
+            b"event" if routine.body.is_none() => Expr::nothing(line, end),
+            _ => Expr::new(Node::Routine(Box::new(Routine { property: word == b"event", ..routine })), line, end),
+        }
+    }
+
+    /// A property is a routine when it has accessors, and else a variable.
+    fn property(routine: Routine, value: Option<Expr>, line: u32, end: u32) -> Expr {
+        if routine.body.is_some() {
+            return Expr::new(Node::Routine(Box::new(Routine { property: true, ..routine })), line, end);
+        }
+        let named = Expr::new(routine.name.map_or(Node::Constant, Node::Name), line, line);
+        let field = match routine.result {
+            Some(of) => Expr::typed(named, of),
+            None => named,
+        };
+        let field = match value {
+            Some(value) => Expr::assign(field, value, false),
+            None => field,
+        };
+        Expr::new(Node::Declare(vec![field]), line, end)
+    }
+
+    /// `Catch error When test`: the handler stores the error.
+    pub(crate) fn caught(error: Option<Expr>, test: Option<Expr>, line: u32, end: u32) -> Expr {
+        let stored = error.map(|error| {
+            let nothing = Expr::nothing(error.line, error.end);
+            Expr::assign(error, nothing, false)
+        });
+        let test = test.map(|test| {
+            let (line, end) = (test.line, test.end);
+            Expr::new(Node::Merge(vec![test]), line, end)
+        });
+        let parts = Expr::body(stored.into_iter().chain(test).collect(), line, end);
+        Expr::new(Node::Clause(Clause::Catch, Some(Box::new(parts))), line, end)
+    }
+
+    /// What `Class`, `Enum` or `Namespace` declares.
+    pub(crate) fn class(word: &[u8], name: String, items: Vec<Expr>, line: u32, end: u32) -> Expr {
+        let items = match word {
+            b"namespace" => return Expr::body(items, line, end),
+            // Its members are constants.
+            b"enum" => Vec::new(),
+            _ => items,
+        };
+        let (mut bases, mut rest) = (Vec::new(), Vec::new());
+        for item in items {
+            match item.node {
+                Node::Clause(Clause::Bases, Some(of)) => bases.append(&mut of.items()),
+                _ => rest.push(item),
+            }
+        }
+        let body = Expr::body(rest, line, end);
+        Expr::new(Node::Type(Box::new(Type { name, private: false, bases, body })), line, end)
+    }
+
+    /// The statements before the first clause, and each clause with those up to
+    /// the next.
+    fn divided(items: Vec<Expr>, line: u32) -> (Expr, Vec<(Clause, Option<Expr>, Expr)>) {
+        let (mut first, mut parts): (Vec<Expr>, Vec<(Clause, Option<Expr>, u32, Vec<Expr>)>) = (Vec::new(), Vec::new());
+        for item in items {
+            match (item.node, parts.last_mut()) {
+                (Node::Clause(clause, test), _) => parts.push((clause, test.map(|test| *test), item.line, Vec::new())),
+                (node, Some((.., body))) => body.push(Expr { node, ..item }),
+                (node, None) => first.push(Expr { node, ..item }),
+            }
+        }
+        let ended = |items: Vec<Expr>, line: u32| {
+            let end = items.last().map_or(line, |last| last.end);
+            Expr::body(items, line, end)
+        };
+        let parts = parts.into_iter().map(|(clause, test, line, items)| (clause, test, ended(items, line)));
+        let parts = parts.collect();
+        (ended(first, line), parts)
+    }
+
+    /// `If test Then items`, whose items hold `ElseIf` and `Else`.
+    pub(crate) fn conditional(test: Expr, items: Vec<Expr>, line: u32, end: u32) -> Expr {
+        let (first, parts) = Expr::divided(items, line);
+        let others = parts.into_iter().map(|(_, test, body)| (test, body));
+        Expr::new(Node::Branch([(Some(test), first)].into_iter().chain(others).collect()), line, end)
+    }
+
+    /// `Select Case of`, whose items hold each `Case`. What is chosen by is
+    /// read and not called.
+    pub(crate) fn choice(of: Expr, items: Vec<Expr>, line: u32, end: u32) -> Expr {
+        let (first, parts) = Expr::divided(items, line);
+        let arms = parts.into_iter().map(|(_, test, body)| (test, body)).collect();
+        let of = Expr::new(Node::Merge(vec![of]), line, line);
+        Expr::body(vec![of, first, Expr::new(Node::Branch(arms), line, end)], line, end)
+    }
+
+    /// `Try items`, whose items hold `Catch` and `Finally`.
+    pub(crate) fn attempt(items: Vec<Expr>, line: u32, end: u32) -> Expr {
+        let (body, parts) = Expr::divided(items, line);
+        let mut found = Try { body, handlers: Vec::new(), last: None };
+        for (clause, error, body) in parts {
+            match clause {
+                Clause::Finally => found.last = Some(body),
+                _ => found.handlers.push((error, body)),
+            }
+        }
+        Expr::new(Node::Try(Box::new(found)), line, end)
+    }
+
+    /// `head`, then `inner`: `Using a`, `For a`.
+    pub(crate) fn headed(head: Expr, inner: Node, line: u32, end: u32) -> Expr {
+        Expr::body(vec![head, Expr::new(inner, line, end)], line, end)
+    }
+
+    /// `From a In list`: the clause stores what it goes over.
+    pub(crate) fn drawn(target: Option<Expr>, list: Expr) -> Expr {
+        match target {
+            Some(target) => Expr::assign(target, list, false),
+            None => list,
+        }
+    }
+
+    /// `For a In b`, `For a = b To c`
+    pub(crate) fn walked(head: Expr, body: Expr, line: u32, end: u32) -> Expr {
+        let test = Expr::nothing(line, line);
+        Expr::headed(head, Node::While(Box::new(test), Box::new(body)), line, end)
+    }
+
+    /// `ReDim a(b)`: what `a` held is gone unless it is preserved.
+    pub(crate) fn resized(items: Vec<Expr>, preserve: bool, line: u32, end: u32) -> Expr {
+        let mut found = Vec::new();
+        for item in items {
+            let Node::Call(array, bounds) = item.node else { continue };
+            found.push(Expr::new(Node::Merge(bounds), item.line, item.end));
+            if !preserve {
+                found.push(Expr::assign(*array, Expr::nothing(item.line, item.end), false));
+            }
+        }
+        Expr::body(found, line, end)
+    }
+
+    /// `AddHandler a.b, c` stores beside what is there.
+    pub(crate) fn handled(mut items: Vec<Expr>, line: u32, end: u32) -> Expr {
+        match (items.pop(), items.pop()) {
+            (Some(handler), Some(event)) => Expr::assign(event, handler, true),
+            _ => Expr::nothing(line, end),
+        }
+    }
+
+    /// `Imports a.b, c = d.e`
+    pub(crate) fn imported(items: &[Expr]) -> Node {
+        let module = |item: &Expr| match &item.node {
+            Node::Assign(alias, of, _) => Some(Module { path: of.path()?, alias: alias.path()? }),
+            _ => Some(Module { path: item.path()?, alias: String::new() }),
+        };
+        Node::Import(items.iter().filter_map(module).collect())
+    }
+
+    /// The items of a list, or the one thing it is.
+    fn items(self) -> Vec<Expr> {
+        match self.node {
+            Node::List(items) => items,
+            _ => vec![self],
+        }
+    }
+
+    /// `a`, `a.b`
+    pub(crate) fn path(&self) -> Option<String> {
+        match &self.node {
+            Node::Name(name) => Some(name.clone()),
+            Node::Member(base, field, _) => Some(format!("{}.{field}", base.path()?)),
+            _ => None,
+        }
+    }
 }
