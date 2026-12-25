@@ -1,6 +1,6 @@
-# rust-graph — 45-language corpus table (measured 2026-11-12, 80-core Vast box)
+# rust-graph — 43-language corpus table (measured 2026-11-12, 80-core Vast box)
 
-Corpora: /home/roni/Roni_workspace/corpus45 (45 languages, 10,093 files).
+Corpora: /home/roni/Roni_workspace/corpus45 (43 languages, 10,093 files).
 Engine: rust-graph debug musl build, `build <dir> --no-cache --stdout`.
 Only four languages have a CST reader, so only four can show a fallback: the rest are
 lexer-only by design and read 0 because nothing is compared.
