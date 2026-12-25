@@ -265,3 +265,121 @@ thread_local! {
     static TOKENS: RefCell<(Vec<Token>, usize)> = const { RefCell::new((Vec::new(), 0)) };
 }
 
+pub fn lex_groovy(c: &mut Cursor) -> Kind {
+    let token = TOKENS.with(|tokens| {
+        let (tokens, at) = &mut *tokens.borrow_mut();
+        if c.pos() == 0 {
+            (*tokens, *at) = (cut(c.source()), 0);
+        }
+        *at += 1;
+        tokens.get(*at - 1).copied()
+    });
+    let Some(Token { class, start, end }) = token else { return UNKNOWN };
+    let text = &c.source()[start..end];
+    c.bump_n(end - start);
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Comment => COMMENT,
+        Class::End => LINE_END,
+        Class::Name => IDENT,
+        Class::Key => KEY,
+        Class::Constant => CONSTANT,
+        Class::Text => STRING,
+        Class::Broken => BAD_STRING,
+        Class::Quote => QUOTE_OPEN,
+        Class::Unquote => QUOTE_CLOSE,
+        Class::Piece => PIECE,
+        Class::Reference => REFERENCE,
+        Class::Keyword => keyword(text),
+        Class::Package => KW_PACKAGE,
+        Class::Import => KW_IMPORT,
+        Class::Modifier => MODIFIER,
+        Class::Label => LABEL,
+        Class::Annotation => MARK,
+        Class::Type => TYPE,
+        Class::Declared => DECLARED,
+        Class::Routine => ROUTINE,
+        Class::Item => ITEM,
+        Class::Caller => CALLER,
+        Class::Link => LINK,
+        Class::Chain => CHAIN,
+        Class::Parameter => PARAMETER,
+        Class::Open(bracket) => pair(bracket).0,
+        Class::Close(bracket) => pair(bracket).1,
+        Class::Comma => COMMA,
+        Class::Colon => COLON,
+        Class::Pair => PAIR_COLON,
+        Class::Choice => CHOICE,
+        Class::Otherwise => OTHERWISE,
+        Class::Arrow => ARROW,
+        Class::Assign => ASSIGN,
+        Class::Infix(level) => infix(level),
+        Class::Prefix => PREFIX,
+        Class::Postfix => POSTFIX,
+        Class::Dot => DOT,
+        Class::Other => UNKNOWN,
+    }
+}
+
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Group => (LPAREN, RPAREN),
+        Bracket::Call => (CALL_OPEN, CALL_CLOSE),
+        Bracket::Given => (GIVEN_OPEN, GIVEN_CLOSE),
+        Bracket::List => (LBRACKET, RBRACKET),
+        Bracket::Index => (INDEX_OPEN, INDEX_CLOSE),
+        Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
+        Bracket::Head => (HEAD_OPEN, HEAD_CLOSE),
+        Bracket::Block => (LBRACE, RBRACE),
+        Bracket::Members | Bracket::Nested => (MEMBERS_OPEN, MEMBERS_CLOSE),
+        Bracket::Closure => (CLOSURE_OPEN, CLOSURE_CLOSE),
+        Bracket::Taking => (TAKING_OPEN, TAKING_CLOSE),
+        Bracket::Code => (CODE_OPEN, CODE_CLOSE),
+    }
+}
+
+fn infix(level: Level) -> Kind {
+    match level {
+        Level::Elvis => ELVIS,
+        Level::Either => EITHER,
+        Level::Both => BOTH,
+        Level::Or => OR,
+        Level::Xor => XOR,
+        Level::And => AND,
+        Level::Compare => COMPARE,
+        Level::Shift => SHIFT,
+        Level::Plus => PLUS,
+        Level::Times => TIMES,
+        Level::Power => POWER,
+    }
+}
+
+fn keyword(text: &[u8]) -> Kind {
+    match text {
+        b"class" => KW_CLASS,
+        b"interface" => KW_INTERFACE,
+        b"trait" => KW_TRAIT,
+        b"enum" => KW_ENUM,
+        b"record" => KW_RECORD,
+        b"extends" => KW_EXTENDS,
+        b"implements" | b"permits" => KW_IMPLEMENTS,
+        b"if" => KW_IF,
+        b"else" => KW_ELSE,
+        b"for" => KW_FOR,
+        b"while" => KW_WHILE,
+        b"do" => KW_DO,
+        b"switch" => KW_SWITCH,
+        b"case" => KW_CASE,
+        b"default" => KW_DEFAULT,
+        b"synchronized" => KW_SYNCHRONIZED,
+        b"try" => KW_TRY,
+        b"catch" => KW_CATCH,
+        b"finally" => KW_FINALLY,
+        b"return" => KW_RETURN,
+        b"throw" => KW_THROW,
+        b"assert" => KW_ASSERT,
+        b"new" => KW_NEW,
+        _ => KW_ANNOTATION,
+    }
+}
+
