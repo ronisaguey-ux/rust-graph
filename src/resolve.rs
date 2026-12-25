@@ -520,7 +520,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         found
     }
 
-    /// The file of the Haskell module `path`. The directories of its name start
+    /// The file of the Haskell or Elm module `path`. The directories of its name start
     /// with a capital and those they stand in do not, so `Foreign` is no other
     /// name of `GHC/Foreign.hs`. Of several, the one next to `from` is meant.
     fn haskell_module(&self, path: &str, from: u32) -> Option<u32> {
@@ -533,7 +533,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             (near || !named).then_some(((!named, near, if near { root.len() } else { 0 }), *candidate))
         };
         let files = self.index.candidates(path.rsplit('/').next()?).iter();
-        let files = files.filter(|file| self.index.families[**file as usize] == family("HS"));
+        let files = files.filter(|file| self.index.families[**file as usize] == self.index.families[from as usize]);
         let mut files: Vec<_> = files.filter_map(found).collect();
         files.sort_unstable();
         match files.as_slice() {
@@ -658,7 +658,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             };
             return if target.is_empty() { None } else { self.exact(&target, from) };
         }
-        if self.index.families[from as usize] == family("HS") {
+        if [family("HS"), family("ELM")].contains(&self.index.families[from as usize]) {
             return self.haskell_module(&module.replace('.', "/"), from);
         }
         if self.index.families[from as usize] == family("COBOL") {
@@ -785,8 +785,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 self.enqueue_through(import, rest, file, depth + 1, &mut queue);
             }
             // A module of Nim, D or Haskell hands on what it says it does, not
-            // what it imports for itself.
-            let kept = [family("NIM"), family("D"), family("HS")].contains(&self.index.families[file as usize]);
+            // what it imports for itself; one of Elm never does.
+            let kept = [family("NIM"), family("D"), family("HS"), family("ELM")].contains(&self.index.families[file as usize]);
             let stars = imports.iter().filter(|import| import.kind == IMPORT_STAR && (!kept || import.alias.is_empty()));
             let stars: Vec<Import> = stars.cloned().collect();
             // A bare name reached through globs: one candidate binds, two
@@ -1842,9 +1842,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if let Some((row, constructor)) = self.through(import, &parts[width..], file, 0) {
                 return bound(row, Tag::Extracted, "import", constructor);
             }
-            // Several modules of Haskell can share one name: `import A as M`,
-            // `import B as M`.
-            let shared = facts.imports.iter().filter(|other| facts.tag == "HS" && other.kind != IMPORT_STAR && other.alias == import.alias);
+            // Several modules of Haskell or Elm can share one name:
+            // `import A as M`, `import B as M`.
+            let several = matches!(facts.tag.as_str(), "HS" | "ELM");
+            let shared = facts.imports.iter().filter(|other| several && other.kind != IMPORT_STAR && other.alias == import.alias);
             for other in shared {
                 if let Some((row, constructor)) = self.through(other, &parts[width..], file, 0) {
                     return bound(row, Tag::Extracted, "import", constructor);
@@ -1924,7 +1925,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             match star_hits.as_slice() {
                 [(row, constructor)] => return bound(*row, tag, "star-import", *constructor),
                 // Two globs name the same path: do not pick one.
-                [_, _, ..] if called || [family("RS"), family("HS")].contains(&self.index.families[file as usize]) => return Outcome::Unknown,
+                [_, _, ..] if called || [family("RS"), family("HS"), family("ELM")].contains(&self.index.families[file as usize]) => return Outcome::Unknown,
                 [first, ..] => return bound(first.0, tag, "star-import", first.1),
                 [] => {}
             }
