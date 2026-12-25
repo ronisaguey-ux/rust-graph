@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::facts::{Facts, KIND_CLASS, KIND_MODULE};
+use crate::facts::{Facts, IMPORT_STAR, KIND_CLASS, KIND_MODULE};
 
 pub fn hash(text: &str) -> u64 {
     let mut value = 0xcbf2_9ce4_8422_2325u64;
@@ -36,6 +36,22 @@ pub fn family(tag: &str) -> u8 {
     }
 }
 
+/// Where the tree names one thing at its top level.
+#[derive(Clone, Copy, Default)]
+pub struct Holders<'a> {
+    /// The rows that declare it, in file order.
+    rows: &'a [u32],
+    /// The files that bind it by an import, each behind the name.
+    bound: &'a [(u32, u32)],
+}
+
+impl Holders<'_> {
+    /// Whether an import of `file` may bind the name: `false` is certain.
+    pub fn may_bind(&self, file: u32) -> bool {
+        self.bound.binary_search_by_key(&file, |entry| entry.1).is_ok()
+    }
+}
+
 #[derive(Default)]
 pub struct Index {
     pub paths: Vec<String>,
@@ -44,8 +60,13 @@ pub struct Index {
     stems: HashMap<u64, Vec<u32>>,
     keys: String,
     rows: Vec<Row>,
-    /// Row numbers sorted by name, for tree-wide lookups.
+    /// Row numbers sorted by name, for tree-wide lookups: of one name the
+    /// top-level rows come first, in file order.
     by_name: Vec<u32>,
+    /// `(name, file)` for each name that a file binds by an import, sorted. The
+    /// name is the low half of its hash: a chance match costs a look at the
+    /// imports of the file and changes no answer.
+    bound: Vec<(u32, u32)>,
     /// First row of each file; rows are appended file by file.
     file_start: Vec<u32>,
     /// Row numbers within each file's range, sorted by name and then row, so a
@@ -76,6 +97,8 @@ impl Index {
             self.stems.entry(hash(plain)).or_default().push(file);
         }
         self.file_start.push(self.rows.len() as u32);
+        let named = facts.imports.iter().filter(|import| import.kind != IMPORT_STAR);
+        self.bound.extend(named.map(|import| (hash(&import.alias) as u32, file)));
         for symbol in &facts.symbols {
             if symbol.kind == KIND_MODULE {
                 continue;
@@ -98,26 +121,31 @@ impl Index {
         self.file_start.push(self.rows.len() as u32);
         self.by_name = (0..self.rows.len() as u32).collect();
         let rows = &self.rows;
-        self.by_name.sort_unstable_by_key(|row| (rows[*row as usize].name, *row));
+        self.by_name.sort_unstable_by_key(|row| (rows[*row as usize].name, rows[*row as usize].owner != 0, *row));
         self.by_file_name = (0..self.rows.len() as u32).collect();
         for pair in self.file_start.windows(2) {
             let range = pair[0] as usize..pair[1] as usize;
             self.by_file_name[range].sort_unstable_by_key(|row| (rows[*row as usize].name, *row));
         }
         self.keys.shrink_to_fit();
+        self.bound.sort_unstable();
+        self.bound.dedup();
+        self.bound.shrink_to_fit();
+    }
+
+    pub fn key(&self, row: &Row) -> &str {
+        let start = row.key_at as usize;
+        &self.keys[start..start + row.key_len as usize]
     }
 
     pub fn id(&self, row: &Row) -> String {
-        let start = row.key_at as usize;
-        format!("{}:{}", self.paths[row.file as usize], &self.keys[start..start + row.key_len as usize])
+        format!("{}:{}", self.paths[row.file as usize], self.key(row))
     }
 
     /// Hash of the last dotted segment of a row's key, when the key has a dot:
     /// what `id(row).rsplit('.').next()` names, without allocating the id.
     pub fn key_tail_hash(&self, row: &Row) -> Option<u64> {
-        let start = row.key_at as usize;
-        let key = &self.keys[start..start + row.key_len as usize];
-        key.rsplit_once('.').map(|(_, tail)| hash(tail))
+        self.key(row).rsplit_once('.').map(|(_, tail)| hash(tail))
     }
 
     pub fn rows_in(&self, file: u32) -> &[Row] {
@@ -159,9 +187,39 @@ impl Index {
         self.by_name[start..]
             .iter()
             .map(|row| self.rows[*row as usize])
-            .take_while(|row| row.name == name)
-            .filter(|row| row.owner == 0)
+            .take_while(|row| row.name == name && row.owner == 0)
             .collect()
+    }
+
+    /// The files that declare `name` at their top level or bind it by an import.
+    /// If there are none, no chain of imports leads to it.
+    pub fn holders(&self, name: u64) -> Option<Holders<'_>> {
+        let short = name as u32;
+        let declares = |at: &u32| {
+            let row = &self.rows[*at as usize];
+            row.name == name && row.owner == 0
+        };
+        let rows = &self.by_name[self.by_name.partition_point(|at| self.rows[*at as usize].name < name)..];
+        let bound = &self.bound[self.bound.partition_point(|entry| entry.0 < short)..];
+        if !rows.first().is_some_and(declares) && bound.first().is_none_or(|entry| entry.0 != short) {
+            return None;
+        }
+        let rows = &rows[..rows.partition_point(declares)];
+        Some(Holders { rows, bound: &bound[..bound.partition_point(|entry| entry.0 == short)] })
+    }
+
+    /// `top_level` for the name that `holders` were asked for. A search through
+    /// the imports asks it of every file it comes by, most of which have no such
+    /// name: that takes a look at the few that do.
+    pub fn held(&self, holders: Holders<'_>, file: u32) -> Option<Row> {
+        let (start, end) = (self.file_start[file as usize], self.file_start[file as usize + 1]);
+        let rows = &holders.rows[holders.rows.partition_point(|at| *at < start)..];
+        let mut rows = rows.iter().take_while(|at| **at < end).map(|at| self.rows[*at as usize]);
+        let first = rows.next()?;
+        if first.kind != KIND_CLASS {
+            return Some(first);
+        }
+        rows.find(|row| row.kind != KIND_CLASS).or(Some(first))
     }
 
     pub fn candidates(&self, stem: &str) -> &[u32] {
@@ -172,7 +230,7 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::facts::{Symbol, KIND_FUNCTION};
+    use crate::facts::{Import, Symbol, KIND_FUNCTION};
 
     fn file(symbols: &[(&str, &str, &str, u8)]) -> Facts {
         let mut facts = Facts::default();
@@ -211,5 +269,32 @@ mod tests {
         assert!(index.class_in(0, hash("A")));
         assert!(!index.class_in(0, hash("run")));
         assert!(index.class_in(1, hash("run")));
+    }
+
+    #[test]
+    fn the_holders_of_a_name_are_the_files_that_declare_or_bind_it() {
+        let import = |alias: &str, kind: u8| Import { module: "./a".into(), alias: alias.into(), kind, ..Import::default() };
+        let mut index = Index::default();
+        index.add_file("a.js", &file(&[
+            ("A.run", "run", "A", KIND_FUNCTION),
+            ("run", "run", "", KIND_CLASS),
+            ("run#2", "run", "", KIND_FUNCTION),
+        ]));
+        let binds = vec![import("run", 0), import("star", IMPORT_STAR)];
+        index.add_file("b.js", &Facts { imports: binds, ..file(&[("other", "other", "", KIND_FUNCTION)]) });
+        index.add_file("c.js", &file(&[("C.run", "run", "C", KIND_FUNCTION), ("C.only", "only", "C", KIND_FUNCTION)]));
+        index.add_file("d.js", &file(&[("run", "run", "", KIND_CLASS)]));
+        index.seal();
+        let run = index.holders(hash("run")).unwrap();
+        let id = |row: Option<Row>| row.map(|row| index.id(&row));
+        assert_eq!(id(index.held(run, 0)), Some("a.js:run#2".into()));
+        for file in 0..4 {
+            assert_eq!(id(index.held(run, file)), id(index.top_level(file, hash("run"))), "file {file}");
+            assert_eq!(run.may_bind(file), file == 1, "file {file}");
+        }
+        // No import leads to a member, and a star binds no name.
+        for name in ["only", "star", "missing"] {
+            assert!(index.holders(hash(name)).is_none(), "{name}");
+        }
     }
 }
