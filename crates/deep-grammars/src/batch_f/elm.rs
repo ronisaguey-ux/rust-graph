@@ -212,7 +212,7 @@ fn keyword(text: &[u8]) -> Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::batch_f::harness;
+    use super::super::harness;
 
     fn assert_reads(src: &str) {
         let parsed = harness::parse(&ELM, src.as_bytes());
