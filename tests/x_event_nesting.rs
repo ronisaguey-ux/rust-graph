@@ -1,5 +1,5 @@
 //! Asserts the x-event nesting invariant (`docs/X-EVENT-NESTING.md`) across
-//! all 45 `corpus45` languages, plus the Shell (`SH`) redirection / path /
+//! all 43 languages, plus the Shell (`SH`) redirection / path /
 //! positional-parameter call rules.
 
 #![cfg(all(feature = "deep", feature = "parser"))]

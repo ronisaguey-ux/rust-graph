@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 #[test]
 fn the_suffix_table_is_one_sorted_list_without_duplicates() {
     let rows = langs::all_suffixes();
-    assert!(rows.len() > 40, "the table is the 45-language one: {} rows", rows.len());
+    assert!(rows.len() > 40, "the table is the 43-language one: {} rows", rows.len());
 
     let mut seen = BTreeSet::new();
     for (suffix, tag, name) in &rows {
