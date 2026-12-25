@@ -11,6 +11,8 @@ use crate::lexer::perl_scan;
 
 const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
+/// The contracts that one contract of Solidity may inherit from.
+const MAX_LINEAGE: usize = 128;
 const MAX_DEAD_ENDS: usize = 1 << 16;
 const CONSTRUCTORS: [&str; 6] = ["__init__", "constructor", "initialize", "init", "new", "this"];
 const EXTENSIONS: [&str; 19] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d"];
@@ -312,6 +314,9 @@ pub struct Resolver<'a, S: ImportSource> {
     source: &'a mut S,
     dead_methods: DeadEnds,
     dead_paths: DeadEnds,
+    /// Per contract of Solidity, its direct bases and all it inherits from.
+    bases: HashMap<(u32, u64), Rc<Vec<(u32, String)>>>,
+    lineages: HashMap<(u32, u64), Rc<Vec<(u32, u64)>>>,
     /// Per symbol, the call each method call's receiver is: read from the
     /// symbol's flow events once, keyed by the symbol's key.
     receivers: HashMap<(u32, u64), Rc<Vec<Option<u32>>>>,
@@ -367,6 +372,40 @@ fn build_prototype_bases(facts: &Facts) -> HashMap<String, Vec<String>> {
     out
 }
 
+/// The C3 order of class `index`, whose direct bases are `bases[index]`: each
+/// class before its bases, and the bases of one class in the order they have
+/// there. Where no such order exists the first that is left comes next.
+fn linear(index: usize, bases: &[Vec<usize>], orders: &mut Vec<Option<Vec<usize>>>) -> Vec<usize> {
+    if let Some(order) = &orders[index] {
+        return order.clone();
+    }
+    // A class among its own bases adds nothing.
+    orders[index] = Some(Vec::new());
+    let mut lists: Vec<VecDeque<usize>> = bases[index].iter().map(|base| linear(*base, bases, orders).into()).collect();
+    lists.push(bases[index].iter().copied().collect());
+    // In how many lists a class still stands behind another one.
+    let mut behind = vec![0usize; bases.len()];
+    for class in lists.iter().flat_map(|list| list.iter().skip(1)) {
+        behind[*class] += 1;
+    }
+    let (mut order, mut placed) = (vec![index], vec![false; bases.len()]);
+    placed[index] = true;
+    while let Some(first) = lists.iter().find_map(|list| list.front().copied()) {
+        let next = lists.iter().filter_map(|list| list.front().copied()).find(|class| behind[*class] == 0).unwrap_or(first);
+        for list in lists.iter_mut().filter(|list| list.front() == Some(&next)) {
+            list.pop_front();
+            if let Some(class) = list.front() {
+                behind[*class] -= 1;
+            }
+        }
+        if !std::mem::replace(&mut placed[next], true) {
+            order.push(next);
+        }
+    }
+    orders[index] = Some(order.clone());
+    order
+}
+
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |pair| pair.0)
 }
@@ -392,6 +431,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             source,
             dead_methods: DeadEnds::default(),
             dead_paths: DeadEnds::default(),
+            bases: HashMap::new(),
+            lineages: HashMap::new(),
             receivers: HashMap::new(),
             assigned_targets: HashMap::new(),
             proto_bases: None,
@@ -862,6 +903,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if depth >= MAX_FOLLOW || self.dead_methods.covers(key, depth) {
             return None;
         }
+        if self.index.families[file as usize] == family("SOL") {
+            return self.inherited(file, class, name);
+        }
         let bases = self.source.bases_of(file, class);
         if bases.is_empty() {
             return None;
@@ -903,6 +947,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     fn overridden_at(&mut self, file: u32, class: &str, name: &str, depth: usize) -> Option<Row> {
         if depth >= MAX_FOLLOW {
             return None;
+        }
+        if self.index.families[file as usize] == family("SOL") {
+            return self.inherited(file, class, name);
         }
         for base in self.source.bases_of(file, class) {
             if self.index.class_in(file, hash(&base)) {
@@ -1144,6 +1191,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     fn method_of_class(&mut self, file: u32, facts: &Facts, class: &str, name: &str) -> Option<(Row, &'static str)> {
+        if facts.tag == "SOL" {
+            let (owner, class) = self.nameable(file, class)?;
+            return self.method(owner, &class, name, 0).map(|row| (row, "typed-variable"));
+        }
         if self.index.class_in(file, hash(class)) {
             return self.method(file, class, name, 0).map(|row| (row, "typed-variable"));
         }
@@ -1401,6 +1452,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy: "member-name", constructor: false });
                     }
                 }
+                if facts.tag == "SOL" {
+                    return self.attached(file, facts, None, name);
+                }
                 // `.active` in a switch over an enum has no receiver to hang on:
                 // the member name alone is the reference, and a unique member
                 // of that name in the file is what it names. A receiver that
@@ -1467,6 +1521,122 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let mut found = self.index.named(hash(name)).into_iter().filter(|row| row.kind == KIND_CLASS);
         let only = found.next().map(|row| row.file).filter(|only| self.index.families[*only as usize] == family("PL"))?;
         found.all(|row| row.file == only).then_some(only)
+    }
+
+    /// What `name` means outside of the contracts of a Solidity file: the file it
+    /// stands in and its name there. An import without names hands on all that
+    /// its file can name, also what that one has imported.
+    fn nameable(&mut self, file: u32, name: &str) -> Option<(u32, String)> {
+        let mut queue = VecDeque::from([(file, name.to_string())]);
+        let mut seen = HashSet::new();
+        while let Some((file, name)) = queue.pop_front() {
+            if self.index.class_in(file, hash(&name)) || self.index.top_level(file, hash(&name)).is_some() {
+                return Some((file, name));
+            }
+            if !seen.insert((file, hash(&name))) {
+                continue;
+            }
+            for import in self.source.imports_of(file).iter() {
+                let wanted = if import.kind == IMPORT_STAR {
+                    name.clone()
+                } else if import.alias == name {
+                    import.name.clone()
+                } else {
+                    match name.split_once('.') {
+                        Some((alias, rest)) if alias == import.alias && import.name.is_empty() => rest.to_string(),
+                        _ => continue,
+                    }
+                };
+                if let Some(target) = self.module_file(&import.module, file) {
+                    queue.push_back((target, wanted));
+                }
+            }
+        }
+        None
+    }
+
+    /// The function `name` that a contract has from its bases.
+    fn inherited(&mut self, file: u32, class: &str, name: &str) -> Option<Row> {
+        let lineage = self.lineage(file, class);
+        lineage.iter().skip(1).find_map(|(owner, base)| self.index.member(*owner, *base, hash(name)))
+    }
+
+    /// The direct bases of a contract, each with the file it stands in.
+    fn direct_bases(&mut self, file: u32, class: &str) -> Rc<Vec<(u32, String)>> {
+        let key = (file, hash(class));
+        if let Some(found) = self.bases.get(&key) {
+            return found.clone();
+        }
+        let bases = self.source.bases_of(file, class);
+        let found: Rc<Vec<(u32, String)>> = Rc::new(bases.iter().filter_map(|base| self.nameable(file, base)).collect());
+        self.bases.insert(key, found.clone());
+        found
+    }
+
+    /// A contract and all it inherits from, in the order in which Solidity asks
+    /// them: the last base first, and one that several share after all of them.
+    fn lineage(&mut self, file: u32, class: &str) -> Rc<Vec<(u32, u64)>> {
+        let key = (file, hash(class));
+        if let Some(found) = self.lineages.get(&key) {
+            return found.clone();
+        }
+        let mut contracts = vec![(file, class.to_string())];
+        let mut known = HashMap::from([(key, 0)]);
+        let mut bases: Vec<Vec<usize>> = Vec::new();
+        while let Some((at, name)) = contracts.get(bases.len()).cloned() {
+            let mut own = Vec::new();
+            for base in self.direct_bases(at, &name).iter() {
+                let next = contracts.len();
+                let index = *known.entry((base.0, hash(&base.1))).or_insert(next);
+                if index == next && next < MAX_LINEAGE {
+                    contracts.push(base.clone());
+                }
+                if index < contracts.len() {
+                    own.push(index);
+                }
+            }
+            bases.push(own);
+        }
+        let order = linear(0, &bases, &mut vec![None; bases.len()]);
+        let found: Rc<Vec<(u32, u64)>> = Rc::new(order.iter().map(|index| (contracts[*index].0, hash(&contracts[*index].1))).collect());
+        self.lineages.insert(key, found.clone());
+        found
+    }
+
+    /// The function `name` of what `using A for B` names in a Solidity file. Of
+    /// several only one for the type `class` of what stands before the dot is
+    /// meant.
+    fn attached(&mut self, file: u32, facts: &Facts, class: Option<&str>, name: &str) -> Outcome {
+        let mut found: Vec<(Row, bool)> = Vec::new();
+        // An array has these two of its own.
+        if matches!(name, "push" | "pop") && class.is_none() {
+            return Outcome::Unknown;
+        }
+        for (used, of) in facts.vars.iter().filter_map(|(var, of)| Some((var.strip_prefix("using ")?.split(' ').next()?, of))) {
+            let row = match self.nameable(file, used) {
+                Some((owner, used)) if used == name => self.index.top_level(owner, hash(name)),
+                Some((owner, library)) => self.index.member(owner, hash(&library), hash(name)),
+                None if used.rsplit('.').next() == Some(name) => match self.call(used, file, "", facts, Scope::default()) {
+                    Outcome::Bound(bound) => Some(bound.row),
+                    _ => None,
+                },
+                None => None,
+            };
+            let Some(row) = row else { continue };
+            let meant = class == Some(of.as_str());
+            match found.iter_mut().find(|(seen, _)| seen.file == row.file && seen.owner == row.owner) {
+                Some((_, known)) => *known |= meant,
+                None => found.push((row, meant)),
+            }
+        }
+        if found.len() > 1 {
+            found.retain(|(_, meant)| *meant);
+        }
+        match found[..] {
+            [(row, _)] => Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy: "using-for", constructor: false }),
+            [] => Outcome::Unknown,
+            _ => Outcome::Ambiguous,
+        }
     }
 
     /// What `path` calls in the package `class` of a Perl file. Before the last
@@ -1587,6 +1757,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             return Outcome::Unknown;
         }
+        if parts[0] == "super" && facts.tag == "SOL" {
+            let found = parts.get(1).filter(|_| parts.len() == 2).and_then(|name| self.overridden(file, class, name));
+            return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Extracted, "super", false));
+        }
         if parts[0] == "self" && facts.tag != "NIM" {
             if parts.len() == 2 && !class.is_empty() {
                 if let Some(row) = self.method(file, class, parts[1], 0) {
@@ -1634,8 +1808,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             // name is not a fact the record decides.
             // In Ruby the receiver of a bare name is `self`: a method reaches
             // the members of another type only when that type builds on its own.
-            // In Haskell the types of the values choose between the instances.
-            let found = if facts.tag == "HS" { None } else { self.same_file_member(file, parts[0]) };
+            // In Haskell the types of the values choose between the instances,
+            // and a contract of Solidity reaches no other one by a bare name.
+            let apart = facts.tag == "HS" || facts.tag == "SOL" && !class.is_empty();
+            let found = if apart { None } else { self.same_file_member(file, parts[0]) };
             let found = found.filter(|row| {
                 if facts.tag != "RB" || class.is_empty() {
                     return true;
@@ -1774,6 +1950,18 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if parts.len() == 1 && scope.globals {
             return self.global(file, parts[0]);
+        }
+        if facts.tag == "SOL" {
+            if let Some((owner, name)) = self.nameable(file, parts[0]).filter(|(owner, _)| *owner != file) {
+                let path: Vec<&str> = std::iter::once(name.as_str()).chain(parts[1..].iter().copied()).collect();
+                if let Some((row, constructor)) = self.in_file(owner, &path, 0, Some(file)) {
+                    return bound(row, tag, "star-import", constructor);
+                }
+            }
+        }
+        if parts.len() > 1 && facts.tag == "SOL" && parts[0] != "abi" {
+            let class = facts.vars.iter().find(|(var, _)| parts.len() == 2 && var == parts[0]).map(|(_, class)| class.as_str());
+            return self.attached(file, facts, class, parts[parts.len() - 1]);
         }
         Outcome::Unknown
     }
