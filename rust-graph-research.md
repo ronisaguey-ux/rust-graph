@@ -217,7 +217,7 @@ third-party page says MIT, and the API is taken as correct). Shapes only.
   content "means extractor fixes shipped in a new release keep serving stale
   pre-fix results". We take that idea: the cache key includes the engine version.
 - README: each edge is `EXTRACTED` or `INFERRED`; communities via Leiden; output
-  is `graph.json`, `graph.html` and a report. About 40 languages.
+  is `graph.json`, `graph.html` and a report. About 43 languages.
 
 Go implementations exist, seen as listings only, source **not read**:
 `techinpark/graphify-go` (MIT, 18 languages), `sjhorn/graphify` (Louvain),
