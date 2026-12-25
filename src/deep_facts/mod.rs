@@ -1375,7 +1375,6 @@ impl<'a> Walker<'a> {
         // verbatim identifier opens with `@name`, both of which would be
         // dropped as punctuation if not counted as values.
         let raw_string = (text[0] == b'`' && matches!(self.kinds.family, Family::Go))
-            || (self.facts.tag == "LUA" && self.kind(id) == "string")
             || (self.language.name == "csharp" && (text.starts_with(b"@\"") || (text[0] == b'@' && text.len() > 1 && (text[1].is_ascii_alphabetic() || text[1] == b'_'))));
         !(text[0].is_ascii_alphanumeric() || text[0] == b'_' || text[0] == b'"' || text[0] == b'\'' || raw_string || (self.language.name == "csharp" && text[0] >= 0x80))
     }
@@ -3217,98 +3216,6 @@ impl<'a> Walker<'a> {
                     self.form(call);
                 }
             }
-            "expression_statement" if self.facts.tag == "LUA" => {
-                let children = self.children(id);
-                if let Some(atail) = children.iter().copied().find(|&c| self.kind(c) == "assignment_tail") {
-                    let line = self.line(id);
-                    let targets: Vec<String> = children
-                        .iter()
-                        .copied()
-                        .take_while(|&c| c != atail)
-                        .filter(|&c| !self.is_layout(c) && self.kind(c) != ",")
-                        .map(|n| {
-                            let p = self.path_of(n);
-                            if p.is_empty() { self.text_string(n) } else { p }
-                        })
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !targets.is_empty() {
-                        let tname = targets[0].clone();
-                        let raw_tail = self.text_string(atail);
-                        if let Some((_, rhs)) = raw_tail.split_once('=') {
-                            let rhs_t = rhs.trim();
-                            if rhs_t.starts_with("require") {
-                                let bytes = rhs_t.as_bytes();
-                                let mut i = 0;
-                                while i < bytes.len() {
-                                    if bytes[i] == b'"' || bytes[i] == b'\'' {
-                                        let q = bytes[i];
-                                        i += 1;
-                                        let mut val = String::new();
-                                        while i < bytes.len() && bytes[i] != q {
-                                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                                                i += 1;
-                                            }
-                                            val.push(bytes[i] as char);
-                                            i += 1;
-                                        }
-                                        let alias = tname.rsplit(|c| c == '.' || c == ':').next().unwrap_or("").to_string();
-                                        if !val.is_empty() && !alias.is_empty() {
-                                            self.facts.imports.push(Import {
-                                                line,
-                                                module: val,
-                                                alias,
-                                                kind: IMPORT_MODULE,
-                                                ..Import::default()
-                                            });
-                                        }
-                                        break;
-                                    }
-                                    i += 1;
-                                }
-                            }
-                        }
-                        let mut vals: Vec<String> = Vec::new();
-                        if let Some(el) = self.children(atail).into_iter().find(|&c| self.kind(c) == "expression_list") {
-                            for ec in self.children(el) {
-                                let eck = self.kind(ec);
-                                if matches!(eck, "nil" | "true" | "false") {
-                                    vals.push(format!("[\"n\",\"{eck}\"]"));
-                                    continue;
-                                }
-                                if self.is_layout(ec) || eck == "," {
-                                    continue;
-                                }
-                                if eck == "function_expression" {
-                                    let lhs_is_index = children
-                                        .iter()
-                                        .copied()
-                                        .find(|&c| !self.is_layout(c) && c != atail)
-                                        .is_some_and(|n| self.kind(n) == "index");
-                                    if !lhs_is_index {
-                                        let sym = tname.rsplit(|c| c == '.' || c == ':').next().unwrap_or(&tname).to_string();
-                                        if !sym.is_empty() {
-                                            self.bound.push((ec, sym));
-                                        }
-                                    }
-                                }
-                                let f = self.form(ec);
-                                vals.push(if f.is_empty() { "0".to_string() } else { f });
-                            }
-                        }
-                        let val = if vals.is_empty() {
-                            "0".to_string()
-                        } else if vals.len() == 1 {
-                            vals.remove(0)
-                        } else {
-                            format!("[\"t\",[{}]]", vals.join(","))
-                        };
-                        self.lexer_event(b'a', line, &targets, &val, false);
-                    }
-                } else {
-                    self.expression_statement(id);
-                }
-            }
             "expression_statement" => self.expression_statement(id),
             "var_declaration" if self.facts.tag == "ZIG" => {
                 let children = self.children(id);
@@ -5128,169 +5035,7 @@ impl<'a> Walker<'a> {
                 let line = self.line(id);
                 self.push_call("param".to_string(), line);
             }
-            "local_declaration" if self.facts.tag == "LUA" => {
-                self.lua_local_declaration(id);
-            }
-            "if_statement" | "elseif_clause" | "while_statement" if self.facts.tag == "LUA" => {
-                let line = self.line(id);
-                let mut parts: Vec<String> = Vec::new();
-                let mut cond_nodes: Vec<u32> = Vec::new();
-                for ch in self.children(id) {
-                    let ck = self.kind(ch);
-                    if matches!(ck, "then" | "do" | "block" | "elseif_clause" | "else_clause" | "end") {
-                        break;
-                    }
-                    if matches!(ck, "if" | "elseif" | "while") {
-                        continue;
-                    }
-                    if matches!(ck, "nil" | "true" | "false") {
-                        parts.push(format!("[\"n\",\"{ck}\"]"));
-                        continue;
-                    }
-                    if self.is_layout(ch) {
-                        continue;
-                    }
-                    cond_nodes.push(ch);
-                    let f = self.form(ch);
-                    if !f.is_empty() && f != "0" {
-                        parts.push(f);
-                    }
-                }
-                let full_val = if parts.len() == 1 {
-                    Some(parts[0].clone())
-                } else if parts.len() > 1 {
-                    Some(format!("[\"m\",[{}]]", parts.join(",")))
-                } else {
-                    None
-                };
-                if let Some(ref fv) = full_val {
-                    self.lexer_event(b'x', line, &[], fv, false);
-                    let mut extra_lines: Vec<u32> = Vec::new();
-                    for &cn in &cond_nodes {
-                        self.lua_collect_expr_lines(cn, line, &mut extra_lines);
-                    }
-                    extra_lines.sort_unstable();
-                    extra_lines.dedup();
-                    for ln in extra_lines {
-                        self.lexer_event(b'x', ln, &[], fv, false);
-                    }
-                }
-            }
-            "repeat_statement" if self.facts.tag == "LUA" => {
-                let mut saw_until = false;
-                for ch in self.children(id) {
-                    let ck = self.kind(ch);
-                    if ck == "until" {
-                        saw_until = true;
-                        continue;
-                    }
-                    if saw_until && !self.is_layout(ch) {
-                        let f = if matches!(ck, "nil" | "true" | "false") {
-                            format!("[\"n\",\"{ck}\"]")
-                        } else {
-                            self.form(ch)
-                        };
-                        if !f.is_empty() && f != "0" {
-                            self.lexer_event(b'x', self.line(ch), &[], &f, false);
-                        }
-                        break;
-                    }
-                }
-            }
-            "for_numeric" if self.facts.tag == "LUA" => {
-                let line = self.line(id);
-                let mut parts: Vec<String> = Vec::new();
-                for c in self.children(id) {
-                    let ck = self.kind(c);
-                    if matches!(ck, "for" | "do" | "end" | "block" | "=" | ",") || self.is_layout(c) {
-                        continue;
-                    }
-                    let f = self.form(c);
-                    parts.push(if f.is_empty() { "0".to_string() } else { f });
-                }
-                if !parts.is_empty() {
-                    let val = if parts.len() == 1 {
-                        parts.remove(0)
-                    } else {
-                        format!("[\"t\",[{}]]", parts.join(","))
-                    };
-                    self.lexer_event(b'x', line, &[], &val, false);
-                }
-            }
-            "for_generic" if self.facts.tag == "LUA" => {
-                let line = self.line(id);
-                let mut parts: Vec<String> = Vec::new();
-                for c in self.children(id) {
-                    let ck = self.kind(c);
-                    if ck == "namelist" {
-                        for nc in self.children(c) {
-                            if let Some(n) = self.leaf_name(nc) {
-                                parts.push(format!("[\"n\",\"{n}\"]"));
-                            }
-                        }
-                    } else if ck == "expression_list" {
-                        for ec in self.children(c) {
-                            let eck = self.kind(ec);
-                            if self.is_layout(ec) || eck == "," {
-                                continue;
-                            }
-                            let f = self.form(ec);
-                            parts.push(if f.is_empty() { "0".to_string() } else { f });
-                        }
-                    }
-                }
-                if !parts.is_empty() {
-                    let val = if parts.len() == 1 {
-                        parts.remove(0)
-                    } else {
-                        format!("[\"t\",[{}]]", parts.join(","))
-                    };
-                    self.lexer_event(b'x', line, &[], &val, false);
-                }
-            }
-            "call" if self.facts.tag == "LUA" => {
-                let ch = self.children(id);
-                if ch.first().map(|&c| self.text(c)) == Some(b"require") {
-                    let line = self.line(id);
-                    if let Some(ca) = self.child_of_kind(id, "call_arguments") {
-                        let raw = self.text_string(ca);
-                        let bytes = raw.as_bytes();
-                        let mut i = 0;
-                        while i < bytes.len() {
-                            if bytes[i] == b'"' || bytes[i] == b'\'' {
-                                let q = bytes[i];
-                                i += 1;
-                                let mut val = String::new();
-                                while i < bytes.len() && bytes[i] != q {
-                                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                                        i += 1;
-                                    }
-                                    val.push(bytes[i] as char);
-                                    i += 1;
-                                }
-                                if !val.is_empty() {
-                                    let alias = val.rsplit('/').next().unwrap_or("").to_string();
-                                    if !self.facts.imports.iter().any(|imp| imp.line == line && imp.module == val && imp.kind == IMPORT_STAR) {
-                                        self.facts.imports.push(Import {
-                                            line,
-                                            module: val,
-                                            alias,
-                                            kind: IMPORT_STAR,
-                                            ..Import::default()
-                                        });
-                                    }
-                                }
-                                break;
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                if !self.call_texts.contains_key(&id) {
-                    let _ = self.form(id);
-                }
-            }
-            _ if matches!(self.facts.tag.as_str(), "R" | "DART" | "PHP" | "LUA" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "DART" | "PHP" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {
@@ -5446,42 +5191,6 @@ impl<'a> Walker<'a> {
                     }
                     if !parts.is_empty() {
                         self.event(&format!("[\"x\",{line},[\"m\",[{}]]]", parts.join(",")));
-                    }
-                }
-            }
-            "return_statement" if self.facts.tag == "LUA" => {
-                let line = self.line(id);
-                let mut vals: Vec<String> = Vec::new();
-                let mut expr_nodes: Vec<u32> = Vec::new();
-                if let Some(el) = self.children(id).into_iter().find(|&c| self.kind(c) == "expression_list") {
-                    for ec in self.children(el) {
-                        let eck = self.kind(ec);
-                        if matches!(eck, "nil" | "true" | "false") {
-                            vals.push(format!("[\"n\",\"{eck}\"]"));
-                        } else if matches!(eck, "string" | "number" | "...") {
-                            vals.push("0".to_string());
-                        } else if !self.is_layout(ec) && eck != "," {
-                            expr_nodes.push(ec);
-                            let f = self.form(ec);
-                            vals.push(if f.is_empty() { "0".to_string() } else { f });
-                        }
-                    }
-                }
-                if !vals.is_empty() {
-                    let val = if vals.len() == 1 {
-                        vals.remove(0)
-                    } else {
-                        format!("[\"t\",[{}]]", vals.join(","))
-                    };
-                    self.lexer_event(b'r', line, &[], &val, false);
-                    let mut extra_lines: Vec<u32> = Vec::new();
-                    for &en in &expr_nodes {
-                        self.lua_collect_expr_lines(en, line, &mut extra_lines);
-                    }
-                    extra_lines.sort_unstable();
-                    extra_lines.dedup();
-                    for ln in extra_lines {
-                        self.lexer_event(b'x', ln, &[], &val, false);
                     }
                 }
             }
@@ -6824,11 +6533,6 @@ impl<'a> Walker<'a> {
             // symbol under that alone.
             if self.facts.tag == "KT" && self.kind(node) == "function_head" {
                 if let Some((_, name)) = text.rsplit_once('.') {
-                    return Some(name.to_string());
-                }
-            }
-            if self.facts.tag == "LUA" && self.kind(node) == "function_name" {
-                if let Some((_, name)) = text.rsplit_once(|c| c == '.' || c == ':') {
                     return Some(name.to_string());
                 }
             }
