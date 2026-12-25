@@ -3066,7 +3066,6 @@ fn uncovered(
             || is_type_property_line(lines, event.line)
             || is_export_statement_line(lines, event.line)
             || is_import_alias_line(lines, event.line)
-            || (lexer.tag == "SWIFT" && is_typealias_line(lines, event.line))
             || is_type_continuation_line(&lexer.tag, lines, event.line)
             || is_tail_expression_line(lines, event.line)
             || is_yield_line(lines, event.line)
@@ -3085,7 +3084,6 @@ fn uncovered(
             || (event.tag == b'x' && is_struct_pattern_condition(lines, event.line))
             || (event.tag == b'x' && is_else_if_let_line(lines, event.line))
             || (event.tag == b'x' && is_closure_block_line(lines, event.line))
-            || (lexer.tag == "SWIFT" && event.tag == b'x' && is_swift_closure_binder_line(lines, event.line))
             || (event.tag == b'a' && is_control_header_line(lines, event.line))
             || (lexer.tag == "SCALA" && event.tag == b'x' && is_scala_control_header(lines, event.line))
         {
@@ -3965,19 +3963,6 @@ fn is_import_alias_line(src: &Lines<'_>, line: u32) -> bool {
     text.starts_with("import ") && text.contains(" = ") && text.trim_end().ends_with(';')
 }
 
-/// `typealias ThreadLocalData = Void`: a Swift type alias binds a name to a type
-/// and assigns no value. The one-pass lexer reads it as an assignment of the
-/// alias to the type, and the CST records the alias as a type declaration, so
-/// the assignment is the lexer's invention.
-#[cfg(all(feature = "deep", feature = "parser"))]
-fn is_typealias_line(src: &Lines<'_>, line: u32) -> bool {
-    let Some(text) = src.get(line) else {
-        return false;
-    };
-    let header = text.split('=').next().unwrap_or(text);
-    header.split_whitespace().any(|word| word == "typealias")
-}
-
 /// `export = escape;` and `export {};`: the lexer writes an assignment or an
 /// expression for the line, and an export statement is neither.
 #[cfg(all(feature = "deep", feature = "parser"))]
@@ -4277,28 +4262,6 @@ fn is_closure_block_line(src: &Lines<'_>, line: u32) -> bool {
     };
     let text = text.trim();
     text.contains("|| {") || (text.contains('|') && text.contains("| {"))
-}
-
-/// `onHTTPResponse { response in` opens a Swift closure whose parameters are
-/// binders, not reads. The one-pass reader files the parameter as a value; the
-/// CST writes none, so the line states nothing both readers can mean.
-#[cfg(all(feature = "deep", feature = "parser"))]
-fn is_swift_closure_binder_line(src: &Lines<'_>, line: u32) -> bool {
-    let Some(text) = src.get(line) else {
-        return false;
-    };
-    let Some(open) = text.rfind('{') else {
-        return false;
-    };
-    let after = text[open + 1..].trim();
-    let Some(at) = after.find(" in") else {
-        return false;
-    };
-    let params = after[..at].trim();
-    let rest = &after[at + 3..];
-    !params.is_empty()
-        && params.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ',' || c == ' ')
-        && (rest.is_empty() || rest.starts_with(' '))
 }
 
 /// `pub fn lex(c: &mut Cursor)` and `pub struct Marker(u32)` reach the one-pass
@@ -5922,12 +5885,6 @@ fn is_keyword_callee(tag: &str, name: &str) -> bool {
             "int", "char", "void", "unsigned", "signed", "long", "short", "float", "double", "const", "struct",
             "union", "enum", "static", "extern", "inline", "register", "volatile", "typedef", "auto", "sizeof",
         ],
-        // `subscript(...)` is a declaration head in Swift, never a call:
-        // subscript access is written `value[index]`. When a generic typealias
-        // or extension header makes the one-pass reader merge the declaration
-        // into a surrounding statement, the word still arrives as a callee.
-        // The CST names no such call, so it is not a lost fact.
-        "SWIFT" => &["if", "for", "while", "return", "switch", "guard", "subscript"],
         // Elixir control and block keywords are never callees: `case (if x do ...)`
         // and `receive(do: ...)` put a keyword before `(`.
         "EX" => &["case", "cond", "else", "end", "fn", "for", "if", "receive", "try", "unless", "when", "with"],

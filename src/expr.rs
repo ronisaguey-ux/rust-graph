@@ -63,7 +63,7 @@ pub(crate) const ML_NOISE: [&str; 54] = [
     "struct", "then", "to", "try", "type", "val", "virtual", "when", "while", "with", "mod", "land", "lor",
     "lxor", "lsl", "lsr", "asr",
 ];
-const NAMED_ARGS_WITH_COLON: [&str; 3] = ["SWIFT", "DART", "EX"];
+const NAMED_ARGS_WITH_COLON: [&str; 2] = ["DART", "EX"];
 /// Kotlin's own keywords, which name no value. [`NOISE`] mixes in words of
 /// other languages that are ordinary names here: skipping them lost the callee
 /// of `yield(x)`, `async { … }` and `text.let { … }`. A keyword with a
@@ -985,24 +985,6 @@ impl Emit<'_> {
                         push_string(out, &word);
                         out.push(']');
                     } else {
-                        // Swift `@Sendable (…) -> Void` and `@escaping (…) -> Void`: the word behind the
-                        // `@` is an attribute on a closure type, never a call. Read as a call it invented
-                        // `call Sendable` / `call escaping` on every closure-typed parameter and alias.
-                        if self.lang.tag == "SWIFT" {
-                            let start = self.toks[self.pos].start as usize;
-                            let after_at = start > 0 && self.src[start - 1] == b'@';
-                            if after_at {
-                                self.pos += 1;
-                                if self.op_byte(0) == b'(' {
-                                    let mut skipped = String::new();
-                                    self.list(&mut skipped, close, false);
-                                }
-                                if count > 0 {
-                                    out.truncate(at);
-                                }
-                                break;
-                            }
-                        }
                         // `x as T` and `x satisfies T`: everything after the keyword
                         // is a type, erased at runtime, so the value ends there.
                         // Left as a name it became a merge item beside the value and
@@ -1240,16 +1222,6 @@ impl Emit<'_> {
                                 out.push('0');
                             }
                         }
-                        // `= [:]` is Swift's empty dictionary literal: the `:`
-                        // is a key separator with nothing on either side, so
-                        // the literal carries no element. Read as a list, the
-                        // bare separator consumed a token and wrote the
-                        // constant every empty element writes, so the value
-                        // became a one-element tuple the CST never has
-                        // (PDBCache.swift:34).
-                        b'[' if self.lang.tag == "SWIFT" && self.is_op(1, b":") && self.is_op(2, b"]") => {
-                            self.pos += 3;
-                        }
                         // `[obj insertObject:x atIndex:1]`: an Objective-C
                         // message send is a call — the receiver is the
                         // expression in front of the selector and the name is
@@ -1275,13 +1247,6 @@ impl Emit<'_> {
                                 out.push_str(&key);
                             }
                         }
-                        // Swift has no object literal: a `{ … }` in a value
-                        // position is a closure, and its body is statements of
-                        // its own, never the expressions of one value. Read as a
-                        // merge, every call in the body became a call the
-                        // enclosing call carries as an argument, which the CST
-                        // never writes (PDBCache.swift:65).
-                        b'{' if self.lang.tag == "SWIFT" => self.skip_block(),
                         // `struct{ x ([32]int32) }`: a field's type may stand in
                         // parentheses, and a field calls nothing. Neither does
                         // a method of an `interface{ m(string) }`.
@@ -2026,20 +1991,6 @@ impl Emit<'_> {
 
     fn display(&mut self, out: &mut String, close: u8, form: &str) {
         let line = self.toks[self.pos].line;
-        // `[k: v]` is a Swift dictionary literal, which is a list of pairs and
-        // not a list of values: read flat, the colon writes no item of its own,
-        // so `= [:]` became one constant (`t:[0]`) against the CST's empty
-        // value and `= ["x": 1]` a bare constant against `t:[m:[0,0]]`. Every
-        // typed dictionary default in the swift corpus lost its initialiser
-        // that way (ElfImageCache, PDBCache, PeImageCache, MinimalCollections,
-        // TypeIndexed, DetailViewController, EmptyCollectionSingleton).
-        if form == "t" && self.lang.tag == "SWIFT" && self.bracket_is_dictionary() {
-            let mut items = String::new();
-            let count = self.dictionary(&mut items);
-            let value = if count == 0 { String::new() } else { format!("[\"{form}\",[{items}]]") };
-            self.chain(out, value, String::new(), line);
-            return;
-        }
         let value = self.display_value(close, form);
         self.chain(out, value, String::new(), line);
     }
@@ -2057,144 +2008,6 @@ impl Emit<'_> {
         } else {
             format!("[\"{form}\",[{items}]]")
         }
-    }
-
-    /// Whether the `[` at the cursor opens a Swift dictionary literal: a `:`
-    /// between the brackets that is not inside a nested group and does not
-    /// belong to a conditional. `[Int]` and `[1, 2]` are arrays, `[:]` and
-    /// `["k": v]` are dictionaries, and `[c ? a : b]` is an array of one
-    /// conditional.
-    fn bracket_is_dictionary(&self) -> bool {
-        let mut depth = 0usize;
-        let mut conditional = false;
-        let mut at = self.pos;
-        while let Some(token) = self.toks.get(at) {
-            if token.kind == Kind::Op {
-                match self.op_byte_at(at) {
-                    b'[' | b'(' | b'{' => depth += 1,
-                    b']' | b')' | b'}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return false;
-                        }
-                    }
-                    b'?' if depth == 1 => conditional = true,
-                    b':' if depth == 1 => {
-                        if !conditional {
-                            return true;
-                        }
-                        conditional = false;
-                    }
-                    _ => {}
-                }
-            }
-            at += 1;
-        }
-        false
-    }
-
-    /// The pairs of a Swift dictionary literal, from the `[` at the cursor to
-    /// its `]`: `["k": v]` is `t:[m:[k,v]]`, `[:]` holds nothing at all (the
-    /// empty value, as `[]` is), and a segment with no colon is one plain item.
-    fn dictionary(&mut self, out: &mut String) -> usize {
-        let all = self.toks;
-        let start = self.pos;
-        let mut end = start + 1;
-        let mut depth = 0usize;
-        while let Some(token) = all.get(end) {
-            if token.kind == Kind::Op {
-                match self.op_byte_at(end) {
-                    b'[' | b'(' | b'{' => depth += 1,
-                    b']' | b')' | b'}' => {
-                        if depth == 0 {
-                            break;
-                        }
-                        depth -= 1;
-                    }
-                    _ => {}
-                }
-            }
-            end += 1;
-        }
-        let mut count = 0usize;
-        let mut from = start + 1;
-        let mut colon = None;
-        let mut at = from;
-        let mut depth = 0usize;
-        while at < end {
-            if all[at].kind == Kind::Op {
-                match self.op_byte_at(at) {
-                    b'[' | b'(' | b'{' => depth += 1,
-                    b']' | b')' | b'}' => depth = depth.saturating_sub(1),
-                    b',' if depth == 0 => {
-                        if self.pair(out, from, at, colon, &mut count) {
-                            colon = None;
-                        }
-                        from = at + 1;
-                    }
-                    b':' if depth == 0 => colon = Some(at),
-                    _ => {}
-                }
-            }
-            at += 1;
-        }
-        self.pair(out, from, end, colon, &mut count);
-        self.pos = (end + 1).min(all.len());
-        count
-    }
-
-    /// One segment of a dictionary literal: `key: value` becomes one pair, a
-    /// segment with no colon is the item itself, and a segment with no tokens
-    /// is not an item. Returns whether the segment was written.
-    fn pair(&mut self, out: &mut String, from: usize, to: usize, colon: Option<usize>, count: &mut usize) -> bool {
-        if from >= to {
-            return false;
-        }
-        let key = match colon {
-            // `[:]`: a bare separator with nothing on either side is the empty
-            // dictionary, which holds no pair at all — the empty value, as `[]`.
-            Some(at) if from >= at && at + 1 >= to => return false,
-            Some(at) => self.range_value(from, at),
-            None => self.range_value(from, to),
-        };
-        let text = match colon {
-            Some(at) => {
-                let value = self.range_value(at + 1, to);
-                let mut text = String::from("[\"m\",[");
-                text.push_str(if key.is_empty() { "0" } else { &key });
-                text.push(',');
-                text.push_str(if value.is_empty() { "0" } else { &value });
-                text.push_str("]]");
-                text
-            }
-            None => key,
-        };
-        if text.is_empty() {
-            return false;
-        }
-        if *count > 0 {
-            out.push(',');
-        }
-        out.push_str(&text);
-        *count += 1;
-        true
-    }
-
-    /// The value of one token range, read as a list item reads it: the pairs of
-    /// a dictionary literal are their keys and values as the reader would spell
-    /// them anywhere else.
-    fn range_value(&mut self, from: usize, to: usize) -> String {
-        let all = self.toks;
-        let src = self.src;
-        let lang = self.lang;
-        let receiver = self.receiver;
-        if from >= to {
-            return String::new();
-        }
-        let mut nested = Emit { src, lang, toks: &all[from..to], pos: 0, calls: self.calls, receiver, bodyless: false, fields: false, depth: self.depth + 1 };
-        let mut value = String::new();
-        nested.mix(&mut value, 0);
-        value
     }
 
     fn string_value(&mut self) -> (u32, String) {
@@ -2655,11 +2468,9 @@ impl Emit<'_> {
                 return;
             }
         }
-        // Swift's `defer { … }` is a statement keyword, never a name: the CST
-        // writes the block's calls and nothing for the word itself.
         let go_word = match word.as_str() {
             "go" => !matches!(self.lang.tag, "GO" | "SH"),
-            "defer" => !matches!(self.lang.tag, "GO" | "SWIFT"),
+            "defer" => self.lang.tag != "GO",
             // `pub.X.Bytes()`: `pub` is Rust's visibility keyword and an ordinary
             // name in Go. Skipped, the first segment of the receiver vanished
             // (`c(n:X;[])` where the CST writes `pub.X`) (jwk.go: 2 rows).
@@ -2727,8 +2538,6 @@ impl Emit<'_> {
         } else if self.lang.tag == "ML" {
             ML_NOISE.contains(&word.as_str())
         } else {
-            // Swift's `try` marks a throwing call and names no value: the CST
-            // writes `try build()` as the call alone, so the word is noise here.
             // C#'s `checked` / `unchecked` are operator keywords that wrap an
             // expression in parentheses without being a call; `default(T)` is
             // a default-value expression rather than a call to `default`.
@@ -2748,7 +2557,6 @@ impl Emit<'_> {
                 // SQL trigger conditions reference the transition row via
                 // `NEW.col`: `new` is a record receiver here, not a constructor.
                 && !(self.lang.tag == "SQL" && word == "new" && self.op_byte(1) == b'.'))
-                || (self.lang.tag == "SWIFT" && word == "try")
                 // `s -> { synchronized (lock) { … } }`: a block read as part of
                 // a value brings its statements' keywords along. They are
                 // reserved, so none is ever a name or a callee.
@@ -2784,45 +2592,6 @@ impl Emit<'_> {
         };
         if noise && !go_word {
             self.pos += 1;
-            return;
-        }
-        // Swift's `guard` is a keyword that opens a condition, never a name: the
-        // CST writes the condition's values and nothing for the word itself, so
-        // `guard a <= b else` must not file `n:guard` with them.
-        if self.lang.tag == "SWIFT" && word == "guard" {
-            self.pos += 1;
-            return;
-        }
-        // Swift's `any`/`some` qualify the type that follows (`(any P).self`):
-        // the modifier names no value, and the CST writes only the type name, so
-        // reading both words made the value two names the source never had.
-        // Only an identifier on the same line is a type being qualified —
-        // `any.map { … }` and `let any = 1` keep the word as a name.
-        if self.lang.tag == "SWIFT"
-            && matches!(word.as_str(), "any" | "some")
-            && self.tok(1).is_some_and(|token| token.kind == Kind::Ident && token.line == self.toks[self.pos].line)
-        {
-            self.pos += 1;
-            return;
-        }
-        // Swift's `throws` / `throws(Err)` is an effect specifier, never a
-        // value or a call: `{ () throws(Err) in ... }` and `do throws(Err) {`
-        // annotate the closure or block's error type, not a callee named
-        // `throws`.
-        if self.lang.tag == "SWIFT" && word == "throws" {
-            self.pos += 1;
-            if self.op_byte(0) == b'(' {
-                if let Some(after) = self.skip_balanced(self.pos, b"(", b")") {
-                    self.pos = after;
-                }
-            }
-            return;
-        }
-        // `private nonisolated(unsafe) var value`: `nonisolated` is a Swift
-        // declaration modifier and `(unsafe)` its argument, so neither is a
-        // call. The CST still writes a call here, a separate grammar gap.
-        if self.lang.tag == "SWIFT" && word == "nonisolated" && self.op_byte(1) == b'(' && self.word(2).is_some() && self.op_byte(3) == b')' {
-            self.pos += 4;
             return;
         }
         // A C declaration's specifiers are not values. `static int h(int x);`
@@ -2988,13 +2757,6 @@ impl Emit<'_> {
             out.push_str("[\"n\",\"_\"]");
             return;
         }
-        // Swift's `true`, `false` and `nil` are literals, not names: the CST
-        // writes each as the constant 0, so the one-pass reader must not file
-        // `n:true` for `isFixedLengthCollection: true`, or `n:nil` for `(nil)`.
-        if self.lang.tag == "SWIFT" && matches!(word.as_str(), "true" | "false" | "nil") && self.op_byte(0) != b'.' {
-            out.push('0');
-            return;
-        }
         // `++i` and `i++`: an increment is not a read of the variable, and the
         // CST writes the whole update expression as a constant. Reading the
         // name here made the file lose a value the source never produced.
@@ -3007,30 +2769,6 @@ impl Emit<'_> {
             out.push('0');
             return;
         }
-        // Swift's `@convention(c)` and `@convention(block)` are type attributes:
-        // the parentheses name the convention, not a call. The CST writes none
-        // (`_type_attribute: "@" _name`), so the one-pass reader must not file
-        // a `convention` call for every such typealias.
-        if self.lang.tag == "SWIFT"
-            && word == "convention"
-            && self.op_byte(0) == b'('
-            && self.pos >= 2
-            && self.raw_is(&self.toks[self.pos - 2], b"@")
-        {
-            if let Some(after) = self.skip_balanced(self.pos, b"(", b")") {
-                // The function type's parameter list follows the attribute:
-                // `(UnsafeMutablePointer<T>) -> Int`. It is a type, not the
-                // arguments of a call on the attribute's value.
-                self.pos = after;
-                if self.op_byte(0) == b'(' {
-                    if let Some(params) = self.skip_balanced(self.pos, b"(", b")") {
-                        self.pos = params;
-                    }
-                }
-                out.push('0');
-                return;
-            }
-        }
         // Rust has no `this` keyword. The CST keeps the word in a path
         // (`this::this_type(cont)`) and in a parameter (`(*this).base`), but
         // writes a field access on it as the receiver (`let this =
@@ -3039,16 +2777,6 @@ impl Emit<'_> {
         let this_is_receiver = word == "this" && !verbatim && (self.lang.tag != "RS" || self.is_op(0, b"."));
         let head = if this_is_receiver || word == "self" || (!self.receiver.is_empty() && word == self.receiver) {
             "self".to_string()
-        } else if self.lang.tag == "SWIFT"
-            && self.op_byte(0) != b'('
-            && self.pos >= 2
-            && self.raw_is(&self.toks[self.pos - 2], b"#")
-            && self.toks[self.pos - 2].end == self.toks[self.pos - 1].start
-        {
-            // Swift's `#function`, `#file`, `#line`, `#column`, `#dsohandle` are
-            // `#`-prefixed special literals: the CST names them with their `#`,
-            // while the lexer split `#` off as an operator and read `function`.
-            format!("#{word}")
         } else {
             word
         };
@@ -3773,7 +3501,6 @@ impl Emit<'_> {
         let start = self.pos;
         let mut constructed = None;
         let mut type_arg_line = None;
-        let mut generic_callee = false;
         let mut type_names = Vec::new();
         loop {
             // `-> @Suppress("UNCHECKED_CAST") (ReverseOrderComparator as
@@ -3858,25 +3585,23 @@ impl Emit<'_> {
                 self.pos += 1;
                 continue;
             }
-            // `remainingPath!.count` (Swift) and `row.N_N_Bool!.Value` / `_list![i]` (C#):
-            // the postfix force-unwrap / null-forgiving `!` is the same kind of
-            // marker before `.`, `[`, or `(`, and ending the value at `!` split
+            // `row.N_N_Bool!.Value` / `_list![i]` (C#): the null-forgiving `!` is
+            // the same kind of marker before `.`, `[`, or `(`, and ending the value at `!` split
             // the chain into two merged items (`m:[n:_list,t:[n:index]]`).
-            if matches!(self.lang.tag, "SWIFT" | "CS")
+            if self.lang.tag == "CS"
                 && self.is_op(0, b"!")
                 && matches!(self.op_byte(1), b'.' | b'[' | b'(')
                 // C#'s `where !(x)` negates what follows the word.
-                && (self.lang.tag == "SWIFT" || self.toks[self.pos - 1].end == self.toks[self.pos].start)
+                && self.toks[self.pos - 1].end == self.toks[self.pos].start
             {
                 self.pos += 1;
                 continue;
             }
             // `z.string().brand<"username">()`: TypeScript/Kotlin type arguments before
             // `(` are types, not `< ... >` comparisons or runtime constants.
-            if matches!(self.lang.tag, "TS" | "TSX" | "KT" | "SWIFT") && self.is_op(0, b"<") {
+            if matches!(self.lang.tag, "TS" | "TSX" | "KT") && self.is_op(0, b"<") {
                 if let Some(after) = self.skip_ts_type_args(self.pos) {
                     type_arg_line = Some(self.toks[self.pos].line);
-                    generic_callee = self.lang.tag == "SWIFT";
                     self.pos = after;
                     continue;
                 }
@@ -4101,11 +3826,6 @@ impl Emit<'_> {
                 // that happens to be named `call`.
                 let applied = path.is_empty();
                 let (receiver, mut target) = self.split_receiver(&value, &path);
-                // `Foo<Int8>(x)`: the CST writes the type as the callee and an anonymous call,
-                // so a bare name that carried type arguments names no call.
-                if generic_callee && value.is_empty() && !path.is_empty() && !path.contains('.') {
-                    target.clear();
-                }
                 if target.starts_with('.') {
                     if let Some(class) = constructed.take().filter(|_| !applied) {
                         target = format!("{class}(){target}");
