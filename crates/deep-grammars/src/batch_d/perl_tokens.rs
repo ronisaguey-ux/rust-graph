@@ -293,4 +293,268 @@ impl<'a> Cutter<'a> {
             },
         }
     }
+
+    /// Blanks, and after the end of a line the texts that wait for it.
+    fn blank(&mut self) {
+        let end = run(self.src, self.at, |byte| byte.is_ascii_whitespace() || byte == 0);
+        let line = self.src[self.at..end].iter().position(|byte| *byte == b'\n');
+        let Some(line) = line.filter(|_| !self.waiting.is_empty()) else { return self.push(Class::Blank, end) };
+        self.push(Class::Blank, self.at + line + 1);
+        for here in std::mem::take(&mut self.waiting) {
+            // The line end after the last word belongs to the next text.
+            let from = if self.found.last().is_some_and(|token| token.class == Class::Body) { self.at + 1 } else { self.at };
+            match here.body(self.src, from).filter(|end| *end > self.at) {
+                Some(end) => self.push(Class::Body, end),
+                None => return,
+            }
+        }
+    }
+
+    /// `=head1` up to the line of its `=cut`.
+    fn manual(&mut self) {
+        let mut end = self.at;
+        while end < self.src.len() {
+            let line = run(self.src, end, |byte| byte != b'\n');
+            let last = self.src[end..line].starts_with(b"=cut") && !is_word(at(self.src, end + 4));
+            end = line + usize::from(!last);
+            if last {
+                break;
+            }
+        }
+        self.push(Class::Comment, end);
+    }
+
+    fn quote(&mut self) {
+        match Quote::at(self.src, self.at) {
+            Some(quote) => self.put(Class::Text, quote.end, Want::Operator),
+            None if self.byte(0) == b'/' => self.put(Class::Infix(Level::Times), self.at + 1, Want::Value),
+            None => self.put(Class::Broken, run(self.src, self.at, |byte| byte != b'\n'), Want::Operator),
+        }
+    }
+
+    /// `<<A`, `<$a>`, `<A>`, `<*.c>`
+    fn angle(&mut self) {
+        if let Some(here) = Here::at(self.src, self.at) {
+            let line = run(self.src, here.end, |byte| byte != b'\n');
+            if here.body(self.src, line + 1).is_some() {
+                self.waiting.push(here);
+                return self.put(Class::Text, here.end, Want::Operator);
+            }
+        }
+        if self.rest().starts_with(b"<<>>") {
+            return self.put(Class::Text, self.at + 4, Want::Operator);
+        }
+        let end = run(self.src, self.at + 1, |byte| !matches!(byte, b'>' | b'\n' | b';'));
+        if at(self.src, end) == b'>' && !matches!(self.byte(1), b' ' | b'=' | b'<') {
+            return self.put(Class::Text, end + 1, Want::Operator);
+        }
+        let length = operator(self.rest()).map_or(1, |(length, _)| length);
+        self.put(Class::Infix(Level::Compare), self.at + length, Want::Value);
+    }
+
+    fn variable(&mut self) {
+        let sign = self.byte(0);
+        // `sub f ($, $ = 1)`
+        if self.top().declares && matches!(self.byte(1), b',' | b')' | b'=' | b' ') {
+            return self.put(Class::Constant, self.at + 1, Want::Operator);
+        }
+        match sigil(self.src, self.at, true) {
+            Sigil::Cast(end) => self.put(Class::Cast, end, Want::Value),
+            Sigil::Variable(end) if sign == b'&' => {
+                let class = if at(self.src, blank_end(self.src, end)) == b'(' { Class::Called } else { Class::Bare };
+                self.put(class, end, Want::Operator);
+            }
+            Sigil::Variable(end) if sign == b'*' => self.put(Class::Glob, end, Want::Operator),
+            Sigil::Variable(end) => {
+                let declared = (self.prior == Class::My && self.declares) || self.top().declares;
+                // `print $a "b"`: what is printed follows without a comma.
+                let next = run(self.src, end, |byte| byte == b' ');
+                let ahead = (at(self.src, next), at(self.src, next + 1));
+                let prints = self.handle == Some(true) && next > end && match ahead {
+                    (b'<', b'<') => Here::at(self.src, next).is_some(),
+                    (b'%' | b'&' | b'-' | b'[' | b'\\', after) => !after.is_ascii_whitespace() && after != b'=',
+                    _ => false,
+                };
+                let class = if declared { Class::Declared } else { Class::Name };
+                self.put(class, end, if prints { Want::Value } else { Want::Operator });
+            }
+            Sigil::None => match operator(self.rest()) {
+                Some((length, level)) => self.put(level.map_or(Class::Assign, Class::Infix), self.at + length, Want::Value),
+                None => self.push(Class::Other, self.at + 1),
+            },
+        }
+    }
+
+    fn open(&mut self, bracket: Bracket, end: usize, after: Want) {
+        self.push(Class::Open(bracket), end);
+        self.frames.push(Frame { bracket: Some(bracket), after, block: None, choices: 0, declares: false });
+        self.want = if bracket == Bracket::Block { Want::Statement } else { Want::Value };
+    }
+
+    fn round(&mut self) {
+        let waits = self.top().block.is_some();
+        if waits && matches!(self.prior, Class::Routine | Class::Closure | Class::Modifier) {
+            let end = run(self.src, self.at + 1, |byte| b"$@%&*;\\[]+_ \n".contains(&byte));
+            if at(self.src, end) == b')' {
+                return self.push(Class::Modifier, end + 1);
+            }
+            self.open(Bracket::Params, self.at + 1, Want::Value);
+            self.top().declares = true;
+            return;
+        }
+        let called = matches!(self.prior, Class::Called | Class::Sent);
+        let result = self.want == Want::Operator && !waits && (self.holds() || self.prior == Class::Close(Bracket::Call));
+        if called || result {
+            return self.open(Bracket::Call, self.at + 1, Want::Operator);
+        }
+        let declares = self.prior == Class::My && self.declares;
+        self.open(Bracket::Group, self.at + 1, Want::Operator);
+        self.top().declares = declares;
+    }
+
+    fn brace(&mut self) {
+        if let Some(after) = self.top().block.take() {
+            return self.open(Bracket::Block, self.at + 1, after);
+        }
+        let hash = |cutter: &mut Self| cutter.open(Bracket::Hash, cutter.at + 1, Want::Operator);
+        match self.want {
+            Want::Operator if self.holds() => self.open(Bracket::Field, self.at + 1, Want::Operator),
+            Want::Operator => self.open(Bracket::Block, self.at + 1, Want::Statement),
+            Want::Statement if self.is_hash(false) => hash(self),
+            Want::Statement => self.open(Bracket::Block, self.at + 1, Want::Statement),
+            Want::Value if self.prior == Class::Cast => self.open(Bracket::Deref, self.at + 1, Want::Operator),
+            Want::Value if matches!(self.prior, Class::List | Class::Open(Bracket::Call)) => {
+                // In `map({ ... } @a)` the function is before the bracket.
+                let given = &self.found[..=self.last];
+                let known = given.iter().rev().find(|token| matches!(token.class, Class::List | Class::Called | Class::Sent));
+                let word = known.map_or(&b""[..], |token| &self.src[token.start..token.end]);
+                let block = match word {
+                    b"print" | b"printf" | b"say" | b"exec" | b"system" | b"try" | b"catch" | b"finally" => true,
+                    b"map" | b"grep" | b"sort" => !self.is_hash(false),
+                    _ => self.prior == Class::List && arity(word).is_none() && !self.is_hash(true),
+                };
+                if block { self.open(Bracket::Block, self.at + 1, Want::Value) } else { hash(self) }
+            }
+            Want::Value => hash(self),
+        }
+    }
+
+    /// True when the `{` here starts a hash, by what follows it, as Perl
+    /// guesses. After a function that the program declares, `wide`, a block is
+    /// as rare as it is after one of the language.
+    fn is_hash(&self, wide: bool) -> bool {
+        let first = blank_end(self.src, self.at + 1);
+        let key = match at(self.src, first) {
+            b'}' => return wide,
+            b'"' | b'\'' => Quote::at(self.src, first).map(|quote| (quote.end, true)),
+            b'%' if wide => return true,
+            b'$' if wide => match sigil(self.src, first, true) {
+                Sigil::Variable(end) => Some((end, false)),
+                _ => None,
+            },
+            byte if is_word(byte) => Some((name_end(self.src, first, false), false)),
+            _ => None,
+        };
+        let Some((end, text)) = key else { return false };
+        let next = blank_end(self.src, end);
+        self.src[next..].starts_with(b"=>") || (text && at(self.src, next) == b',')
+    }
+
+    fn close(&mut self, byte: u8) {
+        let closes = |bracket: Option<Bracket>| match bracket {
+            Some(Bracket::Group | Bracket::Call | Bracket::Params) => byte == b')',
+            Some(Bracket::List | Bracket::Index) => byte == b']',
+            Some(_) => byte == b'}',
+            None => false,
+        };
+        // A brace closes what was left open in it; another closer only up to
+        // the nearest brace.
+        let mut found = None;
+        for (index, frame) in self.frames.iter().enumerate().rev() {
+            if closes(frame.bracket) {
+                found = Some(index);
+                break;
+            }
+            let braced = matches!(frame.bracket, Some(Bracket::Hash | Bracket::Field | Bracket::Block | Bracket::Deref));
+            if byte != b'}' && braced {
+                break;
+            }
+        }
+        let Some(index) = found else { return self.push(Class::Other, self.at + 1) };
+        let after = self.frames[index].after;
+        let bracket = self.frames[index].bracket.unwrap_or(Bracket::Block);
+        self.frames.truncate(index);
+        self.put(Class::Close(bracket), self.at + 1, after);
+    }
+
+    /// `;`
+    fn finish(&mut self) {
+        if let Some(from) = self.using.take() {
+            self.learn(from);
+        }
+        self.naming = None;
+        let frame = self.top();
+        (frame.block, frame.choices) = (None, 0);
+        let lines = matches!(frame.bracket, None | Some(Bracket::Block | Bracket::Deref));
+        self.put(Class::Semi, self.at + 1, if lines { Want::Statement } else { Want::Value });
+    }
+
+    /// The functions that the `use` from token `from` on brings.
+    fn learn(&mut self, from: usize) {
+        let src = self.src;
+        let tokens = || self.found[from..].iter().map(|token| (token.class, &src[token.start..token.end]));
+        let constant = tokens().any(|(class, text)| class == Class::Module && text == b"constant");
+        let mut names: Vec<(&[u8], bool)> = Vec::new();
+        for (class, text) in tokens() {
+            match class {
+                Class::Key if constant => names.push((text, true)),
+                Class::Text => {
+                    let Some(quote) = Quote::at(text, 0) else { continue };
+                    let words = text[quote.first.0..quote.first.1].split(|byte| byte.is_ascii_whitespace());
+                    let words = words.map(|word| word.strip_prefix(b"&").unwrap_or(word));
+                    names.extend(words.filter(|word| !word.is_empty() && is_start(word[0])).map(|word| (word, constant || is_capital(word))));
+                }
+                _ => {}
+            }
+        }
+        self.known.extend(names);
+    }
+
+    fn colon(&mut self) {
+        if self.top().choices > 0 {
+            self.top().choices -= 1;
+            return self.put(Class::Otherwise, self.at + 1, Want::Value);
+        }
+        let name = blank_end(self.src, self.at + 1);
+        if is_start(at(self.src, name)) {
+            return self.attribute(name);
+        }
+        self.push(Class::Other, self.at + 1);
+    }
+
+    /// `: name(...)`, or `name(...)` after another.
+    fn attribute(&mut self, name: usize) {
+        let end = run(self.src, name, is_word);
+        let given = (at(self.src, end) == b'(').then(|| super::perl_scan::delimited(self.src, end)).flatten();
+        self.push(Class::Modifier, given.unwrap_or(end));
+    }
+
+    fn arrow(&mut self) {
+        let next = blank_end(self.src, self.at + 2);
+        let bracket = match at(self.src, next) {
+            b'[' => Some(Bracket::Index),
+            b'{' => Some(Bracket::Field),
+            b'(' => Some(Bracket::Call),
+            _ => None,
+        };
+        if let Some(bracket) = bracket {
+            return self.open(bracket, next + 1, Want::Operator);
+        }
+        let all = [&b"@*"[..], b"%*", b"$*", b"&*", b"**", b"$#*"].iter().find(|all| self.src[next..].starts_with(all)).map(|all| all.len());
+        let slice = matches!(at(self.src, next), b'@' | b'%') && matches!(at(self.src, next + 1), b'[' | b'{');
+        match all.or(slice.then_some(1)) {
+            Some(length) => self.put(Class::Every, next + length, Want::Operator),
+            None => self.put(Class::Arrow, self.at + 2, Want::Value),
+        }
+    }
 }
