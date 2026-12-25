@@ -10547,174 +10547,6 @@ fn dotted_piece(text: &str) -> bool {
         out
     }
 
-    /// Whether a Swift `navigation_expression` is rooted at a `generic_specialization`.
-    fn swift_has_generic_base(&self, mut id: u32) -> bool {
-        while self.kind(id) == "navigation_expression" {
-            let Some(&base) = self.children(id).first() else {
-                return false;
-            };
-            if self.kind(base) == "generic_specialization" {
-                return true;
-            }
-            id = base;
-        }
-        false
-    }
-
-    /// The tuple form of a Swift closure head of two or more plain names.
-    fn swift_closure_head(&mut self, id: u32) -> Option<String> {
-        let signature = self.child_of_kind(id, "closure_signature")?;
-        let source = self.child_of_kind(signature, "closure_parameter_group").unwrap_or(signature);
-        let items: Vec<u32> = self
-            .children(source)
-            .into_iter()
-            .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | "," | "in"))
-            .collect();
-        // A Swift closure parameter can be `_`, which `form` and the lexer read
-        // as `["n","_"]`.
-        if items.len() < 2 || !items.iter().all(|&child| matches!(self.kind(child), "identifier" | "_")) {
-            return None;
-        }
-        let mut names = Vec::new();
-        for child in items {
-            let mut form = String::from("[\"n\",");
-            push_string(&mut form, &self.text_string(child));
-            form.push(']');
-            names.push(form);
-        }
-        Some(format!("[\"t\",[{}]]", names.join(",")))
-    }
-
-    /// Identifier leaves inside a Swift closure signature or unmapped statement.
-    fn swift_collect_idents(&self, node: u32, out: &mut Vec<String>) {
-        let mut stack: Vec<u32> = self.children(node);
-        stack.reverse();
-        while let Some(child) = stack.pop() {
-            if self.is_layout(child) {
-                continue;
-            }
-            if self.kind(child) == "labeled_argument" {
-                // Keep keyword argument labels (`split(separator: "/")`) as
-                // `["k", name, 0]` rather than plain `["n", name]`, matching
-                // the lexer's keyword-argument form.
-                let parts = self.children(child);
-                let name = parts.first().map(|&node| self.path_of(node)).unwrap_or_default();
-                if !name.is_empty() {
-                    let mut keyed = String::from("[\"k\",");
-                    push_string(&mut keyed, &name);
-                    keyed.push_str(",0]");
-                    out.push(keyed);
-                }
-                if parts.len() > 1 {
-                    if let Some(&inner) = parts.last() {
-                        stack.push(inner);
-                    }
-                }
-                continue;
-            }
-            if matches!(self.kind(child), "identifier" | "_") {
-                let text = self.text_string(child);
-                let mut form = String::from("[\"n\",");
-                push_string(&mut form, &text);
-                form.push(']');
-                out.push(form);
-                continue;
-            }
-            let mut kids = self.children(child);
-            kids.reverse();
-            stack.extend(kids);
-        }
-    }
-
-    /// Formed expressions, literals and identifier leaves inside an unmapped
-    /// Swift statement (e.g. `for`, `if`, `switch`, `return`) inside a closure.
-    fn swift_collect_forms(&mut self, node: u32, out: &mut Vec<String>) {
-        let mut stack: Vec<u32> = self.children(node);
-        stack.reverse();
-        while let Some(child) = stack.pop() {
-            if self.is_layout(child) {
-                continue;
-            }
-            let kind = self.kind(child);
-            if matches!(
-                kind,
-                "call_expression"
-                    | "property_declaration"
-                    | "closure"
-                    | "trailing_closure"
-                    | "navigation_expression"
-                    | "subscript_expression"
-                    | "integer_literal"
-                    | "hex_literal"
-                    | "oct_literal"
-                    | "bin_literal"
-                    | "real_literal"
-                    | "boolean_literal"
-                    | "nil"
-            ) {
-                out.push(self.form(child));
-                continue;
-            }
-            if matches!(kind, "line_string_literal" | "multi_line_string_literal" | "raw_string_literal")
-                && !self
-                    .children(child)
-                    .into_iter()
-                    .any(|grand| self.kind(grand) == "interpolated_expression")
-            {
-                out.push("0".to_string());
-                continue;
-            }
-            if kind == "labeled_argument" {
-                let parts = self.children(child);
-                let name = parts.first().map(|&node| self.path_of(node)).unwrap_or_default();
-                if !name.is_empty() {
-                    let mut keyed = String::from("[\"k\",");
-                    push_string(&mut keyed, &name);
-                    keyed.push_str(",0]");
-                    out.push(keyed);
-                }
-                if parts.len() > 1 {
-                    if let Some(&inner) = parts.last() {
-                        stack.push(inner);
-                    }
-                }
-                continue;
-            }
-            if matches!(kind, "identifier" | "_") {
-                let text = self.text_string(child);
-                let mut form = String::from("[\"n\",");
-                push_string(&mut form, &text);
-                form.push(']');
-                out.push(form);
-                continue;
-            }
-            let mut kids = self.children(child);
-            kids.reverse();
-            stack.extend(kids);
-        }
-    }
-
-    /// A Swift literal's elements in order, with the `,` and `:` separators
-    /// kept: Swift wraps them in one `collection_body` node.
-    fn swift_collection_children(&self, id: u32) -> Vec<u32> {
-        self.children(id)
-            .into_iter()
-            .flat_map(|child| {
-                if self.kind(child) == "collection_body" {
-                    self.children(child)
-                } else {
-                    vec![child]
-                }
-            })
-            .collect()
-    }
-
-    /// Whether a Swift literal holds a `key: value` pair, i.e. a `:` among its
-    /// direct elements. `[:]` is an empty dictionary and has no key.
-    fn swift_has_pair_colon(&self, id: u32) -> bool {
-        self.swift_collection_children(id).into_iter().any(|child| self.kind(child) == ":")
-    }
-
     pub(crate) fn merge_form(&mut self, items: &[u32]) -> String {
         let mut out = "[\"m\",[".to_string();
         for (index, &item) in items.iter().enumerate() {
@@ -11214,36 +11046,6 @@ fn dotted_piece(text: &str) -> bool {
                 }
             }
         }
-        // `ResettableValue<(Int, Int) -> Bool>({ $0 == $1 })`: a generic
-        // specialization called with arguments is not a call to the lexer. It
-        // writes the type's names and the arguments' values as one value, so
-        // the form is that value and no `c`.
-        if self.language.name == "swift" && self.kind(callee) == "generic_specialization" && arg_list.len() > 2 {
-            let base = self.form(callee);
-            let inner = arg_list[1..arg_list.len() - 1].to_string();
-            let out = format!("[\"m\",[{base},{inner}]]");
-            return (out, Some((index as u32, receiver)));
-        }
-        // `Buf<Element>.create(n: 1)`: the lexer reads a member call on a
-        // specialized type as the type's names followed by an anonymous call.
-        if self.language.name == "swift"
-            && self.kind(callee) == "navigation_expression"
-            && self.children(callee).first().is_some_and(|&base| self.kind(base) == "generic_specialization")
-        {
-            let base = self.children(callee)[0];
-            let mut parts = Vec::new();
-            for child in self.children(base) {
-                if self.is_layout(child) || matches!(self.kind(child), "<" | ">" | ",") {
-                    continue;
-                }
-                let value = self.form(child);
-                if !value.is_empty() && value != "0" {
-                    parts.push(value);
-                }
-            }
-            parts.push(format!("[\"c\",{index},0,{arg_list}]"));
-            return (format!("[\"m\",[{}]]", parts.join(",")), Some((index as u32, "0".to_string())));
-        }
         let out = format!("[\"c\",{index},{receiver},{arg_list}]");
         let _ = is_new;
         let link = (index as u32, receiver);
@@ -11261,10 +11063,6 @@ fn dotted_piece(text: &str) -> bool {
                     None => (String::new(), "0".to_string()),
                 }
             }
-            // `.macOS("10.10")`: an implicit member has no receiver, and the
-            // call is named by the member alone. Read through the default arm
-            // it had no name at all, so the call the lexer records was missing.
-            "implicit_member_expression" => (self.member_name(callee), "0".to_string()),
             // `new ns::Node(1)`, `typename T::type(1)`: the type is called.
             "plain_type_name" | "user_type_name" | "scoped_type_name" | "functional_type" | "declaration_specifiers" if self.language.name == "cpp" => {
                 let path = self.c_path(callee).unwrap_or_default();
@@ -11284,7 +11082,7 @@ fn dotted_piece(text: &str) -> bool {
             // type as `qualified_type`. Without splitting it here, `call_target`
             // kept the dotted path and dropped the owner from the receiver slot.
             "attribute" | "member_expression" | "member_access_expression" | "nullsafe_member_access_expression" | "member_access" | "null_aware_member"
-            | "conditional_member_access" | "navigation_expression" | "optional_chaining_expression"
+            | "conditional_member_access" | "navigation_expression"
             | "field_expression" | "select" | "qualified_type"
             | "member" | "safe_member" | "scope" | "scoped_property_access_expression" => {
                 let children = self.children(callee);
@@ -11411,8 +11209,6 @@ fn dotted_piece(text: &str) -> bool {
                 if matches!(self.kind(child), "operator_name" | "destructor_member") {
                     return self.text_string(child).split_whitespace().collect();
                 }
-                // Swift's `.some(...)` parses `some` as an `ERROR` node inside
-                // `implicit_member_expression` because `some` is also a keyword.
                 if matches!(self.kind(child), "ERROR" | "member_expression" | "method_call_tail") {
                     let name = self.member_name(child);
                     if !name.is_empty() {
@@ -11494,7 +11290,7 @@ fn dotted_piece(text: &str) -> bool {
             // .DisposeAsync();` - was dated to the receiver's first line, and the
             // one-pass reader dates a call to its name (84 files).
             "attribute" | "member_expression" | "navigation_expression" | "member_access"
-            | "conditional_member_access" | "selector_expression" | "field_access" | "optional_chaining_expression" => {
+            | "conditional_member_access" | "selector_expression" | "field_access" => {
                 let children = self.children(callee);
                 if let Some(&name) = children.iter().rev().find(|&&child| {
                     self.node(child).first_child == NONE && !self.is_layout(child)
@@ -11563,7 +11359,7 @@ fn dotted_piece(text: &str) -> bool {
                     }
                 }
             }
-            "pair" | "pair_pattern" | "keyword_argument" | "named_argument" | "labeled_argument" => {
+            "pair" | "pair_pattern" | "keyword_argument" | "named_argument" => {
                 let items: Vec<u32> = self
                     .children(id)
                     .into_iter()
@@ -11642,13 +11438,7 @@ fn dotted_piece(text: &str) -> bool {
             // is `c(0;0;[0])` there and `c(0;0;[])` here. Every EllipsisType and
             // every stub default of `...` fell back on the difference.
             let ellipsis = matches!(kind, "ellipsis" | "Ellipsis" | "...");
-            // Swift's `nil` is a keyword leaf, so it reads as layout, but the
-            // one-pass lexer reads it as one argument of value 0:
-            // `setvbuf(stdout, nil, _IOLBF, 0)` is `c(0;0;[n:stdout,0,n:_IOLBF,0])`
-            // there and lost the `nil` argument here, so every call passing
-            // `nil` positionally disagreed.
-            let nothing = self.language.name == "swift" && kind == "nil";
-            if self.is_layout(child) && !ellipsis && !nothing {
+            if self.is_layout(child) && !ellipsis {
                 continue;
             }
             // An argument is a value: `map(fn)` and `on('x', handler)` name
@@ -11660,15 +11450,11 @@ fn dotted_piece(text: &str) -> bool {
             first = false;
             // Go and Java do not use `form`: an argument that is itself a call
             // (`path.Join(os.Getenv(..))`) would come back as `0`.
-            let value = if ellipsis || nothing {
+            let value = if ellipsis {
                 "0".to_string()
-            } else if kind == "labeled_argument" || (kind == "named_argument" && (self.is_kotlin() || self.language.name == "scala" || self.facts.tag == "DART")) {
-                // `Package(name: "x", platforms: [.macOS("10")])`: a Swift
-                // labeled argument is a keyword argument to the lexer -
-                // `[\"k\",name,value]` - and read as a plain form it came back
-                // as `0`, which every manifest line failed on. Scala's
-                // `copy(c = g(y))` is the same keyword form to the lexer, and
-                // read as a plain form the call on the right of `=` was lost.
+            } else if kind == "named_argument" && (self.is_kotlin() || self.language.name == "scala" || self.facts.tag == "DART") {
+                // Scala's `copy(c = g(y))` is a keyword argument to the lexer -
+                // `[\"k\",name,value]` - and read as a plain form the call on the right of `=` was lost.
                 let parts = self.children(child);
                 let name = parts.first().map(|&node| self.path_of(node)).unwrap_or_default();
                 let inner = parts.last().map(|&node| self.form(node)).unwrap_or_else(|| "0".to_string());
@@ -11778,8 +11564,6 @@ fn dotted_piece(text: &str) -> bool {
             // every call through a type in the corpus lost its dotted name.
             // `_reader?.Close()` - the null-conditional member access names the
             // same path as a plain one.
-            // Swift's `a?.f()` is an `optional_chaining_expression`; read through
-            // the default arm the call lost its name and was written as `""`.
             "attribute" | "member_expression" | "member_access" | "null_aware_member" | "conditional_member_access"
             | "member" | "safe_member" | "scope" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression"
             // Scala spells `x.y` as `select`; without it a dotted call callee
@@ -11789,7 +11573,6 @@ fn dotted_piece(text: &str) -> bool {
             // default arm it named only its first leaf, so `DeprecationLevel.ERROR`
             // in a value formed as `DeprecationLevel`.
             | "navigation_expression"
-            | "optional_chaining_expression"
             | "qualified_type"
             // `global::System.Data.StrongTypingException`: a C# alias qualifier is
             // a name separator, and read through the default arm the head was
@@ -11824,9 +11607,6 @@ fn dotted_piece(text: &str) -> bool {
             "index" if matches!(self.facts.tag.as_str(), "PAS" | "LUA") => {
                 self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default()
             }
-            // `.macOS("10.10")` — an implicit member: the name is the member,
-            // with no receiver. Read as a leaf the call lost its name entirely.
-            "implicit_member_expression" => self.leaf_name(id).unwrap_or_default(),
             // `std::chrono::steady_clock::now()`: a C++ qualified name is its
             // scopes joined by dots, as the lexer records it. Read through the
             // default arm the call had no name at all.
@@ -11858,9 +11638,7 @@ fn dotted_piece(text: &str) -> bool {
             }
             // `AbstractList<String>()` in a supertype constructor: the path of
             // a generic type is its base type's path without type arguments.
-            // Swift's `Endpoint<Item>(...)` is a `generic_specialization` callee;
-            // unnamed, the CST dropped the call's arguments from the value.
-            "generic_type" | "generic_specialization" => self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default(),
+            "generic_type" => self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default(),
             "parenthesized_expression" | "try_expression" | "await_expression" => {
                 // `(a, b)[i]`: parens around a comma list hold a value, not a
                 // name. Reading the first item as a path dropped the rest of the
@@ -11881,10 +11659,6 @@ fn dotted_piece(text: &str) -> bool {
             "as_expression" | "satisfies_expression" | "type_assertion" | "non_null_expression" | "not_null_expression" => {
                 self.expression_child(id).map(|child| self.path_of(child)).unwrap_or_default()
             }
-            // Swift's `x!` is a postfix force-unwrap: `x!.count` names `x.count`.
-            // Read as a leaf, the receiver vanished and the call or member lost
-            // its name, so the member access formed as `0`.
-            "force_unwrap" => self.expression_child(id).map(|child| self.path_of(child)).unwrap_or_default(),
             // A call has no name of its own: `f().x` names `.x`.
             "call" | "call_expression" | "new_expression" | "invocation_expression"
             | "object_creation" | "object_creation_expression" | "generic_invocation"
