@@ -9227,30 +9227,6 @@ fn dotted_piece(text: &str) -> bool {
             }
         }
         match kind {
-            // `\Sortable1.name`, `\.optionalObject`: Swift's key-path literal
-            // names the root type and property chain (or the property alone
-            // when rooted on an inferred type). The lexer skips `\` and `.`
-            // and reads the dotted name, while the default arm wrote `0`.
-            "key_path_expression" if self.language.name == "swift" => {
-                let mut text = String::new();
-                for child in self.children(id) {
-                    if self.is_layout(child) || matches!(self.kind(child), "\\" | ".") {
-                        continue;
-                    }
-                    if !text.is_empty() {
-                        text.push('.');
-                    }
-                    text.push_str(&self.text_string(child));
-                }
-                if text.is_empty() {
-                    "0".to_string()
-                } else {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &text);
-                    out.push(']');
-                    out
-                }
-            }
             // `object : Base()`, `class C : Base()`: a supertype constructor is
             // a call of its type's name with its own arguments.
             "superclass_constructor" if self.is_kotlin() => self.kotlin_call(id),
@@ -9343,20 +9319,6 @@ fn dotted_piece(text: &str) -> bool {
             // `return { type, value, line }`: a shorthand property whose name
             // is a keyword in another position carries that keyword's kind, so
             // it read as a leaf and the property vanished from the value.
-            // `resiliencyChecks.x = .trap`: an implicit member names the member
-            // the lexer reads (`n:trap`). Its children are the `.` and the name,
-            // so the default arm found no value child and wrote the constant 0.
-            "implicit_member_expression" => {
-                let name = self.member_name(id);
-                if name.is_empty() {
-                    "0".to_string()
-                } else {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    out
-                }
-            }
             "identifier" | "this" | "super" | "self" | "shorthand_property_identifier" | "_" | "type" | "from"
             | "of" | "satisfies" => {
                 let text = self.text_string(id);
@@ -9406,136 +9368,14 @@ fn dotted_piece(text: &str) -> bool {
                     out
                 }
             }
-            // Swift's `.trap` as a value (`x.mode = .trap`) is an implicit
-            // member: a name with no receiver. The lexer writes it as the
-            // member's name, and read through the default arm it was the
-            // constant 0, so every assignment of an enum case lost its value.
-            "implicit_member_expression" => {
-                let name = self.member_name(id);
-                if name.is_empty() {
-                    "0".to_string()
-                } else {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    out
-                }
-            }
             // `field_expression` is Rust's spelling of the same path; without
             // this arm `self.skipped_groups == 0` read both sides as the
             // constant and the name left the record.
-            // Swift's `.trap` names a member of the contextual type: the lexer
-            // reads the name, and the constant 0 here lost every such value.
-            "implicit_member_expression" => match self.children(id).iter().rev().find_map(|&child| self.leaf_name(child)) {
-                Some(name) => {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    out
-                }
-                None => "0".to_string(),
-            },
-            // `MemoryLayout<Int>.size` and `Outer<Int>.Inner.self`: a member
-            // (or chained member) of a specialized type. Its base is a generic
-            // specialization that has no path, so the default arm below formed
-            // only the type arguments or dropped them along with the member.
-            // The lexer reads the type's names and every member, so all are kept.
-            "navigation_expression"
-                if self.language.name == "swift" && self.swift_has_generic_base(id) =>
-            {
-                let base = self.children(id)[0];
-                let mut parts = Vec::new();
-                if self.kind(base) == "generic_specialization" {
-                    for child in self.children(base) {
-                        if self.is_layout(child) || matches!(self.kind(child), "<" | ">" | ",") {
-                            continue;
-                        }
-                        let value = self.form(child);
-                        if value != "0" {
-                            parts.push(value);
-                        }
-                    }
-                } else {
-                    let value = self.form(base);
-                    if value != "0" {
-                        parts.push(value);
-                    }
-                }
-                let name = self.member_name(id);
-                if !name.is_empty() {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    parts.push(out);
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
-            // `ducetExtract[scalars]!.collationElements`: a member read through a
-            // force unwrap has no dotted path, so the path arm below formed only
-            // the base and dropped the member. The lexer reads the base and the
-            // member as a pair, so both are kept.
-            "navigation_expression"
-                if self.language.name == "swift"
-                    && self.children(id).first().is_some_and(|&base| self.kind(base) == "force_unwrap") =>
-            {
-                let base = self.children(id)[0];
-                let mut parts = Vec::new();
-                let value = self.form(base);
-                if value != "0" {
-                    parts.push(value);
-                }
-                let name = self.member_name(id);
-                if !name.is_empty() {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    parts.push(out);
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
-            // `ducetExtract[scalars]!.collationElements`: a member read through a
-            // force unwrap has no dotted path, so the path arm below formed only
-            // the base and dropped the member. The lexer reads the base and the
-            // member as a pair, so both are kept.
-            "navigation_expression"
-                if self.language.name == "swift"
-                    && self.children(id).first().is_some_and(|&base| self.kind(base) == "force_unwrap") =>
-            {
-                let base = self.children(id)[0];
-                let mut parts = Vec::new();
-                let value = self.form(base);
-                if value != "0" {
-                    parts.push(value);
-                }
-                let name = self.member_name(id);
-                if !name.is_empty() {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    parts.push(out);
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
             "attribute" | "member_expression" | "member_access_expression" | "nullsafe_member_access_expression" | "member_access" | "null_aware_member" | "subscript" | "subscript_expression" | "element_access" | "field_expression" | "meta_property"
             // `Ordering::Acquire` in an argument list is a path, not a constant.
             | "scoped_identifier" | "scoped_type_identifier" | "qualified_expression"
             // Kotlin's `user.title` in a `"${user.title}"` hole.
             | "navigation_expression"
-            // Swift's `second?.count` is an `optional_chaining_expression`; `path_of`
-            // already reads it, so `form` must not fall through to `0`.
-            | "optional_chaining_expression"
             | "conditional_member_access" => {
                 let path = self.form_path(id);
                 if path.is_empty() || path.starts_with('.') {
@@ -9576,21 +9416,6 @@ fn dotted_piece(text: &str) -> bool {
                     out
                 }
             }
-            // `register: .rflags`: a Swift implicit member names a member of
-            // the contextual type, so it is a name, not a constant. Formed as
-            // the default 0, every labeled argument written with a leading dot
-            // lost its value on the CST path only.
-            "implicit_member_expression" => {
-                let name = self.member_name(id);
-                if name.is_empty() {
-                    "0".to_string()
-                } else {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    out
-                }
-            }
             // `val Normal = FSM.Normal`: Scala spells a dotted name as a
             // `select` node. It is not in the member-access list above, so the
             // default arm formed it as the constant 0 and every binding to a
@@ -9610,20 +9435,6 @@ fn dotted_piece(text: &str) -> bool {
                     out
                 }
             }
-            // `resiliencyChecks.x = .trap`: a leading-dot member has no
-            // receiver, so it is a name, not the constant 0 the default arm
-            // wrote. The lexer names it by its member alone (`n:trap`).
-            "implicit_member_expression" if self.language.name == "swift" => {
-                let name = self.member_name(id);
-                if name.is_empty() {
-                    "0".to_string()
-                } else {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &name);
-                    out.push(']');
-                    out
-                }
-            }
             "qualified_type" if self.is_kotlin() => {
                 let path = self.path_of(id);
                 if path.is_empty() {
@@ -9639,7 +9450,7 @@ fn dotted_piece(text: &str) -> bool {
             // value, and a call written in the subscript is a fact of its own.
             // With no arm the node formed the constant 0 and the call in the
             // index was lost on every `xs[f(..)]` in the corpus.
-            // Swift, Go and the rest spell an indexed access differently; this
+            // Go and the rest spell an indexed access differently; this
             // arm is the Kotlin node only.
             "index_expression" if self.is_kotlin() => {
                 let children = self.children(id);
@@ -9720,8 +9531,6 @@ fn dotted_piece(text: &str) -> bool {
             // operands, and read through the unmapped fallback it kept only the
             // left leaf and dropped any calls on the right.
             | "range_expression"
-            // Swift's `0...index` holds two operands the same way.
-            | "range"
             // `a if c else b` holds three values and every one is read; the
             // condition is where `x if p(v) else y` calls `p`. `(n := f())` is
             // the same: the value is on the right, the name on the left.
@@ -9729,13 +9538,7 @@ fn dotted_piece(text: &str) -> bool {
             // `xs[lo():hi():st()]`: a slice and a subscript list are lists of
             // values, not wrappers, so nothing may be dropped.
             | "slice" | "subscript_list"
-            // Swift's `a..<b` and `a...b` are a `range` node with two operands;
-            // read through the default arm it wrote `0`, so `return start..<end`
-            // lost its value (the lexer reads `m:[n:start,n:end]`).
-            // Ruby names its range `range` too, so only Swift's reads here.
-            // Ruby and Scala name their binary expression `binary` too, and
-            // keep the default arm; only Swift's reads through this one.
-            | "range" | "binary" if (kind != "binary" && kind != "range") || self.language.name == "swift" => {
+            => {
                 // `type + 'x'`: `type` is a keyword in this grammar, so the
                 // layout filter drops it and the binary expression keeps only
                 // its right operand — the lexer reads `m:[n:type,0]` and the
@@ -9817,21 +9620,6 @@ fn dotted_piece(text: &str) -> bool {
                 Some(value) => self.form(value),
                 None => "0".to_string(),
             },
-            // `"Foo" as NSString`: Swift's cast names the value and its target
-            // type, as the one-pass reader does; the default arm kept only the
-            // literal and dropped the type.
-            "cast" if self.language.name == "swift" => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "as" | "is" | "?" | "!"))
-                    .collect();
-                match items.len() {
-                    0 => "0".to_string(),
-                    1 => self.form(items[0]),
-                    _ => self.merge_form(&items),
-                }
-            }
             // `x as Foo`, `x as? Foo.Bar`: Kotlin's cast names both the value
             // and the target type to the one-pass reader; the shared unary arm
             // kept only the operand and dropped the type.
@@ -9860,25 +9648,6 @@ fn dotted_piece(text: &str) -> bool {
                                 "{" | "}" | "(" | ")" | "->" | "," | ":" | ";" | "LINE_END" | "@"
                             )
                     })
-                    .collect();
-                match items.len() {
-                    0 => "0".to_string(),
-                    1 => self.form(items[0]),
-                    _ => self.merge_form(&items),
-                }
-            }
-            // `if #available(macOS 10.13, *) { values[#line] = f(.pi / 2) }`
-            // inside a closure: the condition is a value and so is every
-            // statement in the branch. The default arm read the condition
-            // through `expression_child` and dropped the branch, so the
-            // assignment written in an `if` lost its call - a `lazy var x: [Int
-            // : T] = { … }()` that gates a value on `#available` was the
-            // largest remaining swift file.
-            "if_statement" if self.language.name == "swift" => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "if" | "else"))
                     .collect();
                 match items.len() {
                     0 => "0".to_string(),
@@ -9936,49 +9705,6 @@ fn dotted_piece(text: &str) -> bool {
                     _ => self.merge_form(&items),
                 }
             }
-            // `var v = [1 : Foo(a: 1)]` inside a Swift closure: the statement
-            // binds a name and evaluates its initializer, and the lexer writes
-            // both as one merge. The default arm read no initializer at all, so
-            // the closure arm fell back to the statement's identifier leaves and
-            // every value in a `{ … }()` body was lost - the largest remaining
-            // swift file is six of them in a row (`lazy var x: [Int : T] = { var
-            // values = [ … ]; return values }()`).
-            "property_declaration" if self.language.name == "swift" => {
-                let children = self.children(id);
-                let value = children
-                    .iter()
-                    .position(|&child| self.kind(child) == "=")
-                    .and_then(|at| children.get(at + 1).copied());
-                let Some(value) = value else { return "0".to_string() };
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(name) = children.iter().copied().find(|&child| self.kind(child) == "identifier") {
-                    let mut out = "[\"n\",".to_string();
-                    push_string(&mut out, &self.text_string(name));
-                    out.push(']');
-                    parts.push(out);
-                }
-                // `var values: [Int : URL] = [...]`: the lexer reads the
-                // declared type into the statement's value, so the names it
-                // spells are part of the read and leaving them out lost
-                // `Int`/`URL` off the one statement that declares both.
-                if let Some(colon) = children.iter().position(|&child| self.kind(child) == ":") {
-                    let end = children.iter().position(|&child| self.kind(child) == "=").unwrap_or(children.len());
-                    for &child in children.iter().take(end).skip(colon + 1) {
-                        if !self.is_layout(child) {
-                            self.swift_collect_idents(child, &mut parts);
-                        }
-                    }
-                }
-                let inner = self.form(value);
-                if inner != "0" {
-                    parts.push(inner);
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
             // `val x = f()`: a property declaration inside an expression-valued
             // lambda or block still evaluates its initializer, so `form` must
             // walk the expression after `=` or `by` rather than stopping at
@@ -9994,46 +9720,7 @@ fn dotted_piece(text: &str) -> bool {
                     None => "0".to_string(),
                 }
             }
-            // `var y = $0.sorted()` / `var output = ""`: a Swift property
-            // declaration inside a closure still evaluates its initializer, and
-            // the lexer reads both the bound name and the initializer.
-            "property_declaration" if self.language.name == "swift" => {
-                let children = self.children(id);
-                let mut parts = Vec::new();
-                if let Some(pattern) = children.iter().copied().find(|&c| self.kind(c) == "pattern") {
-                    self.swift_collect_idents(pattern, &mut parts);
-                }
-                if let Some(at) = children.iter().position(|&c| self.kind(c) == "=") {
-                    if let Some(value) = children[at + 1..].iter().copied().find(|&c| !self.is_layout(c)) {
-                        parts.push(self.form(value));
-                    }
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
             "not_null_expression" if self.is_kotlin() => match self.expression_child(id) {
-                Some(child) => self.form(child),
-                None => "0".to_string(),
-            },
-            // `into: &thread`: Swift's `&` on an argument marks it inout, and
-            // the value is the operand itself. The one-pass lexer reads the
-            // bare name, so wrapping it as a merge left every inout argument
-            // a loss on the CST path only. `!` is the same: `!$Embedded` and
-            // `!foo` read the operand, and the default arm read nothing.
-            // Swift's other prefix operators are one more instance of the same
-            // rule: `-x`, `+x` and `~endOfTextOffset` all evaluate their
-            // operand, so the value is the operand and not the empty "0" the
-            // default arm wrote for the operator token it stopped on.
-            "prefix_expression" if self.language.name == "swift" && matches!(self.text_string(id).chars().next(), Some('&' | '!' | '~' | '-' | '+')) => match self.expression_child(id) {
-                Some(child) => self.form(child),
-                None => "0".to_string(),
-            },
-            // `unsafe (a, b)` (Swift 6.2): a marker on its operand, which is the
-            // value, as `&` and `!` are. The one-pass reader reads the operand.
-            "unsafe_expression" if self.language.name == "swift" => match self.expression_child(id) {
                 Some(child) => self.form(child),
                 None => "0".to_string(),
             },
@@ -10066,23 +9753,6 @@ fn dotted_piece(text: &str) -> bool {
                 Some(child) => self.form(child),
                 None => "0".to_string(),
             },
-            // `f() ? "a" : "b"`: the condition and both branches are the value,
-            // as the one-pass reader merges them. The default arm read only the
-            // condition, so the branches (and any call in them) were lost.
-            // The grammar also files an optional type's `?` (`-> UInt8? in`) as a
-            // ternary; only a node with its `:` is a conditional.
-            "ternary" if self.language.name == "swift" && self.children(id).iter().any(|&child| self.kind(child) == ":") => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "?" | ":"))
-                    .collect();
-                match items.len() {
-                    0 => "0".to_string(),
-                    1 => self.form(items[0]),
-                    _ => self.merge_form(&items),
-                }
-            }
             // `a if p(x) else b`: the condition is an expression of its own and
             // the call in it is a fact. The lexer's flow form reads the whole
             // conditional, so the CST must too.
