@@ -55,6 +55,12 @@ mod nim;
 pub(crate) mod nim_record;
 #[path = "parser/nim_tree.rs"]
 pub(crate) mod nim_tree;
+#[path = "parser/cobol.rs"]
+mod cobol;
+#[path = "parser/cobol_record.rs"]
+pub(crate) mod cobol_record;
+#[path = "parser/cobol_tree.rs"]
+pub(crate) mod cobol_tree;
 #[path = "parser/perl.rs"]
 pub(crate) mod perl;
 #[path = "parser/perl_record.rs"]
@@ -495,6 +501,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "PL" {
             self.run_perl();
+            return self.facts;
+        }
+        if self.lang.tag == "COBOL" {
+            self.run_cobol();
             return self.facts;
         }
         if self.lang.tag == "HS" {

@@ -51,6 +51,16 @@ pub(crate) mod groovy_scan;
 #[path = "../crates/deep-grammars/src/batch_f/groovy_tokens.rs"]
 pub(crate) mod groovy_tokens;
 
+/// The COBOL cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_f/cobol_lines.rs"]
+mod cobol_lines;
+#[path = "../crates/deep-grammars/src/batch_f/cobol_scan.rs"]
+mod cobol_scan;
+#[path = "../crates/deep-grammars/src/batch_f/cobol_tokens.rs"]
+pub(crate) mod cobol_tokens;
+#[path = "../crates/deep-grammars/src/batch_f/cobol_words.rs"]
+mod cobol_words;
+
 /// The Perl cutter, one for both readers.
 #[path = "../crates/deep-grammars/src/batch_d/perl_scan.rs"]
 pub(crate) mod perl_scan;
