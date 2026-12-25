@@ -2333,40 +2333,6 @@ impl<'a> Walker<'a> {
 
     /// One expression of a statement, dispatched by its kind.
     pub(crate) fn statement_node(&mut self, id: u32, mut child: u32) {
-        // Swift `var x: T { get set }`: the grammar reads `get` as a statement
-        // and leaves `set` beside it as an ERROR leaf; the lexer files both
-        // accessors as one event, so the pair is written here.
-        if self.language.name == "swift" && matches!(self.kind(child), "identifier") {
-            let next = self.node(id).next_sibling;
-            if next != NONE
-                && self.kind(next) == "ERROR"
-                && self.children(next).len() == 1
-            {
-                let word = self.children(next)[0];
-                let first = self.text_string(child);
-                let second = self.text_string(word);
-                if matches!((first.as_str(), second.as_str()), ("get", "set") | ("set", "get")) {
-                    let line = self.line(id);
-                    let mut atoms = String::new();
-                    for text in [&first, &second] {
-                        if !atoms.is_empty() {
-                            atoms.push(',');
-                        }
-                        atoms.push_str("[\"n\",");
-                        push_string(&mut atoms, text);
-                        atoms.push(']');
-                    }
-                    self.event(&format!("[\"x\",{line},[\"m\",[{atoms}]]]"));
-                    return;
-                }
-            }
-        }
-        // `unsafe x = y` (Swift 6.2): the marker wraps the whole assignment, so
-        // the statement is the assignment inside it, as `try` would be.
-        while self.language.name == "swift" && self.kind(child) == "unsafe_expression" {
-            let Some(inner) = self.expression_child(child) else { return };
-            child = inner;
-        }
         // `@Suppress("DEPRECATION") coreLibrariesVersion = ...`: Kotlin's
         // annotation wraps the statement in an `annotated_expression` whose
         // line is the annotation's. Unwrap it so the inner assignment (and its
@@ -3886,24 +3852,9 @@ impl<'a> Walker<'a> {
             // with its left operand, which is what the lexer's first token is.
             "binary_operator" | "binary_expression" | "boolean_operator" | "conditional_expression"
             | "ternary_expression" => self.children(id).first().and_then(|&left| self.value_root_call(left)),
-            // Swift spells the same node `binary` (and `a ?? b` as
-            // `nil_coalescing`). Without them the CST reader gave up on a whole
-            // file whose only unusual node was one of these: Double.swift had no
-            // CST record at all, and the audit could only report a single generic
-            // loss for it. Reading them costs per-line rows on the files that now
-            // parse, and that is the honest trade - a parsed file with named
-            // disagreements beats an unparsed one.
-            "binary" | "nil_coalescing" if self.language.name == "swift" => {
-                self.children(id).first().and_then(|&left| self.value_root_call(left))
-            }
             // `new Foo() as any`, `new Foo() satisfies T`, `new Foo()!`: a type
             // assertion or non-null postfix does not change the constructed class.
             "as_expression" | "satisfies_expression" | "non_null_expression" => {
-                self.expression_child(id).and_then(|expr| self.value_root_call(expr))
-            }
-            // Swift spells the same shape `cast`/`force_unwrap`. Guarded on the
-            // language so no other grammar's node of that name is misread.
-            "cast" | "force_unwrap" if self.language.name == "swift" => {
                 self.expression_child(id).and_then(|expr| self.value_root_call(expr))
             }
             _ => None,
@@ -3953,103 +3904,7 @@ impl<'a> Walker<'a> {
 
     // -- control flow -------------------------------------------------------
 
-    fn swift_condition_item(&mut self, item: u32) -> String {
-        if self.kind(item) == "binding_condition" {
-            if let Some(binding) = self.child_of_kind(item, "condition_binding") {
-                let parts = self.children(binding);
-                if let Some(at) = parts.iter().position(|&part| self.kind(part) == "=") {
-                    if let (Some(&first), Some(&value)) = (parts.first(), parts.get(at + 1)) {
-                        let targets = self.pattern_names(first);
-                        if targets.len() == 1 && self.kind(value) != "type_annotation" {
-                            let bound = self.form(value);
-                            let mut name = "[\"n\",".to_string();
-                            push_string(&mut name, &targets[0]);
-                            name.push(']');
-                            return format!("[\"m\",[{name},{bound}]]");
-                        }
-                    }
-                }
-            }
-            return "0".to_string();
-        }
-        self.form(item)
-    }
-
     pub(crate) fn condition_before(&mut self, id: u32) {
-        // `if a, b, c {`: Swift condition lists have multiple comma-separated
-        // clauses before `block`, and the lexer records all of them as a tuple.
-        // Reading only the first child dropped every clause after the first.
-        if self.language.name == "swift" {
-            let items: Vec<u32> = self
-                .children(id)
-                .into_iter()
-                .take_while(|&child| !matches!(self.kind(child), "block" | "else_clause"))
-                .filter(|&child| !self.is_layout(child) && self.kind(child) != ",")
-                .collect();
-            if items.len() > 1 {
-                let parts: Vec<String> = items.iter().map(|&item| self.swift_condition_item(item)).collect();
-                if parts.iter().any(|part| part != "0") {
-                    let mut expr = items[0];
-                    while self.kind(expr) == "parenthesized_expression" {
-                        match self.expression_child(expr) {
-                            Some(inner) => expr = inner,
-                            None => break,
-                        }
-                    }
-                    let line = self.line(expr);
-                    self.event(&format!("[\"x\",{line},[\"t\",[{}]]]", parts.join(",")));
-                }
-                return;
-            }
-        }
-        // `if let credentials = store.credentials(for: space) {` with the body on the following
-        // lines: the condition is a `binding_condition`, and `form` on that kind writes the
-        // constant 0, so the whole binding was silently dropped. Written inline the loss hid
-        // behind the body's own event on the same line, which is why it needed a two-line
-        // difference to show.
-        if self.language.name == "swift" {
-            if let Some(condition) = self.child_of_kind(id, "binding_condition") {
-                if let Some(binding) = self.child_of_kind(condition, "condition_binding") {
-                    let parts = self.children(binding);
-                    if let Some(at) = parts.iter().position(|&part| self.kind(part) == "=") {
-                        if let (Some(&first), Some(&value)) = (parts.first(), parts.get(at + 1)) {
-                            let targets = self.pattern_names(first);
-                            if targets.len() == 1 && self.kind(value) != "type_annotation" {
-                                // A conditional binding is the assignment a
-                                // plain `let` writes, and the lexer reads it as
-                                // one (`a result = value`); `guard let … else`
-                                // already writes the same event here. Written as
-                                // a pair of its own the binding matched nothing
-                                // the lexer wrote, so its line was reported as a
-                                // loss (Diffing.swift:418).
-                                let line = self.line(binding);
-                                self.assignment_event(targets, value, line, false);
-                                return;
-                            }
-                        }
-                    }
-                    // `guard let hProcess else {` (Swift's shorthand optional
-                    // binding): no `=` and no initialiser, so the arm above
-                    // found no value and the line kept nothing. The condition
-                    // still reads the binding it shadows, and the one-pass
-                    // reader files that name on the guard line. `if let x {` is
-                    // silent there, so only a guard writes.
-                    if self.kind(id) == "guard_statement" {
-                        if let Some(&first) = parts.first() {
-                            let targets = self.pattern_names(first);
-                            if targets.len() == 1 {
-                                let mut name = "[\"n\",".to_string();
-                                push_string(&mut name, &targets[0]);
-                                name.push(']');
-                                let line = self.line(binding);
-                                self.event(&format!("[\"x\",{line},{name}]"));
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         // `if x:` / `while x:` / `async with x:`: the first child that is not a
         // keyword or punctuation is the test.
         for child in self.children(id) {
@@ -4075,107 +3930,6 @@ impl<'a> Walker<'a> {
             }
             return;
         }
-    }
-
-    /// `guard let x = value else { … }`: the name the condition binds and its
-    /// initialiser. A guard with no initialiser binds nothing to a value.
-    pub(crate) fn swift_guard_binding(&mut self, id: u32) -> Option<(Vec<String>, u32)> {
-        let condition = self.child_of_kind(id, "binding_condition")?;
-        let binding = self.child_of_kind(condition, "condition_binding")?;
-        let children = self.children(binding);
-        let at = children.iter().position(|&child| self.kind(child) == "=")?;
-        let value = *children.get(at + 1)?;
-        let targets = self.pattern_names(*children.first()?);
-        (!targets.is_empty()).then_some((targets, value))
-    }
-
-    /// `guard let code = a ?? b else {`: the lexer reads the binding and both
-    /// operands as one name list on the guard line; the CST wrote nothing.
-    pub(crate) fn swift_guard_coalesce(&mut self, id: u32) -> bool {
-        let Some(binding) = self.child_of_kind(id, "binding_condition") else { return false };
-        let Some(condition) = self.child_of_kind(binding, "condition_binding") else { return false };
-        let parts = self.children(condition);
-        let Some(at) = parts.iter().position(|&part| self.kind(part) == "=") else { return false };
-        let Some(&value) = parts.get(at + 1) else { return false };
-        if self.kind(value) != "nil_coalescing" {
-            return false;
-        }
-        let targets = self.pattern_names(parts[0]);
-        if targets.len() != 1 {
-            return false;
-        }
-        let bound = self.form(value);
-        let Some(inner) = bound.strip_prefix("[\"m\",[").and_then(|rest| rest.strip_suffix("]]")) else { return false };
-        let mut name = "[\"n\",".to_string();
-        push_string(&mut name, &targets[0]);
-        name.push(']');
-        let line = self.line(binding);
-        self.event(&format!("[\"x\",{line},[\"m\",[{name},{inner}]]]"));
-        true
-    }
-
-    /// `if let x = value, cond(x) {`: the binding and the call that follows it
-    /// in the same condition list. `condition_before` reads only the first
-    /// condition, and a binding forms as nothing, so the call was lost.
-    pub(crate) fn swift_binding_then_call(&mut self, id: u32) -> bool {
-        let items: Vec<u32> = self
-            .children(id)
-            .into_iter()
-            .take_while(|&child| !matches!(self.kind(child), "block" | "else_clause"))
-            .filter(|&child| !self.is_layout(child) && self.kind(child) != ",")
-            .collect();
-        let [binding, call] = items[..] else { return false };
-        if self.kind(binding) != "binding_condition" || self.kind(call) != "call_expression" {
-            return false;
-        }
-        let Some(condition) = self.child_of_kind(binding, "condition_binding") else { return false };
-        let parts = self.children(condition);
-        let Some(at) = parts.iter().position(|&part| self.kind(part) == "=") else { return false };
-        let Some(&value) = parts.get(at + 1) else { return false };
-        let targets = self.pattern_names(parts[0]);
-        if targets.len() != 1 {
-            return false;
-        }
-        let bound = self.form(value);
-        let mut name = "[\"n\",".to_string();
-        push_string(&mut name, &targets[0]);
-        name.push(']');
-        let test = self.form(call);
-        let line = self.line(binding);
-        self.event(&format!("[\"x\",{line},[\"t\",[[\"m\",[{name},{bound}]],{test}]]]"));
-        true
-    }
-
-    /// `if cond, var x = value {`: the plain condition and the binding that
-    /// follows it. `condition_before` reads only the first condition, so the
-    /// call in the binding's initialiser was lost.
-    pub(crate) fn swift_call_then_binding(&mut self, id: u32) -> bool {
-        let items: Vec<u32> = self
-            .children(id)
-            .into_iter()
-            .take_while(|&child| !matches!(self.kind(child), "block" | "else_clause"))
-            .filter(|&child| !self.is_layout(child) && self.kind(child) != ",")
-            .collect();
-        let [test, binding] = items[..] else { return false };
-        if self.kind(binding) != "binding_condition" || self.kind(test) == "binding_condition" {
-            return false;
-        }
-        let Some(condition) = self.child_of_kind(binding, "condition_binding") else { return false };
-        let parts = self.children(condition);
-        let Some(at) = parts.iter().position(|&part| self.kind(part) == "=") else { return false };
-        let Some(&value) = parts.get(at + 1) else { return false };
-        let targets = self.pattern_names(parts[0]);
-        if targets.len() != 1 {
-            return false;
-        }
-        let bound = self.form(value);
-        let mut name = "[\"n\",".to_string();
-        push_string(&mut name, &targets[0]);
-        name.push(']');
-        let first = self.form(test);
-        let line = self.line(test);
-        self.event(&format!("[\"x\",{line},[\"t\",[{first},[\"m\",[{name},{bound}]]]]]"));
-        true
     }
 
     /// The children of a statement, for Python those of its header, with the
@@ -7659,9 +7413,9 @@ impl<'a> Walker<'a> {
             // of them lost nothing else.
             "import_header" => self.kt_import(id),
             "package_header" => self.kt_package(id),
-            // Scala and Swift spell an import as a flat run of identifiers
+            // Scala spells an import as a flat run of identifiers
             // (`import java.io.Serializable`) or with selectors
-            // (`import a.b.{C, D}`), and neither had an arm: 147 files of the
+            // (`import a.b.{C, D}`), and it had no arm: 147 files of the
             // scala corpus lost every import.
             "import_declaration" if self.kinds.family == Family::Plain => self.scala_import(id),
             "uses_clause" if self.facts.tag == "PAS" => {
@@ -8443,11 +8197,10 @@ fn dotted_piece(text: &str) -> bool {
                     .map(|node| self.text_string(node))
             });
         let Some(name) = name else {
-            // Swift `let (pointer, count) = (a, b)`: the pattern is a tuple with
-            // no head or identifier, and the lexer writes the statement under
+            // Kotlin's `val (a, b) = pair` and `val [a, b] = pair`: the pattern
+            // has no name of its own, and the lexer writes the statement under
             // the names it binds, so the event carries those targets.
-            // Kotlin's `val (a, b) = pair` and `val [a, b] = pair` the same.
-            if self.language.name == "swift" || self.is_kotlin() {
+            if self.is_kotlin() {
                 let pattern = children.iter().copied().find(|&child| {
                     matches!(self.kind(child), "parenthesized_expression" | "destructuring_parameters" | "property_head")
                 });
@@ -8458,7 +8211,7 @@ fn dotted_piece(text: &str) -> bool {
                     .skip(1)
                     .find(|&child| !self.is_layout(child));
                 if let (Some(pattern), Some(value)) = (pattern, value) {
-                    let targets = if self.is_kotlin() { self.kotlin_components(pattern) } else { self.assignment_targets(pattern) };
+                    let targets = self.kotlin_components(pattern);
                     if !targets.is_empty() {
                         self.assignment_parts(targets, value, line, false);
                     }
@@ -8969,20 +8722,6 @@ fn dotted_piece(text: &str) -> bool {
             push_string(&mut out, &text);
             out.push(']');
             return out;
-        }
-        // `resiliencyChecks.creatingOutOfBoundsIndicesBehavior = .trap`: Swift's
-        // `.trap` is an implicit member, a bare name with no receiver. The lexer
-        // reads it as the name `n:trap`; read through the default arm it was the
-        // constant 0. A call on one (`.macOS("10")`) is a call_expression, so it
-        // never reaches this arm.
-        if self.language.name == "swift" && kind == "implicit_member_expression" {
-            let name = self.member_name(id);
-            if !name.is_empty() {
-                let mut out = "[\"n\",".to_string();
-                push_string(&mut out, &name);
-                out.push(']');
-                return out;
-            }
         }
         if let Some(name) = self.soft_name(id) {
             let mut out = "[\"n\",".to_string();
