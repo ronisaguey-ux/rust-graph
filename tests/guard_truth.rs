@@ -5,10 +5,9 @@
 //!
 //! 1. a value the CST wrote as `0` where the lexer followed it (`f"{a}"`) is a
 //!    loss even though both records write the same number of events;
-//! 2. a lexer call with no name in the source (`.call`) and a lexer call to a
-//!    statement keyword (`assert`) are the lexer's artefacts, not facts the
-//!    CST lost — they are accepted and counted, as is an assignment target the
-//!    lexer read off an annotation (`x: Dict[str, int] = {}` binds `Dict`);
+//! 2. a call with no name in the source (`.call`), a statement keyword
+//!    (`assert`) and an annotated target (`x: Dict[str, int] = {}`) read the
+//!    same on both paths, so the guard has nothing to excuse in them;
 //! 3. a class binding (`repo = Repo()`) the CST misses is a loss, because the
 //!    resolver's typed-variable edges come from `Facts::vars`.
 //!
@@ -99,59 +98,49 @@ fn an_interpolation_field_is_read_by_both_paths() {
     assert_eq!(verdict.accepted(), pipeline::Accepted::default(), "nothing here is a lexer artefact");
 }
 
-/// Defect 2, first shape: `f(x)(y)` has no name for the outer call, so the
-/// lexer invents `.call`. The CST must not be asked to reproduce it.
+/// Defect 2, first shape, now closed: the outer call of `f(x)(y)` has no name,
+/// and both paths record it as `.call` on the value of the inner one.
 #[test]
-fn an_anonymous_call_is_an_accepted_difference() {
+fn an_anonymous_call_is_read_by_both_paths() {
     let source = "def f(x):\n    return x\ndef g(y):\n    return f(x)(y)\n";
     let lexer = lexer_facts(source);
     let deep = deep_facts(source);
 
-    assert!(calls(&lexer).iter().any(|path| path == ".call"), "the lexer invents .call: {:?}", calls(&lexer));
-    assert!(!calls(&deep).iter().any(|path| path == ".call"), "the CST has no such name: {:?}", calls(&deep));
+    for (side, facts) in [("lexer", &lexer), ("CST", &deep)] {
+        assert!(calls(facts).iter().any(|path| path == ".call"), "the {side} records the outer call: {:?}", calls(facts));
+    }
 
     let verdict = pipeline::loses(&lexer, &deep);
-    assert!(!verdict.lost(), "an invented name is not a lost fact: {verdict:?}");
-    let accepted = verdict.accepted();
-    assert_eq!(accepted.anonymous_calls, 1);
-    assert_eq!(accepted.keyword_calls, 0);
-    assert_eq!(accepted.keyword_events, 0);
-    assert_eq!(accepted.total(), 1);
+    assert!(!verdict.lost(), "the outer call is read on both paths: {verdict:?}");
+    assert_eq!(verdict.accepted(), pipeline::Accepted::default(), "nothing is left to excuse");
 }
 
-/// Defect 2, second shape: `assert (a, b) == c` is a statement, and the lexer
-/// reads it as a call to `assert` and folds the operands into one tuple event.
-/// The CST writes an expression event for the same line but keeps the keyword
-/// and each operand as separate parts, so the shapes never compare equal.
+/// Defect 2, second shape, now closed: `assert (a, b) == c` is a statement. The
+/// lexer used to read it as a call to `assert`; neither path does.
 #[test]
-fn a_statement_keyword_read_as_a_call_is_an_accepted_difference() {
+fn a_statement_keyword_is_no_call_on_either_path() {
     let source = "def h():\n    assert (a, b) == c\n    return 1\n";
     let lexer = lexer_facts(source);
     let deep = deep_facts(source);
 
-    assert!(calls(&lexer).iter().any(|path| path == "assert"), "the lexer invents the call: {:?}", calls(&lexer));
-    assert!(!calls(&deep).iter().any(|path| path == "assert"), "the CST does not: {:?}", calls(&deep));
-    assert!(events(&lexer, "h").contains(r#"["x",2,"#), "the lexer writes the statement as an expression: {}", events(&lexer, "h"));
-    assert!(!events(&deep, "h").contains(r#"["c",0,0,[["n","a"],["n","b"]]]"#), "the CST never folds the operands into one tuple: {}", events(&deep, "h"));
+    for (side, facts) in [("lexer", &lexer), ("CST", &deep)] {
+        assert!(!calls(facts).iter().any(|path| path == "assert"), "the {side} invents a call: {:?}", calls(facts));
+        assert!(events(facts, "h").contains(r#"["x",2,"#), "the {side} writes the statement: {}", events(facts, "h"));
+    }
 
     let verdict = pipeline::loses(&lexer, &deep);
     assert!(!verdict.lost(), "a keyword statement is not a call: {verdict:?}");
-    let accepted = verdict.accepted();
-    assert_eq!(accepted.keyword_calls, 1);
-    assert_eq!(accepted.keyword_events, 1);
-    assert_eq!(accepted.anonymous_calls, 0);
-    assert_eq!(accepted.total(), 2);
+    assert_eq!(verdict.accepted(), pipeline::Accepted::default(), "nothing is left to excuse");
 }
 
-/// Defect 2 in one file: both artefacts together, and the counts are per kind.
+/// Python has no macro and no attribute, so the guard excuses no call that only
+/// the lexer read: a lost one is lost.
 #[test]
-fn both_phantoms_are_accepted_and_counted_by_kind() {
-    let source = "def f(x):\n    return x\ndef g(y):\n    return f(x)(y)\ndef h():\n    assert (a, b) == c\n    return 1\n";
-    let verdict = pipeline::loses(&lexer_facts(source), &deep_facts(source));
-    assert!(!verdict.lost(), "{verdict:?}");
-    let accepted = verdict.accepted();
-    assert_eq!((accepted.anonymous_calls, accepted.keyword_calls, accepted.keyword_events), (1, 1, 1));
-    assert_eq!(accepted.total(), 3);
+fn a_python_call_only_the_lexer_read_is_lost() {
+    let source = "def h():\n    f(a)(b)\n    return 1\n";
+    let lexer = lexer_facts(source);
+    let deep = deep_facts("def h():\n    f(a)\n    return 1\n");
+    assert!(pipeline::loses(&lexer, &deep).lost(), "the outer call is gone and nothing says so");
 }
 
 /// A positional tuple target: `repo, other = Repo(), 1` binds `repo` to the
@@ -181,24 +170,21 @@ fn a_tuple_target_class_binding_agrees_across_readers() {
     assert!(!verdict.lost(), "the readers agree on the binding: {verdict:?}");
 }
 
-/// A lexer assignment event whose target is an imported type, not a binder:
-/// `table: Dict[str, int] = {...}` is read by the one-pass lexer as an
-/// assignment to `Dict`. The CST writes the real name and the same value, so the
-/// statement is in the record — the invented binder is accepted and counted.
+/// `table: Dict[str, int] = {...}` binds `table`. The one-pass lexer used to
+/// read the annotation as the target, which the guard had to excuse.
 #[test]
-fn an_annotation_name_read_as_a_target_is_an_accepted_difference() {
+fn an_annotated_name_is_the_target_on_both_paths() {
     let source = "from typing import Dict\n\ndef f():\n    table: Dict[str, int] = {\"a\": 1}\n    return table\n";
     let lexer = lexer_facts(source);
     let deep = deep_facts(source);
 
-    assert!(events(&lexer, "f").contains(r#"["a",4,["Dict"]"#), "the lexer reads the annotation as the target: {}", events(&lexer, "f"));
-    assert!(events(&deep, "f").contains(r#"["a",4,["table"]"#), "the CST reads the name: {}", events(&deep, "f"));
+    for (side, facts) in [("lexer", &lexer), ("CST", &deep)] {
+        assert!(events(facts, "f").contains(r#"["a",4,["table"]"#), "the {side} reads the name: {}", events(facts, "f"));
+    }
 
     let verdict = pipeline::loses(&lexer, &deep);
-    assert!(!verdict.lost(), "an imported type is not a binding: {verdict:?}");
-    let accepted = verdict.accepted();
-    assert_eq!(accepted.annotation_targets, 1);
-    assert_eq!(accepted.total(), 1);
+    assert!(!verdict.lost(), "both paths bind the name: {verdict:?}");
+    assert_eq!(verdict.accepted(), pipeline::Accepted::default(), "nothing is left to excuse");
 }
 
 /// A real lost call still keeps the lexer's record: the grammar keeps an

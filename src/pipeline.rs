@@ -2643,7 +2643,7 @@ pub(crate) fn loses(lexer: &Facts, deep: &Facts) -> Verdict {
 #[cfg(all(feature = "deep", feature = "parser"))]
 pub(crate) fn loses_in(lexer: &Facts, deep: &Facts, src: &str) -> Verdict {
     let mut accepted = Accepted::default();
-    let lines = Lines { calls_only: lexer.tag == "GO", ..Lines::new(src) };
+    let lines = Lines { calls_only: matches!(lexer.tag.as_str(), "GO" | "PY"), ..Lines::new(src) };
     let macro_lines = if lines.calls_only { Vec::new() } else { macro_body_lines(src) };
     // Indexes over the CST's record, built once. The comparisons below used to
     // rescan every deep call for every lexer call — O(calls²) with an allocation
@@ -2775,7 +2775,8 @@ return verdict(Some("symbol"), detail, accepted);
                 continue;
             }
             match phantom_call(&call.path) {
-                Some(Phantom::Anonymous) => {
+                // Python's tree records the outer call of `f(x)(y)` too.
+                Some(Phantom::Anonymous) if lexer.tag != "PY" => {
                     accepted.anonymous_calls += 1;
                     continue;
                 }
@@ -2783,7 +2784,7 @@ return verdict(Some("symbol"), detail, accepted);
                     accepted.keyword_calls += 1;
                     continue;
                 }
-                None => {}
+                Some(Phantom::Anonymous) | None => {}
             }
             let name = name_of(&call.path);
             let same = (call.line.saturating_sub(1)..=call.line.saturating_add(1))
@@ -3511,6 +3512,8 @@ struct Lines<'a> {
     /// The language has no macros, attributes or match arms, so a name in front
     /// of an argument list calls. In Go `!(` negates a group and a `=>` stands
     /// in a string: read as a macro and an arm, they hid the calls near them.
+    /// Neither does its line reader take the letter in front of a quote for a
+    /// name, so a variable `r` is one beside `re.sub(r"a", b)` too.
     calls_only: bool,
 }
 
@@ -5360,7 +5363,7 @@ fn strip_literal_prefixes(mut value: String, src: &Lines<'_>, line: u32) -> Stri
     // letters after `n:`: a value with plain names and no prefix can never
     // match an atom, and building the statement's neighbourhood for it was the
     // most frequent allocation in the guard.
-    if !value.contains("n:") {
+    if src.calls_only || !value.contains("n:") {
         return value;
     }
     // Only an atom that is exactly one of the prefix letters can be removed
