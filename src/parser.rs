@@ -1200,7 +1200,12 @@ impl<'a> Parser<'a> {
             let elixir_word_cont = self.lang.tag == "EX"
                 && last.kind == Kind::Ident
                 && matches!(self.raw(last), b"and" | b"or");
-            if continues || trailing_equal || trailing_nullish || trailing_ternary || elixir_word_cont {
+            // `func` newline `swap(x, y int) {`: Go ends a line behind a name or
+            // a value, and none of these words is one.
+            let go_word_cont = self.lang.tag == "GO"
+                && last.kind == Kind::Ident
+                && matches!(self.raw(last), b"func" | b"var" | b"const" | b"type" | b"map" | b"chan" | b"struct" | b"interface" | b"go" | b"defer" | b"range" | b"case");
+            if continues || trailing_equal || trailing_nullish || trailing_ternary || elixir_word_cont || go_word_cont {
                 return;
             }
         }
@@ -6593,7 +6598,9 @@ impl<'a> Parser<'a> {
                     .get(close + 2)
                     .is_some_and(|token| self.is_op(token, b"(") || self.is_op(token, b"["))
             {
-                let names: Vec<String> = toks[inner..close].iter().filter(|t| t.kind == Kind::Ident).map(|t| self.text(t)).collect();
+                // `(v *V[K, T])`: the type's own parameters name no owner.
+                let plain = toks[inner..close].iter().take_while(|token| !self.is_op(token, b"["));
+                let names: Vec<String> = plain.filter(|t| t.kind == Kind::Ident).map(|t| self.text(t)).collect();
                 if names.len() >= 2 {
                     if let Some(first) = names.first() {
                         head.receiver = first.clone();
@@ -8342,11 +8349,11 @@ impl<'a> Parser<'a> {
         // target took the first value's class — `send = RecvChannel` — which
         // is a fact the source does not state. A target list longer than the
         // value list states no per-name class at all, so it names none.
-        // Go `var _ error = ErrorCode(0)`: the declaration is `var NAME TYPE`,
+        // Go `var _ error = ErrorCode(0)`, `const B Text = Text(a)`: the declaration is `var NAME TYPE`,
         // so the word before `=` is the type, and the binding is `NAME`. Read
         // as the target, the type named a variable of the call's class
         // (errcode/errors.go: 3 rows). `_` binds nothing at all.
-        if self.lang.tag == "GO" && self.word_at(targets, 0).as_deref() == Some("var") {
+        if self.lang.tag == "GO" && matches!(self.word_at(targets, 0).as_deref(), Some("var" | "const")) {
             match targets.get(1) {
                 Some(name) if self.raw(name) == b"_" => return,
                 Some(name) if targets.len() > 2 => {
