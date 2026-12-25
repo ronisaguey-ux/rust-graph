@@ -234,4 +234,186 @@ impl Brackets<'_> {
             types.specified |= types.user.is_none();
         }
     }
+
+    /// Whether the macro at `index` has arguments and declares, as in
+    /// `typedef REMOVE_CONST(T) Plain;` and `static DEFINE_LOCK(lock);`.
+    fn names_type(&self, index: usize) -> bool {
+        let end = self.macro_end(index);
+        let named = self.kind(end) == IDENT && matches!(self.kind(end + 1), SEMI | ASSIGN);
+        end > index + 1 && (named || self.kind(end) == SEMI && self.kind(index.wrapping_sub(1)) == KW_STATIC)
+    }
+
+    /// Whether the word at `index` stands before a type: `EXPORT int`,
+    /// `EXPORT Type name(`, but neither `Type name` nor `Type const`.
+    fn is_macro(&self, index: usize) -> bool {
+        let next = index + 1;
+        match self.kind(next) {
+            IDENT | GLOBAL => {
+                let end = self.name(next);
+                matches!(self.kind(end), IDENT | STAR | AMP | ANDAND | GLOBAL | KW_OPERATOR | KW_CONST)
+                    || self.kind(end) == LPAREN && self.constructs(next, end)
+            }
+            KW_CONST | KW_VOLATILE => {
+                let end = self.name(next + 1);
+                is_basic(self.kind(next + 1)) || end > next + 1 && matches!(self.kind(end), IDENT | STAR | AMP | ANDAND)
+            }
+            kind => is_specifier(kind) && kind != KW_ATTRIBUTE && kind != KW_ALIGNAS,
+        }
+    }
+
+    /// Whether the word at `index`, after a type, is a macro before a name.
+    fn is_macro_type(&self, index: usize) -> bool {
+        self.kind(index) == IDENT && matches!(self.kind(index + 1), IDENT | KW_OPERATOR | KW_INLINE | KW_STATIC | KW_CONST) 
+    }
+
+    /// The end of what follows a type without naming anything: `*const &`, `(*)[3]`,
+    /// `(int, char)`.
+    pub fn abstract_end(&self, index: usize, all: bool) -> usize {
+        let mut at = index;
+        loop {
+            at = match self.kind(at) {
+                STAR | AMP | ANDAND | KW_CONST | KW_VOLATILE | ELLIPSIS => at + 1,
+                KW_NOEXCEPT => self.macro_end(at),
+                LBRACKET if self.opens(at) => self.past(at),
+                LPAREN if self.opens(at) && (matches!(self.kind(at + 1), STAR | AMP | ANDAND) || self.member_pointer(at + 1).is_some() || self.parameters(at, all)) => self.past(at),
+                IDENT | GLOBAL => match self.member_pointer(at) {
+                    Some(end) => end,
+                    None => return at,
+                },
+                _ => return at,
+            }
+        }
+    }
+
+    /// The end of `Class::*`, if that stands at `index`.
+    pub fn member_pointer(&self, index: usize) -> Option<usize> {
+        let end = self.name(index);
+        (end > index && self.kind(end) == SCOPE && self.kind(end + 1) == STAR).then_some(end + 2)
+    }
+
+    /// Where the pointers at `index` end and the name after them begins.
+    pub fn pointers(&self, index: usize) -> usize {
+        let mut at = index;
+        loop {
+            at = match self.kind(at) {
+                STAR | AMP | ANDAND | KW_CONST | KW_VOLATILE | ELLIPSIS => at + 1,
+                KW_ATTRIBUTE => self.attribute(at).max(at + 1),
+                IDENT | GLOBAL => match self.member_pointer(at) {
+                    Some(end) => end,
+                    // `void *EXPORT name(`
+                    None if self.kind(at) == IDENT && at > index && matches!(self.kind(at + 1), IDENT | GLOBAL) => at + 1,
+                    None => return at,
+                },
+                _ => return at,
+            }
+        }
+    }
+
+    /// The end of the name that is declared at `index`, after its pointers:
+    /// `Foo::bar`, `operator+`, `~Foo`, `(*name)`.
+    pub fn declared(&self, index: usize) -> usize {
+        match self.kind(index) {
+            KW_OPERATOR => self.operator(index),
+            TILDE => index + 2,
+            LPAREN => self.past(index),
+            _ => {
+                let end = self.name(index);
+                match self.kind(end + 1) {
+                    _ if end == index || self.kind(end) != SCOPE => end,
+                    KW_OPERATOR => self.operator(end + 1),
+                    TILDE => end + 3,
+                    _ => end,
+                }
+            }
+        }
+    }
+
+    /// Whether the brackets at `open` hold parameters rather than arguments.
+    /// With `all`, names that could be either are parameters.
+    pub fn parameters(&self, open: usize, all: bool) -> bool {
+        let (mut at, close, mut sure) = (open + 1, self.mate(open), all);
+        if at == close {
+            return all;
+        }
+        while at < close {
+            let end = self.comma(at, close);
+            match self.parameter(at, end) {
+                None => return false,
+                Some(certain) => sure |= certain,
+            }
+            at = end + 1;
+        }
+        sure
+    }
+
+    /// Whether `start..end` declares a parameter, and if it can be nothing else.
+    fn parameter(&self, start: usize, end: usize) -> Option<bool> {
+        if self.kind(start) == ELLIPSIS && start + 1 == end {
+            return Some(true);
+        }
+        let types = self.types(start);
+        if !types.typed() || types.end > end {
+            return None;
+        }
+        let mut at = self.pointers(types.end);
+        let named = matches!(self.kind(at), IDENT | LPAREN) && at < end;
+        if named {
+            at = self.declared(at);
+        }
+        at = self.abstract_end(at, true);
+        while at < end && self.kind(at) == IDENT || self.attribute(at) > at {
+            at = self.attribute(at).max(self.macro_end(at).min(end));
+        }
+        // `a * b` multiplies as well, `f(a)` calls and `a[i]` takes an element;
+        // `a b` does none of it.
+        let call = named && self.kind(types.end) == LPAREN || matches!(self.kind(types.end), ELLIPSIS | LBRACKET);
+        let product = named && types.end + 1 < end && self.kind(types.end) != IDENT;
+        let certain = types.specified && !(call && types.user.is_none()) || types.end < end && !product && !call;
+        (at == end || self.kind(at) == ASSIGN).then_some(certain)
+    }
+
+    /// The next `,` from `index` that is in no bracket, or the end of the list.
+    pub fn comma(&self, index: usize, limit: usize) -> usize {
+        self.find(index, limit, |kind| kind == COMMA)
+    }
+
+    /// The first token outside brackets that `stops`, or `limit`.
+    pub fn find(&self, index: usize, limit: usize, stops: impl Fn(Kind) -> bool) -> usize {
+        let mut at = index;
+        while at < limit && !stops(self.kind(at)) {
+            at = self.past(at);
+        }
+        at.min(limit)
+    }
+
+    /// The last brackets after the name of a function, which are the second
+    /// ones in `LITERAL(_km)(double length)`.
+    pub fn header(&self, open: usize) -> usize {
+        let mut open = open;
+        while self.kind(open) == LPAREN && self.kind(self.past(open)) == LPAREN {
+            open = self.past(open);
+        }
+        open
+    }
+
+    /// The end of what may follow the parameters of a function.
+    pub fn tail(&self, index: usize) -> usize {
+        let mut at = index;
+        loop {
+            let attribute = self.attribute(at);
+            at = match self.kind(at) {
+                _ if attribute > at => attribute,
+                KW_CONST | KW_VOLATILE | KW_MUTABLE | KW_CONSTEXPR | KW_OVERRIDE | KW_FINAL | AMP | ANDAND => at + 1,
+                KW_NOEXCEPT | KW_THROW | IDENT => self.macro_end(at),
+                ARROW => {
+                    let types = self.types(at + 1);
+                    if !types.typed() {
+                        return at;
+                    }
+                    self.abstract_end(types.end, true)
+                }
+                _ => return at,
+            }
+        }
+    }
 }
