@@ -604,7 +604,9 @@ impl<'a> Walker<'a> {
                     if b == b'=' {
                         let prev = if j > 0 { sb[j - 1] } else { b' ' };
                         let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
-                        if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                        let is_shift = j >= 2
+                            && ((prev == b'<' && sb[j - 2] == b'<') || (prev == b'>' && sb[j - 2] == b'>'));
+                        if (!matches!(prev, b'=' | b'!' | b'<' | b'>') || is_shift) && next != b'=' {
                             eq_i = Some(j);
                             // Also capture any chained `p->ST = ...`
                             let lhs_c = seg[..j].trim().replace(" -> ", ".").replace("->", ".");
@@ -650,19 +652,34 @@ impl<'a> Walker<'a> {
                             a_targets.push(".".to_string());
                         }
                     }
-                    // Comma-separated multi-targets (e.g. `emit {\b, symbol offset=0x%x}` -> `["b","offset"]`)
-                    if lhs_norm.contains(',') {
-                        let mut mt: Vec<String> = Vec::new();
-                        for cp in lhs_norm.split(',') {
-                            if let Some(lw) = cp.split_whitespace().last() {
-                                let c = lw.trim_start_matches(['*', '&', '$', '(', '{', '\\', '"', '\'']).trim_end_matches(['.', ')', '}']);
-                                if !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
-                                    mt.push(c.to_string());
+                    // Comma-separated multi-targets (e.g. `emit {\b, symbol offset=0x%x}` -> `["b","offset"]`),
+                    // including statements continued across preceding operator-ending lines (`*/`, `,`, `\`).
+                    let mut cont_lhs = String::new();
+                    let mut start = idx;
+                    while start > 0 && idx - start < 8 && Self::tcl_line_continues(line_tr[start - 1]) {
+                        start -= 1;
+                    }
+                    if start < idx && line_tr[start..idx].iter().any(|l| l.contains(',')) {
+                        for l in &line_tr[start..idx] {
+                            cont_lhs.push_str(l);
+                            cont_lhs.push(' ');
+                        }
+                        cont_lhs.push_str(&lhs_norm);
+                    }
+                    for cand_lhs in [lhs_norm.as_str(), cont_lhs.as_str()] {
+                        if cand_lhs.contains(',') {
+                            let mut mt: Vec<String> = Vec::new();
+                            for cp in cand_lhs.split(',') {
+                                if let Some(lw) = cp.split_whitespace().last() {
+                                    let c = lw.trim_start_matches(['*', '&', '$', '(', '{', '\\', '"', '\'']).trim_end_matches(['.', ')', '}']);
+                                    if !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+                                        mt.push(c.to_string());
+                                    }
                                 }
                             }
-                        }
-                        if mt.len() > 1 {
-                            a_multi_targets.push(mt);
+                            if mt.len() > 1 && !a_multi_targets.contains(&mt) {
+                                a_multi_targets.push(mt);
+                            }
                         }
                     }
                 }
@@ -740,7 +757,7 @@ impl<'a> Walker<'a> {
                     }).collect();
                     push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped},0]", joined.join(",")));
                 }
-                self.tcl_continued_events(idx, line, &line_tr, si, &a_targets, &wrapped);
+                self.tcl_continued_events(idx, line, &line_tr, si, &a_targets, &a_multi_targets, &wrapped);
             }
         }
     }
@@ -757,6 +774,7 @@ impl<'a> Walker<'a> {
         lines: &[&str],
         si: usize,
         a_targets: &[String],
+        a_multi_targets: &[Vec<String>],
         wrapped: &str,
     ) {
         let mut start = idx;
@@ -781,6 +799,21 @@ impl<'a> Walker<'a> {
             let mut ts = String::new();
             push_string(&mut ts, t);
             let ev = format!("[\"a\",{start_line},[{ts}],{wrapped},0]");
+            if !events.is_empty() {
+                events.push(',');
+            }
+            events.push_str(&ev);
+        }
+        for mt in a_multi_targets {
+            let joined: Vec<String> = mt
+                .iter()
+                .map(|t| {
+                    let mut ts = String::new();
+                    push_string(&mut ts, t);
+                    ts
+                })
+                .collect();
+            let ev = format!("[\"a\",{start_line},[{}],{wrapped},0]", joined.join(","));
             if !events.is_empty() {
                 events.push(',');
             }
