@@ -8,7 +8,7 @@ pub enum Blocks {
     Brace,
     /// Significant indentation (Python, Nim).
     Indent,
-    /// Keyword-opened blocks closed by `end` (Ruby, Lua, Julia, MATLAB, Elixir).
+    /// Keyword-opened blocks closed by `end` (Ruby, Julia, MATLAB, Elixir).
     End,
     /// `procedure X; begin ... end;` (Pascal family).
     BeginEnd,
@@ -432,15 +432,10 @@ pub const LANGUAGES: &[Language] = &[
         name: "Lua",
         tag: "LUA",
         extensions: &["lua"],
-        blocks: Blocks::End,
         line_comments: &["--"],
         block_comments: &[("--[[", "]]")],
-        semicolons: false,
-            defs: &["function"],
+        defs: &["function"],
         classes: &[],
-        openers: &["if", "for", "while", "repeat"],
-        closers: &["end", "until"],
-        inline_openers: &["function"],
         imports: Imports::Path,
         import_words: &["require"],
         ..BASE
