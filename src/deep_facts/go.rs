@@ -936,37 +936,6 @@ impl<'a> Walker<'a> {
                 if self.is_layout(child) || matches!(kind, "," | "=" | "(" | ")") {
                     continue;
                 }
-                if kind == "function_type" {
-                    let inner = self.children(child);
-                    let lists: Vec<u32> = inner
-                        .iter()
-                        .copied()
-                        .filter(|&row| self.kind(row) == "parameter_list")
-                        .collect();
-                    if let Some(&params) = lists.first() {
-                        let args = self.arguments(params);
-                        // The call atom has to name an entry in the symbol's call
-                        // table or the guard folds it back to the receiver.
-                        let index = self.push_call("func".to_string(), self.line(child));
-                        parts.push(format!("[\"c\",{index},0,{args}]"));
-                    }
-                    // `func(int) error`: an unparenthesised single result is a
-                    // name of its own beside the type's call. A parenthesised
-                    // result list (a second parameter list) is no name at all.
-                    if lists.len() == 1 {
-                        let result = inner.iter().copied().find(|&row| {
-                            !self.is_layout(row)
-                                && !matches!(self.kind(row), "func" | "parameter_list" | "pointer_type" | "map_type" | "slice_type" | "array_type")
-                        });
-                        if let Some(result) = result {
-                            let value = self.decl_value(result);
-                            if !value.is_empty() {
-                                parts.push(value);
-                            }
-                        }
-                    }
-                    continue;
-                }
                 let value = self.decl_value(child);
                 if !value.is_empty() {
                     parts.push(value);
@@ -1305,6 +1274,33 @@ impl<'a> Walker<'a> {
                 _ => format!("[\"m\",[{}]]", items.join(",")),
             };
         }
+        // `s = {"foo"}`: a literal that holds one constant is a literal still.
+        if kind == "literal_value" && self.language.name == "go" {
+            let mut elements = self.children(id).into_iter().filter(|&child| !matches!(self.kind(child), "{" | "}" | ","));
+            if let (Some(only), None) = (elements.next(), elements.next()) {
+                if self.node(only).first_child == NONE && self.decl_value(only) == "0" {
+                    return "[\"m\",[0]]".to_string();
+                }
+            }
+        }
+        // `"" +` newline `"\x00\x01" + // 0x00041`: a Go chain nests one level per
+        // operator, and a table of 300 rows is deeper than a value is read. Its
+        // operands are one merge, as the one-pass reader writes them.
+        if kind == "binary_expression" && self.language.name == "go" {
+            let mut parts = Vec::new();
+            let mut pending = vec![id];
+            while let Some(operand) = pending.pop() {
+                if self.kind(operand) == "binary_expression" {
+                    pending.extend(self.children(operand).into_iter().rev());
+                    continue;
+                }
+                let value = self.decl_value(operand);
+                if !value.is_empty() {
+                    parts.push(value);
+                }
+            }
+            return format!("[\"m\",[{}]]", parts.join(","));
+        }
         // `new int[n]`, `new byte[len]`: an array creation states a type and
         // the sizes it is made with, and it calls nothing. Written as an
         // anonymous call (the callee is a primitive, the size is a
@@ -1640,7 +1636,7 @@ impl<'a> Walker<'a> {
                 let mut cur = object;
                 let mut has_go_assert = false;
                 if self.language.name == "go" {
-                    while self.kind(cur) == "selector_expression" {
+                    while matches!(self.kind(cur), "selector_expression" | "index_expression") {
                         if let Some(inner) = self.children(cur).into_iter().find(|&c| !self.is_layout(c)) {
                             cur = inner;
                         } else {
