@@ -68,7 +68,6 @@ mod scala;
 mod shell;
 mod solidity;
 mod sql;
-#[path = "swift_walk.rs"]
 mod swift;
 mod tcl;
 mod typescript;
