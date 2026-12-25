@@ -49,6 +49,12 @@ mod nim;
 pub(crate) mod nim_record;
 #[path = "parser/nim_tree.rs"]
 pub(crate) mod nim_tree;
+#[path = "parser/vbnet.rs"]
+pub(crate) mod vbnet;
+#[path = "parser/vbnet_record.rs"]
+pub(crate) mod vbnet_record;
+#[path = "parser/vbnet_tree.rs"]
+pub(crate) mod vbnet_tree;
 #[path = "parser/r.rs"]
 mod r;
 #[path = "parser/r_record.rs"]
@@ -443,6 +449,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "RB" {
             self.run_ruby();
+            return self.facts;
+        }
+        if self.lang.tag == "VB" {
+            self.run_vbnet();
             return self.facts;
         }
         if self.lang.tag == "NIM" {

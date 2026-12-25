@@ -45,6 +45,12 @@ pub(crate) mod nim_scan;
 #[path = "../crates/deep-grammars/src/batch_e/nim_tokens.rs"]
 pub(crate) mod nim_tokens;
 
+/// The Visual Basic cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_f/visual_basic_scan.rs"]
+pub(crate) mod visual_basic_scan;
+#[path = "../crates/deep-grammars/src/batch_f/visual_basic_tokens.rs"]
+pub(crate) mod visual_basic_tokens;
+
 /// The Haskell cutter, one for both readers.
 #[path = "../crates/deep-grammars/src/batch_e/haskell_scan.rs"]
 pub(crate) mod haskell_scan;
