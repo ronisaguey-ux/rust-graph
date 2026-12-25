@@ -689,6 +689,7 @@ pub const LANGUAGES: &[Language] = &[
         blocks: Blocks::Column,
         block_comments: &[("(*", "*)")],
         quotes: b"\"",
+        triple_quotes: true,
         semicolons: false,
         apply_calls: true,
         defs: &["let"],

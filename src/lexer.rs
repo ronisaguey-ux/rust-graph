@@ -683,9 +683,10 @@ impl<'a> Lexer<'a> {
         let mut parts = Vec::new();
         while self.pos < self.src.len() {
             let rest = &self.src[self.pos..];
-            // A Kotlin raw string has no escapes and closes with the last three
-            // of a run of quotes: `"""src="x""""` ends in one of its own.
-            let raw = close.len() == 3 && self.lang.tag == "KT";
+            // Kotlin and F# raw triple-quoted strings have no escapes and close
+            // with the last three of a run of quotes: `"""src="x""""` ends in
+            // one of its own.
+            let raw = close.len() == 3 && matches!(self.lang.tag, "KT" | "FS");
             if rest.starts_with(close) {
                 self.pos += close.len();
                 while raw && self.peek(0) == close[0] {
@@ -1764,9 +1765,9 @@ impl<'a> Lexer<'a> {
             }
             return self.token(Kind::Str, start, line, col);
         }
-        // A C# verbatim string (`@"..."`, `$@"..."`, `@$"..."`) spans lines,
+        // A C# or F# verbatim string (`@"..."`, `$@"..."`, `@$"..."`) spans lines,
         // treats `\` as literal, and escapes a quote by doubling it (`""`).
-        if self.lang.tag == "CS" {
+        if matches!(self.lang.tag, "CS" | "FS") {
             let prefix = match (byte, self.peek(1), self.peek(2)) {
                 (b'@', b'"', _) => 1,
                 (b'$', b'@', b'"') | (b'@', b'$', b'"') => 2,
@@ -1774,7 +1775,7 @@ impl<'a> Lexer<'a> {
             };
             if prefix > 0 {
                 self.pos += prefix + 1;
-                let interp = if prefix == 2 { Interp::PyFormat } else { Interp::None };
+                let interp = if prefix == 2 && self.lang.tag == "CS" { Interp::PyFormat } else { Interp::None };
                 let parts = self.scan_verbatim(interp);
                 let mut token = self.token(Kind::Str, start, line, col);
                 if !parts.is_empty() {
@@ -2131,5 +2132,11 @@ mod tests {
     fn tcl_pure_digit_dollar_is_num_while_alnum_stays_ident() {
         let src_text = "set x {$1$}\nputs $4 $2dhampm\n";
         assert_eq!(words("tcl", src_text), ["set", "x", "puts", "2dhampm"]);
+    }
+
+    #[test]
+    fn fsharp_verbatim_and_triple_quoted_strings_do_not_leak_code() {
+        let src_text = "let a = @\"line1 \"\"quoted\"\"\nfakeCall(x) don't leak\"\nlet b = \"\"\"has \"quote\" and \\ and\nfake2(y)\"\"\"\nlet c = $\"\"\"/doc[contains(@name, \":{xmlName}\")]\"\"\"\nlet after_ok = 1\n";
+        assert_eq!(words("fs", src_text), ["let", "a", "let", "b", "let", "c", "let", "after_ok"]);
     }
 }
