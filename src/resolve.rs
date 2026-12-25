@@ -2,6 +2,7 @@
 //! to what the tree implies, and stops at a tie: an ambiguous name is reported
 //! as unresolved rather than guessed.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -338,6 +339,14 @@ pub struct Resolver<'a, S: ImportSource> {
     prefer_setter: bool,
     /// The table that each Lua file returns.
     tables: HashMap<u32, Rc<str>>,
+    /// Per importing file, module text -> resolved file. module_file is pure
+    /// over the sealed index, and a JS file of 50 imports asks the same module
+    /// path from every call site: without this the resolution ran once per call.
+    module_cache: RefCell<HashMap<u32, HashMap<String, Option<u32>>>>,
+    /// Per (importing file, name, depth, glob) lookup inside a file's import graph.
+    in_file_cache: HashMap<(u32, String, usize, Option<u32>), Option<(Row, bool)>>,
+    /// Per (importing file, import, rest path, depth) follow through an import.
+    through_cache: HashMap<(u32, u8, String, String, String, String, usize), Option<(Row, bool)>>,
 }
 
 
@@ -444,6 +453,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             import_index: None,
             prefer_setter: false,
             tables: HashMap::new(),
+            module_cache: RefCell::new(HashMap::new()),
+            in_file_cache: HashMap::new(),
+            through_cache: HashMap::new(),
         }
     }
 
@@ -643,6 +655,15 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     fn module_file(&self, module: &str, from: u32) -> Option<u32> {
+        if let Some(found) = self.module_cache.borrow().get(&from).and_then(|by_module| by_module.get(module)) {
+            return *found;
+        }
+        let found = self.module_file_uncached(module, from);
+        self.module_cache.borrow_mut().entry(from).or_default().insert(module.to_string(), found);
+        found
+    }
+
+    fn module_file_uncached(&self, module: &str, from: u32) -> Option<u32> {
         let importer = self.index.paths[from as usize].as_str();
         let dir = parent(importer);
         if !module.starts_with('.') {
@@ -704,6 +725,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
 
     /// `names` looked up in a file, following what that file re-exports.
     fn in_file(&mut self, file: u32, names: &[&str], depth: usize, glob_from: Option<u32>) -> Option<(Row, bool)> {
+        let key = (file, names.join("\0"), depth, glob_from);
+        if let Some(hit) = self.in_file_cache.get(&key) {
+            return *hit;
+        }
+        let found = self.in_file_uncached(file, names, depth, glob_from);
+        self.in_file_cache.insert(key, found);
+        found
+    }
+
+    fn in_file_uncached(&mut self, file: u32, names: &[&str], depth: usize, glob_from: Option<u32>) -> Option<(Row, bool)> {
         // `import def from './x'` and `export { default as Bar } from './b'`
         // name the module's default export, which has no name of its own in the
         // import table. The file's one top-level declaration is it; a file
@@ -1179,10 +1210,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
 
     /// Follow one import, with `rest` the path still to apply after it.
     fn through(&mut self, import: &Import, rest: &[&str], from: u32, depth: usize) -> Option<(Row, bool)> {
+        let key = (from, import.kind, import.module.clone(), import.name.clone(), import.alias.clone(), rest.join("\0"), depth);
+        if let Some(hit) = self.through_cache.get(&key) {
+            return *hit;
+        }
         let rest_owned: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
         let mut queue = VecDeque::new();
         self.enqueue_through(import, &rest_owned, from, depth, &mut queue);
-        self.search_imports(queue)
+        let found = self.search_imports(queue);
+        self.through_cache.insert(key, found);
+        found
     }
 
     fn typed_method(&mut self, file: u32, facts: &Facts, var: &str, name: &str) -> Option<(Row, &'static str)> {
