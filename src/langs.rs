@@ -585,6 +585,7 @@ pub const LANGUAGES: &[Language] = &[
         defs: &["sub", "function"],
         classes: &[],
         call_words: &["call"],
+        member_calls: true,
         ..BASE
     },
     Language {

@@ -121,6 +121,23 @@ End Namespace
 }
 
 #[test]
+fn a_bare_call_in_a_class_is_its_own_method_first() {
+    let body = "Class A
+    Sub Clear()
+    End Sub
+End Class
+Class B
+    Sub Clear()
+    End Sub
+    Sub Reset()
+        Clear()
+    End Sub
+End Class
+";
+    both("member", body, &[r#"["clear",9,"a.vb:b.clear",null,0]"#], &[]);
+}
+
+#[test]
 fn strings_handlers_lambdas_and_queries_hold_calls() {
     let body = "Sub Run()
     Dim s = $\"{Name(1)} and {Other(2):N2}\"
