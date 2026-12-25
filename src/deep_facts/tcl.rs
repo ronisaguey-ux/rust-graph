@@ -65,29 +65,40 @@ impl<'a> Walker<'a> {
             }
         }
 
-        let mut sym_meta: Vec<(usize, u32, u8)> = self
+        let mut proc_meta: Vec<(u32, usize)> = self
             .facts
             .symbols
             .iter()
             .enumerate()
             .skip(1)
-            .map(|(i, s)| (i, s.line, s.kind))
+            .filter(|(_, s)| s.kind == 1)
+            .map(|(i, s)| (s.line, i))
             .collect();
-        sym_meta.sort_by_key(|&(_, sl, _)| sl);
+        proc_meta.sort_by_key(|&(sl, _)| sl);
 
         let enclosing_syms = |line: u32| -> Vec<usize> {
             let mut out: Vec<usize> = vec![0];
-            let mut procs: Vec<usize> = Vec::new();
-            for &(si, sl, sk) in &sym_meta {
-                if sl <= line && sk == 1 {
-                    procs.push(si);
-                }
-            }
-            for &si in procs.iter().rev().take(2) {
+            let end = proc_meta.partition_point(|&(sl, _)| sl <= line);
+            for &(_, si) in proc_meta[..end].iter().rev().take(2) {
                 if !out.contains(&si) { out.push(si); }
             }
             out
         };
+
+        // Pre-index existing CST calls per symbol by line so Pass 2a deduplicates in O(1)
+        // instead of scanning the growing `calls` Vec on every line.
+        let existing_calls: Vec<std::collections::HashMap<u32, Vec<String>>> = self
+            .facts
+            .symbols
+            .iter()
+            .map(|s| {
+                let mut m: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
+                for c in &s.calls {
+                    m.entry(c.line).or_default().push(c.path.clone());
+                }
+                m
+            })
+            .collect();
 
         // Pass 2a: Emit calls per line
         for idx in 0..n_lines {
@@ -201,7 +212,10 @@ impl<'a> Walker<'a> {
             }
             for c in &line_calls {
                 for &si in &targets_syms {
-                    if !self.facts.symbols[si].calls.iter().any(|x| x.line == line && x.path == *c) {
+                    let already = existing_calls[si]
+                        .get(&line)
+                        .is_some_and(|v| v.iter().any(|p| p == c));
+                    if !already {
                         self.facts.symbols[si].calls.push(Call { path: c.clone(), line });
                     }
                 }
@@ -284,9 +298,7 @@ impl<'a> Walker<'a> {
             (raw_delta, opens_block)
         };
 
-        let tcl_cont = |s: &str| -> bool {
-            s.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '=', ','])
-        };
+        let tcl_cont = |s: &str| -> bool { Self::tcl_line_continues(s) };
         // Match the one-pass lexer's quote scanner: `\` only escapes inside `"..."`,
         // so `puts "a \"b\""` is balanced while `set x {foo \"bar}` leaves `"` unclosed.
         let scan_dq_state = |s: &str| -> (bool, bool) {
@@ -431,17 +443,17 @@ impl<'a> Walker<'a> {
         let mut line_has_esc_dq: Vec<bool> = Vec::with_capacity(n_lines);
         let mut line_cont: Vec<bool> = Vec::with_capacity(n_lines);
         let mut line_last_word: Vec<String> = Vec::with_capacity(n_lines);
-        let next_code_idx = |from: usize| -> Option<usize> {
-            let mut k = from + 1;
-            while k < n_lines {
+        let mut next_code: Vec<Option<usize>> = vec![None; n_lines];
+        {
+            let mut nxt: Option<usize> = None;
+            for k in (0..n_lines).rev() {
+                next_code[k] = nxt;
                 let s = lines[k].trim();
                 if !s.is_empty() && !s.starts_with('#') {
-                    return Some(k);
+                    nxt = Some(k);
                 }
-                k += 1;
             }
-            None
-        };
+        }
         for (lidx, &raw) in lines.iter().enumerate() {
             let tr = raw.trim();
             let skip = tr.is_empty() || (tr.starts_with('#') && !tr.contains('"') && !tr.contains('$') && !tr.contains("::"));
@@ -466,9 +478,9 @@ impl<'a> Walker<'a> {
                 line_parts.push(parts);
                 line_lparen.push(lc);
                 line_space.push(sc);
-                let n1_idx = next_code_idx(lidx);
+                let n1_idx = next_code[lidx];
                 let next1 = n1_idx.map(|k| lines[k].trim()).unwrap_or("");
-                let next2 = n1_idx.and_then(next_code_idx).map(|k| lines[k].trim()).unwrap_or("");
+                let next2 = n1_idx.and_then(|k| next_code[k]).map(|k| lines[k].trim()).unwrap_or("");
                 let (raw_delta, opens_block) = tcl_brace_info(tr, next1, next2);
                 line_delta.push(raw_delta);
                 line_opens_block.push(opens_block);
@@ -892,7 +904,7 @@ impl<'a> Walker<'a> {
     /// A line whose last byte is an operator leaves the one-pass statement
     /// open, so the next line continues it.
     fn tcl_line_continues(line: &str) -> bool {
-        line.ends_with(['\\', '-', '+', '*', '/', '&', '|', '.', ':', '$', '<', '>', '=', ','])
+        line.ends_with(['\\', '-', '+', '*', '/', '%', '^', '~', '&', '|', '.', ':', '$', '<', '>', '=', ','])
     }
 }
 
