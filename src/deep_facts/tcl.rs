@@ -216,10 +216,10 @@ impl<'a> Walker<'a> {
             safe_call_idx.push(pos);
         }
 
-        // Track open `(` / `[` and non-block `{` to match `parser.rs::is_block_opener`:
-        // a trailing block-opening `{` (`namespace eval ... {`, `if {...} {`, `proc f {x} {`)
-        // flushes the statement in the one-pass parser and must not pull 450 lines of body.
-        let tcl_delta = |s: &str, next_s: &str| -> i32 {
+        // Separate exact net bracket/brace balance (`raw_delta`, used inside the
+        // lookahead so nested `{ ... }` always balances) from whether a starting
+        // line's trailing `{` opens a statement block in `parser.rs::brace_opens_block`.
+        let tcl_brace_info = |s: &str, next1: &str, next2: &str| -> (i32, bool) {
             let mut paren = 0i32;
             let mut brace = 0i32;
             for &b in s.as_bytes() {
@@ -231,24 +231,57 @@ impl<'a> Walker<'a> {
                     _ => {}
                 }
             }
-            if paren > 0 {
-                return paren + brace.max(0);
+            let raw_delta = paren + brace;
+            if paren != 0 || brace != 1 {
+                return (raw_delta, false);
             }
-            if brace > 0 {
-                let trim = s.trim_end();
-                if !trim.ends_with('{') {
-                    return paren + brace;
-                }
-                let is_proc_args = trim.starts_with("proc ") && trim.matches('{').count() == 1;
-                let before = trim[..trim.len() - 1].trim_end();
-                let op_before = before.ends_with(['=', ',', ':', '(', '[', '+', '-', '*', '/', '&', '|', '?', '!', '<', '>']);
-                let field_ahead = next_s.contains(':') || next_s.ends_with(',');
-                if is_proc_args || op_before || field_ahead {
-                    return paren + brace;
-                }
-                return paren;
+            let trim = s.trim_end();
+            if !trim.ends_with('{') {
+                return (raw_delta, false);
             }
-            paren + brace
+            let before = trim[..trim.len() - 1].trim_end();
+            let last_byte = before.bytes().last();
+            let ends_ident = last_byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let is_proc_ident = ends_ident
+                && (trim.starts_with("proc ") || trim.contains(" proc ") || trim.contains("\tproc "));
+            let op_before = last_byte.is_some_and(|b| {
+                !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b')' | b'>' | b']' | b'}' | b'"' | b'\'')
+            });
+            let last_word = before
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            let value_word = ends_ident
+                && matches!(last_word, "return" | "import" | "export" | "const" | "let" | "var" | "type");
+            let has_assign = !before.ends_with(')') && {
+                let bb = before.as_bytes();
+                let mut found = false;
+                let mut d = 0i32;
+                for (j, &b) in bb.iter().enumerate() {
+                    match b {
+                        b'(' | b'[' | b'{' => d += 1,
+                        b')' | b']' | b'}' => d -= 1,
+                        b'=' if d == 0 => {
+                            let prev = if j > 0 { bb[j - 1] } else { b' ' };
+                            let next = if j + 1 < bb.len() { bb[j + 1] } else { b' ' };
+                            if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                                found = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            };
+            let next1_no_ns = next1.replace("::", "");
+            let field_ahead = ends_ident
+                && (next1_no_ns.contains(':')
+                    || next1.contains(',')
+                    || next1.contains('}')
+                    || next2.starts_with('}'));
+            let opens_block = !(is_proc_ident || op_before || value_word || has_assign || field_ahead);
+            (raw_delta, opens_block)
         };
 
         let tcl_cont = |s: &str| -> bool {
@@ -393,13 +426,24 @@ impl<'a> Walker<'a> {
         let mut line_lparen: Vec<usize> = Vec::with_capacity(n_lines);
         let mut line_space: Vec<usize> = Vec::with_capacity(n_lines);
         let mut line_delta: Vec<i32> = Vec::with_capacity(n_lines);
+        let mut line_opens_block: Vec<bool> = Vec::with_capacity(n_lines);
         let mut line_unclosed_dq: Vec<bool> = Vec::with_capacity(n_lines);
         let mut line_has_esc_dq: Vec<bool> = Vec::with_capacity(n_lines);
         let mut line_cont: Vec<bool> = Vec::with_capacity(n_lines);
         let mut line_last_word: Vec<String> = Vec::with_capacity(n_lines);
+        let next_code_idx = |from: usize| -> Option<usize> {
+            let mut k = from + 1;
+            while k < n_lines {
+                let s = lines[k].trim();
+                if !s.is_empty() && !s.starts_with('#') {
+                    return Some(k);
+                }
+                k += 1;
+            }
+            None
+        };
         for (lidx, &raw) in lines.iter().enumerate() {
             let tr = raw.trim();
-            let next_tr = lines.get(lidx + 1).map(|l| l.trim()).unwrap_or("");
             let skip = tr.is_empty() || (tr.starts_with('#') && !tr.contains('"') && !tr.contains('$') && !tr.contains("::"));
             line_tr.push(tr);
             line_skip.push(skip);
@@ -408,6 +452,7 @@ impl<'a> Walker<'a> {
                 line_lparen.push(0);
                 line_space.push(0);
                 line_delta.push(0);
+                line_opens_block.push(false);
                 line_unclosed_dq.push(false);
                 line_has_esc_dq.push(false);
                 line_cont.push(false);
@@ -421,7 +466,12 @@ impl<'a> Walker<'a> {
                 line_parts.push(parts);
                 line_lparen.push(lc);
                 line_space.push(sc);
-                line_delta.push(tcl_delta(tr, next_tr));
+                let n1_idx = next_code_idx(lidx);
+                let next1 = n1_idx.map(|k| lines[k].trim()).unwrap_or("");
+                let next2 = n1_idx.and_then(next_code_idx).map(|k| lines[k].trim()).unwrap_or("");
+                let (raw_delta, opens_block) = tcl_brace_info(tr, next1, next2);
+                line_delta.push(raw_delta);
+                line_opens_block.push(opens_block);
                 let (unclosed_dq, outer_esc_dq) = scan_dq_state(tr);
                 line_unclosed_dq.push(unclosed_dq);
                 line_has_esc_dq.push(outer_esc_dq);
@@ -447,7 +497,7 @@ impl<'a> Walker<'a> {
             let mut lparen_count: usize = line_lparen[idx];
             let mut space_count: usize = line_space[idx];
 
-            let mut depth = line_delta[idx];
+            let mut depth = if line_opens_block[idx] { 0 } else { line_delta[idx] };
             let mut in_dq = line_unclosed_dq[idx];
             let mut prev_ended_dot = tr.ends_with('.');
             let mut prev_cont = line_cont[idx] || in_dq || tr.contains("%TYPE%") || tr.contains("%COMPILEDDEFS%");
@@ -552,7 +602,12 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            let (n_calls, n_zeros) = if base_parts.is_empty() && lparen_count == 0 && !in_dq {
+            let (n_calls, n_zeros) = if lines_scanned == 1
+                && space_count <= 2
+                && base_parts.is_empty()
+                && lparen_count == 0
+                && !in_dq
+            {
                 (1usize, 1usize)
             } else if in_dq {
                 (600usize, 400usize)
@@ -653,16 +708,15 @@ impl<'a> Walker<'a> {
                         }
                     }
                     // Comma-separated multi-targets (e.g. `emit {\b, symbol offset=0x%x}` -> `["b","offset"]`),
-                    // including statements continued across preceding operator-ending lines (`*/`, `,`, `\`).
+                    // including statements continued across preceding operator-ending lines (`*/`, `,`, `.`, `\`).
                     let mut cont_lhs = String::new();
-                    let mut start = idx;
-                    while start > 0 && idx - start < 8 && Self::tcl_line_continues(line_tr[start - 1]) {
-                        start -= 1;
-                    }
+                    let start = Self::tcl_continued_start(idx, &line_tr);
                     if start < idx && line_tr[start..idx].iter().any(|l| l.contains(',')) {
                         for l in &line_tr[start..idx] {
-                            cont_lhs.push_str(l);
-                            cont_lhs.push(' ');
+                            if !l.is_empty() && !l.starts_with('#') {
+                                cont_lhs.push_str(l);
+                                cont_lhs.push(' ');
+                            }
                         }
                         cont_lhs.push_str(&lhs_norm);
                     }
@@ -777,10 +831,7 @@ impl<'a> Walker<'a> {
         a_multi_targets: &[Vec<String>],
         wrapped: &str,
     ) {
-        let mut start = idx;
-        while start > 0 && idx - start < 8 && Self::tcl_line_continues(lines[start - 1]) {
-            start -= 1;
-        }
+        let start = Self::tcl_continued_start(idx, lines);
         let start_line = (start + 1) as u32;
         if start_line == line {
             return;
@@ -819,6 +870,23 @@ impl<'a> Walker<'a> {
             }
             events.push_str(&ev);
         }
+    }
+
+    /// Walk back across preceding lines ending in a continuation operator,
+    /// skipping blank lines and `#`-comment lines just as the one-pass lexer does.
+    fn tcl_continued_start(idx: usize, lines: &[&str]) -> usize {
+        let mut start = idx;
+        while start > 0 && idx - start < 16 {
+            let mut prev = start - 1;
+            while prev > 0 && (lines[prev].is_empty() || lines[prev].starts_with('#')) && idx - prev < 16 {
+                prev -= 1;
+            }
+            if lines[prev].is_empty() || lines[prev].starts_with('#') || !Self::tcl_line_continues(lines[prev]) {
+                break;
+            }
+            start = prev;
+        }
+        start
     }
 
     /// A line whose last byte is an operator leaves the one-pass statement
