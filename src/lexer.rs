@@ -45,6 +45,12 @@ pub(crate) mod nim_scan;
 #[path = "../crates/deep-grammars/src/batch_e/nim_tokens.rs"]
 pub(crate) mod nim_tokens;
 
+/// The Groovy cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_f/groovy_scan.rs"]
+pub(crate) mod groovy_scan;
+#[path = "../crates/deep-grammars/src/batch_f/groovy_tokens.rs"]
+pub(crate) mod groovy_tokens;
+
 /// The Visual Basic cutter, one for both readers.
 #[path = "../crates/deep-grammars/src/batch_f/visual_basic_scan.rs"]
 pub(crate) mod visual_basic_scan;

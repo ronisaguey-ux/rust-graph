@@ -29,6 +29,12 @@ mod d;
 pub(crate) mod d_record;
 #[path = "parser/d_tree.rs"]
 pub(crate) mod d_tree;
+#[path = "parser/groovy.rs"]
+mod groovy;
+#[path = "parser/groovy_record.rs"]
+pub(crate) mod groovy_record;
+#[path = "parser/groovy_tree.rs"]
+pub(crate) mod groovy_tree;
 #[path = "parser/haskell.rs"]
 mod haskell;
 #[path = "parser/haskell_record.rs"]
@@ -465,6 +471,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "D" {
             self.run_d();
+            return self.facts;
+        }
+        if self.lang.tag == "GROOVY" {
+            self.run_groovy();
             return self.facts;
         }
         if self.lang.tag == "HS" {
@@ -9528,7 +9538,7 @@ impl<'a> Parser<'a> {
                 matches!(word, "const" | "let" | "var")
             }
             "KT" | "SCALA" => matches!(word, "const" | "val" | "var"),
-            "PAS" | "GROOVY" => matches!(word, "const" | "var"),
+            "PAS" => matches!(word, "const" | "var"),
             "RS" => matches!(word, "const" | "let" | "mut"),
             "PL" => matches!(word, "my" | "our" | "local"),
             "SH" => matches!(word, "local"),
