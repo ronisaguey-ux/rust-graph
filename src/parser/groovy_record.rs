@@ -245,4 +245,216 @@ impl<'s, S: Sink> Writer<'s, S> {
         atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
     }
 
+    fn branch(&mut self, arms: &[(Option<Expr>, Expr)], read: impl Fn(&mut Self, &Expr)) {
+        for (at, (test, arm)) in arms.iter().enumerate() {
+            if at > 0 {
+                self.sink.event("[\"e\"]");
+            }
+            match test {
+                Some(test) => self.plain(test),
+                None if at > 0 => self.sink.event("[\"f\"]"),
+                None => {}
+            }
+            if at == 0 {
+                self.sink.event("[\"b\"]");
+            }
+            read(self, arm);
+        }
+        if !arms.is_empty() {
+            self.sink.event("[\"j\"]");
+        }
+    }
+
+    fn attempt(&mut self, parts: &Try, read: impl Fn(&mut Self, &Expr)) {
+        self.sink.event("[\"b\"]");
+        read(self, &parts.body);
+        for (name, handler) in &parts.handlers {
+            self.sink.event("[\"e\"]");
+            if let Some(name) = name {
+                self.bind(std::slice::from_ref(name), "0", handler.line, false);
+            }
+            read(self, handler);
+        }
+        if let Some(last) = &parts.last {
+            self.sink.event("[\"e\"]");
+            self.statement(last);
+        }
+        self.sink.event("[\"j\"]");
+    }
+
+    /// A type holds its methods; what else runs in it belongs around it.
+    fn contain(&mut self, of: &Type, expr: &Expr) {
+        let bases = of.bases.iter().filter_map(Expr::path).collect();
+        let around = self.handed.take();
+        if let Some(name) = &of.name {
+            self.sink.contain(name.clone(), bases, expr.line);
+            self.expose();
+        }
+        for item in &of.body {
+            self.statement(item);
+            // `this.name` is the field.
+            let (field, value) = match &item.node {
+                Node::Assign(field, value, _) => (&**field, made(value)),
+                _ => (item, None),
+            };
+            if let Node::Declared(of, name) = &field.node {
+                self.typed(&format!("self.{name}"), of.as_deref().map_or(value, Expr::path));
+            }
+        }
+        if of.name.is_some() {
+            self.sink.close(expr.end);
+        }
+        self.handed = around;
+    }
+
+    /// A name is public in Groovy unless it says otherwise, and no program uses
+    /// one that is not.
+    fn expose(&mut self) {
+        if let Some(symbol) = self.sink.facts().symbols.last_mut() {
+            symbol.visibility = VIS_PUBLIC;
+        }
+    }
+
+    fn define(&mut self, name: String, routine: &Routine, expr: &Expr, silent: bool) {
+        let mut names = Vec::new();
+        routine.params.iter().for_each(|param| param.names(&mut names));
+        if routine.name.is_none() && names.is_empty() && reads_it(&routine.body) {
+            names.push("it".to_string());
+        }
+        let around = self.handed.take();
+        let owner = self.sink.owner();
+        self.sink.open_in(name, owner, names, expr.line);
+        self.expose();
+        self.params(&routine.params);
+        match routine.body.split_last() {
+            Some((last, items)) if !silent => {
+                items.iter().for_each(|item| self.statement(item));
+                self.last(last);
+            }
+            _ => routine.body.iter().for_each(|item| self.statement(item)),
+        }
+        self.sink.close(expr.end);
+        self.handed = around;
+    }
+
+    /// What parameters are declared as, and hold when nothing is passed.
+    fn params(&mut self, params: &[Expr]) {
+        for param in params {
+            match &param.node {
+                Node::Declared(of, name) => self.typed(name, of.as_deref().and_then(Expr::path)),
+                Node::Assign(target, value, _) => {
+                    let value = self.merge(value);
+                    let mut names = Vec::new();
+                    target.names(&mut names);
+                    if value != "0" {
+                        self.bind(&names, &value, param.line, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A closure, where it is written. `from` is what it is handed.
+    fn closure(&mut self, routine: &Routine, from: &str, line: u32, atoms: &mut Vec<String>) {
+        let alone = is_value(&routine.body);
+        if !alone {
+            self.sink.event("[\"b\"]");
+        }
+        let mut names = Vec::new();
+        routine.params.iter().for_each(|param| param.names(&mut names));
+        if names.is_empty() && reads_it(&routine.body) {
+            names.push("it".to_string());
+        }
+        if !names.is_empty() {
+            self.bind(&names, from, line, false);
+        }
+        self.params(&routine.params);
+        let around = self.handed.replace(Vec::new());
+        if let Some((last, items)) = routine.body.split_last() {
+            items.iter().for_each(|item| self.statement(item));
+            self.last(last);
+        }
+        atoms.extend(std::mem::replace(&mut self.handed, around).unwrap_or_default());
+        if !alone {
+            self.sink.event("[\"j\"]");
+        }
+    }
+
+    /// `callee(args)`
+    fn called(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
+        let (path, receiver, line) = match &callee.node {
+            // `this(a)` in a constructor calls another one.
+            Node::Name(name) if name == "self" => ("this".to_string(), "0".to_string(), callee.line),
+            Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
+            Node::Member(base, name, line) => (callee.path().unwrap_or_else(|| format!(".{name}")), self.merge(base), *line),
+            // `f(x)(y)`: what is called has no name to follow.
+            _ => {
+                self.value(callee, atoms);
+                args.iter().for_each(|arg| self.value(arg, atoms));
+                return;
+            }
+        };
+        let index = self.sink.call(path, line);
+        let from = origin(callee);
+        let values: Vec<String> = args.iter().map(|arg| self.argument(arg, &from)).collect();
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+    }
+
+    /// `value`, `name: value`, `{ ... }`
+    fn argument(&mut self, arg: &Expr, from: &str) -> String {
+        match &arg.node {
+            Node::Pair(key, value) => match &key.node {
+                Node::Declared(_, name) => {
+                    let value = self.merge(value);
+                    format!("[\"k\",{},{value}]", quoted(name))
+                }
+                _ => self.merge(arg),
+            },
+            Node::Routine(routine) if routine.name.is_none() => {
+                let mut atoms = Vec::new();
+                self.closure(routine, from, arg.line, &mut atoms);
+                merged(atoms)
+            }
+            _ => self.merge(arg),
+        }
+    }
+
+    fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {
+        if let Some((name, routine)) = defined(target, value) {
+            return self.define(name, routine, expr, false);
+        }
+        let made = made(value);
+        let value = self.merge(value);
+        let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
+        self.targets(target, &mut names, &mut calls, &mut weak);
+        self.effect(&merged(calls), expr.line);
+        self.bind(&names, &value, expr.line, weak);
+        if let Node::Declared(None, name) = &target.node {
+            self.typed(name, made);
+        }
+    }
+
+    /// The names an assignment stores into, and the calls made to get there. It
+    /// is weak when what the name held before is still in it.
+    fn targets(&mut self, target: &Expr, names: &mut Vec<String>, calls: &mut Vec<String>, weak: &mut bool) {
+        match (&target.node, target.path()) {
+            (_, Some(path)) => names.push(path),
+            (Node::Declared(of, name), _) => {
+                self.typed(name, of.as_deref().and_then(Expr::path));
+                names.push(name.clone());
+            }
+            (Node::Merge(items), _) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
+            (Node::Index(base, inner), _) => {
+                inner.iter().for_each(|inner| self.calls_in(inner, calls));
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            (Node::Member(base, ..), _) => {
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            _ => self.calls_in(target, calls),
+        }
+    }
 }
