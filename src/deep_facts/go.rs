@@ -9262,37 +9262,6 @@ fn dotted_piece(text: &str) -> bool {
                 return format!("[\"t\",[{}]]", items.join(","));
             }
         }
-        if self.facts.tag == "GROOVY"
-            && matches!(
-                kind,
-                "equality" | "comparison" | "additive" | "multiplicative"
-                    | "logical_or" | "logical_and" | "bitwise_or" | "bitwise_xor"
-                    | "bitwise_and" | "shift" | "power" | "conditional" | "unary"
-            )
-        {
-            let mut parts = Vec::new();
-            for c in self.children(id) {
-                let ck = self.kind(c);
-                if self.is_layout(c) && !matches!(ck, "string" | "number" | "true" | "false" | "null") {
-                    continue;
-                }
-                let v = if matches!(ck, "string" | "number") {
-                    "0".to_string()
-                } else if matches!(ck, "true" | "false" | "null") {
-                    format!("[\"n\",\"{ck}\"]")
-                } else {
-                    self.form(c)
-                };
-                if !v.is_empty() {
-                    parts.push(v);
-                }
-            }
-            return match parts.len() {
-                0 => "0".to_string(),
-                1 => parts.into_iter().next().unwrap(),
-                _ => format!("[\"m\",[{}]]", parts.join(",")),
-            };
-        }
         if self.facts.tag == "PAS" && matches!(kind, "true" | "false") {
             return format!("[\"n\",\"{kind}\"]");
         }
