@@ -2731,6 +2731,11 @@ impl Emit<'_> {
                 // `NEW.col`: `new` is a record receiver here, not a constructor.
                 && !(self.lang.tag == "SQL" && word == "new" && self.op_byte(1) == b'.'))
                 || (self.lang.tag == "SWIFT" && word == "try")
+                // `s -> { synchronized (lock) { … } }`: a block read as part of
+                // a value brings its statements' keywords along. They are
+                // reserved, so none is ever a name or a callee.
+                || (self.lang.tag == "JAVA"
+                    && matches!(word.as_str(), "try" | "finally" | "synchronized" | "while" | "switch" | "assert"))
                 || (self.lang.tag == "CS" && matches!(word.as_str(), "checked" | "unchecked"))
                 // `public static X operator !(X b) { … }`: `operator` is the keyword
                 // that introduces an operator overload, and the operator after it is

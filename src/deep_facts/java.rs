@@ -901,7 +901,12 @@ impl<'a> Walker<'a> {
             _ => format!("[\"m\",[{}]]", parts.join(",")),
         };
         if !value.is_empty() {
-            let line = self.line(id);
+            // `do { … } while (c);` has its condition behind the body.
+            let head = match self.kind(id) {
+                "do_statement" => self.child_of_kind(id, "while").unwrap_or(id),
+                _ => id,
+            };
+            let line = self.line(head);
             self.lexer_event(b'x', line, &[], &value, false);
         }
         self.event("[\"b\"]");
