@@ -5379,9 +5379,9 @@ impl<'a> Parser<'a> {
                 }
                 return;
             }
-            // `column_head` reads every OCaml definition; what is left is a
+            // `column_head` reads every OCaml and F# definition; what is left is a
             // pattern or an item, whose nested `let` is not the name of it.
-            if self.lang.tag != "ML" && self.function_head(stmt, true).is_some() {
+            if !matches!(self.lang.tag, "ML" | "FS") && self.function_head(stmt, true).is_some() {
                 let mut head = self.function_head(stmt, true).unwrap_or_default();
                 let body = head.body.take().unwrap_or(stmt.len());
                 self.push_function(head, 0, None);
@@ -9990,6 +9990,18 @@ end
         assert!(
             !facts.symbols.iter().any(|s| s.name == "config"),
             "Tcl `$config(class.main) {{` must not invent a C-style function symbol: {:?}",
+            facts.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn fsharp_module_or_type_header_does_not_steal_nested_let_as_function() {
+        let src = b"module Intermediate =\n    let CONTINUE: HttpHandler = setStatusCode 100 >=> setBody [||]\n";
+        let lang = crate::langs::by_content("fs", src).unwrap();
+        let facts = parse(src, lang);
+        assert!(
+            !facts.symbols.iter().any(|s| s.name == "HttpHandler"),
+            "F# typed let after module header must not invent type symbol HttpHandler: {:?}",
             facts.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
     }
