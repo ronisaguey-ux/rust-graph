@@ -309,7 +309,7 @@ impl<'a> Walker<'a> {
         // ends the declaration at the anonymous class's body and reads the
         // chain after it as a statement of its own.
         let split = match &parts[equal + 1..] {
-            [node] if !later => self.java_anonymous_split(*node),
+            [node] if !later => self.java_statement_split(*node),
             _ => None,
         };
         let value = match &split {
@@ -321,15 +321,31 @@ impl<'a> Walker<'a> {
         let line = self.line(id);
         self.lexer_event(b'a', line, &targets, &value, false);
         if let Some((_, rest)) = split {
-            // The chain after the anonymous class's body is a statement of its
-            // own, written on the line its last call sits on.
-            let symbol = self.frame().symbol;
-            let line = self.facts.symbols[symbol]
-                .calls
-                .last()
-                .map_or(line, |call| call.line);
-            self.lexer_event(b'x', line, &[], &rest, false);
+            self.java_chain_statement(line, &rest);
         }
+    }
+
+    /// The chain after an anonymous class's body is a statement of its own,
+    /// written on the line its last call sits on.
+    fn java_chain_statement(&mut self, line: u32, rest: &str) {
+        let symbol = self.frame().symbol;
+        let line = self.facts.symbols[symbol].calls.last().map_or(line, |call| call.line);
+        self.lexer_event(b'x', line, &[], rest, false);
+    }
+
+    /// [`Self::java_anonymous_split`] of a statement's whole value. `x -> new
+    /// T() { … }.go()` ends at the same brace, so the statement keeps the
+    /// parameters with the creation.
+    fn java_statement_split(&mut self, id: u32) -> Option<(String, String)> {
+        if self.kind(id) != "lambda_expression" {
+            return self.java_anonymous_split(id);
+        }
+        let children = self.children(id);
+        let (&body, head) = children.split_last()?;
+        let (creation, rest) = self.java_statement_split(body)?;
+        let head = self.decl_values(head);
+        let kept = if head.is_empty() { creation } else { format!("[\"m\",[{head},{creation}]]") };
+        Some((kept, rest))
     }
 
     /// `new TypeToken<…>() {}.getType().hashCode()`: after an anonymous class
@@ -647,7 +663,7 @@ impl<'a> Walker<'a> {
             }
         }
         let split = match &children[end..] {
-            [node, ..] if children.len() == end + 1 => self.java_anonymous_split(*node),
+            [node, ..] if children.len() == end + 1 => self.java_statement_split(*node),
             _ => None,
         };
         let value = match &split {
@@ -657,7 +673,7 @@ impl<'a> Walker<'a> {
         let line = self.line(id);
         self.lexer_event(b'a', line, &targets, &value, operator != "=");
         if let Some((_, rest)) = split {
-            self.lexer_event(b'x', line, &[], &rest, false);
+            self.java_chain_statement(line, &rest);
         }
         let mut out = Vec::new();
         for target in &targets {
@@ -736,9 +752,18 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn java_return(&mut self, id: u32) {
         let children = self.children(id);
-        let rest: Vec<u32> = children.into_iter().skip(1).collect();
-        let value = self.decl_values(&rest);
+        let rest: Vec<u32> = children.into_iter().skip(1).filter(|&child| !self.is_layout(child)).collect();
         let line = self.line(id);
+        let split = match rest[..] {
+            [node] => self.java_statement_split(node),
+            _ => None,
+        };
+        if let Some((creation, chain)) = split {
+            self.lexer_event(b'r', line, &[], &creation, false);
+            self.java_chain_statement(line, &chain);
+            return;
+        }
+        let value = self.decl_values(&rest);
         self.lexer_event(b'r', line, &[], &value, false);
     }
 

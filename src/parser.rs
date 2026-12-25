@@ -1898,7 +1898,12 @@ impl<'a> Parser<'a> {
             let initialiser = self.lang.tag == "CS" && self.cs_new_initialiser();
             let enumerators = self.cs_enum_head() || self.java_enum_head();
             let before = self.frames.len();
+            let bound = self.facts.vars.len();
             self.open_block();
+            // `v = new T() { … }.next();`: `v` holds what `next` returns.
+            if self.lang.tag == "JAVA" && self.facts.vars.len() > bound && self.brace_closes_before(b".") {
+                self.facts.vars.truncate(bound);
+            }
             // `const a = 1, d = function (e, t) { this.type = e, this.x = t; };`:
             // a body starts outside the declarator list its function is a value
             // in. Left set, the body's comma operator was split as declarators,
@@ -2610,7 +2615,7 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "GO"
             && self.word_at(&self.stmt, 0).as_deref() == Some("for")
             && self.stmt.iter().any(|token| token.kind == Kind::Ident && self.raw(token) == b"range")
-            && self.brace_closes_before_a_brace()
+            && self.brace_closes_before(b"{")
         {
             return false;
         }
@@ -2985,10 +2990,10 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// Whether the brace just read closes before another `{` at its own level:
-    /// a composite literal written where a block could also start, whose `}`
-    /// is followed by that block's brace (`range []T{ … } {`).
-    fn brace_closes_before_a_brace(&mut self) -> bool {
+    /// Whether `follower` stands behind the brace that closes the one just read.
+    /// `{` does behind a composite literal written where a block could also
+    /// start (`range []T{ … } {`), `.` behind an anonymous class's body.
+    fn brace_closes_before(&mut self, follower: &[u8]) -> bool {
         let mut depth = 1i32;
         for at in 0..MAX_BRACE_SCAN {
             let token = self.peek_token(at);
@@ -3004,7 +3009,7 @@ impl<'a> Parser<'a> {
                     depth -= 1;
                     if depth == 0 {
                         let next = self.peek_token(at + 1);
-                        return next.kind == Kind::Op && self.raw(&next) == b"{";
+                        return next.kind == Kind::Op && self.raw(&next) == follower;
                     }
                 }
                 _ => {}
