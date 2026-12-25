@@ -23,9 +23,9 @@ const JS_NOISE: [&str; 28] = [
     "instanceof", "return", "let", "var", "const", "function", "class", "switch", "case", "try", "catch", "finally",
     "while", "as",
 ];
-const PY_NOISE: [&str; 16] = [
+const PY_NOISE: [&str; 18] = [
     "await", "yield", "not", "raise", "async", "lambda", "in", "is", "and", "or", "if", "else", "for", "as", "return",
-    "from",
+    "from", "assert", "del",
 ];
 const NOISE: [&str; 38] = [
     "await", "yield", "new", "not", "typeof", "delete", "void", "throw", "raise", "async", "lambda", "in", "is", "and",
@@ -810,8 +810,9 @@ impl Emit<'_> {
                 // item beside the literal. Only this shape reaches here — a
                 // general dot continuation also swallowed JS index chains and
                 // wrote a call with an empty receiver.
-                if count == 1 && self.op_byte(0) == b'.' && self.word(1).is_some() {
-                    let value = out.split_off(start);
+                // The literal is the item written last: `a + "b" "c".join(x)`.
+                if count > 0 && self.op_byte(0) == b'.' && self.word(1).is_some() {
+                    let value = out.split_off(item_start);
                     let line = self.toks[self.pos].line;
                     self.chain(out, value, String::new(), line);
                 }
@@ -926,6 +927,16 @@ impl Emit<'_> {
                     self.pos = after;
                     continue;
                 }
+            }
+            // `lambda *, a, /: a`: the marks of a parameter list name nothing.
+            if self.lang.tag == "PY"
+                && matches!(self.op_byte(0), b'*' | b'/')
+                && self.op_byte(1) == b','
+                && self.pos > 0
+                && (self.op_byte_at(self.pos - 1) == b',' || self.raw_is(&self.toks[self.pos - 1], b"lambda"))
+            {
+                self.pos += 2;
+                continue;
             }
             if count == 0 {
                 first_word = self.word(0).map(|w| w.to_string());
@@ -2187,42 +2198,49 @@ impl Emit<'_> {
     }
 
     fn string_value(&mut self) -> (u32, String) {
-        let token = &self.toks[self.pos];
-        let line = token.line;
+        let line = self.toks[self.pos].line;
         let mut parts = String::new();
         let mut count = 0;
-        if let Some(ranges) = &token.interp {
-            for &(start, end) in ranges.iter() {
-                let slice = &self.src[start as usize..end as usize];
-                let interp_line = line
-                    + self.src[token.start as usize..start as usize]
-                        .iter()
-                        .filter(|&&b| b == b'\n')
-                        .count() as u32;
-                let mut lexer = Lexer::nested(slice, self.lang, interp_line);
-                let mut tokens = Vec::new();
-                loop {
-                    let inner = lexer.next();
-                    match inner.kind {
-                        Kind::Eof => break,
-                        Kind::Newline => {}
-                        _ => tokens.push(inner),
+        loop {
+            let token = &self.toks[self.pos];
+            if let Some(ranges) = &token.interp {
+                for &(start, end) in ranges.iter() {
+                    let slice = &self.src[start as usize..end as usize];
+                    let interp_line = token.line
+                        + self.src[token.start as usize..start as usize]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count() as u32;
+                    let mut lexer = Lexer::nested(slice, self.lang, interp_line);
+                    let mut tokens = Vec::new();
+                    loop {
+                        let inner = lexer.next();
+                        match inner.kind {
+                            Kind::Eof => break,
+                            Kind::Newline => {}
+                            _ => tokens.push(inner),
+                        }
                     }
-                }
-                let mut nested =
-                    Emit { src: slice, lang: self.lang, toks: &tokens, pos: 0, calls: self.calls, receiver: self.receiver, bodyless: false, fields: false, depth: self.depth + 1 };
-                let mut value = String::new();
-                nested.mix(&mut value, 0);
-                if value != "0" {
-                    if count > 0 {
-                        parts.push(',');
+                    let mut nested =
+                        Emit { src: slice, lang: self.lang, toks: &tokens, pos: 0, calls: self.calls, receiver: self.receiver, bodyless: false, fields: false, depth: self.depth + 1 };
+                    let mut value = String::new();
+                    nested.mix(&mut value, 0);
+                    if value != "0" {
+                        if count > 0 {
+                            parts.push(',');
+                        }
+                        parts.push_str(&value);
+                        count += 1;
                     }
-                    parts.push_str(&value);
-                    count += 1;
                 }
             }
+            self.pos += 1;
+            // Python joins adjacent literals: `"a" f"{f(x)}"` is one value with
+            // the fields of all of them.
+            if self.lang.tag != "PY" || !self.tok(0).is_some_and(|next| next.kind == Kind::Str) {
+                break;
+            }
         }
-        self.pos += 1;
         // A string with nothing interpolated in it is a constant, not an
         // absence: `name: "{"` is a field holding a value, and dropping the
         // value would leave the field's name standing for the whole pair.
@@ -3707,8 +3725,52 @@ impl Emit<'_> {
         Some(index)
     }
 
+    /// The dotted name that is all of the group closing in front of the
+    /// cursor, and the line it starts on. A subscript in it is no part of the
+    /// name, and behind a call or a literal the name starts with its point:
+    /// `.P` for `(g(x).P)`.
+    fn grouped_name(&self) -> Option<(String, u32)> {
+        let close = self.pos.checked_sub(1).filter(|&at| self.op_byte_at(at) == b')')?;
+        let mut depth = 0usize;
+        let open = (0..=close).rev().find(|&at| {
+            match self.op_byte_at(at) {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        let (mut name, mut word, mut line) = (String::new(), false, 0);
+        for (index, token) in self.toks[open + 1..close].iter().enumerate() {
+            let byte = if token.kind == Kind::Op { self.src[token.start as usize] } else { 0 };
+            match byte {
+                b'(' | b'[' | b'{' if depth > 0 || (byte != b'(' && index == 0) || (byte != b'{' && word) => {
+                    depth += 1;
+                    if byte == b'(' && depth == 1 {
+                        name.clear();
+                    }
+                    word = true;
+                }
+                b')' | b']' | b'}' if depth > 0 => depth -= 1,
+                _ if depth > 0 => {}
+                0 if token.kind == Kind::Str && index == 0 => word = true,
+                0 if token.kind == Kind::Ident && !word => {
+                    name.push_str(&lexeme(self.src, token, self.lang));
+                    (word, line) = (true, token.line);
+                }
+                b'.' if word && self.raw_is(token, b".") => {
+                    name.push('.');
+                    word = false;
+                }
+                _ => return None,
+            }
+        }
+        (word && !name.is_empty()).then_some((name, line))
+    }
+
     fn chain(&mut self, out: &mut String, mut value: String, mut path: String, line: u32) {
         let _probe = prof::on().then(|| prof::Probe::enter(5));
+        let start = self.pos;
         let mut constructed = None;
         let mut type_arg_line = None;
         let mut generic_callee = false;
@@ -3953,9 +4015,15 @@ impl Emit<'_> {
                 }
             }
             if self.op_byte(0) == b'[' {
+                let opened = self.toks[self.pos].line;
                 self.pos += 1;
                 let mut index = String::new();
                 self.list(&mut index, b']', false);
+                // `OrderedSet[` newline `str` newline `]()`: the call stands
+                // where its name does.
+                if self.lang.tag == "PY" && !path.is_empty() && self.op_byte(0) == b'(' {
+                    type_arg_line = Some(opened);
+                }
                 continue;
             }
             // OCaml applies by juxtaposition, and a group is one more argument
@@ -4011,6 +4079,17 @@ impl Emit<'_> {
                     let mut args = String::new();
                     self.list(&mut args, b')', true);
                     continue;
+                }
+                // `(self.run)()`: parentheses around a Python name change nothing
+                // about the call.
+                if self.lang.tag == "PY" && path.is_empty() && self.pos == start {
+                    if let Some((name, line)) = self.grouped_name() {
+                        path = name;
+                        if !path.starts_with('.') {
+                            value.clear();
+                        }
+                        type_arg_line = Some(line);
+                    }
                 }
                 let line = type_arg_line.take().unwrap_or(self.toks[self.pos].line);
                 self.pos += 1;
