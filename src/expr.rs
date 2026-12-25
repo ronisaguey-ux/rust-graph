@@ -207,6 +207,9 @@ pub fn lexeme(src: &[u8], token: &Token, lang: &Language) -> String {
         text.strip_prefix('@').unwrap_or(&text).to_string()
     } else if lang.case_insensitive {
         text.to_ascii_lowercase()
+    } else if lang.tag == "CPP" && text.starts_with("operator") {
+        // `operator ()` is one name, however its parts are spaced.
+        text.split_whitespace().collect()
     } else {
         text.into_owned()
     }
@@ -2667,6 +2670,21 @@ impl Emit<'_> {
             self.pos += 1;
             return;
         }
+        // `decltype(f(x))`, `noexcept(a.b())`: a keyword that asks something
+        // about the expression in its brackets. It is called by nobody.
+        if self.lang.tag == "CPP"
+            && matches!(word.as_str(), "decltype" | "noexcept" | "alignas" | "alignof")
+            && (self.op_byte(1) == b'(' || word == "noexcept")
+        {
+            self.pos += 1;
+            return;
+        }
+        // `typename T::value_type`, `x.template get<int>()`: a hint for the
+        // parser about the name that follows.
+        if self.lang.tag == "CPP" && matches!(word.as_str(), "typename" | "template") {
+            self.pos += 1;
+            return;
+        }
         self.pos += 1;
         // `break (Operation::Read(Err(e)), buf);` (tokio fs/file.rs): in Rust
         // `break` carries the loop's value, and a parenthesised value is a
@@ -3368,6 +3386,29 @@ impl Emit<'_> {
         matches!(lexeme(self.src, token, self.lang).as_str(), "dyn" | "impl")
     }
 
+    /// The end of `(Class::*)(int, char)` at the cursor.
+    fn cpp_function_pointer(&self) -> Option<usize> {
+        let mut at = 1;
+        while self.word(at).is_some() || self.is_op(at, b"::") {
+            at += 1;
+        }
+        if !(self.is_op(at, b"*") && self.is_op(at + 1, b")") && self.is_op(at + 2, b"(")) {
+            return None;
+        }
+        let mut depth = 0i32;
+        for index in self.pos + at + 2..self.toks.len() {
+            match self.op_byte_at(index) {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return Some(index + 1);
+            }
+        }
+        None
+    }
+
     /// If `start` opens a TypeScript type-argument list (`<T, U>`) followed by
     /// `(`, return the token index of that `(`.
     fn skip_ts_type_args(&self, start: usize) -> Option<usize> {
@@ -3620,6 +3661,21 @@ impl Emit<'_> {
                     continue;
                 }
             }
+            // `parse<Node, 3>(input)`: a C++ call of a template. A cast is no call.
+            if self.lang.tag == "CPP" && self.is_op(0, b"<") && !path.is_empty() && !path.ends_with("_cast") {
+                if let Some(after) = self.skip_ts_type_args(self.pos) {
+                    type_arg_line = Some(self.toks[self.pos].line);
+                    self.pos = after;
+                    continue;
+                }
+            }
+            // `int (Node::*)(char)`: the type of a pointer to a function.
+            if self.lang.tag == "CPP" && self.op_byte(0) == b'(' {
+                if let Some(after) = self.cpp_function_pointer() {
+                    self.pos = after;
+                    continue;
+                }
+            }
             // `services.Add<IStore, Store>(x)`, `Vector<float>.Zero`: C# type
             // arguments belong to the name in front of them. The types stay in
             // the value, beside the call or the member.
@@ -3706,6 +3762,24 @@ impl Emit<'_> {
                     path.push('.');
                     path.push_str(std::str::from_utf8(number).unwrap_or("0"));
                     continue;
+                }
+                // `it->~Node()` calls the destructor, not the constructor.
+                if self.lang.tag == "CPP" && self.is_op(1, b"~") {
+                    if let Some(name) = self.word(2) {
+                        self.pos += 3;
+                        path.push_str(".~");
+                        path.push_str(&name);
+                        continue;
+                    }
+                }
+                // `T::template rebind<U>()`: the word only says what `<` is.
+                if self.lang.tag == "CPP" && self.word(1).as_deref() == Some("template") {
+                    if let Some(name) = self.word(2) {
+                        self.pos += 3;
+                        path.push('.');
+                        path.push_str(&name);
+                        continue;
+                    }
                 }
                 if let Some(name) = self.word(1) {
                     self.pos += 2;
