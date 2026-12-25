@@ -5948,14 +5948,6 @@ impl<'a> Parser<'a> {
                         index += 1;
                     }
                 }
-                // `import var Darwin.errno` names the kind of symbol imported,
-                // not the first segment of the module. Glued on, it read as
-                // `varDarwin.errno`, a module nothing could mean.
-                Kind::Ident
-                    if module.is_empty()
-                        && self.lang.tag == "SWIFT"
-                        && matches!(self.text(token).as_str(), "var" | "let" | "func" | "class" | "struct" | "enum" | "protocol" | "typealias") =>
-                {}
                 // Perl `require DBI unless $is_dbi;`: a bareword module name is
                 // `Ident (:: Ident)*`; a following identifier without `::` starts
                 // a statement modifier or argument list, not part of the name.
@@ -6277,7 +6269,7 @@ impl<'a> Parser<'a> {
                     // same depth follows it. Gated on C#: Kotlin's `?:` and the
                     // ternary bails elsewhere are load-bearing (the kotlin lambda
                     // arrow test caught exactly that when this ran everywhere).
-                    if matches!(self.lang.tag, "CS" | "SWIFT" | "JAVA") {
+                    if matches!(self.lang.tag, "CS" | "JAVA") {
                         // `Node? next = last ? null : row.Next;`: the first `?`
                         // ends the type of the name that is assigned.
                         if self.lang.tag == "CS"
@@ -7576,20 +7568,6 @@ impl<'a> Parser<'a> {
         }
         let _probe = crate::expr::prof::on().then(|| crate::expr::prof::Probe::enter(11));
         let Some(first) = stmt.first() else { return };
-        // `public typealias LoggingCollection<Base: Collection> = LoggingSequence<Base>`
-        // and `associatedtype EncodedScalar: BidirectionalCollection where ...`
-        // declare types; the CST writes no value for them. Read as an
-        // expression or assignment, `typealias` merged with the `extension`
-        // block that follows and `associatedtype` emitted `x` events the CST
-        // never wrote. Swallow both declarations.
-        if self.lang.tag == "SWIFT"
-            && matches!(
-                self.word_at(stmt, self.skip_modifiers(stmt)).as_deref(),
-                Some("typealias" | "associatedtype")
-            )
-        {
-            return;
-        }
         // `pub extern crate grep_cli as cli;` is a crate alias, not an exported name: the lexer
         // wrote an `x` event the CST never had, and ripgrep's facade lost every alias line
         // (2 rows in crates/grep/src/lib.rs, and the same shape across cargo workspaces).
@@ -7646,38 +7624,6 @@ impl<'a> Parser<'a> {
                 return;
             }
         }
-        // `get async throws {` is a computed property's accessor head, and the CST folds the
-        // effect specifier into the same value: `m:[n:get,n:throws]`. Read as a plain expression
-        // the reader kept only `get`, which cost every async-throwing getter in the swift corpus
-        // (73 rows in the shape table, plus 30 where only the effect word was missing).
-        if self.lang.tag == "SWIFT" {
-            if let Some(value) = self.swift_accessor_head(stmt) {
-                self.event(&format!("[\"x\",{},{value}]", first.line));
-                return;
-            }
-            // `nonmutating set {` is an accessor modifier and keyword: the CST folds the line
-            // into the body's names, so the two words are no value of their own.
-            if self.word_at(stmt, 0).as_deref() == Some("nonmutating") && self.word_at(stmt, 1).as_deref() == Some("set") {
-                return;
-            }
-            // A subscript declaration is not a call: `subscript(_ name: String)
-            // -> String? { get … set … }` is read by the one-pass lexer as a
-            // call named `subscript`, and the whole declaration (header plus
-            // accessor bodies) as one merged value on the header line. The CST
-            // writes no event for the head and files the accessor bodies under
-            // the enclosing symbol, so say nothing here and let the body open
-            // as a block of statements.
-            if self.swift_subscript_head(stmt) {
-                return;
-            }
-            // A bare `set {` accessor head: `set` is a keyword, not a value.
-            // The CST names no `set` (unlike `get`, which it folds into the
-            // getter's value), so reading the head as an expression invented an
-            // `n:set` event. The accessor body is read as its own statements.
-            if stmt.len() == 1 && self.word_at(stmt, 0).as_deref() == Some("set") {
-                return;
-            }
-        }
         // `#![allow(unused)]` and a `#[derive(Debug)]` written on its own line
         // are layout: the CST writes nothing for them. Read as a value, the inner
         // attribute became the call `allow(unused)` on the module symbol. A
@@ -7687,15 +7633,6 @@ impl<'a> Parser<'a> {
             if after > 0 && after >= stmt.len() {
                 return;
             }
-        }
-        // A Swift line that opens with `->` continues a function header onto the
-        // next line (`func f(x: T)` / `  -> Slice<U> {`). No Swift expression
-        // starts with `->`, and the CST writes no event for a return type, on
-        // one line or two (`func f(x: T) -> Slice<U> {` already writes none).
-        // Read as an expression, the return type invented an `x` event with
-        // the type as its value on every wrapped signature.
-        if self.lang.tag == "SWIFT" && self.is_op(first, b"->") {
-            return;
         }
         // `@Test` on a line of its own annotates the declaration below it and
         // states no value: the CST files an annotation's event only when the
@@ -8074,7 +8011,6 @@ impl<'a> Parser<'a> {
             }
             self.assignment(targets, value, line, augmented);
         } else if !(self.lang.tag == "JAVA" && self.java_declares_only(stmt))
-            && !(self.lang.tag == "SWIFT" && self.swift_declares_only(stmt))
             && !(self.lang.tag == "KT" && self.kotlin_declares_only(stmt))
             && !(self.lang.tag == "CS" && self.cs_declares_only(stmt))
         {
@@ -8090,102 +8026,6 @@ impl<'a> Parser<'a> {
             };
             self.expression_event("x", expr);
         }
-    }
-
-    /// A Swift attribute run on a line of its own (`@inlinable`,
-    /// `@available(SwiftStdlib 6.0, *)`, `@_exported`) decorates the
-    /// declaration under it and binds no value: the CST marks the following
-    /// declaration with its modifiers and writes no event of its own for the
-    /// attribute, so reading the attribute's name as an expression invented an
-    /// `n:inlinable` on 123 lines. An uninitialised `var` or `let` binding
-    /// (`var window: UIWindow?`) also declares a property without assigning a
-    /// value, so reading it as an expression invented `m:[n:window,n:UIWindow]`.
-    /// A statement that carries a declaration keyword is the declaration itself
-    /// (`@objc func f()`) and keeps its event.
-    /// A Swift subscript declaration head: `public subscript(_ name: String) ->
-    /// String?` (after modifiers, the word `subscript` and its parameter list).
-    /// `subscript` is not a language def, so `function_head` never sees it and
-    /// the one-pass reader took the header for a call; the CST makes it a
-    /// declaration and writes nothing for the head.
-    fn swift_subscript_head(&self, stmt: &[Token]) -> bool {
-        if self.lang.tag != "SWIFT" {
-            return false;
-        }
-        let index = self.skip_modifiers(stmt);
-        self.word_at(stmt, index).as_deref() == Some("subscript")
-            && stmt.get(index + 1).is_some_and(|token| self.is_op(token, b"("))
-    }
-
-    /// `get async throws` / `set throws` / `willSet async`: an accessor keyword with its effect
-    /// specifiers. The CST writes one value containing both, so the reader must too.
-    fn swift_accessor_head(&self, stmt: &[Token]) -> Option<String> {
-        let head = self.word_at(stmt, 0)?;
-        if !matches!(head.as_str(), "get" | "set" | "willSet" | "didSet") {
-            return None;
-        }
-        let mut names = vec![head];
-        for token in stmt.iter().skip(1) {
-            if token.kind != Kind::Ident {
-                continue;
-            }
-            let word = self.text(token);
-            if word == "throws" || word == "rethrows" {
-                names.push(word);
-            }
-        }
-        if names.len() < 2 {
-            return None;
-        }
-        // Written in the record's JSON form, like every other value: the guard's
-        // shorthand (`m:[n:get,n:throws]`) here made the whole graph invalid JSON.
-        let joined = names.iter().map(|name| format!("[\"n\",{name:?}]")).collect::<Vec<_>>().join(",");
-        Some(format!("[\"m\",[{joined}]]"))
-    }
-
-    fn swift_declares_only(&self, stmt: &[Token]) -> bool {
-        if stmt.first().is_some_and(|token| self.is_op(token, b"@")) {
-            return true;
-        }
-        let mut index = 0;
-        while let Some(token) = stmt.get(index) {
-            if token.kind != Kind::Ident {
-                return false;
-            }
-            let word = self.text(token);
-            // `nonisolated(unsafe)` is one modifier: its parenthesised word is
-            // its argument, not a value the line assigns.
-            if word == "nonisolated"
-                && stmt.get(index + 1).is_some_and(|open| self.is_op(open, b"("))
-                && stmt.get(index + 3).is_some_and(|close| self.is_op(close, b")"))
-            {
-                index += 4;
-                continue;
-            }
-            if matches!(
-                word.as_str(),
-                "private" | "fileprivate" | "internal" | "public" | "open" | "static" | "class" | "final"
-                    | "override" | "required" | "convenience" | "dynamic" | "lazy" | "weak" | "unowned"
-                    | "nonmutating" | "mutating" | "nonisolated" | "isolated" | "indirect" | "optional"
-            ) {
-                index += 1;
-                // `unowned(unsafe) var t`: the parenthesised argument is part of the modifier, not a call.
-                if stmt.get(index).is_some_and(|token| self.is_op(token, b"(")) {
-                    let Some(close) = stmt[index..].iter().position(|token| self.is_op(token, b")")) else {
-                        return false;
-                    };
-                    index += close + 1;
-                }
-                continue;
-            }
-            // `deinit { ... }` is a declaration keyword with no name or value,
-            // so the bare keyword line is not an expression statement. So is a
-            // bare `init(...)` line: a protocol requirement, since a call needs
-            // `self.init` or `super.init`.
-            return matches!(word.as_str(), "var" | "let" | "deinit" | "init");
-        }
-        // Only modifiers on this line (`public // SPI` then `func f()` on the
-        // next): the declaration follows on a later line and binds no value.
-        index > 0
     }
 
     /// A Java member that declares and assigns nothing: a signature with no
@@ -9319,7 +9159,7 @@ impl<'a> Parser<'a> {
     /// Kotlin/Scala alone, so `val[i] = x` in JS stays a subscript assignment.
     fn decl_word(tag: &str, word: &str) -> bool {
         match tag {
-            "JS" | "TS" | "JSX" | "TSX" | "GO" | "CS" | "ZIG" | "SWIFT" | "DART" => {
+            "JS" | "TS" | "JSX" | "TSX" | "GO" | "CS" | "ZIG" | "DART" => {
                 matches!(word, "const" | "let" | "var")
             }
             "KT" | "SCALA" => matches!(word, "const" | "val" | "var"),
@@ -9650,7 +9490,7 @@ impl<'a> Parser<'a> {
         }
         // `a: dict[str, int] = {}`: Python's annotation names no target either.
         // A one-line suite (`if c: x = 1`) was split at its colon before this.
-        if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "SWIFT" | "ZIG" | "PY") {
+        if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "ZIG" | "PY") {
             if let Some(colon) = self.annotation_colon(targets) {
                 trimmed = targets[..colon].to_vec();
                 targets = &trimmed;
