@@ -71,6 +71,12 @@ mod cobol;
 pub(crate) mod cobol_record;
 #[path = "parser/cobol_tree.rs"]
 pub(crate) mod cobol_tree;
+#[path = "parser/lua.rs"]
+mod lua;
+#[path = "parser/lua_record.rs"]
+pub(crate) mod lua_record;
+#[path = "parser/lua_tree.rs"]
+pub(crate) mod lua_tree;
 #[path = "parser/perl.rs"]
 pub(crate) mod perl;
 #[path = "parser/perl_record.rs"]
@@ -301,7 +307,6 @@ pub fn parse(src: &[u8], lang: &'static Language) -> Facts {
 enum BraceContext {
     Block,
     StructLiteral,
-    TableConstructor,
 }
 
 impl<'a> Parser<'a> {
@@ -502,6 +507,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "SOL" {
             self.run_solidity();
+            return self.facts;
+        }
+        if self.lang.tag == "LUA" {
+            self.run_lua();
             return self.facts;
         }
         if self.lang.tag == "GROOVY" {
@@ -2205,9 +2214,6 @@ impl<'a> Parser<'a> {
     /// to distinguish statement blocks from struct/composite literals and table
     /// constructors across languages without per-statement ad-hoc guards.
     fn classify_brace_context(&self) -> BraceContext {
-        if self.lang.tag == "LUA" {
-            return BraceContext::TableConstructor;
-        }
         let Some(last) = self.stmt.last() else {
             return BraceContext::Block;
         };
@@ -5015,20 +5021,6 @@ impl<'a> Parser<'a> {
 
     fn end_family_statement(&mut self, stmt: &[Token]) {
         let Some(word) = self.head_word(stmt) else {
-            // A Lua header continued onto the next line can begin with a group
-            // and end with the `end` that closes a block opened above it:
-            // `if (imark == "I" and (m == 1 or m == 2)) or` / `(m == nil and
-            // (vsreg or vreg)) then waction("MARK") end`. The continuation line
-            // has no head word, so the closer was read as a plain value and the
-            // `if` stayed open; the function's own `end` then closed it and the
-            // function frame leaked to EOF (dasm_x86.lua wputmrmsib, 143 loss
-            // rows). Lua only: the closer branch below also serves Ruby, but no
-            // Ruby measurement covers this path.
-            if self.lang.tag == "LUA" && self.trailing_closer(stmt) {
-                self.simple_statement(&stmt[..stmt.len() - 1]);
-                self.close_end_block();
-                return;
-            }
             self.simple_statement(stmt);
             return;
         };
@@ -5037,17 +5029,12 @@ impl<'a> Parser<'a> {
             return;
         }
         if ARMS.contains(&word.as_str()) && self.top().kind == FrameKind::Control {
-            let closes_arm = self.lang.tag == "LUA" && self.trailing_closer(stmt);
-            let body_end = if closes_arm { stmt.len() - 1 } else { stmt.len() };
             self.event("[\"e\"]");
-            self.final_arm(&stmt[..body_end]);
+            self.final_arm(stmt);
             // Python's `case pattern:` is a label, not a value: the CST writes
             // no event for it, so neither does the lexer.
             if !(self.lang.tag == "PY" && word == "case") {
-                self.expression_event("x", &stmt[1..body_end]);
-            }
-            if closes_arm {
-                self.close_end_block();
+                self.expression_event("x", &stmt[1..]);
             }
             return;
         }
@@ -5101,12 +5088,7 @@ impl<'a> Parser<'a> {
             if elixir_inline_do {
                 self.expression_event("x", stmt);
             } else if one_liner {
-                let body = if self.lang.tag == "LUA" && self.raw(&stmt[stmt.len() - 1]) == b"end" {
-                    &stmt[..stmt.len() - 1]
-                } else {
-                    stmt
-                };
-                self.simple_statement(body);
+                self.simple_statement(stmt);
             } else {
                 self.open_control(stmt, col);
             }
@@ -5118,7 +5100,7 @@ impl<'a> Parser<'a> {
                 && self.lang.inline_openers.iter().any(|word| word.as_bytes() == self.raw(token))
         });
         if let Some(at) = opener {
-            let balanced_in_stmt = matches!(self.lang.tag, "LUA" | "EX") && {
+            let balanced_in_stmt = self.lang.tag == "EX" && {
                 let is_named = |i: usize| {
                     i > 0 && [&b"."[..], b"&.", b"::", b":"].iter().any(|op| self.is_op(&stmt[i - 1], op))
                 };
@@ -5131,12 +5113,7 @@ impl<'a> Parser<'a> {
                             return false;
                         }
                         let raw = self.raw(t);
-                        if self.lang.tag == "EX" {
-                            return (raw == b"do" && !stmt.get(idx + 1).is_some_and(|n| self.is_op(n, b":")))
-                                || raw == b"fn";
-                        }
-                        self.lang.openers.iter().any(|w| w.as_bytes() == raw)
-                            || self.lang.inline_openers.iter().any(|w| w.as_bytes() == raw)
+                        (raw == b"do" && !stmt.get(idx + 1).is_some_and(|n| self.is_op(n, b":"))) || raw == b"fn"
                     })
                     .count();
                 let closes = stmt[at..]
@@ -5175,11 +5152,11 @@ impl<'a> Parser<'a> {
             self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
             return;
         }
-        // `if nn == 0 then nn = 1; actlist[0] = x end`:
+        // `if n == 0 do n = 1; x end`:
         // the one-line body is split at `;`, so the `end` that closes the block
         // arrives as the last word of a plain statement. Read as a word it leaked
         // `n:end` and left the enclosing block/function open to the end of the file.
-        if matches!(self.lang.tag, "LUA" | "EX") && self.trailing_closer(stmt) {
+        if self.lang.tag == "EX" && self.trailing_closer(stmt) {
             self.simple_statement(&stmt[..stmt.len() - 1]);
             self.close_end_block();
             return;
@@ -5206,11 +5183,7 @@ impl<'a> Parser<'a> {
             let Some(text) = word(index) else { continue };
             if is(self.lang.closers, text) {
                 closes += 1;
-            } else if self.lang.tag == "EX" {
-                if (text == b"do" && !stmt.get(index + 1).is_some_and(|n| self.is_op(n, b":"))) || text == b"fn" {
-                    opens += 1;
-                }
-            } else if is(self.lang.openers, text) || is(self.lang.inline_openers, text) || is(self.lang.defs, text) || is(self.lang.classes, text) {
+            } else if (text == b"do" && !stmt.get(index + 1).is_some_and(|n| self.is_op(n, b":"))) || text == b"fn" {
                 opens += 1;
             }
         }
@@ -5961,9 +5934,6 @@ impl<'a> Parser<'a> {
                 let alias = if named { self.text(&rest[index - 1]) } else { last };
                 let kind = if self.lang.tag == "GO" || named { IMPORT_MODULE } else { IMPORT_STAR };
                 self.facts.imports.push(Import { line, module, alias, kind, ..Import::default() });
-                if self.lang.tag == "LUA" {
-                    break;
-                }
             }
             return true;
         }
@@ -7052,7 +7022,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let annotated = self.lang.tag != "LUA" && toks[start..equal].iter().any(|token| self.is_op(token, b":"));
+        let annotated = toks[start..equal].iter().any(|token| self.is_op(token, b":"));
         let end = colon.unwrap_or(if annotated || go_typed_var { start + 1 } else { equal });
         let (name, owner, _) = self.name_chain(&toks[..end], start);
         let rhs = &toks[equal + 1..];

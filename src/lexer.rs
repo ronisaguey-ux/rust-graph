@@ -50,6 +50,10 @@ pub(crate) mod nim_tokens;
 pub(crate) mod groovy_scan;
 #[path = "../crates/deep-grammars/src/batch_f/groovy_tokens.rs"]
 pub(crate) mod groovy_tokens;
+#[path = "../crates/deep-grammars/src/batch_d/lua_scan.rs"]
+pub(crate) mod lua_scan;
+#[path = "../crates/deep-grammars/src/batch_d/lua_tokens.rs"]
+pub(crate) mod lua_tokens;
 #[path = "../crates/deep-grammars/src/batch_d/solidity_scan.rs"]
 pub(crate) mod solidity_scan;
 #[path = "../crates/deep-grammars/src/batch_d/solidity_tokens.rs"]
@@ -1856,11 +1860,6 @@ impl<'a> Lexer<'a> {
         if matches!(byte, b'$' | b'@') && self.lang.quotes.contains(&self.peek(1)) {
             self.pos += 1;
             return self.string(start, line, col, byte == b'$');
-        }
-        if self.lang.tag == "LUA" && byte == b'[' && self.peek(1) == b'[' {
-            self.pos += 2;
-            self.skip_until(b"]]");
-            return self.token(Kind::Str, start, line, col);
         }
         // OCaml's quoted string, `{|...|}` or `{id|...|id}`, has no escapes.
         if self.lang.tag == "ML" && byte == b'{' {
