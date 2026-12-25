@@ -58,7 +58,7 @@ Measured on the box, release build, `x86_64-unknown-linux-musl`, sample 200, 202
 `visual-basic` sampled zero files (the corpus stores it under `vbnet`), so it is reported as a thin
 sample rather than as a passing budget.
 
-25 of 45 languages are over the line. The worst are `d` (21 ms), `fsharp` (18.8 ms), `zig` (15.6 ms)
+25 of 43 languages are over the line. The worst are `d` (21 ms), `fsharp` (18.8 ms), `zig` (15.6 ms)
 and `vbnet` (14.6 ms) — all above four times the budget, which is a shape problem rather than a
 constant factor.
 
@@ -171,7 +171,7 @@ Re-taken on a quiet box (the runaway lane processes were killed first: eight `ru
 runs had been burning every core for 6-13 hours, all of them stale binaries with an Objective-C hang
 that is already fixed - the same corpora parse in 5 s with the current one).
 
-**26 of 44 judged languages are over the 3 ms line** (visual-basic has no sample). Under it: c, cobol,
+**26 of 43 judged languages are over the 3 ms line** (visual-basic has no sample). Under it: c, cobol,
 kotlin, php, powershell, ruby, r, tcl, typescript, elm, groovy, haskell, matlab, ocaml, solidity,
 fortran, assembly, bash. Over it: d 20.3, fsharp 18.3, zig 15.9, vbnet 14.9, perl 9.7, julia 8.6,
 rust 8.2, awk 8.2, elixir 8.1, swift 7.9, sql 7.9, go 7.7, erlang 7.4, nim 7.4, python 7.1,

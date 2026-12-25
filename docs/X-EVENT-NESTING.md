@@ -49,9 +49,9 @@ $$\Delta\text{rows} = -|\{F \in U : k'(F) = 0\}| + \sum_{F \in U,\, k'(F) \ge 2}
 
 ---
 
-## 3. The Six Call-Nesting Shapes Across All 45 Languages
+## 3. The Six Call-Nesting Shapes Across All 43 Languages
 
-`src/langs.rs` partitions the 45 `corpus45` languages into six call-emission regimes in `src/expr.rs`:
+`src/langs.rs` partitions the 43 languages into six call-emission regimes in `src/expr.rs`:
 
 ### 3.1 Parenthesized and Receiver-Chained Calls (30 languages)
 Languages: `awk`, `c`, `cpp`, `csharp`, `d`, `dart`, `elixir`, `erlang`, `go`, `groovy`, `java`, `javascript`, `julia`, `kotlin`, `lua`, `matlab`, `nim`, `pascal`, `php`, `python`, `r`, `rust`, `scala`, `solidity`, `sql`, `swift`, `typescript`, `zig` (plus parenthesized calls in `fortran`, `vbnet`, `visual-basic`, `cobol`, and `objective-c`).
