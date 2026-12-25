@@ -172,12 +172,12 @@ pub fn character_end(src: &[u8], start: usize) -> Option<usize> {
     (at(src, end) == b'\'' && end < src.len()).then(|| hashes_end(src, end + 1))
 }
 
-fn line_end(src: &[u8], start: usize) -> usize {
+pub fn line_end(src: &[u8], start: usize) -> usize {
     src[start..].iter().position(|byte| *byte == b'\n').map_or(src.len(), |length| start + length)
 }
 
 /// The end of `{- ... -}`, which may hold others.
-fn block_end(src: &[u8], start: usize) -> usize {
+pub fn block_end(src: &[u8], start: usize) -> usize {
     let (mut depth, mut end) = (0, start);
     while end < src.len() {
         match (src[end], at(src, end + 1)) {
