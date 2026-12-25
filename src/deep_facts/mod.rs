@@ -38,6 +38,7 @@ mod awk;
 mod bash;
 mod c;
 mod clojure;
+#[path = "cobol_walk.rs"]
 mod cobol;
 mod cpp;
 mod crystal;
@@ -862,6 +863,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_swift();
     } else if lang == Lang::Perl {
         walker.run_perl();
+    } else if lang == Lang::Cobol {
+        walker.run_cobol();
     } else if lang == Lang::Haskell {
         walker.run_haskell();
     } else {
@@ -981,9 +984,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Clojure {
         walker.augment_clojure();
-    }
-    if lang == Lang::Cobol {
-        walker.augment_cobol();
     }
     if lang == Lang::Sql {
         walker.augment_sql();
