@@ -2632,7 +2632,7 @@ impl<'a> Walker<'a> {
                 Some(callee) => self.form(callee),
                 None => "0".to_string(),
             }),
-            "type_ascription" | "annotation" => {
+            "type_ascription" | "typed_binding" | "annotation" => {
                 let items: Vec<u32> = self
                     .children(id)
                     .into_iter()

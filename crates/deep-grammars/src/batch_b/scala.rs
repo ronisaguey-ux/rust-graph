@@ -199,6 +199,9 @@ rust_graph_deep::grammar! { SCALA {
         SHR_EQ = ">>=",
         PLUSPLUS_EQ = "++=",
         MINUSMINUS_EQ = "--=",
+        COLONCOLON_EQ = "::=",
+        PLUS_COLON_EQ = "+:=",
+        COLON_PLUS_EQ = ":+=",
         PLUS_COLON = "+:",
         COLON_PLUS = ":+",
         EQ = "==",
@@ -290,13 +293,13 @@ rust_graph_deep::grammar! { SCALA {
         | "<" | ">" | "<=" | ">=" | "==" | "!=" | "&&" | "||"
         | "<<" | GT_JOINED ">" | GT_JOINED GT_JOINED ">"
         | "::" | ":::" | "++" | "--" | "->" | "+:" | ":+"
-        | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | "||=" | "&&="
+        | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | "::=" | "+:=" | ":+=" | "||=" | "&&="
         | OP_IDENT,
     def_body: "=" _expression | block,
     val_definition: [definition_modifiers] ("val" | "var") (_binding % ","),
     _binding:
         parenthesized_expression [":" _type] "=" _expression
-        | &(_name (arguments | "." | "@")) _expression@or [":" _type] "=" _expression
+        | &(_name (arguments | "." | "@" | "::")) _expression@or [":" _type] "=" _expression
         | (_name | "::" | "->" | "+:" | ":+" | OP_IDENT) [":" _type] ["=" _expression],
     /// Scala 3's `given`: a named instance (`given intShow: Show[Int] with
     /// {...}`) or an anonymous one (`given Show[String] = ...`). The two start
@@ -408,7 +411,7 @@ rust_graph_deep::grammar! { SCALA {
     // ---- expressions ----
 
     _expression: precedence _primary {
-        assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "||=" | "&&=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | GT_JOINED ">=" => assignment,
+        assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "||=" | "&&=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | "::=" | "+:=" | ":+=" | GT_JOINED ">=" => assignment,
         lambda: right "=>" => lambda_expression,
         match: postfix "match" match_block => match_expression,
         ascribe: postfix ":" _ascription => type_ascription,
@@ -868,9 +871,9 @@ fn operator(c: &mut Cursor) -> Kind {
         (b'-', b'=', b':') => (OP_IDENT, 3),
         (b'+', b'+', b':') => (OP_IDENT, 3),
         (b':', b'+', b'+') => (OP_IDENT, 3),
-        (b'+', b':', b'=') => (OP_IDENT, 3),
-        (b':', b'+', b'=') => (OP_IDENT, 3),
-        (b':', b':', b'=') => (OP_IDENT, 3),
+        (b'+', b':', b'=') => (PLUS_COLON_EQ, 3),
+        (b':', b'+', b'=') => (COLON_PLUS_EQ, 3),
+        (b':', b':', b'=') => (COLONCOLON_EQ, 3),
         (b'#', b'<', b'<') => (OP_IDENT, 3),
         (b'#', b'>', b'>') => (OP_IDENT, 3),
         (b'#', b'&', b'&') => (OP_IDENT, 3),
@@ -1123,6 +1126,37 @@ mod tests {
     /// Real files, not the eight hand-written fixtures: every one in
     /// `fixtures/scala_corpus` must parse with no error node. The count is the
     /// measurement the report quotes.
+    #[test]
+    fn scala2_and_scala3_constructs_parse_cleanly() {
+        let src = r#"package demo
+package object util {
+  final abstract class MiniByte private extends AnyVal {
+    def unary_~ : Int
+    def +(x: Int): Int
+    def >>>(x: Int): Int
+    def ==(x: Int): Boolean
+  }
+  trait Service { self: AutoCloseable =>
+    import scala.util.Try
+    def this(x: Int) = this()
+    private lazy val _self: this.type = {
+      if (this eq null) throw new IllegalStateException("null")
+      this
+    }
+    @inline def start[A](xs: A*)(block: => A)(implicit ev: Null <:< A): this.type = {
+      val hd :: rest = xs.toList: @unchecked
+      val (a: Int, b: Int) = (1, 2)
+      var q = List.empty[Int]
+      q ::= a
+      val s = s"""k = "$hd""""
+      if (this compare this) _self else _self
+    }
+  }
+}
+"#;
+        assert!(clean(src), "{}", sexp(src));
+    }
+
     #[test]
     fn scala_corpus_is_clean() {
         let dir = corpus();
