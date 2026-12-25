@@ -1,0 +1,182 @@
+//! Java facts: what the line reader and the CST write for the same source, and
+//! that the audit finds nothing the CST lost.
+//!
+//! Run with `cargo test --features "deep parser" --test facts_java`.
+#![cfg(all(feature = "deep", feature = "parser"))]
+
+use std::process::Command;
+
+/// The rows of the graph of one file, read by `reader`. The default reader
+/// compares both and falls back to the lines if the tree lost a fact.
+fn build(name: &str, body: &str, reader: Option<&str>) -> String {
+    let folder = format!("rg-java-{}-{name}{}", std::process::id(), reader.unwrap_or("--both"));
+    let dir = std::env::temp_dir().join(folder);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("A.java"), body).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .args(reader)
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+/// The CST reader is chosen for `body`, both readers write `facts`, and
+/// neither writes one of `absent`.
+#[track_caller]
+fn both(name: &str, body: &str, facts: &[&str], absent: &[&str]) {
+    let audited = build(name, body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "{name} falls back:\n{audited}");
+    for reader in ["--lexer", "--deep"] {
+        let graph = build(name, body, Some(reader));
+        for fact in facts {
+            assert!(graph.contains(fact), "{reader} writes no {fact} in:\n{graph}");
+        }
+        for fact in absent {
+            assert!(!graph.contains(fact), "{reader} writes {fact} in:\n{graph}");
+        }
+    }
+}
+
+#[test]
+fn an_enum_constant_is_no_method() {
+    let body = r#"enum Shape {
+    ROUND(area(1)) {
+        int sides() { return none(); }
+    },
+    FLAT;
+    static int area(int n) { return n; }
+}
+"#;
+    both("enum", body, &[r#"["area",2"#, r#""id":"A.java:Shape.sides""#, r#"["none",3"#], &[r#""name":"ROUND""#, r#""name":"FLAT""#]);
+}
+
+#[test]
+fn an_arrow_arm_opens_a_block_or_holds_a_value() {
+    let body = r#"class A {
+    int f(Object o) {
+        switch (o) {
+            case Pair(_, var b) -> {
+                go(b);
+            }
+            case null -> stop();
+            default -> { rest(); }
+        }
+        return o instanceof Pair(var x, Box(var y)) ? pick(x, y) : 0;
+    }
+}
+"#;
+    let facts = [r#"["go",5"#, r#"["stop",7"#, r#"["rest",8"#, r#"["pick",10"#];
+    both("arms", body, &facts, &[r#"["Pair",4"#, r#"["Pair",10"#, r#"["Box",10"#]);
+}
+
+#[test]
+fn a_label_and_a_nested_header_leave_the_statement_whole() {
+    let body = r#"class A {
+    void f(R[] rows) {
+        outer:
+        for (R row : rows) inner: for (C cell : row.cells())
+            if (cell.empty()) break outer;
+        if (ready) try (In in = open(path); lock) {
+            read(in);
+        }
+        if (busy) synchronized (lock) { hold(); }
+    }
+}
+"#;
+    let facts = [
+        r#"["a",4,["row"]"#,
+        r#"["a",4,["cell"]"#,
+        r#"["row.cells",4"#,
+        r#"["cell.empty",5"#,
+        r#"["a",6,["in"]"#,
+        r#"["read",7"#,
+        r#"["hold",9"#,
+    ];
+    both("headers", body, &facts, &[r#"["try",6"#, r#"["synchronized",9"#, r#"["n","inner"]"#]);
+}
+
+#[test]
+fn a_loop_binds_its_name_across_the_colon() {
+    let body = r#"class A {
+    void f() {
+        for (V v : List.of(a, b)) v.go();
+        for (int i = x ? 1 : 2; i < n; i++) { use(i); }
+    }
+}
+"#;
+    both("loops", body, &[r#"["a",3,["v"]"#, r#"["List.of",3"#, r#"["v.go",3"#, r#"["use",4"#], &[r#"["a",3,["List"#]);
+}
+
+#[test]
+fn an_anonymous_class_declares_its_methods_only() {
+    let body = r#"class A {
+    Runnable f() { return new Runnable() {
+        @Override public void run() { requires(); }
+        public void print(String s) { put(s); }
+        public boolean defined(Object o) { return has(o); }
+    }; }
+}
+"#;
+    let facts = [r#""name":"run""#, r#""name":"print""#, r#""name":"defined""#, r#"["put",4"#, r#"["has",5"#];
+    both("anonymous", body, &facts, &[r#""name":"Runnable""#]);
+}
+
+#[test]
+fn a_cast_and_a_type_argument_are_no_call() {
+    let body = r#"class A {
+    void f(long x) {
+        byte b = (byte) (x >> 8);
+        ((Box) held).size = (int) (x);
+        xs.<String>get(0);
+        map(Util::<String>name);
+        x >>>= 2;
+    }
+}
+"#;
+    let absent = [r#"["byte""#, r#"["int""#, r#"["call""#, r#"["",3"#, r#"["",4"#];
+    both("casts", body, &[r#"["xs.get",5"#, r#"["map",6"#, r#"["a",7,["x"]"#], &absent);
+}
+
+#[test]
+fn an_annotation_and_a_block_body_leave_the_value_around_them() {
+    let body = r#"class A {
+    void f() {
+        go((@Mark(level = 2) String s) -> s.trim());
+        run(() -> {
+            step();
+        });
+        double d = 0x1.8p-1, e = scale(2);
+    }
+}
+"#;
+    both("annotated", body, &[r#"["go",3"#, r#"["s.trim",3"#, r#"["run",4"#, r#"["step",5"#, r#"["scale",7"#], &[r#"["p""#]);
+}
+
+#[test]
+fn a_comment_and_a_string_declare_nothing() {
+    let body = r#"/** This class must hold; see {@link B#go(int)}. */
+class A {
+    // a class named after the call go(1)
+    String s = "class B { void go() { } }";
+}
+"#;
+    both("comments", body, &[r#""id":"A.java:A""#], &[r#""name":"must""#, r#""name":"B""#, r#"["go""#, r#""name":"named""#]);
+}
+
+#[test]
+fn a_statement_has_a_row_of_its_own_among_like_neighbours() {
+    let body = r#"class A {
+    void text() {
+        List buffer = new ArrayList();
+        if (this.years != 0) buffer.add(this.years + " years");
+        if (this.months != 0) buffer.add(this.months + " months");
+        if (this.days != 0) buffer.add(this.days + " days");
+    }
+}
+"#;
+    both("neighbours", body, &[r#"["buffer.add",4"#, r#"["buffer.add",6"#], &[]);
+}
