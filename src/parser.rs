@@ -8937,6 +8937,32 @@ impl<'a> Parser<'a> {
         toks[..end].last().is_some_and(|token| self.is_op(token, b"]"))
     }
 
+    /// `((Node<K, V>) root).next = n` binds a member of `root`: the tokens
+    /// without the types they are cast to.
+    fn java_uncast(&self, toks: &[Token]) -> Vec<Token> {
+        let mut kept: Vec<Token> = Vec::with_capacity(toks.len());
+        let mut at = 0;
+        while at < toks.len() {
+            let opens = self.is_op(&toks[at], b"(")
+                && !kept.last().is_some_and(|last| last.kind == Kind::Ident || self.is_op(last, b")") || self.is_op(last, b"]"));
+            if let Some((inner, close)) = self.group_at(toks, at).filter(|_| opens) {
+                let typed = inner < close
+                    && toks[inner..close].iter().all(|token| {
+                        token.kind == Kind::Ident
+                            || matches!(self.raw(token), b"." | b"," | b"<" | b">" | b">>" | b">>>" | b"[" | b"]" | b"?" | b"&")
+                    });
+                let casts = toks.get(close + 1).is_some_and(|next| next.kind == Kind::Ident || self.is_op(next, b"("));
+                if typed && casts {
+                    at = close + 1;
+                    continue;
+                }
+            }
+            kept.push(toks[at].clone());
+            at += 1;
+        }
+        kept
+    }
+
     fn target_path(&self, toks: &[Token]) -> Option<String> {
         // `swatch.textBlock!.verticalAlignment = v`: TypeScript's non-null
         // assertion is erased at runtime, so the binding is
@@ -9006,6 +9032,9 @@ impl<'a> Parser<'a> {
                 i += 1;
             }
             unasserted = stripped;
+            unasserted.as_slice()
+        } else if self.lang.tag == "JAVA" && toks.first().is_some_and(|token| self.is_op(token, b"(")) {
+            unasserted = self.java_uncast(toks);
             unasserted.as_slice()
         } else {
             toks
