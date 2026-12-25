@@ -383,3 +383,128 @@ fn keyword(text: &[u8]) -> Kind {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::super::harness;
+    use super::*;
+
+    const VALID: &[(&str, &[&str])] = &[
+        (
+            "Build.groovy",
+            &[
+                "package_declaration",
+                "import_declaration",
+                "import_declaration",
+                "class_declaration",
+                "expression_statement",
+                "expression_statement",
+                "expression_statement",
+                "if_statement",
+            ],
+        ),
+        (
+            "Report.groovy",
+            &[
+                "package_declaration",
+                "import_declaration",
+                "expression_statement",
+                "expression_statement",
+                "expression_statement",
+                "for_statement",
+                "for_statement",
+                "while_statement",
+                "expression_statement",
+            ],
+        ),
+        ("Pipeline.groovy", &["package_declaration", "import_declaration", "annotation", "class_declaration"]),
+        ("Traits.groovy", &["class_declaration", "class_declaration", "expression_statement", "expression_statement"]),
+    ];
+
+    #[test]
+    fn valid_fixtures() {
+        harness::check_valid("groovy", &GROOVY, VALID);
+    }
+
+    #[test]
+    fn malformed_keeps_the_root() {
+        harness::check_malformed("malformed", "groovy_broken.groovy", &GROOVY, &["package_declaration", "class_declaration"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_top_level_kinds() {
+        harness::dump("groovy", &GROOVY);
+        harness::dump("malformed", &GROOVY);
+    }
+
+    /// The tokens of `text` that are not blank.
+    fn tokens(text: &str) -> Vec<(Class, &str)> {
+        let found = cut(text.as_bytes()).into_iter().filter(|token| token.class != Class::Blank);
+        found.map(|token| (token.class, &text[token.start..token.end])).collect()
+    }
+
+    fn classes(text: &str) -> Vec<Class> {
+        tokens(text).into_iter().map(|(class, _)| class).collect()
+    }
+
+    #[test]
+    fn every_byte_is_in_one_token() {
+        for text in ["def x = \"a ${b {c}} $d.e\"", "\"${", "a = /b", "''' c", "f(\n{ a ->", ")]}", "$/ $$ /$ /* x", "\u{e9} = '\u{e9}'"] {
+            let mut at = 0;
+            for token in cut(text.as_bytes()) {
+                assert!(token.start == at && token.end > at, "{text:?} at {at}");
+                at = token.end;
+            }
+            assert_eq!(at, text.len(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn code_in_a_string_is_cut() {
+        let found = tokens("\"hi ${name}, $a.b!\"");
+        let code = [(Class::Open(Bracket::Code), "${"), (Class::Name, "name"), (Class::Close(Bracket::Code), "}")];
+        assert_eq!(found[2..5], code);
+        assert_eq!(found[6..], [(Class::Reference, "$a.b"), (Class::Piece, "!"), (Class::Unquote, "\"")]);
+        assert_eq!(classes("'$a ${b}'"), [Class::Text]);
+    }
+
+    #[test]
+    fn two_words_call_or_declare() {
+        assert_eq!(classes("println x"), [Class::Caller, Class::Name]);
+        assert_eq!(tokens("List<A> x"), [(Class::Type, "List<A>"), (Class::Declared, "x")]);
+        assert_eq!(classes("def x"), [Class::Modifier, Class::Declared]);
+        assert_eq!(classes("send a to b"), [Class::Caller, Class::Name, Class::Chain, Class::Name]);
+    }
+
+    #[test]
+    fn a_slash_opens_a_string_only_where_a_value_starts() {
+        let over = Class::Infix(Level::Times);
+        assert_eq!(classes("a / b / c"), [Class::Name, over, Class::Name, over, Class::Name]);
+        assert_eq!(classes("a = /b c/"), [Class::Name, Class::Assign, Class::Text]);
+    }
+
+    #[test]
+    fn a_brace_opens_what_stands_before_it_asks_for() {
+        let opened = |text| {
+            let brackets = classes(text).into_iter().filter_map(|class| match class {
+                Class::Open(bracket) => Some(bracket),
+                _ => None,
+            });
+            brackets.collect::<Vec<Bracket>>()
+        };
+        assert_eq!(opened("if (a) { }"), [Bracket::Head, Bracket::Block]);
+        assert_eq!(opened("a { }"), [Bracket::Closure]);
+        assert_eq!(opened("a { b, c -> }"), [Bracket::Taking]);
+        assert_eq!(opened("class A { def b() { } }"), [Bracket::Members, Bracket::Params, Bracket::Block]);
+        assert_eq!(opened("new A() { }"), [Bracket::Call, Bracket::Nested]);
+    }
+
+    #[test]
+    fn a_line_goes_on_before_a_dot_and_after_an_operator() {
+        let ends = |text| classes(text).iter().filter(|class| **class == Class::End).count();
+        assert_eq!(ends("a\n  .b()\nc"), 1);
+        assert_eq!(ends("a = b +\n  c\nd"), 1);
+        assert_eq!(ends("f(a,\n  b\n)\nc"), 1);
+        assert_eq!(ends("a = b\nc = d\ne"), 2);
+    }
+}
