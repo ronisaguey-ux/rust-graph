@@ -83,6 +83,9 @@ rust_graph_deep::grammar! { ELIXIR {
         BACKSLASH = "\\\\",
         ATOM = "atom",
         NAME = "identifier",
+        /// An identifier followed by a same-line argument (parenless command call
+        /// or attribute value): `get path, opts`, `test "x" do`, `@opts [a: 1]`.
+        CMD_NAME = "command_name",
         /// `name:` — the key of a keyword list or a map, colon included.
         KEYWORD_KEY = "keyword_key",
         VARIABLE = "variable",
@@ -130,19 +133,7 @@ rust_graph_deep::grammar! { ELIXIR {
         KW_DEFGUARD = "defguard",
         KW_DEFGUARDP = "defguardp",
         KW_DEFDELEGATE = "defdelegate",
-        KW_TEST = "test",
-        KW_DESCRIBE = "describe",
-        KW_SETUP = "setup",
-        KW_SETUP_ALL = "setup_all",
         KW_QUOTE = "quote",
-        KW_CONFIG = "config",
-        KW_DEFSTRUCT = "defstruct",
-        KW_DEFEXCEPTION = "defexception",
-        KW_RAISE = "raise",
-        KW_ASSERT = "assert",
-        KW_REFUTE = "refute",
-        KW_USING = "using",
-        KW_RERAISE = "reraise",
         /// Bitwise operators, which are three-character runs the shorter
         /// operator tokens would otherwise split.
         BIT_AND = "&&&",
@@ -151,33 +142,6 @@ rust_graph_deep::grammar! { ELIXIR {
         BIT_LSHIFT = "<<<",
         BIT_RSHIFT = ">>>",
         BIT_NOT = "~~~",
-        KW_FIELD = "field",
-        KW_TIMESTAMPS = "timestamps",
-        KW_BELONGS_TO = "belongs_to",
-        KW_HAS_MANY = "has_many",
-        KW_HAS_ONE = "has_one",
-        KW_MANY_TO_MANY = "many_to_many",
-        KW_SCHEMA = "schema",
-        KW_EMBEDDED_SCHEMA = "embedded_schema",
-        KW_TABLE = "table",
-        KW_PRIMARY_KEY = "primary_key",
-        KW_ADD = "add",
-        KW_INDEX = "index",
-        KW_CREATE = "create",
-        KW_ALTER = "alter",
-        KW_EXECUTE = "execute",
-        KW_DEFOVERRIDABLE = "defoverridable",
-        KW_DOCTEST = "doctest",
-        KW_ON_EXIT = "on_exit",
-        KW_ASSERT_FORMAT = "assert_format",
-        KW_CHECK = "check",
-        KW_PROPERTY = "property",
-        KW_ASSERT_RAISE = "assert_raise",
-        KW_ASSERT_SAME = "assert_same",
-        KW_ASSERT_RECEIVED = "assert_received",
-        KW_ASSERT_RECEIVE = "assert_receive",
-        KW_REFUTE_RECEIVED = "refute_received",
-        KW_REFUTE_RECEIVE = "refute_receive",
         RANGE_STEP = "//",
     }
 
@@ -189,35 +153,19 @@ rust_graph_deep::grammar! { ELIXIR {
         | definition
         | defguard_definition
         | defdelegate_definition
-        | &(macro_keyword _macro_first) macro_statement
         | import_statement
         | expression_statement,
     // `defguard foo(x) when is_integer(x)` has a guard and no block.
     defguard_definition: ("defguard" | "defguardp") call_head "when" _expression,
     // `defdelegate foo(x), to: Bar, as: :baz` is a head and a keyword list.
     defdelegate_definition: "defdelegate" call_head "," keyword_argument ("," keyword_argument)*,
-    /// A macro written in command form, with or without a `do` block:
-    /// `test "x" do ... end`, `setup context do ... end`, `quote do ... end`,
+    /// A parenless call whose first argument starts on the same line:
+    /// `test "x" do ... end`, `get path, ctrl, :show, opts`,
     /// `raise ArgumentError, "x"`, `config :app, key: 1`, `defstruct a: 1`.
-    /// The names stay usable as plain identifiers (`config = ...`): the
-    /// predicate that enters this rule only accepts a name followed by
-    /// something an argument or a `do` can start with.
     /// `when` after the arguments is the guard of `assert_received x when g`.
-    macro_statement: macro_keyword [_macro_arguments] ["when" _expression] [do_body],
-    macro_keyword:
-        "test" | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
-        | "raise" | "assert" | "refute" | "using" | "reraise"
-        | "field" | "timestamps" | "belongs_to" | "has_many" | "has_one" | "many_to_many" | "schema"
-        | "embedded_schema" | "table" | "primary_key" | "add" | "index" | "create" | "alter" | "execute"
-        | "defoverridable" | "doctest" | "on_exit" | "assert_format" | "check" | "property"
-        | "assert_raise" | "assert_same"
-        | "assert_received" | "assert_receive" | "refute_received" | "refute_receive",
-    /// The first token of an expression, plus `do`: what may follow a macro
-    /// name for it to be a command. Kept one token deep so the predicate in
-    /// `_statement` is a lookahead, not a second parse.
-    _macro_first: "do" | _primary | KEYWORD_KEY | "&" | "^" | "!" | "-" | "+" | "not",
+    command_call: CMD_NAME _macro_arguments ["when" _expression@assoc],
     _macro_arguments: _macro_argument ("," _macro_argument)*,
-    _macro_argument: _expression,
+    _macro_argument: _expression@assoc,
     /// `x = quote do ... end`: a quote with its block is an expression, not
     /// only a statement. The predicate keeps it ahead of the bare name.
     quote_expression: "quote" [_macro_arguments] [do_body],
@@ -230,9 +178,11 @@ rust_graph_deep::grammar! { ELIXIR {
     /// it continues: `|> Enum.map(...)`.
     pipe_continuation: "|>" _expression,
 
-    // `@spec f(t) :: t` is an expression; `@doc since: "1.0"` is a keyword list.
-    // A typespec may end with `when` constraints: `@spec f(t) :: t when a: b`.
-    attribute: "@" (NAME | macro_keyword) [(_expression % ",")] ["when" keyword_argument ("," keyword_argument)*],
+    // `@spec f(t) :: t` has a same-line value (`CMD_NAME`); bare `@opts` is
+    // an attribute read that stops at end of line without eating the next statement.
+    attribute:
+        "@" CMD_NAME _macro_arguments ["when" keyword_argument ("," keyword_argument)*]
+        | "@" (NAME | keyword_name),
     module_definition: ("defmodule" | "defprotocol" | "defimpl") module_head,
     /// The block form, or the call form `defmodule(Name, do: nil)`.
     module_head: &(module_call) module_call | module_name ["," keyword_argument] "do" body "end",
@@ -249,12 +199,7 @@ rust_graph_deep::grammar! { ELIXIR {
         "defmodule" | "def" | "defp" | "defmacro" | "defmacrop" | "with" | "do" | "end" | "if" | "unless"
         | "else" | "case" | "cond" | "when" | "fn" | "import" | "use" | "alias" | "require" | "true"
         | "false" | "nil" | "and" | "or" | "not" | "in" | "try" | "rescue" | "catch" | "after" | "for"
-        | "receive" | "defprotocol" | "defimpl" | "defguard" | "defguardp" | "defdelegate" | "test"
-        | "describe" | "setup" | "setup_all" | "quote" | "config" | "defstruct" | "defexception"
-        | "raise" | "assert" | "refute" | "using" | "field" | "timestamps" | "belongs_to" | "has_many"
-        | "has_one" | "many_to_many" | "schema" | "embedded_schema" | "table" | "primary_key" | "add"
-        | "index" | "create" | "alter" | "execute" | "defoverridable" | "doctest" | "on_exit"
-        | "assert_format" | "check" | "property" | "assert_raise" | "assert_same",
+        | "receive" | "defprotocol" | "defimpl" | "defguard" | "defguardp" | "defdelegate" | "quote",
 
     /// The body is optional: a head with defaults (`def f(x \\\\ []) `) is written
     /// alone, then the clauses that use it follow.
@@ -291,7 +236,7 @@ rust_graph_deep::grammar! { ELIXIR {
     /// the match level: `->` is a looser operator, so a following clause head
     /// ends the run instead of being absorbed into a function type.
     _clause_body: _clause_statement ([";"] _clause_statement)*,
-    _clause_statement: &(macro_keyword _macro_first) macro_statement | _expression@match,
+    _clause_statement: _expression@match [do_body],
 
     import_statement: ("import" | "use" | "alias" | "require") module_name [import_options],
     /// `use ExUnit.Case, async: true`, `import Kernel, except: [...]`: the keys
@@ -300,16 +245,15 @@ rust_graph_deep::grammar! { ELIXIR {
     /// statement, since a line break is whitespace here.
     import_options: "," keyword_argument ("," keyword_argument)*,
 
-    expression_statement: _expression,
+    expression_statement: _expression [do_body],
 
     _expression: precedence _primary {
+        // Typespec function type `(a, b -> c)` and stab clause inside parens.
+        arrow: right "->" => function_type,
         // `%{key => value}`: the pair of a map with a non-atom key.
         assoc: left "=>" => assoc_pair,
-        // Typespecs: `@spec f(t) :: t` and `(a, b -> c)`, the weakest
-        // operators in the language. A clause head enters at `match` so the
-        // `->` that ends the head is still the clause's.
+        // Typespecs: `@spec f(t) :: t`, looser than `=` so patterns and matches bind inside.
         ts: left "::" => type_spec,
-        arrow: right "->" => function_type,
         // `&foo/1`, `& &1.app`: a capture binds loosely. `^app`: a pin.
         prefix "&" => capture,
         prefix "^" => pin,
@@ -343,6 +287,8 @@ rust_graph_deep::grammar! { ELIXIR {
         postfix call_arguments => call,
         // `fun.(x)`: calling an anonymous function is a dot and an argument list.
         postfix "." call_arguments => dot_call,
+        // `IO.puts "hi"`, `Enum.map list, fn x -> x end`: qualified parenless call.
+        postfix "." CMD_NAME _macro_arguments => member_command_call,
         // `Calendar.ISO`, `Date.Range.t()`: a member is a function (`map`) or
         // an alias segment (`Enum`), and Elixir spells both after the dot.
         postfix "." _member_name => member,
@@ -352,7 +298,7 @@ rust_graph_deep::grammar! { ELIXIR {
     access_arguments: "[" [(argument %? ",")] "]",
     /// `key: value` is also a plain expression (`%{map | key: value}` is a
     /// cons whose right side is one), so `argument` is just an expression.
-    argument: _expression,
+    argument: _expression [do_body],
     keyword_argument: KEYWORD_KEY _expression,
     /// Members include operator functions: `Kernel.++(a, b)`, `Enum.into(list, %{})`.
     _member_name:
@@ -362,9 +308,9 @@ rust_graph_deep::grammar! { ELIXIR {
 
     _primary:
         NAME
+        | command_call
         | VARIABLE
         | &("quote") quote_expression
-        | macro_keyword
         | keyword_argument
         | ATOM
         | NUMBER
@@ -582,6 +528,9 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             if kind != NAME {
                 return kind;
             }
+            if same_line_arg_follows(c.rest()) {
+                return CMD_NAME;
+            }
             NAME
         }
         b'(' => { c.bump(); LPAREN }
@@ -748,46 +697,118 @@ fn keyword(text: &[u8]) -> Kind {
         b"defguard" => KW_DEFGUARD,
         b"defguardp" => KW_DEFGUARDP,
         b"defdelegate" => KW_DEFDELEGATE,
-        b"field" => KW_FIELD,
-        b"timestamps" => KW_TIMESTAMPS,
-        b"belongs_to" => KW_BELONGS_TO,
-        b"has_many" => KW_HAS_MANY,
-        b"has_one" => KW_HAS_ONE,
-        b"many_to_many" => KW_MANY_TO_MANY,
-        b"schema" => KW_SCHEMA,
-        b"embedded_schema" => KW_EMBEDDED_SCHEMA,
-        b"table" => KW_TABLE,
-        b"primary_key" => KW_PRIMARY_KEY,
-        b"add" => KW_ADD,
-        b"index" => KW_INDEX,
-        b"create" => KW_CREATE,
-        b"alter" => KW_ALTER,
-        b"execute" => KW_EXECUTE,
-        b"defoverridable" => KW_DEFOVERRIDABLE,
-        b"doctest" => KW_DOCTEST,
-        b"on_exit" => KW_ON_EXIT,
-        b"assert_format" => KW_ASSERT_FORMAT,
-        b"check" => KW_CHECK,
-        b"property" => KW_PROPERTY,
-        b"assert_raise" => KW_ASSERT_RAISE,
-        b"assert_same" => KW_ASSERT_SAME,
-        b"assert_received" => KW_ASSERT_RECEIVED,
-        b"assert_receive" => KW_ASSERT_RECEIVE,
-        b"refute_received" => KW_REFUTE_RECEIVED,
-        b"refute_receive" => KW_REFUTE_RECEIVE,
-        b"test" => KW_TEST,
-        b"describe" => KW_DESCRIBE,
-        b"setup" => KW_SETUP,
-        b"setup_all" => KW_SETUP_ALL,
         b"quote" => KW_QUOTE,
-        b"config" => KW_CONFIG,
-        b"defstruct" => KW_DEFSTRUCT,
-        b"defexception" => KW_DEFEXCEPTION,
-        b"raise" => KW_RAISE,
-        b"assert" => KW_ASSERT,
-        b"refute" => KW_REFUTE,
-        b"using" => KW_USING,
-        b"reraise" => KW_RERAISE,
         _ => NAME,
+    }
+}
+
+/// Does a parenless call argument begin on the same line after horizontal space?
+/// Matches Elixir's own rule: `foo bar`, `foo "x"`, `foo -1`, `@opts [a: 1]`
+/// start a command call, while `foo\nbar`, `foo + bar`, `foo = bar`, `foo do`,
+/// `foo end`, `foo when g`, and `foo in xs` do not.
+fn same_line_arg_follows(rest: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == 0 || i >= rest.len() {
+        return false;
+    }
+    let tail = &rest[i..];
+    match tail[0] {
+        b'"' | b'\'' | b'0'..=b'9' | b'%' | b'{' | b'[' | b'(' | b'@' => true,
+        b'?' => tail.get(1).is_some_and(|b| !b.is_ascii_whitespace()),
+        b':' => tail.get(1) != Some(&b':'),
+        b'<' => tail.get(1) == Some(&b'<') && tail.get(2) != Some(&b'<'),
+        b'!' => tail.get(1) != Some(&b'='),
+        b'^' => !(tail.get(1) == Some(&b'^') && tail.get(2) == Some(&b'^')),
+        b'&' => tail.get(1) != Some(&b'&'),
+        b'~' => tail.get(1).is_some_and(u8::is_ascii_alphabetic) || tail.starts_with(b"~~~"),
+        b'-' => tail.get(1).is_some_and(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'-' | b'>')),
+        b'+' => tail.get(1).is_some_and(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'+')),
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' | 0x80..=0xFF => {
+            let mut j = 1usize;
+            while j < tail.len()
+                && (tail[j].is_ascii_alphanumeric() || tail[j] >= 0x80 || matches!(tail[j], b'_' | b'?' | b'!'))
+            {
+                j += 1;
+            }
+            if tail.get(j) == Some(&b':') && tail.get(j + 1) != Some(&b':') {
+                return true;
+            }
+            let word = &tail[..j];
+            if matches!(
+                word,
+                b"do" | b"end" | b"else" | b"rescue" | b"catch" | b"after" | b"when" | b"and" | b"or" | b"in"
+            ) {
+                return false;
+            }
+            if word == b"not" {
+                let mut k = j;
+                while k < tail.len() && matches!(tail[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                if tail[k..].starts_with(b"in")
+                    && !tail.get(k + 2).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ELIXIR;
+    use crate::deep::syntax::ERROR;
+    use crate::deep::tree::{HAS_ERROR, TOKEN};
+    use crate::deep::{Budget, Workspace};
+
+    fn error_count(src: &str) -> usize {
+        let mut ws = Workspace::default();
+        let _ = ws.parse(src.as_bytes(), &ELIXIR, &Budget::default());
+        ws.tree
+            .nodes
+            .iter()
+            .filter(|n| n.kind == ERROR || (n.flags & HAS_ERROR != 0 && n.flags & TOKEN != 0))
+            .count()
+    }
+
+    #[test]
+    fn parenless_commands_do_blocks_and_attr_boundaries() {
+        let src = r#"
+defmodule Demo do
+  @opts [migrate: true]
+
+  def check do
+    assert_format "<<foo::binary()>>", "<<foo::binary>>", @opts
+    assert_same "<<foo::binary>>", @opts
+  end
+
+  def routes(actions, path, ctrl, opts) do
+    Enum.each(actions, fn
+      :show ->
+        get path, ctrl, :show, opts
+      :update ->
+        patch path, ctrl, :update, opts
+        put path, ctrl, :update, Keyword.put(opts, :as, nil)
+    end)
+  end
+
+  test "custom do block" do
+    test_module do
+      @type my_type :: integer()
+    end
+  end
+
+  stderr_test "--help smoke test", %{cli: cli} do
+    assert cli == :ok
+  end
+end
+"#;
+        assert_eq!(error_count(src), 0);
     }
 }
