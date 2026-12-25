@@ -335,3 +335,132 @@ pub struct Here {
     pub indented: bool,
     pub end: usize,
 }
+
+impl Here {
+    pub fn at(src: &[u8], start: usize) -> Option<Here> {
+        if !src[start..].starts_with(b"<<") {
+            return None;
+        }
+        let indented = at(src, start + 2) == b'~';
+        let from = start + 2 + usize::from(indented);
+        let quote = run(src, from, |byte| byte == b' ');
+        if matches!(at(src, quote), b'"' | b'\'') {
+            let end = delimited(src, quote)?;
+            return Some(Here { tag: (quote + 1, end - 1), indented, end });
+        }
+        let end = run(src, from, is_word);
+        is_start(at(src, from)).then_some(Here { tag: (from, end), indented, end })
+    }
+
+    /// The end of the lines from `start` on that belong to it, with the last.
+    pub fn body(&self, src: &[u8], start: usize) -> Option<usize> {
+        let tag = &src[self.tag.0..self.tag.1];
+        let mut line = start;
+        while line < src.len() {
+            let end = run(src, line, |byte| byte != b'\n');
+            let mut text = src[line..end].strip_suffix(b"\r").unwrap_or(&src[line..end]);
+            if self.indented {
+                text = text.trim_ascii_start();
+            }
+            if text == tag {
+                return Some(end);
+            }
+            line = end + 1;
+        }
+        None
+    }
+}
+
+/// The functions of the language itself.
+pub fn arity(word: &[u8]) -> Option<Arity> {
+    match word {
+        b"time" | b"times" | b"wait" | b"wantarray" | b"fork" | b"getppid" | b"getlogin" | b"break" | b"__FILE__" | b"__LINE__"
+        | b"__PACKAGE__" | b"__SUB__" | b"__CLASS__" => Some(Arity::None),
+        b"abs" | b"alarm" | b"caller" | b"chdir" | b"chomp" | b"chop" | b"chr" | b"chroot" | b"close" | b"closedir" | b"cos" | b"dbmclose"
+        | b"defined" | b"delete" | b"do" | b"each" | b"eof" | b"eval" | b"evalbytes" | b"exists" | b"exit" | b"exp" | b"fc" | b"fileno"
+        | b"getc" | b"getgrgid" | b"getgrnam" | b"gethostbyname" | b"getpeername" | b"getpgrp" | b"getprotobyname" | b"getpwnam"
+        | b"getpwuid" | b"getsockname" | b"glob" | b"gmtime" | b"hex" | b"int" | b"keys" | b"lc" | b"lcfirst" | b"length" | b"localtime"
+        | b"lock" | b"log" | b"lstat" | b"oct" | b"ord" | b"pop" | b"pos" | b"prototype" | b"quotemeta" | b"rand" | b"readdir"
+        | b"readline" | b"readlink" | b"readpipe" | b"ref" | b"require" | b"reset" | b"rewinddir" | b"rmdir" | b"scalar" | b"shift"
+        | b"sin" | b"sleep" | b"sqrt" | b"srand" | b"stat" | b"study" | b"tell" | b"telldir" | b"tied" | b"uc" | b"ucfirst" | b"umask"
+        | b"undef" | b"untie" | b"values" => Some(Arity::One),
+        b"accept" | b"atan2" | b"bind" | b"binmode" | b"bless" | b"chmod" | b"chown" | b"connect" | b"crypt" | b"dbmopen" | b"die"
+        | b"exec" | b"fcntl" | b"flock" | b"formline" | b"getpriority" | b"getsockopt" | b"grep" | b"index" | b"ioctl" | b"join"
+        | b"kill" | b"link" | b"listen" | b"map" | b"mkdir" | b"open" | b"opendir" | b"pack" | b"pipe" | b"print" | b"printf" | b"push"
+        | b"read" | b"recv" | b"rename" | b"reverse" | b"rindex" | b"say" | b"seek" | b"seekdir" | b"select" | b"send" | b"setpgrp"
+        | b"setpriority" | b"setsockopt" | b"shutdown" | b"socket" | b"socketpair" | b"sort" | b"splice" | b"split" | b"sprintf"
+        | b"substr" | b"symlink" | b"syscall" | b"sysopen" | b"sysread" | b"sysseek" | b"system" | b"syswrite" | b"tie" | b"truncate"
+        | b"unlink" | b"unpack" | b"unshift" | b"utime" | b"vec" | b"waitpid" | b"warn" => Some(Arity::Many),
+        _ => None,
+    }
+}
+
+/// The operator of letters or signs at the start of `text`, how long it is and
+/// how tightly it holds. None for one that assigns.
+pub fn operator(text: &[u8]) -> Option<(usize, Option<Level>)> {
+    const SIGNS: &[(&[u8], Option<Level>)] = &[
+        (b"<=>", Some(Level::Equal)),
+        (b"**=", None),
+        (b"||=", None),
+        (b"&&=", None),
+        (b"//=", None),
+        (b"<<=", None),
+        (b">>=", None),
+        (b"|.=", None),
+        (b"&.=", None),
+        (b"^.=", None),
+        (b"...", Some(Level::Range)),
+        (b"..", Some(Level::Range)),
+        (b"||", Some(Level::Either)),
+        (b"//", Some(Level::Either)),
+        (b"^^", Some(Level::Either)),
+        (b"&&", Some(Level::Both)),
+        (b"==", Some(Level::Equal)),
+        (b"!=", Some(Level::Equal)),
+        (b"~~", Some(Level::Equal)),
+        (b"=~", Some(Level::Bind)),
+        (b"!~", Some(Level::Bind)),
+        (b"<=", Some(Level::Compare)),
+        (b">=", Some(Level::Compare)),
+        (b"<<", Some(Level::Shift)),
+        (b">>", Some(Level::Shift)),
+        (b"**", Some(Level::Power)),
+        (b"|.", Some(Level::Bits)),
+        (b"&.", Some(Level::Bits)),
+        (b"^.", Some(Level::Bits)),
+        (b"+=", None),
+        (b"-=", None),
+        (b"*=", None),
+        (b"/=", None),
+        (b"%=", None),
+        (b".=", None),
+        (b"|=", None),
+        (b"&=", None),
+        (b"^=", None),
+        (b"=", None),
+        (b"<", Some(Level::Compare)),
+        (b">", Some(Level::Compare)),
+        (b"|", Some(Level::Bits)),
+        (b"^", Some(Level::Bits)),
+        (b"&", Some(Level::Bits)),
+        (b"+", Some(Level::Plus)),
+        (b"-", Some(Level::Plus)),
+        (b".", Some(Level::Plus)),
+        (b"*", Some(Level::Times)),
+        (b"/", Some(Level::Times)),
+        (b"%", Some(Level::Times)),
+    ];
+    SIGNS.iter().find(|(sign, _)| text.starts_with(sign)).map(|(sign, level)| (sign.len(), *level))
+}
+
+/// The level of an operator that is a word.
+pub fn wordy(word: &[u8]) -> Option<Level> {
+    match word {
+        b"or" | b"xor" => Some(Level::Or),
+        b"and" => Some(Level::And),
+        b"eq" | b"ne" | b"cmp" => Some(Level::Equal),
+        b"lt" | b"gt" | b"le" | b"ge" | b"isa" => Some(Level::Compare),
+        b"x" => Some(Level::Times),
+        _ => None,
+    }
+}
