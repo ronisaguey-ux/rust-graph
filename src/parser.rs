@@ -4119,6 +4119,7 @@ impl<'a> Parser<'a> {
             calls: &mut calls,
             receiver: &receiver,
             bodyless: self.bodyless,
+            fields: false,
             depth: 0,
         };
         write(&mut emit, &mut out);
