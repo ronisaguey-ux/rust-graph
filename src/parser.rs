@@ -2644,7 +2644,8 @@ impl<'a> Parser<'a> {
                         && self.stmt[self.stmt.len() - 2].kind == Kind::Ident));
             if raw != b")"
                 && raw != b">"
-                && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS") && raw == b">>")
+                && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS" | "JAVA") && raw == b">>")
+                && !(self.lang.tag == "JAVA" && raw == b">>>")
                 // `where T : IStore? {`: no C# value opens with a brace.
                 && !(self.lang.tag == "CS" && raw == b"?")
                 && !dart_block_op
@@ -6228,7 +6229,7 @@ impl<'a> Parser<'a> {
                 && matches!(
                     self.raw(token),
                     b"=" | b"+=" | b"-=" | b".=" | b"|=" | b"||=" | b"&&=" | b"??=" | b"<-" | b"*=" | b"/=" | b"%="
-                    | b"&=" | b"^=" | b"<<=" | b">>=" | b"&^="
+                    | b"&=" | b"^=" | b"<<=" | b">>=" | b">>>=" | b"&^="
                 )
             {
                 continue;
@@ -6333,7 +6334,7 @@ impl<'a> Parser<'a> {
                     continue
                 }
                 b"=" | b":=" | b"+=" | b"-=" | b".=" | b"|=" | b"||=" | b"&&=" | b"??=" | b"<-" | b"*=" | b"/=" | b"%="
-                | b"&=" | b"^=" | b"<<=" | b">>=" | b"&^="
+                | b"&=" | b"^=" | b"<<=" | b">>=" | b">>>=" | b"&^="
                     if depth == 0
                         && found.is_none()
                         // `var respHeaderTimer <-chan time.Time` declares a
@@ -8467,7 +8468,7 @@ impl<'a> Parser<'a> {
     /// MustNew(...)` (Go) is a channel send: it stores nothing in `ch`. R's
     /// `<-` is a plain assignment, so only Go's send is excluded.
     fn stores_no_class(lang: &str, op: &[u8]) -> bool {
-        matches!(op, b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"|=" | b"&=" | b"^=" | b"<<=" | b">>=" | b".=")
+        matches!(op, b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"|=" | b"&=" | b"^=" | b"<<=" | b">>=" | b">>>=" | b".=")
             || (lang == "GO" && op == b"<-")
     }
 
