@@ -35,6 +35,12 @@ mod groovy;
 pub(crate) mod groovy_record;
 #[path = "parser/groovy_tree.rs"]
 pub(crate) mod groovy_tree;
+#[path = "parser/solidity.rs"]
+mod solidity;
+#[path = "parser/solidity_record.rs"]
+pub(crate) mod solidity_record;
+#[path = "parser/solidity_tree.rs"]
+pub(crate) mod solidity_tree;
 #[path = "parser/haskell.rs"]
 mod haskell;
 #[path = "parser/haskell_record.rs"]
@@ -488,6 +494,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "D" {
             self.run_d();
+            return self.facts;
+        }
+        if self.lang.tag == "SOL" {
+            self.run_solidity();
             return self.facts;
         }
         if self.lang.tag == "GROOVY" {

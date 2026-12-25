@@ -50,6 +50,10 @@ pub(crate) mod nim_tokens;
 pub(crate) mod groovy_scan;
 #[path = "../crates/deep-grammars/src/batch_f/groovy_tokens.rs"]
 pub(crate) mod groovy_tokens;
+#[path = "../crates/deep-grammars/src/batch_d/solidity_scan.rs"]
+pub(crate) mod solidity_scan;
+#[path = "../crates/deep-grammars/src/batch_d/solidity_tokens.rs"]
+pub(crate) mod solidity_tokens;
 
 /// The COBOL cutter, one for both readers.
 #[path = "../crates/deep-grammars/src/batch_f/cobol_lines.rs"]
