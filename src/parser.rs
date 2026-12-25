@@ -356,7 +356,7 @@ impl<'a> Parser<'a> {
     /// the name; a less-than is written with space on both sides, and `<=` is
     /// arithmetic on any reading.
     fn open_type_arguments(&self) -> bool {
-        if !matches!(self.lang.tag, "TS" | "TSX" | "SWIFT") {
+        if !matches!(self.lang.tag, "TS" | "TSX") {
             return false;
         }
         let mut depth = 0i32;
@@ -875,14 +875,6 @@ impl<'a> Parser<'a> {
             if self.next_is_member_access(last.end as usize) {
                 return;
             }
-            // `func f<C>(a: C) where` newline `C: Collection {`: a `where` that
-            // ends the line introduces the constraints on the next line. Ended
-            // here, the constraints became an `x` event of their own (a tuple
-            // of pairs) that the CST never writes - the CST keeps the clause
-            // inside the declaration and writes no value for it.
-            if self.lang.tag == "SWIFT" && self.raw(last) == b"where" {
-                return;
-            }
             // `Pattern.UNIX_LINES or` newline `Pattern.CASE_INSENSITIVE or` newline
             // `Pattern.COMMENTS`: a binary operator at the end of a line means the
             // expression continues, and the CST keeps it one statement. Ended at the
@@ -903,23 +895,6 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
-            // `func f(a: A)` newline `-> Slice<T> {`: a Swift statement cannot
-            // begin with `->`, so the line break is inside the declaration. Ended
-            // here, the return type became an `x` event of its own on the second
-            // line, which the CST never writes (12 rows in the swift corpus).
-            // `func f<C>(a: C)` newline `where C: Collection {`: a generic
-            // constraint clause is part of the same declaration, and no statement
-            // begins with the keyword `where`. Ended at the break, the constraint
-            // became an `x` event on its own line the CST never writes.
-            if self.lang.tag == "SWIFT"
-                && self.next_line_start(last.end as usize).is_some_and(|at| {
-                    self.src.get(at..at + 2) == Some(b"->")
-                        || (self.src.get(at..at + 5) == Some(b"where")
-                            && self.src.get(at + 5).is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_'))
-                })
-            {
-                return;
-            }
             // Elixir multi-line `def`/`defp`/`defmacro` headers may break before
             // `when` guards, after `and`/`or` inside a guard, or before `do`/`do:`.
             // Keeping the header whole lets `end_family_statement` distinguish
@@ -934,23 +909,6 @@ impl<'a> Parser<'a> {
                     || (self.stmt.iter().any(|t| t.kind == Kind::Ident && self.raw(t) == b"when")
                         && last.kind == Kind::Ident
                         && matches!(self.raw(last), b"and" | b"or")))
-            {
-                return;
-            }
-            // Swift multi-line `if`/`while`/`guard` conditions: a line break
-            // before `{`, `else`, `&&`, or `||` continues the header. Ended
-            // here, a mixed condition like `if a == b,\n let c = d\n{` became
-            // an assignment targeting `["b","c"]` instead of a control block.
-            if self.lang.tag == "SWIFT"
-                && matches!(
-                    self.word_at(&self.stmt, 0).as_deref(),
-                    Some("if" | "while" | "guard")
-                )
-                && (self.next_starts_with_brace(last.end as usize)
-                    || self.next_starts_with_word(last.end as usize, b"else")
-                    || self.next_line_start(last.end as usize).is_some_and(|at| {
-                        matches!(self.src.get(at..at + 2), Some(b"&&" | b"||"))
-                    }))
             {
                 return;
             }
@@ -1075,87 +1033,6 @@ impl<'a> Parser<'a> {
             if self.lang.tag == "SCALA"
                 && self.next_starts_with_word(last.end as usize, b"else")
                 && self.function_head(&self.stmt, false).is_some_and(|head| head.body.is_some())
-            {
-                return;
-            }
-            // `static let f:` newline `@convention(c) (Int) -> Foo =` newline
-            // `symbol(handle, "f")`: a binding's type annotation may follow its
-            // colon on the next line, and no Swift statement ends at a `:` apart
-            // from a `case`/`default` label, which a binding is not. Ended
-            // here, the annotation line became a statement of its own, so its
-            // target was the return type (`a ["\".Foo\""]`) and the
-            // initialiser's call was filed under that name instead of the
-            // binding — 12 rows in the swift corpus, every `@convention(c)`
-            // function pointer whose type spans lines.
-            if self.lang.tag == "SWIFT"
-                && self.is_op(last, b":")
-                && self.stmt.iter().any(|token| {
-                    token.kind == Kind::Ident && matches!(self.raw(token), b"let" | b"var")
-                })
-                && !self.stmt.iter().any(|token| {
-                    token.kind == Kind::Ident && matches!(self.raw(token), b"case" | b"default")
-                })
-            {
-                return;
-            }
-            // `func f(x: [Int])` newline `-> Slice<T> {`: a Swift return type
-            // on its own line is still the function's header. Ended here, the
-            // arrow line became a module-level value (`x`) the CST never writes.
-            if self.lang.tag == "SWIFT"
-                && self.word_at(&self.stmt, 0).as_deref() == Some("func")
-                && self.next_line_start(last.end as usize).is_some_and(|at| {
-                    self.src.get(at) == Some(&b'-') && self.src.get(at + 1) == Some(&b'>')
-                })
-            {
-                return;
-            }
-            // `func f(x: C)` newline `where Address == C.GPRValue`: a generic
-            // constraint on the header is part of the declaration. Ended here,
-            // the `where` line became an `m:[n:where,...]` event the CST never
-            // writes (5 rows in the swift corpus).
-            if self.lang.tag == "SWIFT"
-                && self.function_head(&self.stmt, false).is_some()
-                && self.next_starts_with_word(last.end as usize, b"where")
-            {
-                return;
-            }
-            // `func f(x: C)` newline `where Address == C.GPRValue`: a generic
-            // constraint on the header is part of the declaration. Ended here,
-            // the `where` line became an `m:[n:where,...]` event the CST never
-            // writes (5 rows in the swift corpus).
-            if self.lang.tag == "SWIFT"
-                && self.function_head(&self.stmt, false).is_some()
-                && self.next_starts_with_word(last.end as usize, b"where")
-            {
-                return;
-            }
-            // `func f(x: C)` newline `where Address == C.GPRValue`: a generic
-            // constraint on the header is part of the declaration. Ended here,
-            // the `where` line became an `m:[n:where,...]` event the CST never
-            // writes (5 rows in the swift corpus).
-            if self.lang.tag == "SWIFT"
-                && self.function_head(&self.stmt, false).is_some()
-                && self.next_starts_with_word(last.end as usize, b"where")
-            {
-                return;
-            }
-            // `func f(x: C)` newline `where Address == C.GPRValue`: a generic
-            // constraint on the header is part of the declaration. Ended here,
-            // the `where` line became an `m:[n:where,...]` event the CST never
-            // writes (5 rows in the swift corpus).
-            if self.lang.tag == "SWIFT"
-                && self.function_head(&self.stmt, false).is_some()
-                && self.next_starts_with_word(last.end as usize, b"where")
-            {
-                return;
-            }
-            // `func f(x: C)` newline `where Address == C.GPRValue`: a generic
-            // constraint on the header is part of the declaration. Ended here,
-            // the `where` line became an `m:[n:where,...]` event the CST never
-            // writes (5 rows in the swift corpus).
-            if self.lang.tag == "SWIFT"
-                && self.function_head(&self.stmt, false).is_some()
-                && self.next_starts_with_word(last.end as usize, b"where")
             {
                 return;
             }
@@ -2348,25 +2225,6 @@ impl<'a> Parser<'a> {
                 return true;
             }
         }
-        // `public subscript(_ name: String) -> String? { get … set … }`: the
-        // header's optional return type ends in `?`, and the generic op test
-        // below would call the brace an object literal, merging the whole
-        // declaration into one value on the header line. A Swift subscript
-        // declaration always opens a body of accessors.
-        if self.lang.tag == "SWIFT" && self.swift_subscript_head(&self.stmt) {
-            return true;
-        }
-        // `if let value = newValue {` in Swift: a conditional binding opens a
-        // block. With the `=` in the header the generic assignment test below
-        // called it a value instead, and the whole if/else became one assignment
-        // to the binder — a target the CST never writes. The CST records the
-        // branch markers and the calls in its arms, which need the block open.
-        if self.lang.tag == "SWIFT"
-            && matches!(self.word_at(&self.stmt, 0).as_deref(), Some("if") | Some("while"))
-            && self.stmt.iter().any(|token| token.kind == Kind::Ident && self.raw(token) == b"let")
-        {
-            return true;
-        }
         // `if let Some(x) = e {`: the statement holds a `=` and the old test
         // read that as an assignment rather than a block opener, so the whole
         // body became one merged value.
@@ -2485,36 +2343,9 @@ impl<'a> Parser<'a> {
                 return true;
             }
         }
-        // `guard let rawPtr = TlsGetValue(key) else {`: the else's brace opens
-        // the divergence block, as Rust's let-else does. Read as a value, the
-        // block's calls merged into the binding (BacktracerThreadLocals.swift:64).
-        if self.lang.tag == "SWIFT"
-            && self.stmt.last().is_some_and(|token| self.raw(token) == b"else")
-            && self.stmt.first().is_some_and(|token| self.raw(token) == b"guard")
-        {
-            return true;
-        }
         // Cloned, not borrowed: deciding what the brace opens reads past the
         // cursor, and that needs the parser itself.
         let Some(last) = self.stmt.last().cloned() else { return !self.declaring };
-        // `guard let url = URL(string: self) else {`: the `else` opens the
-        // divergence block, as Rust's let-else does. Read as a value, the throw
-        // in that block merged into the binding, which Swift never binds.
-        if self.lang.tag == "SWIFT"
-            && self.raw(&last) == b"else"
-            && self.word_at(&self.stmt, 0).as_deref() == Some("guard")
-        {
-            return true;
-        }
-        // `private static var key: pthread_key_t = {` (Swift): a brace straight
-        // after the `=` of a binding opens the body of a closure literal. Swift
-        // has no object literal, so the body holds statements, and reading it as
-        // one value merged them into an expression on the declaration's line
-        // that the CST never writes, with every call in the body claimed as part
-        // of the initialiser (PDBCache.swift:63).
-        if self.lang.tag == "SWIFT" && self.is_op(&last, b"=") {
-            return true;
-        }
         if self.lang.tag == "TCL" && last.kind == Kind::Ident && self.has_def_word(&self.stmt) {
             return false;
         }
@@ -2921,8 +2752,8 @@ impl<'a> Parser<'a> {
     /// above; what is left to rule out is a block in expression position, whose
     /// body can read as a shorthand list but carries a statement separator.
     fn field_key_ahead(&mut self) -> bool {
-        // Kotlin and Swift have no struct/object literals; `{ ... }` is always a block or lambda.
-        if matches!(self.lang.tag, "KT" | "SWIFT") {
+        // Kotlin has no struct/object literals; `{ ... }` is always a block or lambda.
+        if self.lang.tag == "KT" {
             return false;
         }
         if self.peek_word(0).kind != Kind::Ident {
@@ -3219,15 +3050,7 @@ impl<'a> Parser<'a> {
                 }
             }
             let Some(word) = self.word_at(toks, index) else { break };
-            // Swift writes `class var x`, `class func f` and `class subscript`: here `class` is a
-            // modifier of the member behind it, not a class declaration. Read as one, `var` became
-            // the name of a class symbol the CST never writes.
-            let swift_class_modifier = self.lang.tag == "SWIFT"
-                && word == "class"
-                && self.word_at(toks, index + 1).is_some_and(|next| {
-                    matches!(next.as_str(), "var" | "func" | "subscript" | "final" | "override" | "required" | "convenience" | "dynamic")
-                });
-            if !swift_class_modifier && (self.lang.defs.contains(&word.as_str()) || self.lang.classes.contains(&word.as_str())) {
+            if self.lang.defs.contains(&word.as_str()) || self.lang.classes.contains(&word.as_str()) {
                 break;
             }
             // `data(int size)`: other languages' modifiers name things in C++.
@@ -3252,15 +3075,10 @@ impl<'a> Parser<'a> {
             // the head made `class_head` miss the declaration, so the one-pass
             // reader opened a function symbol where the CST wrote a class.
             let scala_modifier = self.lang.tag == "SCALA" && matches!(word.as_str(), "case" | "implicit");
-            // Swift writes `mutating func` and `nonmutating func`: the word binds nothing and sits
-            // in front of `func`. Left unskipped, `function_head` never reached the keyword, and a
-            // generic header (`mutating func f<T>(…)`) fell through to the expression reader, which
-            // filed its `@escaping` parameter type as a call.
-            let swift_modifier = self.lang.tag == "SWIFT" && matches!(word.as_str(), "mutating" | "nonmutating");
             // `pub const fn` and `pub const unsafe extern "C" fn`: in Rust
             // `const` qualifies a function item just like `async` and `unsafe`.
             let rust_modifier = self.lang.tag == "RS" && word == "const";
-            if !MODIFIERS.contains(&word.as_str()) && !kotlin_modifier && !rust_modifier && !scala_modifier && !swift_modifier && !swift_class_modifier {
+            if !MODIFIERS.contains(&word.as_str()) && !kotlin_modifier && !rust_modifier && !scala_modifier {
                 break;
             }
             index += 1;
@@ -3585,17 +3403,6 @@ impl<'a> Parser<'a> {
             let receiver = self.top().receiver.clone();
             self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
         } else if label_only {
-            let symbol = self.top().symbol;
-            let class = self.top().class.clone();
-            let receiver = self.top().receiver.clone();
-            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
-        } else if self.lang.tag == "SWIFT" && self.swift_subscript_head(&stmt) {
-            // `subscript(_ name: String) -> String? { get … set … }` declares a
-            // computed subscript, not a function. The CST names no `subscript`
-            // symbol and files the accessor bodies under the enclosing symbol.
-            // Left to the block-level function reader, the header became a
-            // `subscript` function symbol the CST never has; read it as layout
-            // and let the bodies open as statements of the current symbol.
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
@@ -3933,16 +3740,6 @@ impl<'a> Parser<'a> {
     }
 
     fn control_condition_before(&mut self, stmt: &[Token]) {
-        // Swift `if let value = newValue` / `while let x = e` bind a name from an
-        // optional; the binder is a pattern, not an assignment target, and the
-        // condition states no value the CST records (the body's calls carry the
-        // facts). Reading the binding as an expression invented an `x` event.
-        if self.lang.tag == "SWIFT"
-            && matches!(self.word_at(stmt, 0).as_deref(), Some("if") | Some("while"))
-            && stmt.iter().any(|token| token.kind == Kind::Ident && self.raw(token) == b"let")
-        {
-            return;
-        }
         // `catch (IOException ioe)` declares the handler's variable and assigns
         // nothing: the CST writes no value for the header, and read as one the
         // parameter became an `x` event with an empty target list — 1,246
@@ -4025,14 +3822,6 @@ impl<'a> Parser<'a> {
 
     /// `for a, b in c`, `for (const a of b)`, `with c as a`.
     fn loop_binding(&mut self, stmt: &[Token]) {
-        // Swift's `catch let error as DecodingError` casts the thrown value to
-        // a type and binds it; it is a pattern like `if let`, not `x as T` with
-        // the type as the target. Read as a binding across `as` it invented an
-        // assignment to the error type (`a:[DecodingError], error`), which the
-        // CST rightly writes nothing for.
-        if self.lang.tag == "SWIFT" && self.word_at(stmt, 0).as_deref() == Some("catch") {
-            return;
-        }
         let Some(at) = self.binding_index(stmt) else { return };
         let is_with = self.raw(&stmt[at]) == b"as";
         let head = self.binding_head(stmt);
@@ -4142,8 +3931,8 @@ impl<'a> Parser<'a> {
         0
     }
 
-    /// A word that opens a control header. Swift's `guard` and C#'s `lock` are
-    /// ones, like `if`: their condition is an expression, not a declaration.
+    /// A word that opens a control header. C#'s `lock` is one, like `if`: its
+    /// condition is an expression, not a declaration.
     fn is_control(&self, word: &str) -> bool {
         if self.lang.tag == "JAVA" {
             return JAVA_CONTROL.contains(&word);
@@ -4154,7 +3943,7 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "PY" {
             return PY_CONTROL.contains(&word);
         }
-        CONTROL.contains(&word) || (self.lang.tag == "SWIFT" && word == "guard") || (self.lang.tag == "CS" && word == "lock")
+        CONTROL.contains(&word) || (self.lang.tag == "CS" && word == "lock")
     }
 
     /// Whether `word` in front of a parameter list and a body defines nothing.
@@ -4239,9 +4028,6 @@ impl<'a> Parser<'a> {
                 let text = self.line_text(line);
                 let restricted = text.windows(4).any(|window| window == b"pub(" || window == b"pub (");
                 if self.line_has(line, b"pub") && !restricted { VIS_PUBLIC } else { VIS_PRIVATE }
-            }
-            "SWIFT" => {
-                if self.line_has(line, b"public") || self.line_has(line, b"open") { VIS_PUBLIC } else { VIS_PRIVATE }
             }
             // `declare function f(): void` is ambient API with no body: it is
             // exported even without an `export` keyword (every .d.ts
@@ -4538,17 +4324,6 @@ impl<'a> Parser<'a> {
         }
         if self.stmt.is_empty() {
             self.brackets.clear();
-            return;
-        }
-        // `case file(URL, shouldRemove: Bool)` in a Swift enum body declares a case: its labels
-        // name associated values and are not arguments, and the CST writes no value for it.
-        if self.lang.tag == "SWIFT"
-            && self.word_at(&self.stmt, 0).as_deref() == Some("case")
-            && !self.stmt.iter().any(|token| self.is_op(token, b"="))
-            && !self.stmt.last().is_some_and(|token| self.is_op(token, b":"))
-        {
-            self.brackets.clear();
-            self.stmt.clear();
             return;
         }
         // `@dec` and `@Component({...})` written on their own line decorate the
