@@ -335,3 +335,285 @@ pub(crate) fn routine(name: Option<&[u8]>, params: Vec<Expr>, body: Option<Vec<E
     }
     Expr::new(Node::Routine(Box::new(Routine { name: name.map(dotted), params, body, silent: false })), line, end)
 }
+
+fn is_given(expr: &Expr) -> bool {
+    matches!(&expr.node, Node::Name(name) if name == GIVEN)
+}
+
+/// True for `shift` without a list, which takes from `@_`.
+pub(crate) fn is_first(expr: &Expr) -> bool {
+    matches!(&expr.node, Node::Index(of, items) if items.is_empty() && is_given(of))
+}
+
+/// True for what declares names only: `my $a`, `my ($a, $b)`.
+fn declares(target: &Expr) -> bool {
+    match &target.node {
+        Node::Declared(..) => true,
+        Node::Merge(items) => items.iter().all(|item| matches!(item.node, Node::Declared(..) | Node::Constant)),
+        _ => false,
+    }
+}
+
+/// The parameters that the first statements of a function take from `@_`:
+/// `my $a = shift; my ($b, $c) = @_;`. What is read of it later is one more.
+fn taken(body: &mut Vec<Expr>) -> Vec<Expr> {
+    let mut params = Vec::new();
+    let mut rest = std::mem::take(body).into_iter().peekable();
+    let takes = |statement: &Expr| match &statement.node {
+        Node::Assign(target, value, false) if declares(target) => match &value.node {
+            Node::Merge(items) => items.first().is_some_and(is_first),
+            _ => is_first(value) || is_given(value),
+        },
+        _ => false,
+    };
+    while let Some(Expr { node: Node::Assign(target, value, _), line, end, .. }) = rest.next_if(takes) {
+        let all = is_given(&value);
+        match (target.node, value.node) {
+            (Node::Merge(targets), _) => params.extend(targets),
+            // `my $a = shift || 1`
+            (node, Node::Merge(mut items)) => {
+                items.remove(0);
+                let value = Expr::new(Node::Merge(items), line, end);
+                params.push(Expr::assign(b"=", Expr::new(node, line, line), value));
+            }
+            (node, _) => params.push(Expr::new(node, line, line)),
+        }
+        if all {
+            break;
+        }
+    }
+    body.extend(rest);
+    if body.iter().any(|item| uses(item, GIVEN)) {
+        params.push(Expr::declared(GIVEN.as_bytes(), params.first().map_or(1, |first| first.line)));
+    }
+    params
+}
+
+/// True if `name` is read in `expr` and not only in a `sub` of its own.
+pub(crate) fn uses(expr: &Expr, name: &str) -> bool {
+    match &expr.node {
+        Node::Name(found) => found == name,
+        Node::Routine(routine) if !routine.silent => false,
+        node => {
+            let mut found = false;
+            node.each(&mut |inner| found = found || uses(inner, name));
+            found
+        }
+    }
+}
+
+/// `package A;`, `package A { body }`. The first reaches as far as the
+/// statements around it do, which `packaged` puts in it.
+pub(crate) fn package(name: &[u8], body: Option<Vec<Expr>>, line: u32, end: u32) -> Expr {
+    let name = Some(dotted(name));
+    let body = body.map(|body| Expr::body(body, line, end));
+    let bases = body.as_ref().map(|body| bases(std::slice::from_ref(body))).unwrap_or_default();
+    Expr::new(Node::Type(Box::new(Type { name, bases, body: body.into_iter().collect() })), line, end)
+}
+
+/// The statements of a file or of a block, each in the package it is of.
+pub(crate) fn packaged(items: Vec<Expr>) -> Vec<Expr> {
+    let mut found: Vec<Expr> = Vec::new();
+    let mut open: Option<(String, u32, Vec<Expr>)> = None;
+    let close = |found: &mut Vec<Expr>, open: Option<(String, u32, Vec<Expr>)>| {
+        if let Some((name, line, body)) = open {
+            let end = body.last().map_or(line, |last| last.end);
+            let bases = bases(&body);
+            found.push(Expr::new(Node::Type(Box::new(Type { name: Some(name), bases, body })), line, end));
+        }
+    };
+    for item in items {
+        match item.node {
+            Node::Type(of) if of.body.is_empty() => {
+                close(&mut found, open.take());
+                let name = of.name.unwrap_or_default();
+                open = (name != "main").then_some((name, item.line, Vec::new()));
+            }
+            node => open.as_mut().map_or(&mut found, |(_, _, body)| body).push(Expr { node, ..item }),
+        }
+    }
+    close(&mut found, open);
+    found
+}
+
+/// The classes that the statements of a package say it builds on: `use parent
+/// 'A'`, `our @ISA = ('A')`, `extends 'A'`.
+fn bases(items: &[Expr]) -> Vec<Expr> {
+    let mut found = Vec::new();
+    for item in items {
+        match &item.node {
+            Node::Import(modules) => {
+                let classes = modules.iter().filter(|module| module.shown);
+                found.extend(classes.map(|module| named(&module.path, item.line)));
+            }
+            Node::Assign(target, value, _) => {
+                let mut names = Vec::new();
+                target.names(&mut names);
+                names.extend(target.path());
+                if names.iter().any(|name| name == "ISA") {
+                    texts(value, &mut found);
+                }
+            }
+            Node::Call(callee, args) if matches!(&callee.node, Node::Name(name) if name == "extends" || name == "with") => {
+                args.iter().for_each(|arg| texts(arg, &mut found));
+            }
+            Node::Body(inner) => found.append(&mut bases(inner)),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The names of classes in the texts of `expr`.
+fn texts(expr: &Expr, found: &mut Vec<Expr>) {
+    match &expr.node {
+        Node::Text(name) if name.starts_with(|first: char| first.is_alphabetic()) => found.push(path(name.as_bytes(), expr.line)),
+        Node::Merge(items) | Node::Call(_, items) => items.iter().for_each(|item| texts(item, found)),
+        _ => {}
+    }
+}
+
+fn module(path: String, name: String) -> Module {
+    let alias = if name.is_empty() { path.clone() } else { name.clone() };
+    Module { path, alias, name, ..Module::default() }
+}
+
+/// `use A::B 'c';`. A module that is given no names hands out what it likes. In
+/// Perl a class that is `shown` is one the package builds on.
+pub(crate) fn used(keyword: &[u8], name: Option<&[u8]>, args: Vec<Expr>, line: u32, end: u32) -> Expr {
+    let Some(name) = name.filter(|_| keyword == b"use") else { return Expr::nothing(line, end) };
+    let path = dotted(name);
+    if name == b"constant" {
+        let mut items = vec![Expr::new(Node::Import(vec![module(path, String::new())]), line, line)];
+        items.append(&mut constants(args));
+        return Expr::body(items, line, end);
+    }
+    let mut listed = Vec::new();
+    args.iter().for_each(|arg| words(arg, &mut listed));
+    let last = name.rsplit(|byte| *byte == b':').next().unwrap_or_default().to_ascii_lowercase();
+    let mut found = vec![module(path.clone(), String::new())];
+    if matches!(last.as_slice(), b"parent" | b"base") {
+        let classes = listed.iter().filter(|class| class.starts_with(|first: char| first.is_alphabetic()));
+        found.extend(classes.map(|class| Module { shown: true, ..module(dotted(class.as_bytes()), String::new()) }));
+    } else {
+        let names = listed.iter().map(|name| name.strip_prefix('&').unwrap_or(name));
+        let names = names.filter(|name| name.starts_with(|first: char| first.is_alphabetic() || first == '_'));
+        found.extend(names.map(|name| module(path.clone(), name.to_string())));
+        // `use A;`, `use A ':all'`. A name in small letters changes the language.
+        let tagged = listed.iter().any(|name| name.starts_with(':'));
+        found[0].open = (args.is_empty() || tagged) && !path.starts_with(|first: char| first.is_ascii_lowercase());
+    }
+    let import = Expr::new(Node::Import(found), line, end);
+    let given = Expr::new(Node::Merge(args), line, end);
+    Expr::body(vec![import, given], line, end)
+}
+
+/// The texts that are listed in `expr`, not the keys and what they hold.
+fn words(expr: &Expr, found: &mut Vec<String>) {
+    match &expr.node {
+        Node::Text(word) => found.push(word.clone()),
+        Node::Merge(items) => items.iter().for_each(|item| words(item, found)),
+        _ => {}
+    }
+}
+
+/// `use constant A => 1`, `use constant { A => 1, B => 2 }`: each is a function.
+fn constants(args: Vec<Expr>) -> Vec<Expr> {
+    let constant = |name: &str, body: Vec<Expr>, line: u32| {
+        let end = body.last().map_or(line, |last| last.end);
+        let routine = Routine { name: Some(name.to_string()), body, ..Routine::default() };
+        Expr::new(Node::Routine(Box::new(routine)), line, end)
+    };
+    let mut found = Vec::new();
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else { return found };
+    let line = first.line;
+    match first.node {
+        Node::Pair(name, value) => {
+            if let Node::Text(name) = &name.node {
+                found.push(constant(name, std::iter::once(*value).chain(args).collect(), line));
+            }
+        }
+        Node::Merge(items) => {
+            for item in items {
+                let line = item.line;
+                match item.node {
+                    Node::Pair(name, value) => found.extend(match &name.node {
+                        Node::Text(name) => Some(constant(name, vec![*value], line)),
+                        _ => None,
+                    }),
+                    Node::Text(name) if found.is_empty() => found.push(constant(&name, Vec::new(), line)),
+                    _ => {}
+                }
+            }
+        }
+        Node::Text(name) => found.push(constant(&name, args.collect(), line)),
+        _ => {}
+    }
+    found
+}
+
+/// `require A::B`
+pub(crate) fn required(text: &[u8], line: u32, end: u32) -> Expr {
+    let name = text.strip_prefix(b"require").unwrap_or(text).trim_ascii();
+    Expr::new(Node::Import(vec![module(dotted(name), String::new())]), line, end)
+}
+
+/// `while (<$in>)` reads into `$_`.
+fn read(test: Expr) -> Expr {
+    let (line, end) = (test.line, test.end);
+    match &test.node {
+        Node::Call(callee, _) if matches!(&callee.node, Node::Name(name) if name == "readline") => {
+            Expr::new(Node::Assign(Box::new(named(TOPIC, line)), Box::new(test), false), line, end)
+        }
+        _ => test,
+    }
+}
+
+/// `while (test) { body }`
+pub(crate) fn repeated(test: Expr, body: Expr) -> Node {
+    Node::While(Box::new(read(test)), Box::new(body))
+}
+
+/// `body if test`, `body for list`
+pub(crate) fn modified(body: Expr, word: &[u8], test: Expr, line: u32, end: u32) -> Expr {
+    let node = match word {
+        b"if" | b"unless" => Node::Branch(vec![(Some(test), body)]),
+        b"for" | b"foreach" => Expr::walked(vec![named(TOPIC, line), test], 1, body, line),
+        // `do { ... } while $a` runs before it tests.
+        _ if matches!(body.node, Node::Body(_)) => Expr::repeated(body, Some(test), line),
+        _ => repeated(test, body),
+    };
+    Expr::new(node, line, end)
+}
+
+/// `for my $a (list) { body }`, `for (first; test; step) { body }`. `heads` is
+/// what each bracket holds, cut at its `;`.
+pub(crate) fn looped(variable: Option<Expr>, mut heads: Vec<Vec<Vec<Expr>>>, body: Expr, line: u32) -> Node {
+    let mut head = heads.pop().unwrap_or_default();
+    if head.len() > 1 {
+        return Expr::counted(head, body, line);
+    }
+    // `for my ($a, $b) (list)`
+    let mut names: Vec<Expr> = variable.into_iter().chain(heads.into_iter().flatten().flatten()).collect();
+    if names.is_empty() {
+        names.push(named(TOPIC, line));
+    }
+    let parts = names.len();
+    names.append(&mut head.pop().unwrap_or_default());
+    Expr::walked(names, parts, body, line)
+}
+
+/// The handler of a `catch` and the name the error has in it.
+pub(crate) fn handler(head: Vec<Expr>, body: Expr) -> (Option<String>, Expr) {
+    let name = head.first().and_then(|name| match &name.node {
+        Node::Declared(_, name) | Node::Name(name) => Some(name.clone()),
+        _ => None,
+    });
+    (Some(name.unwrap_or_else(|| TOPIC.to_string())), body)
+}
+
+/// `eval { ... }`: an error in it ends it and nothing else.
+pub(crate) fn attempt(body: Expr) -> Node {
+    Node::Try(Box::new(Try { body, handlers: Vec::new(), last: None }))
+}
