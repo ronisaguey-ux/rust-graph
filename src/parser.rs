@@ -6870,6 +6870,12 @@ impl<'a> Parser<'a> {
 
     /// `name = function (a) {`, `name = (a) => ...`, `name <- function(a)`.
     fn assigned_head(&self, toks: &[Token]) -> Option<Head> {
+        // F# has no JS/TS `x = () => {}` or `x = let ...` inline function-expression
+        // assignments; a `module M =` followed by `let x: T = ...` must not steal
+        // `T` as a function symbol.
+        if self.lang.tag == "FS" {
+            return None;
+        }
         // `type Fn = (x: number) => void` is an assignment shape with a type on
         // the right, not a function: the CST writes no symbol for it.
         if matches!(self.lang.tag, "TS" | "TSX") && self.type_declaration(toks) {
@@ -8782,6 +8788,28 @@ impl<'a> Parser<'a> {
         } else if self.lang.tag == "JAVA" && toks.first().is_some_and(|token| self.is_op(token, b"(")) {
             unasserted = self.java_uncast(toks);
             unasserted.as_slice()
+        } else if self.lang.tag == "FS" && toks.windows(2).any(|w| self.is_op(&w[0], b"[") && self.is_op(&w[1], b"<")) {
+            // F# inline attributes on `let` bindings (`let [<Literal>] X = 0`)
+            // are metadata, not a subscript on `let`.
+            let mut stripped = Vec::with_capacity(toks.len());
+            let mut i = 0;
+            while i < toks.len() {
+                if i + 1 < toks.len() && self.is_op(&toks[i], b"[") && self.is_op(&toks[i + 1], b"<") {
+                    i += 2;
+                    while i < toks.len() {
+                        if i + 1 < toks.len() && self.is_op(&toks[i], b">") && self.is_op(&toks[i + 1], b"]") {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                stripped.push(toks[i].clone());
+                i += 1;
+            }
+            unasserted = stripped;
+            unasserted.as_slice()
         } else {
             toks
         };
@@ -9996,13 +10024,19 @@ end
 
     #[test]
     fn fsharp_module_or_type_header_does_not_steal_nested_let_as_function() {
-        let src = b"module Intermediate =\n    let CONTINUE: HttpHandler = setStatusCode 100 >=> setBody [||]\n";
+        let src = b"module Intermediate =\n    let CONTINUE: HttpHandler = setStatusCode 100 >=> setBody [||]\n    let [<Literal>] ULong = 1\n";
         let lang = crate::langs::by_content("fs", src).unwrap();
         let facts = parse(src, lang);
         assert!(
             !facts.symbols.iter().any(|s| s.name == "HttpHandler"),
             "F# typed let after module header must not invent type symbol HttpHandler: {:?}",
             facts.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        let top = facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
+        assert!(
+            top.events.contains(r#"["a",3,["ULong"]"#) && !top.events.contains("letULong"),
+            "F# `let [<Literal>] ULong = 1` must target `ULong`, not `letULong`: {}",
+            top.events
         );
     }
 }
