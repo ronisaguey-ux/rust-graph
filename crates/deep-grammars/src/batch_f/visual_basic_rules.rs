@@ -288,3 +288,127 @@ thread_local! {
     /// The brackets and blocks open in the file being lexed. A file is lexed in
     /// one pass from its first byte, where the cutter starts again.
     static CUTTER: RefCell<Cutter> = RefCell::new(Cutter::default());
+}
+
+pub fn lex_visual_basic(c: &mut Cursor) -> Kind {
+    let (class, end, owes) = CUTTER.with(|cutter| {
+        let mut cutter = cutter.borrow_mut();
+        if c.pos() == 0 {
+            *cutter = Cutter::default();
+        }
+        let (class, end) = cutter.next(c.source(), c.pos());
+        (class, end, cutter.owes())
+    });
+    let (word, length) = lower(c.source(), c.pos());
+    c.bump_n(end - c.pos());
+    c.owe(owes);
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Comment => COMMENT,
+        Class::Newline => NEWLINE,
+        Class::Also => ALSO,
+        Class::Label => LABEL,
+        Class::Name => IDENT,
+        Class::Constant => CONSTANT,
+        Class::Text => STRING,
+        Class::Broken => BAD_STRING,
+        Class::Keyword => keyword(&word[..length]),
+        Class::ElseIf => ELSEIF,
+        Class::Jump => JUMP,
+        Class::Modifier => MODIFIER,
+        Class::Routine => ROUTINE,
+        Class::Type => TYPE,
+        Class::Lambda => LAMBDA_WORD,
+        Class::Query if &word[..length] == b"in" => QUERY_IN,
+        Class::Query => QUERY_WORD,
+        Class::Open(bracket) => pair(bracket).0,
+        Class::Close(bracket) => pair(bracket).1,
+        Class::Comma => COMMA,
+        Class::Argument => ARGUMENT,
+        Class::ArgumentComma => ARGUMENT_COMMA,
+        Class::Dot => DOT,
+        Class::Assign => ASSIGN,
+        Class::Update => UPDATE,
+        Class::Named => NAMED,
+        Class::Infix(level) => infix(level),
+        Class::TypeTest => KW_IS,
+        Class::Not => NOT,
+        Class::Prefix => PREFIX,
+        Class::Nullable => QUESTION,
+        Class::Other => UNKNOWN,
+    }
+}
+
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Group => (LPAREN, RPAREN),
+        Bracket::Call => (CALL_OPEN, CALL_CLOSE),
+        Bracket::Bounds => (BOUNDS_OPEN, BOUNDS_CLOSE),
+        Bracket::Types => (TYPES_OPEN, TYPES_CLOSE),
+        Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
+        Bracket::Array => (LBRACE, RBRACE),
+        Bracket::Members => (MEMBERS_OPEN, MEMBERS_CLOSE),
+        Bracket::Attribute => (ATTRIBUTE_OPEN, ATTRIBUTE_CLOSE),
+        Bracket::Block => (BEGIN, END),
+    }
+}
+
+fn infix(level: Level) -> Kind {
+    match level {
+        Level::Range => RANGE,
+        Level::Xor => XOR,
+        Level::Or => OR,
+        Level::And => AND,
+        Level::Compare => COMPARE,
+        Level::Shift => SHIFT,
+        Level::Join => JOIN,
+        Level::Plus => PLUS,
+        Level::Modulo => MODULO,
+        Level::Quotient => QUOTIENT,
+        Level::Times => TIMES,
+        Level::Power => POWER,
+    }
+}
+
+fn keyword(word: &[u8]) -> Kind {
+    match word {
+        b"as" => KW_AS,
+        b"new" => KW_NEW,
+        b"with" => KW_WITH,
+        b"from" => KW_FROM,
+        b"if" => KW_IF,
+        b"then" => KW_THEN,
+        b"else" => KW_ELSE,
+        b"for" => KW_FOR,
+        b"each" => KW_EACH,
+        b"in" => KW_IN,
+        b"do" => KW_DO,
+        b"while" => KW_WHILE,
+        b"until" => KW_UNTIL,
+        b"select" => KW_SELECT,
+        b"case" => KW_CASE,
+        b"try" => KW_TRY,
+        b"catch" => KW_CATCH,
+        b"when" => KW_WHEN,
+        b"finally" => KW_FINALLY,
+        b"using" => KW_USING,
+        b"synclock" => KW_SYNCLOCK,
+        b"return" => KW_RETURN,
+        b"yield" => KW_YIELD,
+        b"throw" => KW_THROW,
+        b"error" => KW_ERROR,
+        b"erase" => KW_ERASE,
+        b"redim" => KW_REDIM,
+        b"preserve" => KW_PRESERVE,
+        b"addhandler" => KW_ADDHANDLER,
+        b"removehandler" => KW_REMOVEHANDLER,
+        b"raiseevent" => KW_RAISEEVENT,
+        b"imports" => KW_IMPORTS,
+        b"inherits" => KW_INHERITS,
+        b"implements" => KW_IMPLEMENTS,
+        b"handles" => KW_HANDLES,
+        b"lib" => KW_LIB,
+        b"alias" => KW_ALIAS,
+        _ => UNKNOWN,
+    }
+}
