@@ -557,4 +557,280 @@ impl<'a> Cutter<'a> {
             None => self.put(Class::Arrow, self.at + 2, Want::Value),
         }
     }
+
+    /// `-e $file`, `-word`, `-1`
+    fn minus(&mut self) {
+        let end = run(self.src, self.at + 1, is_word);
+        let next = blank_end(self.src, end);
+        let word = &self.src[self.at + 1..end];
+        let key = self.src[next..].starts_with(b"=>") || (self.prior == Class::Open(Bracket::Field) && at(self.src, next) == b'}');
+        if word.is_empty() || !is_start(word[0]) {
+            self.put(Class::Prefix, self.at + 1, Want::Value);
+        } else if key {
+            self.put(Class::Key, end, Want::Operator);
+        } else if word.len() == 1 && b"rwxoRWXOezsfdlpSbctugkTBAMC".contains(&word[0]) {
+            let (class, want) = if self.starts(word, next, Arity::One) { (Class::Prefix, Want::Value) } else { (Class::Constant, Want::Operator) };
+            self.put(class, end, want);
+        } else if arity(word).is_some() || self.known.contains_key(word) || matches!(at(self.src, end), b'(' | b':' | b'-') {
+            self.put(Class::Prefix, self.at + 1, Want::Value);
+        } else {
+            self.put(Class::Constant, end, Want::Operator);
+        }
+    }
+
+    fn word(&mut self) {
+        let short = run(self.src, self.at, is_word);
+        let quote = quotes(&self.src[self.at..short]);
+        let end = if quote { short } else { name_end(self.src, self.at, true) };
+        let text = &self.src[self.at..end];
+        let next = blank_end(self.src, end);
+        let after = at(self.src, next);
+        let key = self.src[next..].starts_with(b"=>") || (self.prior == Class::Open(Bracket::Field) && after == b'}');
+        if self.prior == Class::Arrow {
+            return self.put(if after == b'(' { Class::Sent } else { Class::Method }, end, Want::Operator);
+        }
+        if text[0] == b'v' && text.len() > 1 && text[1..].iter().all(u8::is_ascii_digit) && !key {
+            self.naming = None;
+            return self.put(Class::Constant, run(self.src, end, |byte| byte.is_ascii_digit() || byte == b'.'), Want::Operator);
+        }
+        if let Some(class) = self.naming.take() {
+            return self.name(class, end, after);
+        }
+        if key {
+            return self.put(Class::Key, end, Want::Operator);
+        }
+        if self.prior == Class::Modifier && self.top().block.is_some() {
+            return self.attribute(self.at);
+        }
+        let ended = self.want == Want::Operator || self.prior == Class::Return;
+        if ended && is_tail(text) {
+            return self.put(Class::Tail, end, Want::Value);
+        }
+        if ended {
+            if let Some(level) = wordy(text) {
+                let assigns = text == b"x" && at(self.src, end) == b'=' && at(self.src, end + 1) != b'=';
+                let class = if assigns { Class::Assign } else { Class::Infix(level) };
+                return self.put(class, end + usize::from(assigns), Want::Value);
+            }
+            if text[0] == b'x' && text.len() > 1 && text[1..].iter().all(u8::is_ascii_digit) {
+                return self.put(Class::Infix(Level::Times), self.at + 1, Want::Value);
+            }
+        }
+        if quote {
+            if let Some(quote) = Quote::at(self.src, self.at) {
+                return self.put(Class::Text, quote.end, Want::Operator);
+            }
+        }
+        if matches!(text, b"__END__" | b"__DATA__") {
+            return self.push(Class::Comment, self.src.len());
+        }
+        if self.want == Want::Statement && self.statement(text, end, next) {
+            return;
+        }
+        self.function(text, end, next);
+    }
+
+    /// The name that `sub`, `package` or `use` is followed by.
+    fn name(&mut self, class: Class, end: usize, after: u8) {
+        let text = &self.src[self.at..end];
+        if class == Class::Routine {
+            let bracket = blank_end(self.src, end);
+            let nothing = after == b'(' && at(self.src, blank_end(self.src, bracket + 1)) == b')';
+            self.known.insert(text, nothing);
+        }
+        self.put(class, end, if class == Class::Routine { Want::Operator } else { Want::Value });
+    }
+
+    fn keyword(&mut self, end: usize, block: bool, naming: Option<Class>) -> bool {
+        self.put(Class::Keyword, end, Want::Value);
+        self.top().block = block.then_some(Want::Statement);
+        self.naming = naming;
+        true
+    }
+
+    /// The word a statement starts with. False if it starts with a value.
+    fn statement(&mut self, text: &'a [u8], end: usize, next: usize) -> bool {
+        let after = at(self.src, next);
+        let named = is_start(after) || (after == b':' && at(self.src, next + 1) == b':');
+        // What stands after the name that follows.
+        let beyond = || at(self.src, blank_end(self.src, name_end(self.src, next, true)));
+        if after == b':' && at(self.src, next + 1) != b':' && arity(text).is_none() && !text.ends_with(b":") {
+            self.put(Class::Label, next + 1, Want::Statement);
+            return true;
+        }
+        match text {
+            b"sub" if named => self.keyword(end, true, Some(Class::Routine)),
+            b"method" | b"func" | b"fun" if named && matches!(beyond(), b'{' | b'(' | b':') => self.keyword(end, true, Some(Class::Routine)),
+            // `my sub f { ... }`
+            b"my" | b"our" | b"state" if &self.src[next..run(self.src, next, is_word)] == b"sub" => {
+                self.keyword(next + 3, true, Some(Class::Routine))
+            }
+            b"package" if named => self.keyword(end, true, Some(Class::Title)),
+            b"class" if named && matches!(beyond(), b'{' | b';' | b':' | b'0'..=b'9') => self.keyword(end, true, Some(Class::Title)),
+            b"use" | b"no" => {
+                self.using = Some(self.found.len());
+                self.keyword(end, false, named.then_some(Class::Module))
+            }
+            b"if" | b"unless" | b"while" | b"until" | b"elsif" if after == b'(' => self.keyword(end, true, None),
+            b"for" | b"foreach" => self.keyword(end, true, None),
+            b"else" | b"continue" | b"BEGIN" | b"END" | b"INIT" | b"CHECK" | b"UNITCHECK" | b"ADJUST" | b"try" | b"finally" | b"defer"
+                if after == b'{' =>
+            {
+                self.keyword(end, true, None)
+            }
+            b"catch" if matches!(after, b'{' | b'(') => self.keyword(end, true, None),
+            b"my" | b"our" | b"local" | b"state" | b"field" if matches!(after, b'$' | b'@' | b'%' | b'(' | b'*') || (named && text != b"field") => {
+                self.put(Class::Keyword, end, Want::Value);
+                (self.prior, self.declares) = (Class::My, text != b"local");
+                true
+            }
+            b"format" if after == b'=' || (named && beyond() == b'=') => {
+                let mut line = next;
+                while line < self.src.len() && !matches!(&self.src[line..], [b'.', b'\n' | b'\r', ..] | [b'.']) {
+                    line = run(self.src, line, |byte| byte != b'\n') + 1;
+                }
+                self.push(Class::Comment, line + 1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A word that is a value: a function, a class or a constant.
+    fn function(&mut self, text: &'a [u8], end: usize, next: usize) {
+        let after = at(self.src, next);
+        let handle = takes_handle(text);
+        match text {
+            b"my" | b"our" | b"local" | b"state" => {
+                self.put(Class::My, end, Want::Value);
+                self.declares = text != b"local";
+                return;
+            }
+            b"return" => return self.put(Class::Return, end, Want::Value),
+            b"not" => return self.put(Class::Not, end, Want::Value),
+            b"sub" => {
+                self.put(Class::Closure, end, Want::Value);
+                self.top().block = Some(Want::Operator);
+                return;
+            }
+            b"do" | b"eval" if after == b'{' => {
+                self.put(if text == b"do" { Class::Do } else { Class::Eval }, end, Want::Value);
+                self.top().block = Some(Want::Operator);
+                return;
+            }
+            b"next" | b"last" | b"redo" | b"goto" if text != b"goto" || is_start(after) => {
+                let stop = name_end(self.src, next, false);
+                let label = &self.src[next..stop];
+                let labelled = !label.is_empty() && !is_tail(label) && wordy(label).is_none();
+                return self.put(Class::Constant, if labelled { stop } else { end }, Want::Operator);
+            }
+            b"goto" => return self.put(Class::Unary, end, Want::Value),
+            b"require" if is_start(after) && after != b'v' && !quotes(&self.src[next..run(self.src, next, is_word)]) => {
+                return self.put(Class::Require, name_end(self.src, next, false), Want::Operator);
+            }
+            b"STDIN" | b"STDOUT" | b"STDERR" | b"_" => {
+                let prints = self.handle == Some(true) && after != b',';
+                return self.put(Class::Constant, end, if prints { Want::Value } else { Want::Operator });
+            }
+            _ => {}
+        }
+        // `$a isa B::C` and the type in `my A $b` name a class.
+        if self.before() == b"isa" || (self.prior == Class::My && after == b'$') {
+            let class = if self.prior == Class::My { Class::Modifier } else { Class::Owner };
+            let declares = self.declares;
+            self.put(class, end, if class == Class::Owner { Want::Operator } else { Want::Value });
+            if class == Class::Modifier {
+                (self.prior, self.declares) = (Class::My, declares);
+            }
+            return;
+        }
+        let takes = arity(text);
+        if self.prior == Class::List && self.before() == b"sort" && takes.is_none() && !matches!(after, b'(' | b',' | b':') {
+            return self.put(Class::Bare, end, Want::Value);
+        }
+        let calls = takes.is_some() || (self.known.contains_key(text) && text[0].is_ascii_lowercase());
+        if text.ends_with(b"::") || (self.src[next..].starts_with(b"->") && !calls) {
+            return self.put(Class::Owner, end, Want::Operator);
+        }
+        if let Some(prints) = self.handle.filter(|_| is_capital(text) && after != b'(') {
+            let ends = !prints || matches!(after, b',' | b';' | b')' | b'.');
+            return self.put(Class::Constant, end, if ends { Want::Operator } else { Want::Value });
+        }
+        if after == b'(' {
+            self.put(Class::Called, end, Want::Operator);
+        } else if text == b"new" && self.makes(next) {
+            self.put(Class::Indirect, end, Want::Value);
+        } else {
+            let (given, class) = match takes {
+                Some(Arity::None) => (false, Class::Bare),
+                Some(Arity::One) => (self.starts(text, next, Arity::One), Class::Unary),
+                Some(Arity::Many) => (self.starts(text, next, Arity::Many), Class::List),
+                None => (self.gives(text, end, next), Class::List),
+            };
+            if given { self.put(class, end, Want::Value) } else { self.put(Class::Bare, end, Want::Operator) }
+        }
+        self.handle = handle;
+    }
+
+    /// True when `new` is followed by a class or by what holds one. A file that
+    /// has a function `new` calls that one, unless a class follows.
+    fn makes(&self, next: usize) -> bool {
+        let known = self.known.contains_key(&b"new"[..]);
+        let class = &self.src[next..name_end(self.src, next, true)];
+        match class.first() {
+            None => !known && at(self.src, next) == b'$',
+            Some(_) => !known || (class[0].is_ascii_uppercase() && !self.known.contains_key(class)),
+        }
+    }
+
+    /// True when what stands at `next` is a value for the function `text` of
+    /// the language.
+    fn starts(&self, text: &[u8], next: usize, takes: Arity) -> bool {
+        let one = takes == Arity::One;
+        let ahead = &self.src[next..];
+        let second = at(self.src, next + 1);
+        match at(self.src, next) {
+            0 | b')' | b']' | b'}' | b';' | b',' | b':' | b'?' | b'=' | b'|' | b'^' | b'>' => false,
+            b'.' => second.is_ascii_digit(),
+            b'<' if one => matches!(second, b'$' | b'"') || is_start(second) || (second == b'<' && Here::at(self.src, next).is_some()),
+            b'<' => second != b'=',
+            b'%' | b'&' => is_start(second) || matches!(second, b'$' | b'{' | b':' | b'+' | b'-' | b'!'),
+            b'*' => is_start(second) || matches!(second, b'$' | b'{' | b':'),
+            b'/' if one => second != b'/' && !matches!(text, b"shift" | b"pop"),
+            b'-' => second != b'>',
+            b'!' => !matches!(second, b'=' | b'~'),
+            b'~' => second != b'~',
+            byte if is_start(byte) => {
+                let end = run(self.src, next, is_word);
+                let word = &self.src[next..end];
+                let key = self.src[blank_end(self.src, end)..].starts_with(b"=>");
+                key || !(is_tail(word) || wordy(word).is_some())
+            }
+            _ => !ahead.is_empty(),
+        }
+    }
+
+    /// True when what stands at `next` is a value for the function `text` that
+    /// the program declares. If it does not, the word may be a constant.
+    fn gives(&self, text: &[u8], end: usize, next: usize) -> bool {
+        let known = self.known.get(text).copied();
+        let second = at(self.src, next + 1);
+        // `a -1` gives, `a - 1` and `a-1` do not.
+        let leans = next > end && !second.is_ascii_whitespace() && second != b'=';
+        let lower = text[0].is_ascii_lowercase() || text[0] == b'_' || text.contains(&b':');
+        let constant = known == Some(true) || is_capital(text);
+        match at(self.src, next) {
+            b'$' | b'@' | b'"' | b'\'' | b'`' | b'\\' | b'0'..=b'9' => true,
+            _ if constant => false,
+            b'<' if second == b'<' => leans && Here::at(self.src, next).is_some(),
+            b'<' | b'/' => leans && known == Some(false) && second != b'/',
+            b'%' | b'&' | b'*' => leans && known == Some(false) && self.starts(text, next, Arity::One),
+            b'-' => leans && second != b'>' && (known.is_some() || lower),
+            b'+' | b'[' => leans && (known.is_some() || lower),
+            b'{' => lower || known.is_some(),
+            b'!' | b'~' | b'.' => leans && self.starts(text, next, Arity::Many),
+            byte if is_start(byte) => self.starts(text, next, Arity::Many),
+            _ => false,
+        }
+    }
 }
