@@ -147,7 +147,6 @@ const COLUMN_SKIP: [&str; 15] = [
     "module", "import", "data", "type", "newtype", "class", "instance", "where", "infixl", "infixr", "infix", "deriving",
     "open", "exposing", "port",
 ];
-const COBOL_HEADINGS: [&str; 4] = ["division", "section", "id", "program-id"];
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum FrameKind {
@@ -1359,10 +1358,6 @@ impl<'a> Parser<'a> {
                 self.stmt.push(token);
                 self.end_statement();
             }
-            b'.' if self.lang.period_ends && self.brackets.is_empty() && self.at_sentence_end(&token) => {
-                self.stmt.push(token);
-                self.end_statement();
-            }
             b'>' if self.lang.tag == "CPP" => {
                 self.stmt.push(token);
                 self.cpp_template_header();
@@ -1607,10 +1602,6 @@ impl<'a> Parser<'a> {
         }
         let name = toks[at..open].iter().map(|token| String::from_utf8_lossy(self.raw(token))).collect();
         Some((name, at, open))
-    }
-
-    fn at_sentence_end(&self, token: &Token) -> bool {
-        self.src.get(token.end as usize).is_none_or(u8::is_ascii_whitespace)
     }
 
     /// `macro_rules! name { \u2026 }`: the body is a matcher and a transcriber,
@@ -5367,10 +5358,9 @@ impl<'a> Parser<'a> {
     }
 
     fn column_statement(&mut self, stmt: &[Token]) {
-        let limit = if self.lang.tag == "COBOL" { 7 } else { 0 };
         // A SQL body is free to sit in column one; only DDL ends a routine.
         let sql_body = self.lang.tag == "SQL" && !self.word_at(stmt, 0).is_some_and(|word| SQL_DDL.contains(&word.as_str()));
-        let starts_a_definition = stmt[0].col <= limit && !sql_body;
+        let starts_a_definition = stmt[0].col == 0 && !sql_body;
         if starts_a_definition {
             while self.frames.len() > 1 {
                 self.pop_frame();
@@ -5407,7 +5397,6 @@ impl<'a> Parser<'a> {
     }
 
     fn column_head(&self, stmt: &[Token]) -> Option<Head> {
-        let first = self.word_at(stmt, 0);
         if self.lang.tag == "CLJ" {
             let word = self.word_at(stmt, 1)?;
             if !self.lang.defs.contains(&word.as_str()) {
@@ -5430,11 +5419,6 @@ impl<'a> Parser<'a> {
             let (name, owner, open) = self.name_chain(stmt, keyword + 1);
             let params = self.group_at(stmt, open).map_or_else(Vec::new, |(first, close)| self.params(&stmt[first..close]));
             return Some(Head { name, owner, params, ..Head::default() });
-        }
-        if self.lang.tag == "COBOL" {
-            let name = first?;
-            let plain = stmt.len() == 2 && self.is_op(&stmt[1], b".");
-            return (plain && !COBOL_HEADINGS.iter().any(|word| name.ends_with(word))).then(|| Head { name, ..Head::default() });
         }
         let mut index = 0;
         if !self.lang.defs.is_empty() {

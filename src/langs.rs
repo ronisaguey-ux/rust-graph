@@ -14,7 +14,7 @@ pub enum Blocks {
     BeginEnd,
     /// `Sub X ... End Sub`: only definitions are closed by name (VB, Fortran).
     NamedEnd,
-    /// A definition starts in column one and runs to the next (Haskell, SQL, COBOL).
+    /// A definition starts in column one and runs to the next (Haskell, SQL).
     Column,
 }
 
@@ -96,8 +96,6 @@ pub struct Language {
     pub prefix_calls: bool,
     /// A bare name inside a class means a member of that class first.
     pub member_calls: bool,
-    /// `.` before whitespace ends a statement (COBOL sentences).
-    pub period_ends: bool,
 }
 
 const BASE: Language = Language {
@@ -133,7 +131,6 @@ const BASE: Language = Language {
     type_first: false,
     prefix_calls: false,
     member_calls: false,
-    period_ends: false,
 };
 
 const C_LIKE: Language = Language { type_first: true, global_names: true, imports: Imports::Include, classes: &["struct", "class", "union", "namespace"], ..BASE };
@@ -610,7 +607,6 @@ pub const LANGUAGES: &[Language] = &[
     },
     Language {
         name: "COBOL",
-        period_ends: true,
         tag: "COBOL",
         extensions: &["cob", "cbl", "cpy"],
         blocks: Blocks::Column,
