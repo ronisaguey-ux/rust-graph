@@ -215,7 +215,7 @@ rust_graph_deep::grammar! { C {
     /// Only file scope accepts this: inside a function `x * y;` must stay a
     /// multiplication.
     user_pointer_declaration: user_type_name _pointer_named_declarator ("," _pointer_named_declarator)* ";",
-    _pointer_named_declarator: pointer* _named_declarator_head _declarator_suffix* attribute* ["=" _initializer] [trailing_macro],
+    _pointer_named_declarator: pointer* _named_declarator_head _declarator_suffix* attribute* ["=" _initializer] trailing_macro*,
     /// `lua_State *(lua_newstate) (lua_Alloc f, void *ud);`: the declarator is
     /// parenthesised, so its name sits inside `(…)` and not directly after the
     /// pointers. The IDENT-only form read the parenthesis as a missing name and
@@ -226,7 +226,7 @@ rust_graph_deep::grammar! { C {
     /// `Foo x;`: a typedef name and a named declarator. It never starts with a
     /// `*`, so `x * y;` in a function stays a multiplication.
     bare_user_declaration: user_type_name _named_init_declarator ("," _pointer_named_declarator)* ";",
-    _named_init_declarator: IDENT _declarator_suffix* attribute* ["=" _initializer],
+    _named_init_declarator: IDENT _declarator_suffix* attribute* ["=" _initializer] trailing_macro*,
     _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
     /// A typedef name where a type specifier is expected.
     user_type_name: IDENT,
@@ -235,7 +235,7 @@ rust_graph_deep::grammar! { C {
     /// would, in front of the initializer.
     /// `REDISMODULE_API void * (*Alloc)(size_t n) REDISMODULE_ATTR;`: a macro
     /// after the declarator is an attribute suffix, not another declarator.
-    _init_declarator: _declarator attribute* [asm_label] ["=" _initializer] [trailing_macro],
+    _init_declarator: _declarator attribute* [asm_label] ["=" _initializer] trailing_macro*,
     asm_label: "asm" asm_label_arguments,
     asm_label_arguments: "(" string ")",
     _initializer: designated_field | designated_index | _expression@assign | initializer_list,
@@ -328,7 +328,9 @@ rust_graph_deep::grammar! { C {
     _member_declarator: pointer* _member_direct attribute* [trailing_macro] [":" _expression@assign],
     /// A deprecation macro after a member's declarator: `char **names
     /// XML_DEPRECATED_MEMBER;`.
-    trailing_macro: IDENT,
+    /// `int log(const char *fmt, ...) MUST_CHECK PRINTF_LIKE(1, 2);`: an
+    /// attribute under another name, which may take arguments of its own.
+    trailing_macro: IDENT [arguments],
     _member_direct: IDENT array_suffix* | parenthesized_declarator _declarator_suffix*,
     _struct_declarator: _declarator attribute* [":" _expression@assign],
 
@@ -341,7 +343,10 @@ rust_graph_deep::grammar! { C {
     _pointer_qualifier: "const" | "volatile" | "restrict",
     direct_declarator: _direct_base _declarator_suffix*,
     _direct_base: IDENT | parenthesized_declarator,
-    parenthesized_declarator: "(" _declarator ")",
+    parenthesized_declarator: "(" _pointed_declarator ")",
+    _pointed_declarator: &(IDENT "*") calling_convention _declarator | _declarator,
+    /// `int (WINAPI *run)(void *)`: how a pointed-to function is called.
+    calling_convention: IDENT,
     _declarator_suffix: array_suffix | parameter_list,
     /// `int buf[static 1]`, `char canon[static 256]`: C99 array-parameter
     /// qualifiers sit between the brackets and the size, and musl uses the
@@ -541,12 +546,19 @@ rust_graph_deep::grammar! { C {
     sizeof_expression: "sizeof" sizeof_operand,
     sizeof_operand: &(cast_type) cast_type | _expression@unary,
     alignof_expression: "_Alignof" cast_type,
-    arguments: "(" (_argument %? ",") ")",
+    /// A macro takes empty arguments too: `ENTRY(1, AES, , )`.
+    arguments: "(" [_argument] ("," [_argument])* ")",
     /// `va_arg(ap, const char *)`, `offsetof(struct s, tail)`: the second
     /// argument of these macros is a type, not a value. A type name always
     /// starts with a declaration specifier keyword, so the choice is decided on
     /// the first token and no expression is ever read as one.
-    _argument: &(type_name) type_name | _expression@assign,
+    _argument:
+        &(IDENT NUMBER) platform_version
+        | &(type_name) type_name
+        | _expression@assign,
+    /// `__builtin_available(macOS 10.9, iOS 7, *)`: the versions it asks for.
+    /// The `*` that ends the list stands for every other platform.
+    platform_version: &(IDENT NUMBER "," "*") IDENT NUMBER "," "*" | IDENT NUMBER,
     subscript: "[" _expression "]",
 } }
 
@@ -931,6 +943,27 @@ mod kinds {
             .position(|info| info.name == name)
             .unwrap_or_else(|| panic!("the C grammar has no kind named {name}"));
         FIRST_LANGUAGE_KIND + at as Kind
+    }
+
+    /// The words and arguments that only a macro gives a meaning to.
+    #[test]
+    fn a_macro_may_take_part_in_any_declaration() {
+        for (src, name, text) in [
+            ("char *join(const char *fmt, ...) MUST_CHECK PRINTF_LIKE(1, 2);", "trailing_macro", "MUST_CHECK"),
+            ("void log(const char *fmt, ...) PRINTF_LIKE(1, 2);", "trailing_macro", "PRINTF_LIKE(1, 2)"),
+            ("status_t start(int n) MUST_CHECK;", "trailing_macro", "MUST_CHECK"),
+            ("handle_t open(unsigned int (STDCALL *run)(void *), void *arg);", "calling_convention", "STDCALL"),
+            ("int x[] = { ENTRY(1, AES, 128, , ) };", "arguments", "(1, AES, 128, , )"),
+            ("void f(void) { if(__builtin_available(macOS 10.9, *)) g(); }", "platform_version", "macOS 10.9, *"),
+            ("void f(void) { p = sys$getenv(name); }", "call_expression", "sys$getenv(name)"),
+        ] {
+            let mut workspace = Workspace::default();
+            workspace.parse(src.as_bytes(), &C, &Budget::default()).unwrap();
+            let nodes = &workspace.tree.nodes;
+            assert!(nodes.iter().all(|node| node.kind != ERROR), "{src}\n{}", workspace.tree.sexp(&C, true));
+            let node = nodes.iter().find(|node| node.kind == kind_of(&C, name)).unwrap_or_else(|| panic!("{src}: no {name}"));
+            assert_eq!(&src[node.start as usize..node.end as usize], text, "{src}");
+        }
     }
 
     #[test]
