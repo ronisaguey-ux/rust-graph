@@ -222,6 +222,8 @@ impl<'a> Walker<'a> {
 
             // General JS call scanner (`ident(`, `a.b(`, `a?.b(`)
             let cb = code.as_bytes();
+            let first_lt = code.find('<');
+            let jsx_close = code.contains("</") || code.contains("/>");
             let mut j = 0usize;
             while j < cb.len() {
                 if cb[j] == b'"' || cb[j] == b'\'' || cb[j] == b'`' {
@@ -261,7 +263,7 @@ impl<'a> Walker<'a> {
                         }
                     }
                     let pre = code[..st].trim_end();
-                    if k < cb.len() && cb[k] == b'(' && !pre.ends_with("function") && !pre.ends_with("function*") && !(pre.contains('<') && (code.contains("</") || code.contains("/>"))) {
+                    if k < cb.len() && cb[k] == b'(' && !pre.ends_with("function") && !pre.ends_with("function*") && !(jsx_close && first_lt.is_some_and(|at| at < st)) {
                         let norm = raw_id.replace("?.", ".").trim_start_matches('@').to_string();
                         // `async (req, res) => {}` and `keys as (keyof T)[]` are a parameter
                         // list and a cast: neither names a call, and reading them as one put
