@@ -605,7 +605,11 @@ impl Emit<'_> {
                 out.push_str("[\"k\",");
                 push_string(out, &name);
                 out.push(',');
+                let value = out.len();
                 self.mix(out, close);
+                if out.len() == value {
+                    out.push('0');
+                }
                 out.push(']');
                 return;
             }
@@ -820,10 +824,16 @@ impl Emit<'_> {
                 self.pos += 1;
                 let params = out.split_off(start);
                 let params = if params.is_empty() { "0".to_string() } else { params };
-                let mut body = String::new();
-                self.mix(&mut body, close);
-                let body = if body.is_empty() { "0".to_string() } else { body };
-                out.push_str(&format!("[\"m\",[{params},{body}]]"));
+                if self.tok(0).is_some_and(|token| token.kind == Kind::Lambda) {
+                    // The statements of a block body are read on their own.
+                    self.pos += 1;
+                    out.push_str(&params);
+                } else {
+                    let mut body = String::new();
+                    self.mix(&mut body, close);
+                    let body = if body.is_empty() { "0".to_string() } else { body };
+                    out.push_str(&format!("[\"m\",[{params},{body}]]"));
+                }
                 count = 1;
                 continue;
             }
@@ -905,6 +915,14 @@ impl Emit<'_> {
                     None
                 };
                 if let Some(after) = after {
+                    self.pos = after;
+                    continue;
+                }
+            }
+            // `void f(@Size(min = 1) T t);`: an annotation is layout in Java,
+            // wherever a declaration carries it.
+            if self.lang.tag == "JAVA" && self.is_op(0, b"@") && self.word(1).as_deref() != Some("interface") {
+                if let Some(after) = self.kt_annotation_end() {
                     self.pos = after;
                     continue;
                 }
@@ -1116,11 +1134,12 @@ impl Emit<'_> {
                             // token behind it; a block or a group ends with
                             // `}` or `)`. Anything else in that position is
                             // not a callee. A Go group behind a group is the
-                            // result list of a `func()`.
+                            // result list of a `func()`, a Java one the operand
+                            // of a cast.
                             let ends_block = self.pos.checked_sub(1).and_then(|at| self.toks.get(at)).is_some_and(|token| {
                                 token.kind == Kind::Lambda
                                     || self.raw_is(token, b"}")
-                                    || (self.raw_is(token, b")") && self.lang.tag != "GO")
+                                    || (self.raw_is(token, b")") && !matches!(self.lang.tag, "GO" | "JAVA"))
                             });
                             let call_of_previous = count > 0 && ends_block && &out[prev_start..prev_end] == "0";
                             if call_of_previous {
@@ -1668,7 +1687,8 @@ impl Emit<'_> {
         // `func(data []byte) (Key, error) {`, `([]byte)(s)`: in Go a parameter
         // list and a type in parentheses stand in front of a group too. The
         // group is a result list, or the operand of a conversion, not arguments.
-        if self.lang.tag == "GO" && self.op_byte(0) == b'(' && self.go_group_is_no_callee(opened) {
+        // Java calls names only: `(byte)(x >> 8)` is a cast, whatever it holds.
+        if self.op_byte(0) == b'(' && (self.lang.tag == "JAVA" || self.lang.tag == "GO" && self.go_group_is_no_callee(opened)) {
             match count {
                 0 => {}
                 1 => out.push_str(&items),
@@ -2397,6 +2417,17 @@ impl Emit<'_> {
                 let mut value = String::new();
                 self.chain(&mut value, format!("[\"c\",{id},0,[{args}]]"), String::new(), line);
                 out.push_str(&with_names(self.cs_type_names(types, open), value));
+                return;
+            }
+        }
+        // `o instanceof Box(var a, int b)`: the pattern takes the value apart
+        // and calls nothing; its types and variables are names.
+        if word == "instanceof" && self.lang.tag == "JAVA" {
+            if let Some(end) = self.java_record_pattern_end(self.pos + 1) {
+                let mut names = self.cs_type_names(self.pos + 1, end);
+                names.retain(|name| !matches!(name.as_str(), "var" | "final" | "_"));
+                self.pos = end;
+                out.push_str(&names_form(&names));
                 return;
             }
         }
@@ -3694,6 +3725,18 @@ impl Emit<'_> {
                     continue;
                 }
             }
+            // `list.<T>get(x)`, `Type::<T>name`: Java writes the type
+            // arguments of a call in front of the method's name.
+            if self.lang.tag == "JAVA" && (self.is_op(0, b".") || self.is_op(0, b"::")) && self.is_op(1, b"<") {
+                if let Some(after) = self.skip_balanced(self.pos + 1, b"<", b">") {
+                    if let Some(name) = self.word(after - self.pos) {
+                        self.pos = after + 1;
+                        path.push('.');
+                        path.push_str(&name);
+                        continue;
+                    }
+                }
+            }
             // `.collect::<Vec<_>>()`: a turbofish names a type, not a value.
             // Reading its words as names put `Vec` and `_` in the record where
             // the CST has a call and nothing else.
@@ -4045,7 +4088,21 @@ impl Emit<'_> {
         out.push_str(&with_names(type_names, value));
     }
 
-    /// The names written in the C# type arguments between `from` and `to`.
+    /// Where the Java record pattern `Outer.Box<T>(…)` that starts at `at` ends.
+    fn java_record_pattern_end(&self, mut at: usize) -> Option<usize> {
+        self.toks.get(at).filter(|token| token.kind == Kind::Ident)?;
+        at += 1;
+        while self.op_byte_at(at) == b'.' && self.toks.get(at + 1).is_some_and(|token| token.kind == Kind::Ident) {
+            at += 2;
+        }
+        if self.op_byte_at(at) == b'<' {
+            at = self.skip_balanced(at, b"<", b">")?;
+        }
+        (self.op_byte_at(at) == b'(').then(|| self.skip_balanced(at, b"(", b")"))?
+    }
+
+    /// The names written in the C# type arguments between `from` and `to`, or
+    /// in a Java record pattern.
     fn cs_type_names(&self, from: usize, to: usize) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for at in from..to {
