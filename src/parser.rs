@@ -92,6 +92,9 @@ const JAVA_CONTROL: [&str; 9] = ["if", "else", "for", "while", "do", "switch", "
 const ARMS: [&str; 11] =
     ["else", "elif", "elsif", "elseif", "catch", "except", "finally", "rescue", "ensure", "when", "case"];
 const NOT_A_NAME: [&str; 10] = ["return", "sizeof", "new", "function", "throw", "await", "yield", "assert", "print", "defined"];
+/// The words of `NOT_A_NAME` Java reserves: `void print(String s) {` and
+/// `boolean defined(Object o) {` are methods like any other there.
+const JAVA_NOT_A_NAME: [&str; 4] = ["return", "new", "throw", "assert"];
 /// A `{` straight after one of these is a value or a destructuring pattern.
 const VALUE_FOLLOWS: [&str; 7] = ["return", "import", "export", "const", "let", "var", "type"];
 /// Words after which a `{` opens statements even in expression position, where
@@ -3964,6 +3967,14 @@ impl<'a> Parser<'a> {
         CONTROL.contains(&word) || (self.lang.tag == "SWIFT" && word == "guard") || (self.lang.tag == "CS" && word == "lock")
     }
 
+    /// Whether `word` in front of a parameter list and a body defines nothing.
+    fn names_nothing(&self, word: &str) -> bool {
+        if self.lang.tag == "JAVA" {
+            return JAVA_NOT_A_NAME.contains(&word);
+        }
+        NOT_A_NAME.contains(&word)
+    }
+
     fn head_word(&self, toks: &[Token]) -> Option<String> {
         toks.iter().find(|token| token.kind == Kind::Ident).map(|token| self.text(token)).filter(|_| toks[0].kind == Kind::Ident)
     }
@@ -7333,7 +7344,7 @@ impl<'a> Parser<'a> {
             name_before(open).is_some_and(|at| {
                 self.word_at(toks, at).is_some_and(|name| {
                     !self.is_control(name.as_str())
-                        && !NOT_A_NAME.contains(&name.as_str())
+                        && !self.names_nothing(name.as_str())
                         && !(matches!(self.lang.tag, "C" | "CPP" | "OBJC")
                             && matches!(name.as_str(), "__attribute__" | "__attribute" | "__declspec"))
                         && !(self.lang.tag == "PHP"
@@ -7349,7 +7360,7 @@ impl<'a> Parser<'a> {
             String::new()
         } else {
             let name = self.word_at(toks, name_at)?;
-            if self.is_control(name.as_str()) || NOT_A_NAME.contains(&name.as_str()) {
+            if self.is_control(name.as_str()) || self.names_nothing(name.as_str()) {
                 return None;
             }
             name
@@ -7366,6 +7377,10 @@ impl<'a> Parser<'a> {
             && name_at > 0
             && self.word_at(toks, name_at - 1).as_deref() == Some("new")
         {
+            return None;
+        }
+        // `return new Outer.Visitor() {`: the body of an anonymous Java class.
+        if self.lang.tag == "JAVA" && toks[..name_at].iter().any(|token| token.kind == Kind::Ident && self.raw(token) == b"new") {
             return None;
         }
         // `go func() { … }()` and `defer f.Close()`: the Go statement keyword
@@ -7831,7 +7846,10 @@ impl<'a> Parser<'a> {
         // Elixir has no `return` keyword: `return = {:ok, x}` is an ordinary
         // variable assignment.
         if self.lang.tag != "EX" && matches!(word.as_deref(), Some("return")) {
-            self.expression_event("r", &stmt[1..]);
+            // A comment may part a Java `return` from its value, and the
+            // statement is on the line of the word.
+            let line = if self.lang.tag == "JAVA" { first.line } else { stmt.get(1).map_or(first.line, |token| token.line) };
+            self.expression_event_at("r", &stmt[1..], line);
             return;
         }
         // C# `yield return v;` hands `v` out of the body exactly as `return v;`
