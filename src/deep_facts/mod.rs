@@ -54,7 +54,6 @@ mod haskell;
 mod javascript;
 mod julia;
 mod kotlin;
-#[path = "lua_walk.rs"]
 mod lua;
 mod matlab;
 mod nim;
