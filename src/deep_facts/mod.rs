@@ -66,7 +66,6 @@ mod powershell;
 mod r;
 mod scala;
 mod shell;
-#[path = "solidity_walk.rs"]
 mod solidity;
 mod sql;
 mod swift;
