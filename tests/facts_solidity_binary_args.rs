@@ -52,7 +52,7 @@ fn solidity_binary_call_arguments_keep_their_operands() {
         "the comparison's operands are not in the call's value: {events}"
     );
     assert!(
-        events.contains("[\"m\",[[\"m\",[[\"n\",\"a\"],[\"n\",\"b\"]]],0]]"),
+        events.contains("[\"x\",4,[\"c\",1,0,[[\"m\",[[\"n\",\"a\"],[\"n\",\"b\"]]]]]]"),
         "the arithmetic operand of the comparison is not in the call's value: {events}"
     );
 }
