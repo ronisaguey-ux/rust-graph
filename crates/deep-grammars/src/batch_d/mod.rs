@@ -8,7 +8,6 @@ pub mod lex;
 
 pub mod json;
 pub mod shell;
-#[path = "solidity_rules.rs"]
 pub mod solidity;
 pub mod solidity_scan;
 pub mod solidity_tokens;
