@@ -4,10 +4,11 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PUBLIC};
-use crate::index::{family, hash, Index, Row};
+use crate::index::{family, hash, Holders, Index, Row};
 use crate::lexer::perl_scan;
 
 const MAX_FOLLOW: usize = 8;
@@ -17,6 +18,8 @@ const MAX_SHARED: usize = 8;
 /// The contracts that one contract of Solidity may inherit from.
 const MAX_LINEAGE: usize = 128;
 const MAX_DEAD_ENDS: usize = 1 << 16;
+/// The files whose module lookups are kept at a time.
+const MAX_LOOKUPS: usize = 1 << 10;
 const CONSTRUCTORS: [&str; 6] = ["__init__", "constructor", "initialize", "init", "new", "this"];
 const EXTENSIONS: [&str; 19] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d"];
 
@@ -285,6 +288,22 @@ pub struct Scope {
 pub trait ImportSource {
     fn imports_of(&mut self, file: u32) -> Rc<Vec<Import>>;
     fn bases_of(&mut self, file: u32, class: &str) -> Vec<String>;
+    /// What the resolvers of this source have found out about the tree. One that
+    /// serves a resolver after another hands each what the ones before it know.
+    fn links(&self) -> Rc<Links> {
+        Rc::default()
+    }
+}
+
+/// Where the imports of each file lead. That depends on the tree alone and not
+/// on who asks: where every module requires the next one, the resolver of each
+/// file asks it of all the others.
+#[derive(Default)]
+pub struct Links {
+    /// Per importing file, module text -> resolved file.
+    modules: RefCell<HashMap<u32, HashMap<String, Option<u32>>>>,
+    /// Per file, the files whose names its globs hand on.
+    globs: RefCell<Vec<Option<Rc<[u32]>>>>,
 }
 
 /// Searches that found nothing, each with the shallowest depth it failed from.
@@ -296,7 +315,32 @@ pub trait ImportSource {
 /// since a deeper start only has less of the same walk left, so skipping those
 /// leaves every result as it was. Forgetting an entry costs time, never accuracy.
 #[derive(Default)]
-struct DeadEnds(HashMap<(u32, u64, u64), usize>);
+struct DeadEnds(HashMap<(u32, u64, u64), usize, BuildHasherDefault<Mixer>>);
+
+/// Hashes a key of file ids and hashes. A search asks for one at every step, and
+/// to hash the hashes again with care would cost more than the lookup.
+#[derive(Default)]
+struct Mixer(u64);
+
+impl Hasher for Mixer {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
 
 impl DeadEnds {
     fn covers(&self, key: (u32, u64, u64), depth: usize) -> bool {
@@ -309,6 +353,38 @@ impl DeadEnds {
         }
         let seen = self.0.entry(key).or_insert(depth);
         *seen = depth.min(*seen);
+    }
+}
+
+/// A dotted name that a search looks for. A glob hands it on as it is, so all
+/// the steps that look for one name share it, and with it where they have been.
+struct Wanted<'a> {
+    names: Vec<String>,
+    path: u64,
+    /// Where the tree has the first of the names.
+    holders: Holders<'a>,
+    /// One bit for each file of the tree.
+    seen: RefCell<Vec<u64>>,
+}
+
+/// The steps that a breadth-first search has yet to take: look for a name in a
+/// file, at a depth, on behalf of the file whose glob led there.
+#[derive(Default)]
+struct Walk<'a> {
+    steps: VecDeque<(u32, Rc<Wanted<'a>>, usize, Option<u32>)>,
+    wanted: Vec<Rc<Wanted<'a>>>,
+}
+
+impl<'a> Walk<'a> {
+    /// Steps are taken in the order they are added, so of two that look for one
+    /// name in one file the second has nothing left to find.
+    fn add(&mut self, file: u32, wanted: &Rc<Wanted<'a>>, depth: usize, glob: Option<u32>) {
+        let (word, bit) = (file as usize / 64, 1 << (file % 64));
+        let mut seen = wanted.seen.borrow_mut();
+        if seen[word] & bit == 0 {
+            seen[word] |= bit;
+            self.steps.push_back((file, wanted.clone(), depth, glob));
+        }
     }
 }
 
@@ -339,10 +415,7 @@ pub struct Resolver<'a, S: ImportSource> {
     prefer_setter: bool,
     /// The table that each Lua file returns.
     tables: HashMap<u32, Rc<str>>,
-    /// Per importing file, module text -> resolved file. module_file is pure
-    /// over the sealed index, and a JS file of 50 imports asks the same module
-    /// path from every call site: without this the resolution ran once per call.
-    module_cache: RefCell<HashMap<u32, HashMap<String, Option<u32>>>>,
+    links: Rc<Links>,
     /// Per file, every member name -> its single row (None when two rows share
     /// the name). unique_member is asked once per call site, and on a minified
     /// file a scan of the file for each call is quadratic.
@@ -352,7 +425,6 @@ pub struct Resolver<'a, S: ImportSource> {
     /// Per (importing file, import, rest path, depth) follow through an import.
     through_cache: HashMap<(u32, u8, String, String, String, String, usize), Option<(Row, bool)>>,
 }
-
 
 /// The bases a JavaScript prototype assignment states:
 /// `Child.prototype = Object.create(Parent.prototype)` makes `Parent` a
@@ -445,6 +517,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     pub fn new(index: &'a Index, source: &'a mut S) -> Self {
         Resolver {
             index,
+            links: source.links(),
             source,
             dead_methods: DeadEnds::default(),
             dead_paths: DeadEnds::default(),
@@ -457,7 +530,6 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             import_index: None,
             prefer_setter: false,
             tables: HashMap::new(),
-            module_cache: RefCell::new(HashMap::new()),
             unique_members: None,
             in_file_cache: HashMap::new(),
             through_cache: HashMap::new(),
@@ -659,12 +731,18 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         there.is_empty() || here == there || here.starts_with(&format!("{there}::"))
     }
 
+    /// The file that `module` names in `from`. A JS file of 50 imports asks the
+    /// same module path from every call site, so each is looked up once.
     fn module_file(&self, module: &str, from: u32) -> Option<u32> {
-        if let Some(found) = self.module_cache.borrow().get(&from).and_then(|by_module| by_module.get(module)) {
+        if let Some(found) = self.links.modules.borrow().get(&from).and_then(|by_module| by_module.get(module)) {
             return *found;
         }
         let found = self.module_file_uncached(module, from);
-        self.module_cache.borrow_mut().entry(from).or_default().insert(module.to_string(), found);
+        let mut modules = self.links.modules.borrow_mut();
+        if modules.len() >= MAX_LOOKUPS && !modules.contains_key(&from) {
+            modules.clear();
+        }
+        modules.entry(from).or_default().insert(module.to_string(), found);
         found
     }
 
@@ -777,49 +855,89 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if depth >= MAX_FOLLOW {
             return None;
         }
-        let mut queue = VecDeque::new();
-        queue.push_back((file, names.iter().map(|s| (*s).to_string()).collect(), depth, glob_from));
-        self.search_imports(queue)
+        let mut walk = Walk::default();
+        self.enter(file, names.iter().map(|s| (*s).to_string()).collect(), depth, glob_from, &mut walk);
+        self.search_imports(walk)
+    }
+
+    /// Where a search for `first` can end: `None` if nowhere at all. A default
+    /// export goes by the name of what it exports.
+    fn holders(&self, first: &str) -> Option<Holders<'a>> {
+        self.index.holders(hash(first)).or_else(|| (first == "default").then(Holders::default))
+    }
+
+    /// Have `walk` look for `names` in `file`, unless there is no file where a
+    /// search for them can end.
+    fn enter(&self, file: u32, names: Vec<String>, depth: usize, glob: Option<u32>, walk: &mut Walk<'a>) {
+        let path = names.iter().fold(0, |acc: u64, name| acc.rotate_left(7) ^ hash(name));
+        let known = walk.wanted.iter().find(|wanted| wanted.path == path && wanted.names.len() == names.len());
+        if let Some(wanted) = known.cloned() {
+            return walk.add(file, &wanted, depth, glob);
+        }
+        let Some(holders) = names.first().and_then(|first| self.holders(first)) else { return };
+        let seen = RefCell::new(vec![0; self.index.paths.len().div_ceil(64)]);
+        let wanted = Rc::new(Wanted { names, path, holders, seen });
+        walk.wanted.push(wanted.clone());
+        walk.add(file, &wanted, depth, glob);
+    }
+
+    /// The files whose names the globs of `file` hand on, each once and in the
+    /// order they are written.
+    fn globs_of(&mut self, file: u32) -> Rc<[u32]> {
+        if let Some(Some(known)) = self.links.globs.borrow().get(file as usize) {
+            return known.clone();
+        }
+        let own = self.index.families[file as usize];
+        let mut targets: Vec<u32> = Vec::new();
+        // A module of Elm hands on nothing that it imports.
+        if own != family("ELM") {
+            // One of Nim, D or Haskell hands on what it says it does, not what
+            // it imports for itself.
+            let kept = [family("NIM"), family("D"), family("HS")].contains(&own);
+            let imports = self.source.imports_of(file);
+            let globs = imports.iter().filter(|import| import.kind == IMPORT_STAR && (!kept || import.alias.is_empty()));
+            let mut seen = HashSet::new();
+            targets.extend(globs.filter_map(|import| self.module_file(&import.module, file)).filter(|target| seen.insert(*target)));
+        }
+        let targets: Rc<[u32]> = targets.into();
+        let mut globs = self.links.globs.borrow_mut();
+        globs.resize(self.index.paths.len(), None);
+        globs[file as usize] = Some(targets.clone());
+        targets
     }
 
     /// Breadth-first search across import and star-reexport edges up to `MAX_FOLLOW`.
-    /// Because states are popped in non-decreasing depth order, the first visit to
+    /// Because steps are taken in non-decreasing depth order, the first visit to
     /// any `(file, path)` is guaranteed to be at its shortest depth, breaking dense
     /// `IMPORT_STAR` cycles in O(V + E) instead of `branches^MAX_FOLLOW`.
-    fn search_imports(&mut self, mut queue: VecDeque<(u32, Vec<String>, usize, Option<u32>)>) -> Option<(Row, bool)> {
-        let mut visited: HashSet<(u32, u64, u64)> = HashSet::new();
+    fn search_imports(&mut self, mut walk: Walk<'a>) -> Option<(Row, bool)> {
         let mut dead: Vec<((u32, u64, u64), usize)> = Vec::new();
-        while let Some((file, names, depth, glob)) = queue.pop_front() {
-            let Some((first, rest)) = names.split_first() else { continue };
-            let path = names.iter().fold(0, |acc: u64, name| acc.rotate_left(7) ^ hash(name));
-            let key = (file, path, names.len() as u64);
-            if !visited.insert(key) {
-                continue;
-            }
+        while let Some((file, wanted, depth, glob)) = walk.steps.pop_front() {
+            let Some((first, rest)) = wanted.names.split_first() else { continue };
             // A default import names no row of its own: the file's one
             // top-level declaration is the default export.
-            if first == "default" && self.has_default_export(file) {
+            let default_first = first == "default";
+            if default_first && self.has_default_export(file) {
                 if let Some(row) = self.unique_top_level(file) {
                     return Some((row, false));
                 }
             }
             // A module of Elm hands on nothing that it imports.
             let closed = self.index.families[file as usize] == family("ELM");
-            let imports = if closed { Default::default() } else { self.source.imports_of(file) };
-            let default_first = first == "default";
             // A name this file imports is that binding, not a same-named local:
             // `export { missing } from './a'` beside a local `missing` still
             // re-exports the other module's name.
-            let reexported: Vec<Import> = imports
-                .iter()
-                .filter(|import| {
+            let mut reexported: Vec<Import> = Vec::new();
+            if !closed && (default_first || wanted.holders.may_bind(file)) {
+                let imports = self.source.imports_of(file);
+                let binds = |import: &&Import| {
                     import.kind != IMPORT_STAR
                         && (import.alias == *first || (default_first && import.name == "default"))
-                })
-                .cloned()
-                .collect();
+                };
+                reexported.extend(imports.iter().filter(binds).cloned());
+            }
             if reexported.is_empty() {
-                if let Some(row) = self.index.top_level(file, hash(first)) {
+                if let Some(row) = self.index.held(wanted.holders, file) {
                     if glob.is_none_or(|from| self.glob_visible(&row, from)) {
                         if row.kind == KIND_CLASS {
                             if let Some(method) = rest.first() {
@@ -837,45 +955,28 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     }
                 }
             }
+            let key = (file, wanted.path, wanted.names.len() as u64);
             if depth >= MAX_FOLLOW || self.dead_paths.covers(key, depth) {
                 continue;
             }
             dead.push((key, depth));
             for import in &reexported {
-                self.enqueue_through(import, rest, file, depth + 1, &mut queue);
+                self.enqueue_through(import, rest, file, depth + 1, &mut walk);
             }
-            // A module of Nim, D or Haskell hands on what it says it does, not
-            // what it imports for itself.
-            let kept = [family("NIM"), family("D"), family("HS")].contains(&self.index.families[file as usize]);
-            let stars = imports.iter().filter(|import| import.kind == IMPORT_STAR && (!kept || import.alias.is_empty()));
-            let stars: Vec<Import> = stars.cloned().collect();
+            let globs = self.globs_of(file);
             // A bare name reached through globs: one candidate binds, two
             // different ones stay unresolved rather than taking the first.
             // The explicit import above already won when it resolved.
             if reexported.is_empty() && rest.is_empty() {
                 let origin = glob.unwrap_or(file);
-                let mut hits: Vec<Row> = Vec::new();
-                for import in &stars {
-                    if let Some(target) = self.module_file(&import.module, file) {
-                        if let Some(row) = self.index.top_level(target, hash(first)) {
-                            if self.glob_visible(&row, origin)
-                                && !hits.iter().any(|seen| seen.file == row.file && seen.name == row.name)
-                            {
-                                hits.push(row);
-                            }
-                        }
-                    }
-                }
-                match hits.len() {
-                    1 => return Some((hits[0], false)),
-                    n if n > 1 => return None,
-                    _ => {}
+                let rows = globs.iter().filter_map(|target| self.index.held(wanted.holders, *target));
+                let mut hits = rows.filter(|row| self.glob_visible(row, origin));
+                if let Some(row) = hits.next() {
+                    return hits.next().is_none().then_some((row, false));
                 }
             }
-            for import in &stars {
-                if let Some(target) = self.module_file(&import.module, file) {
-                    queue.push_back((target, names.clone(), depth + 1, glob.or(Some(file))));
-                }
+            for target in globs.iter() {
+                walk.add(*target, &wanted, depth + 1, glob.or(Some(file)));
             }
         }
         for (key, depth) in dead {
@@ -890,7 +991,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         rest: &[String],
         from: u32,
         depth: usize,
-        queue: &mut VecDeque<(u32, Vec<String>, usize, Option<u32>)>,
+        walk: &mut Walk<'a>,
     ) {
         let mut names: Vec<String> = Vec::with_capacity(rest.len() + 1);
         if !import.name.is_empty() {
@@ -902,7 +1003,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         names.extend(rest.iter().cloned());
         if let Some(target) = self.module_file(&import.module, from) {
-            queue.push_back((target, names.clone(), depth, None));
+            self.enter(target, names.clone(), depth, None, walk);
         }
         // `from app import dangerous` and `use a::b::helper` may name a module.
         let joiner = if import.module.contains('/') { "/" } else { "." };
@@ -915,7 +1016,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             module.push_str(&names[at]);
             at += 1;
             if let Some(target) = self.module_file(&module, from) {
-                queue.push_back((target, names[at..].to_vec(), depth, None));
+                self.enter(target, names[at..].to_vec(), depth, None, walk);
             }
         }
         // `use a::b::helper`: the last part of the path is the member.
@@ -927,7 +1028,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         let mut path = Vec::with_capacity(rest.len() + 1);
                         path.push(last.to_string());
                         path.extend(rest.iter().cloned());
-                        queue.push_back((target, path, depth, None));
+                        self.enter(target, path, depth, None, walk);
                     }
                 }
             }
@@ -1238,9 +1339,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             return *hit;
         }
         let rest_owned: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
-        let mut queue = VecDeque::new();
-        self.enqueue_through(import, &rest_owned, from, depth, &mut queue);
-        let found = self.search_imports(queue);
+        let mut walk = Walk::default();
+        self.enqueue_through(import, &rest_owned, from, depth, &mut walk);
+        let found = self.search_imports(walk);
         self.through_cache.insert(key, found);
         found
     }
@@ -2148,6 +2249,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let star_idxs: Vec<usize> = self
             .import_index
             .as_ref()
+            .filter(|_| self.holders(parts[0]).is_some())
             .map(|(_, _, _, stars)| stars.clone())
             .unwrap_or_default();
         if !star_idxs.is_empty() {
@@ -2217,7 +2319,12 @@ const NIM_SYSTEM: &[&str] = &[
 
 /// Where an import statement points, for the `imports` section.
 pub fn import_target<S: ImportSource>(resolver: &Resolver<'_, S>, import: &Import, file: u32) -> Option<String> {
-    resolver.module_file(&import.module, file).map(|target| resolver.index.paths[target as usize].clone())
+    import_file(resolver, import, file).map(|target| resolver.index.paths[target as usize].clone())
+}
+
+/// The file an import statement points to.
+pub fn import_file<S: ImportSource>(resolver: &Resolver<'_, S>, import: &Import, file: u32) -> Option<u32> {
+    resolver.module_file(&import.module, file)
 }
 
 /// A small read-through cache so a barrel file is decoded once per run of files.
@@ -2236,5 +2343,87 @@ impl<T> Cached<T> {
             self.entries.clear();
         }
         self.entries.entry(key).or_insert_with(|| Rc::new(load())).clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serves the imports of a tree and counts how often it is asked for them.
+    struct Counted {
+        tree: Vec<Facts>,
+        links: Rc<Links>,
+        asked: usize,
+    }
+
+    impl ImportSource for Counted {
+        fn imports_of(&mut self, file: u32) -> Rc<Vec<Import>> {
+            self.asked += 1;
+            Rc::new(self.tree[file as usize].imports.clone())
+        }
+
+        fn bases_of(&mut self, _: u32, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn links(&self) -> Rc<Links> {
+            self.links.clone()
+        }
+    }
+
+    /// 200 modules, each of which declares `f` and its number and requires the
+    /// five after it. The last one also declares `last`, for itself only.
+    fn requires() -> (Index, Counted) {
+        let count = 200;
+        let mut index = Index::default();
+        let mut tree = Vec::new();
+        for file in 0..count {
+            let mut facts = Facts { tag: "JS".into(), ..Facts::default() };
+            let mut declare = |name: String, visibility: u8| {
+                facts.symbols.push(Symbol { key: name.clone(), name, kind: KIND_FUNCTION, visibility, ..Symbol::default() });
+            };
+            declare(format!("f{file}"), VIS_PUBLIC);
+            if file + 1 == count {
+                declare("last".into(), crate::facts::VIS_PRIVATE);
+            }
+            let next = (file + 1..count).take(5);
+            facts.imports = next.map(|to| Import { module: format!("./m{to}"), kind: IMPORT_STAR, ..Import::default() }).collect();
+            index.add_file(&format!("m{file}.js"), &facts);
+            tree.push(facts);
+        }
+        index.seal();
+        (index, Counted { tree, links: Rc::default(), asked: 0 })
+    }
+
+    fn call(index: &Index, source: &mut Counted, file: u32, name: &str) -> Option<(String, &'static str)> {
+        let facts = source.tree[file as usize].clone();
+        match Resolver::new(index, source).call_at(name, &Symbol::default(), 0, file, &facts, Scope::default()) {
+            Outcome::Bound(bound) => Some((index.id(&bound.row), bound.strategy)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_name_is_found_through_the_requires_of_a_require() {
+        let (index, mut source) = requires();
+        for (name, target) in [("f1", "m1.js:f1"), ("f17", "m17.js:f17"), ("f45", "m45.js:f45")] {
+            assert_eq!(call(&index, &mut source, 0, name), Some((target.into(), "star-import")), "{name}");
+        }
+        assert_eq!(call(&index, &mut source, 0, "f46"), None, "past the longest chain that is followed");
+        assert_eq!(call(&index, &mut source, 190, "last"), None, "what a module keeps to itself");
+    }
+
+    #[test]
+    fn a_tree_of_requires_is_read_once_and_not_for_each_name() {
+        let (index, mut source) = requires();
+        // Two names that no module has, one that its module keeps to itself and
+        // one of a module that none of these requires.
+        for file in 1..199 {
+            for name in ["missing", "gone", "last", "f0"] {
+                assert_eq!(call(&index, &mut source, file, name), None, "{name} in {file}");
+            }
+        }
+        assert!(source.asked <= 200, "the imports of 200 files were read {} times", source.asked);
     }
 }
