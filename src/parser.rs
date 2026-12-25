@@ -1391,6 +1391,12 @@ impl<'a> Parser<'a> {
             b';' if self.brackets.is_empty() && !self.go_header_open() => {
                 self.declaring = false;
                 self.end_statement();
+                // The constants of a Java enum end here; members follow.
+                if self.lang.tag == "JAVA" {
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.enumerators = false;
+                    }
+                }
             }
             // A match arm ends at its comma, not at the closing brace: without
             // this the whole match is one statement and every arm's value is
@@ -1431,6 +1437,11 @@ impl<'a> Parser<'a> {
             b'>' if self.lang.tag == "CPP" => {
                 self.stmt.push(token);
                 self.cpp_template_header();
+            }
+            // `outer: for (…) {`: a Java label names the statement behind it
+            // and holds no value.
+            b':' if self.lang.tag == "JAVA" && self.brackets.is_empty() && self.java_label() => {
+                self.stmt.pop();
             }
             _ => self.stmt.push(token),
         }
@@ -1787,6 +1798,49 @@ impl<'a> Parser<'a> {
             && self.stmt.iter().rev().take(6).any(|token| token.kind == Kind::Ident && self.raw(token) == b"enum")
     }
 
+    /// Whether the last word of the statement stands where a Java statement
+    /// begins: alone, or behind the header of an `if (…)`, an `else` or a loop.
+    fn java_label(&self) -> bool {
+        let Some((label, header)) = self.stmt.split_last() else { return false };
+        let word = self.word_at(header, 0);
+        label.kind == Kind::Ident
+            && self.raw(label) != b"default"
+            && match (header.len(), word.as_deref()) {
+                (0, _) => true,
+                (1, Some("else" | "do")) => true,
+                (_, Some("if" | "while" | "for")) => self.matching_close(header, 1) == Some(header.len() - 1),
+                _ => false,
+            }
+    }
+
+    /// `public enum Level implements Named {`
+    fn java_enum_head(&self) -> bool {
+        self.lang.tag == "JAVA"
+            && self.brackets.is_empty()
+            && self.word_at(&self.stmt, self.skip_java_annotations(&self.stmt)).as_deref() == Some("enum")
+    }
+
+    /// `RED(255) {` in a Java enum: where the name of the constant whose body
+    /// the brace opens stands.
+    fn java_enum_constant(&self, stmt: &[Token]) -> Option<usize> {
+        if self.lang.tag != "JAVA" || !self.top().enumerators {
+            return None;
+        }
+        let at = self.skip_java_annotations(stmt);
+        stmt.get(at).is_some_and(|token| token.kind == Kind::Ident).then_some(at)
+    }
+
+    /// The values a Java enum constant is made with, when they call something.
+    fn java_enum_arguments(&mut self, stmt: &[Token], at: usize) {
+        let Some((inner, close)) = self.group_at(stmt, at + 1).filter(|_| self.is_op(&stmt[at + 1], b"(")) else {
+            return;
+        };
+        let value = self.values(&stmt[inner..close]);
+        if value.contains("[\"c\",") {
+            self.event(&format!("[\"x\",{},{value}]", stmt[at].line));
+        }
+    }
+
     fn on_open_brace(&mut self, token: Token) {
         // `r.(interface{ ForceFlush(ctx) error })`: the interface type of a
         // type assertion. Its members are method specifications, not calls,
@@ -1842,7 +1896,7 @@ impl<'a> Parser<'a> {
             }
             let macro_body = self.macro_rules_head();
             let initialiser = self.lang.tag == "CS" && self.cs_new_initialiser();
-            let enumerators = self.cs_enum_head();
+            let enumerators = self.cs_enum_head() || self.java_enum_head();
             let before = self.frames.len();
             self.open_block();
             // `const a = 1, d = function (e, t) { this.type = e, this.x = t; };`:
@@ -3452,7 +3506,24 @@ impl<'a> Parser<'a> {
         if !label_only {
             self.import_of(&stmt);
         }
-        if label_only {
+        if let Some(at) = self.java_enum_constant(&stmt) {
+            // `RED(255) { int hue() { … } }`: the members of the constant are
+            // members of the enum.
+            self.java_enum_arguments(&stmt, at);
+            let symbol = self.top().symbol;
+            let class = self.top().class.clone();
+            self.frames.push(Frame { kind: FrameKind::Class, symbol, class, receiver: String::new(), col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
+        } else if self.lang.tag == "JAVA"
+            && self.word_at(&stmt, 0).as_deref() == Some("synchronized")
+            && stmt.get(1).is_some_and(|token| self.is_op(token, b"("))
+        {
+            // `synchronized (lock) {` reads the lock and runs its block.
+            self.expression_event_at("x", &stmt[1..], stmt[0].line);
+            let symbol = self.top().symbol;
+            let class = self.top().class.clone();
+            let receiver = self.top().receiver.clone();
+            self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
+        } else if label_only {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
@@ -7548,6 +7619,10 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
+        }
+        if let Some(at) = self.java_enum_constant(stmt) {
+            self.java_enum_arguments(stmt, at);
+            return;
         }
         // A Java member declares; it never assigns by expression. An enum
         // constant with arguments (`ALL(Integer.MIN_VALUE),`) and an annotation
