@@ -39,7 +39,6 @@ mod bash;
 mod c;
 mod clojure;
 mod cobol;
-#[path = "cpp_walk.rs"]
 mod cpp;
 mod crystal;
 mod csharp;
