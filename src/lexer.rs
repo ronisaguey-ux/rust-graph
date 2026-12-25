@@ -749,7 +749,7 @@ impl<'a> Lexer<'a> {
                     if self.peek(0) == b'\n' {
                         self.newline();
                     } else {
-                        self.pos += 1;
+                        self.pos = (self.pos + 1).min(self.src.len());
                     }
                 }
                 b'\n' => {
@@ -1719,8 +1719,10 @@ impl<'a> Lexer<'a> {
                 self.skip_until(b"\"");
                 return self.token(Kind::Str, start, line, col);
             }
-            if self.lang.quotes.contains(&next) && word.len() <= 2 && word.iter().all(|b| b"rRbBuUfF".contains(b)) {
-                let formatted = word.iter().any(|b| matches!(b, b'f' | b'F'));
+            // Python 3.14's `t"…{f(x)}"` holds code as an f-string does.
+            let template = |b: &u8| self.lang.tag == "PY" && matches!(b, b't' | b'T');
+            if self.lang.quotes.contains(&next) && word.len() <= 2 && word.iter().all(|b| b"rRbBuUfF".contains(b) || template(b)) {
+                let formatted = word.iter().any(|b| matches!(b, b'f' | b'F') || template(b));
                 return self.string(start, line, col, formatted);
             }
             if self.lang.tag == "RS" && matches!(word, b"r" | b"br" | b"cr") && next == b'#' {
@@ -1759,6 +1761,16 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
                     self.pos += 1;
+                }
+            }
+            // `k*1. for k in xs`: so may a Python float. A letter behind the
+            // point belongs to it alone (`1.e5`, `1.j`), a word does not.
+            if self.lang.tag == "PY" && self.peek(0) == b'.' && !self.src[start..self.pos].contains(&b'.') {
+                self.pos += 1;
+                if !self.peek(1).is_ascii_alphabetic() {
+                    while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
+                        self.pos += 1;
+                    }
                 }
             }
             // `0x1.fffp-1`: the letters behind the point of a hexadecimal
@@ -1934,8 +1946,13 @@ impl<'a> Lexer<'a> {
         // operator atoms (not `:=` followed by `=`).
         let width = if self.lang.tag == "EX" && rest.starts_with(b":==") {
             1
-        } else if self.lang.tag == "JAVA" && rest.starts_with(b"=~") {
-            // `int q=~p;` assigns a complement: Java has no match operator.
+        } else if matches!(
+            self.lang.tag,
+            "JAVA" | "PY" | "C" | "CPP" | "OBJC" | "CS" | "D" | "JS" | "JSX" | "TS" | "TSX" | "PHP" | "DART" | "ZIG"
+        ) && rest.starts_with(b"=~")
+        {
+            // `int q=~p;`, `sum(x, where=~m)`: an `=` and a complement. These
+            // languages have no match operator.
             1
         } else if self.lang.tag == "JAVA" && rest.starts_with(b">>>=") {
             4
