@@ -2501,6 +2501,14 @@ impl<'a> Parser<'a> {
         {
             return true;
         }
+        // `case Box b -> { … }`: the arrow of a Java arm labels a block as well.
+        if self.lang.tag == "JAVA"
+            && self.is_op(&last, b"->")
+            && matches!(self.word_at(&self.stmt, 0).as_deref(), Some("case" | "default"))
+            && self.case_label_end(&self.stmt) == Some(self.stmt.len() - 1)
+        {
+            return true;
+        }
         if !self.brackets.is_empty() {
             return (self.is_op(&last, b")") && self.function_word_in_tail())
                 || (self.lang.tag == "CS" && self.raw(&last) == b"delegate")
@@ -3387,6 +3395,22 @@ impl<'a> Parser<'a> {
             && !matches!(self.word_at(&stmt, 0).as_deref(), Some("case") | Some("default"))
         {
             stmt.drain(..2);
+        }
+        // `case 1: if (x) {`: the block belongs to the statement behind the label.
+        if self.lang.tag == "JAVA" && matches!(self.word_at(&stmt, 0).as_deref(), Some("case" | "default")) {
+            if let Some(end) = self.case_label_end(&stmt).filter(|&end| end + 1 < stmt.len()) {
+                if self.top().kind == FrameKind::Control {
+                    self.event("[\"e\"]");
+                }
+                stmt.drain(..=end);
+            }
+        }
+        // `if (path != null) try (…) {`: the block is the inner statement's, and
+        // the headers in front of it are read as if they stood alone.
+        while self.lang.tag == "JAVA" && !self.rearmed && matches!(self.word_at(&stmt, 0).as_deref(), Some("if" | "while" | "for")) {
+            let Some(end) = self.matching_close(&stmt, 1).filter(|&end| end + 1 < stmt.len()) else { break };
+            let header: Vec<Token> = stmt.drain(..=end).collect();
+            self.control_condition(&header);
         }
         let in_expression = !self.brackets.is_empty();
         let rearmed = std::mem::take(&mut self.rearmed);
@@ -4658,6 +4682,34 @@ impl<'a> Parser<'a> {
         stmt.get(at + 1).is_some_and(|next| next.kind == Kind::Ident)
     }
 
+    /// The token that ends the label of a `case` or a `default`.
+    ///
+    /// The colon that opens the arm is the first one at the statement's own
+    /// level: `case g(s[2:], flags):` carries the slice's `:` in `[2:]`, and
+    /// reading that as the label's end filed the tail (`], flags)`) as a tuple
+    /// the CST never writes (cobra: 2 rows). Java's `case X ->` has an arrow.
+    fn case_label_end(&self, stmt: &[Token]) -> Option<usize> {
+        let mut depth = 0i32;
+        stmt.iter().position(|token| {
+            if token.kind != Kind::Op {
+                return false;
+            }
+            match self.raw(token) {
+                b"(" | b"[" | b"{" => {
+                    depth += 1;
+                    false
+                }
+                b")" | b"]" | b"}" => {
+                    depth -= 1;
+                    false
+                }
+                b":" => depth == 0,
+                b"->" => depth == 0 && self.lang.tag == "JAVA",
+                _ => false,
+            }
+        })
+    }
+
     fn brace_statement(&mut self, stmt: &[Token]) {
         let rearmed = std::mem::take(&mut self.rearmed);
         let scoped = self.cs_scoped_headers(stmt);
@@ -4670,29 +4722,7 @@ impl<'a> Parser<'a> {
             if self.top().kind == FrameKind::Control {
                 self.event("[\"e\"]");
             }
-            // The colon that opens the arm is the first one at the statement's
-            // own level: `case g(s[2:], flags):` carries the slice's `:` in
-            // `[2:]`, and reading that as the label's end filed the tail
-            // (`], flags)`) as a tuple the CST never writes (cobra: 2 rows).
-            let mut depth = 0i32;
-            let colon = stmt.iter().position(|token| {
-                if token.kind != Kind::Op {
-                    return false;
-                }
-                match self.raw(token) {
-                    b"(" | b"[" | b"{" => {
-                        depth += 1;
-                        false
-                    }
-                    b")" | b"]" | b"}" => {
-                        depth -= 1;
-                        false
-                    }
-                    b":" => depth == 0,
-                    _ => false,
-                }
-            });
-            if let Some(colon) = colon {
+            if let Some(colon) = self.case_label_end(stmt) {
                 self.brace_statement(&stmt[colon + 1..]);
             }
             return;
