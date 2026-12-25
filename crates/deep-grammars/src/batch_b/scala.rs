@@ -164,17 +164,26 @@ rust_graph_deep::grammar! { SCALA {
         KW_USING = "using",
         KW_EXPORT = "export",
         KW_YIELD = "yield",
+        KW_EQ_REF = "eq",
+        KW_NE_REF = "ne",
+        KW_TO = "to",
+        KW_UNTIL = "until",
+        KW_MAX = "max",
+        KW_MIN = "min",
+        KW_BY = "by",
 
         SEMI = ";",
         COMMA = ",",
         DOT = ".",
         COLON = ":",
         COLONCOLON = "::",
+        COLON3 = ":::",
         ASSIGN = "=",
         ARROW = "=>",
         LARROW = "<-",
         RIGHT_ARROW = "->",
         AT = "@",
+        HASH = "#",
         UNDERSCORE_DOT = "_.",
         PLUS_EQ = "+=",
         MINUS_EQ = "-=",
@@ -188,6 +197,10 @@ rust_graph_deep::grammar! { SCALA {
         CARET_EQ = "^=",
         SHL_EQ = "<<=",
         SHR_EQ = ">>=",
+        PLUSPLUS_EQ = "++=",
+        MINUSMINUS_EQ = "--=",
+        PLUS_COLON = "+:",
+        COLON_PLUS = ":+",
         EQ = "==",
         NE = "!=",
         LE = "<=",
@@ -214,28 +227,40 @@ rust_graph_deep::grammar! { SCALA {
         MINUSMINUS = "--",
         BOUND = "<:",
         LOWER_BOUND = ">:",
+        OP_IDENT = "op_identifier",
     }
 
     program: _top*,
 
-    _top: package_clause | import_declaration | _member,
+    _top: &("package" "object") package_object_definition | package_clause | _member,
 
-    package_clause: "package" _qualified_name,
+    package_clause: "package" _qualified_name [template_body],
+    package_object_definition: [definition_modifiers] "package" "object" _name [extends_clause] [template_body],
     import_declaration: "import" (_import_expr % ","),
     /// An import path is segments to a name, or to `*`, or to a `{...}` group of
     /// selectors. The loop is the same shape as `_qualified_name`'s, because an
     /// optional bracket after a dotted name is not taken.
-    _import_expr: _name ("." (_name | "*" | import_selectors))*,
+    _import_expr: (_name | "this" | "super") ("." (_name | "*" | import_selectors))*,
     /// `import scala.util.{Failure, Success, Try}` and the rename form
     /// `{Failure => Bad}`.
     import_selectors: "{" (import_selector %? ",") "}",
     /// A selector keeps its own node so a rename (`{Failure => Bad}`) stays one
     /// selector with an alias. Flattened into the list, `Failure` and `Bad` read
     /// as two separate imports and every Scala 3 rename became a lost row.
-    import_selector: _name ["=>" _name],
+    import_selector: (_name | "*" | "::" | OP_IDENT) ["=>" (_name | "*" | "::" | OP_IDENT)],
     _qualified_name: _name ("." _name)*,
 
-    _member: _definition | _statement,
+    _member:
+        import_declaration
+        | &([definition_modifiers] "class") class_definition
+        | &([definition_modifiers] "trait") trait_definition
+        | &([definition_modifiers] "object") object_definition
+        | &([definition_modifiers] "enum" _name) enum_definition
+        | &([definition_modifiers] "def") def_definition
+        | &([definition_modifiers] ("val" | "var")) val_definition
+        | &([definition_modifiers] "given" _given_head) given_definition
+        | &([definition_modifiers] "type" _type_def_name) type_definition
+        | _statement,
 
     // ---- definitions ----
 
@@ -247,27 +272,32 @@ rust_graph_deep::grammar! { SCALA {
         | "override" | "final" | "sealed" | "abstract" | "lazy"
         | "implicit" | "case" | "open" | "inline" | "transparent" | "infix",
     access_qualifier: "[" (_name | "this") "]",
-    annotation: "@" _qualified_name [annotation_arguments],
-    annotation_arguments: "(" (_expression %? ",") ")",
+    annotation: "@" (tuple_type | _qualified_name [type_arguments]) annotation_arguments*,
+    annotation_arguments: "(" (_argument %? ",") ")",
+    constructor_modifier: annotation* ("private" [access_qualifier] | "protected" [access_qualifier]),
 
-    _definition:
-        &([definition_modifiers] "class") class_definition
-        | &([definition_modifiers] "trait") trait_definition
-        | &([definition_modifiers] "object") object_definition
-        | &([definition_modifiers] "enum") enum_definition
-        | &([definition_modifiers] "def") def_definition
-        | &([definition_modifiers] ("val" | "var")) val_definition
-        | &([definition_modifiers] "given") given_definition
-        | &([definition_modifiers] "type") type_definition,
-
-    class_definition: [definition_modifiers] "class" _name [type_parameters] [class_parameters] [extends_clause] [template_body],
-    trait_definition: [definition_modifiers] "trait" _name [type_parameters] [extends_clause] [template_body],
-    object_definition: [definition_modifiers] "object" _name [extends_clause] [template_body],
-    enum_definition: [definition_modifiers] "enum" _name [type_parameters] [class_parameters] [extends_clause] [template_body],
-    def_definition: [definition_modifiers] "def" _name [type_parameters] parameter_clause* [":" _type] [def_body],
-    def_body: "=" (block | _expression) | block,
+    class_definition: [definition_modifiers] "class" _type_def_name [type_parameters] [constructor_modifier] class_parameters* [extends_clause] [template_body],
+    trait_definition: [definition_modifiers] "trait" _type_def_name [type_parameters] [extends_clause] [template_body],
+    object_definition: [definition_modifiers] "object" _type_def_name [extends_clause] [template_body],
+    enum_definition: [definition_modifiers] "enum" _name [type_parameters] [constructor_modifier] class_parameters* [extends_clause] [template_body],
+    _type_def_name: _name | "::" | OP_IDENT,
+    def_definition: [definition_modifiers] "def" _def_name [type_parameters] parameter_clause* [":" _type [type_refinement]] [def_body],
+    type_refinement: "{" _template_item* "}",
+    _def_name:
+        _name
+        | "this"
+        | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "~" | "!"
+        | "<" | ">" | "<=" | ">=" | "==" | "!=" | "&&" | "||"
+        | "<<" | GT_JOINED ">" | GT_JOINED GT_JOINED ">"
+        | "::" | ":::" | "++" | "--" | "->" | "+:" | ":+"
+        | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | "||=" | "&&="
+        | OP_IDENT,
+    def_body: "=" _expression | block,
     val_definition: [definition_modifiers] ("val" | "var") (_binding % ","),
-    _binding: _name [":" _type] ["=" _expression],
+    _binding:
+        parenthesized_expression [":" _type] "=" _expression
+        | &(_name (arguments | "." | "@")) _expression@or [":" _type] "=" _expression
+        | (_name | "::" | "->" | "+:" | ":+" | OP_IDENT) [":" _type] ["=" _expression],
     /// Scala 3's `given`: a named instance (`given intShow: Show[Int] with
     /// {...}`) or an anonymous one (`given Show[String] = ...`). The two start
     /// the same way — a name or a type — so the named form is entered through
@@ -281,53 +311,74 @@ rust_graph_deep::grammar! { SCALA {
     /// A `given`'s type stops before `with`: that keyword starts the instance's
     /// body here, not a compound type, so this is `_type` without the `with`
     /// suffix.
-    _given_type: _type_atom (type_arguments | "*" | "=>" _type | "&" _type | "|" _type)*,
-    type_definition: [definition_modifiers] "type" _name [type_parameters] "=" _type,
+    _given_type: _type_atom (type_arguments | "*" | "=>" _type | "&" _type | "|" _type | "#" _name | annotation)*,
+    type_definition: [definition_modifiers] "type" _type_def_name [type_parameters] (("<:" | ">:") _type)* ["=" _type],
 
     class_parameters: "(" (class_parameter %? ",") ")",
-    class_parameter: [definition_modifiers] [_class_parameter_kind] _name ":" _type ["=" _expression],
+    class_parameter: [definition_modifiers] ["using"] [_class_parameter_kind] _name ":" ["=>"] _type ["=" _expression],
     _class_parameter_kind: "val" | "var",
     parameter_clause: "(" (parameter %? ",") ")",
-    parameter: [_parameter_kind] _name ":" _type ["=" _expression],
+    parameter: (annotation | _parameter_kind)* _name ":" ["=>"] _type ["=" _expression],
     _parameter_kind: "implicit" | "using",
 
-    extends_clause: "extends" _type,
-    template_body: "{" _member* "}",
+    extends_clause: "extends" _parent ("with" _parent)*,
+    _parent: _type_atom (type_arguments | "#" _name | annotation)* arguments*,
+    template_body: "{" _template_item* "}",
+    _template_item: &((_name | "this") [":" _pattern_type] "=>") self_type | _member,
+    self_type: (_name | "this") [":" _pattern_type] "=>",
     type_parameters: "[" (type_parameter %? ",") "]",
-    type_parameter: ["+" | "-"] _name [(":" | "<:" | ">:") _type],
+    type_parameter: annotation* ["+" | "-"] _name [type_parameters] ((":" | "<:" | ">:") _type)*,
 
     // ---- statements ----
 
-    /// `if`, `for`, `while` and `try` are expressions here, so a statement that
-    /// is one is reached through `expression_statement`: two alternatives that
-    /// start the same way cannot be told apart.
+    /// `if`, `for`, `while`, `try`, `return`, `throw` and blocks are expressions
+    /// here, so a statement that is one is reached through `expression_statement`:
+    /// two alternatives that start the same way cannot be told apart.
     _statement:
         do_statement
-        | return_statement
-        | throw_statement
-        | block
         | ";"
         | expression_statement,
 
     /// A block may hold definitions too: local `val`s and nested `def`s are
     /// ordinary Scala, and `f { case ... }` is a partial-function literal.
-    block: "{" (_member | case_clause)* "}",
+    block: "{" _block_item* "}",
+    _block_item:
+        import_declaration
+        | &([definition_modifiers] "class") class_definition
+        | &([definition_modifiers] "trait") trait_definition
+        | &([definition_modifiers] "object") object_definition
+        | &([definition_modifiers] "enum" _name) enum_definition
+        | &([definition_modifiers] "def") def_definition
+        | &([definition_modifiers] ("val" | "var")) val_definition
+        | &([definition_modifiers] "given" _given_head) given_definition
+        | &([definition_modifiers] "type" _type_def_name) type_definition
+        | &(_block_lambda_head "=>") block_lambda_header
+        | case_clause
+        | _statement,
+    _block_lambda_head: parenthesized_expression | _name,
+    block_lambda_header: _block_lambda_head "=>",
     expression_statement: _expression,
     if_statement: "if" parenthesized_expression _statement ["else" _statement],
     while_statement: "while" parenthesized_expression _statement,
     do_statement: "do" _statement "while" parenthesized_expression,
     for_statement: "for" for_header ["yield"] _statement,
-    for_header: "(" _enumerators ")",
+    for_header: for_paren_header | for_brace_header,
+    for_paren_header: "(" _enumerators ")",
+    for_brace_header: "{" _brace_enumerators "}",
     _enumerators: _enumerator (";" _enumerator)*,
-    _enumerator: generator | _expression@lambda,
+    _brace_enumerators: (_brace_enumerator [";"])*,
+    _brace_enumerator: &(_pattern_lhs "<-") generator | &("if") _for_guard | &([definition_modifiers] ("val" | "var")) val_definition | _expression@lambda,
+    _enumerator: &(_pattern_lhs "<-") generator | &("if") _for_guard | _expression@lambda,
+    _for_guard: "if" _expression@or,
     /// A guard binds to the generator it follows (`x <- xs if p`), so it is a
     /// suffix of the generator and not an enumerator of its own: a leading
     /// `if` would start an `if` expression and the two could not be told apart.
-    generator: _name "<-" _expression@assign ("if" _expression@or)*,
+    generator: _pattern_lhs "<-" _expression@assign ("if" _expression@or)*,
+    _pattern_lhs: parenthesized_expression | _name,
     try_statement: "try" try_body catch_clause* [finally_clause],
-    try_body: block | _expression,
+    try_body: _expression,
     catch_clause: "catch" catch_block,
-    catch_block: "{" case_clause* "}",
+    catch_block: _expression,
     finally_clause: "finally" try_body,
     return_statement: "return" [_expression],
     throw_statement: "throw" _expression,
@@ -336,32 +387,41 @@ rust_graph_deep::grammar! { SCALA {
     /// used: `case` is also a declaration modifier (`case class`), so the list
     /// would swallow the next `case` clause as a broken definition. The local
     /// definitions that a case body really holds are named instead.
-    case_clause: "case" _pattern ["if" _expression@or] "=>" (_statement | _local_definition)*,
-    _local_definition:
-        &("val") _definition | &("var") _definition | &("def") _definition
-        | &("type") _definition | &("class") _definition | &("object") _definition
-        | &("trait") _definition,
-    _pattern: &(_name ":") typed_pattern | _expression@or,
+    case_clause: "case" _pattern ["if" _expression@or] "=>" _case_item*,
+    _case_item:
+        import_declaration
+        | &(("val" | "var") | ("lazy" | "implicit" | "final") ("val" | "var")) val_definition
+        | &("def") def_definition
+        | &("type" _type_def_name) type_definition
+        | &("class") class_definition
+        | &("object") object_definition
+        | &("trait") trait_definition
+        | _statement,
+    _pattern: _pattern_alt ("|" _pattern_alt)*,
+    _pattern_alt: &(_name ":") typed_pattern | _expression@xor,
     typed_pattern: _name ":" _pattern_type,
-    /// A typed pattern's type, without the `=>` suffix: the case arrow is not a
-    /// function type.
-    _pattern_type: _type_atom (type_arguments | "with" _type)*,
+    /// A typed pattern's type, without the `=>` or `|` suffix: the case arrow
+    /// is not a function type and `|` separates alternative patterns.
+    _pattern_type: _type_atom (type_arguments | "with" _type_atom | "#" _name | annotation)*,
     match_block: "{" case_clause* "}",
 
     // ---- expressions ----
 
     _expression: precedence _primary {
-        assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "||=" | "&&=" | "^=" | "<<=" | GT_JOINED ">=" => assignment,
+        assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "||=" | "&&=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | GT_JOINED ">=" => assignment,
         lambda: right "=>" => lambda_expression,
         match: postfix "match" match_block => match_expression,
+        ascribe: postfix ":" _ascription => type_ascription,
         or: left "||" => binary,
         and: left "&&" => binary,
         bor: left "|" => binary,
         xor: left "^" => binary,
         band: left "&" => binary,
-        eq: left "==" | "!=" => binary,
-        cmp: left "<" | ">" | "<=" | ">=" => binary,
-        cons: right "::" => binary,
+        bind: right "@" => pattern_bind,
+        eq: left "==" | "!=" | "eq" | "ne" => binary,
+        cmp: left "<" | ">" | "<=" | ">=" | "to" | "until" | "by" | "max" | "min" => binary,
+        op: left OP_IDENT | "!" => binary,
+        cons: right "::" | ":::" | "+:" | ":+" => binary,
         pair: right "->" => pair_expression,
         concat: right "++" | "--" => binary,
         shift: left "<<" | GT_JOINED ">" | GT_JOINED GT_JOINED ">" => binary,
@@ -371,47 +431,68 @@ rust_graph_deep::grammar! { SCALA {
         block_call: postfix block => block_argument,
         call: postfix arguments => call,
         index: postfix subscript => subscript_expression,
-        select: postfix "." _name => select,
+        select: postfix "." (_def_name | "super") => select,
     },
 
+    _ascription: annotation+ | _type,
+
     _primary:
-        NUMBER | FLOAT | CHAR | SYMBOL
+        NUMBER | FLOAT | CHAR | SYMBOL | OP_IDENT
         | string_literal
         | "true" | "false" | "null"
         | "this" | "super"
         | _name
         | parenthesized_expression
+        | block
         | collection_literal
         | new_expression
         | if_statement
         | try_statement
         | for_statement
-        | while_statement,
+        | while_statement
+        | return_statement
+        | throw_statement,
 
     string_literal: STRING_START _string_part* STRING_END,
     _string_part: STRING_TEXT | interpolation | SIMPLE_TEMPLATE,
     interpolation: TEMPLATE_OPEN _expression TEMPLATE_CLOSE,
 
-    _name: IDENT,
+    _name:
+        IDENT
+        | "inline" | "open" | "transparent" | "infix" | "using" | "export" | "enum" | "given"
+        | "eq" | "ne" | "to" | "until" | "max" | "min" | "by",
     /// `(x)` or `(a, b)`: a parenthesised expression or a tuple, and a typed
     /// lambda parameter list (`(value: String) => ...`), which is the same
     /// brackets with a binding after the name.
     parenthesized_expression: "(" (_paren_item %? ",") ")",
-    _paren_item: &(_name ":") typed_binding | _expression@assign,
-    typed_binding: _name ":" _type,
+    _paren_item: &(_name ":" _ascription ("|" _pattern_alt)+) _pattern | &(_name ":") typed_binding | _infix_expr,
+    typed_binding: _name ":" _ascription,
     arguments: "(" (_argument %? ",") ")",
-    _argument: &(_name "=") named_argument | _expression@assign,
-    named_argument: _name "=" _expression@assign,
-    subscript: "[" (_expression %? ",") "]",
+    _argument: &(_name "=") named_argument | &("using" _infix_expr) "using" _infix_expr | _infix_expr,
+    _infix_expr: _expression@assign (_name [_expression@assign])*,
+    named_argument: _name "=" _infix_expr,
+    subscript: "[" (_type %? ",") "]",
     collection_literal: "[" (_expression %? ",") "]",
-    new_expression: "new" _type,
+    new_expression: "new" _parent ("with" _parent)*,
 
     // ---- types ----
 
     _type: _type_atom _type_suffix*,
-    _type_suffix: type_arguments | "*" | "=>" _type | "with" _type | "&" _type | "|" _type,
-    _type_atom: _qualified_name | tuple_type,
-    tuple_type: "(" (_type %? ",") ")",
+    _type_suffix:
+        type_arguments
+        | "*"
+        | "=>" _type
+        | "with" _type
+        | "&" _type
+        | "|" _type
+        | "<:" _type
+        | ">:" _type
+        | OP_IDENT _type
+        | "#" _name
+        | annotation,
+    _type_atom: _type_path | "::" | OP_IDENT | tuple_type,
+    _type_path: ("this" | "super" | _name) ("." (_name | "type" | "this" | "::" | OP_IDENT))*,
+    tuple_type: "(" ((type_refinement | ["=>"] _type) %? ",") ")",
     type_arguments: "[" (_type %? ",") "]",
 } }
 
@@ -467,12 +548,39 @@ fn word(c: &mut Cursor) -> Kind {
     let start = c.rest();
     let length = c.eat_while(is_word_byte);
     let text = &start[..length];
-    // `s"..."`, `f"..."` and `raw"..."` are interpolators, not names: the
-    // first two make their fields code, `raw` keeps its dollars as text.
-    if matches!(text, b"s" | b"f" | b"raw") && c.peek() == b'"' {
-        return start_string(c, !matches!(text, b"raw"));
+    // Scala identifiers may end with `_` followed by operator characters
+    // (e.g. `unary_~`, `unary_+`, `unary_-`, `unary_!`, `length_=`).
+    if length >= 2 && text[length - 1] == b'_' && is_trailing_op(c) {
+        c.eat_while(is_op_suffix_byte);
+        return IDENT;
     }
-    keyword(text)
+    let kw = keyword(text);
+    // Any non-keyword identifier immediately followed by `"` is a string
+    // interpolator (`s"..."`, `f"..."`, `raw"..."`, `log"..."`, etc.).
+    if kw == IDENT && c.peek() == b'"' {
+        return start_string(c, text != b"raw");
+    }
+    kw
+}
+
+#[inline]
+fn is_op_suffix_byte(byte: u8) -> bool {
+    matches!(byte, b'~' | b'+' | b'-' | b'!' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'>' | b'?' | b'#' | b'=')
+}
+
+#[inline]
+fn is_trailing_op(c: &Cursor) -> bool {
+    let b = c.peek();
+    if b == b'/' && matches!(c.peek_at(1), b'/' | b'*') {
+        return false;
+    }
+    if b == b'=' && c.peek_at(1) == b'>' {
+        return false;
+    }
+    if b == b':' && c.peek_at(1) == b':' {
+        return true;
+    }
+    is_op_suffix_byte(b)
 }
 
 fn keyword(text: &[u8]) -> Kind {
@@ -523,6 +631,13 @@ fn keyword(text: &[u8]) -> Kind {
         b"using" => KW_USING,
         b"export" => KW_EXPORT,
         b"yield" => KW_YIELD,
+        b"eq" => KW_EQ_REF,
+        b"ne" => KW_NE_REF,
+        b"to" => KW_TO,
+        b"until" => KW_UNTIL,
+        b"max" => KW_MAX,
+        b"min" => KW_MIN,
+        b"by" => KW_BY,
         _ => IDENT,
     }
 }
@@ -584,6 +699,9 @@ pub fn lex_string_text(c: &mut Cursor) -> Kind {
     if triple {
         if c.starts_with(b"\"\"\"") {
             c.bump_n(3);
+            while c.peek() == b'"' {
+                c.bump();
+            }
             pop_string();
             return STRING_END;
         }
@@ -724,7 +842,7 @@ fn number(c: &mut Cursor) -> Kind {
         eat_suffix(c, b"fFdD");
         FLOAT
     } else {
-        eat_suffix(c, b"lL");
+        eat_suffix(c, b"lLfFdD");
         NUMBER
     }
 }
@@ -739,12 +857,51 @@ fn eat_suffix(c: &mut Cursor, letters: &[u8]) {
 fn operator(c: &mut Cursor) -> Kind {
     let (a, b, d) = (c.peek(), c.peek_at(1), c.peek_at(2));
     let (kind, width) = match (a, b, d) {
+        (b'=', b':', b'=') => (OP_IDENT, 3),
+        (b'=', b'?', b'>') => (OP_IDENT, 3),
+        (b'&', b'~', b'=') => (OP_IDENT, 3),
+        (b'#', b':', b':') => (OP_IDENT, 3),
+        (b'<', b':', b'<') => (OP_IDENT, 3),
+        (b'<', b'%', b'<') => (OP_IDENT, 3),
+        (b'?', b'?', b'?') => (OP_IDENT, 3),
+        (b'+', b'=', b':') => (OP_IDENT, 3),
+        (b'-', b'=', b':') => (OP_IDENT, 3),
+        (b'+', b'+', b':') => (OP_IDENT, 3),
+        (b':', b'+', b'+') => (OP_IDENT, 3),
+        (b'+', b':', b'=') => (OP_IDENT, 3),
+        (b':', b'+', b'=') => (OP_IDENT, 3),
+        (b':', b':', b'=') => (OP_IDENT, 3),
+        (b'#', b'<', b'<') => (OP_IDENT, 3),
+        (b'#', b'>', b'>') => (OP_IDENT, 3),
+        (b'#', b'&', b'&') => (OP_IDENT, 3),
+        (b'#', b'|', b'|') => (OP_IDENT, 3),
+        (b'!', b'!', b'<') => (OP_IDENT, 3),
+        (b'!', b'!', b'>') => (OP_IDENT, 3),
+        (b':', b':', b':') => (COLON3, 3),
+        (b'+', b'+', b'=') => (PLUSPLUS_EQ, 3),
+        (b'-', b'-', b'=') => (MINUSMINUS_EQ, 3),
         (b'<', b'-', _) => (LARROW, 2),
         (b'=', b'>', _) => (ARROW, 2),
         (b'-', b'>', _) => (RIGHT_ARROW, 2),
         (b'<', b':', _) => (BOUND, 2),
         (b'>', b':', _) => (LOWER_BOUND, 2),
         (b':', b':', _) => (COLONCOLON, 2),
+        (b'+', b':', _) => (PLUS_COLON, 2),
+        (b':', b'+', _) => (COLON_PLUS, 2),
+        (b'#', b'#', _) => (OP_IDENT, 2),
+        (b'#', b'<', _) => (OP_IDENT, 2),
+        (b'#', b'>', _) => (OP_IDENT, 2),
+        (b'#', b'|', _) => (OP_IDENT, 2),
+        (b'#', b'!', _) => (OP_IDENT, 2),
+        (b'!', b'!', _) => (OP_IDENT, 2),
+        (b'!', b'<', _) => (OP_IDENT, 2),
+        (b'!', b'>', _) => (OP_IDENT, 2),
+        (b'/', b'%', _) => (OP_IDENT, 2),
+        (b'~', b'>', _) => (OP_IDENT, 2),
+        (b'?', b'?', _) => (OP_IDENT, 2),
+        (b'!', b'?', _) => (OP_IDENT, 2),
+        (b'/', b':', _) => (OP_IDENT, 2),
+        (b':', b'\\', _) => (OP_IDENT, 2),
         (b'<', b'<', b'=') => (SHL_EQ, 3),
         (b'|', b'|', b'=') => (OROR_EQ, 3),
         (b'&', b'&', b'=') => (ANDAND_EQ, 3),
@@ -778,6 +935,8 @@ fn operator(c: &mut Cursor) -> Kind {
         (b'.', ..) => (DOT, 1),
         (b':', ..) => (COLON, 1),
         (b'@', ..) => (AT, 1),
+        (b'#', ..) => (HASH, 1),
+        (b'?', ..) => (OP_IDENT, 1),
         (b'=', ..) => (ASSIGN, 1),
         (b'+', ..) => (PLUS, 1),
         (b'-', ..) => (MINUS, 1),
