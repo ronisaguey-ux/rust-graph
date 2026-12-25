@@ -184,7 +184,7 @@ impl<'a> Lexer<'a> {
             || self.lang.ident_extra.contains(&byte)
             // Java's `$` is an identifier character anywhere in a name: `Ne$ted`
             // is one class, and the CST writes it whole.
-            || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA" | "C" | "CPP" | "OBJC"))
+            || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "JAVA" | "C" | "CPP" | "OBJC"))
     }
 
     /// Whether the `/` at `start`, right after a `<`, closes a JSX tag:
@@ -736,11 +736,6 @@ impl<'a> Lexer<'a> {
             }
             match byte {
                 b'\\' => {
-                    if interp == Interp::Swift && self.peek(1) == b'(' {
-                        self.pos += 2;
-                        parts.push(self.balanced_expr(b'(', b')'));
-                        continue;
-                    }
                     // `f"\N{GREEK CAPITAL LETTER DELTA}"`: the braces belong to
                     // the escape, and read as a replacement field the
                     // character's name became four names the CST never writes
@@ -1182,7 +1177,7 @@ impl<'a> Lexer<'a> {
             Interp::PyFormat if formatted => Interp::PyFormat,
             Interp::Template if quote == b'`' => Interp::Template,
             Interp::Hash if quote == b'"' || (self.lang.tag == "EX" && quote == b'\'') => self.lang.interp,
-            Interp::Dollar | Interp::Swift if quote == b'"' && !is_dart_raw => self.lang.interp,
+            Interp::Dollar if quote == b'"' && !is_dart_raw => self.lang.interp,
             _ => Interp::None,
         };
         // A Rust string literal may carry a raw newline, and the CST reads one
@@ -1578,19 +1573,6 @@ impl<'a> Lexer<'a> {
             }
             return self.token(Kind::Directive, start, line, col);
         }
-        // Swift `#if`, `#elseif`, `#else`, `#endif` are compiler-control keywords,
-        // not names: read as an identifier, `#endif` became a bare `n:endif` that
-        // the CST never writes. Only the keyword is consumed; the condition after
-        // `#if` is still read as code.
-        if byte == b'#' && first_on_line && self.lang.tag == "SWIFT" {
-            for word in [&b"elseif"[..], &b"endif"[..], &b"else"[..], &b"if"[..]] {
-                let end = 1 + word.len();
-                if self.src.get(start + 1..start + end) == Some(word) && !self.is_ident(self.peek(end)) {
-                    self.pos += end;
-                    return self.token(Kind::Directive, start, line, col);
-                }
-            }
-        }
         if self.lang.tag == "SH" && byte == b'$' {
             if matches!(self.peek(1), b'#' | b'?' | b'!' | b'$' | b'*' | b'@' | b'-') {
                 self.pos += 2;
@@ -1716,7 +1698,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if is_ident_start(byte)
-            || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "SWIFT" | "JAVA" | "DART"))
+            || (byte == b'$' && matches!(self.lang.tag, "JS" | "TS" | "JAVA" | "DART"))
             // `\u6F22\u5B57`: a C# name may spell its letters as escapes.
             || (byte == b'\\' && self.lang.tag == "CS" && matches!(self.peek(1), b'u' | b'U'))
         {

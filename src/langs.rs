@@ -29,8 +29,6 @@ pub enum Interp {
     Hash,
     /// `"$x"` and `"${x}"`.
     Dollar,
-    /// `"\(x)"`.
-    Swift,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -370,7 +368,6 @@ pub const LANGUAGES: &[Language] = &[
         // `"""` opens a multi-line literal: its body is text, and only a `\(…)`
         // inside it is code. Read as a one-line `""`, the body's `Small(…)` was a call.
         triple_quotes: true,
-        interp: Interp::Swift,
         semicolons: false,
         global_names: true,
         defs: &["func"],
