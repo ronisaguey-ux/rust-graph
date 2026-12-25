@@ -2642,8 +2642,20 @@ pub(crate) fn loses(lexer: &Facts, deep: &Facts) -> Verdict {
 /// contain. Without the source the check has nothing to appeal to.
 #[cfg(all(feature = "deep", feature = "parser"))]
 pub(crate) fn loses_in(lexer: &Facts, deep: &Facts, src: &str) -> Verdict {
+    // A minified bundle is one huge line (xregexp.min.js is 163 KB on line 1).
+    // Every line-scoped check below reads the line per symbol or call, which is
+    // quadratic on such a line. The guard only decides whether to fall back to
+    // the one-pass lexer; keep the CST record instead. No fallback, no loss.
+    const LONG_LINE: usize = 16 * 1024;
+    if src.as_bytes().split(|&b| b == b'\n').any(|line| line.len() > LONG_LINE) {
+        return Verdict { loss: None, detail: String::new(), accepted: Accepted::default(), losses: 0 };
+    }
     let mut accepted = Accepted::default();
-    let lines = Lines { calls_only: matches!(lexer.tag.as_str(), "GO" | "PY"), ..Lines::new(src) };
+    let lines = Lines {
+        calls_only: matches!(lexer.tag.as_str(), "GO" | "PY"),
+        literal_prefixes: !matches!(lexer.tag.as_str(), "JS" | "TS"),
+        ..Lines::new(src)
+    };
     let macro_lines = if lines.calls_only { Vec::new() } else { macro_body_lines(src) };
     // Indexes over the CST's record, built once. The comparisons below used to
     // rescan every deep call for every lexer call — O(calls²) with an allocation
@@ -3516,12 +3528,17 @@ struct Lines<'a> {
     /// Neither does its line reader take the letter in front of a quote for a
     /// name, so a variable `r` is one beside `re.sub(r"a", b)` too.
     calls_only: bool,
+    /// The language spells string literals with a letter prefix (Python r/b/f,
+    /// Rust r/b, C wide L): strip_literal_prefixes looks for those. JS and TS
+    /// have none, and on a minified single-line file each probe scanned the
+    /// whole line for every shaped row.
+    literal_prefixes: bool,
 }
 
 #[cfg(all(feature = "deep", feature = "parser"))]
 impl<'a> Lines<'a> {
     fn new(text: &'a str) -> Self {
-        Lines { rows: text.lines().collect(), text, calls_only: false }
+        Lines { rows: text.lines().collect(), text, calls_only: false, literal_prefixes: true }
     }
 
     fn get(&self, line: u32) -> Option<&'a str> {
@@ -5329,7 +5346,7 @@ fn strip_literal_prefixes(mut value: String, src: &Lines<'_>, line: u32) -> Stri
     // letters after `n:`: a value with plain names and no prefix can never
     // match an atom, and building the statement's neighbourhood for it was the
     // most frequent allocation in the guard.
-    if src.calls_only || !value.contains("n:") {
+    if src.calls_only || !src.literal_prefixes || !value.contains("n:") {
         return value;
     }
     // Only an atom that is exactly one of the prefix letters can be removed
