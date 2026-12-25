@@ -1000,10 +1000,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         if lang == Lang::JavaScript { walker.augment_javascript_r48(); }
         if lang == Lang::JavaScript { walker.augment_javascript_r54(); }
     }
-    if lang == Lang::Python {
-        walker.augment_python();
-        if lang == Lang::Python { walker.augment_python_r45(); }
-    }
     if lang == Lang::Pascal {
         walker.augment_pascal();
         walker.augment_pascal_r43();
@@ -6134,7 +6130,7 @@ impl<'a> Walker<'a> {
             // `raise ConfigError(f"..")`: the form fills the call table, but
             // the statement itself emitted nothing, so the one-pass reader's
             // event for it had no counterpart.
-            "raise_statement" => {
+            "raise_statement" if self.facts.tag != "PY" => {
                 let mut parts = Vec::new();
                 for child in self.children(id) {
                     if self.is_layout(child) || self.kind(child) == "raise" {
@@ -6148,6 +6144,27 @@ impl<'a> Walker<'a> {
                 if !parts.is_empty() {
                     let line = self.line(id);
                     self.event(&format!("[\"x\",{line},[\"m\",[{}]]]", parts.join(",")));
+                }
+            }
+            // Python: `raise E(x) from c`, `assert a, "text"`, `del a, b` and
+            // Python 2's `print "a", b`, whose word is part of its value. A
+            // constant beside another value keeps its place.
+            "raise_statement" | "assert_statement" | "delete_statement" | "print_statement" if self.facts.tag == "PY" => {
+                let mut parts = Vec::new();
+                for child in self.children(id) {
+                    match self.kind(child) {
+                        "raise" | "assert" | "del" | "from" | "," => {}
+                        "print" | "exec" => parts.push(kotlin::names_value(&[self.text_string(child)])),
+                        _ => parts.push(self.form(child)),
+                    }
+                }
+                let value = match parts.as_slice() {
+                    [] => return,
+                    [value] => value.clone(),
+                    _ => format!("[\"m\",[{}]]", parts.join(",")),
+                };
+                if value != "0" {
+                    self.event(&format!("[\"x\",{},{value}]", self.line(id)));
                 }
             }
             "assert_statement" | "delete_statement" => self.statement_values(id),
@@ -6223,8 +6240,10 @@ impl<'a> Walker<'a> {
                 let bound_value = bound.as_ref().map(|(_, value)| *value);
                 if let Some((targets, value)) = bound {
                     self.assignment_event(targets, value, self.line(id), false);
-                    for child in self.children(id) {
+                    for child in self.with_items(id) {
+                        // Python's item is the whole `f() as g`.
                         if Some(child) == bound_value
+                            || (self.kind(child) == "as_pattern" && self.children(child).first().copied() == bound_value)
                             || self.is_layout(child)
                             || matches!(self.kind(child), "block" | "statement_block")
                         {
@@ -6240,7 +6259,7 @@ impl<'a> Walker<'a> {
                     // `with self._lock:` binds nothing, and `with a, b:` is read
                     // by the lexer as one tuple event on the header line.
                     let mut values = Vec::new();
-                    for child in self.children(id) {
+                    for child in self.with_items(id) {
                         if self.is_layout(child) || matches!(self.kind(child), "block" | "statement_block") {
                             continue;
                         }
@@ -6296,7 +6315,12 @@ impl<'a> Walker<'a> {
                 self.condition_before(id);
                 self.event("[\"b\"]");
             }
-            "try_statement" | "match_statement" | "do_statement" => self.event("[\"b\"]"),
+            "try_statement" | "match_statement" | "do_statement" => {
+                self.event("[\"b\"]");
+                if self.facts.tag == "PY" && kind == "match_statement" {
+                    self.python_header_calls(id);
+                }
+            }
             // `switch (x)` carries a condition the one-pass reader writes as an
             // expression on the header line; the clause events below are the
             // body. Reading the body alone dropped the scrutinee, which is a
@@ -6319,6 +6343,9 @@ impl<'a> Walker<'a> {
                 self.event("[\"e\"]");
             }
             "catch_clause" | "finally_clause" | "except_clause" | "switch_case" | "case_clause" => {
+                if self.facts.tag == "PY" && kind == "case_clause" && self.child_of_kind(id, "if").is_some() {
+                    self.python_header_calls(id);
+                }
                 // `except ValueError:` names a type the one-pass reader files
                 // as a value on the clause's line; the clause emits only its
                 // terminator, so that name had no counterpart at all.
@@ -7094,6 +7121,9 @@ impl<'a> Walker<'a> {
                 return;
             }
             let bases = self.bases(id);
+            if self.facts.tag == "PY" {
+                self.python_header_calls(id);
+            }
             let visibility = self.visibility(id, &name, "");
             let annotations = self.take_annotations(id);
             // TypeScript declaration merging: a second `interface A` (or a
@@ -7212,6 +7242,9 @@ impl<'a> Walker<'a> {
         if params.first().is_some_and(|first| matches!(first.as_str(), "self" | "cls" | "this")) {
             params.remove(0);
         }
+        if self.facts.tag == "PY" {
+            self.python_header_calls(id);
+        }
         let visibility = self.visibility(id, &name, &owner);
         let annotations = self.take_annotations(id);
         let index = self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, params);
@@ -7222,10 +7255,13 @@ impl<'a> Walker<'a> {
         // definition the grammar writes as one node: nothing else in the walk
         // reads that lambda, so its body is read here, as this symbol's return.
         if let Some(lambda) = self.child_of_kind(id, "lambda") {
-            if let Some(body) = self.children(lambda).into_iter().rev().find(|&child| !self.is_layout(child)) {
-                let at = self.line(lambda);
+            if let Some(body) = self.children(lambda).into_iter().rev().find(|&child| !self.is_layout(child) || self.python_ellipsis(child)) {
+                // Python's `k = lambda: 0` returns its constant, as `return 0`
+                // does, on the line the value stands.
+                let python = self.facts.tag == "PY";
+                let at = self.line(if python { body } else { lambda });
                 let value = self.form(body);
-                if value != "0" {
+                if value != "0" || python {
                     self.event(&format!("[\"r\",{at},{value}]"));
                 }
             }
@@ -7277,6 +7313,12 @@ impl<'a> Walker<'a> {
             if let Some(name) = self.java_def_name(id, def.params) {
                 return Some(name);
             }
+        }
+        // `def type() -> str:`: a soft keyword is a name of its own kind, and
+        // the name is the first word behind `def`, not the return type.
+        if self.language.name == "python" {
+            let name = self.children(id).into_iter().find(|&child| def.name.contains(&self.kind(child)))?;
+            return Some(self.text_string(name));
         }
         if def.name_last {
             // Java writes the return type before the name: `Item find(int id)`.

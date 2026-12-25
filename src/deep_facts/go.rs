@@ -460,6 +460,38 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The calls Python makes while it reads a header: a parameter's default or
+    /// annotation, the type after `->`, a base class, what `match` looks at,
+    /// a `case`'s guard. A definition's run where it stands, so they are
+    /// recorded before its symbol opens.
+    pub(crate) fn python_header_calls(&mut self, id: u32) {
+        let mut calls = Vec::new();
+        for child in self.children(id) {
+            match self.kind(child) {
+                ":" => break,
+                // `case Point(x=0) if near(p):` calls `near`; the pattern calls nothing.
+                "if" => calls.clear(),
+                // The keyword is a leaf of the same kind as the lambda.
+                "lambda" if self.node(child).first_child != NONE => return self.python_header_calls(child),
+                "call" => calls.push(child),
+                _ => self.python_calls_in(child, &mut calls),
+            }
+        }
+        for call in calls {
+            self.form(call);
+        }
+    }
+
+    /// The outermost calls under a node.
+    fn python_calls_in(&self, id: u32, out: &mut Vec<u32>) {
+        for child in self.children(id) {
+            match self.kind(child) {
+                "call" => out.push(child),
+                _ => self.python_calls_in(child, out),
+            }
+        }
+    }
+
     /// `var Constructor = CreateParameterizedConstructor(t);`: the lexer files
     /// a binding whose value is a capitalised call as an instance of that name,
     /// so a `var` initialised from a factory lost its record (233 rows of one
@@ -2272,6 +2304,8 @@ impl<'a> Walker<'a> {
                 // each lexes as its own keyword kind, so the declarator bound
                 // nothing and its event vanished from the CST record.
                 "namespace" | "interface" if self.is_js() => out.push(self.text_string(node)),
+                // `for case, match in cases:` binds Python's soft keywords.
+                "match" | "case" if self.facts.tag == "PY" => out.push(self.text_string(node)),
                 _ => {
                     // Children are pushed in reverse so the stack pops them in
                     // source order: the binding order is part of the record.
@@ -2383,7 +2417,19 @@ impl<'a> Walker<'a> {
             // child, as in an assignment. `x: T` alone binds nothing and has no
             // value, so only the annotated form that carries `=` is read.
             "annotated" => {
-                if self.children(child).into_iter().any(|part| self.kind(part) == "=") {
+                if let Some(at) = self.children(child).into_iter().position(|part| self.kind(part) == "=") {
+                    // `x: Annotated[int, Field(ge=1)] = 2` calls `Field`.
+                    let mut calls = Vec::new();
+                    for part in self.children(child).into_iter().take(at).skip(1) {
+                        if self.kind(part) == "call" {
+                            calls.push(part);
+                        } else {
+                            self.python_calls_in(part, &mut calls);
+                        }
+                    }
+                    for call in calls {
+                        self.form(call);
+                    }
                     self.assignment(child, false);
                 } else {
                     // `rule_id: str` binds nothing, but the lexer reads the
@@ -2959,9 +3005,16 @@ impl<'a> Walker<'a> {
             // The binder itself is an expression: `a[i] = b[f(x)] = v` calls
             // `f` in the middle of the chain, and naming the binder alone left
             // that call unrecorded.
-            let _ = self.form(binder);
-            if let Some(name) = self.value_path(binder) {
-                mids.push(name);
+            let value = self.form(binder);
+            // `a = b, c = v` binds every name of the list, and what is in front
+            // of `f().x = v` is a call the value holds, not a name.
+            let names = self.assignment_targets(binder);
+            // `s = d.get(k)[i] = v` writes into what the call returns.
+            if names.is_empty() && value.starts_with("[\"c\",") {
+                mids.push(value.clone());
+            }
+            for name in names {
+                mids.push(if name.starts_with('.') { value.clone() } else { kotlin::names_value(&[name]) });
             }
             let Some(&next) = inner.last().filter(|&&child| child != binder) else { break };
             if next == tail {
@@ -2974,7 +3027,7 @@ impl<'a> Walker<'a> {
             for pair in equals.windows(2) {
                 for &child in &children[pair[0] + 1..pair[1]] {
                     if let Some(name) = self.value_path(child) {
-                        mids.push(name);
+                        mids.push(kotlin::names_value(&[name]));
                     }
                 }
             }
@@ -2984,9 +3037,8 @@ impl<'a> Walker<'a> {
                 let expr = self.form(if nested { tail } else { last });
                 let mut merged = String::from("[\"m\",[");
                 for name in &mids {
-                    merged.push_str("[\"n\",");
-                    push_string(&mut merged, name);
-                    merged.push_str("],");
+                    merged.push_str(name);
+                    merged.push(',');
                 }
                 merged.push_str(&expr);
                 merged.push_str("]]");
@@ -3649,7 +3701,7 @@ impl<'a> Walker<'a> {
     fn unpacked_names(&self, id: u32) -> Vec<String> {
         // The star is how the list is split, not a different kind of binder,
         // so `*rest` names `rest` and `*_` names `_`.
-        if self.kind(id) == "list_splat" {
+        if matches!(self.kind(id), "list_splat" | "list_splat_pattern") {
             return self.children(id).into_iter().filter_map(|child| self.value_path(child)).collect();
         }
         match self.kind(id) {
@@ -3680,18 +3732,21 @@ impl<'a> Walker<'a> {
             return false;
         }
         let owner = if self.frame().container { self.frame().class.clone() } else { String::new() };
+        if self.facts.tag == "PY" {
+            self.python_header_calls(node);
+        }
         let params = self
             .child_of_kind(node, "lambda_parameters")
             .map(|list| self.params(node, list))
             .unwrap_or_default();
         let index = self.add_symbol(name.to_string(), owner.clone(), KIND_FUNCTION, line, params);
-        let body = self.children(node).into_iter().rev().find(|&child| !self.is_layout(child));
+        let body = self.children(node).into_iter().rev().find(|&child| !self.is_layout(child) || self.python_ellipsis(child));
         self.stack.push(Frame { node, symbol: index, class: owner, receiver: String::new(), container: false, defines: Some(index) });
         if let Some(body) = body {
             if !matches!(self.kind(body), "block" | "statement_block") {
                 let at = self.line(body);
                 let value = self.form(body);
-                if value != "0" {
+                if value != "0" || self.facts.tag == "PY" {
                     self.event(&format!("[\"r\",{at},{value}]"));
                 }
             }
@@ -4007,7 +4062,9 @@ impl<'a> Walker<'a> {
             let value = self.form(child);
             if value != "0" {
                 let mut expr = child;
-                while self.kind(expr) == "parenthesized_expression" {
+                // Python needs no parentheses here, so an `elif (` with a note
+                // before its first name still starts at the `(`.
+                while self.language.name != "python" && self.kind(expr) == "parenthesized_expression" {
                     match self.expression_child(expr) {
                         Some(inner) => expr = inner,
                         None => break,
@@ -4121,9 +4178,27 @@ impl<'a> Walker<'a> {
         true
     }
 
+    /// The children of a statement, for Python those of its header, with the
+    /// items of `with (a() as b, c() as d):` in place of the group that holds
+    /// them. A suite on the header's line is no block of its own.
+    pub(crate) fn with_items(&self, id: u32) -> Vec<u32> {
+        let mut children = self.children(id);
+        if self.facts.tag == "PY" {
+            children.truncate(children.iter().position(|&child| self.kind(child) == ":").unwrap_or(children.len()));
+            let group = children
+                .iter()
+                .position(|&child| self.kind(child) == "parenthesized_expression" && self.child_of_kind(child, "as_pattern").is_some());
+            if let Some(at) = group {
+                let items = self.children(children[at]);
+                children.splice(at..=at, items);
+            }
+        }
+        children
+    }
+
     /// `for a, b in xs` / `for (const a of xs)` -> targets and iterable.
     pub(crate) fn loop_binding(&mut self, id: u32) -> Option<(Vec<String>, u32)> {
-        let children = self.children(id);
+        let children = self.with_items(id);
         // Python writes `with open(p) as f:` and `except E as error:` with the
         // `as` inside an `as_pattern` of its own, so the scan below never saw
         // it and the name the statement binds had no event at all.
@@ -7963,6 +8038,11 @@ impl<'a> Walker<'a> {
     pub(crate) fn python_import(&mut self, id: u32) {
         let line = self.line(id);
         let children = self.children(id);
+        // `from . sites import a`: a path may be spaced out, or run on over a
+        // `\`, and names the same module.
+        let module_text = |walker: &Self, node: u32| -> String {
+            walker.text_string(node).chars().filter(|ch| !ch.is_whitespace() && *ch != '\\').collect()
+        };
         if self.kind(id) == "import_from_statement" {
             // `from <module> import <bindings>`. The module may be relative
             // (`.`, `..pkg.mod`) and the bindings may sit in a parenthesised
@@ -7970,7 +8050,7 @@ impl<'a> Walker<'a> {
             let module_at = children
                 .iter()
                 .position(|&child| matches!(self.kind(child), "dotted_name" | "identifier" | "relative_import"));
-            let module = module_at.map(|at| self.text_string(children[at])).unwrap_or_default();
+            let module = module_at.map(|at| module_text(self, children[at])).unwrap_or_default();
             let bindings = module_at.map(|at| &children[at + 1..]).unwrap_or(&children[..]);
             self.import_bindings(bindings, &module, line);
             return;
@@ -7982,7 +8062,7 @@ impl<'a> Walker<'a> {
             let child = children[index];
             let aliased = index > 0 && self.kind(children[index - 1]) == "as";
             if !aliased && matches!(self.kind(child), "dotted_name" | "identifier") {
-                let module = self.text_string(child);
+                let module = module_text(self, child);
                 let alias = children
                     .get(index + 2)
                     .filter(|_| children.get(index + 1).is_some_and(|&n| self.kind(n) == "as"))
@@ -9958,6 +10038,17 @@ fn dotted_piece(text: &str) -> bool {
                     .into_iter()
                     .filter(|&child| self.binary_operand(child))
                     .collect();
+                if self.facts.tag == "PY" {
+                    // `_seg_0() + _seg_1() + ...`: a chain of operators leans
+                    // left in the tree and is one list of values. Followed down,
+                    // eighty table pieces passed the reader's depth limit.
+                    let mut chain = Vec::new();
+                    while let Some(&first) = items.first().filter(|&&first| matches!(self.kind(first), "binary_operator" | "boolean_operator")) {
+                        chain.extend(items.drain(1..).rev());
+                        items = self.children(first).into_iter().filter(|&child| self.binary_operand(child)).collect();
+                    }
+                    items.extend(chain.into_iter().rev());
+                }
                 if kind == "binary" && self.delim_depth == 0 {
                     // An operand is its own event only when the operator that
                     // joins it sits on its own line (`+ x` leading a line) at
@@ -10679,7 +10770,7 @@ fn dotted_piece(text: &str) -> bool {
                 let items: Vec<u32> = self
                     .children(id)
                     .into_iter()
-                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "=")
+                    .filter(|&child| (!self.is_layout(child) && self.kind(child) != "=") || self.python_ellipsis(child))
                     .collect();
                 // The grammar writes the `=` sometimes as a child and sometimes
                 // not, so the name is the first item and the value the last.
@@ -10739,20 +10830,22 @@ fn dotted_piece(text: &str) -> bool {
             // Python's f-string and JavaScript's template are. Reading the
             // literal as text made every call in a hole invisible — the lexer's
             // string reader does see them, so the hole is the fact.
-            "f_string" | "template_string" | "string_literal"
+            // Python's adjacent literals are one node over the pieces.
+            "f_string" | "template_string" | "string_literal" | "string" | "f_string_chain"
                 if matches!(kind, "f_string" | "template_string")
+                    || (self.facts.tag == "PY" && matches!(kind, "string" | "f_string_chain"))
                     || matches!(self.language.name, "kotlin" | "swift" | "scala") =>
             {
                 // Python's replacement field is `interpolation`, JavaScript's
                 // is `template_substitution`; everything else is the same
                 // shape, and a template with no substitution is still `0`.
-                let field = if matches!(kind, "f_string" | "string_literal") {
-                    "interpolation"
-                } else {
-                    "template_substitution"
-                };
+                let field = if kind == "template_string" { "template_substitution" } else { "interpolation" };
+                let mut pieces = self.children(id);
+                if matches!(kind, "string" | "f_string_chain") {
+                    pieces = pieces.into_iter().flat_map(|piece| self.children(piece)).collect();
+                }
                 let mut parts = Vec::new();
-                for child in self.children(id) {
+                for child in pieces {
                     // Kotlin's `$name` is a token, not a node: the grammar hands
                     // it over as `template_name`, and its text is the name
                     // between the `$`. Skipped, the hole became the constant 0
@@ -11249,7 +11342,7 @@ fn dotted_piece(text: &str) -> bool {
 
     /// Python's `...`: an anonymous token, so it reads as layout, but it is a
     /// value — the one-pass lexer writes each one as the constant `0`.
-    fn python_ellipsis(&self, id: u32) -> bool {
+    pub(crate) fn python_ellipsis(&self, id: u32) -> bool {
         self.facts.tag == "PY" && self.kind(id) == "..."
     }
 
@@ -11755,12 +11848,22 @@ fn dotted_piece(text: &str) -> bool {
                         && !(is_new && self.text(child).is_empty())
                 })
             })
+            .map(|callee| {
+                // `(self.run)()`: parentheses around a Python name change
+                // nothing about the call.
+                let inner = match self.children(callee).as_slice() {
+                    [_, name, _] if self.facts.tag == "PY" && self.kind(callee) == "parenthesized_expression" => *name,
+                    _ => return callee,
+                };
+                if matches!(self.kind(inner), "identifier" | "attribute") { inner } else { callee }
+            })
             .unwrap_or(id);
         // `type("H", (), {...})()`: the callee is a value produced by another
-        // call. That inner call is the fact and its arguments are where the
-        // dictionary (and everything in it) lives; the outer call has no name
-        // of its own, so it adds none. `callee != id` keeps a recovered call
-        // whose own callee is itself from descending forever.
+        // call. That inner call is a fact and its arguments are where the
+        // dictionary (and everything in it) lives. The outer call has no name
+        // of its own: it is `.call` on the inner one, and the JavaScript
+        // readers add none. `callee != id` keeps a recovered call whose own
+        // callee is itself from descending forever.
         // Scala's `new X(args)` is a `call` whose callee is a `new_expression`
         // holding only `new` and the type name; the arguments live on the outer
         // node. Unwrapping to the inner form dropped every argument, so each
@@ -11774,10 +11877,16 @@ fn dotted_piece(text: &str) -> bool {
         ) || (self.kind(callee) == "new_expression" && self.language.name != "scala");
         if callee != id && nested_callee {
             let inner = self.form(callee);
-            if let Some(list) = children.iter().copied().find(|&child| matches!(self.kind(child), "argument_list" | "arguments")) {
-                self.arguments(list);
+            let list = children.iter().copied().find(|&child| matches!(self.kind(child), "argument_list" | "arguments"));
+            if self.is_js() {
+                if let Some(list) = list {
+                    self.arguments(list);
+                }
+                return (inner, None);
             }
-            return (inner, None);
+            let index = self.push_call(".call".to_string(), self.line(list.unwrap_or(id)));
+            let arguments = list.map_or_else(|| "[]".to_string(), |list| self.arguments(list));
+            return (format!("[\"c\",{index},{inner},{arguments}]"), Some((index as u32, inner)));
         }
         // `f().g()`: the receiver is a call, and it is a fact of its own. The
         // call's own index and receiver go in the slot above it, so the record
@@ -11857,11 +11966,18 @@ fn dotted_piece(text: &str) -> bool {
         if path.is_empty() && matches!(self.kind(callee), "func_literal") {
             return ("0".to_string(), None);
         }
-        let line = self.call_line(callee, id);
+        let mut line = self.call_line(callee, id);
         let args = children
             .iter()
             .copied()
             .find(|&child| (matches!(self.kind(child), "argument_list" | "arguments" | "template_string") || (self.kind(child) == "call_arguments" && !matches!(self.facts.tag.as_str(), "ZIG" | "R"))));
+        // `f(a)[0]()`: what is called has no name, as in `f(a)()`.
+        let path = if path.is_empty() && self.facts.tag == "PY" {
+            line = self.line(args.unwrap_or(id));
+            ".call".to_string()
+        } else {
+            path
+        };
         let mut targ = None;
         if let Some(list) = args.filter(|&list| self.kind(list) == "template_string") {
             let inner = self.form(list);
@@ -12211,6 +12327,10 @@ fn dotted_piece(text: &str) -> bool {
         }
         let text = self.text_string(child);
         let starts_a_word = text.as_bytes().first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_');
+        // `a or b`, `a if c else b`: Python's operator words name no value.
+        if self.facts.tag == "PY" && matches!(text.as_str(), "and" | "or" | "not" | "is" | "if" | "else" | "lambda") {
+            return false;
+        }
         starts_a_word
             && !matches!(
                 text.as_str(),
