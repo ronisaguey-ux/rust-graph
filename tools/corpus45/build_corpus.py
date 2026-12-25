@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""build_corpus.py — the 45-language corpus, built the same way every time.
+"""build_corpus.py — the 43-language corpus, built the same way every time.
 
 Every language gets the same three kinds of material, in this order:
 

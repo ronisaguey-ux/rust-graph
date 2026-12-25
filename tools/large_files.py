@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Harvest large source files (>= N non-blank lines) into a per-language corpus.
 
-The 45-language corpora are dominated by small files — median 9 LOC in awk, 101
+The 43-language corpora are dominated by small files — median 9 LOC in awk, 101
 in powershell — so their fallback rate says more about the file-size mix than
 about the reader. This tool builds the other half of the evidence: for every
 language, real files above a LOC floor, deduplicated by content, laid out at
