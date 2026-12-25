@@ -66,6 +66,7 @@ mod powershell;
 mod r;
 mod scala;
 mod shell;
+#[path = "solidity_walk.rs"]
 mod solidity;
 mod sql;
 mod swift;
@@ -417,7 +418,7 @@ const JS_SOFT: &[&str] = &["from", "of", "get", "set", "module", "global", "type
 const RS_SOFT: &[&str] = &["union", "default", "raw", "auto", "safe", "macro_rules"];
 
 
-// -- Wave 1 language tables (Dart, Haskell, Solidity, Ruby, PHP, Lua, Crystal, F#, Tcl, R, PowerShell) --
+// -- Wave 1 language tables (Dart, Haskell, Ruby, PHP, Lua, Crystal, F#, Tcl, R, PowerShell) --
 
 const DART_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -428,18 +429,6 @@ const DART_DEFS: &[Def] = &[
 ];
 const DART_CALLS: &[&str] = &["call", "const_object_expression"];
 const DART_IMPORTS: &[&str] = &["import_directive"];
-
-const SOL_DEFS: &[Def] = &[
-    Def { kind: "contract_definition", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "struct_definition", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "enum_definition", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "function_definition", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "free_function", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "constructor_definition", name: &["constructor"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "modifier_definition", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const SOL_CALLS: &[&str] = &["call", "payable_call", "error_call"];
-const SOL_IMPORTS: &[&str] = &["import_directive"];
 
 const PHP_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -555,7 +544,7 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Solidity => {
-            Kinds { definitions: SOL_DEFS, calls: SOL_CALLS, imports: SOL_IMPORTS, soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Ruby => {
             Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
@@ -864,6 +853,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_perl();
     } else if lang == Lang::Cobol {
         walker.run_cobol();
+    } else if lang == Lang::Solidity {
+        walker.run_solidity();
     } else if lang == Lang::Haskell {
         walker.run_haskell();
     } else {
@@ -902,9 +893,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Shell {
         walker.augment_bash_r39();
     }
-    if lang == Lang::Solidity {
-        walker.augment_solidity_r39();
-    }
     if lang == Lang::Lua {
         walker.augment_lua_r39();
         walker.augment_lua_r46();
@@ -912,10 +900,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
-    }
-    if lang == Lang::Solidity {
-        walker.augment_solidity();
-            walker.augment_solidity_r52();
     }
     if lang == Lang::Php {
         walker.augment_php_host();
@@ -3346,15 +3330,6 @@ impl<'a> Walker<'a> {
                 }
             }
             "expression_statement" => self.expression_statement(id),
-            "pragma_directive" if self.facts.tag == "SOL" => {
-                let raw = self.text_string(id);
-                if raw.contains('=') {
-                    let line = self.line(id);
-                    self.lexer_event(b'a', line, &["solidity".to_string()], "0", false);
-                } else {
-                    self.decl_statement(id);
-                }
-            }
             "var_declaration" if self.facts.tag == "ZIG" => {
                 let children = self.children(id);
                 if let Some(eq) = children.iter().position(|&c| self.kind(c) == "=") {
@@ -4877,24 +4852,6 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            "mapping_type" if self.facts.tag == "SOL" => {
-                let line = self.line(id);
-                self.push_call("mapping".to_string(), line);
-            }
-            "using_directive" | "event_definition" | "error_definition" | "struct_field" if self.facts.tag == "SOL" => {
-                self.decl_statement(id);
-            }
-            "returns_clause" if self.facts.tag == "SOL" => {
-                let line = self.line(id);
-                self.push_call("returns".to_string(), line);
-            }
-            "state_variable" if self.facts.tag == "SOL" => {
-                if self.children(id).iter().any(|&c| self.kind(c) == "=") {
-                    self.expression_statement(id);
-                } else {
-                    self.decl_statement(id);
-                }
-            }
             "variable_declaration" | "local_declaration" if self.facts.tag == "DART" => {
                 let line = self.line(id);
                 let children = self.children(id);
@@ -5353,7 +5310,7 @@ impl<'a> Walker<'a> {
                     let _ = self.form(id);
                 }
             }
-            _ if matches!(self.facts.tag.as_str(), "R" | "SOL" | "DART" | "PHP" | "LUA" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "DART" | "PHP" | "LUA" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {

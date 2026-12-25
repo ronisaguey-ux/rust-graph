@@ -8962,25 +8962,6 @@ fn dotted_piece(text: &str) -> bool {
             out.push(']');
             return out;
         }
-        if self.facts.tag == "SOL" && kind == "argument" {
-            let children = self.children(id);
-            let mut parts = Vec::new();
-            for &c in &children {
-                let ck = self.kind(c);
-                if self.is_layout(c) || ck == ":" || ck == "," {
-                    continue;
-                }
-                let f = self.form(c);
-                if !f.is_empty() && f != "0" {
-                    parts.push(f);
-                }
-            }
-            return match parts.len() {
-                0 => "0".to_string(),
-                1 => parts.remove(0),
-                _ => format!("[\"m\",[{}]]", parts.join(",")),
-            };
-        }
         if self.facts.tag == "DART" && matches!(kind, "await_expression" | "null_assertion") {
             for c in self.children(id) {
                 let ck = self.kind(c);
@@ -9318,12 +9299,6 @@ fn dotted_piece(text: &str) -> bool {
             }
             return format!("[\"m\",[{}]]", parts.join(","));
         }
-        // A language's own value readings live in its reader file; each
-        // returns None for the languages it does not own, so this dispatch
-        // stays language-agnostic.
-        if let Some(value) = self.solidity_form(id, kind) {
-            return value;
-        }
         if self.facts.tag == "LUA" && kind == "index" {
             let mut parts = Vec::new();
             for c in self.children(id) {
@@ -9444,7 +9419,7 @@ fn dotted_piece(text: &str) -> bool {
         if matches!(
             kind,
             "member" | "safe_member" | "scope" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression"
-        ) && matches!(self.facts.tag.as_str(), "PHP" | "LUA" | "DART" | "SOL" | "R") {
+        ) && matches!(self.facts.tag.as_str(), "PHP" | "LUA" | "DART" | "R") {
             let p = self.path_of(id);
             if !p.is_empty() && !p.starts_with('.') {
                 let mut out = String::from("[\"n\",");
