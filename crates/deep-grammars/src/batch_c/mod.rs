@@ -36,7 +36,6 @@
 //!   nested `[[a b] c]`.
 
 pub mod c;
-#[path = "cpp_syntax.rs"]
 pub mod cpp;
 mod cpp_brackets;
 mod cpp_marks;
