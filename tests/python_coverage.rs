@@ -116,16 +116,14 @@ const COVERAGE: &[(&str, &str)] = &[
         "f-string: a triple-quoted string inside a field",
         "class T:\n    def test(self):\n        self.assertEqual(f\"{'''x'''}\", \"x\")\n        self.assertEqual(f'{\"x\" \"\"\"eric\"s\"\"\" \"y\"}', 'xeric\"sy')\n",
     ),
-];
-
-/// Constructs the reader does not cover yet, with the exact disagreement.
-const KNOWN_GAPS: &[(&str, &str, &str)] = &[
     (
         "with: several items, continued, parenthesised and partly unbound",
         "class T:\n    def test_items(self):\n        with self.Dummy(value=(1,2)) as (a1, a2), \\\n             self.Dummy(value=(10, 20)) as (b1, b2):\n            pass\n        with open(a) as fa, open(b) as fb:\n            pass\n        with (open(a) as fa, open(b) as fb):\n            pass\n        with lock, open(b) as fb:\n            pass\n",
-    "the CST binds only the last as-target of a multi-item with: `with open(a) as fa, open(b) as fb:` loses fa (wanted [fa,fb] against [fb]); the lexer reads every item",
     ),
 ];
+
+/// Constructs the reader does not cover yet, with the exact disagreement.
+const KNOWN_GAPS: &[(&str, &str, &str)] = &[];
 
 #[test]
 fn every_claimed_python_construct_reads_the_same_on_both_paths() {
