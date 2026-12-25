@@ -5896,13 +5896,9 @@ impl<'a> Parser<'a> {
             }
             return added;
         }
-        // In Perl, `use vars qw(...)` and `use Foo 'sym'` name a bareword
-        // module followed by string/qw import arguments — only `require 'file'`
-        // (starting with a string) imports a quoted path.
         // In Elixir, `import`/`use`/`alias`/`require` always name a module or
         // atom, never a string path (any string is an option value).
-        let bareword_import = self.lang.tag == "EX"
-            || (self.lang.tag == "PL" && rest.first().is_some_and(|t| t.kind == Kind::Ident));
+        let bareword_import = self.lang.tag == "EX";
         let strings: Vec<&Token> = if bareword_import {
             Vec::new()
         } else {
@@ -5957,12 +5953,6 @@ impl<'a> Parser<'a> {
                     if rest.get(index + 1).is_some_and(|next| self.is_op(next, b".")) {
                         index += 1;
                     }
-                }
-                // Perl `require DBI unless $is_dbi;`: a bareword module name is
-                // `Ident (:: Ident)*`; a following identifier without `::` starts
-                // a statement modifier or argument list, not part of the name.
-                Kind::Ident if self.lang.tag == "PL" && !module.is_empty() && !module.ends_with('.') => {
-                    break;
                 }
                 Kind::Ident => module.push_str(&self.text(token)),
                 Kind::Op if self.is_op(token, b"{") => {
@@ -9175,7 +9165,6 @@ impl<'a> Parser<'a> {
             "KT" | "SCALA" => matches!(word, "const" | "val" | "var"),
             "PAS" => matches!(word, "const" | "var"),
             "RS" => matches!(word, "const" | "let" | "mut"),
-            "PL" => matches!(word, "my" | "our" | "local"),
             "SH" => matches!(word, "local"),
             _ => false,
         }
