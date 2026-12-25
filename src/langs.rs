@@ -690,6 +690,7 @@ pub const LANGUAGES: &[Language] = &[
         block_comments: &[("(*", "*)")],
         quotes: b"\"",
         triple_quotes: true,
+        ident_extra: b"'",
         semicolons: false,
         apply_calls: true,
         defs: &["let"],

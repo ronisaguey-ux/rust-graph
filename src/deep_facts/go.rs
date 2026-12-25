@@ -4612,10 +4612,12 @@ impl<'a> Walker<'a> {
                 }
                 if nl.is_empty() { look += 1; continue; }
                 non_empty_seen += 1;
+                let end_b = combined.trim_end().as_bytes().last().copied().unwrap_or(0);
                 let cont = non_empty_seen <= 2
                     || (has_angle_or_fun && non_empty_seen <= 8)
                     || depth > 0
-                    || ["|>", "=", "->", "||", "&&", "+", "-", "*", "/", ",", ";", "in", "then", "else", "do", "{"].iter().any(|suf| combined.trim_end().ends_with(suf))
+                    || matches!(end_b, b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|' | b'=' | b'<' | b'>' | b'@' | b',' | b';' | b'{')
+                    || ["in", "then", "else", "do"].iter().any(|suf| combined.trim_end().ends_with(suf))
                     || nl.starts_with("|>");
                 if !cont { break; }
                 combined.push(' ');
@@ -4699,7 +4701,7 @@ impl<'a> Walker<'a> {
                     }
                     let lhs_no_ty = lhs.split(':').next().unwrap_or(lhs).trim();
                     if let Some(br_pos) = lhs_no_ty.find('[') {
-                        let has_dot_br = br_pos > 0 && lhs_no_ty.as_bytes()[br_pos - 1] == b'.';
+                        let dot_br_count = lhs_no_ty.matches(".[").count();
                         let before_br = lhs_no_ty[..br_pos].trim_end_matches('.');
                         let base = before_br
                             .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
@@ -4708,8 +4710,8 @@ impl<'a> Walker<'a> {
                             .unwrap_or("")
                             .trim_matches('.');
                         if !base.is_empty() {
-                            if has_dot_br {
-                                a_targets.push(vec![format!("{base}.")]);
+                            if dot_br_count > 0 {
+                                a_targets.push(vec![format!("{base}{}", ".".repeat(dot_br_count))]);
                             }
                             a_targets.push(vec![base.to_string()]);
                             if let Some(rbr) = lhs_no_ty[br_pos..].rfind(']') {
@@ -4743,6 +4745,16 @@ impl<'a> Walker<'a> {
                     if !t1.is_empty() {
                         a_targets.push(t1.clone());
                         if raw_t1_parts.iter().any(|p| p.trim().ends_with('\'')) {
+                            let t1_primed: Vec<String> = raw_t1_parts
+                                .iter()
+                                .filter_map(|p| {
+                                    let w = p.split_whitespace().next().unwrap_or("").trim_matches(['(', ')']).trim_start_matches('\'');
+                                    (!w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'\''))).then_some(w.to_string())
+                                })
+                                .collect();
+                            if !t1_primed.is_empty() && !a_targets.contains(&t1_primed) {
+                                a_targets.push(t1_primed);
+                            }
                             let t1_no_prime: Vec<String> = raw_t1_parts
                                 .iter()
                                 .filter(|p| !p.trim().ends_with('\''))
@@ -4773,6 +4785,17 @@ impl<'a> Walker<'a> {
                         if t1.iter().any(|x| x.starts_with("this.")) {
                             let t1s: Vec<String> = t1.iter().map(|x| x.strip_prefix("this.").map(|r| format!("self.{r}")).unwrap_or_else(|| x.clone())).collect();
                             a_targets.push(t1s);
+                        }
+                    }
+                    let last_w_primed = lhs_no_ty
+                        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '\''))
+                        .rev()
+                        .map(|w| w.trim_start_matches('\''))
+                        .find(|w| !w.is_empty() && w.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'));
+                    if let Some(lw) = last_w_primed {
+                        let cand = vec![lw.to_string()];
+                        if !a_targets.contains(&cand) {
+                            a_targets.push(cand);
                         }
                     }
                     let last_w = lhs_no_ty
@@ -4875,13 +4898,15 @@ impl<'a> Walker<'a> {
                 let mut p = idx - 1;
                 let mut saw_blank = false;
                 let mut back_pd = 0i32;
-                while p > 0 && idx - p <= 16 {
+                let mut code_steps = 0usize;
+                while p > 0 && idx - p <= 64 && code_steps < 16 {
                     let pt = code_lines[p].trim();
                     if pt.is_empty() {
                         saw_blank = true;
                         p -= 1;
                         continue;
                     }
+                    code_steps += 1;
                     if back_pd > 0 {
                         for &b in pt.as_bytes().iter().rev() {
                             match b {
@@ -5782,7 +5807,18 @@ impl<'a> Walker<'a> {
                             let cand = vec![first_w.to_string()];
                             if !a_targets.contains(&cand) { a_targets.push(cand); }
                         }
-                        let last_w = lhs_no_ty
+                        let last_w_primed = lhs_no_ty
+                        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '\''))
+                        .rev()
+                        .map(|w| w.trim_start_matches('\''))
+                        .find(|w| !w.is_empty() && w.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'));
+                    if let Some(lw) = last_w_primed {
+                        let cand = vec![lw.to_string()];
+                        if !a_targets.contains(&cand) {
+                            a_targets.push(cand);
+                        }
+                    }
+                    let last_w = lhs_no_ty
                             .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
                             .rev()
                             .find(|w| !w.is_empty() && w.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'));
