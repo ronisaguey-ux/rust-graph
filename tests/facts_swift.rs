@@ -1,0 +1,184 @@
+//! Swift facts: what the line reader and the CST write for the same source,
+//! and that the audit finds nothing the CST lost.
+//!
+//! Run with `cargo test --features "deep parser" --test facts_swift`.
+#![cfg(all(feature = "deep", feature = "parser"))]
+
+use std::process::Command;
+
+/// The rows of the graph of one file, read by `reader`. The default reader
+/// compares both and falls back to the lines if the tree lost a fact.
+fn build(name: &str, body: &str, reader: Option<&str>) -> String {
+    let folder = format!("rg-swift-{}-{name}{}", std::process::id(), reader.unwrap_or("--both"));
+    let dir = std::env::temp_dir().join(folder);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("a.swift"), body).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .args(reader)
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+/// The CST reader is chosen for `body`, both readers write `facts`, and
+/// neither writes one of `absent`.
+#[track_caller]
+fn both(name: &str, body: &str, facts: &[&str], absent: &[&str]) {
+    let audited = build(name, body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "{name} falls back:\n{audited}");
+    for reader in ["--lexer", "--deep"] {
+        let graph = build(name, body, Some(reader));
+        for fact in facts {
+            assert!(graph.contains(fact), "{reader} writes no {fact} in:\n{graph}");
+        }
+        for fact in absent {
+            assert!(!graph.contains(fact), "{reader} writes {fact} in:\n{graph}");
+        }
+    }
+}
+
+#[test]
+fn a_type_owns_its_members_and_their_bodies() {
+    let body = r#"import Foundation
+import struct Darwin.stat
+@MainActor
+public final class Shop<Item: Sellable>: Base, Named where Item: Hashable {
+    private let till = Till()
+    static var names: [String] { load("names") }
+    var open: Bool { get async throws { try await ask(till) } }
+    var size = 0 { didSet { log(oldValue) } }
+    init?(size: Int) { guard size > 0 else { return nil } }
+    func sell(_ item: Item, to buyer: Buyer = guest()) -> Int { self.till.add(item) }
+    subscript(index: Int) -> Item { items[index] }
+    static func == (a: Shop, b: Shop) -> Bool { same(a, b) }
+}
+final class Till { func add(_ x: Any) -> Int { 1 } }
+"#;
+    let facts = [
+        r#""module":"Foundation""#,
+        r#""module":"Darwin.stat","name":"","alias":"stat""#,
+        r#""bases":["Base","Named"],"visibility":"public""#,
+        r#""a.swift:Shop.names","events":[["r",6,["c",0,0,[0]]]]"#,
+        r#""a.swift:Shop.open","events":[["r",7,["c",0,0,[["n","till"]]]]]"#,
+        r#""a.swift:Shop.size","events":[["x",8,["c",0,0,[["n","oldValue"]]]]]"#,
+        r#""a.swift:Shop.init","events":[["x",9,["n","size"]],["b"],["e"],["f"],["r",9,0],["j"]]"#,
+        r#"["a",10,["buyer"],["c",0,0,[]],1],["r",10,["c",1,["n","self.till"],[["n","item"]]]]"#,
+        r#"["self.till.add",10,"a.swift:Till.add",null,0]"#,
+        r#""a.swift:Shop.subscript","events":[["r",11,["n","items"]]]"#,
+        r#""a.swift:Shop.==","events":[["r",12,["c",0,0,[["n","a"],["n","b"]]]]]"#,
+    ];
+    both("type", body, &facts, &[r#"["MainActor""#, r#"["Hashable""#, r#"["n","throws"]"#]);
+}
+
+#[test]
+fn a_case_written_without_its_type_is_a_reference() {
+    let body = "enum State { case idle, active(Int); indirect case nested(State) }
+struct Box { static let shared = Box(); func open(_ s: State) {} }
+func run(box: Box?) {
+    var state: State = .idle
+    state = .active(3)
+    box?.open(.idle)
+    Box.shared.open(State.idle)
+    if case .active(let n) = state, n > 1 { use(n) }
+}
+";
+    let facts = [
+        r#"["idle",4,"a.swift:State.idle",null,0]"#,
+        r#"["active",5,"a.swift:State.active",null,0]"#,
+        r#"["box.open",6,"a.swift:Box.open",null,0],["idle",6,"a.swift:State.idle",null,0]"#,
+        r#"["State.idle",7,"a.swift:State.idle",null,0]"#,
+        r#"["active",8,"a.swift:State.active",null,0]"#,
+        r#"["a",8,["n"],["n","state"],0],["x",8,["n","n"]],["b"],["x",8,["c",8,0,[["n","n"]]]],["j"]"#,
+    ];
+    both("case", body, &facts, &[r#""a.swift:State.nested","events""#]);
+}
+
+#[test]
+fn a_closure_runs_where_it_is_written_unless_it_is_named() {
+    let body = r#"func total(items: [Item]) -> Int {
+    items.filter { $0.ok }.forEach { item in
+        add(item.cost)
+    }
+    Text("x").padding { 4 }
+    let work = { @MainActor (a: Int, b) -> Int in join(a, b) }
+    run { start() } done: { stop(work) }
+    return items.reduce(0) { sum, item in sum + price(item) }
+}
+"#;
+    let facts = [
+        r#"["a",2,["$0"],["n","items"],0],["a",2,["item"],["n","items"],0]"#,
+        r#"["add",3,null,null,0]"#,
+        r#"[".padding",5,null,null,0]"#,
+        r#""a.swift:work","events":[["r",6,["c",0,0,[["n","a"],["n","b"]]]]]"#,
+        r#"["x",7,["c",5,0,[["c",6,0,[]],["k","done",["c",7,0,[["n","work"]]]]]]]"#,
+        r#"["a",8,["sum","item"],["n","items"],0]"#,
+    ];
+    both("closure", body, &facts, &[r#"["padding""#, r#"["MainActor""#]);
+}
+
+#[test]
+fn a_string_a_regex_and_a_condition_are_not_code() {
+    let body = r##"func read(name: String, x: Int?) async throws {
+    print("read \(load(name)) of \(name.count)", #"raw \(no()) \#(yes(x))"#)
+    let m = name =~ /a\/b(c)/
+    let ok = a < b && c > (d), made = Array<Int>(repeating: 0, count: 2)
+    let t = x ?? zero(), u = ok ? one() : two()
+    #if os(Linux)
+    linux()
+    #else
+    other()
+    #endif
+    /* a /* nested() */ comment() */
+    if #available(iOS 15, *) { fresh() }
+}
+"##;
+    let facts = [
+        r#"["x",2,["c",0,0,[["m",[["c",1,0,[["n","name"]]],["n","name.count"]]],["c",2,0,[["n","x"]]]]]]"#,
+        r#"["a",3,["m"],["n","name"],0]"#,
+        r#"["a",4,["ok"],["m",[["n","a"],["n","b"],["n","c"],["n","d"]]],0]"#,
+        r#"["a",4,["made"],["c",3,0,[["k","repeating",0],["k","count",0]]],0]"#,
+        r#"["a",5,["u"],["m",[["n","ok"],["c",5,0,[]],["c",6,0,[]]]],0]"#,
+        r#"["x",7,["c",7,0,[]]],["x",9,["c",8,0,[]]],["b"],["x",12,["c",9,0,[]]],["j"]"#,
+    ];
+    both("text", body, &facts, &[r#"["no""#, r#"["os""#, r#"["nested""#, r#"["comment""#, r#"["available""#]);
+}
+
+#[test]
+fn a_statement_is_read_by_its_shape() {
+    let body = "func pick(_ x: State) throws {
+    switch x {
+    case .a where ready(x): one()
+    case let .b(n), .c(let n): two(n)
+    default: break
+    }
+    guard let y = find(x), let z else { throw Bad.missing }
+    do { try open(y) } catch let e as IOError { log(e) } catch { fail(error) }
+    for case let i? in list() where i > 0 { step(i) }
+    repeat { again() } while more()
+    defer { close(z) }
+    let v = if y { left() } else { right() }
+}
+";
+    let facts = [
+        r#"["x",3,["c",1,0,[["n","x"]]]],["b"],["x",3,["c",2,0,[]]],["e"]"#,
+        r#"["x",4,["c",5,0,[["n","n"]]]],["e"],["f"],["j"]"#,
+        r#"["a",7,["y"],["c",6,0,[["n","x"]]],0],["b"],["e"],["f"],["x",7,["c",7,["n","Bad"],[]]],["j"]"#,
+        r#"["e"],["a",8,["e"],0,0],["x",8,["c",9,0,[["n","e"]]]],["e"],["a",8,["error"],0,0]"#,
+        r#"["a",9,["i"],["c",11,0,[]],0],["x",9,["n","i"]],["b"],["x",9,["c",12,0,[["n","i"]]]],["j"]"#,
+        r#"["a",12,["v"],["m",[["c",16,0,[]],["c",17,0,[]]]],0]"#,
+    ];
+    both("statements", body, &facts, &["IOError"]);
+}
+
+#[test]
+fn damaged_code_is_read_to_its_end() {
+    for (name, body) in [("dots", "func f() { `..` }\n"), ("half", ".func..\n"), ("open", "(func..{ \"\\(a\n")] {
+        for reader in [None, Some("--lexer"), Some("--deep")] {
+            assert!(build(name, body, reader).contains(r#""files":1"#));
+        }
+    }
+}
