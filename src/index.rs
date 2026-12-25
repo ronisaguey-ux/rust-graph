@@ -121,7 +121,7 @@ impl Index {
     /// The rows of a file named `name`, in file order. The resolver asks this
     /// once per call site, so a scan of the file here made a file of N
     /// functions that each call something cost N squared.
-    fn named_in(&self, file: u32, name: u64) -> impl Iterator<Item = &Row> {
+    pub fn named_in(&self, file: u32, name: u64) -> impl Iterator<Item = &Row> {
         let start = self.file_start[file as usize] as usize;
         let end = self.file_start[file as usize + 1] as usize;
         let sorted = &self.by_file_name[start..end];

@@ -314,6 +314,10 @@ pub struct Resolver<'a, S: ImportSource> {
     /// Per symbol, the call each method call's receiver is: read from the
     /// symbol's flow events once, keyed by the symbol's key.
     receivers: HashMap<(u32, u64), Rc<Vec<Option<u32>>>>,
+    /// Per symbol, `(line, hash(target))` pairs written by single-target
+    /// `["a",line,["target"]...]` events: indexed once per symbol instead of
+    /// scanning the full `symbol.events` string on every call.
+    assigned_targets: HashMap<(u32, u64, u32, usize), HashSet<(u32, u64)>>,
     /// The call being resolved writes its target: prefer the setter of an
     /// accessor pair over the getter.
     prefer_setter: bool,
@@ -378,6 +382,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             dead_methods: DeadEnds::default(),
             dead_paths: DeadEnds::default(),
             receivers: HashMap::new(),
+            assigned_targets: HashMap::new(),
             prefer_setter: false,
         }
     }
@@ -1020,11 +1025,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     fn same_file_member(&self, file: u32, name: &str) -> Option<Row> {
         let name = hash(name);
         let mut found: Option<Row> = None;
-        for &row in self.index.rows_in(file) {
+        for &row in self.index.named_in(file, name) {
+            if row.owner == 0 {
+                continue;
+            }
             let Some((owner, _)) = self.row_parts(&row) else {
                 continue;
             };
-            if row.name != name || owner.is_empty() || !self.index.class_in(file, hash(&owner)) {
+            if owner.is_empty() || !self.index.class_in(file, hash(&owner)) {
                 continue;
             }
             match found {
@@ -1192,6 +1200,51 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         found
     }
 
+    fn is_assigned_target(&mut self, file: u32, symbol: &Symbol, line: u32, path: &str) -> bool {
+        if symbol.events.is_empty() || !path.contains('.') {
+            return false;
+        }
+        let key = (file, hash(&symbol.key), symbol.line, symbol.events.len());
+        let set = self.assigned_targets.entry(key).or_insert_with(|| {
+            let mut out = HashSet::new();
+            let bytes = symbol.events.as_bytes();
+            let pat = "[\"a\",";
+            let mut pos = 0usize;
+            while let Some(rel) = symbol.events[pos..].find(pat) {
+                let mut i = pos + rel + pat.len();
+                let line_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > line_start
+                    && i + 2 < bytes.len()
+                    && bytes[i] == b','
+                    && bytes[i + 1] == b'['
+                    && bytes[i + 2] == b'"'
+                {
+                    if let Ok(ev_line) = symbol.events[line_start..i].parse::<u32>() {
+                        let str_start = i + 3;
+                        let mut j = str_start;
+                        while j < bytes.len() && bytes[j] != b'"' {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if j + 1 < bytes.len() && bytes[j] == b'"' && bytes[j + 1] == b']' {
+                            out.insert((ev_line, hash(&symbol.events[str_start..j])));
+                        }
+                        i = j;
+                    }
+                }
+                pos = i.max(pos + rel + 1);
+            }
+            out
+        });
+        set.contains(&(line, hash(path)))
+    }
+
     /// `call`, with the call's position in its symbol so the receiver the walk
     /// recorded can be read. `.run` on `A()` is tied to `A.run` exactly as the
     /// one-pass lexer's glued `A().run` is; the path here keeps the name the
@@ -1255,10 +1308,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         // `obj.x = v` writes the target, so an accessor pair resolves the
         // assignment to its setter rather than the first row (the getter).
-        let assignment = symbol.calls.get(position).is_some_and(|call| {
-            let needle = format!("[\"a\",{},[\"{}\"]", call.line, path);
-            symbol.events.contains(&needle)
-        });
+        let assignment = symbol
+            .calls
+            .get(position)
+            .is_some_and(|call| self.is_assigned_target(file, symbol, call.line, path));
         let saved = self.prefer_setter;
         self.prefer_setter = assignment;
         let outcome = self.call(path, file, &symbol.owner, facts, scope);
