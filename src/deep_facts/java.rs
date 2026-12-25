@@ -245,10 +245,8 @@ impl<'a> Walker<'a> {
                     let children = self.children(id);
                     let name_node = children
                         .iter()
-                        .copied()
-                        .take_while(|&child| self.kind(child) != "formal_parameters")
-                        .filter(|&child| matches!(self.kind(child), "identifier"))
-                        .last();
+                        .position(|&child| self.kind(child) == "formal_parameters")
+                        .and_then(|at| children[..at].last().copied());
                     let name = name_node.map(|node| self.text_string(node));
                     if let Some(name) = name {
                         let line = self.line(id);
@@ -499,13 +497,7 @@ impl<'a> Walker<'a> {
     /// them; the count of calls is what the guard compares.
     pub(crate) fn java_anon_method(&mut self, id: u32) -> String {
         let children = self.children(id);
-        let name = children
-            .iter()
-            .copied()
-            .take_while(|&child| self.kind(child) != "formal_parameters")
-            .filter(|&child| self.kind(child) == "identifier")
-            .last()
-            .map(|node| self.text_string(node));
+        let name = self.java_def_name(id, Some("formal_parameters"));
         let mut parts = Vec::new();
         for child in children {
             if self.is_layout(child) {
@@ -522,18 +514,10 @@ impl<'a> Walker<'a> {
                         params.push(value);
                     }
                 }
-                // A method that takes nothing writes a call of no arguments,
-                // which neither record's shape counts (a call with no receiver
-                // and no argument names nothing). Keeping the constant the
-                // parameter list read as keeps the value's length, which the
-                // guard compares when it weighs a lost `0`.
                 let line = self.line(id);
-                match name.clone().filter(|_| !params.is_empty()) {
-                    Some(name) => {
-                        let index = self.push_call(name, line);
-                        parts.push(format!("[\"c\",{index},0,[{}]]", params.join(",")));
-                    }
-                    None => parts.push(if params.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", params.join(",")) }),
+                if let Some(name) = &name {
+                    let index = self.push_call(name.clone(), line);
+                    parts.push(format!("[\"c\",{index},0,[{}]]", params.join(",")));
                 }
                 continue;
             }
@@ -648,6 +632,38 @@ impl<'a> Walker<'a> {
             }
             _ => None,
         }
+    }
+
+    /// The object of `list.<T>get(x)`, whose type arguments keep it a child of
+    /// the call itself.
+    pub(super) fn java_generic_call_object(&self, call: u32) -> Option<u32> {
+        if self.language.name != "java" || self.kind(call) != "method_invocation" {
+            return None;
+        }
+        let children = self.children(call);
+        let typed = children.iter().position(|&child| self.kind(child) == "type_arguments")?;
+        children[..typed].iter().copied().find(|&child| self.kind(child) != "." && !self.is_layout(child))
+    }
+
+    /// The name of a Java type or member: `record open(…)` and `void with()`
+    /// have a word of the module syntax for one, which is no identifier to the
+    /// grammar.
+    pub(super) fn java_def_name(&self, id: u32, params: Option<&str>) -> Option<String> {
+        let children = self.children(id);
+        let at = match params {
+            Some(params) => children.iter().position(|&child| self.kind(child) == params)?.checked_sub(1)?,
+            None => {
+                1 + children.iter().position(|&child| {
+                    matches!(self.kind(child), "class" | "interface" | "enum" | "record" | "@interface")
+                })?
+            }
+        };
+        let name = *children.get(at)?;
+        let text = self.text_string(name);
+        (self.node(name).first_child == NONE
+            && !text.is_empty()
+            && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'))
+        .then_some(text)
     }
 
     pub(crate) fn java_assign(&mut self, id: u32) -> Vec<String> {
