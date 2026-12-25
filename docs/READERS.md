@@ -201,7 +201,7 @@ readers go through, never a per-language guard.
 
 ## What neither reader claims
 
-Every other language in the 45-language corpus has a one-pass reader only; its
+Every other language in the 43-language corpus has a one-pass reader only; its
 files carry no CST facts and cannot fall back, because nothing is compared. See
 `docs/corpus45-table.md`, which is generated from the corpus by
 `tools/corpus_table.py`.
