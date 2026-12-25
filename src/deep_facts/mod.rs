@@ -71,7 +71,6 @@ mod sql;
 mod swift;
 mod tcl;
 mod typescript;
-#[path = "vbnet_walk.rs"]
 mod vbnet;
 mod zig;
 mod go;
