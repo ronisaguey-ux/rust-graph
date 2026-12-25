@@ -180,3 +180,41 @@ fn a_statement_has_a_row_of_its_own_among_like_neighbours() {
 "#;
     both("neighbours", body, &[r#"["buffer.add",4"#, r#"["buffer.add",6"#], &[]);
 }
+
+#[test]
+fn a_chain_behind_an_anonymous_class_is_a_statement_of_its_own() {
+    let body = r#"class A {
+    Iterator f() {
+        Iterator v = x -> new Source() {
+            public int size() { return 1; }
+        }.iterator();
+        v = new Source() {
+            public int size() { return 2; }
+        }.next();
+        return new Source() {
+            public int size() { return 3; }
+        }.last(mark());
+    }
+}
+"#;
+    let facts = [r#"["x",5"#, r#"["a",6,["v"]"#, r#"["x",8"#, r#"["r",9"#, r#"["x",11"#, r#"["mark",11"#];
+    both("chain", body, &facts, &[r#"["v","Source"]"#]);
+}
+
+#[test]
+fn a_keyword_inside_a_value_is_no_call() {
+    let body = r#"class A {
+    void f() {
+        Runnable r = () -> {
+            int seen = read();
+            synchronized (lock) { step(seen); }
+            do { step(1); } while (more());
+        };
+        do {
+            step(2);
+        } while (next != null);
+    }
+}
+"#;
+    both("keywords", body, &[r#"["step",5"#, r#"["more",6"#, r#"["x",10"#], &[r#"["synchronized""#, r#"["while""#]);
+}
