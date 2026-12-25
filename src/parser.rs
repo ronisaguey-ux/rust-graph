@@ -55,6 +55,12 @@ mod nim;
 pub(crate) mod nim_record;
 #[path = "parser/nim_tree.rs"]
 pub(crate) mod nim_tree;
+#[path = "parser/perl.rs"]
+pub(crate) mod perl;
+#[path = "parser/perl_record.rs"]
+pub(crate) mod perl_record;
+#[path = "parser/perl_tree.rs"]
+pub(crate) mod perl_tree;
 #[path = "parser/swift.rs"]
 mod swift;
 #[path = "parser/swift_record.rs"]
@@ -485,6 +491,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "SWIFT" {
             self.run_swift();
+            return self.facts;
+        }
+        if self.lang.tag == "PL" {
+            self.run_perl();
             return self.facts;
         }
         if self.lang.tag == "HS" {

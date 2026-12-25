@@ -51,6 +51,12 @@ pub(crate) mod groovy_scan;
 #[path = "../crates/deep-grammars/src/batch_f/groovy_tokens.rs"]
 pub(crate) mod groovy_tokens;
 
+/// The Perl cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_d/perl_scan.rs"]
+pub(crate) mod perl_scan;
+#[path = "../crates/deep-grammars/src/batch_d/perl_tokens.rs"]
+pub(crate) mod perl_tokens;
+
 /// The Swift cutter, one for both readers.
 #[path = "../crates/deep-grammars/src/batch_b/swift_scan.rs"]
 pub(crate) mod swift_scan;
