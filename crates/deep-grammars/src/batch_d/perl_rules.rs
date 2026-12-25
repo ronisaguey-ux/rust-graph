@@ -301,3 +301,108 @@ pub fn lex_perl(c: &mut Cursor) -> Kind {
         Class::Other => UNKNOWN,
     }
 }
+
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Group => (LPAREN, RPAREN),
+        Bracket::Call => (CALL_OPEN, CALL_CLOSE),
+        Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
+        Bracket::List => (LBRACKET, RBRACKET),
+        Bracket::Hash => (HASH_OPEN, HASH_CLOSE),
+        Bracket::Index => (INDEX_OPEN, INDEX_CLOSE),
+        Bracket::Field => (FIELD_OPEN, FIELD_CLOSE),
+        Bracket::Block => (LBRACE, RBRACE),
+        Bracket::Deref => (DEREF_OPEN, DEREF_CLOSE),
+    }
+}
+
+fn infix(level: Level) -> Kind {
+    match level {
+        Level::Or => OR,
+        Level::And => AND,
+        Level::Range => RANGE,
+        Level::Either => EITHER,
+        Level::Both => BOTH,
+        Level::Bits => BITS,
+        Level::Equal => EQUAL,
+        Level::Compare => COMPARE,
+        Level::Shift => SHIFT,
+        Level::Plus => PLUS,
+        Level::Times => TIMES,
+        Level::Bind => BIND,
+        Level::Power => POWER,
+    }
+}
+
+fn keyword(text: &[u8]) -> Kind {
+    match text {
+        b"package" | b"class" => KW_PACKAGE,
+        b"use" | b"no" => KW_USE,
+        b"my" | b"our" | b"local" | b"state" | b"field" => KW_MY,
+        b"if" | b"unless" => KW_IF,
+        b"elsif" => KW_ELSIF,
+        b"else" => KW_ELSE,
+        b"while" | b"until" => KW_WHILE,
+        b"for" | b"foreach" => KW_FOR,
+        b"continue" => KW_CONTINUE,
+        b"try" => KW_TRY,
+        b"catch" => KW_CATCH,
+        b"finally" => KW_FINALLY,
+        b"BEGIN" | b"END" | b"INIT" | b"CHECK" | b"UNITCHECK" | b"ADJUST" | b"defer" => KW_PHASE,
+        _ => KW_SUB,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PERL;
+    use crate::deep::syntax::ERROR;
+    use crate::deep::{Budget, Workspace};
+
+    fn parse(source: &str) -> String {
+        let mut workspace = Workspace::default();
+        workspace.parse(source.as_bytes(), &PERL, &Budget::default()).expect("input too large");
+        let errors = workspace.tree.nodes.iter().filter(|node| node.kind == ERROR).count();
+        assert_eq!(errors, 0, "{source}\n{}", workspace.tree.sexp(&PERL, true));
+        workspace.tree.sexp(&PERL, false)
+    }
+
+    #[test]
+    fn a_function_takes_what_follows_it() {
+        for source in [
+            "print STDERR \"a\", $b if $c;",
+            "my @a = map { $_ => 1 } grep { !$b{$_} } sort by_name @c;",
+            "open my $file, '<', $path or die \"no $path: $!\";",
+            "return unless defined $a && ref $b eq 'HASH';",
+            "print {$out} $a / 2, split /,/, $b;",
+        ] {
+            parse(source);
+        }
+    }
+
+    #[test]
+    fn statements_and_their_blocks() {
+        for source in [
+            "package A::B 1.2; use parent -norequire, 'C'; sub f($$) { my ($a, $b) = @_; 1 }",
+            "sub g ($a, $b = 2, @) { LINE: while (<$a>) { next LINE if /^#/ } continue { $b++ } }",
+            "for (my $i = 0; $i < 3; $i++) { f($i) } for my $k (sort keys %$h) { delete $h->{$k} }",
+            "if ($a) { 1 } elsif ($b) { 2 } else { 3 }\n=pod\n\nnot { code\n\n=cut\ntry { f() } catch ($e) { g($e) }",
+            "BEGIN { *f = sub { 1 } } my $x = do { local $/; <$in> }; eval { f(); 1 } or warn $@;",
+        ] {
+            parse(source);
+        }
+    }
+
+    #[test]
+    fn a_here_document_leaves_its_line_whole() {
+        let tree = parse("f(<<A, <<~'B')->g;\n}{ $x\nA\n  )(\n  B\nh();\n");
+        assert_eq!(tree.matches("expression_statement").count(), 2, "{tree}");
+    }
+
+    #[test]
+    fn references_are_followed_from_the_inside() {
+        for source in ["@$a[1], @{$a->{b}}{qw(c d)}, $$a{b}[0], $#{$a}, $#$a;", "$a->@*, $a->{b}->%*, &$a(1), &{$a->[0]}(2), \\&f;"] {
+            parse(source);
+        }
+    }
+}
