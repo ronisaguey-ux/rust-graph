@@ -517,7 +517,18 @@ impl<'a> Walker<'a> {
                     .unwrap_or(0)
             })
             .collect();
-        let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let mut extra_events: Vec<String> = vec![String::new(); n_syms];
+        // Files an event on each of `targets`, its calls as one of that symbol.
+        let file_event = |events: &mut [String], targets: &[usize], ev: &str| {
+            for &tsi in targets {
+                let out = &mut events[tsi];
+                if !out.is_empty() { out.push(','); }
+                match safe_call_idx[tsi] {
+                    0 => out.push_str(ev),
+                    sidx => out.push_str(&ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#))),
+                }
+            }
+        };
 
         for ln in 1..=n_lines {
             let code = per_line_code[ln].as_str();
@@ -531,15 +542,15 @@ impl<'a> Walker<'a> {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
-            let mut vals: Vec<String> = vec!["0".to_string()];
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut vals: Vec<&str> = vec!["0"];
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut zc = 1usize;
             let mut cc = 0usize;
             let mut pdepth = per_line_pdelta[ln];
             for t in &per_line_tokens[ln] {
-                if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
-                else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t.clone()); cc += 1; } }
-                else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                if t == "0" { if zc < 256 { vals.push(t); zc += 1; } }
+                else if t.starts_with(r#"["c","#) { if cc < 128 { vals.push(t); cc += 1; } }
+                else if seen.insert(t) { vals.push(t); }
             }
             let mut cur = ln + 1;
             let max_cur = (ln + 40).min(n_lines);
@@ -548,9 +559,9 @@ impl<'a> Walker<'a> {
                 if pdepth <= 0 && (prev_c.ends_with(';') || prev_c.ends_with('}')) { break; }
                 if pdepth <= 0 && cur > ln + 4 { break; }
                 for t in &per_line_tokens[cur] {
-                    if t == "0" { if zc < 256 { vals.push("0".to_string()); zc += 1; } }
-                    else if t.starts_with(r#"["c","#) { if cc < 512 { vals.push(t.clone()); cc += 1; } }
-                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                    if t == "0" { if zc < 256 { vals.push(t); zc += 1; } }
+                    else if t.starts_with(r#"["c","#) { if cc < 512 { vals.push(t); cc += 1; } }
+                    else if seen.insert(t) { vals.push(t); }
                 }
                 pdepth += per_line_pdelta[cur];
                 cur += 1;
@@ -637,37 +648,14 @@ impl<'a> Walker<'a> {
                         ev.push_str("],");
                         ev.push_str(&val_json);
                         ev.push_str(",0]");
-                        for &tsi in &target_syms {
-                            let sidx = safe_call_idx[tsi];
-                            if sidx == 0 {
-                                extra_events[tsi].push(ev.clone());
-                            } else {
-                                extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
-                            }
-                        }
+                        file_event(&mut extra_events, &target_syms, &ev);
                     }
                 }
             }
             if code.starts_with("return ") || code.starts_with("return;") || code.contains(" return ") || code.contains("=>") {
-                let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
-                for &tsi in &target_syms {
-                    let sidx = safe_call_idx[tsi];
-                    if sidx == 0 {
-                        extra_events[tsi].push(ev_r.clone());
-                    } else {
-                        extra_events[tsi].push(ev_r.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
-                    }
-                }
+                file_event(&mut extra_events, &target_syms, &format!(r#"["r",{ln32},{val_json}]"#));
             }
-            let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
-            for &tsi in &target_syms {
-                let sidx = safe_call_idx[tsi];
-                if sidx == 0 {
-                    extra_events[tsi].push(ev_x.clone());
-                } else {
-                    extra_events[tsi].push(ev_x.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
-                }
-            }
+            file_event(&mut extra_events, &target_syms, &format!(r#"["x",{ln32},{val_json},0]"#));
         }
 
         // A multi-line `var`/`let`/`const` list is one statement to the one-pass
@@ -793,9 +781,7 @@ impl<'a> Walker<'a> {
                         target_syms.push(last_si);
                     }
                 }
-                for tsi in target_syms {
-                    extra_events[tsi].push(ev.clone());
-                }
+                file_event(&mut extra_events, &target_syms, &ev);
             }
             ln = row.max(ln + 1);
         }
@@ -803,10 +789,8 @@ impl<'a> Walker<'a> {
         for (si, evs) in extra_events.into_iter().enumerate() {
             if evs.is_empty() { continue; }
             let sym = &mut self.facts.symbols[si];
-            for ev in evs {
-                if !sym.events.is_empty() { sym.events.push(','); }
-                sym.events.push_str(&ev);
-            }
+            if !sym.events.is_empty() { sym.events.push(','); }
+            sym.events.push_str(&evs);
         }
     }
 
