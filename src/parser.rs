@@ -7389,8 +7389,10 @@ impl<'a> Parser<'a> {
         // Go functions always open with `func` (`keyword_head`), never C-style
         // `ret name(args) {`. Returning early prevents `return func(...) {`
         // and `type G [len(xs)]map[string]struct{}` from inventing symbols.
-        // Neither do Kotlin's: `tasks.register("x") {` hands a block to a call.
-        if matches!(self.lang.tag, "GO" | "KT") {
+        // Neither do Kotlin's (`tasks.register("x") {`) or Tcl's
+        // (`html::tag* div class $config(class.main) {`, where `$arr(key)`
+        // before `{` is an array element, not a parameter list).
+        if matches!(self.lang.tag, "GO" | "KT" | "TCL") {
             return None;
         }
         // `T Table<K, V>::find(const std::map<K, V>& in)`: the arguments of a
@@ -10259,6 +10261,23 @@ end
             !after.events.contains(r#"["a",11,["step"]"#),
             "`until ((...) mod step) = 0` must not assign to `step`: {}",
             after.events
+        );
+    }
+
+    #[test]
+    fn tcl_array_element_before_brace_is_not_a_c_style_function() {
+        let src = b"proc Body {} {\n    html::tag* div class $config(class.main) {\n        puts ok\n    }\n}\n";
+        let lang = crate::langs::by_content("tcl", src).unwrap();
+        let facts = parse(src, lang);
+        assert!(
+            facts.symbols.iter().any(|s| s.name == "Body"),
+            "expected proc Body: {:?}",
+            facts.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        assert!(
+            !facts.symbols.iter().any(|s| s.name == "config"),
+            "Tcl `$config(class.main) {{` must not invent a C-style function symbol: {:?}",
+            facts.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
     }
 }

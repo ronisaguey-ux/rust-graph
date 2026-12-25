@@ -833,7 +833,11 @@ impl<'a> Lexer<'a> {
                         while self.is_ident(self.peek(0)) && !(self.lang.tag == "DART" && self.peek(0) == b'$') {
                             self.pos += 1;
                         }
-                        parts.push((start as u32, self.pos as u32));
+                        if !(self.lang.tag == "TCL"
+                            && self.src[start..self.pos].iter().all(|b| b.is_ascii_digit()))
+                        {
+                            parts.push((start as u32, self.pos as u32));
+                        }
                     } else {
                         self.pos += 1;
                     }
@@ -1648,6 +1652,15 @@ impl<'a> Lexer<'a> {
                 while self.is_ident(self.peek(0)) {
                     self.pos += 1;
                 }
+                // Purely numeric `$1` / `$4` in Tcl (crypt salts `{$1$}`, troff
+                // `\\$4""`) are constants, not identifiers or callees; alphanumeric
+                // names like `$2dhampm` stay identifiers.
+                if self.lang.tag == "TCL"
+                    && byte == b'$'
+                    && self.src[name..self.pos].iter().all(|b| b.is_ascii_digit())
+                {
+                    return self.token(Kind::Num, start, line, col);
+                }
                 return self.token(Kind::Ident, name, line, col);
             }
         }
@@ -2181,5 +2194,11 @@ mod tests {
     fn pascal_single_quoted_strings_treat_backslash_literally() {
         let src_text = "if c in ['\\', ':'] then s := 'it''s\\' + after_ok;\n";
         assert_eq!(words("pas", src_text), ["if", "c", "in", "then", "s", "after_ok"]);
+    }
+
+    #[test]
+    fn tcl_pure_digit_dollar_is_num_while_alnum_stays_ident() {
+        let src_text = "set x {$1$}\nputs $4 $2dhampm\n";
+        assert_eq!(words("tcl", src_text), ["set", "x", "puts", "2dhampm"]);
     }
 }
