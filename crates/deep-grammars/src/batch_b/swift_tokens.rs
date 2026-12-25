@@ -348,3 +348,336 @@ fn is_accessor(word: &[u8]) -> bool {
             | b"unsafeMutableAddress"
     )
 }
+
+impl<'a> Cutter<'a> {
+    fn text(&self, index: usize) -> &'a [u8] {
+        self.code.get(index).map_or(b"", |token| &self.src[token.start..token.end])
+    }
+
+    fn sort(&self, index: usize) -> Sort {
+        self.code.get(index).map_or(Sort::Other, |token| token.sort)
+    }
+
+    fn top(&mut self) -> &mut Frame {
+        // The frame of the file is never popped.
+        self.frames.last_mut().expect("the file has a frame")
+    }
+
+    fn is_word(&self, index: usize) -> bool {
+        self.sort(index) == Sort::Word
+    }
+
+    fn is_name(&self, index: usize) -> bool {
+        self.is_word(index) && !is_reserved(self.text(index))
+    }
+
+    fn is_fresh(&self, index: usize) -> bool {
+        self.fresh.get(index).copied().unwrap_or(true)
+    }
+
+    /// The index after the bracket at `index`, or `index` if none opens there.
+    fn past(&self, index: usize) -> usize {
+        self.mates.get(index).map_or(index, |mate| if *mate > index { mate + 1 } else { index })
+    }
+
+    /// True when the tokens before `index` and at it touch.
+    fn touches(&self, index: usize) -> bool {
+        index > 0 && self.code.get(index).is_some_and(|token| token.start == self.code[index - 1].end)
+    }
+
+    /// The index after the rest of the line.
+    fn line_end(&self, index: usize) -> usize {
+        let mut end = index + 1;
+        while end < self.code.len() && !self.is_fresh(end) && !matches!(self.text(end), b";" | b"}") {
+            end += 1;
+        }
+        end
+    }
+
+    /// The index after the attribute at `index`, with its arguments.
+    fn attribute_end(&self, index: usize) -> usize {
+        let mut end = index + 2;
+        while self.text(end) == b"." && self.is_word(end + 1) {
+            end += 2;
+        }
+        end += usize::from(self.sort(end) == Sort::Generics);
+        if self.touches(end) { self.past(end) } else { end }
+    }
+
+    /// The index after `async throws(E)`, if it stands at `index`.
+    fn effects_end(&self, index: usize) -> usize {
+        let mut end = index;
+        while self.is_word(end) && is_effect(self.text(end)) {
+            end = if self.touches(end + 1) { self.past(end + 1) } else { end + 1 };
+        }
+        end
+    }
+
+    /// The index after the type at `index`, if one can stand there.
+    fn type_end(&self, index: usize) -> Option<usize> {
+        let mut at = index;
+        loop {
+            let opens = self.is_word(at + 1) || matches!(self.text(at + 1), b"(" | b"[" | b"@" | b"~");
+            match self.text(at) {
+                b"@" if self.is_word(at + 1) => at = self.attribute_end(at),
+                b"~" => at += 1,
+                // `nonisolated(nonsending)`
+                b"nonisolated" if self.text(at + 1) == b"(" => at = self.past(at + 1),
+                word if self.is_word(at) && qualifies(word) && opens && !self.is_fresh(at + 1) => at += 1,
+                _ => break,
+            }
+        }
+        let mut end = match self.text(at) {
+            b"(" => {
+                let end = self.past(at);
+                let arrow = self.effects_end(end);
+                if self.text(arrow) == b"->" {
+                    return self.type_end(arrow + 1);
+                }
+                end
+            }
+            b"[" => self.past(at),
+            _ if self.is_name(at) => at + 1,
+            _ => at,
+        };
+        if end == at {
+            return None;
+        }
+        loop {
+            let (text, next) = (self.text(end), end + 1);
+            end = match self.sort(end) {
+                Sort::Generics => next,
+                Sort::Postfix if matches!(text, b"?" | b"!" | b"...") => next,
+                Sort::Mark if text == b"." && self.is_word(next) && !self.is_fresh(end) => next + 1,
+                Sort::Infix if text == b"&" => return Some(self.type_end(next).unwrap_or(end)),
+                _ => return Some(end),
+            };
+        }
+    }
+
+    /// The index after `T: A, U.B == C`.
+    fn bounds_end(&self, index: usize) -> usize {
+        let mut end = index;
+        while let Some(next) = self.type_end(end) {
+            end = match self.text(next) {
+                b":" | b"==" => self.type_end(next + 1).unwrap_or(next + 1),
+                _ => next,
+            };
+            if self.text(end) != b"," {
+                break;
+            }
+            end += 1;
+        }
+        end
+    }
+
+    /// True when a value may start at `index`, on the line of what is before.
+    fn starts_value(&self, index: usize) -> bool {
+        if self.is_fresh(index) {
+            return false;
+        }
+        match self.sort(index) {
+            Sort::Word => !matches!(self.text(index), b"in" | b"is" | b"as" | b"where" | b"else"),
+            Sort::Number | Sort::Text | Sort::Quote | Sort::Macro | Sort::Prefix | Sort::Broken => true,
+            Sort::Mark => matches!(self.text(index), b"(" | b"[" | b"{" | b"." | b"\\"),
+            _ => false,
+        }
+    }
+
+    /// True when what starts at `index` can follow no name.
+    fn starts_name(&self, index: usize) -> bool {
+        !matches!(self.sort(index), Sort::Mark | Sort::Prefix) || self.text(index) == b"&"
+    }
+
+    /// True when the word at `index` stands before a declaration.
+    fn modifies(&self, index: usize) -> bool {
+        self.modifies.get(index).is_some_and(|modifies| *modifies)
+    }
+
+    /// What `modifies` is at `index`, when it is known for all that follows.
+    fn modifier(&self, index: usize) -> bool {
+        if !self.is_word(index) || !is_modifier(self.text(index)) {
+            return false;
+        }
+        let mut at = index + 1;
+        if self.text(at) == b"(" && self.mates[at] == at + 2 {
+            at += 3;
+        }
+        while self.text(at) == b"@" {
+            at = self.attribute_end(at);
+        }
+        let word = self.text(at);
+        let accesses = is_accessor(word) && matches!(self.text(at + 1), b"{" | b"(");
+        self.is_word(at) && (is_declaration(word) || self.declares_too(at) || accesses) || self.modifies(at)
+    }
+
+    /// `actor A {`, `macro a(`: words that are names in any other place.
+    fn declares_too(&self, index: usize) -> bool {
+        let next = index + 1;
+        let named = self.is_name(next) && !self.is_fresh(next);
+        let after = self.text(next + 1);
+        named
+            && match self.text(index) {
+                b"actor" => matches!(after, b"{" | b":" | b"where") || self.sort(next + 1) == Sort::Generics,
+                b"macro" => after == b"(" || self.sort(next + 1) == Sort::Generics,
+                _ => false,
+            }
+    }
+
+    /// True when the line before `index` ends a statement.
+    fn breaks(&mut self, index: usize) -> bool {
+        if !self.fresh[index] || !(self.operand || self.done) || !self.top().holds_statements() {
+            return false;
+        }
+        let (mode, choices) = (self.top().mode, self.top().choices);
+        if matches!(mode, Mode::Head | Mode::Guard | Mode::Header | Mode::Case) {
+            return false;
+        }
+        let word = self.text(index);
+        !match self.sort(index) {
+            Sort::Word => match word {
+                b"else" | b"catch" | b"as" | b"is" | b"in" => true,
+                b"where" => mode == Mode::Signature,
+                b"while" => self.untils.last() == Some(&index),
+                _ if is_effect(word) => mode == Mode::Signature && !self.modifies(index),
+                _ => self.closes_with(index),
+            },
+            Sort::Mark => match word {
+                b"{" => self.operand || mode == Mode::Signature,
+                b"(" | b"[" | b"@" | b"\\" => false,
+                b":" => choices > 0 || self.top().binds,
+                _ => true,
+            },
+            Sort::Infix | Sort::Postfix | Sort::CodeEnd | Sort::Piece | Sort::Unquote => true,
+            _ => false,
+        }
+    }
+
+    /// `} label: {`: another closure of the same call.
+    fn closes_with(&self, index: usize) -> bool {
+        matches!(self.last, Class::Close(Bracket::Closure | Bracket::Taking))
+            && self.is_word(index)
+            && self.text(index + 1) == b":"
+            && self.text(index + 2) == b"{"
+    }
+
+    /// What the token at `index` is, and how many it takes together.
+    fn class(&mut self, index: usize) -> (Class, usize) {
+        if let Some(class) = self.names.take() {
+            if let Some(count) = self.named(index, class) {
+                return (class, count);
+            }
+        }
+        let paired = self.mates[index] != index;
+        match self.sort(index) {
+            Sort::Word if self.last == Class::Dot => (Class::Name, 1),
+            Sort::Word => self.word(index),
+            Sort::Mark => self.mark(index),
+            sort => {
+                let begins = std::mem::replace(&mut self.top().start, false);
+                match sort {
+                    Sort::Macro => self.macro_name(index),
+                    Sort::Number => (Class::Constant, 1),
+                    Sort::Text => (Class::Text, 1),
+                    Sort::Quote if paired => (Class::Quote, 1),
+                    Sort::Unquote if paired => (Class::Unquote, 1),
+                    Sort::Piece => (Class::Piece, 1),
+                    Sort::Code if paired => {
+                        self.frames.push(Frame::new(Bracket::Code, index));
+                        (Class::Open(Bracket::Code), 1)
+                    }
+                    Sort::CodeEnd => (self.close(index), 1),
+                    Sort::Generics if matches!(self.top().mode, Mode::Signature | Mode::Header) => (Class::Bounds, 1),
+                    Sort::Generics => (Class::Postfix, 1),
+                    Sort::Infix | Sort::Prefix | Sort::Postfix => {
+                        // `~Copyable` in what a type extends.
+                        self.top().start = begins;
+                        if let Some(end) = self.extended(index) {
+                            return (Class::Type, end - index);
+                        }
+                        self.top().start = false;
+                        self.operator(index)
+                    }
+                    Sort::Other => (Class::Other, 1),
+                    _ => (Class::Broken, 1),
+                }
+            }
+        }
+    }
+
+    /// How many tokens the name of what is declared takes.
+    fn named(&mut self, index: usize, class: Class) -> Option<usize> {
+        let count = match class {
+            // `extension A.B`
+            Class::Declared => self.type_end(index).filter(|_| !self.is_fresh(index) || self.is_name(index))? - index,
+            _ => usize::from(self.is_word(index)),
+        };
+        // The parameters of a type are its bounds.
+        let bounded = count > 1 && self.sort(index + count - 1) == Sort::Generics;
+        (count > 0).then_some(count - usize::from(bounded))
+    }
+
+    /// The end of a type at `index` where only types stand.
+    fn extended(&mut self, index: usize) -> Option<usize> {
+        let top = self.top();
+        let header = top.mode == Mode::Header;
+        let held = top.bracket == Bracket::Params && !top.binds && top.start;
+        // `protocol A: class`
+        if header && self.text(index) == b"class" {
+            return Some(index + 1);
+        }
+        if header || held { self.type_end(index).filter(|end| *end > index) } else { None }
+    }
+
+    fn word(&mut self, index: usize) -> (Class, usize) {
+        let (word, after) = (self.text(index), self.text(index + 1));
+        let (mode, bracket, turn) = (self.top().mode, self.top().bracket, self.top().turn);
+        let begins = self.top().start;
+        if turn == Some(index) {
+            return (Class::In, 1);
+        }
+        let labelled = matches!(bracket, Bracket::Call | Bracket::Group | Bracket::Index | Bracket::Given | Bracket::Code);
+        if self.closes_with(index) || begins && labelled && after == b":" {
+            self.top().start = false;
+            return (Class::Label, 2);
+        }
+        if let Some(found) = self.goes_on(index) {
+            return found;
+        }
+        if begins && self.top().holds_statements() {
+            if let Some(found) = self.opening(index) {
+                return found;
+            }
+        }
+        if begins && bracket == Bracket::Params {
+            if let Some(found) = self.parameter(index) {
+                return found;
+            }
+        }
+        if let Some(end) = self.extended(index) {
+            self.top().start = false;
+            return (Class::Type, end - index);
+        }
+        self.top().start = false;
+        if mode == Mode::Items && !self.operand && !self.top().valued {
+            return (Class::Item, 1);
+        }
+        if mode == Mode::Signature || turn.is_some() || mode == Mode::Head && !self.operand {
+            let end = self.effects_end(index);
+            if end > index {
+                return (Class::Modifier, end - index);
+            }
+        }
+        if bracket == Bracket::Captures && begins {
+            if matches!(word, b"weak" | b"unowned") && after != b"=" {
+                self.top().start = true;
+                let safe = after == b"(";
+                return (Class::Modifier, if safe { self.past(index + 1) - index } else { 1 });
+            }
+            if after == b"=" {
+                return (Class::Declared, 1);
+            }
+        }
+        self.value(index)
+    }
+}
