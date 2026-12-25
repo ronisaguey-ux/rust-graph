@@ -3494,6 +3494,9 @@ fn is_fsharp_decl_or_artifact(lines: &Lines<'_>, want: &(u8, Shape), tag: &str) 
     if want.0 == b'a' && trimmed.starts_with("let ") && (trimmed.contains(':') || trimmed.contains('(')) {
         return true;
     }
+    if want.0 == b'a' && trimmed.ends_with('*') && trimmed.contains(':') && !trimmed.contains('=') {
+        return true;
+    }
     if want.0 == b'a' && want.1.targets.matches(',').count() >= 3 {
         return true;
     }

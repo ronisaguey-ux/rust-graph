@@ -4291,6 +4291,11 @@ impl<'a> Walker<'a> {
                     let vn = vn.trim_matches('.').to_string();
                     if !vn.is_empty() && !matches!(vn.as_str(), "let" | "rec" | "inline" | "mutable" | "private" | "internal" | "public" | "static" | "use" | "and" | "val" | "member" | "override" | "default" | "type" | "as") {
                         if !vnames.contains(&vn) { vnames.push(vn.clone()); }
+                        let vn_primed: String = w.trim_matches(['(', ')', ',', ':', '^']).trim_start_matches('\'').chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.' | '\'')).collect();
+                        let vn_primed = vn_primed.trim_matches('.').to_string();
+                        if !vn_primed.is_empty() && vn_primed != vn && !vnames.contains(&vn_primed) {
+                            vnames.push(vn_primed);
+                        }
                         if vn == "this" && !vnames.iter().any(|x| x == "self") {
                             vnames.push("self".to_string());
                         } else if let Some(rest) = vn.strip_prefix("this.") {
@@ -4641,13 +4646,31 @@ impl<'a> Walker<'a> {
             }
             call_hints += quote_hints / 2;
             for raw_tok in combined.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '\'')) {
-                let tok = raw_tok.trim_matches(['.', '\'']);
+                let tok = raw_tok.trim_matches('.').trim_start_matches('\'');
                 if tok.is_empty() { continue; }
                 push_tok(&mut parts, tok);
                 if tok.contains('.') {
                     for seg in tok.split('.') {
                         push_tok(&mut parts, seg);
                     }
+                }
+            }
+            if combined.contains("::") {
+                let mut rest = combined.as_str();
+                while let Some((before, after)) = rest.split_once("::") {
+                    let lhs_cons = before
+                        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '\''))
+                        .rev()
+                        .map(|w| w.trim_matches('.').trim_start_matches('\''))
+                        .find(|w| !w.is_empty());
+                    let rhs_cons = after
+                        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '\''))
+                        .map(|w| w.trim_matches('.').trim_start_matches('\''))
+                        .find(|w| !w.is_empty());
+                    if let (Some(l), Some(r)) = (lhs_cons, rhs_cons) {
+                        push_tok(&mut parts, &format!("{l}.{r}"));
+                    }
+                    rest = after;
                 }
             }
             let mut a_targets: Vec<Vec<String>> = Vec::new();
