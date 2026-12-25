@@ -367,4 +367,318 @@ impl At {
         before.push(self.expr(Node::While(Box::new(self.merge(tests)), Box::new(turn))));
         Expr::list(before, true, self.line, self.end)
     }
+
+    /// `IF parts then ELSE other`
+    pub(crate) fn chosen(self, mut parts: Vec<Part>, then: Expr, other: Option<Expr>) -> Expr {
+        let mut items = copies(&mut parts);
+        let line = self.line;
+        let test = Expr::list(values(parts), false, line, line);
+        let arms = std::iter::once((Some(test), then)).chain(other.map(|other| (None, other))).collect();
+        items.push(self.expr(Node::Branch(arms)));
+        Expr::list(items, true, self.line, self.end)
+    }
+
+    /// `EVALUATE of WHEN a WHEN b ... WHEN OTHER ...`, and `SEARCH`, whose
+    /// phrase is the arm for what is not found.
+    pub(crate) fn selected(self, mut of: Vec<Part>, whens: Vec<(At, Vec<Part>, Vec<Expr>)>, missing: Vec<Expr>) -> Expr {
+        let mut items = copies(&mut of);
+        let line = self.line;
+        items.push(Expr::list(values(of), false, line, line));
+        let mut arms: Vec<(Option<Expr>, Expr)> = Vec::new();
+        let mut tests: Vec<Expr> = Vec::new();
+        let last = whens.len();
+        for (at, (when, mut parts, body)) in whens.into_iter().enumerate() {
+            items.append(&mut copies(&mut parts));
+            let other = parts.iter().any(|part| matches!(part, Part::Word(word) if word == "OTHER"));
+            tests.append(&mut values(parts));
+            // Conditions that follow each other share the statements.
+            if at + 1 < last && body.is_empty() {
+                continue;
+            }
+            let test = Expr::list(std::mem::take(&mut tests), false, when.line, when.line);
+            if other {
+                items.push(test);
+                arms.push((None, when.body(body)));
+            } else {
+                arms.push((Some(test), when.body(body)));
+            }
+        }
+        arms.extend(missing.into_iter().map(|phrase| (None, phrase)));
+        if !arms.is_empty() {
+            items.push(self.expr(Node::Branch(arms)));
+        }
+        Expr::list(items, true, self.line, self.end)
+    }
+
+    /// `COPY a`: `text` is the name as it is written, as files have one.
+    pub(crate) fn copied(self, text: &[u8]) -> Expr {
+        let path = String::from_utf8_lossy(text).trim_matches(['"', '\'']).trim().to_string();
+        if path.is_empty() {
+            return self.nothing();
+        }
+        self.expr(Node::Import(vec![Module { path, open: true, ..Module::default() }]))
+    }
+
+    /// `EXEC parts END-EXEC`; the first part is the language.
+    pub(crate) fn executed(self, mut parts: Vec<Part>) -> Expr {
+        let mut items = copies(&mut parts);
+        let sql = matches!(parts.first(), Some(Part::Word(word)) if word.starts_with("SQL"));
+        parts.drain(..parts.len().min(1));
+        items.push(if sql { self.queried(parts) } else { self.commanded(parts) });
+        Expr::list(items, true, self.line, self.end)
+    }
+
+    /// `EXEC SQL SELECT A INTO :b FROM C WHERE D = :e END-EXEC`
+    fn queried(self, parts: Vec<Part>) -> Expr {
+        let said = |at: usize| match parts.get(at) {
+            Some(Part::Word(word)) => word.as_str(),
+            _ => "",
+        };
+        let first = said(0).to_string();
+        match first.as_str() {
+            "INCLUDE" => return self.copied(said(1).as_bytes()),
+            "WHENEVER" => {
+                let at = (1..parts.len()).rev().find(|at| matches!(said(*at), "TO" | "GOTO" | "PERFORM"));
+                let name = at.map(|at| said(at + 1)).filter(|name| !name.is_empty());
+                let called = name.map(|name| self.call(self.expr(Node::Name(name.to_lowercase())), Vec::new()));
+                return called.unwrap_or_else(|| self.nothing());
+            }
+            _ => {}
+        }
+        let callee = (first == "CALL").then(|| said(1).to_lowercase()).filter(|name| !name.is_empty());
+        let sets = matches!(first.as_str(), "SET" | "GET");
+        let (mut into, mut from) = (Vec::new(), Vec::new());
+        let mut writes = sets;
+        for part in joined(parts) {
+            match part {
+                Part::Word(word) => writes = word == "INTO" || (writes && word == "DIAGNOSTICS"),
+                Part::Mark(mark) if mark == "=" => writes = false,
+                part if writes => into.append(&mut values(vec![part])),
+                part => from.append(&mut values(vec![part])),
+            }
+        }
+        match callee {
+            Some(name) => self.call(self.expr(Node::Name(name)), from),
+            None => self.assign(into, from, false),
+        }
+    }
+
+    /// `EXEC CICS READ FILE(a) INTO(b) RESP(c) END-EXEC`: each value has a name.
+    fn commanded(self, parts: Vec<Part>) -> Expr {
+        let command = match parts.first() {
+            Some(Part::Word(word)) => word.clone(),
+            _ => String::new(),
+        };
+        let mut options: Vec<(String, Vec<Expr>)> = Vec::new();
+        for part in parts {
+            match (part, options.last_mut()) {
+                (Part::Word(word), _) => options.push((word, Vec::new())),
+                (part, Some((_, held))) => held.append(&mut values(vec![part])),
+                _ => {}
+            }
+        }
+        let mut take = |is: &dyn Fn(&str) -> bool| -> Vec<Expr> {
+            options.iter_mut().filter(|(name, _)| is(name)).flat_map(|(_, held)| std::mem::take(held)).collect()
+        };
+        let states = take(&|name| matches!(name, "RESP" | "RESP2" | "NOHANDLE"));
+        let done = match command.as_str() {
+            "LINK" | "XCTL" => {
+                let program = take(&|name| name == "PROGRAM");
+                let args = take(&|name| matches!(name, "COMMAREA" | "CHANNEL" | "INPUTMSG"));
+                match program.into_iter().next() {
+                    Some(program) => self.call(program, args),
+                    None => self.nothing(),
+                }
+            }
+            "HANDLE" => Expr::list(self.calls(take(&|_| true)).collect(), true, self.line, self.end),
+            "RETURN" => {
+                let given = take(&|_| true);
+                self.leave((!given.is_empty()).then(|| self.merge(given)))
+            }
+            "ASSIGN" | "INQUIRE" | "ADDRESS" | "ASKTIME" => self.assign(take(&|_| true), Vec::new(), false),
+            "FORMATTIME" => {
+                let from = take(&|name| name == "ABSTIME");
+                self.assign(take(&|_| true), from, false)
+            }
+            _ => {
+                let into = take(&|name| matches!(name, "INTO" | "SET"));
+                self.assign(into, take(&|_| true), false)
+            }
+        };
+        if states.is_empty() {
+            return done;
+        }
+        self.body(vec![done, self.assign(states, Vec::new(), false)])
+    }
+}
+
+/// `:A.B` in SQL is `B OF A`.
+fn joined(parts: Vec<Part>) -> Vec<Part> {
+    let mut found: Vec<Part> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let dot = matches!(found.last(), Some(Part::Mark(mark)) if mark == ".");
+        match part {
+            Part::Value(Expr { node: Node::Name(name), line, end, .. }) if dot && found.len() > 1 => {
+                found.pop();
+                match found.pop() {
+                    Some(Part::Value(owner)) => found.push(Part::Value(Expr::new(Node::Member(Box::new(owner), name, line), line, end))),
+                    other => found.extend(other),
+                }
+            }
+            part => found.push(part),
+        }
+    }
+    found
+}
+
+/// Takes what each `COPY` between the parts brings out of them.
+fn copies(parts: &mut Vec<Part>) -> Vec<Expr> {
+    if !parts.iter().any(|part| matches!(part, Part::Copy(_))) {
+        return Vec::new();
+    }
+    let (found, rest): (Vec<Part>, Vec<Part>) = std::mem::take(parts).into_iter().partition(|part| matches!(part, Part::Copy(_)));
+    *parts = rest;
+    values(found)
+}
+
+/// The program a name or a text means.
+fn said(of: &Expr) -> Option<String> {
+    match &of.node {
+        Node::Text(text) => Some(text.clone()),
+        _ => of.path(),
+    }
+}
+
+fn declared(names: Vec<Expr>) -> Vec<Expr> {
+    names.iter().filter_map(|name| Some(Expr::declared(name.path()?.as_bytes(), name.line))).collect()
+}
+
+/// A program, a section or a paragraph that is read.
+struct Unit {
+    kind: Kind,
+    name: String,
+    line: u32,
+    params: Vec<Expr>,
+    result: Option<Expr>,
+    body: Vec<Expr>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Program,
+    Section,
+    Paragraph,
+}
+
+/// Puts the statements into the paragraph, the section and the program that the
+/// headers before them opened.
+#[derive(Default)]
+pub(crate) struct Items {
+    done: Vec<Expr>,
+    open: Vec<Unit>,
+    /// The last line that belongs to what is open.
+    last: u32,
+    /// The text each data item starts with.
+    pub fixed: HashMap<String, String>,
+}
+
+impl Items {
+    fn unit(&mut self, kind: Kind, name: String, at: At) {
+        self.last = at.end;
+        self.open.push(Unit { kind, name, line: at.line, params: Vec::new(), result: None, body: Vec::new() });
+    }
+
+    /// Closes what is open down to a unit of `kind`, and those too.
+    fn close(&mut self, kind: Kind) {
+        while let Some(unit) = self.open.pop_if(|unit| unit.kind >= kind) {
+            let Unit { name, line, params, result, mut body, kind } = unit;
+            body.extend(result.map(|result| At { line: result.line, end: result.end }.leave(Some(result))));
+            // A paragraph results in nothing, a program may.
+            let routine = Routine { name: Some(name), params, body, silent: kind != Kind::Program };
+            self.add(Expr::new(Node::Routine(Box::new(routine)), line, self.last));
+            if kind == Kind::Program {
+                break;
+            }
+        }
+    }
+
+    fn add(&mut self, item: Expr) {
+        self.open.last_mut().map_or(&mut self.done, |unit| &mut unit.body).push(item);
+    }
+
+    pub(crate) fn push(&mut self, item: Expr) {
+        self.last = self.last.max(item.end);
+        if !matches!(item.node, Node::Constant) {
+            self.add(item);
+        }
+    }
+
+    /// `a SECTION 50.`
+    pub(crate) fn section(&mut self, name: String, parts: Vec<Part>, at: At) {
+        self.close(Kind::Section);
+        self.other(parts, at);
+        self.unit(Kind::Section, name, at);
+    }
+
+    pub(crate) fn paragraph(&mut self, name: String, at: At) {
+        self.close(Kind::Paragraph);
+        self.unit(Kind::Paragraph, name, at);
+    }
+
+    /// `PROGRAM-ID. a.`
+    pub(crate) fn program(&mut self, parts: Vec<Part>, at: At) {
+        self.close(Kind::Section);
+        if let Some(name) = values(parts).iter().find_map(said) {
+            self.unit(Kind::Program, name, at);
+        }
+    }
+
+    /// `END PROGRAM a.`, `END DECLARATIVES.`
+    pub(crate) fn end(&mut self, parts: Vec<Part>, at: At) {
+        self.close(Kind::Section);
+        self.last = at.end;
+        let name = values(parts).iter().find_map(said);
+        while name.as_ref().is_some_and(|name| self.open.iter().any(|unit| unit.name == *name)) {
+            self.close(Kind::Program);
+        }
+    }
+
+    /// `PROCEDURE DIVISION USING a RETURNING b.`
+    pub(crate) fn division(&mut self, name: &str, mut parts: Vec<Part>, at: At) {
+        self.close(Kind::Section);
+        copies(&mut parts).into_iter().for_each(|copy| self.push(copy));
+        self.last = self.last.max(at.end);
+        let Some(program) = self.open.last_mut().filter(|_| name == "PROCEDURE") else { return };
+        let mut of = Clauses::new(parts, &["USING", "CHAINING", "RETURNING", "GIVING"]);
+        program.params = declared(of.take(&["USING", "CHAINING"]));
+        program.result = of.take(&["RETURNING", "GIVING"]).into_iter().next();
+    }
+
+    /// `05 a REDEFINES b PIC X VALUE 'c'.`
+    pub(crate) fn data(&mut self, mut parts: Vec<Part>, at: At) {
+        copies(&mut parts).into_iter().for_each(|copy| self.push(copy));
+        self.last = self.last.max(at.end);
+        let mut of = Clauses::new(parts, &["REDEFINES", "RENAMES", "VALUE", "PIC", "PICTURE", "OCCURS", "USAGE", "INDEXED", "DEPENDING"]);
+        let (named, other, value) = (of.take(&[""]), of.take(&["REDEFINES", "RENAMES"]), of.take(&["VALUE"]));
+        let Some(name) = named.first().and_then(Expr::path) else { return };
+        if let Some(Expr { node: Node::Text(text), .. }) = value.first() {
+            self.fixed.insert(name, text.clone());
+        }
+        if !other.is_empty() {
+            self.push(at.assign(named, other, false));
+        }
+    }
+
+    /// Any other sentence: only what it copies is of interest.
+    pub(crate) fn other(&mut self, mut parts: Vec<Part>, at: At) {
+        copies(&mut parts).into_iter().for_each(|copy| self.push(copy));
+        self.last = self.last.max(at.end);
+    }
+
+    pub(crate) fn finish(mut self, end: u32) -> (Expr, HashMap<String, String>) {
+        while !self.open.is_empty() {
+            self.close(Kind::Program);
+        }
+        (Expr::body(self.done, 1, end), self.fixed)
+    }
 }
