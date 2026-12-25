@@ -274,3 +274,280 @@ fn directive_end(src: &[u8], start: usize) -> usize {
 fn follows_type(word: &[u8]) -> bool {
     matches!(word, b"where" | b"in" | b"else" | b"as" | b"is" | b"async" | b"throws" | b"rethrows")
 }
+
+/// Brackets nested deeper than this are no type.
+const DEEPEST: usize = 256;
+
+/// The end of `<A, B<C>>`, if what starts at `start` is no comparison. Only what
+/// is declared has bounds: `<T: A>`.
+fn generics_end(src: &[u8], start: usize, declares: bool) -> Option<usize> {
+    let (mut open, mut end) = (vec![b'>'], start + 1);
+    while let Some(close) = open.last().copied() {
+        let bounds = declares || open.len() > 1;
+        match (at(src, end), at(src, end + 1)) {
+            (b'-', b'>') => end += 1,
+            (byte, _) if byte == close && end < src.len() => {
+                open.pop();
+            }
+            (b'<', _) if open.len() < DEEPEST => open.push(b'>'),
+            (b'(', _) => open.push(b')'),
+            (b'[', _) => open.push(b']'),
+            (b'/', b'*') => end = comment_end(src, end) - 1,
+            (b'/', b'/') => end = past(src, end, |byte| byte != b'\n') - 1,
+            (b'=', b'=') if bounds => end += 1,
+            (b':', _) if bounds => {}
+            (b'&', second) if second != b'&' => {}
+            (b'-', second) if second.is_ascii_digit() => {}
+            (b'.' | b',' | b'?' | b'!' | b'@' | b'~' | b'`', _) => {}
+            (byte, _) if end < src.len() && (is_blank(byte) || in_word(byte)) => {}
+            _ => return None,
+        }
+        end += 1;
+    }
+    if declares {
+        return Some(end);
+    }
+    let next = past(src, end, |byte| matches!(byte, b' ' | b'\t'));
+    let ends = match at(src, next) {
+        byte if in_word(byte) => next > end && follows_type(&src[next..word_end(src, next)]),
+        byte => !matches!(byte, b'"' | b'#' | b'\\'),
+    };
+    ends.then_some(end)
+}
+
+/// The token of code at `start`. `before` are the last tokens that are neither
+/// blank nor comments.
+fn token(src: &[u8], start: usize, before: [Option<Raw>; 2], operand: bool) -> Raw {
+    let cut = |sort: Sort, end: usize| Raw { sort, start, end: end.clamp(start + 1, src.len()) };
+    let text = |raw: Option<Raw>| raw.map_or(&b""[..], |raw| &src[raw.start..raw.end]);
+    let (first, second) = (src[start], at(src, start + 1));
+    let named = matches!(text(before[0]), b"func" | b"operator");
+    match (first, second) {
+        (0xef, 0xbb) if start == 0 => return cut(Sort::Blank, 3),
+        _ if is_blank(first) => return cut(Sort::Blank, past(src, start, is_blank)),
+        (b'/', b'/') => return cut(Sort::Comment, past(src, start, |byte| byte != b'\n')),
+        (b'/', b'*') => return cut(Sort::Comment, comment_end(src, start)),
+        (b'#', b'!') if start == 0 => return cut(Sort::Comment, past(src, start, |byte| byte != b'\n')),
+        (b'#', b'/') | (b'/', _) if !operand => {
+            if let Some(end) = regex_end(src, start) {
+                return cut(Sort::Text, end);
+            }
+        }
+        (b'`', _) => {
+            let end = past(src, start + 1, |byte| byte != b'`' && byte != b'\n');
+            return cut(if at(src, end) == b'`' { Sort::Word } else { Sort::Other }, end + 1);
+        }
+        (b'.', b'.') => {
+            let end = past(src, start, |byte| byte == b'.') + usize::from(src[start..].starts_with(b"..<"));
+            return cut(if named { Sort::Word } else { fixity(src, start, end) }, end);
+        }
+        // `a .== b`
+        (b'.', _) if operates(src, start + 1) > 0 && !matches!(second, b'?' | 0x80..) => {
+            let end = past(src, start + 1, |byte| matches!(byte, b'=' | b'!' | b'<' | b'>' | b'&' | b'|' | b'^'));
+            return cut(if named { Sort::Word } else { fixity(src, start, end) }, end);
+        }
+        (b'-', b'>') if operates(src, start + 2) == 0 => return cut(Sort::Mark, start + 2),
+        _ => {}
+    }
+    // `a.0.1` picks the first of the first.
+    let picks = before[0].is_some_and(|last| last.end == start && src[last.start] == b'.' && last.sort == Sort::Mark);
+    if first.is_ascii_digit() {
+        return match picks {
+            true => cut(Sort::Word, past(src, start, |byte| byte.is_ascii_digit())),
+            false => cut(Sort::Number, number_end(src, start)),
+        };
+    }
+    if first == b'#' {
+        let end = word_end(src, start + 1);
+        return match &src[start + 1..end] {
+            b"if" | b"elseif" | b"else" | b"endif" | b"sourceLocation" | b"warning" | b"error" => {
+                cut(Sort::Comment, directive_end(src, start))
+            }
+            b"" => cut(Sort::Other, start + 1),
+            _ => cut(Sort::Macro, end),
+        };
+    }
+    if in_word(first) && operates(src, start) == 0 {
+        return cut(Sort::Word, word_end(src, start));
+    }
+    if first == b'<' && !named {
+        let [last, earlier] = before;
+        let declares = matches!(
+            text(earlier),
+            b"func" | b"struct" | b"class" | b"enum" | b"actor" | b"extension" | b"typealias" | b"macro" | b"protocol"
+        ) || matches!(text(last), b"init" | b"subscript")
+            || matches!(text(last), b"?" | b"!") && text(earlier) == b"init";
+        // `@A<B> var c`
+        let marks = text(earlier) == b"@";
+        let touches = last.is_some_and(|last| last.end == start && last.sort == Sort::Word);
+        if let Some(end) = (declares || touches).then(|| generics_end(src, start, declares || marks)).flatten() {
+            return cut(Sort::Generics, end);
+        }
+    }
+    let mut end = start;
+    while let Some(length) = Some(operates(src, end)).filter(|length| *length > 0) {
+        // A comment ends an operator.
+        if end > start && src[end] == b'/' && matches!(at(src, end + 1), b'/' | b'*') {
+            break;
+        }
+        end += length;
+    }
+    if end == start {
+        return cut(if first.is_ascii_punctuation() && first != b'\'' { Sort::Mark } else { Sort::Other }, start + 1);
+    }
+    let op = &src[start..end];
+    if named {
+        // `func ==<T>(...)`
+        let generic = op.len() > 1 && text(before[0]) == b"func" && op.ends_with(b"<") && generics_end(src, end - 1, true).is_some();
+        return cut(Sort::Word, end - usize::from(generic));
+    }
+    if op == b"=" {
+        return cut(Sort::Mark, end);
+    }
+    // `a!`, `a?.b`, `a??`
+    if matches!(first, b'!' | b'?') && bound_left(src, start) && !matches!(op, b"!=" | b"!==") {
+        let fallback = op == b"??" && bound_right(src, end) && at(src, end) != b'.';
+        if !fallback {
+            return cut(Sort::Postfix, start + 1);
+        }
+    }
+    cut(fixity(src, start, end), end)
+}
+
+/// True when a value may end right before `start`.
+fn bound_left(src: &[u8], start: usize) -> bool {
+    start > 0 && !is_blank(src[start - 1]) && !matches!(src[start - 1], b'(' | b'[' | b'{' | b',' | b';' | b':') && !src[..start].ends_with(b"*/")
+}
+
+/// True when a value may start right at `end`.
+fn bound_right(src: &[u8], end: usize) -> bool {
+    let next = at(src, end);
+    end < src.len() && !is_blank(next) && !matches!(next, b')' | b']' | b'}' | b',' | b';' | b':') && !matches!(&src[end..src.len().min(end + 2)], b"//" | b"/*")
+}
+
+fn fixity(src: &[u8], start: usize, end: usize) -> Sort {
+    let left = bound_left(src, start);
+    match (left, bound_right(src, end) && !(left && at(src, end) == b'.')) {
+        (true, false) => Sort::Postfix,
+        (false, true) => Sort::Prefix,
+        _ => Sort::Infix,
+    }
+}
+
+/// The words after which a value begins.
+fn expects(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"return" | b"in" | b"case" | b"throw" | b"else" | b"where" | b"if" | b"while" | b"guard" | b"switch" | b"try" | b"await" | b"is" | b"as"
+    )
+}
+
+/// All tokens of `src`, one after the other and without gaps.
+pub fn scan(src: &[u8]) -> Vec<Raw> {
+    let (mut found, mut states, mut start) = (Vec::<Raw>::new(), vec![State::Code(0)], 0);
+    let mut before = [None, None];
+    // The last token ends a value.
+    let mut operand = false;
+    while start < src.len() {
+        let next = match states.last_mut() {
+            Some(State::Text(quote)) => {
+                let quote = *quote;
+                let (end, stop) = quote.piece(src, start);
+                match stop {
+                    _ if end > start => Raw { sort: Sort::Piece, start, end },
+                    Stop::Close => {
+                        states.pop();
+                        operand = true;
+                        Raw { sort: Sort::Unquote, start, end: end + quote.closes(src, end) }
+                    }
+                    Stop::Code => {
+                        states.push(State::Code(0));
+                        operand = false;
+                        Raw { sort: Sort::Code, start, end: end + 2 + quote.hashes }
+                    }
+                    Stop::Never => {
+                        states.pop();
+                        continue;
+                    }
+                }
+            }
+            state => {
+                let mut opened = None;
+                let mut next = match Quote::at(src, start) {
+                    Some((quote, length)) => match quote.piece(src, start + length) {
+                        (end, Stop::Close) => Raw { sort: Sort::Text, start, end: end + quote.closes(src, end) },
+                        (_, Stop::Code) => {
+                            opened = Some(quote);
+                            Raw { sort: Sort::Quote, start, end: start + length }
+                        }
+                        (end, Stop::Never) => Raw { sort: Sort::Broken, start, end: end.clamp(start + 1, src.len()) },
+                    },
+                    None => token(src, start, before, operand),
+                };
+                if let (Some(State::Code(depth)), Sort::Mark) = (state, next.sort) {
+                    match src[start] {
+                        b'(' => *depth += 1,
+                        b')' if *depth > 0 => *depth -= 1,
+                        b')' if states.len() > 1 => {
+                            states.pop();
+                            next.sort = Sort::CodeEnd;
+                        }
+                        _ => {}
+                    }
+                }
+                states.extend(opened.map(State::Text));
+                operand = match next.sort {
+                    Sort::Blank | Sort::Comment => operand,
+                    Sort::Word => !expects(&src[start..next.end]),
+                    Sort::Mark => matches!(src[start], b')' | b']' | b'}'),
+                    Sort::Infix | Sort::Prefix | Sort::Quote => false,
+                    _ => true,
+                };
+                next
+            }
+        };
+        start = next.end;
+        if !matches!(next.sort, Sort::Blank | Sort::Comment) {
+            before = [Some(next), before[0]];
+        }
+        found.push(next);
+    }
+    found
+}
+
+/// The index of the closer of each opener and the other way round. A bracket
+/// that has none is its own.
+pub fn pairs(src: &[u8], code: &[Raw]) -> Vec<usize> {
+    let mut mates: Vec<usize> = (0..code.len()).collect();
+    let mut open: Vec<(usize, u8)> = Vec::new();
+    for (index, token) in code.iter().enumerate() {
+        let kind = match token.sort {
+            Sort::Quote | Sort::Unquote => b'"',
+            Sort::Code | Sort::CodeEnd => b'\\',
+            Sort::Mark => src[token.start],
+            _ => continue,
+        };
+        let opener = match (token.sort, kind) {
+            (Sort::Quote | Sort::Code, _) | (Sort::Mark, b'(' | b'[' | b'{') => {
+                open.push((index, kind));
+                continue;
+            }
+            (Sort::Unquote | Sort::CodeEnd, _) => kind,
+            (_, b')') => b'(',
+            (_, b']') => b'[',
+            (_, b'}') => b'{',
+            _ => continue,
+        };
+        // A brace closes what was left open in it; another closer only its own.
+        let found = match open.last() {
+            Some((_, last)) if *last == opener => Some(open.len() - 1),
+            _ if matches!(opener, b'{' | b'\\' | b'"') => open.iter().rposition(|(_, kind)| *kind == opener),
+            _ => None,
+        };
+        if let Some(found) = found {
+            (mates[index], mates[open[found].0]) = (open[found].0, index);
+            open.truncate(found);
+        }
+    }
+    mates
+}
