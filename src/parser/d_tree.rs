@@ -1,7 +1,7 @@
-//! The tree both readers of D, Groovy, Swift and Perl build, each pair for its own
-//! language: `src/parser/d.rs` from tokens and `src/deep_facts/d.rs` from the CST.
-//! What it records is in `d_record.rs`, `groovy_record.rs`, `swift_record.rs` and
-//! `perl_record.rs`.
+//! The tree both readers of D, Groovy, Swift, Perl and Solidity build, each pair for
+//! its own language: `src/parser/d.rs` from tokens and `src/deep_facts/d.rs` from the
+//! CST. What it records is in `d_record.rs`, `groovy_record.rs`, `swift_record.rs`,
+//! `perl_record.rs` and `solidity_record.rs`.
 
 use super::fortran::MAX_DEPTH;
 
@@ -10,7 +10,7 @@ pub(crate) struct Expr {
     pub line: u32,
     /// The last line it stands on.
     pub end: u32,
-    /// It is declared public. Only Swift says so.
+    /// It is declared public. Only Swift and Solidity say so.
     pub shown: bool,
     pub(super) height: u32,
 }
