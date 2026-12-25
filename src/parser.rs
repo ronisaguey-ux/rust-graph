@@ -3683,6 +3683,31 @@ impl<'a> Parser<'a> {
         at
     }
 
+    /// `try (Reader in = open(path); lock) {`: a declared resource is the
+    /// assignment it reads like, and a bare one states its name.
+    fn java_resources(&mut self, header: &[Token]) {
+        let mut depth = 0i32;
+        let ends = header.split(|token| {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" => depth -= 1,
+                    _ => {}
+                }
+            }
+            depth == 0 && self.is_op(token, b";")
+        });
+        let resources: Vec<&[Token]> = ends.filter(|resource| !resource.is_empty()).collect();
+        for resource in resources {
+            match resource.iter().position(|token| self.is_op(token, b"=")) {
+                Some(equal) if equal > 0 => {
+                    self.assignment(&resource[equal - 1..equal], &resource[equal + 1..], resource[0].line, false);
+                }
+                _ => self.expression_event("x", resource),
+            }
+        }
+    }
+
     fn open_control(&mut self, mut stmt: &[Token], col: u32) {
         let mut peeled = false;
         while matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX" | "CS")
@@ -3763,11 +3788,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The colon of `(Item item : items)`, with or without its parentheses.
+    /// The one of `(int i = a ? b : c; …)` stands behind an assignment.
+    fn java_each_colon(&self, header: &[Token]) -> Option<usize> {
+        let at = header.iter().position(|token| self.is_op(token, b":") || self.is_op(token, b"=") || self.is_op(token, b";"))?;
+        (at > 0 && header[at - 1].kind == Kind::Ident && self.is_op(&header[at], b":")).then_some(at)
+    }
+
     fn binding_index(&self, stmt: &[Token]) -> Option<usize> {
         // Zig loops bind via `|capture|`, never via `in`/`of`/`as`; identifiers
         // like `in.len` or `@as(...)` inside `for (...)` are expressions.
         if self.lang.tag == "ZIG" {
             return None;
+        }
+        // `for (Item item : items)`: a Java loop binds across its colon, and
+        // `in`, `of` and `as` are names (`: List.of(a, b)`).
+        if self.lang.tag == "JAVA" {
+            return (self.word_at(stmt, 0).as_deref() == Some("for")).then(|| self.java_each_colon(&stmt[1..])).flatten().map(|at| at + 1);
         }
         // `if x in y` and `while x in y` test membership; only a loop, a
         // context manager or a handler binds a name across `in`/`of`/`as`.
@@ -3871,6 +3908,12 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "JAVA" && self.word_at(stmt, 0).as_deref() == Some("catch") {
             return;
         }
+        if self.lang.tag == "JAVA" && self.word_at(stmt, 0).as_deref() == Some("try") {
+            if let Some(end) = self.matching_close(stmt, 1) {
+                self.java_resources(&stmt[2..end]);
+            }
+            return;
+        }
         // Python's `match subject:` is a switch and `case pattern:` is a label:
         // neither writes a value the CST records, and the guard read both
         // events as lost the moment the CST (rightly) wrote nothing.
@@ -3957,6 +4000,12 @@ impl<'a> Parser<'a> {
         } else {
             (&stmt[head + 1..at], &stmt[at + 1..])
         };
+        if self.lang.tag == "JAVA" {
+            // The type in front of the name binds nothing.
+            let end = value.len() - usize::from(value.last().is_some_and(|token| self.is_op(token, b")")));
+            self.assignment(&stmt[at - 1..at], &value[..end], stmt[0].line, false);
+            return;
+        }
         let items: Vec<Token>;
         if is_with && self.lang.tag == "PY" {
             items = self.with_targets(stmt, at);
@@ -4795,8 +4844,14 @@ impl<'a> Parser<'a> {
             at = 1;
         }
         let rest = &header[at..];
+        if self.lang.tag == "JAVA" {
+            if let Some(colon) = self.java_each_colon(rest) {
+                self.assignment(&rest[colon - 1..colon], &rest[colon + 1..], line, false);
+                return;
+            }
+        }
         let semi = rest.iter().position(|token| self.is_op(token, b";")).unwrap_or(rest.len());
-        let bound = (semi == rest.len())
+        let bound = (semi == rest.len() && self.lang.tag != "JAVA")
             .then(|| rest.iter().position(|token| token.kind == Kind::Ident && matches!(self.raw(token), b"in" | b"of")))
             .flatten();
         match bound {

@@ -13,7 +13,7 @@ impl<'a> Walker<'a> {
             "block" | "class_body" | "enum_body" | "enum_body_declarations" | "interface_body" | "constructor_body" | "module_body" => {
                 self.java_statements(id)
             }
-            "if_statement" | "for_statement" | "enhanced_for_statement" | "while_statement" | "do_statement"
+            "if_statement" | "for_statement" | "while_statement" | "do_statement"
             | "switch_expression" | "switch_statement" => self.java_header(id),
             "switch_block_statement_group" | "switch_rule" => self.java_case(id),
             // `@RestController public class Controller {`: with an annotation in
@@ -287,14 +287,6 @@ impl<'a> Walker<'a> {
             "try_statement" => {
                 self.java_statements(id);
             }
-            // `try (JsonParser p = R.createParser(in)) { … }`: the resource is a
-            // declaration the one-pass reader files as one statement over the
-            // header — the type, the name, then the initialiser's value, in
-            // source order — and no arm read it. The initialiser's call and
-            // every call inside it left the record, so each try-with-resources
-            // whose resource builds something was a call the CST did not have
-            // (`new ByteArrayInputStream(…)`, `new BufferedOutputStream(…)`:
-            // 4 rows of the java corpus).
             "resource_specification" => self.java_resource_specification(id),
             _ => {}
         }
@@ -748,33 +740,30 @@ impl<'a> Walker<'a> {
         self.lexer_event(b'a', line, &targets, &value, false);
     }
 
-    /// `try (A a = f(); B b = g())`: one part per declaration piece in source
-    /// order — the type, the name, the initialiser's value — exactly as the
-    /// one-pass reader merges the header, and one `x` event on the header's
-    /// line. A bare `try (a)` states the name alone.
+    /// `try (A a = f(); lock)`: a declared resource is the assignment it reads
+    /// like, and a bare one states its value.
     pub(crate) fn java_resource_specification(&mut self, id: u32) {
-        let mut parts = Vec::new();
         for resource in self.children(id) {
             if self.is_layout(resource) {
                 continue;
             }
-            for piece in self.children(resource) {
-                if self.is_layout(piece) {
-                    continue;
+            let children = self.children(resource);
+            let line = self.line(resource);
+            let equal = children.iter().position(|&child| self.kind(child) == "=");
+            let name = equal.and_then(|equal| children[..equal].last()).and_then(|&name| self.leaf_name(name));
+            match (equal, name) {
+                (Some(equal), Some(name)) => {
+                    let value = self.decl_values(&children[equal + 1..]);
+                    self.lexer_event(b'a', line, &[name], &value, false);
                 }
-                let value = self.decl_value(piece);
-                if !value.is_empty() {
-                    parts.push(value);
+                _ => {
+                    let value = self.decl_values(&children);
+                    if !value.is_empty() {
+                        self.lexer_event(b'x', line, &[], &value, false);
+                    }
                 }
             }
         }
-        let value = match parts.len() {
-            0 => return,
-            1 => parts.pop().unwrap_or_default(),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        };
-        let line = self.line(id);
-        self.lexer_event(b'x', line, &[], &value, false);
     }
 
     pub(crate) fn java_return(&mut self, id: u32) {
@@ -806,16 +795,6 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn java_header(&mut self, id: u32) {
-        if self.kind(id) == "enhanced_for_statement" {
-            let children = self.children(id);
-            if let Some(colon) = children.iter().position(|&c| self.kind(c) == ":") {
-                if let Some(name) = children[..colon].iter().rev().find_map(|&c| self.leaf_name(c)) {
-                    let rhs = children[colon + 1..].iter().copied().find(|&c| !self.is_layout(c));
-                    let val = rhs.map(|c| self.form(c)).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".to_string());
-                    self.lexer_event(b'a', self.line(id), &[name], &val, false);
-                }
-            }
-        }
         let mut parts = Vec::new();
         for child in self.children(id) {
             if self.is_layout(child) {
@@ -918,10 +897,7 @@ impl<'a> Walker<'a> {
                         let rhs = non_layout[non_layout.len() - 1];
                         let target_node = non_layout[non_layout.len() - 2];
                         if let Some(name) = self.leaf_name(target_node) {
-                            let val = {
-                                let f = self.form(rhs);
-                                if !f.is_empty() { f } else { "0".to_string() }
-                            };
+                            let val = self.decl_values(&[rhs]);
                             self.lexer_event(b'a', fline, &[name], &val, false);
                         }
                     }
