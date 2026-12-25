@@ -933,10 +933,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
     }
-    if lang == Lang::Java {
-        walker.augment_java_r40();
-        if lang == Lang::Java { walker.augment_java_r46(); }
-    }
     if lang == Lang::Solidity {
         walker.augment_solidity();
             walker.augment_solidity_r52();
@@ -1049,7 +1045,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_objc_r42();
     }
     if lang == Lang::Java {
-        walker.augment_java();
         // Every Java reader above can emit an import; the last one has run, so
         // this is the only place the prefixes can be dropped once and for all.
         walker.prune_java_import_prefixes();
