@@ -23,7 +23,10 @@ pub mod julia_operators;
 pub mod julia_scan;
 pub mod julia_tokens;
 pub mod lua;
+#[path = "perl_rules.rs"]
 pub mod perl;
+pub mod perl_scan;
+pub mod perl_tokens;
 pub mod r;
 pub mod r_tokens;
 pub mod yaml;

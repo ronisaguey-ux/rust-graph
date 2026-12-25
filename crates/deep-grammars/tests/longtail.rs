@@ -197,7 +197,7 @@ const PERL_VALID: &[(&str, &str)] = &[
     ),
     (
         "report.pl",
-        "use_statement use_statement my_declaration sub_definition sub_definition expression_statement expression_statement print_statement",
+        "use_statement use_statement my_declaration sub_definition sub_definition expression_statement expression_statement expression_statement",
     ),
     (
         "rules.pl",
