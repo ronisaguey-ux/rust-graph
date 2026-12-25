@@ -53,78 +53,31 @@ impl<'a> Walker<'a> {
         if !value.is_empty() {
             self.lexer_event(b'x', line, &[], &value, false);
         }
-        // `@NullUnmarked enum QuantilesAlgorithm { SORTING { … } }`: with an
-        // annotation in front of it the one-pass reader does not see the type
-        // declaration at all — `class_head` skips Rust attributes and Scala
-        // annotations but not a Java one — so it opens a plain block and reads
-        // the constant list as statements. Each run of body-less constants
-        // became one `x` (a tuple when a comma splits it) and each constant with
-        // a body became an `x` of its own name. Nothing read them here, so every
-        // annotated enum in the corpus lost its constants (java: 11 rows in
-        // guava's QuantilesAlgorithm/CollectorTester, jackson's
-        // EnumNaming{Ser,Des}erializationTest).
         if self.language.name == "java" && self.kind(id) == "enum_declaration" {
             self.java_enum_constants(id);
         }
     }
 
-    /// The enum constants of an enum whose declaration the one-pass reader did
-    /// not recognise: one `x` per run of body-less constants (the line of the
-    /// first), and one `x` per constant that carries a class body. An
-    /// unannotated enum is left alone: the plain reader opens a class frame for
-    /// it, and a member of a class body binds nothing.
+    /// `RED(hue(0)), BLUE(new Hue(240));`: a constant is made with the values it
+    /// lists, and the calls among them are calls of the file.
     pub(crate) fn java_enum_constants(&mut self, id: u32) {
-        let annotated = self.child_of_kind(id, "modifiers").is_some_and(|modifiers| {
-            self.children(modifiers)
-                .into_iter()
-                .any(|mark| matches!(self.kind(mark), "annotation" | "marker_annotation"))
-        });
-        if !annotated {
-            return;
-        }
         let Some(body) = self.child_of_kind(id, "enum_body") else {
             return;
         };
-        let mut run: Vec<u32> = Vec::new();
-        for child in self.children(body) {
-            match self.kind(child) {
-                "enum_constant" => {
-                    if self.child_of_kind(child, "class_body").is_some() {
-                        self.java_enum_constant_run(&mut run);
-                        // `SORTING { … }` names the constant and nothing else: the
-                        // one-pass reader closed the statement at the brace, and
-                        // the body's members are statements of its own.
-                        let head: Vec<u32> = self
-                            .children(child)
-                            .into_iter()
-                            .take_while(|&node| self.kind(node) != "class_body")
-                            .collect();
-                        let value = self.decl_values(&head);
-                        let line = self.line(child);
-                        if !value.is_empty() && value != "0" {
-                            self.lexer_event(b'x', line, &[], &value, false);
-                        }
-                    } else {
-                        run.push(child);
-                    }
-                }
-                // `;` starts the body proper, and its members are read as
-                // statements of their own.
-                "enum_body_declarations" => self.java_enum_constant_run(&mut run),
-                _ => {}
+        for constant in self.children(body) {
+            if self.kind(constant) != "enum_constant" {
+                continue;
+            }
+            let Some(list) = self.child_of_kind(constant, "arguments") else {
+                continue;
+            };
+            let values: Vec<u32> = self.children(list).into_iter().filter(|&child| !self.is_layout(child)).collect();
+            let value = self.decl_values(&values);
+            if value.contains("[\"c\",") {
+                let line = self.line(constant);
+                self.lexer_event(b'x', line, &[], &value, false);
             }
         }
-        self.java_enum_constant_run(&mut run);
-    }
-
-    fn java_enum_constant_run(&mut self, run: &mut Vec<u32>) {
-        if run.is_empty() {
-            return;
-        }
-        let constants = std::mem::take(run);
-        let value = self.decl_values(&constants);
-        let line = self.line(constants[0]);
-        self.lexer_event(b'x', line, &[], &value, false);
     }
 
     pub(crate) fn java_dotted_declaration(&mut self, id: u32) {
@@ -230,9 +183,17 @@ impl<'a> Walker<'a> {
             // an `x` whose value is the names and calls in it.
             "requires_module_directive" | "exports_module_directive" | "opens_module_directive"
             | "uses_module_directive" | "provides_module_directive" => self.java_dotted_declaration(id),
-            "throw_statement" | "assert_statement" | "break_statement" | "continue_statement" | "yield_statement"
-            | "labeled_statement" | "synchronized_statement" => {
+            "throw_statement" | "assert_statement" | "break_statement" | "continue_statement" | "yield_statement" => {
                 let value = self.decl_value(id);
+                let line = self.line(id);
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
+            // `outer: for (…) …`: the label names the statement behind it.
+            "labeled_statement" => self.java_statements(id),
+            // `synchronized (lock) { … }` reads the lock; its block is walked.
+            "synchronized_statement" => {
+                let lock: Vec<u32> = self.children(id).into_iter().filter(|&child| self.kind(child) == "parenthesized_expression").collect();
+                let value = self.decl_values(&lock);
                 let line = self.line(id);
                 self.lexer_event(b'x', line, &[], &value, false);
             }
@@ -659,7 +620,7 @@ impl<'a> Walker<'a> {
         let children = self.children(id);
         let split = children.iter().position(|&child| {
             self.node(child).first_child == NONE
-                && matches!(self.text_string(child).as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=")
+                && matches!(self.text_string(child).as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">" | ">=")
         });
         let Some(at) = split else {
             let value = self.decl_value(id);
@@ -668,6 +629,8 @@ impl<'a> Walker<'a> {
             return if !value.is_empty() && value != "0" { vec![value] } else { Vec::new() };
         };
         let operator = self.text_string(children[at]);
+        // `x >>= 1`: the grammar reads the operator as `>` and `>=`.
+        let end = at + children[at..].iter().take_while(|&&child| matches!(self.kind(child), ">joined" | ">" | ">=")).count().max(1);
         let targets: Vec<String> = children[..at]
             .iter()
             .filter(|&&child| !self.is_layout(child))
@@ -678,18 +641,18 @@ impl<'a> Walker<'a> {
         // records the binding there. Read only out of declarations, every
         // reassignment in the corpus was a binding the CST did not have (java:
         // 358 files, `var path = UnixPath`).
-        if let Some(class) = children[at + 1..].first().and_then(|&value| self.constructed_class(value)) {
+        if let Some(class) = children[end..].first().and_then(|&value| self.constructed_class(value)) {
             if let Some(target) = targets.first() {
                 self.facts.vars.push((target.clone(), class));
             }
         }
-        let split = match &children[at + 1..] {
-            [node, ..] if children.len() == at + 2 => self.java_anonymous_split(*node),
+        let split = match &children[end..] {
+            [node, ..] if children.len() == end + 1 => self.java_anonymous_split(*node),
             _ => None,
         };
         let value = match &split {
             Some((creation, _)) => creation.clone(),
-            None => self.decl_values(&children[at + 1..]),
+            None => self.decl_values(&children[end..]),
         };
         let line = self.line(id);
         self.lexer_event(b'a', line, &targets, &value, operator != "=");
