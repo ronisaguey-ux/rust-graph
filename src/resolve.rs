@@ -343,6 +343,10 @@ pub struct Resolver<'a, S: ImportSource> {
     /// over the sealed index, and a JS file of 50 imports asks the same module
     /// path from every call site: without this the resolution ran once per call.
     module_cache: RefCell<HashMap<u32, HashMap<String, Option<u32>>>>,
+    /// Per file, every member name -> its single row (None when two rows share
+    /// the name). unique_member is asked once per call site, and on a minified
+    /// file a scan of the file for each call is quadratic.
+    unique_members: Option<(u32, HashMap<u64, Option<Row>>)>,
     /// Per (importing file, name, depth, glob) lookup inside a file's import graph.
     in_file_cache: HashMap<(u32, String, usize, Option<u32>), Option<(Row, bool)>>,
     /// Per (importing file, import, rest path, depth) follow through an import.
@@ -454,6 +458,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             prefer_setter: false,
             tables: HashMap::new(),
             module_cache: RefCell::new(HashMap::new()),
+            unique_members: None,
             in_file_cache: HashMap::new(),
             through_cache: HashMap::new(),
         }
@@ -1097,14 +1102,32 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     /// typed: a jQuery-style `obj.delay()` still names the only `delay` the
     /// file declares, and `{ m() {} }` is the only `m`. Two declarations of
     /// the name leave it undecided.
-    fn unique_member(&self, file: u32, name: &str) -> Option<Row> {
-        let wanted = hash(name);
-        let mut hits = self.index.rows_in(file).iter().filter(|row| {
-            row.kind != KIND_CLASS
-                && (row.name == wanted || self.index.id(row).rsplit('.').next() == Some(name))
-        });
-        let first = *hits.next()?;
-        hits.next().is_none().then_some(first)    }
+    fn unique_member(&mut self, file: u32, name: &str) -> Option<Row> {
+        if self.unique_members.as_ref().is_none_or(|(f, _)| *f != file) {
+            let mut map: HashMap<u64, Option<Row>> = HashMap::new();
+            for &row in self.index.rows_in(file) {
+                if row.kind == KIND_CLASS {
+                    continue;
+                }
+                let mut keys = [row.name, 0];
+                let mut count = 1;
+                if let Some(tail) = self.index.key_tail_hash(&row) {
+                    if tail != row.name {
+                        keys[1] = tail;
+                        count = 2;
+                    }
+                }
+                for &key in &keys[..count] {
+                    let entry = map.entry(key).or_insert(Some(row));
+                    if entry.is_some_and(|seen| seen.key_at != row.key_at || seen.file != row.file) {
+                        *entry = None;
+                    }
+                }
+            }
+            self.unique_members = Some((file, map));
+        }
+        *self.unique_members.as_ref()?.1.get(&hash(name))?
+    }
 
     /// The one top-level declaration of a file, when there is exactly one:
     /// what a default export names when the record keeps no `default` row.

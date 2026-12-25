@@ -112,6 +112,14 @@ impl Index {
         format!("{}:{}", self.paths[row.file as usize], &self.keys[start..start + row.key_len as usize])
     }
 
+    /// Hash of the last dotted segment of a row's key, when the key has a dot:
+    /// what `id(row).rsplit('.').next()` names, without allocating the id.
+    pub fn key_tail_hash(&self, row: &Row) -> Option<u64> {
+        let start = row.key_at as usize;
+        let key = &self.keys[start..start + row.key_len as usize];
+        key.rsplit_once('.').map(|(_, tail)| hash(tail))
+    }
+
     pub fn rows_in(&self, file: u32) -> &[Row] {
         let start = self.file_start[file as usize] as usize;
         let end = self.file_start[file as usize + 1] as usize;
