@@ -9912,68 +9912,15 @@ fn dotted_piece(text: &str) -> bool {
                     _ => format!("[\"m\",[{}]]", parts.join(",")),
                 }
             }
-            // `["a": "1", "b": "Foo"]`: Swift's grammar leaves a pair's key and
-            // value as siblings with the `:` between them, so each pair is
-            // read as one merged item, as the one-pass reader does. Groups are
-            // split on the `,` and a group of two is a `key: value` pair.
-            "collection_literal" if self.language.name == "swift" && self.swift_has_pair_colon(id) => {
-                let mut groups: Vec<Vec<u32>> = Vec::new();
-                let mut current: Vec<u32> = Vec::new();
-                for child in self.swift_collection_children(id) {
-                    match self.kind(child) {
-                        "," => {
-                            if !current.is_empty() {
-                                groups.push(std::mem::take(&mut current));
-                            }
-                        }
-                        ":" => {}
-                        _ if self.is_layout(child) => {}
-                        _ => current.push(child),
-                    }
-                }
-                if !current.is_empty() {
-                    groups.push(current);
-                }
-                if groups.is_empty() {
-                    "0".to_string()
-                } else {
-                    let mut forms: Vec<String> = Vec::new();
-                    for group in &groups {
-                        if group.len() == 1 {
-                            forms.push(self.form(group[0]));
-                            continue;
-                        }
-                        // A pair's cast value is spliced into the pair, as the
-                        // one-pass reader writes `"b": "Foo" as NSString`.
-                        let mut parts: Vec<String> = Vec::new();
-                        for &item in group {
-                            if self.kind(item) == "cast" {
-                                let inner: Vec<u32> = self
-                                    .children(item)
-                                    .into_iter()
-                                    .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "as" | "is" | "?" | "!"))
-                                    .collect();
-                                parts.extend(inner.into_iter().map(|child| self.form(child)));
-                            } else {
-                                parts.push(self.form(item));
-                            }
-                        }
-                        forms.push(format!("[\"m\",[{}]]", parts.join(",")));
-                    }
-                    format!("[\"t\",[{}]]", forms.join(","))
-                }
-            }
             "collection_literal" | "tuple" | "list" | "set" | "pattern_list" | "array" | "tuple_pattern" | "list_pattern" | "array_pattern"
             | "collection_expression" => {
-                // Swift wraps a literal's elements in one `collection_body`
-                // node, so `[1, 2, 3]` had one child and formed as `[0]`. The
-                // elements are that node's children, one per element. C#'s
-                // `[a, ..rest]` wraps them in `collection_items` the same way.
+                // C#'s `[a, ..rest]` wraps its elements in one `collection_items`
+                // node: the elements are that node's children.
                 let items: Vec<u32> = self
                     .children(id)
                     .into_iter()
                     .flat_map(|child| {
-                        if matches!(self.kind(child), "collection_body" | "collection_items") {
+                        if self.kind(child) == "collection_items" {
                             self.children(child)
                         } else {
                             vec![child]
@@ -10203,7 +10150,7 @@ fn dotted_piece(text: &str) -> bool {
             // string reader forms the same merge of them. So a call written in
             // a field is a fact on both paths, and a field with no call saves
             // nothing to compare.
-            // Kotlin's `"$a ${f(b)}"` and Swift's `"\(f(b))"` are one
+            // Kotlin's `"$a ${f(b)}"` is one
             // `string_literal` with an `interpolation` per hole, exactly as
             // Python's f-string and JavaScript's template are. Reading the
             // literal as text made every call in a hole invisible — the lexer's
@@ -10212,7 +10159,7 @@ fn dotted_piece(text: &str) -> bool {
             "f_string" | "template_string" | "string_literal" | "string" | "f_string_chain"
                 if matches!(kind, "f_string" | "template_string")
                     || (self.facts.tag == "PY" && matches!(kind, "string" | "f_string_chain"))
-                    || matches!(self.language.name, "kotlin" | "swift" | "scala") =>
+                    || matches!(self.language.name, "kotlin" | "scala") =>
             {
                 // Python's replacement field is `interpolation`, JavaScript's
                 // is `template_substitution`; everything else is the same
@@ -10252,44 +10199,16 @@ fn dotted_piece(text: &str) -> bool {
                     // A leaf identifier is a value: requiring the part to have
                     // children of its own skipped `{a}` entirely and left the
                     // field as the constant 0.
-                    if self.language.name == "swift" {
-                        // A Swift interpolation can split a nested generic
-                        // type like `Outer.Inner<Int>.self` into the base
-                        // navigation expression plus recovered `<Int>.self`
-                        // siblings, so read every non-layout part in the hole.
-                        let mut hole_parts = Vec::new();
-                        for part in self.children(child) {
-                            if !self.is_layout(part)
-                                && !matches!(
-                                    self.kind(part),
-                                    "{" | "}" | ":" | "!" | "template_open" | "template_close"
-                                )
-                                && self.kind(part) != field
-                            {
-                                hole_parts.push(self.form(part));
-                            }
-                        }
-                        if hole_parts.len() == 1 {
-                            parts.push(hole_parts.remove(0));
-                        } else {
-                            for formed in hole_parts {
-                                if formed != "0" {
-                                    parts.push(formed);
-                                }
-                            }
-                        }
-                    } else {
-                        let value = self.children(child).into_iter().find(|&part| {
-                            !self.is_layout(part)
-                                && !matches!(
-                                    self.kind(part),
-                                    "{" | "}" | ":" | "!" | "template_open" | "template_close"
-                                )
-                                && self.kind(part) != field
-                        });
-                        if let Some(value) = value {
-                            parts.push(self.form(value));
-                        }
+                    let value = self.children(child).into_iter().find(|&part| {
+                        !self.is_layout(part)
+                            && !matches!(
+                                self.kind(part),
+                                "{" | "}" | ":" | "!" | "template_open" | "template_close"
+                            )
+                            && self.kind(part) != field
+                    });
+                    if let Some(value) = value {
+                        parts.push(self.form(value));
                     }
                     for sub in self.children(child) {
                         if self.kind(sub) == field {
@@ -10347,14 +10266,8 @@ fn dotted_piece(text: &str) -> bool {
             // a `binary` node. The default arm read only its first operand, so
             // a call on the right (`math.pow`, `a * f(b)`) was never recorded
             // and the binding lost the value the lexer wrote as a merge of both
-            // operands. Form both sides like Kotlin's infix expression. Swift's
-            // `a == f(b)` is the same node: an `if` on it lost its condition
-            // and every call in it (`if lhs == Unicode.Scalar(x)`). Swift's
-            // `a..<b` is a `range` node with the same two operands: the default
-            // arm wrote `0` for `return start..<end`, the lexer `m:[start,end]`.
-            // `a ?? b` is its own `nil_coalescing` node over the same two operands, so the
-            // default arm wrote `0` where the lexer read both names.
-            "binary" | "range" | "nil_coalescing" if matches!(self.language.name, "scala" | "swift") => {
+            // operands. Form both sides like Kotlin's infix expression.
+            "binary" | "range" if self.language.name == "scala" => {
                 let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
                 if items.is_empty() {
                     "0".to_string()
@@ -10366,7 +10279,7 @@ fn dotted_piece(text: &str) -> bool {
             // list is its element types, which the lexer reads as a tuple. The
             // generic arm below read the node as nothing, so `Int, Int` were
             // lost from the value.
-            "tuple_type" if matches!(self.language.name, "swift" | "csharp") => {
+            "tuple_type" if self.language.name == "csharp" => {
                 let items: Vec<u32> = self
                     .children(id)
                     .into_iter()
@@ -10386,7 +10299,7 @@ fn dotted_piece(text: &str) -> bool {
             }
             // `UnsafeCell<State>`, `Vec<Entry>`: a generic type holds the base
             // and the type arguments, and both are names the lexer reads.
-            "generic_type" | "generic_specialization" | "type_arguments" | "type_parameter_list" => {
+            "generic_type" | "type_arguments" | "type_parameter_list" => {
                 let mut parts = Vec::new();
                 for child in self.children(id) {
                     if matches!(self.kind(child), "<" | ">" | ">>" | "," | "::")
@@ -10499,106 +10412,6 @@ fn dotted_piece(text: &str) -> bool {
             "string" | "string_literal" | "number" | "integer" | "float" | "true" | "false"
             | "none" | "null" | "undefined" | "regex" | "comment"
             | "arrow_function" | "function_expression" | "generator_function" => "0".to_string(),
-            // `WindowGroup { ... }`: Swift's trailing closure call has the
-            // callee as its first expression child; when the callee is a bare
-            // identifier leaf (`WindowGroup`), the generic fallback skips it
-            // because `first_child == NONE`.
-            "trailing_closure" if self.language.name == "swift" => {
-                let callee_node = self.expression_child(id);
-                let callee = callee_node.map_or_else(|| "0".to_string(), |child| self.form(child));
-                // `VStack { … }`, `items.forEach { … }`: a call whose only
-                // argument is a trailing closure has no call node of its own,
-                // so nothing recorded the callee and every type or helper used
-                // only that way looked unused. The trailing closure is part of
-                // the call site: record the callee as a call of the enclosing
-                // callable, and its body's calls belong to that same callable.
-                // A parenthesised call (`Window(...) { … }`) already records
-                // itself as the callee's call_expression, so it is left alone.
-                if let Some(node) = callee_node {
-                    // Only an expression call names a callable: an identifier or
-                    // a member expression in expression position. A declaration
-                    // head, an attribute and a type-position keyword (`some`,
-                    // `any`) are names the lexer never records as calls, so a
-                    // trailing closure after one must not invent a call.
-                    let callee_kind = self.kind(node);
-                    let callable = matches!(callee_kind, "identifier" | "simple_identifier" | "navigation_expression")
-                        && !matches!(self.text_string(node).as_str(), "some" | "any");
-                    if callable && !self.kinds.calls.contains(&callee_kind) {
-                        let path = self.path_of(node);
-                        let line = self.line(node);
-                        let symbol = self.frame().symbol;
-                        // A modifier on a call ('.padding { ... }') has no
-                        // receiver path: path_of names it '.padding', and a
-                        // path that starts with a dot names nothing on its
-                        // own, so the member was never recorded as a
-                        // reference. Record the name without the dot too, and
-                        // the member itself for a longer chained modifier.
-                        let member = self.member_name(node);
-                        let mut names = vec![path.clone()];
-                        if let Some(rest) = path.strip_prefix('.') {
-                            if !rest.is_empty() {
-                                names.push(rest.to_string());
-                            }
-                            if !member.is_empty() {
-                                names.push(member);
-                            }
-                        }
-                        for name in names {
-                            if !name.is_empty()
-                                && !self.facts.symbols[symbol].calls.iter().any(|call| call.path == name && call.line == line)
-                            {
-                                self.push_call(name, line);
-                            }
-                        }
-                    }
-                }
-                let closure = self.children(id).into_iter().find(|&child| self.kind(child) == "closure");
-                match closure.map(|child| self.form(child)) {
-                    Some(form) if form != "0" => format!("[\"m\",[{callee},[\"m\",[{form}]]]]"),
-                    _ => callee,
-                }
-            }
-            "trailing_closure" => self
-                .expression_child(id)
-                .map_or_else(|| "0".to_string(), |child| self.form(child)),
-            // `.init({ _ in stringCtx })` / `{ request.response(a: b) }`: a Swift
-            // closure is its parameters and the formed values of its body
-            // statements, which is how the lexer writes it. Flattening the body
-            // to identifier leaves dropped every call inside `{ ... }` from
-            // the enclosing assignment or call argument. Keep the calls pushed
-            // while forming the body: truncating `calls` afterwards leaves
-            // `["c", id, ...]` in the closure's value pointing at freed indices
-            // that an enclosing `{ ... }()` or later call reuses.
-            "closure" if self.language.name == "swift" => {
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(head) = self.swift_closure_head(id) {
-                    parts.push(head);
-                } else if let Some(sig) = self.child_of_kind(id, "closure_signature") {
-                    self.swift_collect_idents(sig, &mut parts);
-                }
-                let statements: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "closure_signature")
-                    .collect();
-                for statement in statements {
-                    let value = self.form(statement);
-                    if value != "0" {
-                        parts.push(value);
-                    } else {
-                        // Statements that `form` does not map (e.g. `for`,
-                        // `switch`, `return`) still contribute their calls,
-                        // literals and identifier leaves, matching the lexer's
-                        // flat read.
-                        self.swift_collect_forms(statement, &mut parts);
-                    }
-                }
-                match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                }
-            }
             // `class Action extends _AttributeHolder(Function) {}`: the body is
             // deferred, but the `extends` heritage expression is evaluated when
             // the class expression is evaluated.
@@ -10614,10 +10427,8 @@ fn dotted_piece(text: &str) -> bool {
             // implicit concatenation of a literal with an f-string is not a
             // rule, and skipping the region dropped the call inside it.
             "ERROR" => {
-                // Recovery may leave bare tokens (identifiers and literals, e.g.
-                // inside a Swift collection literal whose typed closure
-                // parameter failed to parse) alongside structured subtrees;
-                // keep every non-layout child so neither names nor constants
+                // Recovery may leave bare tokens (identifiers and literals)
+                // alongside structured subtrees; keep every non-layout child so neither names nor constants
                 // are dropped.
                 let items: Vec<u32> = self
                     .children(id)
