@@ -653,4 +653,366 @@ impl Cutter {
     }
 
     /// Ends the statement before `end`, at a line break or a `:`.
+    fn separate(&mut self, src: &[u8], end: usize, line: bool) -> Class {
+        let inline = self.now.inline && !line;
+        let opens = self.opening(src, end);
+        let now = Statement::new(inline && opens.is_none());
+        let outer = std::mem::replace(&mut self.now, now);
+        self.keep = true;
+        let class = match opens {
+            Some(block) => {
+                self.frames.push((block, outer));
+                Class::Open(Bracket::Block)
+            }
+            None if inline => Class::Also,
+            None => Class::Newline,
+        };
+        self.settle(src, end);
+        class
+    }
+
+    /// The block whose head ends before `end`.
+    fn opening(&mut self, src: &[u8], end: usize) -> Option<Block> {
+        let place = self.now.place();
+        if matches!(place.lambda, Lambda::Head | Lambda::Body) {
+            place.lambda = Lambda::None;
+            return Some(Block::Lambda);
+        }
+        match self.now.opens {
+            _ if !self.now.brackets.is_empty() => None,
+            // One without accessors declares a field.
+            Some(Block::Property) if !self.now.custom && !accessor(src, code(src, end).0) => None,
+            opens => opens,
+        }
+    }
+
+    fn open(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let next = blanks_end(src, start + 1);
+        let head = self.now.mode == Mode::Head && self.now.brackets.is_empty() && !self.now.headed;
+        let (operand, last, members) = (self.operand, self.last, std::mem::take(&mut self.now.members));
+        self.now.holds = false;
+        let place = self.now.place();
+        let (typing, creating) = (place.typing, place.creating);
+        // `New Byte(4) {}`, `New Byte()() {}`
+        let array = |end: usize| {
+            let next = blanks_end(src, end);
+            at(src, next) == b'{' || rank_end(src, next).is_some()
+        };
+        let bracket = match at(src, start) {
+            b'{' if members => Bracket::Members,
+            b'{' => Bracket::Array,
+            _ if (operand || last == Class::Routine) && is(src, next, b"of") => Bracket::Types,
+            _ if last == Class::Lambda || head => Bracket::Params,
+            _ if !operand => Bracket::Group,
+            _ if creating && group_end(src, start).is_some_and(array) => Bracket::Bounds,
+            _ if typing && !creating && rank_end(src, start).is_some() => Bracket::Bounds,
+            _ => Bracket::Call,
+        };
+        if bracket == Bracket::Call {
+            (place.typing, place.creating) = (false, false);
+        }
+        self.now.headed |= bracket == Bracket::Params && head;
+        let mut within = Place::new(bracket);
+        within.typing |= bracket == Bracket::Array && typing;
+        self.now.brackets.push(within);
+        (Class::Open(bracket), if bracket == Bracket::Types { next + 2 } else { start + 1 })
+    }
+
+    fn close(&mut self, src: &[u8], byte: u8, end: usize) -> Class {
+        let Some(place) = self.now.brackets.last().copied() else { return Class::Other };
+        let closer = match place.bracket {
+            Bracket::Array | Bracket::Members => b'}',
+            Bracket::Attribute => b'>',
+            _ => b')',
+        };
+        if byte != closer {
+            return Class::Other;
+        }
+        self.now.brackets.pop();
+        if place.leads {
+            (self.now.fresh, self.now.path, self.keep) = (true, true, true);
+        }
+        let around = self.now.place();
+        if place.bracket == Bracket::Params && around.lambda == Lambda::Head {
+            let next = blanks_end(src, end);
+            if !ends_line(src, next) && !is(src, next, b"as") && continuation(src, next).is_none() {
+                around.lambda = Lambda::Body;
+            }
+        }
+        Class::Close(place.bracket)
+    }
+
+    fn comma(&mut self) -> Class {
+        let clause = self.clause;
+        let names = self.now.mode == Mode::Names;
+        if self.now.brackets.is_empty() {
+            if self.now.commanded {
+                return Class::ArgumentComma;
+            }
+            // `Next i, j` closes two loops.
+            if self.now.mode == Mode::Next && self.top() == Some(Block::For) {
+                self.leave();
+                return Class::Close(Bracket::Block);
+            }
+        }
+        let place = self.now.place();
+        place.assigns = match place.bracket {
+            _ if place.query => clause == Clause::Stores,
+            Bracket::Params | Bracket::Members => true,
+            Bracket::Block => names,
+            _ => false,
+        };
+        place.typing &= matches!(place.bracket, Bracket::Types | Bracket::Array);
+        place.creating = false;
+        Class::Comma
+    }
+
+    fn word(&mut self, src: &[u8], start: usize, starting: bool) -> (Class, usize) {
+        let end = word_end(src, start);
+        let (text, length) = lower(src, start);
+        let word = &text[..length];
+        let next = blanks_end(src, end);
+        let named = at(src, next) == b':' && at(src, next + 1) == b'=';
+        if std::mem::take(&mut self.now.naming) || self.last == Class::Dot || named {
+            return (Class::Name, end);
+        }
+        if word == b"rem" {
+            return (Class::Comment, line_end(src, start));
+        }
+        if self.now.fresh && self.now.brackets.is_empty() {
+            if let Some(found) = self.statement(src, start, word, end) {
+                return found;
+            }
+        } else if self.now.mode == Mode::Words {
+            return (Class::Name, end);
+        } else if self.now.brackets.is_empty() {
+            if let Some(class) = self.clause(src, word, next) {
+                return (class, end);
+            }
+        }
+        if starting {
+            match word {
+                b"if" => {
+                    let place = self.now.place();
+                    (place.lambda, place.assigns) = (Lambda::If, false);
+                    return (Class::Keyword, end);
+                }
+                b"throw" | b"raiseevent" | b"return" => return (Class::Keyword, end),
+                b"call" => return (Class::Blank, end),
+                _ => {}
+            }
+        }
+        (self.operand(src, word, next), end)
+    }
+
+    /// The word that starts a statement, unless it is the first of an
+    /// expression.
+    fn statement(&mut self, src: &[u8], start: usize, word: &[u8], end: usize) -> Option<(Class, usize)> {
+        if let Some((blocks, end)) = closer(src, start) {
+            if self.above(blocks) != Some(0) {
+                self.now.mode = Mode::Words;
+                return Some((Class::Other, end));
+            }
+            self.leave();
+            return Some((Class::Close(Bracket::Block), end));
+        }
+        let next = blanks_end(src, end);
+        let label = self.first && at(src, end) == b':' && !self.now.modified && !self.now.inline;
+        if self.top() == Some(Block::Enum) {
+            return Some((Class::Name, end));
+        }
+        let within = self.top();
+        let follows = starts_word(src, next) && level(&lower(src, next).0[..lower(src, next).1]).is_none();
+        let now = &mut self.now;
+        let class = match word {
+            _ if modifies(word) || may_modify(word) && follows => {
+                now.starts(Mode::Names, None);
+                now.modified = true;
+                now.bare |= matches!(word, b"mustoverride" | b"declare" | b"delegate");
+                now.custom |= word == b"custom";
+                self.keep = true;
+                Class::Modifier
+            }
+            b"ansi" | b"unicode" | b"auto" if now.bare => {
+                self.keep = true;
+                Class::Modifier
+            }
+            // `Property Get a() ... End Property` holds statements.
+            b"property" if ["get", "let", "set"].iter().any(|part| is(src, next, part.as_bytes()))
+                && starts_word(src, blanks_end(src, next + 3)) =>
+            {
+                now.starts(Mode::Head, Some(Block::Routine));
+                now.naming = true;
+                return Some((Class::Routine, next + 3));
+            }
+            b"sub" | b"function" | b"operator" | b"property" | b"event" if word == b"operator" || starts_word(src, next) => {
+                let block = match word {
+                    _ if now.bare || within == Some(Block::Interface) => None,
+                    b"property" => Some(Block::Property),
+                    b"event" => now.custom.then_some(Block::Event),
+                    _ => Some(Block::Routine),
+                };
+                now.starts(Mode::Head, block);
+                (now.naming, now.custom) = (true, word == b"event");
+                Class::Routine
+            }
+            b"get" | b"set" | b"addhandler" | b"removehandler" | b"raiseevent"
+                if matches!(within, Some(Block::Property | Block::Event)) =>
+            {
+                now.starts(Mode::Head, Some(Block::Accessor));
+                Class::Routine
+            }
+            b"class" | b"module" | b"structure" | b"interface" | b"enum" | b"namespace" => {
+                let block = match word {
+                    b"interface" => Block::Interface,
+                    b"enum" => Block::Enum,
+                    b"namespace" => Block::Namespace,
+                    _ => Block::Type,
+                };
+                now.starts(Mode::Head, Some(block));
+                (now.naming, now.headed) = (true, true);
+                Class::Type
+            }
+            b"type" if follows && ends_line(src, word_end(src, next)) => {
+                now.starts(Mode::Head, Some(Block::Type));
+                (now.naming, now.headed) = (true, true);
+                Class::Type
+            }
+            _ if now.modified => return None,
+            b"else" if within == Some(Block::If) && !now.inline && is(src, next, b"if") => {
+                now.starts(Mode::If, None);
+                return Some((Class::ElseIf, next + 2));
+            }
+            b"else" | b"finally" => {
+                self.begin();
+                Class::Keyword
+            }
+            b"yield" if !begins(src, next) && at(src, next) != b'(' => return None,
+            // They say nothing that the rest of the statement does not.
+            b"call" | b"let" | b"set" if follows => return Some((Class::Blank, end)),
+            _ if label => {
+                self.keep = true;
+                return Some((Class::Label, end + 1));
+            }
+            _ => {
+                let (mode, opens) = heads(word)?;
+                now.starts(mode, opens);
+                now.base.typing = matches!(word, b"inherits" | b"implements");
+                match mode {
+                    Mode::Words => Class::Jump,
+                    _ if word == b"elseif" => Class::ElseIf,
+                    _ if word == b"select" && is(src, next, b"case") => return Some((Class::Keyword, next + 4)),
+                    _ => Class::Keyword,
+                }
+            }
+        };
+        Some((class, end))
+    }
+
+    /// Another statement begins with no break before it.
+    fn begin(&mut self) {
+        self.now = Statement::new(self.now.inline);
+        self.keep = true;
+    }
+
+    /// The word that starts another clause of the statement.
+    fn clause(&mut self, src: &[u8], word: &[u8], next: usize) -> Option<Class> {
+        let mode = self.now.mode;
+        match (word, mode) {
+            (b"then", Mode::If) => {
+                if self.now.opens.is_none() {
+                    self.begin();
+                } else if !ends_line(src, next) {
+                    self.now.inline = true;
+                    self.begin();
+                }
+            }
+            (b"else", Mode::Case) => {}
+            (b"else", _) if self.now.inline => self.begin(),
+            (b"each", Mode::For) if self.last == Class::Keyword && starts_word(src, next) => {}
+            (b"in", Mode::For) => self.now.base.assigns = false,
+            (b"while" | b"until", Mode::Do) | (b"when", Mode::Catch) | (b"preserve", Mode::ReDim) => {}
+            (b"lib" | b"alias", Mode::Head) => {}
+            (b"handles" | b"implements", Mode::Head) => self.now.headed = true,
+            _ => return None,
+        }
+        if !self.keep {
+            self.now.base.typing = false;
+        }
+        Some(Class::Keyword)
+    }
+
+    /// What a word of an expression or a type is.
+    fn operand(&mut self, src: &[u8], word: &[u8], next: usize) -> Class {
+        let (operand, last, after) = (self.operand, self.last, at(src, next));
+        let place = self.now.place();
+        let bracket = place.bracket;
+        let listed = matches!(last, Class::Open(_) | Class::Comma | Class::Close(Bracket::Attribute) | Class::Modifier);
+        if place.lambda == Lambda::If && matches!(word, b"then" | b"else") {
+            place.assigns = true;
+            return Class::Keyword;
+        }
+        if place.query && (operand || last == Class::Query) {
+            if let Some(clause) = clause(word) {
+                (place.assigns, place.typing) = (clause == Clause::Stores, false);
+                self.clause = clause;
+                return Class::Query;
+            }
+        }
+        if let Some(level) = level(word) {
+            let is = matches!(word, b"is" | b"isnot");
+            if is && std::mem::take(&mut place.testing) {
+                place.typing = true;
+                return Class::TypeTest;
+            }
+            return if is && !operand { Class::Prefix } else { Class::Infix(level) };
+        }
+        match word {
+            b"as" if operand || matches!(last, Class::Close(_)) => {
+                place.typing = true;
+                Class::Keyword
+            }
+            b"with" if operand || last == Class::Keyword => {
+                self.now.members = true;
+                Class::Keyword
+            }
+            b"from" if operand && at(src, code(src, next).0) == b'{' => {
+                self.now.holds = true;
+                Class::Keyword
+            }
+            _ if operand => Class::Name,
+            b"from" | b"aggregate" if starts_word(src, next) => {
+                let word = blanks_end(src, word_end(src, next));
+                if !is(src, word, b"in") && !is(src, word, b"as") {
+                    return Class::Name;
+                }
+                (place.query, self.now.queried, self.clause) = (true, true, Clause::Stores);
+                Class::Query
+            }
+            b"new" if !matches!(after, b',' | b'}' | b')') => {
+                (place.typing, place.creating) = (true, true);
+                Class::Keyword
+            }
+            b"typeof" => {
+                place.testing = true;
+                Class::Prefix
+            }
+            b"addressof" => Class::Prefix,
+            b"await" if begins(src, next) || after == b'(' => Class::Prefix,
+            b"not" => Class::Not,
+            b"true" | b"false" | b"nothing" => Class::Constant,
+            b"sub" | b"function" if after == b'(' => {
+                (place.lambda, place.procedure) = (Lambda::Head, word == b"sub");
+                Class::Lambda
+            }
+            b"async" | b"iterator" if is(src, next, b"sub") || is(src, next, b"function") => Class::Prefix,
+            b"byval" | b"byref" | b"optional" | b"paramarray" if bracket == Bracket::Params && listed => Class::Modifier,
+            b"in" | b"out" if bracket == Bracket::Types && starts_word(src, next) => Class::Modifier,
+            b"key" if bracket == Bracket::Members && after == b'.' => Class::Modifier,
+            b"assembly" | b"module" if bracket == Bracket::Attribute && after == b':' => Class::Label,
+            _ => Class::Name,
+        }
+    }
+
+    /// What the token asks of the ones after it.
 }
