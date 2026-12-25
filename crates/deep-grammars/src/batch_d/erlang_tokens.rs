@@ -194,7 +194,10 @@ impl Cutter {
         }
         if self.unclosed.last() == Some(&start) {
             self.unclosed.pop();
-            return (Class::Unclosed, self.token(src, start).1);
+            self.named = Named::Not;
+            self.valued = false;
+            let end = if is_atom(src, start) { run(src, start, is_word) } else { self.token(src, start).1 };
+            return (Class::Unclosed, end);
         }
         let named = std::mem::take(&mut self.named);
         let (class, end) = match named {
@@ -219,11 +222,12 @@ impl Cutter {
         (class, end)
     }
 
-    /// Where the form that goes on at `at` opens brackets that are still open at
-    /// its stop. A macro that no build uses is cut into tokens and never parsed.
+    /// Where the form that goes on at `at` opens brackets or blocks that are
+    /// still open at its stop. A macro that no build uses is cut into tokens
+    /// and never parsed.
     fn never_closed(&mut self, src: &[u8], mut at: usize) -> Vec<usize> {
         let mut form = Cutter { within: true, endless: std::mem::take(&mut self.endless), ..Cutter::default() };
-        let (mut open, mut unclosed) = (Vec::new(), Vec::new());
+        let (mut open, mut blocks, mut unclosed) = (Vec::new(), Vec::<(usize, Vec<usize>)>::new(), Vec::new());
         // How many of each kind are open, so that a bracket without a partner
         // is not searched for.
         let mut count = [0u32; 4];
@@ -243,12 +247,35 @@ impl Cutter {
                         unclosed.push(place);
                     }
                 }
+                Class::Keyword => match &src[at..end] {
+                    b"case" | b"if" | b"receive" | b"try" | b"begin" | b"maybe" | b"fun" => {
+                        blocks.push((at, Vec::new()));
+                    }
+                    b"of" | b"after" | b"else" => match blocks.last_mut() {
+                        Some((_, clauses)) => clauses.push(at),
+                        None => unclosed.push(at),
+                    },
+                    b"end" => {
+                        if blocks.pop().is_none() {
+                            unclosed.push(at);
+                        }
+                    }
+                    _ => {}
+                },
+                Class::Handlers => match blocks.last_mut() {
+                    Some((_, clauses)) => clauses.push(at),
+                    None => unclosed.push(at),
+                },
                 _ => {}
             }
             at = end;
         }
         self.endless = form.endless;
         unclosed.extend(open.into_iter().map(|(_, place)| place));
+        for (place, clauses) in blocks {
+            unclosed.push(place);
+            unclosed.extend(clauses);
+        }
         unclosed.sort_unstable_by(|one, other| other.cmp(one));
         unclosed
     }
@@ -558,5 +585,14 @@ mod tests {
         let unclosed = |class| class == Class::Unclosed;
         assert_eq!(cut("-define(a, f(b).\ng([c) -> d.", unclosed), ["("]);
         assert_eq!(cut("-define(a, {[f(b)]).", unclosed), ["{"]);
+    }
+
+    #[test]
+    fn a_macro_need_not_close_its_blocks() {
+        let unclosed = |class| class == Class::Unclosed;
+        assert_eq!(cut("-define(m(X), case X of err(X)).", unclosed), ["case", "of"]);
+        assert_eq!(cut("-define(m(X), case X of a -> 1 end).", unclosed), [""; 0]);
+        assert_eq!(cut("-define(b, begin).\n-define(e, end).", unclosed), ["begin", "end"]);
+        assert_eq!(cut("f(X) -> case X of a -> 1.", unclosed), [""; 0]);
     }
 }
