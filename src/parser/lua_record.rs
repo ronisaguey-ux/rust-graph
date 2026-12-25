@@ -334,4 +334,347 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
         }
     }
+
+    /// `return value`
+    fn hand_on(&mut self, value: Option<&Expr>, line: u32) {
+        if let Some(Expr { node: Node::Routine(routine), line, end, .. }) = value.filter(|_| self.within == 0) {
+            let shown = Expr { shown: true, ..Expr::nothing(*line, *end) };
+            return self.define(RETURNED, routine, &shown);
+        }
+        // What the file returns is what another one gave to it.
+        let given = value.filter(|_| self.within == 0).and_then(|value| self.module(value));
+        if let Some((module, picked)) = &given {
+            self.import(line, module, picked, RETURNED);
+        }
+        let value = match value {
+            Some(value) if given.is_some() && required(value) => path(value).map_or_else(|| "0".to_string(), |path| atom(&path)),
+            Some(value) => self.merge(value),
+            None => "0".to_string(),
+        };
+        match &mut self.handed {
+            Some(handed) if value != "0" => handed.push(value),
+            Some(_) => {}
+            None => self.sink.event(&format!("[\"r\",{line},{value}]")),
+        }
+    }
+
+    fn effect(&mut self, value: &str, line: u32) {
+        if value != "0" {
+            self.sink.event(&format!("[\"x\",{line},{value}]"));
+        }
+    }
+
+    fn bind(&mut self, names: &[String], value: &str, line: u32, weak: bool) {
+        if names.is_empty() {
+            return self.effect(value, line);
+        }
+        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+    }
+
+    fn merge(&mut self, expr: &Expr) -> String {
+        let mut atoms = Vec::new();
+        self.value(expr, &mut atoms);
+        merged(atoms)
+    }
+
+    /// Reads an expression for its value: what it names, in order. What it does
+    /// on the way there is written first.
+    fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        match &expr.node {
+            Node::Name(name) | Node::Declared(_, name) => atoms.push(atom(name)),
+            Node::Merge(items) => items.iter().for_each(|item| self.value(item, atoms)),
+            Node::Import(modules) => {
+                for module in modules {
+                    self.import(expr.line, &module.path, "", &module.path);
+                    atoms.push(atom(&module.path));
+                }
+            }
+            Node::Member(base, ..) => match path(expr) {
+                Some(path) => {
+                    self.required(base);
+                    atoms.push(atom(&path));
+                }
+                None => self.value(base, atoms),
+            },
+            Node::Call(callee, args) => self.called(callee, args, atoms),
+            // An index picks an element, so it is not the value read; the calls
+            // in it still run.
+            Node::Index(base, inner) => {
+                self.value(base, atoms);
+                inner.iter().for_each(|inner| self.calls_in(inner, atoms));
+            }
+            Node::Pair(key, value) => {
+                if !matches!(key.node, Node::Declared(..)) {
+                    self.calls_in(key, atoms);
+                }
+                self.value(value, atoms);
+            }
+            Node::Type(table) => self.table(table, expr, atoms),
+            Node::Routine(routine) if routine.name.is_none() => self.closure(routine, "0", expr.line, atoms),
+            Node::Constant | Node::Text(_) => {}
+            _ => self.statement(expr),
+        }
+    }
+
+    /// `require("a").b`: the module is imported where it is read.
+    fn required(&mut self, base: &Expr) {
+        match &base.node {
+            Node::Member(base, ..) => self.required(base),
+            Node::Import(_) => drop(self.merge(base)),
+            _ => {}
+        }
+    }
+
+    fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        let mut inner = Vec::new();
+        self.value(expr, &mut inner);
+        atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
+    }
+
+    fn branch(&mut self, arms: &[(Option<Expr>, Expr)]) {
+        for (at, (test, arm)) in arms.iter().enumerate() {
+            if at > 0 {
+                self.sink.event("[\"e\"]");
+            }
+            match test {
+                Some(test) => self.plain(test),
+                None => self.sink.event("[\"f\"]"),
+            }
+            if at == 0 {
+                self.sink.event("[\"b\"]");
+            }
+            self.statement(arm);
+        }
+        self.sink.event("[\"j\"]");
+    }
+
+    /// `{a = b, c}`: the functions in it are its members.
+    fn table(&mut self, table: &Type, expr: &Expr, atoms: &mut Vec<String>) {
+        let name = self.tables.names.get(&(table as *const Type)).cloned();
+        if let Some(name) = &name {
+            self.declare(name, expr.line, expr.end);
+        }
+        for field in &table.body {
+            let function = match (&field.node, &name) {
+                (Node::Pair(key, value), Some(name)) => match (&key.node, &value.node) {
+                    (Node::Declared(_, key), Node::Routine(routine)) => Some((format!("{name}.{key}"), routine, value.end)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((name, routine, end)) = function {
+                self.define(&name, routine, &Expr::nothing(field.line, end));
+            } else if !name.as_ref().is_some_and(|name| self.holds(name, field)) {
+                self.value(field, atoms);
+            }
+        }
+    }
+
+    /// Imports the module in the field of the table `name`. True if there is no
+    /// more to read in it.
+    fn holds(&mut self, name: &str, field: &Expr) -> bool {
+        let Node::Pair(key, value) = &field.node else { return false };
+        let (Node::Declared(_, key), Some((module, picked))) = (&key.node, self.module(value)) else { return false };
+        self.link(field.line, &module, &picked, &format!("{name}.{key}"));
+        required(value)
+    }
+
+    /// Writes the table `name` as a type, if functions are put into it.
+    fn declare(&mut self, name: &str, line: u32, end: u32) {
+        if self.tables.owners.contains(name) && self.declared.insert(name.to_string()) {
+            let bases = self.tables.bases.get(name).cloned().unwrap_or_default();
+            self.sink.contain_in(name.to_string(), String::new(), bases, line);
+            if self.tables.is_shown(name) {
+                self.expose();
+            }
+            self.sink.close(end);
+        }
+    }
+
+    /// Other files can use what was just opened.
+    fn expose(&mut self) {
+        if let Some(symbol) = self.sink.facts().symbols.last_mut() {
+            symbol.visibility = VIS_PUBLIC;
+        }
+    }
+
+    /// Writes a function under its name: `a`, `a.b`, `self.a`.
+    fn define(&mut self, path: &str, routine: &Routine, expr: &Expr) {
+        let (owner, name) = match path.rsplit_once('.') {
+            Some(("self", name)) => (self.class.clone(), name),
+            Some((owner, name)) => (owner.to_string(), name),
+            None => (String::new(), path),
+        };
+        self.declare(&owner, expr.line, expr.line);
+        let class = if owner.is_empty() { self.class.clone() } else { owner.clone() };
+        let shown = expr.shown || if owner.is_empty() { self.tables.shown.contains(name) } else { self.tables.is_shown(&owner) };
+        let class = std::mem::replace(&mut self.class, class);
+        let handed = self.handed.take();
+        self.within += 1;
+        self.sink.open_in(name.to_string(), owner, params_of(routine), expr.line);
+        if shown {
+            self.expose();
+        }
+        routine.body.iter().for_each(|item| self.statement(item));
+        self.sink.close(expr.end);
+        self.within -= 1;
+        (self.class, self.handed) = (class, handed);
+    }
+
+    /// A function without a name, where it is written. `from` is what it is
+    /// given.
+    fn closure(&mut self, routine: &Routine, from: &str, line: u32, atoms: &mut Vec<String>) {
+        self.sink.event("[\"b\"]");
+        let params = params_of(routine);
+        if !params.is_empty() {
+            self.bind(&params, from, line, false);
+        }
+        self.within += 1;
+        let handed = self.handed.replace(Vec::new());
+        routine.body.iter().for_each(|item| self.statement(item));
+        atoms.extend(std::mem::replace(&mut self.handed, handed).unwrap_or_default());
+        self.within -= 1;
+        self.sink.event("[\"j\"]");
+    }
+
+    /// `callee(args)`
+    fn called(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
+        let (path, receiver, line) = match &callee.node {
+            Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
+            Node::Member(base, name, line) => {
+                let receiver = self.merge(base);
+                (path(callee).unwrap_or_else(|| format!(".{name}")), receiver, *line)
+            }
+            // `require("a")(b)`
+            Node::Import(modules) => {
+                let receiver = self.merge(callee);
+                (modules.first().map(|module| module.path.clone()).unwrap_or_default(), receiver, callee.line)
+            }
+            // `f(x)(y)`: what is called has no name to follow.
+            _ => {
+                self.value(callee, atoms);
+                args.iter().for_each(|arg| self.value(arg, atoms));
+                return;
+            }
+        };
+        let index = self.sink.call(path, line);
+        // A function is given what is passed along with it.
+        let from: Vec<String> = args.iter().filter_map(self::path).map(|path| atom(&path)).collect();
+        let from = merged(from);
+        let values = args.iter().map(|arg| match &arg.node {
+            Node::Routine(routine) => {
+                let mut atoms = Vec::new();
+                self.closure(routine, &from, arg.line, &mut atoms);
+                merged(atoms)
+            }
+            _ => self.merge(arg),
+        });
+        let values = values.collect::<Vec<String>>();
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+    }
+
+    /// The module that a value is, and the one thing it picks from it.
+    fn module(&self, value: &Expr) -> Option<(String, String)> {
+        match &value.node {
+            Node::Import(modules) => Some((modules.first()?.path.clone(), String::new())),
+            Node::Name(name) => Some((self.modules.get(name)?.clone(), String::new())),
+            Node::Merge(items) => items.iter().find(|item| matches!(item.node, Node::Import(_))).and_then(|item| self.module(item)),
+            Node::Member(base, name, _) => {
+                let module = match &base.node {
+                    Node::Import(modules) => modules.first()?.path.clone(),
+                    _ => self.modules.get(&path(base)?)?.clone(),
+                };
+                Some((module, name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The table that a value is an object of.
+    fn made(&self, value: &Expr) -> Option<String> {
+        let (callee, args) = called(value)?;
+        if callee == "setmetatable" {
+            return path(args.get(1)?).filter(|metatable| self.tables.owners.contains(metatable));
+        }
+        let class = [".new", ".init", ".create"].iter().find_map(|maker| callee.strip_suffix(maker)).unwrap_or(&callee);
+        let required = matches!(&value.node, Node::Call(callee, _) if matches!(&callee.node, Node::Member(base, ..) if matches!(base.node, Node::Import(_))));
+        (required || self.tables.owners.contains(class) || self.modules.contains_key(class)).then(|| class.to_string())
+    }
+
+    fn typed(&mut self, name: &str, class: Option<String>) {
+        let Some(class) = class.filter(|class| class != name) else { return };
+        let known = self.types.entry(name.to_string()).or_insert_with(|| Some(class.clone()));
+        if known.as_ref() != Some(&class) {
+            *known = None;
+        }
+    }
+
+    /// `target = value`
+    fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr) {
+        if let Some(name) = path(target) {
+            if let Node::Routine(routine) = &value.node {
+                return self.define(&name, routine, expr);
+            }
+            let plain = matches!(value.node, Node::Name(_)) && !name.contains('.');
+            if let Some((module, picked)) = self.module(value).filter(|_| !plain) {
+                self.link(expr.line, &module, &picked, &name);
+                if picked.is_empty() {
+                    self.modules.insert(name.clone(), module);
+                }
+                if required(value) {
+                    return;
+                }
+            }
+            if literal(value).is_none() {
+                self.declare(&name, expr.line, expr.end);
+            }
+            self.typed(&name, self.made(value));
+        }
+        // `local a, err = b.new()`
+        if let Node::Merge(targets) = &target.node {
+            if let Some(name) = targets.first().and_then(path) {
+                self.typed(&name, self.made(value));
+            }
+        }
+        // `local ok, a = pcall(require, "a")`
+        if let (Node::Merge(targets), Some((callee, [Expr { node: Node::Name(given), .. }, Expr { node: Node::Text(module), .. }]))) =
+            (&target.node, called(value))
+        {
+            if let Some(name) = targets.get(1).and_then(path).filter(|_| callee == "pcall" && given == "require") {
+                self.import(expr.line, module, "", &name);
+                self.modules.insert(name, module.clone());
+            }
+        }
+        let value = self.merge(value);
+        let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), false);
+        self.targets(target, &mut names, &mut calls, &mut weak);
+        self.effect(&merged(calls), expr.line);
+        self.bind(&names, &value, expr.line, weak);
+    }
+
+    /// The names an assignment stores into, and the calls made to get there. It
+    /// is weak when what the name held before is still in it.
+    fn targets(&mut self, target: &Expr, names: &mut Vec<String>, calls: &mut Vec<String>, weak: &mut bool) {
+        match (&target.node, path(target)) {
+            (_, Some(path)) => names.push(path),
+            (Node::Merge(items), _) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
+            (Node::Index(base, inner), _) => {
+                inner.iter().for_each(|inner| self.calls_in(inner, calls));
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            (Node::Member(base, ..), _) => {
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            _ => self.calls_in(target, calls),
+        }
+    }
+}
+
+fn params_of(routine: &Routine) -> Vec<String> {
+    let mut names = Vec::new();
+    routine.params.iter().for_each(|param| param.names(&mut names));
+    names
 }
