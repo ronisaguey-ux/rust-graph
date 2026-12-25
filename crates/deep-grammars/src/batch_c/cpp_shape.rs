@@ -279,4 +279,249 @@ impl<'a> Shaper<'a> {
         self.parameters(open);
         self.body(self.code.past(open), to)
     }
+
+    /// Marks what follows the parameters of a function, up to the end of its
+    /// body or its `;`.
+    pub fn body(&mut self, index: usize, to: usize) -> usize {
+        let mut at = self.tail(index);
+        if self.kind(at) == COLON {
+            at += 1;
+            while at < to {
+                let end = self.code.name(at);
+                self.name(at, end);
+                match self.kind(end) {
+                    LPAREN => self.arguments(end),
+                    LBRACE => self.braces(end),
+                    _ => return end,
+                }
+                at = self.code.past(end);
+                if self.kind(at) == ELLIPSIS {
+                    at += 1;
+                }
+                if self.kind(at) != COMMA {
+                    break;
+                }
+                at += 1;
+            }
+        }
+        if self.kind(at) != LBRACE {
+            return self.semicolon(at, to);
+        }
+        self.items(at + 1, self.code.mate(at), Place::Block);
+        self.code.past(at)
+    }
+
+    /// A declaration, a macro or an expression.
+    fn general(&mut self, index: usize, to: usize, place: Place<'a>) -> usize {
+        if let Some(types) = self.declares(index, place) {
+            return self.declaration(index, to, types, place);
+        }
+        if self.kind(index) == IDENT {
+            if let Some(end) = self.expands(index, to, place) {
+                return end;
+            }
+        }
+        if place == Place::Block {
+            return self.rest(index, to);
+        }
+        self.code.past(index)
+    }
+
+    /// Marks the macro at `index`, if it is an item of its own.
+    fn expands(&mut self, index: usize, to: usize, place: Place<'a>) -> Option<usize> {
+        let end = self.code.macro_end(index);
+        let (called, next) = (end > index + 1, if end < to { self.kind(end) } else { EOF });
+        let mark = match next {
+            SEMI if called && place != Place::Block => MACRO_CALL,
+            SEMI if called || place == Place::Block => return None,
+            LBRACE if called || !matches!(self.kind(self.code.past(end)), SEMI | COMMA | DOT | LPAREN) => BLOCK_MACRO,
+            // `STDMETHOD_(int, Read)(int size) = 0;`
+            LPAREN if called && place != Place::Block => match self.kind(self.code.tail(self.code.past(end))) {
+                LBRACE => BLOCK_MACRO,
+                SEMI | ASSIGN => MACRO_CALL,
+                _ => return None,
+            },
+            LBRACE | COLON => return None,
+            INCREMENT | DECREMENT if !called => return None,
+            _ if !self.begins(end, to) => return None,
+            _ if !called && place == Place::Space && self.declares(end, place).is_some() => QUALIFIER,
+            _ => MACRO,
+        };
+        self.mark(index, mark);
+        if called {
+            self.arguments(index + 1);
+        }
+        Some(match mark {
+            MACRO_CALL | BLOCK_MACRO if next == LPAREN => {
+                self.parameters(end);
+                self.body(self.code.past(end), to)
+            }
+            MACRO_CALL => end + 1,
+            BLOCK_MACRO => {
+                self.items(end + 1, self.code.mate(end), Place::Block);
+                self.code.past(end)
+            }
+            _ => end,
+        })
+    }
+
+    /// Whether an item can begin at `index`, where a macro ends.
+    fn begins(&self, index: usize, to: usize) -> bool {
+        let kind = self.kind(index);
+        index >= to
+            || is_specifier(kind)
+            || self.code.attribute(index) > index
+            || matches!(
+                kind,
+                IDENT | GLOBAL | SEMI | TILDE | KW_NAMESPACE | KW_USING | KW_TEMPLATE | KW_PUBLIC | KW_PRIVATE | KW_PROTECTED | KW_OPERATOR
+                    | KW_IF | KW_ELSE | KW_FOR | KW_WHILE | KW_DO | KW_SWITCH | KW_CASE | KW_DEFAULT | KW_RETURN | KW_BREAK | KW_CONTINUE
+                    | KW_GOTO | KW_TRY | KW_THROW | KW_STATIC_ASSERT | KW_ASM | KW_THIS | KW_DELETE | INCREMENT | DECREMENT
+            )
+    }
+
+    /// The type of the declaration at `index`, if one is there.
+    fn declares(&self, index: usize, place: Place<'a>) -> Option<Types> {
+        let mut types = self.code.types(index);
+        let block = place == Place::Block;
+        if let Some((start, end)) = types.user {
+            // `Foo(int)` and `Foo::Foo(int)`: the name is a constructor's.
+            let own = match place {
+                Place::Class(name) => end == start + 1 && self.code.text(start) == name,
+                _ => self.code.constructs(start, end),
+            };
+            let special = self.kind(end) == SCOPE && matches!(self.kind(end + 1), TILDE | KW_OPERATOR);
+            if (own && self.kind(end) == LPAREN) || (special && !block) {
+                types.user = None;
+                types.end = start;
+                return Some(types);
+            }
+        }
+        let at = types.end;
+        if !types.typed() {
+            let special = matches!(self.kind(at), TILDE | KW_OPERATOR) && !block;
+            return special.then_some(types);
+        }
+        let name = self.code.pointers(at);
+        let end = self.code.declared(name);
+        let after = self.kind(end);
+        let named = end > name && matches!(self.kind(name), IDENT | GLOBAL | KW_OPERATOR | TILDE);
+        // `BEGIN` before `EXPORT(name)` is no type: nothing ends that statement.
+        let last = match after {
+            LPAREN if block => self.kind(self.code.past(end)),
+            LPAREN => match self.code.tail(self.code.past(self.code.header(end))) {
+                tail if self.kind(tail) == ASSIGN && !matches!(self.kind(tail + 1), KW_DEFAULT | KW_DELETE | NUMBER) => EOF,
+                tail => self.kind(tail),
+            },
+            after => after,
+        };
+        let ends = matches!(last, SEMI | ASSIGN | COMMA | LPAREN | LBRACE | LBRACKET | COLON | KW_ASM | KW_TRY)
+            || after != LPAREN && self.code.tail(end) > end;
+        let declares = match self.kind(at) {
+            _ if named && at == name => ends,
+            // `a && b;` is no declaration of a statement, `T &&b = c;` is one.
+            _ if named && block && self.kind(at) == ANDAND => types.specified || after == ASSIGN,
+            _ if named => ends && !(block && after == COMMA && !types.specified && self.kind(at) == STAR),
+            // `int (*f)(int)`, `Foo (*table[])(int)`; `int(x)` converts.
+            LPAREN => {
+                let inner = self.code.pointers(at + 1);
+                let pointer = inner > at + 1 && self.kind(at + 1) != KW_CONST || matches!(self.kind(at + 1), IDENT) && self.kind(at + 2) == STAR;
+                matches!(after, LPAREN | LBRACKET) && (pointer || !block && self.code.declared(inner) + 1 == end) || pointer && types.specified
+            }
+            LBRACKET => types.built_in,
+            SEMI => types.specified || !block,
+            COLON | COMMA => types.built_in,
+            _ => self.kind(name) == LPAREN && types.specified && name > at || self.kind(name) == LBRACKET && types.built_in && name > at,
+        };
+        declares.then_some(types)
+    }
+
+    fn declaration(&mut self, index: usize, to: usize, types: Types, place: Place<'a>) -> usize {
+        let name = self.code.pointers(types.end);
+        let end = self.code.declared(name);
+        let scoped = self.is_scoped(name, end);
+        let open = self.code.header(end);
+        let tail = if self.kind(open) == LPAREN { self.code.tail(self.code.past(open)) } else { end };
+        let defines = tail > end && (matches!(self.kind(tail), LBRACE | KW_TRY) || !types.typed() && self.kind(tail) == COLON);
+        let bare = !types.specified && !types.typed();
+        let destroys = self.kind(name) == TILDE;
+        let operates = self.kind(name) == KW_OPERATOR;
+        let user = types.user.map(|(start, end)| self.is_scoped(start, end));
+        let simple = scoped && end == name + 4 && self.kind(name + 2) == TILDE;
+        let mark = match (defines, types.typed()) {
+            (true, false) if bare && simple => SCOPED_DESTRUCTOR,
+            (true, false) if bare && scoped => MEMBER,
+            (true, false) if bare && operates => return self.conversion(index, to),
+            (true, false) if bare => if destroys { DESTRUCTOR } else { CONSTRUCTOR },
+            (true, false) if scoped => MEMBER_FUNCTION,
+            (true, false) if destroys || operates => FUNCTION,
+            (true, false) => SPECIFIED_CONSTRUCTOR,
+            (true, true) if scoped => MEMBER_FUNCTION,
+            (true, true) => match user {
+                Some(_) if types.specified => USER_FUNCTION,
+                Some(true) => SCOPED_FUNCTION,
+                Some(false) => PLAIN_FUNCTION,
+                None => FUNCTION,
+            },
+            (false, false) if bare && operates => return self.conversion(index, to),
+            (false, false) if bare => if destroys { DESTRUCTOR_ONLY } else { SPECIAL },
+            (false, false) => DECLARES,
+            (false, true) => match user {
+                Some(_) if types.specified => SPECIFIED,
+                Some(_) if name == types.end && end == name + 1 && self.constructed(end, place) => CONSTRUCTS,
+                // The type has a mark of its own.
+                Some(_) => EOF,
+                None => DECLARES,
+            },
+        };
+        if mark != EOF {
+            self.mark(index, mark);
+        }
+        self.specifiers(index, types);
+        if defines {
+            match mark {
+                SCOPED_DESTRUCTOR => {}
+                MEMBER_FUNCTION => {
+                    self.declarator(types.end, name, true);
+                    self.mark(name, OWNED);
+                    self.name(name, end);
+                }
+                _ => {
+                    self.declarator(types.end, open, true);
+                }
+            }
+            self.parameters(open);
+            return self.body(self.code.past(open), to);
+        }
+        let end = if mark == CONSTRUCTS {
+            self.arguments(end);
+            match self.code.past(end) {
+                next if self.kind(next) == COMMA => self.declarators(next + 1, to, place),
+                next => next,
+            }
+        } else {
+            self.declarators(types.end, to, place)
+        };
+        if self.kind(end) == SEMI { end + 1 } else { end }
+    }
+
+    /// Whether the `(` at `open`, after a name that is declared, holds the
+    /// arguments of a constructor.
+    pub fn constructed(&self, open: usize, place: Place<'a>) -> bool {
+        self.kind(open) == LPAREN && !self.code.parameters(open, place != Place::Block)
+    }
+
+    pub fn is_scoped(&self, start: usize, end: usize) -> bool {
+        (start..end).any(|at| matches!(self.kind(at), SCOPE | GLOBAL)) && {
+            let mut at = start;
+            loop {
+                match self.kind(at) {
+                    SCOPE => break true,
+                    KW_OPERATOR => break false,
+                    GLOBAL if at == start => break true,
+                    _ if at >= end => break false,
+                    _ => at = self.code.past(at),
+                }
+            }
+        }
+    }
 }
