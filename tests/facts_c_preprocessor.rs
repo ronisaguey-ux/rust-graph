@@ -151,7 +151,7 @@ fn the_known_preprocessor_gaps_are_still_gaps() {
 /// The corpus measurement for the preprocessor claim.
 ///
 /// A directive line must never cost the parse or hide a definition. For every C
-/// and C++ file of the 45-language corpus:
+/// and C++ file of the 43-language corpus:
 ///
 ///  1. the parse carries no ERROR node, so an include guard, a macro
 ///     definition or a `#if` block never breaks the tree;
