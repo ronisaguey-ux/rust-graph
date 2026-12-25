@@ -60,7 +60,6 @@ mod nim;
 mod objc;
 mod ocaml;
 mod pascal;
-#[path = "perl_walk.rs"]
 mod perl;
 mod php;
 mod powershell;
