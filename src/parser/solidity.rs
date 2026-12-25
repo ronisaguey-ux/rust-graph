@@ -382,4 +382,102 @@ impl<'a> Reader<'a> {
         let body = self.block(Bracket::Block);
         found.define(name, body, line, self.line)
     }
+
+    fn expression(&mut self, least: u8) -> Expr {
+        let line = self.here();
+        if self.depth >= MAX_DEPTH {
+            self.bump();
+            return Expr::nothing(line, line);
+        }
+        self.depth += 1;
+        let mut left = self.operand();
+        while let Some(class) = self.class() {
+            left = match class {
+                Class::Pair if PAIR >= least => {
+                    self.bump();
+                    let right = self.expression(PAIR + 1);
+                    Expr::pair(left, right)
+                }
+                Class::Assign if VALUE >= least => {
+                    let op = self.bump();
+                    let right = self.expression(VALUE);
+                    Expr::assign(if op == b":=" { b"=" } else { op }, left, right)
+                }
+                Class::Choice if CHOICE >= least => {
+                    self.bump();
+                    let chosen = self.expression(PAIR);
+                    self.accept(Class::Otherwise);
+                    let other = self.expression(CHOICE);
+                    Expr::choice(left, chosen, other)
+                }
+                Class::Infix(level) if power(level) >= least => {
+                    self.bump();
+                    let right = self.expression(power(level) + u8::from(level != Level::Power));
+                    Expr::infix(left, right)
+                }
+                Class::Postfix => {
+                    let op = self.bump();
+                    left.marked(op, line, self.line)
+                }
+                Class::Dot => {
+                    self.bump();
+                    let at = self.here();
+                    match self.take(Class::Name) {
+                        Some(name) => Expr::member(left, name, at),
+                        None => left,
+                    }
+                }
+                Class::Open(Bracket::Call) => {
+                    let args = self.items(Bracket::Call);
+                    call(left, args, self.line)
+                }
+                Class::Open(Bracket::Options) => {
+                    let options = self.items(Bracket::Options);
+                    self.expr(Node::Instance(Box::new(left), options), line)
+                }
+                Class::Open(Bracket::Index) => {
+                    let inner = self.items(Bracket::Index);
+                    self.expr(Node::Index(Box::new(left), inner), line)
+                }
+                _ => break,
+            };
+        }
+        self.depth -= 1;
+        left
+    }
+
+    fn operand(&mut self) -> Expr {
+        let line = self.here();
+        let node = match self.class() {
+            Some(Class::Name) => name(self.bump()),
+            Some(Class::Key | Class::Declared) => return Expr::declared(self.bump(), line),
+            Some(Class::Type) => {
+                let of = self.bump();
+                while self.accept(Class::Attribute) {}
+                let at = self.here();
+                let name = self.take(Class::Declared);
+                return declaration(of, name, line, if name.is_some() { at } else { self.line });
+            }
+            Some(Class::Text) => {
+                while self.accept(Class::Text) {}
+                Node::Constant
+            }
+            Some(Class::Prefix) => {
+                let op = self.bump();
+                let inner = self.expression(PREFIX);
+                return prefixed(op, inner, line, self.line);
+            }
+            Some(Class::Open(Bracket::Group)) => {
+                let items = self.items(Bracket::Group);
+                return Expr::list(items, false, line, self.line);
+            }
+            Some(Class::Open(bracket)) if self.starts() => Node::Merge(self.items(bracket)),
+            Some(Class::Constant | Class::Broken) => {
+                self.bump();
+                Node::Constant
+            }
+            _ => return Expr::nothing(line, line),
+        };
+        self.expr(node, line)
+    }
 }
