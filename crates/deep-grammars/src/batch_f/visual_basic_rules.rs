@@ -1,0 +1,290 @@
+//! Visual Basic, `.vb` and the older dialects: types, routines, properties with
+//! accessors, block and one-line statements, lambdas, queries and initialisers,
+//! with the precedence levels of the language reference.
+//!
+//! `visual_basic_tokens` decides what each token is where it stands: whether a
+//! line break ends a statement, opens a block or joins two lines, whether `=`
+//! stores or compares, what a `(` and a `<` open. The lexer-side reader cuts
+//! with the same file, and the grammar is left with no choice that depends on a
+//! line or on the case of a word.
+//!
+//! Shapes worth knowing:
+//!
+//! - **A block opens with its line break and closes with its last words**: `End
+//!   If`, `Next` and `Loop` are one token.
+//! - **`Else`, `Case` and `Catch` divide a block**: each is a clause among the
+//!   statements, which stay its siblings.
+//! - **A declaration is an expression**: `a As B = c` assigns to a `typed` name,
+//!   as a variable, a parameter, a field of a tuple or the variable of a `For`.
+//! - **A type is an expression** that holds nothing looser than a bracket.
+//! - **The items of a bracket and of a query are flat**: elements, separators
+//!   and the words of a query are siblings.
+
+use std::cell::RefCell;
+
+use super::visual_basic_scan::lower;
+use super::visual_basic_tokens::{Bracket, Class, Cutter, Level};
+use crate::deep::lexer::Cursor;
+use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
+
+rust_graph_deep::grammar! { VISUAL_BASIC {
+    name = "visual_basic";
+    lex = lex_visual_basic;
+
+    tokens {
+        LPAREN = "(" open groups,
+        RPAREN = ")" close groups,
+        CALL_OPEN = "call_open" open calls,
+        CALL_CLOSE = "call_close" close calls,
+        BOUNDS_OPEN = "bounds_open" open bounds,
+        BOUNDS_CLOSE = "bounds_close" close bounds,
+        TYPES_OPEN = "types_open" open types,
+        TYPES_CLOSE = "types_close" close types,
+        PARAMS_OPEN = "params_open" open params,
+        PARAMS_CLOSE = "params_close" close params,
+        LBRACE = "{" open arrays,
+        RBRACE = "}" close arrays,
+        MEMBERS_OPEN = "members_open" open members,
+        MEMBERS_CLOSE = "members_close" close members,
+        ATTRIBUTE_OPEN = "<" open attributes,
+        ATTRIBUTE_CLOSE = ">" close attributes,
+        BEGIN = "begin" open blocks,
+        END = "end" close blocks,
+
+        NEWLINE = "newline",
+        ALSO = "also",
+        LABEL = "label_name",
+        COMMA = ",",
+        /// The space before the arguments of a call without parentheses.
+        ARGUMENT = "argument_space",
+        ARGUMENT_COMMA = "argument_comma",
+        DOT = ".",
+        ASSIGN = "=",
+        UPDATE = "update_operator",
+        NAMED = ":=",
+        QUESTION = "?",
+
+        RANGE = "range_operator",
+        XOR = "xor",
+        OR = "or_operator",
+        AND = "and_operator",
+        NOT = "not",
+        COMPARE = "comparison_operator",
+        KW_IS = "is",
+        SHIFT = "shift_operator",
+        JOIN = "&",
+        PLUS = "additive_operator",
+        MODULO = "mod",
+        QUOTIENT = "integer_division",
+        TIMES = "multiplicative_operator",
+        PREFIX = "prefix_operator",
+        POWER = "^",
+
+        IDENT = "identifier",
+        CONSTANT = "constant",
+        STRING = "string",
+        BAD_STRING = "bad_string" bad,
+
+        MODIFIER = "modifier",
+        ROUTINE = "routine",
+        TYPE = "type",
+        LAMBDA_WORD = "lambda_word",
+        QUERY_WORD = "query_word",
+        QUERY_IN = "query_in",
+        JUMP = "jump",
+        ELSEIF = "elseif",
+        KW_AS = "as",
+        KW_NEW = "new",
+        KW_WITH = "with",
+        KW_FROM = "from",
+        KW_IF = "if",
+        KW_THEN = "then",
+        KW_ELSE = "else",
+        KW_FOR = "for",
+        KW_EACH = "each",
+        KW_IN = "in",
+        KW_DO = "do",
+        KW_WHILE = "while",
+        KW_UNTIL = "until",
+        KW_SELECT = "select",
+        KW_CASE = "case",
+        KW_TRY = "try",
+        KW_CATCH = "catch",
+        KW_WHEN = "when",
+        KW_FINALLY = "finally",
+        KW_USING = "using",
+        KW_SYNCLOCK = "synclock",
+        KW_RETURN = "return",
+        KW_YIELD = "yield",
+        KW_THROW = "throw",
+        KW_ERROR = "error_word",
+        KW_ERASE = "erase",
+        KW_REDIM = "redim",
+        KW_PRESERVE = "preserve",
+        KW_ADDHANDLER = "addhandler",
+        KW_REMOVEHANDLER = "removehandler",
+        KW_RAISEEVENT = "raiseevent",
+        KW_IMPORTS = "imports",
+        KW_INHERITS = "inherits",
+        KW_IMPLEMENTS = "implements",
+        KW_HANDLES = "handles",
+        KW_LIB = "lib",
+        KW_ALIAS = "alias",
+    }
+
+    module: _lines,
+    _lines: (NEWLINE | _statement | _clause)*,
+    body: BEGIN _lines END,
+    _list: _expression ("," [_expression])*,
+
+    _statement:
+        attribute_list
+        | label_statement
+        | declaration
+        | routine_definition
+        | type_definition
+        | if_statement
+        | for_statement
+        | do_statement
+        | while_statement
+        | select_statement
+        | try_statement
+        | with_statement
+        | using_statement
+        | synclock_statement
+        | return_statement
+        | yield_statement
+        | throw_statement
+        | error_statement
+        | erase_statement
+        | redim_statement
+        | add_handler_statement
+        | remove_handler_statement
+        | raise_event_statement
+        | imports_statement
+        | inherits_statement
+        | implements_statement
+        | jump_statement
+        | expression_statement,
+    /// What divides the body of a statement.
+    _clause: elseif_clause | else_clause | case_clause | catch_clause | finally_clause,
+
+    attribute_list: ATTRIBUTE_OPEN (LABEL | _expression | ",")* ATTRIBUTE_CLOSE,
+    label_statement: LABEL,
+    expression_statement: _list,
+
+    /// `Private a, b As C = d`, `Public Sub e()`
+    declaration: MODIFIER+ [routine_definition | type_definition | _list],
+    routine_definition: ROUTINE [IDENT] _header* [body],
+    _header: type_arguments | parameters | as_clause | initial_value | library | handles_clause | implements_clause,
+    parameters: PARAMS_OPEN (_expression | "," | MODIFIER | attribute_list)* PARAMS_CLOSE,
+    initial_value: ASSIGN [_expression],
+    library: ("lib" | "alias") [_expression],
+    handles_clause: "handles" [_list],
+    implements_clause: "implements" [_list],
+    type_definition: TYPE (IDENT | DOT | type_arguments | as_clause)* [body],
+    as_clause: "as" attribute_list* [_expression@type],
+
+    /// `If a Then` and its lines, or what stands on the same line.
+    if_statement: "if" [_expression] ["then"] [body | _inline],
+    _inline: inline_body [else_clause [inline_body]] | else_clause [inline_body],
+    inline_body: (ALSO | _statement)+,
+    elseif_clause: ELSEIF [_expression] ["then"],
+    else_clause: "else",
+    for_statement: "for" ["each"] [_expression] ["in" [_expression]] [body] [_expression],
+    do_statement: "do" [_until] [body] [_until],
+    _until: while_clause | until_clause,
+    while_clause: "while" [_expression],
+    until_clause: "until" [_expression],
+    while_statement: "while" [_expression] [body],
+    select_statement: "select" [_expression] [body],
+    case_clause: "case" ["else" | _list],
+    try_statement: "try" [body],
+    catch_clause: "catch" [_expression] [when_clause],
+    when_clause: "when" [_expression],
+    finally_clause: "finally",
+    with_statement: "with" [_expression] [body],
+    using_statement: "using" [_list] [body],
+    synclock_statement: "synclock" [_expression] [body],
+
+    return_statement: "return" [_expression],
+    yield_statement: "yield" [_expression],
+    throw_statement: "throw" [_list],
+    error_statement: "error_word" [_list],
+    erase_statement: "erase" [_list],
+    redim_statement: "redim" ["preserve"] [_list],
+    add_handler_statement: "addhandler" [_list],
+    remove_handler_statement: "removehandler" [_list],
+    raise_event_statement: "raiseevent" [_expression],
+    imports_statement: "imports" [_list],
+    inherits_statement: "inherits" [_list],
+    implements_statement: "implements" [_list],
+    /// `Exit Sub`, `GoTo a`, `On Error Resume Next`, `Option Strict On`
+    jump_statement: JUMP (IDENT | CONSTANT | "," | PREFIX)*,
+
+    _expression: precedence _primary {
+        right ASSIGN => assignment,
+        right UPDATE => assignment,
+        right NAMED => named_argument,
+        postfix as_clause => typed,
+        left RANGE => binary,
+        left XOR => binary,
+        left OR => binary,
+        left AND => binary,
+        prefix NOT => unary,
+        left COMPARE => binary,
+        left KW_IS => type_test,
+        left SHIFT => binary,
+        left JOIN => binary,
+        left PLUS => binary,
+        left MODULO => binary,
+        left QUOTIENT => binary,
+        left TIMES => binary,
+        prefix PREFIX => unary,
+        left POWER => binary,
+        type: postfix QUESTION => nullable,
+        postfix member_access => member,
+        postfix call_arguments => call,
+        postfix type_arguments => generic,
+        postfix bounds => array_type,
+        postfix command_arguments => command_call,
+    },
+
+    member_access: DOT [IDENT],
+    call_arguments: CALL_OPEN _items CALL_CLOSE,
+    type_arguments: TYPES_OPEN (_expression | "," | MODIFIER)* TYPES_CLOSE,
+    bounds: BOUNDS_OPEN _items BOUNDS_CLOSE,
+    command_arguments: ARGUMENT [_expression] (ARGUMENT_COMMA [_expression])*,
+    _items: (_expression | ",")*,
+
+    _primary:
+        IDENT
+        | CONSTANT
+        | STRING
+        | with_member
+        | parenthesized_expression
+        | array
+        | members
+        | new_expression
+        | lambda
+        | query,
+
+    /// `.a`, a member of what the `With` around it is about.
+    with_member: member_access,
+    parenthesized_expression: "(" _items ")",
+    array: "{" _items "}",
+    members: MEMBERS_OPEN (_expression | "," | MODIFIER)* MEMBERS_CLOSE,
+    new_expression: "new" [type_name] [call_arguments] bounds* [initializer | array],
+    type_name: IDENT (member_access | type_arguments)*,
+    initializer: ("with" | "from") [members | array],
+    lambda: LAMBDA_WORD [parameters] [as_clause] [body | lambda_branch | _lambda_result],
+    _lambda_result: ["throw" | "raiseevent" | "return"] _expression,
+    lambda_branch: "if" _expression ["then"] _expression ["else" _expression],
+    query: QUERY_WORD (&QUERY_WORD QUERY_WORD | query_source | _expression | ",")*,
+    query_source: QUERY_IN [_expression],
+} }
+
+thread_local! {
+    /// The brackets and blocks open in the file being lexed. A file is lexed in
+    /// one pass from its first byte, where the cutter starts again.
+    static CUTTER: RefCell<Cutter> = RefCell::new(Cutter::default());
