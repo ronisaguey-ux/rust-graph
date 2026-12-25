@@ -611,24 +611,13 @@ impl<'a> Walker<'a> {
     }
 
     /// The path segment a Java node names where the shared arms stop short:
-    /// `(Outer.Impl) ret` is a cast whose type is a path, and naming only its
-    /// last segment dropped `Outer.` from the target list
-    /// (`((AbstractPoolEntry.MethodHandleEntryImpl) ret).sym = descriptor`, 3
-    /// rows). An intersection cast joins its types, and only the first is the
-    /// leftmost segment the receiver rename applies to.
+    /// `((Outer.Impl) ret).sym` is a member of `ret`, whatever the cast calls
+    /// its type.
     pub(super) fn java_path_segment(&self, id: u32, root: bool) -> Option<String> {
         match self.kind(id) {
-            "cast_type" => {
-                let mut out = String::new();
-                let mut first = true;
-                for child in self.children(id) {
-                    if self.is_layout(child) || matches!(self.kind(child), "(" | ")" | "&") {
-                        continue;
-                    }
-                    out.push_str(&self.decl_path_seg(child, root && first));
-                    first = false;
-                }
-                Some(out)
+            "cast_expression" => {
+                let operand = self.children(id).into_iter().rev().find(|&child| !self.is_layout(child))?;
+                Some(self.decl_path_seg(operand, root))
             }
             _ => None,
         }
