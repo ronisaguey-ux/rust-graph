@@ -84,10 +84,8 @@ pub struct Language {
     pub inline_openers: &'static [&'static str],
     pub imports: Imports,
     pub import_words: &'static [&'static str],
-    /// Parameters every function has implicitly (`@_`, `$1`).
+    /// Parameters every function has implicitly (`$1`).
     pub implicit_params: &'static [&'static str],
-    /// Words that read the next argument (`shift`).
-    pub arg_words: &'static [&'static str],
     /// Words whose next name is called (`CALL X`, `PERFORM X`).
     pub call_words: &'static [&'static str],
     /// `<<EOF` bodies are string data.
@@ -130,7 +128,6 @@ const BASE: Language = Language {
     imports: Imports::None,
     import_words: &[],
     implicit_params: &[],
-    arg_words: &[],
     call_words: &[],
     heredocs: false,
     type_first: false,
@@ -189,17 +186,10 @@ pub const PERL: Language = Language {
     extensions: &["pm"],
     line_comments: HASH_COMMENT,
     block_comments: &[],
-    interp: Interp::Dollar,
-    sigils: true,
-    regex_literals: true,
-    command_calls: true,
     defs: &["sub"],
     classes: &["package"],
     imports: Imports::Path,
     import_words: &["use", "require"],
-    implicit_params: &["_"],
-    arg_words: &["shift"],
-    heredocs: true,
     ..BASE
 };
 

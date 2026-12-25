@@ -2753,10 +2753,6 @@ impl Emit<'_> {
             out.push_str(&value);
             return;
         }
-        if self.lang.arg_words.contains(&word.as_str()) {
-            out.push_str("[\"n\",\"_\"]");
-            return;
-        }
         // `++i` and `i++`: an increment is not a read of the variable, and the
         // CST writes the whole update expression as a constant. Reading the
         // name here made the file lose a value the source never produced.
