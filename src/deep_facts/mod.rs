@@ -6371,7 +6371,9 @@ impl<'a> Walker<'a> {
         // `declare` is not a value either.
         if self.facts.tag == "TS" && def.kind == "function_declaration" {
             let body = self.children(id).iter().any(|&child| matches!(self.kind(child), "statement_block"));
-            let ambient = self.line_text(line).is_some_and(|text| text.contains("declare "));
+            let ambient = self
+                .line_bytes(line)
+                .is_some_and(|text| text.windows(8).any(|window| window == b"declare "));
             if !body && !ambient {
                 return;
             }
@@ -6617,7 +6619,9 @@ impl<'a> Walker<'a> {
             // exists for other files to call, so it is exported even without an
             // `export` keyword (every .d.ts declaration is written this way).
             "JS" | "TS" => {
-                let ambient = self.line_text(self.line(id)).is_some_and(|text| text.trim_start().starts_with("declare "));
+                let ambient = self
+                    .line_bytes(self.line(id))
+                    .is_some_and(|text| text.trim_ascii_start().starts_with(b"declare "));
                 if self.export_depth > 0 || ambient { VIS_PUBLIC } else { VIS_PRIVATE }
             }
             _ => VIS_PRIVATE,

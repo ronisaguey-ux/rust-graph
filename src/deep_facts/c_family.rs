@@ -1818,15 +1818,22 @@ impl<'a> Walker<'a> {
         form
     }
 
-    /// One source line, without its break, when it is in range.
-    pub(crate) fn line_text(&self, line: u32) -> Option<String> {
+    /// One source line as borrowed bytes, without its break, when it is in
+    /// range. No copy: on a minified file the one line is the whole source.
+    pub(crate) fn line_bytes(&self, line: u32) -> Option<&'a [u8]> {
+        let src: &'a [u8] = self.src;
         let start = self.line_starts.get(line.saturating_sub(1) as usize).copied()?;
         let end = self
             .line_starts
             .get(line as usize)
             .copied()
-            .unwrap_or(self.src.len() as u32);
-        Some(String::from_utf8_lossy(&self.src[start as usize..end as usize]).trim_end().to_string())
+            .unwrap_or(src.len() as u32);
+        Some(&src[start as usize..end as usize])
+    }
+
+    /// One source line, without its break, when it is in range.
+    pub(crate) fn line_text(&self, line: u32) -> Option<String> {
+        Some(String::from_utf8_lossy(self.line_bytes(line)?).trim_end().to_string())
     }
 
     /// A parameter list as the lexer reads it: the last name of each
