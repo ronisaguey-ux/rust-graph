@@ -26,6 +26,7 @@ pub mod fsharp;
 pub mod groovy;
 pub mod pascal;
 pub mod powershell;
+#[path = "visual_basic_rules.rs"]
 pub mod visual_basic;
 pub mod visual_basic_scan;
 pub mod visual_basic_tokens;

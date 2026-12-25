@@ -71,6 +71,7 @@ mod sql;
 mod swift;
 mod tcl;
 mod typescript;
+#[path = "vbnet_walk.rs"]
 mod vbnet;
 mod zig;
 mod go;
@@ -874,6 +875,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_julia();
     } else if matches!(lang, Lang::Crystal | Lang::Ruby) {
         walker.run_crystal();
+    } else if lang == Lang::VisualBasic {
+        walker.run_vbnet();
     } else if lang == Lang::Nim {
         walker.run_nim();
     } else if lang == Lang::Erlang {
@@ -1008,11 +1011,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Clojure {
         walker.augment_clojure();
-    }
-    if lang == Lang::VisualBasic {
-        walker.augment_vb();
-        walker.augment_vb_r49();
-        walker.augment_vbnet_r52();
     }
     if lang == Lang::Cobol {
         walker.augment_cobol();
