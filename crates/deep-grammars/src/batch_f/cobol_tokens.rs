@@ -710,3 +710,100 @@ impl Cutter {
         self.copied = matches!(self.division, Division::Environment | Division::Data);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Class‹text›` for all but blanks and comments.
+    fn read(src: &str) -> String {
+        let found = cut(src.as_bytes());
+        let mut at = 0;
+        let mut out = Vec::new();
+        for token in &found.tokens {
+            assert_eq!(token.start, at, "a token starts where the one before it ends");
+            at = token.end;
+            if !matches!(token.class, Class::Blank | Class::Comment) {
+                out.push(format!("{:?}‹{}›", token.class, &src[token.start..token.end]));
+            }
+        }
+        assert_eq!(at, src.len());
+        out.join(" ")
+    }
+
+    /// The statements of a program, in fixed form.
+    fn body(statements: &str) -> String {
+        let head = "       PROCEDURE DIVISION.\n       A-1.\n           ";
+        let found = read(&format!("{head}{statements}\n"));
+        found.split_once("Paragraph‹A-1› Period‹.› ").map(|(_, rest)| rest.to_string()).unwrap_or(found)
+    }
+
+    #[test]
+    fn a_verb_in_a_name_is_no_verb() {
+        assert_eq!(body("MOVE MOVE-A TO B."), "Verb‹MOVE› Name‹MOVE-A› Word‹TO› Name‹B› Period‹.›");
+    }
+
+    #[test]
+    fn a_phrase_belongs_to_the_verb_before_it() {
+        let read = body("READ F AT END STOP RUN NOT AT END ADD 1 TO N END-READ.");
+        assert_eq!(read.matches("Phrased‹READ›").count(), 1, "{read}");
+        assert_eq!(read.matches("Phrase‹").count(), 2, "{read}");
+        assert!(read.contains("EndPhrased‹END-READ›"), "{read}");
+    }
+
+    #[test]
+    fn a_perform_holds_statements_or_names_a_paragraph() {
+        assert!(body("PERFORM A-1 UNTIL X = 1.").starts_with("Perform‹"));
+        assert!(body("PERFORM UNTIL X = 1 ADD 1 TO X END-PERFORM.").starts_with("Loop‹"));
+    }
+
+    #[test]
+    fn host_names_in_sql_are_names() {
+        let read = body("EXEC SQL SELECT A.B INTO :C FROM D END-EXEC.");
+        assert!(read.contains("Operator‹:› Name‹C›"), "{read}");
+        assert!(!read.contains("Name‹B›"), "{read}");
+    }
+
+    #[test]
+    fn a_literal_goes_on_in_the_next_line() {
+        let first = format!("{:<72}", "           MOVE 'ONE");
+        let src = format!("       PROCEDURE DIVISION.\n{first}\n      -    ' TWO' TO B.\n");
+        let read = read(&src);
+        assert_eq!(read.matches("Text‹").count(), 1, "{read}");
+        assert!(read.ends_with("Word‹TO› Name‹B› Period‹.›"), "{read}");
+    }
+
+    #[test]
+    fn a_word_out_of_place_among_remarks_is_passed_over() {
+        for word in ["PROCEDURE.", "MOVE SECTION.", "END.", "DATA DIV."] {
+            let read = read(&format!("       PROGRAM-ID. A.\n       {word}\n       PROCEDURE DIVISION.\n"));
+            assert!(read.ends_with("Division‹PROCEDURE› Word‹DIVISION› Period‹.›"), "{read}");
+        }
+    }
+
+    #[test]
+    fn a_bracket_ends_with_its_statement() {
+        let found = body("COMPUTE A = (B + 1 MOVE C (1) TO D.");
+        assert!(found.starts_with("Verb‹COMPUTE› Name‹A› Operator‹=› Stray‹(› Name‹B›"), "{found}");
+        assert!(found.ends_with("Verb‹MOVE› Name‹C› Open‹(› Constant‹1› Close‹)› Word‹TO› Name‹D› Period‹.›"), "{found}");
+    }
+
+    #[test]
+    fn what_xml_suppresses_starts_no_statement() {
+        let found = body("EVALUATE A WHEN 1 XML GENERATE B FROM C SUPPRESS D WHEN SPACES END-XML WHEN 2 STOP RUN END-EVALUATE.");
+        assert_eq!(found.matches("When‹").count(), 2, "{found}");
+        assert!(found.contains("Word‹SUPPRESS› Name‹D› Word‹WHEN› Constant‹SPACES› EndVerb‹END-XML›"), "{found}");
+    }
+
+    #[test]
+    fn a_picture_is_one_token() {
+        let read = read("       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 A PIC S9(4)V9(2).\n");
+        assert!(read.ends_with("Picture‹S9(4)V9(2)› Period‹.›"), "{read}");
+    }
+
+    #[test]
+    fn free_form_starts_anywhere() {
+        let read = read("identification division.\nprogram-id. a.\nprocedure division.\nmain.\n  display 'x'.\n");
+        assert!(read.ends_with("Paragraph‹main› Period‹.› Verb‹display› Text‹'x'› Period‹.›"), "{read}");
+    }
+}
