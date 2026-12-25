@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PUBLIC};
 use crate::index::{family, hash, Index, Row};
+use crate::lexer::perl_scan;
 
 const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
@@ -552,7 +553,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let is_c_family = self.index.families[from as usize] == family("C");
         // A header is included as `"a.hrl"`, a module is called as `a`.
         let is_header = module.ends_with(".hrl");
-        if module.contains('/') || is_c_family || is_header || module.ends_with(".rb") || module.ends_with(".php") {
+        // `require "lib.pl"` names a file, `use A::B` a package.
+        let is_script = self.index.families[from as usize] == family("PL") && (module.ends_with(".pl") || module.ends_with(".pm"));
+        if module.contains('/') || is_c_family || is_header || is_script || module.ends_with(".rb") || module.ends_with(".php") {
             if let Some(hit) = join(dir, module).and_then(|path| self.exact(&path, from)) {
                 return Some(hit);
             }
@@ -797,6 +800,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
                 continue;
             }
+            if self.index.families[file as usize] == family("PL") {
+                if let Some(row) = self.package_file(file, &base).and_then(|owner| self.method(owner, &base, name, depth + 1)) {
+                    return Some(row);
+                }
+                continue;
+            }
             let imports = self.source.imports_of(file);
             for import in imports.iter().filter(|import| import.alias == base) {
                 if let Some((owner_file, class_name)) = self.class_through(import, file) {
@@ -825,6 +834,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         for base in self.source.bases_of(file, class) {
             if self.index.class_in(file, hash(&base)) {
                 if let Some(row) = self.method(file, &base, name, depth + 1) {
+                    return Some(row);
+                }
+                continue;
+            }
+            if self.index.families[file as usize] == family("PL") {
+                if let Some(row) = self.package_file(file, &base).and_then(|owner| self.method(owner, &base, name, depth + 1)) {
                     return Some(row);
                 }
                 continue;
@@ -1069,10 +1084,15 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         None
     }
 
-    /// The write-name of a class row: `A` for both `A` and `A.__init__`.
+    /// The write-name of a class row: `A` for both `A` and `A.__init__`. A
+    /// package of Perl has dots in its own name.
     fn class_name(&self, row: &Row) -> Option<String> {
         let id = self.index.id(row);
         let key = id.rsplit_once(':')?.1;
+        if self.index.families[row.file as usize] == family("PL") {
+            let class = if row.kind == KIND_CLASS { key } else { key.rsplit_once('.')?.0 };
+            return Some(class.to_string());
+        }
         Some(key.split('.').next()?.to_string())
     }
 
@@ -1291,7 +1311,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 // exists but could not be typed is not that case: the call is
                 // on a value whose class the tree does not state, so it stays
                 // open rather than borrowing an unrelated member of the name.
-                if receiver.is_some() {
+                if receiver.is_some() || facts.tag == "PL" {
                     return Outcome::Unknown;
                 }
                 return self.call(name, file, &symbol.owner, facts, scope);
@@ -1338,9 +1358,105 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
     }
 
+    /// The file of the package `name`: the one that is read, the one that `use`
+    /// would load, or the only one that declares it.
+    fn package_file(&self, file: u32, name: &str) -> Option<u32> {
+        let holds = |file: &u32| self.index.class_in(*file, hash(name));
+        if holds(&file) {
+            return Some(file);
+        }
+        if let Some(found) = self.module_file(name, file).filter(holds) {
+            return Some(found);
+        }
+        let mut found = self.index.named(hash(name)).into_iter().filter(|row| row.kind == KIND_CLASS);
+        let only = found.next().map(|row| row.file).filter(|only| self.index.families[*only as usize] == family("PL"))?;
+        found.all(|row| row.file == only).then_some(only)
+    }
+
+    /// What `path` calls in the package `class` of a Perl file. Before the last
+    /// dot stands a package, `self`, or a variable; without one it is a function
+    /// of this package, of the language, or one that `use` brought in.
+    fn perl(&mut self, path: &str, file: u32, class: &str, facts: &Facts) -> Outcome {
+        let bound = |row: Row, tag: Tag, strategy: &'static str| {
+            Outcome::Bound(Bound { row, tag, strategy, constructor: false })
+        };
+        let Some((owner, name)) = path.rsplit_once('.') else {
+            for import in facts.imports.iter().filter(|import| !import.name.is_empty() && import.alias == path) {
+                let found = self.package_file(file, &import.module).and_then(|target| self.method(target, &import.module, &import.name, 0));
+                return match found {
+                    Some(row) => bound(row, Tag::Extracted, "import"),
+                    None => Outcome::External(format!("{}.{}", import.module, import.name)),
+                };
+            }
+            if perl_scan::arity(path.as_bytes()).is_some() {
+                return Outcome::Unknown;
+            }
+            let own = if class.is_empty() { self.index.top_level(file, hash(path)) } else { self.index.member(file, hash(class), hash(path)) };
+            if let Some(row) = own.filter(|row| row.kind != KIND_CLASS) {
+                return bound(row, Tag::Extracted, if class.is_empty() { "same-file" } else { "same-class" });
+            }
+            // What runs in a package outside of its functions is of the file,
+            // and `sub A::b` may stand in another package than `A`.
+            let apart = class.is_empty() || !self.index.class_in(file, hash(class));
+            if let Some(row) = self.same_file_member(file, path).filter(|_| apart) {
+                return bound(row, Tag::Extracted, "same-file-member");
+            }
+            for import in facts.imports.iter().rev() {
+                // `require "lib.pl"` adds to the package it stands in.
+                let row = if import.kind == IMPORT_STAR {
+                    self.package_file(file, &import.module).and_then(|target| self.index.member(target, hash(&import.module), hash(path)))
+                } else if import.module.ends_with(".pl") {
+                    self.module_file(&import.module, file).and_then(|target| self.index.top_level(target, hash(path)))
+                } else {
+                    None
+                };
+                if let Some(row) = row {
+                    return bound(row, Tag::Inferred, "star-import");
+                }
+            }
+            return Outcome::Unknown;
+        };
+        match owner {
+            "self" if class.is_empty() => {
+                let found = self.unique_member(file, name);
+                return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Inferred, "this-member"));
+            }
+            "self" => {
+                let found = self.method(file, class, name, 0);
+                return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Extracted, "same-class"));
+            }
+            "SUPER" => {
+                let found = self.overridden(file, class, name);
+                return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Extracted, "super"));
+            }
+            _ => {}
+        }
+        let known = facts.vars.iter().find(|(name, _)| name == owner).map(|(_, class)| class.as_str());
+        let strategy = if known.is_some() { "typed-variable" } else { "package" };
+        let package = known.unwrap_or(owner);
+        let imported = facts.imports.iter().any(|import| import.alias == package);
+        // `$file->close` is no function of a package `file`.
+        if known.is_some() || imported || self.index.class_in(file, hash(package)) || package.starts_with(char::is_uppercase) {
+            if let Some(target) = self.package_file(file, package) {
+                if let Some(row) = self.method(target, package, name, 0) {
+                    return bound(row, Tag::Inferred, strategy);
+                }
+                // It is made by a constructor that is not in the tree.
+                if let Some(row) = self.index.top_level(target, hash(package)).filter(|_| name == "new") {
+                    return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy, constructor: true });
+                }
+                return Outcome::Unknown;
+            }
+        }
+        if imported { Outcome::External(format!("{package}.{name}")) } else { Outcome::Unknown }
+    }
+
     pub fn call(&mut self, path: &str, file: u32, class: &str, facts: &Facts, scope: Scope) -> Outcome {
         if path.starts_with('.') && facts.tag != "NIM" {
             return Outcome::Unknown;
+        }
+        if facts.tag == "PL" {
+            return self.perl(path, file, class, facts);
         }
         if let Some((class, method)) = path.split_once("().") {
             let class = class.rsplit('.').next().unwrap_or(class);
