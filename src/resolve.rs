@@ -11,6 +11,8 @@ use crate::lexer::perl_scan;
 
 const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
+/// The modules of Lua that one name can stand for in a file.
+const MAX_SHARED: usize = 8;
 /// The contracts that one contract of Solidity may inherit from.
 const MAX_LINEAGE: usize = 128;
 const MAX_DEAD_ENDS: usize = 1 << 16;
@@ -334,6 +336,8 @@ pub struct Resolver<'a, S: ImportSource> {
     /// The call being resolved writes its target: prefer the setter of an
     /// accessor pair over the getter.
     prefer_setter: bool,
+    /// The table that each Lua file returns.
+    tables: HashMap<u32, Rc<str>>,
 }
 
 
@@ -439,6 +443,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             var_types: None,
             import_index: None,
             prefer_setter: false,
+            tables: HashMap::new(),
         }
     }
 
@@ -487,7 +492,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         || (!ext.is_empty()
                             && path.strip_prefix(stem_path).is_some_and(|rest| {
                                 rest.strip_prefix('/').is_some_and(|name| {
-                                    name.strip_suffix(ext).is_some_and(|stem| matches!(stem, "__init__" | "index" | "mod" | "package"))
+                                    name == "init.lua"
+                                        || name.strip_suffix(ext).is_some_and(|stem| matches!(stem, "__init__" | "index" | "mod" | "package"))
                                 })
                             }))
                 })
@@ -509,7 +515,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             let path = self.index.paths[*candidate as usize].as_str();
             // A header of Erlang is no module: only its whole name finds it.
             let stem = path.rsplit_once('.').filter(|pair| pair.1 != "hrl").map_or(path, |pair| pair.0);
-            let package = stem.rsplit_once('/').filter(|pair| matches!(pair.1, "__init__" | "index" | "mod" | "package")).map_or(stem, |pair| pair.0);
+            let package = stem
+                .rsplit_once('/')
+                .filter(|pair| matches!(pair.1, "__init__" | "index" | "mod" | "package") || path.ends_with("/init.lua"))
+                .map_or(stem, |pair| pair.0);
             if stem.ends_with(&wanted) || package.ends_with(&wanted) || path.ends_with(&wanted) {
                 if found.is_some() {
                     return None;
@@ -677,7 +686,20 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         let path = module.replace("::", "/").replace('.', "/");
         let sibling = join(dir, &path).and_then(|target| self.exact(&target, from));
-        self.exact(&path, from).or(sibling).or_else(|| self.by_suffix(&path, from))
+        let far = || self.by_suffix(&path, from).filter(|found| module.contains('.') || self.can_require(*found, from));
+        self.exact(&path, from).or(sibling).or_else(far)
+    }
+
+    /// Whether the Lua file `found` is what one word names in `from`. The word
+    /// is looked up where the packages start: above `from`, or in a directory
+    /// that is there for them. `cjson` is not the `cjson` of `app.tools`.
+    fn can_require(&self, found: u32, from: u32) -> bool {
+        let path = |file: u32| self.index.paths[file as usize].as_str();
+        let found = path(found);
+        let root = parent(if found.ends_with("/init.lua") { parent(found) } else { found });
+        self.index.families[from as usize] != family("LUA")
+            || path(from).strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+            || matches!(root.rsplit('/').next(), Some("src" | "lib" | "lua"))
     }
 
     /// `names` looked up in a file, following what that file re-exports.
@@ -927,6 +949,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             let imports = self.source.imports_of(file);
             for import in imports.iter().filter(|import| import.alias == base) {
+                if self.index.families[file as usize] == family("LUA") {
+                    if let Some((row, _)) = self.required(import, &[name], file, depth + 1) {
+                        return Some(row);
+                    }
+                    continue;
+                }
                 if let Some((owner_file, class_name)) = self.class_through(import, file) {
                     if let Some(row) = self.method(owner_file, &class_name, name, depth + 1) {
                         return Some(row);
@@ -968,6 +996,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             let imports = self.source.imports_of(file);
             for import in imports.iter().filter(|import| import.alias == base) {
+                if self.index.families[file as usize] == family("LUA") {
+                    if let Some((row, _)) = self.required(import, &[name], file, depth + 1) {
+                        return Some(row);
+                    }
+                    continue;
+                }
                 if let Some((owner_file, class_name)) = self.class_through(import, file) {
                     if let Some(row) = self.method(owner_file, &class_name, name, depth + 1) {
                         return Some(row);
@@ -1719,12 +1753,156 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if imported { Outcome::External(format!("{package}.{name}")) } else { Outcome::Unknown }
     }
 
+    /// What `path` calls in a function of the table `class` of a Lua file. A
+    /// bare name is a function of this file, or a global that a file sets when
+    /// it is required. What stands before the last dot is `self`, a table of
+    /// this file, a module, or a variable that holds an object of one.
+    fn lua(&mut self, path: &str, file: u32, class: &str, facts: &Facts) -> Outcome {
+        let bound = |row: Row, tag: Tag, strategy: &'static str, constructor: bool| {
+            Outcome::Bound(Bound { row, tag, strategy, constructor })
+        };
+        let (owner, name) = path.rsplit_once('.').unwrap_or(("", path));
+        if owner.is_empty() {
+            if let Some(row) = self.index.top_level(file, hash(name)) {
+                return bound(row, Tag::Extracted, "same-file", row.kind == KIND_CLASS);
+            }
+        } else if owner == "self" {
+            let own = if class.is_empty() { None } else { self.method(file, class, name, 0) };
+            if let Some(row) = own {
+                return bound(row, Tag::Extracted, "same-class", false);
+            }
+            // `self` is of a function around this one, or a parameter: the only
+            // member of that name is meant.
+            let only = if class.is_empty() || class.starts_with("<anonymous>") { self.unique_member(file, name) } else { None };
+            return only.map_or(Outcome::Unknown, |row| bound(row, Tag::Inferred, "this-member", false));
+        } else if let Some(row) = self.method(file, owner, name, 0) {
+            return bound(row, Tag::Extracted, "same-file", false);
+        }
+        if let Some(outcome) = self.imported(path, file, facts) {
+            return outcome;
+        }
+        if owner.is_empty() {
+            for import in facts.imports.iter().filter(|import| import.kind == IMPORT_STAR) {
+                let row = self.module_file(&import.module, file).and_then(|target| self.index.top_level(target, hash(name)));
+                if let Some(row) = row.filter(|row| row.visibility == VIS_PUBLIC && row.kind == KIND_FUNCTION) {
+                    return bound(row, Tag::Extracted, "star-import", false);
+                }
+            }
+            return Outcome::Unknown;
+        }
+        let Some((_, held)) = facts.vars.iter().find(|(var, _)| var == owner) else { return Outcome::Unknown };
+        let found = self.method(file, held, name, 0).map(|row| bound(row, Tag::Inferred, "typed-variable", false));
+        match found.or_else(|| self.imported(&format!("{held}.{name}"), file, facts)) {
+            Some(Outcome::Bound(found)) => bound(found.row, Tag::Inferred, "typed-variable", false),
+            other => other.unwrap_or(Outcome::Unknown),
+        }
+    }
+
+    /// `path` in the modules that this file requires: the one with the longest
+    /// name that starts it. Two functions can each require another module under
+    /// one name, and then only what is the same in both is known.
+    fn imported(&mut self, path: &str, file: u32, facts: &Facts) -> Option<Outcome> {
+        self.ensure_imports(file, facts);
+        let head = path.split('.').next().unwrap_or("");
+        let indices = self.import_index.as_ref().and_then(|(_, _, by_head, _)| by_head.get(head))?.clone();
+        let rest_of = |alias: &str| path.strip_prefix(alias).filter(|rest| rest.is_empty() || rest.starts_with('.'));
+        let width = indices.iter().map(|at| &facts.imports[*at].alias).filter(|alias| rest_of(alias).is_some()).map(String::len).max()?;
+        let rest: Vec<&str> = path[width..].split('.').skip(1).collect();
+        let (mut found, mut outside, mut seen): (Option<(Row, bool)>, Option<String>, Vec<(&str, &str)>) = (None, None, Vec::new());
+        for import in indices.iter().map(|at| &facts.imports[*at]).filter(|import| import.alias == path[..width]) {
+            if seen.contains(&(import.module.as_str(), import.name.as_str())) {
+                continue;
+            }
+            if seen.len() == MAX_SHARED {
+                return Some(Outcome::Ambiguous);
+            }
+            seen.push((&import.module, &import.name));
+            match self.required(import, &rest, file, 0) {
+                Some(hit) if found.is_some_and(|(row, _)| (row.file, row.key_at) != (hit.0.file, hit.0.key_at)) => return Some(Outcome::Ambiguous),
+                Some(hit) => found = Some(hit),
+                None => {
+                    let parts = [import.module.as_str(), &import.name].into_iter().chain(rest.iter().copied());
+                    outside = Some(parts.filter(|part| !part.is_empty()).collect::<Vec<&str>>().join("."));
+                }
+            }
+        }
+        let bound = |(row, constructor)| Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "import", constructor });
+        found.map(bound).or(outside.map(Outcome::External))
+    }
+
+    /// `names` in the value that a `require` gives in the file `from`.
+    fn required(&mut self, import: &Import, names: &[&str], from: u32, depth: usize) -> Option<(Row, bool)> {
+        let target = self.module_file(&import.module, from)?;
+        let picked: Vec<&str> = import.name.split('.').filter(|name| !name.is_empty()).chain(names.iter().copied()).collect();
+        self.exported(target, &picked, depth)
+    }
+
+    /// `names` in the value that a Lua file returns: a table of functions, one
+    /// function, or what another module gave to it.
+    fn exported(&mut self, file: u32, names: &[&str], depth: usize) -> Option<(Row, bool)> {
+        if depth > MAX_FOLLOW {
+            return None;
+        }
+        let table = self.returned_table(file);
+        let path = |names: &[&str]| std::iter::once(&*table).chain(names.iter().copied()).filter(|name| !name.is_empty()).collect::<Vec<&str>>().join(".");
+        let Some((&last, owners)) = names.split_last() else {
+            let mut shown = self.index.rows_in(file).iter().filter(|row| row.owner == 0 && row.kind == KIND_FUNCTION && row.visibility == VIS_PUBLIC);
+            let only = shown.next().copied().filter(|_| shown.next().is_none());
+            let function = self.index.top_level(file, hash("default")).or(only);
+            let class = if table.is_empty() { None } else { self.index.top_level(file, hash(&table)) };
+            return match function.filter(|_| class.is_none()) {
+                Some(row) => Some((row, false)),
+                None => self.handed_on(file, "default", &[], depth).or(class.map(|row| (row, true))),
+            };
+        };
+        if let Some(row) = self.method(file, &path(owners), last, depth) {
+            return Some((row, false));
+        }
+        if owners.is_empty() {
+            if let Some(row) = self.index.named_in(file, hash(last)).find(|row| row.owner == 0 && row.visibility == VIS_PUBLIC) {
+                return Some((*row, row.kind == KIND_CLASS));
+            }
+        }
+        for at in (1..=names.len()).rev() {
+            let name = names[..at].join(".");
+            for alias in [path(&names[..at]), format!("default.{name}"), name] {
+                if let Some(found) = self.handed_on(file, &alias, &names[at..], depth) {
+                    return Some(found);
+                }
+            }
+        }
+        self.handed_on(file, "default", names, depth)
+    }
+
+    /// `names` in what `file` itself requires as `alias`.
+    fn handed_on(&mut self, file: u32, alias: &str, names: &[&str], depth: usize) -> Option<(Row, bool)> {
+        let imports = self.source.imports_of(file);
+        let import = imports.iter().find(|import| import.kind != IMPORT_STAR && import.alias == alias)?;
+        self.required(import, names, file, depth + 1)
+    }
+
+    /// The name of the table that a Lua file returns, if functions are put into
+    /// it: `default` if it has none in the file.
+    fn returned_table(&mut self, file: u32) -> Rc<str> {
+        let index = self.index;
+        let name = self.tables.entry(file).or_insert_with(|| {
+            let shown = index.rows_in(file).iter().filter(|row| row.kind == KIND_CLASS && row.visibility == VIS_PUBLIC);
+            let names = shown.filter_map(|row| Some(index.id(row).rsplit_once(':')?.1.to_string()));
+            let first = names.min_by_key(String::len).unwrap_or_default();
+            if first.starts_with("default.") { "default".into() } else { first.into() }
+        });
+        name.clone()
+    }
+
     pub fn call(&mut self, path: &str, file: u32, class: &str, facts: &Facts, scope: Scope) -> Outcome {
         if path.starts_with('.') && facts.tag != "NIM" {
             return Outcome::Unknown;
         }
         if facts.tag == "PL" {
             return self.perl(path, file, class, facts);
+        }
+        if facts.tag == "LUA" {
+            return self.lua(path, file, class, facts);
         }
         if let Some((class, method)) = path.split_once("().") {
             let class = class.rsplit('.').next().unwrap_or(class);
