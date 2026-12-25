@@ -502,6 +502,31 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
     }
 
+    /// The file `COPY name` brings in: its name may be in other capitals and
+    /// without its extension. Of several, a copybook is meant before a program
+    /// and the one next to `from` before others.
+    fn copybook(&self, name: &str, from: u32) -> Option<u32> {
+        let dir = parent(&self.index.paths[from as usize]);
+        let file = name.rsplit(['/', '\\']).next()?;
+        let stem = file.split('.').next()?;
+        let found = |candidate: &u32| {
+            let path = self.index.paths[*candidate as usize].as_str();
+            let (_, extension) = path.rsplit_once('.')?;
+            let whole = path.rsplit('/').next()?.eq_ignore_ascii_case(file);
+            let is_named = whole || (stem == file && self.index.families[*candidate as usize] == family("COBOL"));
+            is_named.then_some((extension.eq_ignore_ascii_case("cpy") || whole, parent(path) == dir, *candidate))
+        };
+        let spellings = std::collections::BTreeSet::from([stem.to_string(), stem.to_uppercase(), stem.to_lowercase()]);
+        let files = spellings.iter().flat_map(|stem| self.index.candidates(stem));
+        let mut files: Vec<_> = files.filter(|file| **file != from).filter_map(found).collect();
+        files.sort_unstable();
+        match files.as_slice() {
+            [.., before, last] if (before.0, before.1) == (last.0, last.1) => None,
+            [.., last] => Some(last.2),
+            [] => None,
+        }
+    }
+
     /// The crate root directory and module path of a Rust file, read off its
     /// path: `crates/x/src/a/b.rs` is module `a::b` under `crates/x/src`.
     fn rust_module(&self, file: u32) -> Option<(String, String)> {
@@ -594,6 +619,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if self.index.families[from as usize] == family("HS") {
             return self.haskell_module(&module.replace('.', "/"), from);
+        }
+        if self.index.families[from as usize] == family("COBOL") {
+            return self.copybook(module, from);
         }
         let is_c_family = self.index.families[from as usize] == family("C");
         // A header is included as `"a.hrl"`, a module is called as `a`.

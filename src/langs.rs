@@ -619,8 +619,9 @@ pub const LANGUAGES: &[Language] = &[
         case_insensitive: true,
         ident_extra: b"-",
         semicolons: false,
+        global_names: true,
+        member_calls: true,
         classes: &[],
-        call_words: &["perform", "call"],
         ..BASE
     },
     Language {
