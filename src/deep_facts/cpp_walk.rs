@@ -1,0 +1,370 @@
+//! C++ declarations. Their grammar tells apart what the words of a C
+//! declaration leave open, so nothing here reads the text again.
+
+use super::*;
+
+/// A type name in the source.
+pub(crate) struct TypeUse {
+    symbol: usize,
+    line: u32,
+    name: String,
+    made_with: Option<usize>,
+}
+
+/// Files the path that was read as a name, if there is one.
+fn cpp_end_name(path: &mut String, parts: &mut Vec<String>) {
+    if !path.is_empty() {
+        let mut part = String::from("[\"n\",");
+        push_string(&mut part, path);
+        part.push(']');
+        parts.push(part);
+        path.clear();
+    }
+}
+
+impl<'a> Walker<'a> {
+    /// The nodes C++ reads in its own way. `false` leaves the node to the arms
+    /// it shares with C.
+    pub(crate) fn enter_cpp(&mut self, id: u32) -> bool {
+        match self.kind(id) {
+            "declaration_statement" if self.c_enum_body(id).is_none() => self.cpp_declaration(id),
+            // `TEST(Suite, Name) { … }` defines a function outside of any other.
+            "macro_block" if !self.cpp_in_function() => {
+                let Some(name) = self.first_identifier(id) else { return false };
+                let index = self.add_symbol(name, String::new(), KIND_FUNCTION, self.line(id), Vec::new());
+                self.stack.push(Frame { node: id, symbol: index, class: String::new(), receiver: String::new(), container: false, defines: Some(index) });
+            }
+            "macro_block" | "macro_line" => {
+                if let (Some(name), Some(list)) = (self.first_identifier(id), self.child_of_kind(id, "arguments")) {
+                    let line = self.line(id);
+                    let index = self.push_call(name, line);
+                    let args = self.arguments(list);
+                    self.event(&format!("[\"x\",{line},[\"c\",{index},0,{args}]]"));
+                }
+            }
+            // `Flag<fits()>`: a call as a template argument reads like the type
+            // of a function that returns `fits`. The name is used in both.
+            "template_arguments" => {
+                let parts = self.children(id);
+                for pair in parts.windows(2) {
+                    let typed = matches!(self.kind(pair[0]), "plain_type_name" | "user_type_name" | "scoped_type_name");
+                    if let (true, "parameter_list", Some(path)) = (typed, self.kind(pair[1]), self.c_path(pair[0])) {
+                        self.push_call(path, self.line(pair[0]));
+                    }
+                }
+            }
+            // `CHECK(<, operator<(a, b))`: arguments that are no expressions.
+            "arguments" | "raw_group" => {
+                let parts = self.children(id);
+                for (at, &part) in parts.iter().enumerate() {
+                    if self.kind(part) != "operator" {
+                        continue;
+                    }
+                    let signs: Vec<u32> = parts[at + 1..].iter().copied().take_while(|&sign| self.kind(sign) != "raw_group").take(3).collect();
+                    if parts.get(at + 1 + signs.len()).is_some_and(|&group| self.kind(group) == "raw_group") {
+                        let name = signs.iter().fold(String::from("operator"), |name, &sign| name + &self.text_string(sign));
+                        self.push_call(name, self.line(part));
+                    }
+                }
+                return false;
+            }
+            "plain_type_name" | "user_type_name" | "scoped_type_name" | "qualified_expression" | "template_id_expression" => {
+                // The name of a function that is defined is written outside it.
+                let defined = self.children(self.frame().node).contains(&id) && self.child_of_kind(self.frame().node, "direct_declarator").is_none();
+                let symbol = if defined { self.stack[self.stack.len().saturating_sub(2)].symbol } else { self.frame().symbol };
+                for part in self.children(id) {
+                    if self.kind(part) == "identifier" {
+                        self.type_uses.push(TypeUse { symbol, line: self.line(part), name: self.text_string(part), made_with: None });
+                    }
+                }
+                return false;
+            }
+            "binary_expression" | "assignment_expression" | "subscript_expression" | "unary_expression" | "update_expression" => {
+                self.cpp_operator_use(id);
+                return false;
+            }
+            // A call that no value around it was read for.
+            "new_expression" => {
+                if let Some(class) = self.children(id).into_iter().find_map(|part| self.kind(part).ends_with("type_name").then(|| self.c_path(part)).flatten()) {
+                    let arguments = self.child_of_kind(id, "arguments").map_or(0, |list| self.cpp_count(list));
+                    self.cpp_made(&class, self.line(id), arguments);
+                }
+                return false;
+            }
+            "call_expression" => {
+                if let (Some(callee), Some(list)) = (self.child_of_kind(id, "identifier"), self.child_of_kind(id, "arguments")) {
+                    self.cpp_made(&self.text_string(callee), self.line(id), self.cpp_count(list));
+                    self.cpp_operator_use(id);
+                }
+                if !self.call_texts.contains_key(&id) {
+                    self.form(id);
+                }
+            }
+            "for_statement" => {
+                self.cpp_range(id);
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn cpp_count(&self, arguments: u32) -> usize {
+        let parts = self.children(arguments);
+        let commas = parts.iter().filter(|&&part| self.kind(part) == ",").count();
+        if parts.iter().any(|&part| !self.is_layout(part)) { commas + 1 } else { 0 }
+    }
+
+    /// An object of the type `class` is made, which calls its constructor.
+    fn cpp_made(&mut self, class: &str, line: u32, arguments: usize) {
+        let name = class.rsplit('.').next().unwrap_or_default().to_string();
+        self.type_uses.push(TypeUse { symbol: self.frame().symbol, line, name, made_with: Some(arguments) });
+    }
+
+    /// `a + b`, `a[0]`, `a(1)`: a use of the operator that this file declares
+    /// for the type of an operand.
+    fn cpp_operator_use(&mut self, id: u32) {
+        let parts = self.children(id);
+        let sign = match self.kind(id) {
+            "subscript_expression" => String::from("operator[]"),
+            "call_expression" => String::from("operator()"),
+            _ => {
+                let sign = parts.iter().find(|&&part| self.is_layout(part) && !self.text(part).is_empty());
+                let Some(&sign) = sign else { return };
+                format!("operator{}", self.text_string(sign).trim())
+            }
+        };
+        let declared = |owner: &str| self.facts.symbols.iter().any(|symbol| symbol.name == sign && symbol.owner == owner);
+        for operand in parts.iter().filter(|&&part| self.kind(part) == "identifier").map(|&part| self.text_string(part)) {
+            let Some((_, class)) = self.facts.vars.iter().rev().find(|(name, _)| *name == operand) else { continue };
+            let path = if declared(class) {
+                format!("{class}.{sign}")
+            } else if declared("") {
+                sign.clone()
+            } else {
+                continue;
+            };
+            let line = self.line(id);
+            self.push_call(path, line);
+            return;
+        }
+    }
+
+    /// Files the uses of the types this file declares: a type is referenced
+    /// where it is named, as a function is where it is called. The runtime calls
+    /// a constructor that takes the arguments, and the destructor of any object.
+    pub(crate) fn cpp_type_uses(&mut self) {
+        let classes: std::collections::HashSet<String> =
+            self.facts.symbols.iter().filter(|symbol| symbol.kind == KIND_CLASS).map(|symbol| symbol.name.clone()).collect();
+        let mut filed = std::collections::HashSet::new();
+        for TypeUse { symbol, line, name, made_with } in std::mem::take(&mut self.type_uses) {
+            if !classes.contains(&name) {
+                continue;
+            }
+            let symbols = &mut self.facts.symbols;
+            let symbol = match made_with {
+                None => symbol,
+                Some(count) if symbols.iter().any(|own| own.name == name && own.owner == name && own.params.len() == count) => {
+                    symbols.iter().position(|class| class.kind == KIND_CLASS && class.name == name).unwrap_or(symbol)
+                }
+                Some(_) => continue,
+            };
+            if filed.insert((symbol, line, name.clone())) {
+                symbols[symbol].calls.push(Call { path: name, line });
+            }
+        }
+        for at in 0..self.facts.symbols.len() {
+            let Symbol { name, owner, line, .. } = &self.facts.symbols[at];
+            if name.strip_prefix('~').is_some_and(|class| class == owner) {
+                let call = Call { path: name.clone(), line: *line };
+                if let Some(class) = self.facts.symbols.iter().position(|class| class.kind == KIND_CLASS && class.name == *owner) {
+                    self.facts.symbols[class].calls.push(call);
+                }
+            }
+        }
+    }
+
+    /// The parameters whose types this file names, each with its type.
+    pub(crate) fn cpp_param_types(&self, list: u32) -> Vec<(String, String)> {
+        let (mut out, mut class) = (Vec::new(), None);
+        for part in self.children(list) {
+            match self.kind(part) {
+                "," => class = None,
+                "plain_type_name" | "user_type_name" | "scoped_type_name" => {
+                    class = self.c_path(part).and_then(|path| path.rsplit('.').next().map(str::to_string));
+                }
+                "direct_declarator" | "identifier" => {
+                    if let (Some(name), Some(class)) = (self.cpp_declared(part), class.take()) {
+                        out.push((name, class));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.retain(|(_, class)| self.type_is_known(class));
+        out
+    }
+
+    fn cpp_in_function(&self) -> bool {
+        self.stack.iter().skip(1).any(|frame| !frame.container)
+    }
+
+    /// `for (const auto& item : items())`: what the loop runs over.
+    fn cpp_range(&mut self, id: u32) {
+        let Some(header) = self.c_descendant(id, "range_for_header") else { return };
+        let (Some(name), Some(&range)) = (self.declarator_name(header), self.children(header).iter().rfind(|&&part| !self.is_layout(part))) else {
+            return;
+        };
+        let (line, mut value) = (self.line(id), String::from("[\"m\",[[\"n\","));
+        push_string(&mut value, &name);
+        let range = self.form(range);
+        self.event(&format!("[\"x\",{line},{value}],{range}]]]"));
+    }
+
+    /// `std::is_same<T, U>::value` is each name in it, for it holds more than one
+    /// path. A name without template arguments is left to its own reader.
+    pub(crate) fn cpp_form(&mut self, id: u32) -> Option<String> {
+        if !matches!(self.kind(id), "qualified_expression" | "template_id_expression") || !self.c_has_kind(id, "template_arguments") {
+            return None;
+        }
+        let (mut path, mut parts) = (String::new(), Vec::new());
+        self.cpp_names(id, &mut path, &mut parts);
+        cpp_end_name(&mut path, &mut parts);
+        Some(format!("[\"m\",[{}]]", parts.join(",")))
+    }
+
+    /// The names under `id`: those joined by `::` make up one path, which ends
+    /// where template arguments start.
+    fn cpp_names(&mut self, id: u32, path: &mut String, parts: &mut Vec<String>) {
+        for child in self.children(id) {
+            match self.kind(child) {
+                "identifier" => {
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(&self.text_string(child));
+                }
+                "template_arguments" => {
+                    cpp_end_name(path, parts);
+                    for argument in self.children(child) {
+                        match self.kind(argument) {
+                            "identifier" => path.push_str(&self.text_string(argument)),
+                            "type_specifier" | "declaration_specifiers" => path.push_str(self.text_string(argument).trim()),
+                            kind if kind.ends_with("expression") => parts.push(self.form(argument)),
+                            _ => self.cpp_names(argument, path, parts),
+                        }
+                        cpp_end_name(path, parts);
+                    }
+                }
+                _ => self.cpp_names(child, path, parts),
+            }
+        }
+    }
+
+    /// Each declarator of a declaration with a value is an assignment, and
+    /// `Parser parser(input);` assigns what the constructor of its type returns.
+    fn cpp_declaration(&mut self, id: u32) {
+        let mut parts = self.children(id);
+        if let Some(at) = parts.iter().position(|&part| matches!(self.kind(part), "specified_user_declaration" | "constructor_declaration")) {
+            let inner = self.children(parts[at]);
+            parts.splice(at..=at, inner);
+        }
+        let class = parts
+            .iter()
+            .find(|&&part| matches!(self.kind(part), "plain_type_name" | "user_type_name" | "scoped_type_name"))
+            .and_then(|&part| self.c_path(part));
+        let mut declared = None;
+        for (at, &part) in parts.iter().enumerate() {
+            match self.kind(part) {
+                "direct_declarator" | "identifier" => {
+                    declared = Some(part);
+                    let last = class.as_ref().and_then(|class| class.rsplit('.').next()).filter(|last| self.type_is_known(last));
+                    if let (Some(last), Some(name), None) = (last, self.cpp_declared(part), self.c_descendant(part, "parameter_list")) {
+                        self.facts.vars.push((name, last.to_string()));
+                    }
+                }
+                "=" => {
+                    // A mark of the grammar has no text, and is no value.
+                    let value = parts[at + 1..].iter().find(|&&value| !self.text(value).is_empty());
+                    if let (Some(name), Some(&value)) = (declared.take(), value) {
+                        self.cpp_initialiser(name, value);
+                    }
+                }
+                // `Foo foo{1, 2};`
+                "initializer_list" => {
+                    if let Some(name) = declared.take() {
+                        self.cpp_initialiser(name, part);
+                    }
+                }
+                _ => {}
+            }
+            let list = match self.kind(part) {
+                "arguments" => Some(part),
+                _ => self.child_of_kind(part, "arguments"),
+            };
+            if let (Some(class), Some(name), Some(list)) = (&class, declared, list) {
+                self.cpp_construction(name, class.clone(), list);
+                declared = None;
+            }
+        }
+        if let Some(list) = self.c_descendant(id, "parameter_list") {
+            self.cpp_prototype(id, list);
+        }
+    }
+
+    /// `Parser parser(input);`: a call of the type, whose result has the name.
+    fn cpp_construction(&mut self, declarator: u32, class: String, list: u32) {
+        let Some(name) = self.cpp_declared(declarator) else { return };
+        let line = self.line(declarator);
+        let index = self.push_call(class.clone(), line);
+        let args = self.arguments(list);
+        self.cpp_made(&class, line, self.cpp_count(list));
+        self.lexer_event(b'a', line, &[name.clone()], &format!("[\"c\",{index},0,{args}]"), false);
+        let last = class.rsplit('.').next().unwrap_or_default().to_string();
+        self.facts.vars.push((name, last));
+    }
+
+    fn cpp_declared(&self, declarator: u32) -> Option<String> {
+        if self.kind(declarator) == "identifier" {
+            return Some(self.text_string(declarator));
+        }
+        self.declarator_of(declarator)
+    }
+
+    fn cpp_initialiser(&mut self, declarator: u32, value: u32) {
+        let Some(name) = self.cpp_declared(declarator).filter(|_| !matches!(self.kind(value), "default" | "delete")) else { return };
+        let line = self.line(declarator);
+        if self.kind(value) == "initializer_list" {
+            let elements = self.c_initializer_elements(value);
+            self.lexer_event(b'a', line, &[name], &format!("[\"m\",[{}]]", elements.join(",")), false);
+            return;
+        }
+        if self.kind(value) == "call_expression" {
+            let path = self.decl_path(value);
+            if let Some(last) = path.rsplit('.').next().filter(|last| !last.is_empty()) {
+                self.facts.vars.push((name.clone(), last.to_string()));
+            }
+        }
+        self.assignment_parts(vec![name], value, line, false);
+    }
+
+    /// A function that is only declared has no body to open a symbol. A name
+    /// for a function type is a type, and a pure virtual function is a method
+    /// that an override links to.
+    fn cpp_prototype(&mut self, id: u32, list: u32) {
+        let Some(name) = self.declarator_name(id) else { return };
+        let (line, text) = (self.line(id), self.text_string(id));
+        if text.trim_start().starts_with("typedef") {
+            let known = self.facts.symbols.iter().any(|symbol| symbol.name == name && symbol.owner.is_empty());
+            if self.c_has_kind(id, "parenthesized_declarator") && !known {
+                self.add_symbol(name, String::new(), KIND_CLASS, line, Vec::new());
+            }
+        } else if text.contains("= 0") && self.frame().container && !self.frame().class.is_empty() {
+            let owner = self.frame().class.clone();
+            let params = self.c_params(list);
+            let index = self.add_symbol(name, owner, KIND_FUNCTION, line, params);
+            let signature = format!("signature:{}", self.c_signature(list));
+            self.facts.symbols[index].annotations = vec!["virtual".to_string(), "pure".to_string(), signature];
+        }
+    }
+}
