@@ -1,10 +1,9 @@
-//! A Swift accessor head with an effect specifier is written as JSON.
+//! A Swift accessor head with an effect specifier leaves the facts valid.
 //!
-//! `get async throws {` writes one value holding both words. It was written in
-//! the guard's shorthand (`m:[n:get,n:throws]`) straight into the event list,
-//! so every graph holding such a getter was invalid JSON (corpus45/swift,
-//! alamofire Concurrency.swift line 138) and `tools/corpus_table.py --check`
-//! could not read the swift directory.
+//! `get async throws {` is a declaration: its words name no value, and what the
+//! getter runs belongs to the property. The words were once written in the
+//! guard's shorthand (`m:[n:get,n:throws]`) straight into the event list, so
+//! every graph holding such a getter was invalid JSON.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
 
@@ -56,11 +55,10 @@ fn lexer_events(source: &str) -> String {
 const GETTER: &str = "struct S {\n    public var value: Int {\n        get async throws {\n            try await result.get()\n        }\n    }\n}\n";
 
 #[test]
-fn swift_accessor_head_is_a_json_value() {
+fn a_swift_accessor_head_is_no_value() {
     let events = lexer_events(GETTER);
-    assert!(
-        events.contains("[\"x\",3,[\"m\",[[\"n\",\"get\"],[\"n\",\"throws\"]]]]"),
-        "the accessor head is not the JSON merge of its words: {events}"
-    );
-    assert!(!events.contains("m:["), "a shorthand value reached the record: {events}");
+    assert!(events.contains("value [\"r\",4,[\"c\",0,[\"n\",\"result\"],[]]]"), "the getter's body is not the property's: {events}");
+    for word in ["async", "throws", "m:["] {
+        assert!(!events.contains(word), "{word} reached the record: {events}");
+    }
 }

@@ -1,9 +1,8 @@
 //! A trailing-closure callee names a callable, including a dotted modifier.
 //!
 //! 'VStack { ... }' names VStack, 'items.forEach { ... }' names forEach on
-//! items, and '.padding { ... }' names padding with no receiver to hang it on.
-//! The last one was recorded only as '.padding', a path that resolves to
-//! nothing, so every modifier used only as a trailing closure looked unused.
+//! items, and 'Text("x").padding { ... }' names '.padding': a call on the value
+//! of another call, as every reader writes one.
 //! A declaration head and an attribute are still not callables.
 
 #![cfg(all(feature = "deep", feature = "parser"))]
@@ -72,11 +71,10 @@ fn a_member_trailing_closure_records_callee_and_receiver() {
 }
 
 #[test]
-fn a_dotted_modifier_trailing_closure_records_the_modifier_name() {
+fn a_modifier_on_a_call_is_a_call_on_its_value() {
     let source = "func run() {\n    Text(\"x\")\n        .padding {\n            4\n        }\n}\n";
     let calls = calls_of(source, "run");
-    assert!(calls.iter().any(|call| call == "padding"), "the modifier name is missing: {calls:?}");
-    assert!(calls.iter().any(|call| call == ".padding"), "the dotted modifier path is missing: {calls:?}");
+    assert_eq!(calls, ["Text", ".padding"]);
 }
 
 #[test]
