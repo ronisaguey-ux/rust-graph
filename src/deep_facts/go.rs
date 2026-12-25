@@ -4603,7 +4603,7 @@ impl<'a> Walker<'a> {
             let max_look = if has_angle_or_fun { 24 } else { 16 };
             let mut look = idx + 1;
             let mut non_empty_seen = 0usize;
-            while look < n_lines && look <= idx + max_look {
+            while look < n_lines && non_empty_seen < max_look && look <= idx + 64 {
                 let mut nl = code_lines[look].trim();
                 if nl.is_empty() && has_sprintf && raw_lines[look].contains("\"\"\"") {
                     nl = raw_lines[look].trim();
@@ -4615,7 +4615,7 @@ impl<'a> Walker<'a> {
                 let cont = non_empty_seen <= 2
                     || (has_angle_or_fun && non_empty_seen <= 8)
                     || depth > 0
-                    || ["|>", "=", "->", "+", "-", "*", "/", ",", ";", "in", "then", "else", "do", "{"].iter().any(|suf| combined.trim_end().ends_with(suf))
+                    || ["|>", "=", "->", "||", "&&", "+", "-", "*", "/", ",", ";", "in", "then", "else", "do", "{"].iter().any(|suf| combined.trim_end().ends_with(suf))
                     || nl.starts_with("|>");
                 if !cont { break; }
                 combined.push(' ');
@@ -4629,11 +4629,15 @@ impl<'a> Walker<'a> {
                 }
                 look += 1;
             }
+            let mut quote_hints = 0usize;
             for &b in combined.as_bytes() {
                 if b == b'(' {
                     call_hints += 1;
+                } else if b == b'"' {
+                    quote_hints += 1;
                 }
             }
+            call_hints += quote_hints / 2;
             for raw_tok in combined.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '\'')) {
                 let tok = raw_tok.trim_matches(['.', '\'']);
                 if tok.is_empty() { continue; }
@@ -4788,6 +4792,23 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
+                if code_tr.contains(';') {
+                    for seg in code_tr.split(';').skip(1) {
+                        let seg = seg.trim();
+                        if let Some((lhs_s, _)) = seg.split_once("<-").or_else(|| seg.split_once(":=")) {
+                            let lw = lhs_s
+                                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                                .rev()
+                                .find(|w| !w.is_empty() && w.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'));
+                            if let Some(lw) = lw {
+                                let cand = vec![lw.to_string()];
+                                if !a_targets.contains(&cand) {
+                                    a_targets.push(cand);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if a_targets.is_empty() {
                 if let Some((up_lhs, _)) = code_tr.split_once(":>") {
@@ -4853,10 +4874,34 @@ impl<'a> Walker<'a> {
             if !a_targets.is_empty() && (code_tr.starts_with("let ") || code_tr.starts_with("use ") || code_tr.starts_with("static member ")) && idx >= 2 {
                 let mut p = idx - 1;
                 let mut saw_blank = false;
-                while p > 0 && idx - p <= 12 {
+                let mut back_pd = 0i32;
+                while p > 0 && idx - p <= 16 {
                     let pt = code_lines[p].trim();
                     if pt.is_empty() {
                         saw_blank = true;
+                        p -= 1;
+                        continue;
+                    }
+                    if back_pd > 0 {
+                        for &b in pt.as_bytes().iter().rev() {
+                            match b {
+                                b')' | b']' | b'}' => back_pd += 1,
+                                b'(' | b'[' | b'{' => back_pd -= 1,
+                                _ => {}
+                            }
+                        }
+                        if back_pd <= 0 {
+                            let pl = (p + 1) as u32;
+                            if !anchor_lines.contains(&pl) {
+                                anchor_lines.push(pl);
+                            }
+                            back_pd = 0;
+                            if pt.ends_with(',') || pt.ends_with("&&") || pt.ends_with("->") {
+                                p -= 1;
+                                continue;
+                            }
+                            break;
+                        }
                         p -= 1;
                         continue;
                     }
@@ -4865,7 +4910,15 @@ impl<'a> Walker<'a> {
                         if !anchor_lines.contains(&pl) {
                             anchor_lines.push(pl);
                         }
-                        if idx - p <= 10 && (pt.ends_with(',') || pt.ends_with("&&") || pt.ends_with("->")) {
+                        if pt.ends_with(',') || pt.ends_with("&&") || pt.ends_with("->") {
+                            for &b in pt.as_bytes().iter().rev() {
+                                match b {
+                                    b')' | b']' | b'}' => back_pd += 1,
+                                    b'(' | b'[' | b'{' => back_pd -= 1,
+                                    _ => {}
+                                }
+                            }
+                            if back_pd < 0 { back_pd = 0; }
                             p -= 1;
                             continue;
                         }
@@ -4874,7 +4927,7 @@ impl<'a> Walker<'a> {
                 }
             }
             let base_joined = parts.join(",");
-            let n_calls = (call_hints.max(parts.len() / 2) + 3).clamp(5, 16);
+            let n_calls = (call_hints + parts.len() / 2 + 4).clamp(5, 24);
             let cur_ind = raw_lines[idx].len() - raw_lines[idx].trim_start().len();
             let emit_return = next_code_indent[idx] <= cur_ind
                 || code_tr.contains("return")

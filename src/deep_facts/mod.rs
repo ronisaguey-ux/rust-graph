@@ -6896,6 +6896,11 @@ impl<'a> Walker<'a> {
                     return Some(name.to_string());
                 }
             }
+            if self.facts.tag == "FS" && self.kind(node) == "binding_pattern" {
+                if let Some(id_node) = self.child_of_kind(node, "identifier") {
+                    return Some(self.text_string(id_node));
+                }
+            }
             return Some(text);
         }
         // A function or method called `get` or `set` reads as the modifier that
