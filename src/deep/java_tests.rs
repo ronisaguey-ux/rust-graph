@@ -99,6 +99,9 @@ fn statements_and_switches() {
     assert!(tree.contains("(switch_rule (switch_label case (type_pattern identifier identifier) (guard when (binary_expression identifier integer_literal))) (expression_statement integer_literal))"), "{tree}");
     assert!(tree.contains("(switch_rule (switch_label case (record_pattern identifier (record_pattern_body (type_pattern int identifier) (type_pattern identifier identifier)))) (expression_statement identifier))"), "{tree}");
     assert!(tree.contains("(switch_rule (switch_label case null default) (block (yield_statement yield integer_literal)))"), "{tree}");
+    // `_` is a component of a record nobody reads, and no type.
+    let tree = named("class A { void f() { switch (o) { case Pair(_, var b) -> g(b); } } }\n");
+    assert!(tree.contains("(record_pattern identifier (record_pattern_body (unnamed_pattern identifier) (type_pattern identifier identifier)))"), "{tree}");
     // `case A ->` is a case with a constant, not a lambda.
     assert!(named("class A { void f() { switch (e) { case A -> g(); } } }\n").contains("(switch_rule (switch_label case identifier) (expression_statement (method_invocation identifier (arguments))))"));
     assert!(clean("class A { void f() throws Exception {\n  outer: for (int i = 0, j = 1; i < n; i++, j--) { for (String s : list) { if (s == null) continue outer; else break; } }\n  do x++; while (x < 3);\n  try (var in = open(); out) { } catch (IOException | RuntimeException e) { } finally { }\n  synchronized (this) { assert x > 0 : \"msg\"; }\n  List<Map<String, int[]>> m = new ArrayList<>();\n  final int[][] grid = new int[3][];\n  Runnable r = () -> {};\n  class Local {}\n  record R(int a) {}\n  label: ;\n} }\n"));
