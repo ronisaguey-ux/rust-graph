@@ -60,6 +60,7 @@ mod nim;
 mod objc;
 mod ocaml;
 mod pascal;
+#[path = "perl_walk.rs"]
 mod perl;
 mod php;
 mod powershell;
@@ -860,6 +861,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_groovy();
     } else if lang == Lang::Swift {
         walker.run_swift();
+    } else if lang == Lang::Perl {
+        walker.run_perl();
     } else if lang == Lang::Haskell {
         walker.run_haskell();
     } else {
@@ -881,9 +884,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r34();
-    }
-    if lang == Lang::Perl {
-        walker.augment_perl_r36();
     }
     if lang == Lang::C {
         walker.augment_c_r37();
@@ -950,9 +950,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         let (lt, sb) = walker.augment_lua_host_a();
         let st = walker.augment_lua_host_b(&lt);
         walker.augment_lua_host_c(&lt, &sb, st);
-    }
-    if lang == Lang::Perl {
-        walker.augment_perl();
     }
     if lang == Lang::Dart {
         walker.augment_dart();
@@ -3351,125 +3348,6 @@ impl<'a> Walker<'a> {
                 }
             }
             "expression_statement" => self.expression_statement(id),
-            // `for my $x (@list)` reads like `foreach` in the one-pass reader;
-            // `for (;;)` is classic_for and keeps its own arm.
-            "foreach_statement" | "for_statement"
-                if self.facts.tag == "PL" && self.child_of_kind(id, "classic_for").is_none() =>
-            {
-                self.perl_loop_header(id);
-            }
-            "return_statement" if self.facts.tag == "PL" => {
-                let line = self.line(id);
-                let val = self
-                    .children(id)
-                    .into_iter()
-                    .find(|&c| !self.is_layout(c) && !matches!(self.kind(c), "return" | ";"))
-                    .map(|c| self.form(c))
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| "0".to_string());
-                self.lexer_event(b'r', line, &[], &val, false);
-            }
-            "my_declaration" if self.facts.tag == "PL" => {
-                let line = self.line(id);
-                let children = self.children(id);
-                if let Some(eq_pos) = children.iter().position(|&c| self.kind(c) == "=") {
-                    let mut targets = Vec::new();
-                    for &c in &children[..eq_pos] {
-                        if self.kind(c) == "variable" {
-                            let t = self.text_string(c).trim_start_matches(|ch| matches!(ch, '$' | '@' | '%' | '#')).replace("::", ".");
-                            if !t.is_empty() { targets.push(t); }
-                        } else if self.kind(c) == "variable_declarator" {
-                            for sub in self.children(c) {
-                                if self.kind(sub) == "variable" {
-                                    let t = self.text_string(sub).trim_start_matches(|ch| matches!(ch, '$' | '@' | '%' | '#')).replace("::", ".");
-                                    if !t.is_empty() { targets.push(t); }
-                                } else if self.kind(sub) == "paren_variables" {
-                                    for pv in self.children(sub) {
-                                        if self.kind(pv) == "variable" {
-                                            let t = self.text_string(pv).trim_start_matches(|ch| matches!(ch, '$' | '@' | '%' | '#')).replace("::", ".");
-                                            if !t.is_empty() { targets.push(t); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let rhs = children[eq_pos + 1..].iter().copied().find(|&c| !self.is_layout(c) && self.kind(c) != ";");
-                    if !targets.is_empty() {
-                        let val = rhs.map(|r| self.form(r)).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".to_string());
-                        self.lexer_event(b'a', line, &targets, &val, false);
-                    }
-                }
-            }
-            "print_statement" | "list_statement" if self.facts.tag == "PL" => {
-                let line = self.line(id);
-                if let Some(first) = self.children(id).into_iter().find(|&c| !self.is_layout(c)) {
-                    let kw = self.text_string(first);
-                    if !kw.is_empty() {
-                        let idx = self.push_call(kw, line);
-                        let mut args = Vec::new();
-                        for c in self.children(id).into_iter().skip(1) {
-                            if !self.is_layout(c) && !matches!(self.kind(c), "," | ";") {
-                                let v = self.form(c);
-                                if !v.is_empty() {
-                                    args.push(v);
-                                }
-                            }
-                        }
-                        let val = format!("[\"c\",{idx},0,[{}]]", args.join(","));
-                        self.lexer_event(b'x', line, &[], &val, false);
-                    }
-                }
-            }
-            "package_statement" if self.facts.tag == "PL" => {
-                let line = self.line(id);
-                let idx = self.push_call("package".to_string(), line);
-                let arg = self
-                    .child_of_kind(id, "module_name")
-                    .map(|mn| {
-                        // A module path is source text: written by the JSON
-                        // string writer, not spliced between two quotes.
-                        let mut atom = String::from("[\"n\",");
-                        push_string(&mut atom, &self.text_string(mn).replace("::", "."));
-                        atom.push(']');
-                        atom
-                    })
-                    .unwrap_or_default();
-                let val = if arg.is_empty() {
-                    format!("[\"c\",{idx},0,[]]")
-                } else {
-                    format!("[\"c\",{idx},0,[{arg}]]")
-                };
-                self.lexer_event(b'x', line, &[], &val, false);
-            }
-            "use_statement" if self.facts.tag == "PL" => {
-                let line = self.line(id);
-                if let Some(mn) = self.child_of_kind(id, "module_name") {
-                    let module = self.text_string(mn).replace("::", ".");
-                    let alias = module.rsplit('.').next().unwrap_or(&module).to_string();
-                    if !module.is_empty() {
-                        self.facts.imports.push(Import {
-                            line,
-                            module,
-                            name: String::new(),
-                            alias,
-                            ..Import::default()
-                        });
-                    }
-                } else if let Some(st) = self.child_of_kind(id, "string") {
-                    let raw = self.text_string(st);
-                    let module = raw.trim_matches(|c| c == '"' || c == '\'').to_string();
-                    if !module.is_empty() {
-                        self.facts.imports.push(Import {
-                            line,
-                            module: module.clone(),
-                            name: String::new(),
-                            alias: module,
-                            ..Import::default()
-                        });
-                    }
-                }
-            }
             "pragma_directive" if self.facts.tag == "SOL" => {
                 let raw = self.text_string(id);
                 if raw.contains('=') {
