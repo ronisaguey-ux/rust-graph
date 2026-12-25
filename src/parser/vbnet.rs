@@ -287,4 +287,373 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// The statement that a word starts.
+    fn keyword(&mut self, line: u32) -> Option<Expr> {
+        let word = self.bump().to_ascii_lowercase();
+        let found = match &word[..] {
+            b"if" => {
+                let test = self.given();
+                self.accept_word(b"then");
+                let items = match self.block() {
+                    Some(items) => items,
+                    None => self.inline(),
+                };
+                Expr::conditional(test, items, line, self.line)
+            }
+            b"else" => self.expr(Node::Clause(Clause::Else, None), line),
+            b"finally" => self.expr(Node::Clause(Clause::Finally, None), line),
+            b"case" if self.accept_word(b"else") => self.expr(Node::Clause(Clause::Else, None), line),
+            b"case" => {
+                let tests = self.listed();
+                let tests = self.expr(Node::Merge(tests), line);
+                self.expr(Node::Clause(Clause::Arm, Some(Box::new(tests))), line)
+            }
+            b"catch" => {
+                let error = self.value();
+                let test = self.accept_word(b"when").then(|| self.given());
+                Expr::caught(error, test, line, self.line)
+            }
+            b"for" => {
+                self.accept_word(b"each");
+                let mut head = self.given();
+                if self.accept_word(b"in") {
+                    let list = self.given();
+                    head = Expr::assign(head, list, false);
+                }
+                let body = self.body(line);
+                // `Next a`
+                self.value();
+                Expr::walked(head, body, line, self.line)
+            }
+            b"do" => {
+                let before = self.until();
+                let body = Box::new(self.body(line));
+                let node = match (before, self.until()) {
+                    (None, Some(after)) => Node::Repeat(body, Box::new(after)),
+                    (before, _) => Node::While(Box::new(before.unwrap_or_else(|| Expr::nothing(line, line))), body),
+                };
+                self.expr(node, line)
+            }
+            b"while" => {
+                let test = Box::new(self.given());
+                let body = Box::new(self.body(line));
+                self.expr(Node::While(test, body), line)
+            }
+            b"try" => {
+                let items = self.block().unwrap_or_default();
+                Expr::attempt(items, line, self.line)
+            }
+            b"with" => {
+                let subject = Box::new(self.given());
+                let body = Box::new(self.body(line));
+                self.expr(Node::With(subject, body), line)
+            }
+            b"using" => {
+                let items = self.listed();
+                let head = self.expr(Node::Declare(items), line);
+                let body = self.body(line);
+                Expr::headed(head, body.node, line, self.line)
+            }
+            b"synclock" => {
+                let head = self.given();
+                let head = self.expr(Node::Merge(vec![head]), line);
+                let body = self.body(line);
+                Expr::headed(head, body.node, line, self.line)
+            }
+            b"return" | b"yield" => {
+                let value = self.value().map(Box::new);
+                self.expr(Node::Return(value), line)
+            }
+            b"throw" | b"error" | b"removehandler" | b"erase" => {
+                let items = self.listed();
+                self.expr(Node::Merge(items), line)
+            }
+            b"raiseevent" => self.given(),
+            b"addhandler" => {
+                let items = self.listed();
+                Expr::handled(items, line, self.line)
+            }
+            b"redim" => {
+                let preserve = self.accept_word(b"preserve");
+                let items = self.listed();
+                Expr::resized(items, preserve, line, self.line)
+            }
+            b"imports" => {
+                let items = self.listed();
+                self.expr(Expr::imported(&items), line)
+            }
+            b"inherits" | b"implements" => {
+                let bases = self.listed();
+                let bases = self.expr(Node::List(bases), line);
+                self.expr(Node::Clause(Clause::Bases, Some(Box::new(bases))), line)
+            }
+            word if word.starts_with(b"select") => {
+                let of = self.given();
+                let items = self.block().unwrap_or_default();
+                Expr::choice(of, items, line, self.line)
+            }
+            _ => return None,
+        };
+        Some(found)
+    }
+
+    /// `While a`, `Until a`
+    fn until(&mut self) -> Option<Expr> {
+        let found = self.is_word(b"while") || self.is_word(b"until");
+        found.then(|| {
+            self.bump();
+            self.given()
+        })
+    }
+
+    /// The statements that stand on the line of their `If`, up to its end.
+    fn inline(&mut self) -> Vec<Expr> {
+        let (mut items, mut other) = (Vec::new(), false);
+        loop {
+            match self.class() {
+                None | Some(Class::Newline | Class::Close(_)) => return items,
+                // The `Else` of another `If` around it.
+                Some(Class::Keyword) if self.is_word(b"else") && std::mem::replace(&mut other, true) => return items,
+                _ => items.extend(self.statement()),
+            }
+        }
+    }
+
+    /// `Sub a(b As c) Handles d`, `Property a As b`, `Get`
+    fn routine(&mut self) -> Expr {
+        let line = self.here();
+        let word = self.bump().to_ascii_lowercase();
+        let mut found = Routine { name: Some(name(&word)), ..Routine::default() };
+        if self.class() == Some(Class::Name) {
+            found.name = Some(name(self.bump()));
+        }
+        let mut value = None;
+        loop {
+            match self.class() {
+                Some(Class::Open(Bracket::Types)) => drop(self.items(Bracket::Types)),
+                Some(Class::Open(Bracket::Params)) => found.params = self.items(Bracket::Params),
+                Some(Class::Assign) => {
+                    self.bump();
+                    value = self.value();
+                }
+                Some(Class::Keyword) if self.is_word(b"as") => found.result = self.declared_type(),
+                Some(Class::Keyword) if self.is_word(b"lib") || self.is_word(b"alias") => {
+                    self.bump();
+                    self.value();
+                }
+                Some(Class::Keyword) if self.is_word(b"handles") || self.is_word(b"implements") => {
+                    self.bump();
+                    self.listed();
+                }
+                _ => break,
+            }
+        }
+        if let Some(items) = self.block() {
+            found.body = Some(Expr::body(items, line, self.line));
+        }
+        Expr::routine(&word, found, value, line, self.line)
+    }
+
+    /// `Class a(Of b)`, `Enum a As b`, `Namespace a.b`
+    fn class_type(&mut self) -> Expr {
+        let line = self.here();
+        let word = self.bump().to_ascii_lowercase();
+        let mut named = String::new();
+        loop {
+            match self.class() {
+                Some(Class::Name) => named = name(self.bump()),
+                Some(Class::Dot) => drop(self.bump()),
+                Some(Class::Open(Bracket::Types)) => drop(self.items(Bracket::Types)),
+                Some(Class::Keyword) if self.is_word(b"as") => drop(self.declared_type()),
+                _ => break,
+            }
+        }
+        let items = self.block().unwrap_or_default();
+        Expr::class(&word, named, items, line, self.line)
+    }
+
+    fn expression(&mut self, least: u8) -> Expr {
+        let line = self.here();
+        if self.depth >= MAX_DEPTH {
+            self.bump();
+            return Expr::nothing(line, line);
+        }
+        self.depth += 1;
+        let mut left = self.operand();
+        while let Some(class) = self.class() {
+            left = match class {
+                Class::Assign | Class::Update if ASSIGN >= least => {
+                    self.bump();
+                    let right = self.expression(ASSIGN);
+                    Expr::assign(left, right, class == Class::Update)
+                }
+                Class::Named if NAMED >= least => {
+                    self.bump();
+                    let right = self.expression(NAMED);
+                    self.expr(Node::Named(Box::new(left), Box::new(right)), line)
+                }
+                Class::Keyword if TYPED >= least && self.is_word(b"as") => match self.declared_type() {
+                    Some(of) => Expr::typed(left, of),
+                    None => left,
+                },
+                Class::Infix(level) if power(level) >= least => {
+                    self.bump();
+                    let right = self.expression(power(level) + 1);
+                    Expr::infix(left, right)
+                }
+                Class::TypeTest if COMPARE >= least => {
+                    self.bump();
+                    self.expression(COMPARE + 1);
+                    left
+                }
+                Class::Nullable => {
+                    self.bump();
+                    left
+                }
+                Class::Dot => {
+                    self.bump();
+                    let at = self.here();
+                    match self.class() {
+                        Some(Class::Name) => Expr::member(left, name(self.bump()), at),
+                        _ => left,
+                    }
+                }
+                Class::Open(Bracket::Call) => {
+                    let args = self.items(Bracket::Call);
+                    Expr::call(left, args, self.line)
+                }
+                Class::Open(Bracket::Types) => {
+                    self.items(Bracket::Types);
+                    left
+                }
+                Class::Open(Bracket::Bounds) => {
+                    let bounds = self.items(Bracket::Bounds);
+                    self.expr(Node::Array(Box::new(left), bounds), line)
+                }
+                Class::Argument => {
+                    let mut args = Vec::new();
+                    while matches!(self.class(), Some(Class::Argument | Class::ArgumentComma)) {
+                        self.bump();
+                        args.extend(self.value());
+                    }
+                    Expr::call(left, args, self.line)
+                }
+                _ => break,
+            };
+        }
+        self.depth -= 1;
+        left
+    }
+
+    fn operand(&mut self) -> Expr {
+        let line = self.here();
+        if !self.starts() {
+            return Expr::nothing(line, line);
+        }
+        let node = match self.class() {
+            Some(Class::Name) => Node::Name(name(self.bump())),
+            Some(Class::Text) => holes(self.bump(), line, self.depth),
+            Some(class @ (Class::Prefix | Class::Not)) => {
+                self.bump();
+                let inner = self.expression(if class == Class::Not { NOT } else { PREFIX });
+                return Expr::prefixed(inner, line);
+            }
+            // `.a` in a `With`: the dot is left to follow what it is about.
+            Some(Class::Dot) => Node::Subject,
+            Some(Class::Open(Bracket::Group)) => {
+                let items = self.items(Bracket::Group);
+                return Expr::group(items, line, self.line);
+            }
+            Some(Class::Open(bracket)) => Node::List(self.items(bracket)),
+            Some(Class::Lambda) => self.lambda(line),
+            Some(Class::Query) => {
+                let mut items = Vec::new();
+                loop {
+                    match self.class() {
+                        // `From a In b`, `Join a In b`
+                        Some(Class::Query) if self.text().eq_ignore_ascii_case(b"in") => {
+                            self.bump();
+                            let list = self.given();
+                            let target = items.pop();
+                            items.push(Expr::drawn(target, list));
+                        }
+                        Some(Class::Query | Class::Comma) => drop(self.bump()),
+                        _ if self.starts() => items.push(self.expression(ANY)),
+                        _ => break Node::Query(items),
+                    }
+                }
+            }
+            Some(Class::Keyword) => return self.creation(line),
+            _ => {
+                self.bump();
+                Node::Constant
+            }
+        };
+        self.expr(node, line)
+    }
+
+    /// `Sub(a) b`, `Function(a) ... End Function`
+    fn lambda(&mut self, line: u32) -> Node {
+        self.bump();
+        let mut found = Routine::default();
+        if self.class() == Some(Class::Open(Bracket::Params)) {
+            found.params = self.items(Bracket::Params);
+        }
+        found.result = self.declared_type();
+        found.body = match self.block() {
+            Some(items) => Some(Expr::body(items, line, self.line)),
+            None if self.accept_word(b"if") => {
+                let test = self.given();
+                self.accept_word(b"then");
+                let first = self.given();
+                let other = self.accept_word(b"else").then(|| (None, self.given()));
+                let arms = [(Some(test), first)].into_iter().chain(other).collect();
+                Some(self.expr(Node::Branch(arms), line))
+            }
+            None => {
+                while [&b"throw"[..], b"raiseevent", b"return"].iter().any(|word| self.is_word(word)) {
+                    self.bump();
+                }
+                self.value()
+            }
+        };
+        Node::Routine(Box::new(found))
+    }
+
+    /// `New a.b(Of c)(d) With {.e = f}`, `New a(4) {}`
+    fn creation(&mut self, line: u32) -> Expr {
+        self.bump();
+        let mut class = None;
+        if self.class() == Some(Class::Name) {
+            let mut found = Expr::new(Node::Name(name(self.bump())), line, self.line);
+            loop {
+                match self.class() {
+                    Some(Class::Dot) => {
+                        self.bump();
+                        if self.class() == Some(Class::Name) {
+                            let at = self.here();
+                            found = Expr::member(found, name(self.bump()), at);
+                        }
+                    }
+                    Some(Class::Open(Bracket::Types)) => drop(self.items(Bracket::Types)),
+                    _ => break,
+                }
+            }
+            class = Some(found);
+        }
+        let (mut args, mut array) = (Vec::new(), false);
+        if self.class() == Some(Class::Open(Bracket::Call)) {
+            args = self.items(Bracket::Call);
+        }
+        while self.class() == Some(Class::Open(Bracket::Bounds)) {
+            args.append(&mut self.items(Bracket::Bounds));
+            array = true;
+        }
+        let filled = self.accept_word(b"with") || self.accept_word(b"from");
+        let values = match self.class() {
+            Some(Class::Open(bracket @ (Bracket::Members | Bracket::Array))) if filled || array => self.items(bracket),
+            _ => Vec::new(),
+        };
+        Expr::made_by(class, args, array, values, line, self.line)
+    }
 }
