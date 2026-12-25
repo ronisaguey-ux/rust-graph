@@ -93,8 +93,8 @@ Language: `clojure` (`CLJ`).
 `Emit::group` (`src/expr.rs:1520-1539`) converts every `(head arg1 arg2)` whose first token is `Kind::Ident` (joining `/` and `.` into `ns.name`) into `["c",id,0,[args]]`, nesting at each parenthesized sublist:
 - `(f (g x) y)` -> `["c",0,0,[["c",1,0,[["n","x"]]],["n","y"]]]` with `calls = ["f", "g"]`.
 
-### 3.5 Keyword-Introduced Calls (`call_words` — 2 language rows, 3 corpora)
-Languages: `cobol` (`COBOL`: `"perform"`, `"call"`), `vbnet` and `visual-basic` (`VB`: `"call"`).
+### 3.5 Keyword-Introduced Calls (`call_words` — 1 language row, 2 corpora)
+Languages: `vbnet` and `visual-basic` (`VB`: `"call"`).
 
 `Emit::ident` (`src/expr.rs:2010-2022`): when `word` is in `lang.call_words` and the callee identifier is **not** followed by `(`, consumes both words and reads the rest of the statement via `list(&mut args, close, false)` into `["c",id,0,[args]]` (lowercase callee due to `case_insensitive: true`). When followed by `(` (`CALL f(g(x))`), `ident` consumes `call` and lets `f(g(x))` parse through standard parenthesized `chain()`.
 
