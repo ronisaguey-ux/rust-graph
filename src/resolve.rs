@@ -319,6 +319,13 @@ pub struct Resolver<'a, S: ImportSource> {
     /// `["a",line,["target"]...]` events: indexed once per symbol instead of
     /// scanning the full `symbol.events` string on every call.
     assigned_targets: HashMap<(u32, u64, u32, usize), HashSet<(u32, u64)>>,
+    /// Per file, `Child.prototype = ... Parent.prototype` bases indexed once
+    /// instead of scanning every call in the file on each typed lookup.
+    proto_bases: Option<(u32, HashMap<String, Vec<String>>)>,
+    /// Per file, last-written `(var -> class)` map from `facts.vars`.
+    var_types: Option<(u32, usize, HashMap<String, String>)>,
+    /// Per file, non-star import indices keyed by first alias segment, plus star import indices.
+    import_index: Option<(u32, usize, HashMap<String, Vec<usize>>, Vec<usize>)>,
     /// The call being resolved writes its target: prefer the setter of an
     /// accessor pair over the getter.
     prefer_setter: bool,
@@ -330,8 +337,7 @@ pub struct Resolver<'a, S: ImportSource> {
 /// base of `Child`. A line that assigns one prototype from another names
 /// both, so the first prototype on the line is the child and the rest are its
 /// bases. `class` heritage is already in `bases_of`.
-fn prototype_bases(facts: &Facts, class: &str) -> Vec<String> {
-    let mut out = Vec::new();
+fn build_prototype_bases(facts: &Facts) -> HashMap<String, Vec<String>> {
     let mut lines: Vec<(u32, Vec<&str>)> = Vec::new();
     for symbol in &facts.symbols {
         for call in &symbol.calls {
@@ -345,11 +351,15 @@ fn prototype_bases(facts: &Facts, class: &str) -> Vec<String> {
             }
         }
     }
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for (_, names) in lines {
-        if names.first() == Some(&class) {
-            for base in &names[1..] {
-                if *base != class && !out.iter().any(|seen| seen == base) {
-                    out.push((*base).to_string());
+        if let Some(&class) = names.first() {
+            if names.len() > 1 {
+                let bases = out.entry(class.to_string()).or_default();
+                for base in &names[1..] {
+                    if *base != class && !bases.iter().any(|seen| seen == base) {
+                        bases.push((*base).to_string());
+                    }
                 }
             }
         }
@@ -384,8 +394,43 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             dead_paths: DeadEnds::default(),
             receivers: HashMap::new(),
             assigned_targets: HashMap::new(),
+            proto_bases: None,
+            var_types: None,
+            import_index: None,
             prefer_setter: false,
         }
+    }
+
+    fn prototype_bases_of(&mut self, file: u32, facts: &Facts, class: &str) -> Vec<String> {
+        if !self.proto_bases.as_ref().is_some_and(|(f, _)| *f == file) {
+            self.proto_bases = Some((file, build_prototype_bases(facts)));
+        }
+        self.proto_bases
+            .as_ref()
+            .and_then(|(_, map)| map.get(class))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn ensure_imports(&mut self, file: u32, facts: &Facts) {
+        if self
+            .import_index
+            .as_ref()
+            .is_some_and(|(f, len, _, _)| *f == file && *len == facts.imports.len())
+        {
+            return;
+        }
+        let mut by_head: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut stars: Vec<usize> = Vec::new();
+        for (idx, import) in facts.imports.iter().enumerate() {
+            if import.kind == IMPORT_STAR {
+                stars.push(idx);
+            } else {
+                let head = import.alias.split('.').next().unwrap_or("");
+                by_head.entry(head.to_string()).or_default().push(idx);
+            }
+        }
+        self.import_index = Some((file, facts.imports.len(), by_head, stars));
     }
 
     fn exact(&self, stem_path: &str, file: u32) -> Option<u32> {
@@ -1030,7 +1075,18 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     fn typed_method(&mut self, file: u32, facts: &Facts, var: &str, name: &str) -> Option<(Row, &'static str)> {
-        let class = facts.vars.iter().rev().find(|pair| pair.0 == var).map(|pair| pair.1.clone())?;
+        if !self
+            .var_types
+            .as_ref()
+            .is_some_and(|(f, len, _)| *f == file && *len == facts.vars.len())
+        {
+            let mut map = HashMap::with_capacity(facts.vars.len().min(4096));
+            for (v, c) in &facts.vars {
+                map.insert(v.clone(), c.clone());
+            }
+            self.var_types = Some((file, facts.vars.len(), map));
+        }
+        let class = self.var_types.as_ref()?.2.get(var)?.clone();
         self.method_of_class(file, facts, &class, name)
     }
 
@@ -1066,12 +1122,24 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         // `Child.prototype = Object.create(Parent.prototype)`: the prototype
         // assignment states the base the class syntax would, so a member only
         // declared on the parent is found the same way.
-        for base in prototype_bases(facts, class) {
+        for base in self.prototype_bases_of(file, facts, class) {
             if let Some(row) = self.method(file, &base, name, 0) {
                 return Some((row, "typed-variable"));
             }
         }
-        for import in facts.imports.iter().filter(|import| import.alias == class) {
+        self.ensure_imports(file, facts);
+        let head = class.split('.').next().unwrap_or("");
+        let import_idxs: Vec<usize> = self
+            .import_index
+            .as_ref()
+            .and_then(|(_, _, by_head, _)| by_head.get(head))
+            .cloned()
+            .unwrap_or_default();
+        for idx in import_idxs {
+            let import = &facts.imports[idx];
+            if import.alias != class {
+                continue;
+            }
             if let Some((owner_file, class_name)) = self.class_through(import, file) {
                 if let Some(row) = self.method(owner_file, &class_name, name, 0) {
                     return Some((row, "typed-variable"));
@@ -1479,7 +1547,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             // `super()` is the base constructor; `super.m()` is its method.
             let name = parts.get(1).copied().unwrap_or("constructor");
             let mut bases = self.source.bases_of(file, class);
-            for base in prototype_bases(facts, class) {
+            for base in self.prototype_bases_of(file, facts, class) {
                 if !bases.contains(&base) {
                     bases.push(base);
                 }
@@ -1552,14 +1620,18 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         // The longest import binding that prefixes the path wins.
+        self.ensure_imports(file, facts);
         let mut best: Option<(&Import, usize)> = None;
-        for import in facts.imports.iter().filter(|import| import.kind != IMPORT_STAR) {
-            let width = import.alias.split('.').count();
-            if width <= parts.len()
-                && import.alias.split('.').zip(&parts).all(|(left, right)| left == *right)
-                && best.is_none_or(|(_, seen)| width > seen)
-            {
-                best = Some((import, width));
+        if let Some(indices) = self.import_index.as_ref().and_then(|(_, _, by_head, _)| by_head.get(parts[0])) {
+            for &idx in indices {
+                let import = &facts.imports[idx];
+                let width = import.alias.split('.').count();
+                if width <= parts.len()
+                    && import.alias.split('.').zip(&parts).all(|(left, right)| left == *right)
+                    && best.is_none_or(|(_, seen)| width > seen)
+                {
+                    best = Some((import, width));
+                }
             }
         }
         if let Some((import, width)) = best {
@@ -1627,23 +1699,31 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         let tag = if called { Tag::Inferred } else { Tag::Extracted };
-        let stars: Vec<Import> = facts.imports.iter().filter(|import| import.kind == IMPORT_STAR).cloned().collect();
-        let mut star_hits: Vec<(Row, bool)> = Vec::new();
-        for import in &stars {
-            if let Some(target) = self.module_file(&import.module, file) {
-                if let Some((row, constructor)) = self.in_file(target, &parts, 0, Some(file)) {
-                    if !star_hits.iter().any(|(seen, _)| seen.file == row.file && seen.name == row.name) {
-                        star_hits.push((row, constructor));
+        self.ensure_imports(file, facts);
+        let star_idxs: Vec<usize> = self
+            .import_index
+            .as_ref()
+            .map(|(_, _, _, stars)| stars.clone())
+            .unwrap_or_default();
+        if !star_idxs.is_empty() {
+            let mut star_hits: Vec<(Row, bool)> = Vec::new();
+            for idx in star_idxs {
+                let import = &facts.imports[idx];
+                if let Some(target) = self.module_file(&import.module, file) {
+                    if let Some((row, constructor)) = self.in_file(target, &parts, 0, Some(file)) {
+                        if !star_hits.iter().any(|(seen, _)| seen.file == row.file && seen.name == row.name) {
+                            star_hits.push((row, constructor));
+                        }
                     }
                 }
             }
-        }
-        match star_hits.as_slice() {
-            [(row, constructor)] => return bound(*row, tag, "star-import", *constructor),
-            // Two globs name the same path: do not pick one.
-            [_, _, ..] if called || [family("RS"), family("HS")].contains(&self.index.families[file as usize]) => return Outcome::Unknown,
-            [first, ..] => return bound(first.0, tag, "star-import", first.1),
-            [] => {}
+            match star_hits.as_slice() {
+                [(row, constructor)] => return bound(*row, tag, "star-import", *constructor),
+                // Two globs name the same path: do not pick one.
+                [_, _, ..] if called || [family("RS"), family("HS")].contains(&self.index.families[file as usize]) => return Outcome::Unknown,
+                [first, ..] => return bound(first.0, tag, "star-import", first.1),
+                [] => {}
+            }
         }
         // A method defined in an object literal or assigned onto an object or
         // prototype is a member declaration like a class method. The call may
