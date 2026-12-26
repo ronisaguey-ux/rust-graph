@@ -707,6 +707,12 @@ impl<'a> Walker<'a> {
             .filter(|&&child| !self.is_layout(child))
             .filter_map(|&child| self.decl_target(child))
             .collect();
+        // `x := f()` binds x: a later `g(x)` passes the local, not a function x.
+        if operator == ":=" && self.language.name == "go" {
+            for target in &targets {
+                self.note_local(target);
+            }
+        }
         if !targets.is_empty() {
             let mut rhs_exprs: Vec<u32> = Vec::new();
             for &c in &children[at + 1..] {
@@ -906,6 +912,11 @@ impl<'a> Walker<'a> {
                     expect_name = false;
                 }
                 _ => break,
+            }
+        }
+        if self.frame().symbol != 0 {
+            for name in &declared {
+                self.note_local(name);
             }
         }
         if declared.is_empty() {
@@ -1245,8 +1256,10 @@ impl<'a> Walker<'a> {
                 // A Go method receiver is written with its own name, so a bare
                 // `p` in a condition is the receiver; `decl_path` already spells
                 // it `self` and the lexer does too, so the leaf has to agree.
+                // Rust has no `this` keyword: alone it is a name like any other,
+                // and only `this.field` is written as the receiver.
                 let receiver = self.frame().receiver.as_str();
-                let name: &[u8] = if text == b"this" || (!receiver.is_empty() && text == receiver.as_bytes()) {
+                let name: &[u8] = if (text == b"this" && !self.is_rust()) || (!receiver.is_empty() && text == receiver.as_bytes()) {
                     b"self"
                 } else {
                     text
@@ -3532,8 +3545,32 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The names a comprehension's `for` clauses bind are locals of its element
+    /// and conditions, which are written before or beside the clause.
+    fn note_comprehension_locals(&mut self, id: u32) {
+        for clause in self.children(id) {
+            if self.kind(clause) != "for_in_clause" {
+                continue;
+            }
+            for child in self.children(clause) {
+                if self.kind(child) == "in" {
+                    break;
+                }
+                if !self.is_layout(child) {
+                    for name in self.pattern_names(child) {
+                        self.note_local(&name);
+                    }
+                }
+            }
+        }
+    }
+
     fn string_reference(&mut self, id: u32) {
         let Some(name) = self.string_name(id) else { return };
+        // `"127.0.0.1"` and `"copy files"` in the same place name no symbol.
+        if name.starts_with(|ch: char| ch.is_ascii_digit()) || name.contains(char::is_whitespace) {
+            return;
+        }
         let line = self.line(id);
         self.push_call_once(name, line);
     }
@@ -3682,6 +3719,8 @@ impl<'a> Walker<'a> {
             | "list"
             | "array"
             | "object" => self.assignment_targets(id),
+            // `(self.a, *slot) = (x, y)`: a place, not only a name.
+            "field_expression" | "unary_expression" | "index_expression" | "tuple_expression" if self.is_rust() => self.assignment_targets(id),
             _ => self.value_path(id).into_iter().collect(),
         }
     }
@@ -8888,7 +8927,7 @@ fn dotted_piece(text: &str) -> bool {
             "identifier" | "this" | "super" | "self" | "shorthand_property_identifier" | "_" | "type" | "from"
             | "of" | "satisfies" => {
                 let text = self.text_string(id);
-                let text = if text == "this" { "self".to_string() } else { text };
+                let text = if text == "this" && !self.is_rust() { "self".to_string() } else { text };
                 if text.is_empty() {
                     "0".to_string()
                 } else {
@@ -10891,6 +10930,11 @@ fn dotted_piece(text: &str) -> bool {
             return;
         }
         let kind = self.kind(id);
+        // `[f(x) for x in xs]` is a list that holds a `for` clause: x is bound
+        // after its use, so the clause's names are noted before the element.
+        if self.facts.tag == "PY" && matches!(kind, "list" | "set" | "dictionary" | "parenthesized_expression") {
+            self.note_comprehension_locals(id);
+        }
         match kind {
             "identifier" | "simple_identifier" | "variable_name" | "name" | "shorthand_property_identifier" => {
                 let text = self.leaf_name(id).unwrap_or_else(|| self.text_string(id));
@@ -10899,10 +10943,11 @@ fn dotted_piece(text: &str) -> bool {
                     self.push_call_once(name.to_string(), self.line(id));
                 }
             }
-            _ if self.kinds.calls.contains(&kind) => {
+            _ if self.kinds.calls.contains(&kind) || kind == "method_invocation" => {
                 // The callee is a call; only the arguments are values.
                 for child in self.children(id) {
                     if matches!(self.kind(child), "arguments" | "argument_list" | "call_arguments" | "value_arguments") {
+                        self.note_comprehension_locals(child);
                         for argument in self.children(child) {
                             self.note_value_refs(argument);
                         }
@@ -10925,6 +10970,37 @@ fn dotted_piece(text: &str) -> bool {
                 if let Some(&value) = self.children(id).last() {
                     self.note_value_refs(value);
                 }
+            }
+            "for_in_clause" => {
+                let children = self.children(id);
+                let start = children.iter().position(|&child| self.kind(child) == "in").map_or(0, |at| at + 1);
+                for &child in &children[start..] {
+                    self.note_value_refs(child);
+                }
+            }
+            // `{x!r:>{w}}` reads x and w: the `r` after `!` is a conversion.
+            "interpolation" if self.facts.tag == "PY" => {
+                let mut value = false;
+                for child in self.children(id) {
+                    if self.kind(child) == "interpolation" || !(value || self.is_layout(child)) {
+                        value |= self.kind(child) != "interpolation";
+                        self.note_value_refs(child);
+                    }
+                }
+            }
+            // `a shl (b + c)`: the word between the operands is an operator.
+            "infix_expression" if self.is_kotlin() => {
+                let operands: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+                for (at, &operand) in operands.iter().enumerate() {
+                    if at != 1 {
+                        self.note_value_refs(operand);
+                    }
+                }
+            }
+            // `|Helper(name)| name`, `let y = f;`, `Some(x) => x`: a pattern
+            // binds its names, and the variant it takes apart is not a value.
+            "closure_expression" | "let_declaration" | "match_arm" | "let_condition" | "for_expression" if self.is_rust() => {
+                self.rust_scope_refs(id);
             }
             // A macro's own name is not a value: `vec![1, 2]` does not
             // reference a function `vec`. The token tree's names are read by
@@ -10962,6 +11038,9 @@ fn dotted_piece(text: &str) -> bool {
     }
 
     pub(crate) fn arguments(&mut self, list: u32) -> String {
+        if self.facts.tag == "PY" {
+            self.note_comprehension_locals(list);
+        }
         self.delim_depth += 1;
         let mut out = "[".to_string();
         let mut first = true;

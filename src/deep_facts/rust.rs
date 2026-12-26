@@ -596,6 +596,43 @@ impl<'a> Walker<'a> {
         children.get(at + 1).copied()
     }
 
+    /// The values a node with a pattern refers to: what the pattern binds is a
+    /// local, and only what is written outside of it is read.
+    pub(crate) fn rust_scope_refs(&mut self, id: u32) {
+        let children = self.children(id);
+        let mut bound = self.kind(id) == "closure_expression";
+        let mut typed = false;
+        for &child in &children {
+            match self.kind(child) {
+                "=" | "=>" | "in" | "if" => bound = true,
+                ":" => typed = true,
+                "closure_parameters" => {
+                    // `|last: char|` holds the pattern, `:` and the type side
+                    // by side, and only the pattern binds a name.
+                    let mut in_type = false;
+                    for parameter in self.children(child) {
+                        match self.kind(parameter) {
+                            ":" => in_type = true,
+                            "," => in_type = false,
+                            _ if in_type || self.is_layout(parameter) => {}
+                            _ => self.rust_note_pattern(parameter),
+                        }
+                    }
+                }
+                _ if self.is_layout(child) => {}
+                _ if bound => self.note_value_refs(child),
+                _ if !typed => self.rust_note_pattern(child),
+                _ => {}
+            }
+        }
+    }
+
+    fn rust_note_pattern(&mut self, id: u32) {
+        for name in self.rust_pattern_names(id) {
+            self.note_local(&name);
+        }
+    }
+
     /// The value side of a `let_condition` (`if let Ok(x) = f()`): the child
     /// after `=`. The pattern is a binding, not a value.
     pub(crate) fn rust_let_value(&self, id: u32) -> Option<u32> {
@@ -994,6 +1031,13 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
+                // `let Some(x) = f() else { g(); continue };`
+                if let Some(&otherwise) = children.iter().skip_while(|&&child| self.kind(child) != "else").nth(1) {
+                    let form = self.form(otherwise);
+                    if form != "0" {
+                        parts.push(form);
+                    }
+                }
                 Some(match parts.len() {
                     0 => "0".to_string(),
                     1 => parts.remove(0),
@@ -1004,9 +1048,14 @@ impl<'a> Walker<'a> {
                 let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != "=").collect();
                 Some(if items.is_empty() { "0".to_string() } else { self.merge_form(&items) })
             }
-            "range_expression" => {
+            // `a..b`, and `..=b` with nothing in front of it.
+            "range_expression" | "range_prefix" => {
                 let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
-                Some(if items.is_empty() { "0".to_string() } else { self.merge_form(&items) })
+                Some(match items.as_slice() {
+                    [] => "0".to_string(),
+                    [one] => self.form(*one),
+                    _ => self.merge_form(&items),
+                })
             }
             "index_expression" => {
                 let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
@@ -1272,7 +1321,9 @@ impl<'a> Walker<'a> {
                 let formed = self.form(object);
                 if receiver.is_empty() {
                     (format!(".{name}"), formed)
-                } else if receiver.starts_with('.') {
+                } else if receiver.starts_with('.') || (self.kind(object) == "index_expression" && formed.contains("[\"c\",")) {
+                    // `w[1..w.len()].contains(x)`: the call inside the index is
+                    // a value of the receiver, and a bare name would drop it.
                     (format!("{receiver}.{name}"), formed)
                 } else {
                     let mut text = "[\"n\",".to_string();
@@ -1371,8 +1422,9 @@ impl<'a> Walker<'a> {
                 // reader spells a receiver `self` (`path_of`, the shared form
                 // arm) and the one-pass reader does the same, so the token tree
                 // was the one place that kept the source's spelling and the same
-                // name reached the record under two spellings.
-                if text == "this" {
+                // name reached the record under two spellings. A bare `this` is a
+                // name of its own in Rust.
+                if text == "this" && kids.get(*at + 1).is_some_and(|&next| self.text(next) == b".") {
                     path.push_str("self");
                 } else {
                     path.push_str(&text);
@@ -1587,7 +1639,8 @@ impl<'a> Walker<'a> {
             };
             if self.kind(node) == "match" {
                 parts.push("[\"n\",\"match\"]".to_string());
-            } else if self.kind(node) == "mut" && alone(start) {
+            // `matches!(x, [.., b'V'])`: the rest of a slice, one element of it.
+            } else if matches!(self.kind(node), "mut" | "..") && alone(start) {
                 parts.push("0".to_string());
             } else if !self.is_layout(node) {
                 // A node the walker cannot spell forms to an empty string; a
@@ -5983,9 +6036,6 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn augment_rust_r5(&mut self) {
         for sym in &mut self.facts.symbols {
-            if sym.events.contains("\"this\"") {
-                sym.events = sym.events.replace("[\"n\",\"this\"]", "[\"m\",[[\"n\",\"this\"],[\"n\",\"self\"]]]");
-            }
             if sym.events.contains("\"this.") {
                 let mut out = String::with_capacity(sym.events.len() + 64);
                 let mut rest = sym.events.as_str();
