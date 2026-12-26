@@ -116,6 +116,7 @@ pub fn language_for(path: &str) -> Option<&'static syntax::Language> {
         "clj" | "cljs" | "cljc" => Some(&batch_d::clojure::CLOJURE),
         "tcl" => Some(&batch_d::tcl::TCL),
         "awk" => Some(&batch_d::awk::AWK),
+        "ps1" | "psm1" => Some(&batch_f::powershell::POWERSHELL),
         _ => None,
     }
 }

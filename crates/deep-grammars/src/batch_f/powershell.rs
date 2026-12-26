@@ -70,6 +70,14 @@ rust_graph_deep::grammar! { POWERSHELL {
         ASSIGN = "=",
         PLUS_ASSIGN = "+=",
         MINUS_ASSIGN = "-=",
+        STAR_ASSIGN = "*=",
+        SLASH_ASSIGN = "/=",
+        PERCENT_ASSIGN = "%=",
+        NULL_COALESCE_ASSIGN = "??=",
+        NULL_COALESCE = "??",
+        NULL_DOT = "?.",
+        NULL_INDEX = "null_index",
+        QUESTION = "?",
         PLUS = "+",
         MINUS = "-",
         STAR = "*",
@@ -93,6 +101,7 @@ rust_graph_deep::grammar! { POWERSHELL {
         AND = "-and",
         OR = "-or",
         NOT = "-not",
+        BNOT = "-bnot",
         REPLACE = "-replace",
         SPLIT_OP = "-split",
         JOIN_OP = "-join",
@@ -168,6 +177,7 @@ rust_graph_deep::grammar! { POWERSHELL {
         KW_BEGIN = "begin",
         KW_PROCESS = "process",
         KW_END = "end",
+        KW_CLEAN = "clean",
         KW_TRUE = "$true",
         KW_FALSE = "$false",
         KW_NULL = "$null",
@@ -204,9 +214,11 @@ rust_graph_deep::grammar! { POWERSHELL {
         | continue_statement
         | pipeline,
 
-    /// `function global:deactivate ([switch]$x) { }`: the name may be
-    /// scope-qualified, and the parameter list may sit before the body.
-    function_definition: ("function" | "filter") _name [parameter_list] block,
+    /// `function global:deactivate ([switch]$x) { }`, `function curl.exe { }`:
+    /// the name may be scope-qualified or dotted, and the parameter list may
+    /// sit before the body.
+    function_definition: ("function" | "filter") _function_name [parameter_list] block,
+    _function_name: _name ("." _name)*,
     class_definition: "class" _name ["extends" _type_name] class_body,
     class_body: _nl class_body_inner,
     class_body_inner: "{" (_statement_end | class_member | _line_item)* "}",
@@ -224,9 +236,9 @@ rust_graph_deep::grammar! { POWERSHELL {
     parameter_list: "(" _nl [parameter ("," _nl parameter)*] _nl ")",
     _nl: NEWLINE*,
     parameter: (type_annotation _nl)* VARIABLE ["=" _expression],
-    param_declaration: "param" parameter_list,
-    /// `process { }`, `begin { }`, `end { }`: the named sections of a function.
-    process_block: ("process" | "begin" | "end") block,
+    param_declaration: "param" _nl parameter_list,
+    /// `process { }`, `begin { }`, `end { }`, `clean { }`: the named sections of a function.
+    process_block: ("process" | "begin" | "end" | "clean") block,
 
     /// `[string]`, `[System.IO.Path]`, and an attribute such as
     /// `[Parameter(Mandatory = $false)]`, which is a type reference with an
@@ -240,8 +252,8 @@ rust_graph_deep::grammar! { POWERSHELL {
     attribute_suffix: "(" _attribute_arguments ")",
     /// `[int]$x`, `[Severity]::Low`, `[string]::Empty`: a type name used as an
     /// expression, optionally with a static member or a cast operand.
-    static_type_member: TYPE_NAME DOUBLE_COLON _name,
-    _type_name: _name ("." _name)*,
+    static_type_member: TYPE_NAME DOUBLE_COLON _member_name,
+    _type_name: _soft_name ("." _soft_name)*,
     _attribute_arguments: (_attribute_argument % ","),
     _attribute_argument: &(_name "=") named_argument | _expression,
     named_argument: _name "=" _expression,
@@ -254,44 +266,55 @@ rust_graph_deep::grammar! { POWERSHELL {
     if_statement: "if" paren_expression block _nl (elseif_clause)* [else_clause],
     elseif_clause: "elseif" paren_expression block _nl,
     else_clause: "else" block,
-    foreach_statement: "foreach" foreach_header block,
-    foreach_header: "(" VARIABLE "in" _expression ")",
+    foreach_statement: "foreach" (&(foreach_header) foreach_header block | _command_argument+),
+    foreach_header: "(" _nl VARIABLE "in" _nl pipeline _nl ")",
     for_statement: "for" for_header block,
-    for_header: "(" [_for_init] ";" [_expression] ";" [_expression] ")",
+    for_header: "(" _nl [_for_init] ";" _nl [_expression] ";" _nl [_expression] _nl ")",
     _for_init: pipeline,
     while_statement: "while" paren_expression block,
     do_statement: "do" block _nl ("while" | "until") paren_expression,
     switch_statement: "switch" _switch_flags paren_expression switch_body,
-    _switch_flags: PARAM*,
+    _switch_flags: _param_token*,
     switch_body: _nl switch_body_inner,
     switch_body_inner: "{" (_statement_end | switch_clause)* "}",
     switch_clause: switch_label block,
-    switch_label: _expression | "default",
+    switch_label: "default" | string_literal | NUMBER | VARIABLE | parenthesized_expression | script_block | static_type_member | _name,
     try_statement: "try" block _nl (catch_clause)* [finally_clause],
-    catch_clause: "catch" [catch_type] block _nl,
-    catch_type: "[" _type_name "]",
+    catch_clause: "catch" [catch_type ("," _nl catch_type)*] block _nl,
+    catch_type: "[" _type_reference "]",
     finally_clause: "finally" block,
-    return_statement: "return" [_expression],
-    throw_statement: "throw" [_expression],
-    break_statement: "break",
-    continue_statement: "continue",
+    return_statement: "return" [pipeline],
+    throw_statement: "throw" [pipeline],
+    break_statement: "break" [_name],
+    continue_statement: "continue" [_name],
 
-    paren_expression: "(" _expression ")",
+    paren_expression: "(" _nl pipeline _nl ")",
 
     pipeline: _expression ("," _nl _expression)* ("|" _nl _expression)* redirection*,
     /// A bare command name with at least one argument is an expression here:
     /// `$x = Get-Item -Path "."` is an assignment whose right side is this node.
-    command_expression: IDENT _command_argument+,
-    _command_argument: parameter_argument | _expression | redirection,
-    parameter_argument: PARAM [COLON _expression | [PARAM] _expression],
+    command_expression: _command_name _command_argument+,
+    _command_name: IDENT | "string" | "int" | "bool" | "object" | "module" | "namespace" | "assembly" | "default" | "trap" | "until" | "extends",
+    _command_argument: &(_param_token) parameter_argument | _expression | redirection,
+    _param_token:
+        PARAM | "-not" | "-bnot" | "-match" | "-notmatch" | "-in" | "-notin"
+        | "-contains" | "-notcontains" | "-like" | "-notlike" | "-replace"
+        | "-split" | "-join" | "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge"
+        | "-and" | "-or" | "-xor" | "-is" | "-isnot" | "-as" | "-f"
+        | "-band" | "-bor" | "-bxor" | "-shl" | "-shr",
+    parameter_argument: _param_token [COLON _expression],
     /// `> $null`, `>> log`, `2>&1`: a stream redirect, which is an argument to
     /// the command it follows.
     redirection: REDIRECT [AMP] _expression | APPEND _expression,
     /// `& $exe -args` runs a path held in a variable or an expression.
     amp_call: AMP _command_argument+,
+    /// `? { ... }` (`Where-Object`) and `% { ... }` (`ForEach-Object`) aliases.
+    alias_command: (QUESTION | PERCENT) _command_argument+,
 
     _expression: precedence _primary {
-        right "=" | "+=" | "-=" => assignment,
+        right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "??=" => assignment,
+        postfix QUESTION _expression ":" _expression => ternary_expression,
+        left "??" => null_coalesce_expression,
         left "-or" => logical_or,
         left "-and" => logical_and,
         left "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge" | "-like" | "-notlike" | "-match" | "-notmatch" | "-contains" | "-notcontains" | "-in" | "-notin" | "-replace" | "-is" | "-isnot" | "-as" => comparison,
@@ -301,37 +324,54 @@ rust_graph_deep::grammar! { POWERSHELL {
         left ".." => range_expression,
         left "+" | "-" => additive,
         left "*" | "/" | "%" => multiplicative,
-        prefix "!" | "-not" | "-" | "+" | "," => unary,
+        prefix "!" | "-not" | "-bnot" | "-" | "+" | "," => unary,
         postfix "++" | "--" => update,
         prefix "++" | "--" => update,
         postfix argument_list => call,
+        postfix script_block => call,
         postfix "." _member_name => member_access,
+        postfix "?." _member_name => member_access,
         postfix index_expression => index,
+        postfix NULL_INDEX index_expression => index,
         postfix static_access => static_member,
     },
 
     argument_list: "(" _nl [_argument ("," _nl _argument)*] _nl ")",
     /// `$x.Name`, `$x."test-results"`, `$x.$prop`, `$x.($k)`: a member is a name,
     /// a quoted key, a computed name or a parenthesized one.
-    _member_name: _name | string_literal | VARIABLE | parenthesized_expression,
-    _argument: _expression,
-    index_expression: "[" _expression "]",
-    static_access: "::" _name,
+    _member_name: _soft_name | string_literal | VARIABLE | parenthesized_expression,
+    _argument: pipeline,
+    index_expression: "[" _nl [pipeline] _nl "]",
+    static_access: "::" _member_name,
 
     _primary:
         type_expression
         | amp_call
+        | alias_command
         | if_statement
         | foreach_statement
         | switch_statement
-        | &(IDENT PARAM) command_expression
+        | &(IDENT _param_token) command_expression
+        | &(IDENT STRING_OPEN) command_expression
         | &(IDENT STRING) command_expression
         | &(IDENT LITERAL_STRING) command_expression
         | &(IDENT NUMBER) command_expression
         | &(IDENT VARIABLE) command_expression
         | &(IDENT IDENT) command_expression
         | &(IDENT SPLAT) command_expression
-        | _name
+        | &(IDENT AT) command_expression
+        | &(IDENT SUBEXP_OPEN) command_expression
+        | &(IDENT "$true") command_expression
+        | &(IDENT "$false") command_expression
+        | &(IDENT "$null") command_expression
+        | &(IDENT DOT) command_expression
+        | &(IDENT RANGE) command_expression
+        | &(IDENT TYPE_NAME) command_expression
+        | &(IDENT REDIRECT) command_expression
+        | &(IDENT APPEND) command_expression
+        | &(IDENT SLASH) command_expression
+        | &(IDENT BANG) command_expression
+        | _command_name
         | VARIABLE
         | NUMBER
         | "$true"
@@ -345,6 +385,7 @@ rust_graph_deep::grammar! { POWERSHELL {
         | static_type_member
         | parenthesized_expression
         | path_dot
+        | root_path
         | script_block,
 
     /// `[int]$x`, `[ordered]@{}`, `[xml](Get-Content $p)` and a bare
@@ -352,17 +393,26 @@ rust_graph_deep::grammar! { POWERSHELL {
     /// the value it converts, or alone where an attribute is a statement.
     type_expression: type_annotation [_primary],
     _name: IDENT | "string" | "int" | "bool" | "object",
-    /// `.` on its own is the current directory, and `. path` sources one.
-    path_dot: "." [_command_argument],
+    _soft_name:
+        IDENT | "string" | "int" | "bool" | "object"
+        | "function" | "filter" | "class" | "enum" | "extends" | "using" | "param"
+        | "return" | "throw" | "break" | "continue" | "if" | "elseif" | "else"
+        | "foreach" | "for" | "while" | "do" | "until" | "in" | "switch" | "default"
+        | "try" | "catch" | "finally" | "trap" | "begin" | "process" | "end" | "clean"
+        | "namespace" | "module" | "assembly",
+    /// `.` / `..` on its own is a relative path, and `. path` sources one.
+    path_dot: ("." | "..") _command_argument*,
+    /// `/` on its own is the root path, and `/bin/ls ...` starts an absolute path.
+    root_path: SLASH _command_argument*,
     parenthesized_expression: "(" _nl pipeline _nl ")",
     script_block: "{" (_statement_end | _line_item)* "}",
     array_literal: AT array_body,
     array_body: LPAREN (_statement_end | _array_element)* RPAREN,
-    _array_element: _expression [","],
+    _array_element: pipeline [","],
     hashtable_literal: AT hashtable_body,
     hashtable_body: LBRACE (_statement_end | hashtable_entry)* RBRACE,
-    hashtable_entry: hashtable_key [ASSIGN _expression],
-    hashtable_key: IDENT | NUMBER | string_literal | parenthesized_expression,
+    hashtable_entry: hashtable_key [ASSIGN pipeline],
+    hashtable_key: _soft_name | NUMBER | string_literal | parenthesized_expression,
 
     /// `$($item.Name)` in code and in a string: the inside is ordinary code.
     subexpression: SUBEXP_OPEN (_statement_end | _line_item)* SUBEXP_CLOSE,
@@ -457,7 +507,7 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
         }
         b'\'' => single_quoted(c),
         b'"' => expanding_string(c),
-        b'@' if matches!(c.peek_at(1), b'"' | b'\'') && matches!(c.peek_at(2), b'\n' | b'\r') => here_string(c),
+        b'@' if matches!(c.peek_at(1), b'"' | b'\'') && here_string_opener(c) => here_string(c),
         // `@(`, `@{`: the sigil is its own token and the delimiter after it is
         // the ordinary one, so the delimiter pass pairs it like any other.
         b'@' if matches!(c.peek_at(1), b'(' | b'{') => {
@@ -486,11 +536,21 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
                 RPAREN
             }
         }
+        b'1'..=b'6' if c.peek_at(1) == b'>' && matches!(c.behind(1), 0 | b' ' | b'\t' | b'\n' | b'\r' | b';' | b'(' | b'{') => {
+            c.bump();
+            if c.peek_at(1) == b'>' {
+                c.bump_n(2);
+                APPEND
+            } else {
+                c.bump();
+                REDIRECT
+            }
+        }
         b'0'..=b'9' => {
             lex::number(c);
             NUMBER
         }
-        b'a'..=b'z' | b'A'..=b'Z' | b'_' => word(c),
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' | 0x80..=0xff => word(c),
         b'[' => {
             // `[Severity]::Low`: a bracketed type immediately followed by `::`
             // is one token, so a declaration's `[` stays distinct from it.
@@ -531,6 +591,10 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
         b'.' => {
             c.bump();
             DOT
+        }
+        b'|' if c.peek_at(1) == b'|' => {
+            c.bump_n(2);
+            OR
         }
         b'|' => {
             c.bump();
@@ -588,14 +652,56 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
             c.bump();
             ASSIGN
         }
+        b'*' if c.peek_at(1) == b'>' => {
+            c.bump();
+            if c.peek_at(1) == b'>' {
+                c.bump_n(2);
+                APPEND
+            } else {
+                c.bump();
+                REDIRECT
+            }
+        }
+        b'*' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            STAR_ASSIGN
+        }
         b'*' | b'?' if wildcard(c) => wildcard_word(c),
         b'*' => {
             c.bump();
             STAR
         }
+        b'?' if c.peek_at(1) == b'?' && c.peek_at(2) == b'=' => {
+            c.bump_n(3);
+            NULL_COALESCE_ASSIGN
+        }
+        b'?' if c.peek_at(1) == b'?' => {
+            c.bump_n(2);
+            NULL_COALESCE
+        }
+        b'?' if c.peek_at(1) == b'.' => {
+            c.bump_n(2);
+            NULL_DOT
+        }
+        b'?' if c.peek_at(1) == b'[' => {
+            c.bump();
+            NULL_INDEX
+        }
+        b'?' => {
+            c.bump();
+            QUESTION
+        }
+        b'/' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            SLASH_ASSIGN
+        }
         b'/' => {
             c.bump();
             SLASH
+        }
+        b'%' if c.peek_at(1) == b'=' => {
+            c.bump_n(2);
+            PERCENT_ASSIGN
         }
         b'%' => {
             c.bump();
@@ -609,10 +715,10 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
             c.bump_n(2);
             DOUBLE_COLON
         }
-        // A colon is the `-flag:$value` separator only in front of a variable.
-        // `C:\dir`, `ENV:\PATH` and a bare `ENV:` are paths, so the colon is
-        // space between the words there.
-        b':' if c.peek_at(1) == b'$' => {
+        // A colon is `-Param:Value` right after a parameter, or the `:` of a
+        // ternary expression when separated by whitespace; `TESTDRIVE:$x` and
+        // `C:\dir` are provider paths where the colon acts as whitespace.
+        b':' if is_param_kind(c.previous()) || matches!(c.behind(1), b' ' | b'\t' | b'\n' | b'\r') => {
             c.bump();
             COLON
         }
@@ -634,28 +740,56 @@ fn frame_depth() -> u32 {
 fn continues_line(previous: Kind) -> bool {
     matches!(
         previous,
-        PIPE | COMMA | DOT | RANGE | AMP | REDIRECT | APPEND
-            | ASSIGN | PLUS_ASSIGN | MINUS_ASSIGN
+        PIPE | COMMA | DOT | NULL_DOT | RANGE | AMP | REDIRECT | APPEND
+            | ASSIGN | PLUS_ASSIGN | MINUS_ASSIGN | STAR_ASSIGN | SLASH_ASSIGN | PERCENT_ASSIGN
+            | NULL_COALESCE_ASSIGN | NULL_COALESCE | QUESTION
             | PLUS | MINUS | STAR | SLASH | PERCENT
             | EQ | NE | LT | GT | LE | GE | LIKE | NOTLIKE | MATCH_OP | NOTMATCH
-            | CONTAINS | NOTCONTAINS | IN | NOTIN | AND | OR | XOR | NOT
+            | CONTAINS | NOTCONTAINS | IN | NOTIN | AND | OR | XOR | NOT | BNOT
             | BAND | BOR | BXOR | SHL | SHR | REPLACE | SPLIT_OP | JOIN_OP
             | IS_OP | ISNOT_OP | AS_OP
     )
 }
 
+fn is_param_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        PARAM | NOT | BNOT | MATCH_OP | NOTMATCH | IN | NOTIN | CONTAINS | NOTCONTAINS
+            | LIKE | NOTLIKE | REPLACE | SPLIT_OP | JOIN_OP | EQ | NE | LT | GT | LE | GE
+            | AND | OR | XOR | IS_OP | ISNOT_OP | AS_OP | FMT | BAND | BOR | BXOR | SHL | SHR
+    )
+}
+
+fn here_string_opener(c: &Cursor) -> bool {
+    let mut at = 2;
+    while matches!(c.peek_at(at), b' ' | b'\t') {
+        at += 1;
+    }
+    matches!(c.peek_at(at), b'\n' | b'\r')
+}
+
 fn is_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
 fn is_word_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
 }
 
 /// `*.ps1` and `?.txt` are bare arguments, not operators: a wildcard after a
 /// parameter (`-Filter *.cs`) or a command name starts a word.
 fn wildcard(c: &Cursor) -> bool {
     let next = c.peek_at(1);
+    let end_of_word = matches!(next, 0 | b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b')' | b'}' | b',');
+    if c.peek() == b'*' && end_of_word {
+        // Bare `*` after a command/parameter (`-Name *`, `Get-Item *`) or a
+        // trailing glob attached directly to a word/variable (`$pkg*`, `abc.*`).
+        if matches!(c.previous(), PARAM | IDENT)
+            || (matches!(c.previous(), VARIABLE | IDENT) && !matches!(c.behind(1), 0 | b' ' | b'\t'))
+        {
+            return true;
+        }
+    }
     let word_shaped = matches!(next, b'.' | b'*' | b'?') || is_name_byte(next);
     word_shaped && matches!(c.previous(), PARAM | IDENT | LITERAL_STRING | STRING | VARIABLE | COMMA | LPAREN)
 }
@@ -729,6 +863,7 @@ fn dash_word(c: &mut Cursor) -> Kind {
         b"-and" => AND,
         b"-or" => OR,
         b"-not" => NOT,
+        b"-bnot" => BNOT,
         b"-replace" => REPLACE,
         b"-split" => SPLIT_OP,
         b"-join" => JOIN_OP,
@@ -766,6 +901,7 @@ fn operator(text: &[u8]) -> Option<Kind> {
         b"-shl" => SHL,
         b"-shr" => SHR,
         b"-not" => NOT,
+        b"-bnot" => BNOT,
         b"-replace" => REPLACE,
         b"-split" => SPLIT_OP,
         b"-join" => JOIN_OP,
@@ -787,15 +923,18 @@ fn word(c: &mut Cursor) -> Kind {
         c.bump();
         c.eat_while(is_name_byte);
     }
-    // A scope qualifier keeps its colon: `global:deactivate`,
-    // `Function:prompt`, `env:PATH` as a bare word.
-    if c.peek() == b':' && c.peek_at(1) != b':' && is_word_start(c.peek_at(1)) {
-        c.bump();
-        c.eat_while(is_name_byte);
-        while c.peek() == b'-' && c.peek_at(1).is_ascii_alphabetic() {
+    // A provider drive like `function:\prompt` or `alias:\ls` uses `:` right
+    // after the drive name: that is a path segment, never a keyword.
+    if c.peek() == b':' && c.peek_at(1) != b':' {
+        if is_word_start(c.peek_at(1)) {
             c.bump();
             c.eat_while(is_name_byte);
+            while c.peek() == b'-' && c.peek_at(1).is_ascii_alphabetic() {
+                c.bump();
+                c.eat_while(is_name_byte);
+            }
         }
+        return IDENT;
     }
     let length = c.pos() - begin;
     let text = &rest[..length];
@@ -856,6 +995,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"begin" => KW_BEGIN,
         b"process" => KW_PROCESS,
         b"end" => KW_END,
+        b"clean" => KW_CLEAN,
         b"namespace" => KW_NAMESPACE,
         b"module" => KW_MODULE,
         b"assembly" => KW_ASSEMBLY,
@@ -1050,8 +1190,6 @@ mod tests {
                 "pipeline",
                 "pipeline",
                 "pipeline",
-                "pipeline",
-                "pipeline",
             ],
         ),
         (
@@ -1065,7 +1203,6 @@ mod tests {
         (
             "ps1_strings.ps1",
             &[
-                "pipeline",
                 "pipeline",
                 "pipeline",
                 "pipeline",
