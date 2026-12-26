@@ -3637,10 +3637,10 @@ impl<'a> Walker<'a> {
             // pointer refers to, so the name is the operand. Read as a bare
             // unary expression the assignment has no target at all and the
             // event cannot be paired with the lexer's.
-            "unary_expression" | "unary" | "pointer_expression" => self
+            "unary_expression" | "unary" | "pointer_expression" | "field" => self
                 .children(id)
                 .into_iter()
-                .filter(|&child| !self.is_layout(child) && self.kind(child) != "*")
+                .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "*" | "$"))
                 .find_map(|child| {
                     let targets = self.assignment_targets(child);
                     (!targets.is_empty()).then_some(targets)
@@ -11127,7 +11127,7 @@ fn dotted_piece(text: &str) -> bool {
                     format!("{base}.{name}")
                 }
             }
-            "index" if self.facts.tag == "PAS" => {
+            "index" if matches!(self.facts.tag.as_str(), "PAS" | "AWK") => {
                 self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default()
             }
             // `std::chrono::steady_clock::now()`: a C++ qualified name is its

@@ -3756,6 +3756,17 @@ impl Emit<'_> {
             {
                 break;
             }
+            // In AWK, functions are not first-class values: `(` after a string,
+            // number, `)`, or `]` begins a concatenated parenthesized expression,
+            // never a call (`"a" (b ? "s" : "")`, `(d = "x") (e = "y")`, `D[0] (x)`).
+            if self.lang.tag == "AWK"
+                && self.op_byte(0) == b'('
+                && (path.is_empty()
+                    || self.pos == 0
+                    || self.toks[self.pos - 1].kind != Kind::Ident)
+            {
+                break;
+            }
             if self.op_byte(0) == b'(' && self.lang.tag != "ML" && !self.fields {
                 // `f()()`, `Function(source)()`: the CST records the inner call
                 // and nothing else — the outer call, its target and its
