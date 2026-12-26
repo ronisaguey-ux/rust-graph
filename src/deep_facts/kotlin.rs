@@ -266,21 +266,6 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// One name as itself, several as their merge.
-pub(super) fn names_value(names: &[String]) -> String {
-    let mut out = String::new();
-    for name in names {
-        out.push_str(if out.is_empty() { "[\"n\"," } else { ",[\"n\"," });
-        push_string(&mut out, name);
-        out.push(']');
-    }
-    match names.len() {
-        0 => "0".to_string(),
-        1 => out,
-        _ => format!("[\"m\",[{out}]]"),
-    }
-}
-
 // The language's grammar vocabulary, read by the central `kinds` table.
 pub(super) const KT_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },

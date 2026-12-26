@@ -1,6 +1,5 @@
 //! C#: what the walk reads off its tree.
 
-use super::kotlin::names_value;
 use super::*;
 
 impl<'a> Walker<'a> {
