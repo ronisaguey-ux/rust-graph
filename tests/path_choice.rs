@@ -8,7 +8,8 @@
 //!
 //! The fixture is measured, not assumed: `deep_more.ts` is a win the CST finds
 //! on a type alias (`type A = { x: number }`, a declaration the one-pass lexer
-//! does not open a symbol for), `deep_more.ts` holds a generic call
+//! does not open a symbol for; its member `x`, the member `v.x` and the use of
+//! `x` in the object count too), `deep_more.ts` holds a generic call
 //! (`g<number>(x)`) that the lexer records too since it learned to skip a type
 //! argument on a callee, so that file is now a tie rather than a win,
 //! `opaque.js` holds a call inside a JSX element's child expression, which the
@@ -167,7 +168,7 @@ fn compare_prints_both_sides_per_file_and_chooses_nothing() {
     // numbers are the fixture's measurements, so a change in either parser
     // moves a line here rather than passing quietly.
     assert!(
-        text.contains("deep_more.ts\tsymbols deep=2 lexer=1 (+1)\tcalls deep=0 lexer=0 (+0)\timports deep=0 lexer=0 (+0)\n"),
+        text.contains("deep_more.ts\tsymbols deep=4 lexer=1 (+3)\tcalls deep=1 lexer=0 (+1)\timports deep=0 lexer=0 (+0)\n"),
         "{text}"
     );
     assert!(
@@ -184,7 +185,7 @@ fn compare_prints_both_sides_per_file_and_chooses_nothing() {
     );
     assert!(text.contains("compare: 4 files, 3 with a CST record, 1 lexer-only\n"), "{text}");
     assert!(
-        text.contains("compare totals: symbols deep=6 lexer=7 (-1), calls deep=0 lexer=1 (-1), imports deep=0 lexer=0 (+0)\n"),
+        text.contains("compare totals: symbols deep=8 lexer=7 (+1), calls deep=1 lexer=1 (+0), imports deep=0 lexer=0 (+0)\n"),
         "{text}"
     );
 

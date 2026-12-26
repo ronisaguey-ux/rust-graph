@@ -158,7 +158,8 @@ fn language_readers_do_not_reach_into_each_other() {
         .collect();
     sources.sort();
 
-    const SHARED: &[&str] = &["mod", "go"];
+    // `c_family` holds what C, C++ and Objective-C read the same way.
+    const SHARED: &[&str] = &["mod", "go", "c_family"];
     let is_shared = |name: &str| SHARED.contains(&name);
 
     // Every `fn name` and the readers that define it: the private item set a
