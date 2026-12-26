@@ -1137,6 +1137,8 @@ impl<'a> Walker<'a> {
 /// opening brace: `const Colors = ` is `Colors`, `$.fn = ` is `$.fn` and
 /// `var a = jQuery.fn = ` is `jQuery.fn`. A brace that is not the value of
 /// an assignment (a function body, an argument, a block) has no owner.
+///
+/// `const v: T = {` is `v`: what stands before the `=` there is a type.
 fn object_member_owner(prefix: &str) -> Option<String> {
     let before = prefix.trim_end();
     let equal = before.rfind('=')?;
@@ -1145,7 +1147,14 @@ fn object_member_owner(prefix: &str) -> Option<String> {
     if next == Some('=') || next == Some('>') || matches!(prev, Some('=' | '!' | '<' | '>')) {
         return None;
     }
-    trailing_js_path(before[..equal].trim_end())
+    let target = before[..equal].trim_end();
+    if let Some((name, _)) = target.split_once(':') {
+        let mut words = name.split_whitespace().rev();
+        if let (Some(name), Some("const" | "let" | "var")) = (words.next(), words.next()) {
+            return trailing_js_path(name);
+        }
+    }
+    trailing_js_path(target)
 }
 
 /// The identifier path at the end of `text`: `const Colors` is `Colors`,
@@ -1210,6 +1219,10 @@ impl<'a> Walker<'a> {
         let mut stack: Vec<Frame> = Vec::new();
         let mut pending: Vec<(u32, String, String)> = Vec::new();
         let mut block_comment = false;
+        // Only an object literal has members. The braces of a block, of a type
+        // and of a JSX value (`label={handle(x)}`) hold none.
+        let objects: std::collections::HashSet<u32> =
+            self.nodes.iter().filter(|node| self.language.name(node.kind) == "object").map(|node| node.start).collect();
         for (idx, raw) in lines.iter().enumerate() {
             let ln = idx as u32 + 1;
             let bytes = raw.as_bytes();
@@ -1248,10 +1261,11 @@ impl<'a> Walker<'a> {
                 match b {
                     b'"' | b'\'' | b'`' => quote = b,
                     b'{' => {
-                        let mut owner = object_member_owner(&raw[..i]);
+                        let is_object = self.line_starts.get(idx).is_some_and(|start| objects.contains(&(start + i as u32)));
+                        let mut owner = if is_object { object_member_owner(&raw[..i]) } else { None };
                         // `{ a: { b() {} } }`: a nested literal is the member
                         // `a` of the object around it, so its keys are `a.b`.
-                        if owner.is_none() {
+                        if is_object && owner.is_none() {
                             let prefix = raw[..i].trim_end();
                             if let Some(before) = prefix.strip_suffix(':') {
                                 if let (Some(parent), Some(key)) = (
