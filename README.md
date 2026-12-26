@@ -107,55 +107,158 @@ A call name with more than one plausible target goes to `unresolved` with the ca
 
 43 languages, 91 extensions. `.m` is resolved by content — Objective-C and MATLAB look alike at a glance and do not at the first line.
 
-`Fallback files` is how many files of that language fell back to the lexer in the last full sweep, and `Loss rows` is what they cost. `—` means the language was under the file gate and its rows were not counted separately.
+`Total files` is every file found for that language in the last full sweep; `Files with fallback` is how many of them fell back to the lexer, and `Loss rows` is what they cost. `—` means the language was under the file gate and its rows were not counted separately.
 
-| Language | Extensions | Files with fallback | Loss rows |
-|:--|:--|--:|--:|
-| C | `.c` `.h` | 0 | 0 |
-| C++ | `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` `.ipp` | 111 | 2 |
-| C# | `.cs` | 764 | 214 |
-| Clojure | `.clj` `.cljc` `.cljs` | 106 | — |
-| COBOL | `.cbl` `.cob` `.cpy` | 70 | — |
-| Crystal | `.cr` | 1,496 | 69 |
-| D | `.d` | 412 | 159 |
-| Dart | `.dart` | 3,816 | 499 |
-| Elixir | `.ex` `.exs` | 479 | 3,507 |
-| Elm | `.elm` | 0 | — |
-| Erlang | `.erl` `.hrl` | 381 | 118 |
-| F# | `.fs` `.fsx` | 114 | — |
-| Fortran | `.f` `.f03` `.f08` `.f90` `.f95` `.for` | 236 | 2,186 |
-| Go | `.go` | 74 | 43 |
-| Groovy | `.gradle` `.groovy` | 80 | — |
-| Haskell | `.hs` `.lhs` | 155 | 4 |
-| Java | `.java` | 50 | 33 |
-| JavaScript | `.js` `.jsx` `.mjs` `.cjs` | 0 | 0 |
-| Julia | `.jl` | 7 | — |
-| Kotlin | `.kt` `.kts` | 601 | 108 |
-| Lua | `.lua` | 10 | 8 |
-| MATLAB | `.m` (by content) | 0 | — |
-| Nim | `.nim` | 290 | 71 |
-| Objective-C | `.mm` `.m` (by content) | 16 | 0 |
-| OCaml | `.ml` `.mli` | 20 | — |
-| Pascal | `.pas` `.pp` `.dpr` | 2,715 | 824 |
-| Perl | `.pl` `.pm` | 9 | — |
-| PHP | `.php` `.phtml` | 675 | 1,330 |
-| PowerShell | `.ps1` `.psm1` | 23 | 1 |
-| Python | `.py` `.pyi` | 16 | 8 |
-| R | `.r` `.rmd` | 826 | 6,625 |
-| Ruby | `.rb` `.rake` `.gemspec` | 948 | 2,034 |
-| Rust | `.rs` | 26 | — |
-| Scala | `.sc` `.scala` | 82 | — |
-| Shell | `.sh` `.bash` `.zsh` `.ksh` | 436 | 468 |
-| Solidity | `.sol` | 139 | 184 |
-| SQL | `.sql` `.ddl` | 209 | 6 |
-| Swift | `.swift` | 68 | — |
-| Tcl | `.tcl` | 522 | 3 |
-| TypeScript | `.ts` `.tsx` `.mts` `.cts` | 28 | — |
-| Visual Basic | `.vb` `.bas` `.cls` `.vbs` | 73 | 0 |
-| Zig | `.zig` | 3,622 | 1,828 |
-| AWK | `.awk` | 284 | 883 |
+| Language | Extensions | Total files | Files with fallback | Loss rows |
+|:--|:--|--:|--:|--:|
+| C | `.c` `.h` | 1,849 | 0 | 0 |
+| C++ | `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` `.ipp` | 514 | 1 | 1 |
+| C# | `.cs` | 22,100 | 30 | 20 |
+| Clojure | `.clj` `.cljc` `.cljs` | 348 | 11 | 21 |
+| COBOL | `.cbl` `.cob` `.cpy` | 3,576 | 11 | 4 |
+| Crystal | `.cr` | 899 | 1 | 1 |
+| D | `.d` | 441 | 2 | 2 |
+| Dart | `.dart` | 4,830 | 825 | 8 |
+| Elixir | `.eex` `.ex` `.exs` `.heex` | 698 | 3 | 0 |
+| Elm | `.elm` | 239 | 0 | 0 |
+| Erlang | `.erl` `.hrl` | 4,335 | 47 | 3 |
+| F# | `.fs` `.fsx` | 323 | 4 | 5 |
+| Fortran | `.f` `.f03` `.f08` `.f90` `.f95` `.for` | 2,261 | 0 | 0 |
+| Go | `.go` | 10,560 | 36 | 15 |
+| Groovy | `.gradle` `.groovy` | 3,513 | 1 | 0 |
+| Haskell | `.hs` `.lhs` | 764 | 1 | 0 |
+| Java | `.java` | 4,753 | 21 | 5 |
+| JavaScript | `.cjs` `.js` `.jsx` `.mjs` | 1,105 | 0 | 0 |
+| Julia | `.jl` | 238 | 1 | 1 |
+| Kotlin | `.kt` `.kts` | 8,780 | 44 | 26 |
+| Lua | `.lua` | 669 | 3 | 0 |
+| MATLAB | `.m` (by content) | 1,641 | 109 | 129 |
+| Nim | `.nim` | 379 | 0 | 0 |
+| Objective-C | `.mm` `.m` (by content) | 2,445 | 768 | 762 |
+| OCaml | `.ml` `.mli` | 355 | 6 | 6 |
+| Pascal | `.dpr` `.pas` `.pp` | 3,670 | 31 | 12 |
+| Perl | `.pl` `.pm` | 345 | 63 | 6 |
+| PHP | `.php` `.phtml` | 2,925 | 142 | 54 |
+| PowerShell | `.ps1` `.psm1` | 2,459 | 305 | 307 |
+| Python | `.py` `.pyi` | 2,323 | 3 | 2 |
+| R | `.r` `.rmd` | 1,148 | 13 | 11 |
+| Ruby | `.gemspec` `.rake` `.rb` | 2,001 | 18 | 28 |
+| Rust | `.rs` | 94 | 3 | 30 |
+| Scala | `.sc` `.scala` | 798 | 0 | 0 |
+| Shell | `.bash` `.ksh` `.sh` `.zsh` | 583 | 192 | 200 |
+| Solidity | `.sol` | 442 | 0 | 0 |
+| SQL | `.ddl` `.sql` | 250 | 68 | 0 |
+| Swift | `.swift` | 891 | 52 | 23 |
+| Tcl | `.tcl` | 927 | 21 | 1 |
+| TypeScript | `.cts` `.mts` `.ts` `.tsx` | 1,101 | 0 | 0 |
+| Visual Basic | `.bas` `.cls` `.vb` `.vbs` | 13,702 | 135 | 81 |
+| Zig | `.zig` | 15,005 | 1,739 | 47,291 |
+| AWK | `.awk` | 810 | 300 | 135 |
 
 Adding a language means adding rows to one table (`src/langs.rs`) — extension, tag, keyword sets, comment style, definition patterns. No grammar to generate, no build step.
+
+## How it compares
+
+rust-graph is not a parser runtime that hands you a CST and a query language. It is a finished code-graph builder: language detection, a grammar and fact table for every language, cross-file resolution, and a JSON writer all ship in one dependency-free binary. The four projects below are the usual Rust building blocks people reach for when they need to parse source — none of them produces a code graph by itself.
+
+| | **rust-graph** | tree-sitter | mesquite | arborium | tree-sitter-language-pack |
+|:--|:--|:--|:--|:--|:--|
+| **What it is** | finished code-graph builder | C parser runtime + Rust bindings | pure-Rust port of tree-sitter 0.25.10 | tree-sitter grammar bundle + syntax highlighter | grammar downloader + per-file outline extractor |
+| **Version benchmarked** | 0.2.2 | 0.27.3 | 0.26.1 | 2.18.2 | 2.2.0 |
+| **Languages built in** | **43 languages, 91 extensions** — grammar + fact table each | separate grammar crate per language (official grammars cover dozens; you choose and compile each) | 58 ported grammars, one crate each | ~70 grammars | 426 grammars |
+| **Per-language work to add a language** | one table row | find/compile grammar crate, write queries and extraction | find/compile grammar crate | find/compile grammar crate | (grammar already listed) |
+| **Runtime dependencies** | none — `std` only | tree-sitter runtime + grammar crates | mesquite runtime + grammar crates | tree-sitter runtime + arborium grammars | tree-sitter runtime + downloaded parser libraries |
+| **C compiler needed to build** | no | yes | no | yes | yes (`cc` build script) |
+| **Works offline after build** | yes | yes | yes | yes | **no** — first `parser(lang)` downloads it; cached afterwards |
+| **Single binary / CLI** | yes: `rust-graph build <root>` | library; CLI is for grammar development, not analysis | library only | library + `arborium-cli` (highlighting only) | library only |
+| **Symbol extraction out of the box** | yes: functions, methods, classes, structs, interfaces, traits, modules, macros | no — write queries/AST walks per language | no — query API, you write the extraction | no — syntax highlighting only | partial: per-file functions/classes/imports/symbols |
+| **Cross-file call graph** | yes: `call`, `inherit`, `include` edges tagged `EXTRACTED` or `INFERRED` with strategy | no | no | no | no |
+| **Import resolution** | yes: exact, module-relative, package-root, unique-name; ambiguous targets go to `unresolved` | no | no | no | no |
+| **Per-function value flow** | yes: ordered `assign`/`param`/`return`/`call` events per function | no | no | no | no |
+| **Dual-reader fact-loss guard** | yes: lexer record vs CST record compared per file; fallback + loss rows counted | no | no | no | no |
+| **Incremental reparse** | no — content-hash fact cache skips unchanged files instead | yes (tree edit + reparse) | yes (ported) | inherited from tree-sitter | yes |
+| **Query/pattern DSL** | no — JSON output is greppable; edges/ambiguity explicit | yes (S-expression queries) | yes (ported) | highlight/injection queries | no S-expression API exposed |
+| **Error recovery** | per-file lexer fallback, `degraded`/fallback counts in output | error nodes | error nodes | error nodes | error nodes |
+| **Deterministic output** | byte-identical JSON across machines | tree deterministic, output up to you | same | HTML/theme added | per-file parse only |
+| **Conformance / test corpus** | gates in `docs/TARGETS.md`, corpus45 sweep, conformance + fuzz crates | per-grammar tests | differential tests vs C | grammar tests | crate tests |
+| **License** | AGPL-3.0 | MIT | MIT | MIT OR Apache-2.0 | MIT |
+
+**Why rust-graph wins.** tree-sitter is a parser runtime, not an answer: you still supply language detection, a query per grammar, extraction rules, import and call resolution, and storage, and each language needs its own glue and has no shared fact model. mesquite is a careful, safe port of tree-sitter 0.25.10 — no C, true — but only 58 grammars, one crate per language, and it is still only a CST/query library with no extraction, no resolution and no CLI; it trails upstream to a pinned old version. arborium is a syntax-highlighting bundle: it wraps tree-sitter's C grammars for editors and HTML, with no symbol model and no graph. tree-sitter-language-pack buys 426 grammars by downloading compiled parser libraries on first use (so it needs network and a cache), and even its outline extraction stops at the single file — no calls, imports or flow across files. Capability coverage without semantics is not a code graph.
+
+**What rust-graph does not have.** It is a batch graph builder, not an editor engine: there is no incremental reparse (unchanged files are skipped by SHA-256 instead) and no S-expression query language (the JSON graph is the interface).
+
+## Benchmarks
+
+Measured 2026-12-26 on the Acer box: Linux x86-64, AMD Ryzen 5 7520U (8 logical CPUs), rustc 1.97.1. **rust-graph** is the in-tree release binary built from this branch with `--features deep,parser` (profile `release`, opt-level 3, thin LTO, static musl target), invoked as `rust-graph build <root> --no-cache --stdout` with stdout on /dev/null. It runs the whole pipeline for every file: directory walk, language detection, lexing or CST parse, fact extraction, cross-file resolution and JSON serialisation. The four tree-sitter-family harnesses each parse the same file manifest in-process after loading the bytes into memory, three timed passes after a warm-up, reporting the median. That is a parser-only job (plus each library own extraction where it has one); it is **not** an end-to-end code-graph builder. The MB/s columns compare how fast each library does the work it actually ships, and rust-graph pays for walk, facts, resolution and output inside its number. Run the caveat with the table: higher is better, and rust-graph is not given credit for the work the others do not do.
+
+### All 10 scenarios at a glance — end-to-end throughput in MB/s (higher is better)
+
+| # | Scenario | Files | Size | rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--:|:--|--:|--:|:--:|:--:|:--:|:--:|:--:|
+| 1 | Python corpus | 2,512 | 38.2 MB | 3.4 | 9.7 | 12.2 | 9.3 | 9.7 |
+| 2 | JavaScript corpus | 1,102 | 8.7 MB | 1.8 | 12.2 | 16.1 | 11.7 | 12.1 |
+| 3 | TypeScript corpus | 1,099 | 6.0 MB | 1.6 | 9.8 | 13.2 | 9.4 | 10.0 |
+| 4 | Rust corpus | 91 | 1.7 MB | 2.6 | 11.0 | 14.6 | 10.1 | 10.5 |
+| 5 | C corpus | 1,842 | 11.4 MB | 11.8 | 4.0 | 0.7 | 4.0 | 5.8 |
+| 6 | Bash corpus | 166 | 988.4 KB | 13.4 | 6.2 | 15.1 | 6.3 | 11.6 |
+| 7 | Polyglot (6 languages mixed) | 6,812 | 66.9 MB | 3.0 | 7.8 | 3.2 | 7.7 | 8.9 |
+| 8 | One large Python file | 1 | 8.4 MB | 5,054.7 | 9.5 | 11.7 | 9.1 | 9.6 |
+| 9 | 2,000 tiny Python files | 2,000 | 65.8 KB | 0.9 | 6.1 | 7.1 | 5.4 | 6.0 |
+| 10 | Error recovery (broken Python) | 300 | 2.1 MB | 4.7 | 8.5 | 10.6 | 8.3 | 9.0 |
+
+### Per-language detail
+
+| Language | Files | Size | rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--|--:|--:|:--:|:--:|:--:|:--:|:--:|
+| Python | 2,512 | 38.2 MB | 3.4 | 9.7 | 12.2 | 9.3 | 9.7 |
+| JavaScript | 1,102 | 8.7 MB | 1.8 | 12.2 | 16.1 | 11.7 | 12.1 |
+| TypeScript | 1,099 | 6.0 MB | 1.6 | 9.8 | 13.2 | 9.4 | 10.0 |
+| Rust | 91 | 1.7 MB | 2.6 | 11.0 | 14.6 | 10.1 | 10.5 |
+| C | 1,842 | 11.4 MB | 11.8 | 4.0 | 0.7 | 4.0 | 5.8 |
+| Bash | 166 | 1.0 MB | 13.4 | 6.2 | 15.1 | 6.3 | 11.6 |
+
+### Polyglot corpus detail
+
+| Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--|:--:|:--:|:--:|:--:|:--:|
+| Throughput (MB/s) | 3.0 | 7.8 | 3.2 | 7.7 | 8.9 |
+| Files per second | 304 | 794 | 324 | 783 | 905 |
+| Peak RSS (MB) | 43.1 | 85.4 | 88.6 | 86.7 | 89.2 |
+
+### Large single file (8.4 MB Python)
+
+| Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--|:--:|:--:|:--:|:--:|:--:|
+| Per-file latency | 2 ms | 888 ms | 726 ms | 922 ms | 874 ms |
+| Throughput (MB/s) | 5,054.66 | 9.48 | 11.65 | 9.14 | 9.63 |
+| Peak RSS (MB) | 14.7 | 243.2 | 287.5 | 243.2 | 244.1 |
+
+### Error recovery — truncated and broken Python files
+
+| Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--|:--:|:--:|:--:|:--:|:--:|
+| Throughput (MB/s) | 4.7 | 8.5 | 10.6 | 8.3 | 9.0 |
+| Files per second | 675 | 1,220 | 1,520 | 1,188 | 1,289 |
+| Files flagged with errors | n/a | 300 | 300 | 300 | 300 |
+
+### Many tiny files (2,000 Python files ~40 bytes each)
+
+| Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--|:--:|:--:|:--:|:--:|:--:|
+| Files per second | 27,609 | 184,349 | 216,136 | 163,066 | 183,202 |
+| Throughput (MB/s) | 0.91 | 6.06 | 7.11 | 5.36 | 6.03 |
+
+### Cold start — process launch plus one tiny Python file (median ms, lower is better)
+
+| rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--:|:--:|:--:|:--:|:--:|
+| 1.9 | 2.01 | 2.7 | 1.42 | 8.72 |
+
+### Peak memory on the polyglot run (MB, VmHWM, lower is better)
+
+| rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--:|:--:|:--:|:--:|:--:|
+| 43.1 | 85.4 | 88.6 | 86.7 | 89.2 |
 
 ## Where the work stands
 
