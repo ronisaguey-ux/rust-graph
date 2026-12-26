@@ -63,3 +63,8 @@ fn large_top_level_form_scales_call_and_constant_caps() {
     body.push_str(")\n");
     no_loss(&body);
 }
+
+#[test]
+fn char_literals_do_not_desync_strings_or_comments() {
+    no_loss("(ns demo.charlit)\n\n(def escape-xml-map\n  (zipmap \"'<>\\\"&\" (map #(str \\& % \\;) '[apos lt gt quot amp])))\n\n(defn quote-str [w s]\n  (.append w \\\")\n  (.write w s)\n  (.append w \\\"))\n");
+}

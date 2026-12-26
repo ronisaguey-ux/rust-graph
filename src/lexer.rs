@@ -1798,6 +1798,40 @@ impl<'a> Lexer<'a> {
             }
             return self.token(Kind::Str, start, line, col);
         }
+        // Clojure character literals (`\"`, `\;`, `\(`, `\newline`, `\u0041`)
+        // take the character after `\` verbatim so `\"` never opens a string
+        // and `\;` never starts a line comment, matching `lex_clojure` in
+        // `crates/deep-grammars/src/batch_d/clojure.rs`.
+        if self.lang.tag == "CLJ" && byte == b'\\' && self.pos + 1 < self.src.len() {
+            self.pos += 1;
+            let lead = self.src[self.pos];
+            if lead == b'\n' {
+                self.newline();
+            } else {
+                let width = if lead >= 0xf0 {
+                    4
+                } else if lead >= 0xe0 {
+                    3
+                } else if lead >= 0xc0 {
+                    2
+                } else {
+                    1
+                };
+                self.pos = (self.pos + width).min(self.src.len());
+                if lead.is_ascii_alphabetic() {
+                    while self.pos < self.src.len() {
+                        let b = self.src[self.pos];
+                        if b.is_ascii_whitespace()
+                            || matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b';' | b',')
+                        {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+            }
+            return self.token(Kind::Str, start, line, col);
+        }
         // A C# or F# verbatim string (`@"..."`, `$@"..."`, `@$"..."`) spans lines,
         // treats `\` as literal, and escapes a quote by doubling it (`""`).
         if matches!(self.lang.tag, "CS" | "FS") {
@@ -1937,6 +1971,14 @@ mod tests {
         // and every following form's names land on the definition's line.
         let src = "(defn f\n  \"Prose about (:use clojure.string)\n  and [a b] here\n\"\n  [x]\n  (inc x))\nafter\n";
         assert_eq!(words("clj", src), ["defn", "f", "x", "inc", "x", "after"]);
+    }
+
+    #[test]
+    fn clojure_char_literals_stay_balanced() {
+        // `\"` must not open a string literal, `\;` must not start a comment,
+        // and named literals like `\newline` / `\u0041` stay single literals.
+        let src = "(do (.append w \\\") (str \\& % \\;) [\\newline \\u0041 \\\\] (after x))\n";
+        assert_eq!(words("clj", src), ["do", "append", "w", "str", "after", "x"]);
     }
 
     #[test]
