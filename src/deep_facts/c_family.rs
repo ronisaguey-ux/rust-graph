@@ -37,7 +37,11 @@ impl<'a> Walker<'a> {
             | "specified_scoped_function"
             | "destructor_definition"
             | "scoped_member_definition"
-            | "scoped_destructor_definition" => self.c_function(id),
+            | "scoped_destructor_definition"
+            | "user_function"
+            | "static_user_function"
+            | "export_macro_function"
+            | "macro_qualified_function" => self.c_function(id),
             // C spells it `struct_or_union_specifier`, C++ `class_specifier`;
             // both carry a body and a name, and the lexer files both as a class.
             "class_specifier" | "struct_or_union_specifier" | "struct_specifier" | "enum_specifier" => {
@@ -68,7 +72,7 @@ impl<'a> Walker<'a> {
             // `weak_alias(a, b)` at file scope: the grammar gives the statement
             // its own node, and nothing read it, so every macro invocation the
             // lexer files as a call was lost (185 of the C corpus's losses).
-            "macro_call_statement" => {
+            "macro_call_statement" | "macro_block_statement" => {
                 if let Some(node) = self.child_of_kind(id, "identifier") {
                     let name = self.text_string(node);
                     let line = self.line(id);
@@ -90,6 +94,22 @@ impl<'a> Walker<'a> {
                     let args = self.arguments(list);
                     self.event(&format!("[\"x\",{line},[\"c\",{index},0,{args}]]"));
                 }
+                if self.kind(id) == "macro_block_statement" {
+                    return false;
+                }
+            }
+            // `typedef NS_ENUM(NSUInteger, Foo) { ... };` / `typedef NS_ERROR_ENUM(...) { ... };`:
+            // the one-pass reader opens a function symbol named after the enum macro.
+            "macro_enum_declaration" => {
+                if let Some(node) = self.child_of_kind(id, "identifier") {
+                    let name = self.text_string(node);
+                    let line = self.line(id);
+                    if !name.is_empty()
+                        && !self.facts.symbols.iter().any(|s| s.kind == KIND_FUNCTION && s.name == name && s.line == line)
+                    {
+                        self.add_symbol(name, String::new(), KIND_FUNCTION, line, Vec::new());
+                    }
+                }
             }
             // `__attribute__((__may_alias__))`, `__attribute__((visibility("hidden")))`:
             // the lexer reads the attribute as a call of the token and nothing
@@ -102,14 +122,42 @@ impl<'a> Walker<'a> {
             // `@interface A : NSObject`: the header line is a statement to the
             // lexer and nothing wrote it, so every Objective-C interface lost
             // its first line.
-            "objc_interface" => {
+            "objc_interface" | "objc_protocol" => {
                 let line = self.line(id);
                 let mut parts: Vec<String> = Vec::new();
+                if let Some(line_txt) = self.line_text(line) {
+                    if let Some(at_pos) = line_txt.find('@') {
+                        for w in line_txt[..at_pos]
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|w| !w.is_empty() && w.as_bytes()[0].is_ascii_alphabetic() || w.starts_with('_'))
+                        {
+                            let mut form = String::from("[\"n\",");
+                            push_string(&mut form, w);
+                            form.push(']');
+                            parts.push(form);
+                        }
+                    }
+                }
+                let kw = if self.kind(id) == "objc_interface" { "interface" } else { "protocol" };
                 let mut form = String::from("[\"n\",");
-                push_string(&mut form, "interface");
+                push_string(&mut form, kw);
                 form.push(']');
                 parts.push(form);
                 for child in self.children(id) {
+                    if matches!(
+                        self.kind(child),
+                        "ivar_block"
+                            | "objc_method_declaration"
+                            | "objc_property_declaration"
+                            | "declaration_statement"
+                            | "macro_call_statement"
+                            | "bare_macro_item"
+                            | "macro_enum_declaration"
+                            | "optional_marker"
+                            | "required_marker"
+                    ) {
+                        continue;
+                    }
                     for name in self.c_words_of(child) {
                         let mut form = String::from("[\"n\",");
                         push_string(&mut form, &name);
@@ -119,6 +167,25 @@ impl<'a> Walker<'a> {
                 }
                 let value = format!("[\"m\",[{}]]", parts.join(","));
                 self.lexer_event(b'x', line, &[], &value, false);
+                return false;
+            }
+            // `@import Darwin.POSIX.netdb;`: a dotted module import.
+            "objc_import" => {
+                let line = self.line(id);
+                let text = self.text_string(id);
+                let module = text
+                    .trim()
+                    .strip_prefix("@import")
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim();
+                if !module.is_empty() {
+                    let mut value = String::from("[\"m\",[[\"n\",\"import\"],[\"n\",");
+                    push_string(&mut value, module);
+                    value.push_str("]]]");
+                    self.lexer_event(b'x', line, &[], &value, false);
+                }
             }
             // `NS_ASSUME_NONNULL_BEGIN`, `NS_ASSUME_NONNULL_END': a bare macro
             // standing as an item of its own is one name to the one-pass reader,
@@ -136,22 +203,21 @@ impl<'a> Walker<'a> {
             }
             // `FOUNDATION_EXPORT double VersionNumber;`: the export macro is a
             // name to the one-pass reader and the declaration follows it on the
-            // same line, so the line is one merge. Nothing read the node, and
-            // every export banner in the corpus lost its declaration.
+            // same line, so the line is one merge. If it carries an initializer
+            // (`= ...`), emit the assignment event too.
             "export_macro_declaration" => {
                 let line = self.line(id);
-                let mut parts: Vec<String> = Vec::new();
-                for child in self.children(id) {
-                    for name in self.c_words_of(child) {
-                        let mut form = String::from("[\"n\",");
-                        push_string(&mut form, &name);
-                        form.push(']');
-                        parts.push(form);
+                let mut inits = Vec::new();
+                self.c_initializers(id, Some(line), &mut inits);
+                if !inits.is_empty() {
+                    let (name, node, iline) = inits[0].clone();
+                    self.assignment_parts(vec![name], node, iline, false);
+                } else {
+                    let parts = self.c_objc_decl_parts(id);
+                    if !parts.is_empty() {
+                        let value = format!("[\"m\",[{}]]", parts.join(","));
+                        self.lexer_event(b'x', line, &[], &value, false);
                     }
-                }
-                if !parts.is_empty() {
-                    let value = format!("[\"m\",[{}]]", parts.join(","));
-                    self.lexer_event(b'x', line, &[], &value, false);
                 }
             }
             // `@protocol DDLogger;`: a forward declaration names the protocol in
@@ -194,8 +260,8 @@ impl<'a> Walker<'a> {
                     self.event(&format!("[\"x\",{line},{form}]"));
                 }
             }
-            // `@synthesize window = _window;` files the binding, and nothing
-            // read it: every synthesized property lost its line.
+            // `@synthesize window = _window;` files a binding; `@synthesize a, b;`
+            // without `=` is a bare statement `t:[m:[n:synthesize,n:a],n:b]`.
             "objc_synthesize" => {
                 let names: Vec<String> = self
                     .children(id)
@@ -203,17 +269,14 @@ impl<'a> Walker<'a> {
                     .filter(|&child| self.kind(child) == "identifier")
                     .map(|child| self.text_string(child))
                     .collect();
-                if names.len() >= 2 {
-                    let line = self.line(id);
-                    let mut form = |text: &str| {
-                        let mut out = String::from("[\"n\",");
-                        push_string(&mut out, text);
-                        out.push(']');
-                        out
-                    };
-                    // The lexer keeps the first binding's value and the later
-                    // *names* as `[name, value]` merges: `@synthesize a = _a,
-                    // b = _b;` is `a = t:[n:_a, m:[n:b,n:_b]]`.
+                let line = self.line(id);
+                let form = |text: &str| {
+                    let mut out = String::from("[\"n\",");
+                    push_string(&mut out, text);
+                    out.push(']');
+                    out
+                };
+                if self.text_string(id).contains('=') && names.len() >= 2 {
                     let pairs: Vec<(String, String)> = names
                         .chunks(2)
                         .map(|pair| (pair[0].clone(), pair.get(1).cloned().unwrap_or_default()))
@@ -228,6 +291,18 @@ impl<'a> Walker<'a> {
                         format!("[\"t\",[{}]]", parts.join(","))
                     };
                     self.lexer_event(b'a', line, &[names[0].clone()], &value, false);
+                } else if !names.is_empty() {
+                    let head = format!("[\"m\",[{},{}]]", form("synthesize"), form(&names[0]));
+                    let value = if names.len() == 1 {
+                        head
+                    } else {
+                        let mut parts = vec![head];
+                        for name in &names[1..] {
+                            parts.push(form(name));
+                        }
+                        format!("[\"t\",[{}]]", parts.join(","))
+                    };
+                    self.lexer_event(b'x', line, &[], &value, false);
                 }
             }
             // `@weakify(self)`, `@keypath(self.enabled)`: an `@word` macro. The
@@ -292,10 +367,6 @@ impl<'a> Walker<'a> {
             "objc_property_declaration" => {
                 let line = self.line(id);
                 let index = self.push_call("property".to_string(), line);
-                // The line itself is an `x` event whose first element is that
-                // call, with the attribute words as its arguments, followed by
-                // the type and the declared name - exactly the merge the lexer
-                // writes for a statement.
                 let name_form = |text: &str| {
                     let mut form = String::from("[\"n\",");
                     push_string(&mut form, text);
@@ -303,14 +374,31 @@ impl<'a> Walker<'a> {
                     form
                 };
                 let mut attributes: Vec<String> = Vec::new();
-                let mut rest: Vec<String> = Vec::new();
-                for child in self.children(id) {
+                let mut rest_parts: Vec<String> = Vec::new();
+                let kids = self.children(id);
+                let mut prop_is_void = false;
+                let mut i = 0;
+                while i < kids.len() {
+                    let child = kids[i];
                     if self.kind(child) == "property_attributes" {
-                        // `(nonatomic, readonly, getter=isWindow)`: an
-                        // assignment attribute is a keyword argument to the
-                        // call, not two names in a row.
-                        let text = self.text_string(child);
-                        let inside = text.trim().trim_start_matches('(').trim_end_matches(')').to_string();
+                        let raw = self.text_string(child);
+                        // Strip inline `/* ... */` comments inside `@property (...)`
+                        let mut stripped = String::with_capacity(raw.len());
+                        let rb = raw.as_bytes();
+                        let mut p = 0;
+                        while p < rb.len() {
+                            if p + 1 < rb.len() && rb[p] == b'/' && rb[p + 1] == b'*' {
+                                p += 2;
+                                while p + 1 < rb.len() && !(rb[p] == b'*' && rb[p + 1] == b'/') {
+                                    p += 1;
+                                }
+                                p = (p + 2).min(rb.len());
+                                continue;
+                            }
+                            stripped.push(rb[p] as char);
+                            p += 1;
+                        }
+                        let inside = stripped.trim().trim_start_matches('(').trim_end_matches(')').to_string();
                         for item in inside.split(',') {
                             let item = item.trim();
                             if item.is_empty() {
@@ -318,11 +406,6 @@ impl<'a> Walker<'a> {
                             }
                             match item.find('=') {
                                 Some(at) => {
-                                    // `getter=isWindow` is a keyed argument:
-                                    // `["k","getter",["n","isWindow"]]`, the
-                                    // shape the lexer writes for `a = b`. A
-                                    // setter's selector ends in a colon, which the
-                                    // lexer keeps as punctuation, not a name.
                                     let value = item[at + 1..].trim();
                                     let value = value.strip_suffix(':').unwrap_or(value);
                                     let mut form = String::from("[\"k\",");
@@ -340,23 +423,65 @@ impl<'a> Walker<'a> {
                                 }
                             }
                         }
-                    } else {
-                        rest.extend(self.c_words_of(child));
+                    } else if self.kind(child) == "plain_type_name"
+                        && i + 1 < kids.len()
+                        && self.kind(kids[i + 1]) == "type_macro_arguments"
+                    {
+                        let mname = self.text_string(child);
+                        let midx = self.push_call(mname, line);
+                        let margs = self.c_objc_decl_parts(kids[i + 1]);
+                        rest_parts.push(format!("[\"c\",{midx},0,[{}]]", margs.join(",")));
+                        i += 2;
+                        continue;
+                    } else if self.kind(child) == "declaration_specifiers" && self.text_string(child).trim() == "void" {
+                        prop_is_void = true;
+                        rest_parts.push("0".to_string());
+                    } else if self.kind(child) == "direct_declarator"
+                        && self.child_of_kind(child, "block_direct_declarator").is_some()
+                        && self.child_of_kind(child, "parameter_list").is_some()
+                    {
+                        self.c_objc_block_declarator_parts(child, prop_is_void, &mut rest_parts);
+                    } else if self.kind(child) != "@property" && self.kind(child) != ";" {
+                        rest_parts.extend(self.c_objc_decl_parts(child));
                     }
+                    i += 1;
                 }
-                let args: Vec<String> = attributes.clone();
-                // `@property UIView *topView;` with no attribute list is the
-                // bare word to the one-pass reader, not a call with no
-                // arguments - written as a call it named `c(0;[])` where the
-                // lexer wrote `n:property`.
-                let mut parts = if args.is_empty() {
+                let mut parts = if attributes.is_empty() {
                     vec![name_form("property")]
                 } else {
-                    vec![format!("[\"c\",{index},0,[{}]]", args.join(","))]
+                    vec![format!("[\"c\",{index},0,[{}]]", attributes.join(","))]
                 };
-                parts.extend(rest.iter().map(|name| name_form(name)));
+                parts.extend(rest_parts);
                 let value = format!("[\"m\",[{}]]", parts.join(","));
                 self.lexer_event(b'x', line, &[], &value, false);
+            }
+            "objc_method_declaration" => {
+                let line = self.line(id);
+                let parts = self.c_objc_decl_parts(id);
+                if !parts.is_empty() {
+                    let value = format!("[\"m\",[{}]]", parts.join(","));
+                    self.lexer_event(b'x', line, &[], &value, false);
+                }
+            }
+            "objc_method_definition" => {
+                // `+ (Class)foo; { return ...; }`: when a method definition has
+                // an optional `;` before `{`, the one-pass lexer closes its
+                // header as an `x` event on the signature line before reading `{`.
+                if self.children(id).iter().any(|&c| self.kind(c) == ";") {
+                    let line = self.line(id);
+                    let mut parts = Vec::new();
+                    for child in self.children(id) {
+                        if self.kind(child) == ";" || self.kind(child) == "compound_statement" {
+                            break;
+                        }
+                        parts.extend(self.c_objc_decl_parts(child));
+                    }
+                    if !parts.is_empty() {
+                        let value = format!("[\"m\",[{}]]", parts.join(","));
+                        self.lexer_event(b'x', line, &[], &value, false);
+                    }
+                }
+                return false;
             }
             // `@implementation YYKVStorage`: the header line is a statement to
             // the lexer, and nothing read the node, so every implementation -
@@ -364,11 +489,41 @@ impl<'a> Walker<'a> {
             "objc_implementation" => {
                 let line = self.line(id);
                 let mut parts: Vec<String> = Vec::new();
+                if let Some(line_txt) = self.line_text(line) {
+                    if let Some(at_pos) = line_txt.find('@') {
+                        for w in line_txt[..at_pos]
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|w| !w.is_empty() && (w.as_bytes()[0].is_ascii_alphabetic() || w.starts_with('_')))
+                        {
+                            let mut form = String::from("[\"n\",");
+                            push_string(&mut form, w);
+                            form.push(']');
+                            parts.push(form);
+                        }
+                    }
+                }
                 let mut form = String::from("[\"n\",");
                 push_string(&mut form, "implementation");
                 form.push(']');
                 parts.push(form);
                 for child in self.children(id) {
+                    if matches!(
+                        self.kind(child),
+                        "ivar_block"
+                            | "objc_method_definition"
+                            | "function_definition"
+                            | "user_function"
+                            | "static_user_function"
+                            | "export_macro_function"
+                            | "objc_synthesize"
+                            | "objc_dynamic"
+                            | "declaration_statement"
+                            | "macro_call_statement"
+                            | "bare_macro_item"
+                            | "macro_enum_declaration"
+                    ) {
+                        continue;
+                    }
                     for name in self.c_words_of(child) {
                         let mut form = String::from("[\"n\",");
                         push_string(&mut form, &name);
@@ -378,6 +533,7 @@ impl<'a> Walker<'a> {
                 }
                 let value = format!("[\"m\",[{}]]", parts.join(","));
                 self.lexer_event(b'x', line, &[], &value, false);
+                return false;
             }
             // `[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(200, 100)]`:
             // a call written as a message argument was never recorded - the
@@ -568,7 +724,7 @@ impl<'a> Walker<'a> {
             // every cast-receiver call in musl lost its call (3 shapes, 8 rows).
             // C++ `static_cast<T>(f(x))` is a `named_cast` in this grammar, and
             // `return static_cast<T>(f(x));` lost `f` the same way (swap header).
-            "cast_expression" | "user_cast_expression" | "named_cast" | "compound_literal" => {
+            "cast_expression" | "user_cast_expression" | "named_cast" | "compound_literal" | "compound_literal_expression" => {
                 let mut calls = Vec::new();
                 self.c_calls_in_pub(id, &mut calls);
                 for call in calls {
@@ -803,7 +959,17 @@ impl<'a> Walker<'a> {
                                 let mut names: Vec<String> =
                                     forced.clone().map(|prefix| vec![prefix]).unwrap_or_default();
                                 let mut rest = text.trim_start();
-                                while let Some(word) = leading_word(rest) {
+                                while !rest.is_empty() {
+                                    if self.language.name == "objc" {
+                                        let trimmed = rest.trim_start_matches(|c: char| {
+                                            c.is_whitespace() || matches!(c, '*' | '<' | '>' | ',')
+                                        });
+                                        if trimmed.len() != rest.len() {
+                                            rest = trimmed;
+                                            continue;
+                                        }
+                                    }
+                                    let Some(word) = leading_word(rest) else { break };
                                     if word == name {
                                         break;
                                     }
@@ -813,16 +979,22 @@ impl<'a> Walker<'a> {
                                     rest = rest[word.len()..].trim_start();
                                 }
                                 let mut args: Vec<String> = Vec::new();
-                                let mut group: Vec<String> = Vec::new();
-                                for child in self.children(list) {
-                                    if self.kind(child) == "," {
-                                        args.push(self.c_param_form(&group));
-                                        group.clear();
-                                        continue;
+                                if self.language.name == "objc"
+                                    && self.c_has_kind(list, "type_macro_arguments")
+                                {
+                                    args = self.c_objc_decl_parts(list);
+                                } else {
+                                    let mut group: Vec<String> = Vec::new();
+                                    for child in self.children(list) {
+                                        if self.kind(child) == "," {
+                                            args.push(self.c_param_form(&group));
+                                            group.clear();
+                                            continue;
+                                        }
+                                        group.extend(self.c_words_of(child));
                                     }
-                                    group.extend(self.c_words_of(child));
+                                    args.push(self.c_param_form(&group));
                                 }
-                                args.push(self.c_param_form(&group));
                                 let args: Vec<String> = args.into_iter().filter(|a| !a.is_empty()).collect();
                                 let index = self.push_call(name.clone(), line);
                                 let call = format!("[\"c\",{index},0,[{}]]", args.join(","));
@@ -866,7 +1038,19 @@ impl<'a> Walker<'a> {
                     let text = self.text_string(id);
                     if let Some(word) = leading_word(text.trim_start()) {
                         let line = self.line(id);
-                        self.push_call(word.to_string(), line);
+                        let index = self.push_call(word.to_string(), line);
+                        let arg_form = self
+                            .c_descendant(id, "parenthesized_declarator")
+                            .and_then(|node| self.declarator_of(node))
+                            .filter(|name| !name.is_empty())
+                            .map(|name| {
+                                let mut f = String::from("[\"n\",");
+                                push_string(&mut f, &name);
+                                f.push(']');
+                                f
+                            });
+                        let args = arg_form.map(|f| format!("[{f}]")).unwrap_or_else(|| "[]".to_string());
+                        self.lexer_event(b'x', line, &[], &format!("[\"c\",{index},0,{args}]"), false);
                     }
                     return true;
                 }
@@ -949,7 +1133,13 @@ impl<'a> Walker<'a> {
                     let line = self.line(id);
                     if let Some(text) = self.line_text(line) {
                         let first = leading_word(text.trim_start()).unwrap_or("");
-                        if matches!(first, "extern" | "hidden" | "weak") && !text.contains('(') {
+                        if (matches!(first, "extern" | "hidden" | "weak")
+                            || (self.language.name == "objc"
+                                && first.len() > 1
+                                && first.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                                && text.contains(" extern ")))
+                            && !text.contains('(')
+                        {
                             let words: Vec<String> = text
                                 .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
                                 .filter(|word| !word.is_empty() && *word != "const")
@@ -1209,7 +1399,7 @@ impl<'a> Walker<'a> {
         let ty = children.iter().copied().find(|&child| {
             matches!(
                 self.kind(child),
-                "cast_type" | "user_cast_head" | "compound_head" | "named_cast_head"
+                "cast_type" | "user_cast_head" | "compound_head" | "compound_literal_type" | "named_cast_head"
             )
         })?;
         let operand = children
@@ -1218,7 +1408,7 @@ impl<'a> Walker<'a> {
             .rev()
             .find(|&child| !self.is_layout(child) && child != ty)?;
         let words = self.c_words_of(ty);
-        if words.is_empty() && self.kind(id) != "compound_literal" {
+        if words.is_empty() && !matches!(self.kind(id), "compound_literal" | "compound_literal_expression") {
             return None;
         }
         let name_form = |text: &str| {
@@ -1236,6 +1426,11 @@ impl<'a> Walker<'a> {
             format!("[\"m\",[{}]]", parts.join(","))
         };
         let operand_form = self.form(operand);
+        if self.language.name == "objc" && self.kind(operand) == "parenthesized_expression" {
+            let line = self.line(id);
+            let idx = self.push_call(".call".to_string(), line);
+            return Some(format!("[\"c\",{idx},{ty_form},[{operand_form}]]"));
+        }
         Some(format!("[\"m\",[{ty_form},{operand_form}]]"))
     }
 
@@ -1351,7 +1546,7 @@ impl<'a> Walker<'a> {
 
     /// `(name, value node, line)` for each declarator of a declaration that has
     /// an initializer, in source order.
-    fn c_initializers(&mut self, id: u32, statement: Option<u32>, out: &mut Vec<(String, u32, u32)>) {
+    pub(crate) fn c_initializers(&mut self, id: u32, statement: Option<u32>, out: &mut Vec<(String, u32, u32)>) {
         let mut pending: Option<String> = None;
         for child in self.children(id) {
             match self.kind(child) {
@@ -1389,10 +1584,13 @@ impl<'a> Walker<'a> {
                 }
                 // `int f(void) ATTR;`: the suffix macro is an attribute of the
                 // declaration, not the value of the name before it.
-                "trailing_macro" => continue,
+                "trailing_macro" | "macro_attribute" => continue,
                 _ => {}
             }
-            if self.is_layout(child) {
+            if self.is_layout(child)
+                && !(self.language.name == "objc"
+                    && matches!(self.kind(child), "nil" | "YES" | "NO" | "self" | "super"))
+            {
                 continue;
             }
             if let Some(name) = pending.take() {
@@ -2331,7 +2529,12 @@ impl<'a> Walker<'a> {
         while let Some(node) = stack.pop() {
             if matches!(
                 self.kind(node),
-                "string" | "char_literal" | "parenthesized_expression" | "initializer_list" | "compound_literal"
+                "string"
+                    | "char_literal"
+                    | "parenthesized_expression"
+                    | "initializer_list"
+                    | "compound_literal"
+                    | "compound_literal_expression"
             ) {
                 return true;
             }
@@ -2465,6 +2668,7 @@ impl<'a> Walker<'a> {
             .into_iter()
             .filter(|&child| {
                 !self.is_layout(child)
+                    || matches!(self.kind(child), "nil" | "YES" | "NO" | "self" | "super")
                     || (self.colon_follows(child)
                         && self.text_string(child).bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
             })
@@ -2476,6 +2680,15 @@ impl<'a> Walker<'a> {
         // one-pass reader puts in the receiver slot.
         let receiver_value = if matches!(self.kind(receiver), "message" | "call_expression") {
             self.form(receiver)
+        } else if self.children(receiver).iter().any(|&c| self.kind(c) == "type_name")
+            || self.text_string(receiver).contains('<')
+        {
+            let parts = self.c_objc_decl_parts(receiver);
+            if parts.len() > 1 {
+                format!("[\"m\",[{}]]", parts.join(","))
+            } else {
+                parts.into_iter().next().unwrap_or_else(|| self.form(receiver))
+            }
         } else {
             match self.c_receiver_path(receiver) {
                 Some(path) if !path.is_empty() => {
