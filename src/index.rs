@@ -74,6 +74,9 @@ pub struct Index {
     /// lookup in one file is a binary search rather than a scan of the file.
     /// Ties keep file order, so the first match is the row a scan finds first.
     by_file_name: Vec<u32>,
+    /// File ids sorted by path, so asking which file a path is costs a binary
+    /// search instead of a scan of every path for every file.
+    by_path: Vec<u32>,
 }
 
 fn stem_of(path: &str) -> &str {
@@ -129,6 +132,9 @@ impl Index {
             let range = pair[0] as usize..pair[1] as usize;
             self.by_file_name[range].sort_unstable_by_key(|row| (rows[*row as usize].name, *row));
         }
+        self.by_path = (0..self.paths.len() as u32).collect();
+        let paths = &self.paths;
+        self.by_path.sort_unstable_by_key(|file| (paths[*file as usize].as_str(), *file));
         self.keys.shrink_to_fit();
         self.bound.sort_unstable();
         self.bound.dedup();
@@ -148,6 +154,12 @@ impl Index {
     /// what `id(row).rsplit('.').next()` names, without allocating the id.
     pub fn key_tail_hash(&self, row: &Row) -> Option<u64> {
         self.key(row).rsplit_once('.').map(|(_, tail)| hash(tail))
+    }
+
+    /// The file at exactly `path`, if the tree has one.
+    pub fn file_at(&self, path: &str) -> Option<u32> {
+        let first = self.by_path.partition_point(|file| self.paths[*file as usize].as_str() < path);
+        self.by_path.get(first).copied().filter(|file| self.paths[*file as usize] == path)
     }
 
     pub fn rows_in(&self, file: u32) -> &[Row] {

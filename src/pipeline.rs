@@ -1296,7 +1296,7 @@ fn python_library_file(path: &str, index: &Index) -> bool {
     }
     let dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
     let init = if dir.is_empty() { "__init__.py".to_string() } else { format!("{dir}/__init__.py") };
-    index.paths.iter().any(|known| known == &init)
+    index.file_at(&init).is_some()
 }
 
 fn resolve_file(
@@ -1571,9 +1571,9 @@ fn resolve_file(
                         continue;
                     }
                     let Some(target_path) = import_target(&resolver, import, id) else { continue };
-                    let Some(file) = index.paths.iter().position(|path| path == &target_path) else { continue };
+                    let Some(file) = index.file_at(&target_path) else { continue };
                     let name = if import.name.is_empty() { bound } else { import.name.as_str() };
-                    let Some(row) = index.top_level(file as u32, hash(name)) else { continue };
+                    let Some(row) = index.top_level(file, hash(name)) else { continue };
                     let target = index.id(&row);
                     if target != module {
                         let mut edge = String::from("{\"caller\":");
@@ -1623,25 +1623,30 @@ fn resolve_file(
                 }
             }
         }
+        let mut owners_of: HashMap<&str, BTreeSet<&String>> = HashMap::new();
+        for (owner, name, _) in properties.keys() {
+            owners_of.entry(name).or_default().insert(owner);
+        }
+        // Built once: asking every other access per read is quadratic, and an
+        // 8 MB module spent nearly all of its 40 seconds asking.
+        let stores: HashSet<(u32, u32, &str)> = facts
+            .attrs
+            .iter()
+            .filter(|attr| attr.mode != ATTR_READ)
+            .map(|attr| (attr.caller, attr.line, attr.name.as_str()))
+            .collect();
         let mut seen: BTreeSet<(String, String, u32)> = BTreeSet::new();
         for attr in &facts.attrs {
             // The attribute node of an assignment target is also a read; the
             // write (or delete) on the same line is the access that happened.
-            if attr.mode == ATTR_READ
-                && facts.attrs.iter().any(|other| {
-                    other.mode != ATTR_READ && other.caller == attr.caller && other.line == attr.line && other.name == attr.name
-                })
-            {
+            if attr.mode == ATTR_READ && stores.contains(&(attr.caller, attr.line, attr.name.as_str())) {
                 continue;
             }
             let owners: Vec<&String> = if attr.owner.is_empty() {
-                let mut named = BTreeSet::new();
-                for (owner, name, _) in properties.keys() {
-                    if name == &attr.name {
-                        named.insert(owner);
-                    }
+                match owners_of.get(attr.name.as_str()) {
+                    Some(named) if named.len() == 1 => named.iter().copied().collect(),
+                    _ => Vec::new(),
                 }
-                if named.len() == 1 { named.into_iter().collect() } else { Vec::new() }
             } else {
                 vec![&attr.owner]
             };
@@ -1712,8 +1717,12 @@ fn resolve_file(
     }
     // Django: a class-based view's HTTP methods are invoked by the framework,
     // and `Model.objects` is the model's manager.
+    let mut first_named: HashMap<&str, &Symbol> = HashMap::new();
+    for (symbol, _) in &members {
+        first_named.entry(symbol.name.as_str()).or_insert(*symbol);
+    }
     for (class, class_row) in &classes {
-        let view = members.iter().find(|(symbol, _)| symbol.name == *class).is_some_and(|(symbol, _)| {
+        let view = first_named.get(class).is_some_and(|symbol| {
             symbol.bases.iter().any(|base| {
                 let last = base.rsplit('.').next().unwrap_or(base);
                 last == "View" || last.ends_with("View")
@@ -1744,13 +1753,19 @@ fn resolve_file(
         }
         imported.insert(import.alias.rsplit('.').next().unwrap_or(&import.alias).to_string());
     }
+    let mut blocks: HashMap<&str, Vec<&(&Symbol, Row)>> = HashMap::new();
+    for block in &rust_classes {
+        blocks.entry(block.0.name.as_str()).or_default().push(block);
+    }
     for (symbol, row) in &members {
         if symbol.kind != KIND_FUNCTION || symbol.owner.is_empty() {
             continue;
         }
-        let Some((impl_symbol, impl_row)) = rust_classes
-            .iter()
-            .filter(|(class, _)| class.name == symbol.owner && class.line <= symbol.line && symbol.line <= class.end_line)
+        let Some((impl_symbol, impl_row)) = blocks
+            .get(symbol.owner.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|(class, _)| class.line <= symbol.line && symbol.line <= class.end_line)
             .max_by_key(|(class, _)| class.line)
         else {
             continue;
