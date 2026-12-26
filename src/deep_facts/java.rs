@@ -318,6 +318,12 @@ impl<'a> Walker<'a> {
             None => self.decl_values(&parts[equal + 1..]),
         };
         let targets = self.java_targets(id);
+        // From here on the names are the method's locals; a field is a member.
+        if self.kind(id) == "local_variable_declaration" {
+            for target in &targets {
+                self.note_local(target);
+            }
+        }
         let line = self.line(id);
         self.lexer_event(b'a', line, &targets, &value, false);
         if let Some((_, rest)) = split {

@@ -1777,10 +1777,14 @@ impl<'a> Walker<'a> {
         self.local_names.entry(symbol).or_default().insert(name.to_string());
     }
 
-    /// Whether `name` is bound in the current symbol as a parameter or a local.
+    /// Whether `name` is bound in the current symbol as a parameter, a receiver
+    /// or a local.
     pub(crate) fn is_local(&self, name: &str) -> bool {
         let symbol = self.frame().symbol;
         self.facts.symbols[symbol].params.iter().any(|param| param == name)
+            || self.frame().receiver == name
+            // `fn f(this: &T)`: the parameter list leaves a leading `this` out.
+            || (name == "this" && self.is_rust())
             || self.local_names.get(&symbol).is_some_and(|names| names.contains(name))
     }
 
