@@ -413,6 +413,8 @@ pub struct Resolver<'a, S: ImportSource> {
     /// The call being resolved writes its target: prefer the setter of an
     /// accessor pair over the getter.
     prefer_setter: bool,
+    /// Whether the call being resolved stands in the body of a function.
+    in_function: bool,
     /// The table that each Lua file returns.
     tables: HashMap<u32, Rc<str>>,
     links: Rc<Links>,
@@ -529,6 +531,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             var_types: None,
             import_index: None,
             prefer_setter: false,
+            in_function: false,
             tables: HashMap::new(),
             unique_members: None,
             in_file_cache: HashMap::new(),
@@ -725,6 +728,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     fn glob_visible(&self, row: &Row, from: u32) -> bool {
         if row.visibility == VIS_PUBLIC {
             return true;
+        }
+        // Python states no visibility: `import *` leaves out what starts with
+        // an underscore and hands on the rest.
+        if self.index.families[row.file as usize] == family("PY") {
+            return self.row_parts(row).is_some_and(|(_, name)| !name.starts_with('_'));
         }
         let Some((_, here)) = self.rust_module(from) else { return false };
         let Some((_, there)) = self.rust_module(row.file) else { return false };
@@ -1681,7 +1689,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             .is_some_and(|call| self.is_assigned_target(file, symbol, call.line, path));
         let saved = self.prefer_setter;
         self.prefer_setter = assignment;
+        self.in_function = symbol.kind == KIND_FUNCTION;
         let outcome = self.call(path, file, &symbol.owner, facts, scope);
+        self.in_function = false;
         self.prefer_setter = saved;
         outcome
     }
@@ -2151,7 +2161,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             // the members of another type only when that type builds on its own.
             // In Haskell the types of the values choose between the instances,
             // and a contract of Solidity reaches no other one by a bare name.
-            let apart = facts.tag == "HS" || facts.tag == "SOL" && !class.is_empty();
+            // A function of Python reaches the members of a class, its own
+            // included, only through a receiver.
+            let apart = facts.tag == "HS" || facts.tag == "SOL" && !class.is_empty() || facts.tag == "PY" && self.in_function;
             let found = if apart { None } else { self.same_file_member(file, parts[0]) };
             let found = found.filter(|row| {
                 if facts.tag != "RB" || class.is_empty() {
