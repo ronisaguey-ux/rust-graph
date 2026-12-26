@@ -139,6 +139,8 @@ fn go_facts_are_read_off_the_tree() {
         vec![
             ("Repo".to_string(), 16),
             ("str.TrimSpace".to_string(), 17),
+            // `r.name` reads the field, a member symbol of `Repo`.
+            ("name".to_string(), 17),
             ("fmt.Println".to_string(), 18),
             ("TrimSpace".to_string(), 17),
             ("Println".to_string(), 18),

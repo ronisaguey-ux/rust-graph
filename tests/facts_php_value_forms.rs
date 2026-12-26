@@ -53,6 +53,23 @@ fn records(source: &str) -> (facts::Facts, facts::Facts) {
     (lexer, deep)
 }
 
+/// The events of `f` with each call's place in the call table replaced by the
+/// name at that place: references share the table, so the place moves when a
+/// name is read on an earlier line, and the name is what the event means.
+fn named(f: &facts::Symbol) -> String {
+    let mut out = String::new();
+    let mut rest = f.events.as_str();
+    while let Some(at) = rest.find("[\"c\",") {
+        let (head, tail) = rest.split_at(at + 5);
+        out.push_str(head);
+        let end = tail.find(',').expect("a call has a receiver");
+        let call = tail[..end].parse::<usize>().ok().and_then(|index| f.calls.get(index)).expect("the call is in the table");
+        out.push_str(&format!("\"{}\"", call.path));
+        rest = &tail[end..];
+    }
+    out + rest
+}
+
 /// `body` wrapped in `function f() { ... }`, starting on line 3: the verdict
 /// must hold and every `event` must be among the CST's events for `f`.
 fn agrees(body: &str, events: &[&str]) {
@@ -61,8 +78,9 @@ fn agrees(body: &str, events: &[&str]) {
     let verdict = pipeline::loses_in(&lexer, &deep, &source);
     assert!(!verdict.lost(), "{source}: {}", verdict.detail());
     let f = deep.symbols.iter().find(|row| row.name == "f").expect("the function");
+    let have = named(f);
     for event in events {
-        assert!(f.events.contains(event), "{event} not in {}", f.events);
+        assert!(have.contains(event), "{event} not in {have}");
     }
 }
 
@@ -71,10 +89,10 @@ fn an_array_expression_is_a_call_over_its_values() {
     agrees(
         "    $a = array('remove_path' => '/home', 'add_path' => 'images/');\n    $b = array('k' => $x, 'j' => g($y));\n    $c = array($x => $y);\n    $d = array();\n",
         &[
-            "[\"a\",4,[\"a\"],[\"c\",0,0,[0,0]],0]",
-            "[\"a\",5,[\"b\"],[\"c\",3,0,[[\"n\",\"x\"],[\"c\",2,0,[[\"n\",\"y\"]]]]],0]",
-            "[\"a\",6,[\"c\"],[\"c\",6,0,[[\"n\",\"y\"]]],0]",
-            "[\"a\",7,[\"d\"],[\"c\",8,0,[]],0]",
+            "[\"a\",4,[\"a\"],[\"c\",\"array\",0,[0,0]],0]",
+            "[\"a\",5,[\"b\"],[\"c\",\"array\",0,[[\"n\",\"x\"],[\"c\",\"g\",0,[[\"n\",\"y\"]]]]],0]",
+            "[\"a\",6,[\"c\"],[\"c\",\"array\",0,[[\"n\",\"y\"]]],0]",
+            "[\"a\",7,[\"d\"],[\"c\",\"array\",0,[]],0]",
         ],
     );
 }
@@ -84,8 +102,8 @@ fn a_cast_calls_or_sits_beside_its_type() {
     agrees(
         "    $data = str_repeat(\"\\x00\", (int) ($argv[1] ?? 2048));\n    $s = (string) ($y);\n    $d = (int) $x;\n",
         &[
-            "[\"c\",1,[\"n\",\"int\"],",
-            "[\"a\",5,[\"s\"],[\"c\",4,[\"n\",\"string\"],[[\"n\",\"y\"]]],0]",
+            "[\"c\",\".call\",[\"n\",\"int\"],",
+            "[\"a\",5,[\"s\"],[\"c\",\".call\",[\"n\",\"string\"],[[\"n\",\"y\"]]],0]",
             "[\"a\",6,[\"d\"],[\"m\",[[\"n\",\"int\"],[\"n\",\"x\"]]],0]",
         ],
     );
@@ -109,8 +127,8 @@ fn isset_empty_and_unset_are_calls() {
     agrees(
         "    unset($data->caseMaps['title'][$code]);\n    $r = isset($x['k']) && empty($y);\n",
         &[
-            "[\"x\",4,[\"c\",0,0,[[\"n\",\"data.caseMaps\"]]]]",
-            "[\"a\",5,[\"r\"],[\"m\",[[\"c\",1,0,[[\"n\",\"x\"]]],[\"c\",2,0,[[\"n\",\"y\"]]]]],0]",
+            "[\"x\",4,[\"c\",\"unset\",0,[[\"n\",\"data.caseMaps\"]]]]",
+            "[\"a\",5,[\"r\"],[\"m\",[[\"c\",\"isset\",0,[[\"n\",\"x\"]]],[\"c\",\"empty\",0,[[\"n\",\"y\"]]]]],0]",
         ],
     );
 }
@@ -119,17 +137,17 @@ fn isset_empty_and_unset_are_calls() {
 fn a_namespaced_call_calls_its_last_segment() {
     agrees(
         "    return \\lzf_compress($this->client->_serialize($value));\n}\nfunction g()\n{\n    $b = \\Foo\\bar($s);\n    $h = new \\Foo\\Bar($s);\n    $i = \\Foo\\Bar::make($s);\n",
-        &["[\"r\",4,[\"c\",1,0,[[\"c\",0,[\"n\",\"self.client\"],[[\"n\",\"value\"]]]]]]"],
+        &["[\"r\",4,[\"c\",\"lzf_compress\",0,[[\"c\",\"self.client._serialize\",[\"n\",\"self.client\"],[[\"n\",\"value\"]]]]]]"],
     );
     let source = "<?php\nfunction g()\n{\n    $b = \\Foo\\bar($s);\n    $h = new \\Foo\\Bar($s);\n    $i = \\Foo\\Bar::make($s);\n}\n";
     let (_, deep) = records(source);
     let g = deep.symbols.iter().find(|row| row.name == "g").expect("the function");
     for event in [
-        "[\"a\",4,[\"b\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",0,0,[[\"n\",\"s\"]]]]],0]",
-        "[\"a\",5,[\"h\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",2,0,[[\"n\",\"s\"]]]]],0]",
-        "[\"a\",6,[\"i\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",4,[\"n\",\"Bar\"],[[\"n\",\"s\"]]]]],0]",
+        "[\"a\",4,[\"b\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",\"bar\",0,[[\"n\",\"s\"]]]]],0]",
+        "[\"a\",5,[\"h\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",\"Bar\",0,[[\"n\",\"s\"]]]]],0]",
+        "[\"a\",6,[\"i\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",\"Bar.make\",[\"n\",\"Bar\"],[[\"n\",\"s\"]]]]],0]",
     ] {
-        assert!(g.events.contains(event), "{event} not in {}", g.events);
+        assert!(named(g).contains(event), "{event} not in {}", named(g));
     }
     assert!(g.calls.iter().all(|call| !call.path.is_empty()), "{:?}", g.calls.iter().map(|c| &c.path).collect::<Vec<_>>());
 }
@@ -148,7 +166,7 @@ fn a_typed_class_constant_and_a_set_visibility_parse() {
 fn an_assignment_in_an_argument_is_the_keyword_form() {
     agrees(
         "    list($gTable, $table) = generateMPH($map, $fast = false);\n    g($a[0] = 1, $b .= 'x');\n",
-        &["[\"x\",4,[\"c\",0,0,[[\"n\",\"map\"],[\"k\",\"fast\",[\"n\",\"false\"]]]]]"],
+        &["[\"x\",4,[\"c\",\"generateMPH\",0,[[\"n\",\"map\"],[\"k\",\"fast\",[\"n\",\"false\"]]]]]"],
     );
 }
 
@@ -181,6 +199,6 @@ fn a_namespaced_static_chain_keeps_every_dotted_name() {
 fn a_static_or_dynamic_property_is_named_without_its_sigil() {
     agrees(
         "    chdir(Extract_Phar::$temp);\n    $v = $o->$name;\n",
-        &["[\"x\",4,[\"c\",0,0,[[\"n\",\"Extract_Phar.temp\"]]]]"],
+        &["[\"x\",4,[\"c\",\"chdir\",0,[[\"n\",\"Extract_Phar.temp\"]]]]"],
     );
 }
