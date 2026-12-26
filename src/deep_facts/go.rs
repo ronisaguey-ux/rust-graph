@@ -2980,7 +2980,7 @@ impl<'a> Walker<'a> {
                 mids.push(value.clone());
             }
             for name in names {
-                mids.push(if name.starts_with('.') { value.clone() } else { kotlin::names_value(&[name]) });
+                mids.push(if name.starts_with('.') { value.clone() } else { names_value(&[name]) });
             }
             let Some(&next) = inner.last().filter(|&&child| child != binder) else { break };
             if next == tail {
@@ -2993,7 +2993,7 @@ impl<'a> Walker<'a> {
             for pair in equals.windows(2) {
                 for &child in &children[pair[0] + 1..pair[1]] {
                     if let Some(name) = self.value_path(child) {
-                        mids.push(kotlin::names_value(&[name]));
+                        mids.push(names_value(&[name]));
                     }
                 }
             }

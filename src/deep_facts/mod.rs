@@ -656,6 +656,21 @@ struct Frame {
     defines: Option<usize>,
 }
 
+/// One name as itself, several as their merge.
+pub(super) fn names_value(names: &[String]) -> String {
+    let mut out = String::new();
+    for name in names {
+        out.push_str(if out.is_empty() { "[\"n\"," } else { ",[\"n\"," });
+        push_string(&mut out, name);
+        out.push(']');
+    }
+    match names.len() {
+        0 => "0".to_string(),
+        1 => out,
+        _ => format!("[\"m\",[{out}]]"),
+    }
+}
+
 struct Walker<'a> {
     src: &'a [u8],
     /// Unpatched source bytes when the C# 12 primary-constructor rewrite blanked
@@ -5465,7 +5480,7 @@ impl<'a> Walker<'a> {
                 for child in self.children(id) {
                     match self.kind(child) {
                         "raise" | "assert" | "del" | "from" | "," => {}
-                        "print" | "exec" => parts.push(kotlin::names_value(&[self.text_string(child)])),
+                        "print" | "exec" => parts.push(names_value(&[self.text_string(child)])),
                         _ => parts.push(self.form(child)),
                     }
                 }
