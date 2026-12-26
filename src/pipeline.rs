@@ -925,11 +925,12 @@ fn reference_edge(out: &mut Section, caller: &str, target: &str, line: u32, stra
 }
 
 
-/// Whether an import row is a re-export: `export * from` is a star import,
-/// and a named re-export's name appears in the file's export table (or is the
-/// default forwarded by `export { default as X }`).
+/// Whether an import row is a re-export. A star row is one if the file exports
+/// something of that module, as `export * from` does; a `require` that is only
+/// used has the same row. A named re-export's name appears in the file's export
+/// table (or is the default forwarded by `export { default as X }`).
 fn is_reexport_import(import: &Import, facts: &Facts) -> bool {
-    import.kind == IMPORT_STAR
+    (import.kind == IMPORT_STAR && facts.reexports.iter().any(|(module, _)| *module == import.module))
         || import.name == "default"
         || facts.exports.iter().any(|(name, _)| *name == import.alias || *name == import.name)
 }
@@ -944,7 +945,8 @@ struct Barrel {
     forwards: Vec<Forward>,
 }
 
-/// A re-export of a file that is in the tree, its names as hashes.
+/// A re-export of a file that is in the tree, its names as hashes. The name of
+/// a star is `*` for `export *`, and none for a module that is passed on whole.
 struct Forward {
     target: u32,
     line: u32,
@@ -975,17 +977,24 @@ impl Barrel {
             Some((first[&only.name], only.line))
         });
         let resolver = Resolver::new(index, reader);
-        let reexports = facts.imports.iter().filter(|import| is_reexport_import(import, facts));
-        let forwards = reexports.filter_map(|import| {
-            Some(Forward {
-                target: import_file(&resolver, import, file)?,
-                line: import.line,
-                name: hash(&import.name),
-                alias: hash(&import.alias),
-                star: import.kind == IMPORT_STAR,
-            })
-        });
-        Barrel { names, default, forwards: forwards.collect() }
+        let mut forwards = Vec::new();
+        for import in facts.imports.iter().filter(|import| is_reexport_import(import, facts)) {
+            let Some(target) = import_file(&resolver, import, file) else { continue };
+            let mut forward = |name: &str, star: bool| {
+                forwards.push(Forward { target, line: import.line, name: hash(name), alias: hash(&import.alias), star });
+            };
+            if import.kind != IMPORT_STAR {
+                forward(&import.name, false);
+                continue;
+            }
+            // The row of a `require` is the same whatever the file takes of it.
+            let taken = || facts.reexports.iter().filter(|(module, _)| *module == import.module).map(|(_, name)| name.as_str());
+            match taken().find(|name| matches!(*name, "" | "*")) {
+                Some(all) => forward(all, true),
+                None => taken().for_each(|name| forward(name, false)),
+            }
+        }
+        Barrel { names, default, forwards }
     }
 }
 
@@ -1007,6 +1016,7 @@ fn barrel_exports(
     let (unnamed, default) = (hash(""), hash("default"));
     let barrel = reader.barrel(file, None, index);
     let exported = |(at, line): (u32, u32)| (file, Some(index.rows_in(file)[at as usize]), line);
+    let before = rows.len();
     match name {
         None => rows.extend(barrel.names.iter().copied().map(exported)),
         Some(name) if name == default => rows.extend(barrel.default.map(exported)),
@@ -1028,6 +1038,19 @@ fn barrel_exports(
         }
         let wanted = if forward.name == unnamed { default } else { forward.name };
         barrel_exports(forward.target, Some(wanted), reader, index, depth + 1, seen, rows);
+    }
+    // `module.exports = { ...require('./a') }` has the names of `./a`. The first
+    // module with the name gives it, and a method of a class is not one that a
+    // module exports. An `export *` is not looked through for one name.
+    let is_method = |(file, row, _): &(u32, Option<Row>, u32)| row.is_some_and(|row| index.class_in(*file, row.owner));
+    for forward in barrel.forwards.iter().filter(|forward| name.is_some() && forward.star && forward.name == unnamed) {
+        if rows.len() > before {
+            break;
+        }
+        barrel_exports(forward.target, name, reader, index, depth + 1, seen, rows);
+        if rows[before..].iter().all(is_method) {
+            rows.truncate(before);
+        }
     }
 }
 
