@@ -78,6 +78,11 @@ rust_graph_deep::grammar! { OBJC {
         KW_NO = "NO",
         KW_COVARIANT = "__covariant",
         KW_CONTRAVARIANT = "__contravariant",
+        KW_TYPEOF = "typeof",
+        KW_AUTO_TYPE = "__auto_type",
+        KW_ONEWAY = "oneway",
+        KW_NAMESPACE = "namespace",
+        KW_USING = "using",
 
         AT_INTERFACE = "@interface",
         AT_IMPLEMENTATION = "@implementation",
@@ -109,6 +114,7 @@ rust_graph_deep::grammar! { OBJC {
         /// only where a condition is expected.
         AT_AVAILABLE = "@available",
         AT_DEFS = "@defs",
+        AT_COMPATIBILITY_ALIAS = "@compatibility_alias",
         AT_MACRO = "@macro",
         /// `IBOutlet` / `IBInspectable`: interface-builder words that stand
         /// between a property's attribute list and its type.
@@ -146,6 +152,7 @@ rust_graph_deep::grammar! { OBJC {
         ELLIPSIS = "...",
         QUESTION = "?",
         COLON = ":",
+        COLONCOLON = "::",
         ARROW = "->",
         ASSIGN = "=",
         EQ = "==",
@@ -184,33 +191,50 @@ rust_graph_deep::grammar! { OBJC {
     translation_unit: _top_item*,
 
     _top_item:
-        &(IDENT "@interface") bare_macro_item
+        &("extern" STR "{") extern_c_block
+        | &("namespace") namespace_definition
+        | &("using" "namespace") using_directive
+        | &(IDENT "@interface") bare_macro_item
         | &(IDENT "@protocol") bare_macro_item
         | &(IDENT "@implementation") bare_macro_item
         | &(IDENT "@class") bare_macro_item
         | &("typedef" IDENT arguments) macro_enum_declaration
         | &(declaration_specifiers _declarator "{") function_definition
-        | &(plain_type_name _declarator "{") user_function
-        | &(declaration_specifiers plain_type_name _declarator "{") static_user_function
+        | &(declaration_specifiers IDENT (declaration_specifiers | plain_type_name [_type_arguments] _post_type_qual*) _declarator "{") macro_qualified_function
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "{") user_function
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator "{") static_user_function
+        | &(IDENT [macro_attribute_arguments] _export_type_head _declarator "{") export_macro_function
         | objc_interface
         | objc_implementation
+        | objc_method_definition
         | &("@protocol" IDENT (";" | ",")) objc_forward_declaration
         | objc_protocol
         | objc_class_declaration
+        | objc_compatibility_alias
         | objc_import
+        | &(IDENT arguments "{") macro_block_statement
         | &(IDENT arguments) macro_call_statement
         // `FOUNDATION_EXPORT double IQKeyboardManagerSwiftVersionNumber;`:
         // an export macro in front of a declaration is one statement to the
         // one-pass reader - the macro's name, then the type and the name it
         // declares - and with no rule the macro was the whole item and the
         // declaration under it was recovered.
-        | &(IDENT (declaration_specifiers | plain_type_name) ["const" | "volatile"] _declarator) export_macro_declaration
-        | declaration_statement
+        | &(IDENT [macro_attribute_arguments] _export_type_head _declarator ("=" | "," | ";" | IDENT)) export_macro_declaration
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
+        | &(declaration_specifiers) declaration_statement
         // `NS_ASSUME_NONNULL_BEGIN`, and every other bare macro that stands as
         // an item of its own: without this alternative the item reached the
         // tree only through error recovery, and a file that ended on one - which
         // is every modern Apple header - kept a trailing ERROR node.
-        | &(IDENT) bare_macro_item,
+        | &(IDENT) bare_macro_item
+        | ";",
+
+    extern_c_block: "extern" STR "{" _top_item* "}",
+    namespace_definition: "namespace" [IDENT] "{" _top_item* "}",
+    using_directive: "using" "namespace" _scoped_ident ";",
+    _scoped_ident: IDENT ("::" IDENT)*,
+    objc_compatibility_alias: "@compatibility_alias" IDENT IDENT ";",
+    macro_block_statement: IDENT arguments compound_statement,
 
     /// `EXPMatcherInterface(endWith, (id expected));`, `NS_ENUM_BEGIN(…)`:
     /// a macro invocation with a semicolon that expands to something the
@@ -225,11 +249,18 @@ rust_graph_deep::grammar! { OBJC {
     /// `FOUNDATION_EXPORT double VersionNumber;`: an export or visibility
     /// macro in front of a declaration. The macro is a name to the one-pass
     /// reader and the declaration follows it on the same line.
-    export_macro_declaration: IDENT (_export_specifier+ | plain_type_name) ["const" | "volatile"] (_init_declarator % ",") macro_attribute* ";",
-    /// Every specifier an export declaration opens with, `typedef` excepted: a
-    /// bare macro in front of a typedef (`NS_ASSUME_NONNULL_BEGIN` over
-    /// `typedef NSString *Name;`) is a macro item, not an export of a type.
-    _export_specifier: "extern" | "static" | "auto" | "register" | "inline" | "const" | "volatile" | type_specifier,
+    _export_qual: "auto" | "register" | "inline" | "const" | "volatile" | nullability,
+    _export_type_head:
+        &(_export_qual* type_specifier _export_specifier* _post_type_qual* _declarator) _export_qual* type_specifier _export_specifier* _post_type_qual*
+        | _export_qual* plain_type_name [_type_arguments] _post_type_qual*,
+    export_macro_declaration: IDENT [macro_attribute_arguments] _export_type_head (_init_declarator % ",") macro_attribute* ";",
+    export_macro_function: IDENT [macro_attribute_arguments] _export_type_head _declarator compound_statement,
+    macro_qualified_function: declaration_specifiers IDENT (declaration_specifiers | plain_type_name [_type_arguments] _post_type_qual*) _declarator compound_statement,
+    /// Every specifier an export declaration opens with, storage classes
+    /// (`typedef`, `extern`, `static`) excepted: a bare macro like
+    /// `NS_ASSUME_NONNULL_BEGIN` over `extern NSString * const X;` or
+    /// `typedef ...` is a macro item, not an export prefix on the next line.
+    _export_specifier: _export_qual | type_specifier,
     /// `NS_ASSUME_NONNULL_BEGIN` on a line of its own: a bare macro with no
     /// arguments and no semicolon, which every modern Apple header opens and
     /// closes with. Nothing else at file scope is a single name, so the guard
@@ -237,18 +268,24 @@ rust_graph_deep::grammar! { OBJC {
     bare_macro_item: IDENT,
 
     function_definition: declaration_specifiers _declarator compound_statement,
-    user_function: plain_type_name _declarator compound_statement,
+    user_function: plain_type_name [_type_arguments] _post_type_qual* _declarator compound_statement,
     /// `static dispatch_queue_t f(void) { … }`: a storage class in front of a
     /// typedef'd return type. `declaration_specifiers` has no room for an
     /// unknown type name, so this shape - which AFNetworking and ReactiveObjC
     /// open a private helper with - was two error nodes.
-    static_user_function: declaration_specifiers plain_type_name _declarator compound_statement,
+    static_user_function: declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator compound_statement,
 
-    declaration_statement: _user_type_declaration | &(_qualified_user_head _declarator) _qualified_user_declaration | _default_declaration,
-    _qualified_user_head: declaration_specifiers plain_type_name [_type_arguments] ["const" | "volatile"],
-    _qualified_user_declaration: _qualified_user_head (_init_declarator % ",") ";",
-    _user_type_declaration: plain_type_name [_type_arguments] ["const" | "volatile"] (_init_declarator % ",") ";",
-    _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
+    _post_type_qual:
+        "const" | "volatile" | nullability
+        | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_UNUSED,
+    declaration_statement:
+        &(_qualified_user_head _declarator) _qualified_user_declaration
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator) _user_type_declaration
+        | _default_declaration,
+    _qualified_user_head: declaration_specifiers plain_type_name [_type_arguments] _post_type_qual*,
+    _qualified_user_declaration: _qualified_user_head (_init_declarator % ",") macro_attribute* ";",
+    _user_type_declaration: plain_type_name [_type_arguments] _post_type_qual* (_init_declarator % ",") macro_attribute* ";",
+    _default_declaration: declaration_specifiers (_init_declarator % ",") macro_attribute* ";",
     _init_declarator: _declarator ["=" _initializer],
     _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign | initializer_list,
     initializer_list: "{" (_initializer %? ",") "}",
@@ -260,19 +297,26 @@ rust_graph_deep::grammar! { OBJC {
     _declaration_specifier:
         "typedef" | "extern" | "static" | "auto" | "register" | "inline" | "const" | "volatile"
         | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF
-        | KW_UNUSED | nullability
+        | KW_UNUSED | KW_IBOUTLET | KW_IBINSPECTABLE | nullability
         | type_specifier,
     type_specifier:
         "void" | "char" | "short" | "int" | "long" | "float" | "double"
         | "signed" | "unsigned" | _qualified_id | "SEL" | "Class" | "BOOL"
+        | KW_AUTO_TYPE
+        | typeof_specifier
         | struct_or_union_specifier
         | enum_specifier,
+    typeof_specifier: KW_TYPEOF typeof_arguments,
+    typeof_arguments: "(" (&(_type_prefixed | _user_cast_type) type_name | _expression) ")",
     _qualified_id: "id" [_type_arguments],
-    plain_type_name: IDENT,
+    plain_type_name: _scoped_ident,
 
     struct_or_union_specifier: ("struct" | "union") [IDENT] [struct_body],
     struct_body: "{" _struct_declaration* "}",
-    _struct_declaration: (declaration_specifiers | plain_type_name) (_struct_declarator % ",") ";",
+    _struct_declaration:
+        &(declaration_specifiers (":" _expression@assign)? ";") declaration_specifiers [":" _expression@assign] ";"
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _struct_declarator) declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* (_struct_declarator % ",") ";"
+        | (declaration_specifiers | plain_type_name [_type_arguments]) (_struct_declarator % ",") ";",
     _struct_declarator: _declarator [":" _expression@assign],
 
     /// `typedef NS_ENUM(NSUInteger, YYTextGrabberDirection) { kStart = 1, … };`
@@ -283,9 +327,9 @@ rust_graph_deep::grammar! { OBJC {
     /// Apple-flavoured header has one.
     macro_enum_declaration: "typedef" IDENT arguments enum_body ";",
 
-    enum_specifier: "enum" [IDENT] [enum_body],
+    enum_specifier: "enum" [IDENT] [":" (declaration_specifiers | plain_type_name)] [enum_body],
     enum_body: "{" (_enumerator %? ",") "}",
-    _enumerator: IDENT ["=" _expression@assign],
+    _enumerator: IDENT macro_attribute* ["=" _expression@assign],
 
     _declarator: pointer* direct_declarator,
     pointer: "*" _pointer_qualifier*,
@@ -293,28 +337,46 @@ rust_graph_deep::grammar! { OBJC {
         "const" | "volatile" | nullability
         | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_UNUSED,
     direct_declarator: _direct_base _declarator_suffix*,
-    _direct_base: block_direct_declarator | IDENT | parenthesized_declarator,
+    _direct_base: block_direct_declarator | IDENT | "self" | parenthesized_declarator,
     /// `@property (copy) id (^handler)(id);`: the property holds a block, so
     /// its name sits inside a caret's parentheses and its parameter list
     /// follows as an ordinary declarator suffix.
-    block_direct_declarator: "(" "^" [IDENT] ")",
+    block_direct_declarator: "(" [IDENT] "^" _pointer_qualifier* [IDENT] ")",
     parenthesized_declarator: "(" _declarator ")",
-    _declarator_suffix: array_suffix | parameter_list | attribute_macro,
-    array_suffix: "[" [_expression] "]",
-    parameter_list: "(" (_parameter % ",") ")",
+    _declarator_suffix: array_suffix | parameter_list | attribute_macro | KW_UNUSED,
+    array_suffix: "[" _pointer_qualifier* [_expression] "]",
+    parameter_list: "(" [_parameter % ","] ")",
     /// `API_AVAILABLE(macos(10.12))` before a declaration is one item to the
     /// one-pass reader, and the parenthesised body reads as a declarator: a
     /// number is the only piece of a macro body `_parameter` cannot hold.
-    _parameter: _user_type_parameter | &(plain_type_name numeric_arguments) plain_type_name parameter_list | _default_parameter | parenthesized_expression | NUMBER | "...",
+    _any_declarator: &(_declarator) _declarator | _abstract_declarator,
+    _parameter:
+        &(block_type_name block_caret_group) block_pointer_type
+        | &(declaration_specifiers plain_type_name type_macro_arguments _post_type_qual* _any_declarator) declaration_specifiers plain_type_name type_macro_arguments _post_type_qual* _any_declarator
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _any_declarator) _qualified_user_parameter
+        | &(plain_type_name type_macro_arguments _post_type_qual* _any_declarator) plain_type_name type_macro_arguments _post_type_qual* _any_declarator
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator) _user_type_parameter
+        | &(plain_type_name [_type_arguments] _post_type_qual* _abstract_declarator) _user_abstract_parameter
+        | &(plain_type_name numeric_arguments) plain_type_name parameter_list
+        | &(declaration_specifiers) _default_parameter
+        | &(plain_type_name) _user_bare_parameter
+        | parenthesized_expression
+        | NUMBER
+        | "...",
     numeric_arguments: "(" (NUMBER %? ",") ")",
-    _user_type_parameter: plain_type_name _declarator,
-    _default_parameter: declaration_specifiers [_declarator],
+    _qualified_user_parameter: declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _any_declarator,
+    _user_type_parameter: plain_type_name [_type_arguments] _post_type_qual* _declarator,
+    _user_abstract_parameter: plain_type_name [_type_arguments] _post_type_qual* _abstract_declarator,
+    _user_bare_parameter: plain_type_name [_type_arguments] _post_type_qual*,
+    _default_parameter: declaration_specifiers [_any_declarator],
 
-    _abstract_declarator: pointer+ abstract_suffix*,
-    abstract_suffix: array_suffix | parameter_list | attribute_macro,
-    type_name: _type_prefixed | _user_type_name,
-    _type_prefixed: declaration_specifiers [_abstract_declarator],
-    _user_type_name: plain_type_name [_type_arguments] [_abstract_declarator],
+    _abstract_declarator: pointer+ abstract_suffix* | "&" _pointer_qualifier* | array_suffix+,
+    abstract_suffix: array_suffix | parameter_list | attribute_macro | KW_UNUSED,
+    type_name: _type_prefixed | &(plain_type_name type_macro_arguments) _macro_user_type_name | _user_type_name,
+    _type_prefixed: declaration_specifiers [plain_type_name [_type_arguments]] _post_type_qual* [_abstract_declarator],
+    _macro_user_type_name: plain_type_name type_macro_arguments _post_type_qual* [_abstract_declarator],
+    _user_type_name: plain_type_name [_type_arguments] _post_type_qual* [_abstract_declarator],
+    type_macro_arguments: "(" (type_name % ",") ")",
     _type_arguments: "<" (_type_argument % ",") _gt,
     _type_argument: [_variance] type_name,
     _variance: "__covariant" | "__contravariant",
@@ -340,9 +402,13 @@ rust_graph_deep::grammar! { OBJC {
         | objc_synthesize
         | objc_dynamic
         | &(declaration_specifiers) declaration_statement
-        | &(plain_type_name _type_arguments) declaration_statement
-        | &(plain_type_name _declarator) declaration_statement
+        | &(IDENT parenthesized_ident ";") expression_statement
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
+        | &(IDENT arguments ("}" | IDENT)) macro_call_statement
+        | ";"
         | expression_statement,
+
+    parenthesized_ident: "(" IDENT ")",
 
     if_statement: "if" parenthesized_expression _statement ["else" _statement],
     switch_statement: "switch" parenthesized_expression switch_body,
@@ -359,7 +425,7 @@ rust_graph_deep::grammar! { OBJC {
     _qualified_for_declaration: plain_type_name (_init_declarator % ","),
     _for_declaration: declaration_specifiers (_init_declarator % ","),
     for_in_statement: "for" for_in_header _statement,
-    for_in_header: "(" (declaration_specifiers [_declarator] | plain_type_name _declarator) "in" _expression ")",
+    for_in_header: "(" (declaration_specifiers [_declarator] | plain_type_name [_type_arguments] _post_type_qual* _declarator) "in" _expression ")",
     parenthesized_expression: "(" _expression ")",
     return_statement: "return" [_expression] ";",
     break_statement: "break" ";",
@@ -381,24 +447,59 @@ rust_graph_deep::grammar! { OBJC {
     // A category is the same line with a parenthesised name where a
     // superclass would be: `@interface Foo ()` is the anonymous extension a
     // class continues itself with, `@interface Foo (Bar)` a named one.
-    objc_interface: "@interface" IDENT [":" IDENT] [category] [_type_arguments] [protocol_list] [ivar_block] _interface_item* "@end",
+    objc_interface: "@interface" IDENT [_type_arguments] [":" IDENT [_type_arguments]] [category] [_type_arguments] [protocol_list] macro_attribute* [ivar_block] _interface_item* "@end",
     category: "(" [IDENT] ")",
     protocol_list: "<" (protocol_name % ",") _gt,
     protocol_name: IDENT,
     _gt: ">" | GT_JOINED,
     ivar_block: "{" _ivar_item* "}",
-    _ivar_item: declaration_statement | ivar_visibility | ";",
+    _ivar_item:
+        ivar_visibility
+        | &(declaration_specifiers) declaration_statement
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
+        | &(IDENT arguments) macro_call_statement
+        | &(IDENT) bare_macro_item
+        | ";",
     ivar_visibility: "@public" | "@protected" | "@private" | "@package",
-    _interface_item: objc_method_declaration | objc_property_declaration | declaration_statement | ";",
+    _interface_item:
+        &("typedef" IDENT arguments) macro_enum_declaration
+        | objc_method_declaration
+        | objc_property_declaration
+        | &(declaration_specifiers) declaration_statement
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
+        | &(IDENT arguments) macro_call_statement
+        | &(IDENT) bare_macro_item
+        | ";",
 
-    objc_implementation: "@implementation" IDENT [":" IDENT] [category] _implementation_item* "@end",
-    _implementation_item: objc_method_definition | &(declaration_specifiers _declarator "{") function_definition | objc_synthesize | objc_dynamic | declaration_statement | ";",
-    objc_method_definition: ("-" | "+") [method_type] method_selector compound_statement,
+    objc_implementation: "@implementation" IDENT [":" IDENT] [category] [ivar_block] _implementation_item* "@end",
+    _implementation_item:
+        &("typedef" IDENT arguments) macro_enum_declaration
+        | objc_method_definition
+        | &(declaration_specifiers _declarator "{") function_definition
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "{") user_function
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator "{") static_user_function
+        | &(IDENT [macro_attribute_arguments] _export_type_head _declarator "{") export_macro_function
+        | objc_synthesize
+        | objc_dynamic
+        | &(declaration_specifiers) declaration_statement
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
+        | &(IDENT arguments) macro_call_statement
+        | &(IDENT) bare_macro_item
+        | ";",
+    objc_method_definition: ("-" | "+") [method_type] method_selector _method_def_tail,
+    _method_def_tail:
+        &(_message_name ":") _selector_keyword _method_def_tail
+        | &(":" ) _selector_keyword _method_def_tail
+        | macro_attribute* [";"] compound_statement,
     /// `- (instancetype)initWithFrame:(CGRect)frame NS_REQUIRES_SUPER;`: a
     /// declaration may carry attribute macros after its parameter list, and a
     /// required `;` straight after the selector made every one of those an
     /// ERROR - which took the whole interface with it.
-    objc_method_declaration: ("-" | "+") [method_type] method_selector macro_attribute* ";",
+    objc_method_declaration: ("-" | "+") [method_type] method_selector _method_decl_tail,
+    _method_decl_tail:
+        &(_message_name ":") _selector_keyword _method_decl_tail
+        | &(":" ) _selector_keyword _method_decl_tail
+        | macro_attribute* ";",
     macro_attribute: IDENT [macro_attribute_arguments],
     /// `NS_SWIFT_NAME(f(_:))`, `API_AVAILABLE(macos(10.10))`,
     /// `__attribute__((deprecated("x")))`: an attribute macro's body is not an
@@ -422,42 +523,59 @@ rust_graph_deep::grammar! { OBJC {
     /// qualifier in front of a parameter's type is written on every modern
     /// header, and the type rule had no room for the word.
     method_type: "(" _method_qualifier* (&(block_type_name block_caret_group) block_pointer_type | type_name) ")",
-    _method_qualifier: nullability | KW_UNUSED | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF,
+    _method_qualifier: nullability | KW_ONEWAY | KW_UNUSED | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_IBOUTLET | KW_IBINSPECTABLE,
     nullability: KW_NULLABLE | KW_NONNULL | KW_NULL_UNSPECIFIED | KW_NULL_RESETTABLE,
     block_pointer_type: block_type_name block_pointer_parameters,
     /// `(RACDisposable * (^)(id s))`: a block's return type may be a class
     /// name and a pointer, and the rule only took the name - so every block
     /// parameter that returns an object was an error node.
-    block_type_name: (plain_type_name | "void" | "id") pointer* | pointer+,
+    block_type_name: (plain_type_name [_type_arguments] | declaration_specifiers) _post_type_qual* pointer* _post_type_qual* | pointer+,
     block_pointer_parameters: block_caret_group parameter_list,
-    block_caret_group: "(" "^" [declaration_specifiers] ")",
-    method_selector: IDENT | _selector_keyword+,
+    block_caret_group: "(" [IDENT] "^" _pointer_qualifier* [IDENT] ")",
+    method_selector: &(_message_name ":") _selector_keyword | _message_name,
     /// `format:(NSString *)format, ...`: a variadic method's last parameter is
     /// followed by a comma and an ellipsis.
-    _selector_keyword: IDENT ":" [method_type] [IDENT] ["," "..."],
+    _selector_keyword: [_message_name] ":" [method_type] [_param_name] ["," "..."],
+    _param_name: IDENT | "self" | "super" | "id" | KW_NULLABLE | KW_NONNULL,
 
-    objc_protocol: "@protocol" IDENT [protocol_list] _protocol_item* "@end",
-    _protocol_item: objc_method_declaration | objc_property_declaration | optional_marker | required_marker | declaration_statement | ";",
+    objc_protocol: "@protocol" IDENT [protocol_list] macro_attribute* _protocol_item* "@end",
+    _protocol_item:
+        &("typedef" IDENT arguments) macro_enum_declaration
+        | objc_method_declaration
+        | objc_property_declaration
+        | optional_marker
+        | required_marker
+        | &(declaration_specifiers) declaration_statement
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
+        | &(IDENT arguments) macro_call_statement
+        | &(IDENT) bare_macro_item
+        | ";",
     optional_marker: "@optional",
     required_marker: "@required",
     objc_forward_declaration: "@protocol" IDENT ("," IDENT)* ";",
     objc_class_declaration: "@class" (_class_name % ",") ";",
     _class_name: IDENT [_type_arguments],
 
-    objc_property_declaration: "@property" [property_attributes] _property_type (_declarator % ",") ";",
-    _property_type: declaration_specifiers | plain_type_name [_type_arguments],
+    objc_property_declaration: "@property" [property_attributes] _property_qualifier* _property_type _post_type_qual* (_declarator % ",") macro_attribute* ";",
+    _property_qualifier: KW_IBOUTLET | KW_IBINSPECTABLE | nullability | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_UNUSED | "const" | "volatile",
+    _property_type:
+        &(declaration_specifiers plain_type_name type_macro_arguments _post_type_qual* _declarator) declaration_specifiers plain_type_name type_macro_arguments
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator) declaration_specifiers plain_type_name [_type_arguments]
+        | &(plain_type_name type_macro_arguments _post_type_qual* _declarator) plain_type_name type_macro_arguments
+        | declaration_specifiers
+        | plain_type_name [_type_arguments],
     property_attributes: "(" (_property_attribute % ",") ")",
     /// `@property (nonatomic, weak, readonly, nullable) id target;`: the
     /// nullability words are attributes here, and making them tokens for the
     /// parameter rule turned every such property into an error node.
     _property_attribute: _property_attribute_name ["=" selector_name],
     _property_attribute_name:
-        IDENT | KW_NULLABLE | KW_NONNULL | KW_NULL_UNSPECIFIED | KW_NULL_RESETTABLE,
+        IDENT | KW_NULLABLE | KW_NONNULL | KW_NULL_UNSPECIFIED | KW_NULL_RESETTABLE | KW_CLASS,
 
     objc_synthesize: "@synthesize" (_synthesized_name % ",") ";",
     _synthesized_name: IDENT ["=" IDENT],
     objc_dynamic: "@dynamic" (IDENT % ",") ";",
-    objc_import: "@import" (IDENT % ",") ";",
+    objc_import: "@import" (_message_name % ".") ";",
 
     // ---- expressions ----
 
@@ -477,21 +595,21 @@ rust_graph_deep::grammar! { OBJC {
         unary: prefix "!" | "~" | "-" | "+" | "*" | "&" | "++" | "--" => unary_expression,
         postfix "++" | "--" => update_expression,
         postfix arguments => call_expression,
-        postfix message => message_expression,
+        postfix message => subscript_expression,
         postfix "." _member => field_expression,
         postfix "->" _member => field_expression,
     },
 
     _primary:
-        &(cast_type) cast_expression
+        &(compound_literal_type "{") compound_literal_expression
+        | &(cast_type) cast_expression
         | &(user_cast_head _cast_operand) user_cast_expression
         | sizeof_expression
         | selector_expression
         | protocol_expression
         | at_macro_expression
         | availability_expression
-        | dictionary_literal
-        | array_literal
+        | at_literal
         | encode_expression
         | parenthesized_expression
         | block_literal
@@ -507,25 +625,27 @@ rust_graph_deep::grammar! { OBJC {
         | AT_NUMBER
         | CHAR_LITERAL,
 
-    /// `^{ … }`, `^void (void) { … }`, `^(int x) { … }`: a block literal is a
-    /// caret, an optional return type, an optional parameter list and a body.
-    /// It was not modelled at all, so every `dispatch_sync(q, ^{…})` — the
-    /// shape most Objective-C files are written in — was one error node and the
-    /// whole file fell back.
-    block_literal: "^" [block_return_type] [block_parameters] compound_statement,
-    block_return_type: &(declaration_specifiers) declaration_specifiers | plain_type_name,
-    block_parameters: "(" [_block_parameter %? ","] ")",
-    _block_parameter: &(declaration_specifiers) declaration_specifiers [_declarator] | plain_type_name [_declarator],
+    compound_literal_expression: compound_literal_type initializer_list,
+    compound_literal_type: "(" type_name ")",
+    at_literal: "@" (dictionary_group | array_group | parenthesized_expression),
 
-    _name: IDENT,
+    /// `^{ … }`, `^void (void) { … }`, `^(int x) { … }`, `^NSString * _Nullable (NSString * _Nonnull key) { … }`:
+    /// a block literal is a caret, an optional return type, an optional parameter list and a body.
+    block_literal: "^" [block_return_type] [block_parameters] compound_statement,
+    block_return_type:
+        (&(declaration_specifiers plain_type_name) declaration_specifiers plain_type_name [_type_arguments]
+         | &(declaration_specifiers) declaration_specifiers
+         | plain_type_name [_type_arguments]) _post_type_qual* pointer* _post_type_qual*,
+    block_parameters: "(" [_parameter %? ","] ")",
+
+    _name: _scoped_ident,
     _member: IDENT,
     string: STR+,
     cast_expression: cast_type _expression@unary,
     /// `(__bridge CFStringRef)domain`, `(__bridge_transfer id)obj`: a bridged
-    /// cast names the ownership transfer and then the type, and the rule had no
-    /// room for the word - every bridged cast in AFNetworking and YYKit was two
-    /// ERRORs inside its statement.
-    cast_type: "(" [bridge_qualifier] (_type_prefixed | _user_cast_type) ")",
+    /// cast names the ownership transfer and then the type, with or without a
+    /// trailing `*`.
+    cast_type: "(" (bridge_qualifier (_type_prefixed | _user_type_name) | _type_prefixed | _user_cast_type) ")",
     /// `(NSInteger)value`, `(NSString *)string`: a cast to a class name. It is
     /// read as a cast only when an operand follows, so `(DDLogFlagError),` in an
     /// enum body and `(y);` stay parenthesised expressions.
@@ -561,26 +681,39 @@ rust_graph_deep::grammar! { OBJC {
     availability_arguments: "(" (_availability_entry % ",") ")",
     _availability_entry: IDENT [_availability_version] | "*",
     _availability_version: NUMBER ("." NUMBER)*,
-    /// `@{ @"key": @1 }` and `@[ @1, @2 ]`: the literal forms every modern
-    /// Objective-C file writes instead of dictionaryWithObjectsAndKeys.
-    dictionary_literal: "@" dictionary_group,
+    /// `@{ @"key": @1 }`, `@[ @1, @2 ]`, and `@(expr)`: the literal forms every
+    /// modern Objective-C file writes.
     dictionary_group: "{" (dictionary_entry %? ",") "}",
     dictionary_entry: _expression ":" _expression,
-    array_literal: "@" array_group,
     array_group: "[" (_expression %? ",") "]",
     /// `@selector(getRed:green:blue:alpha:)`: the selector's spelling, with
     /// no parameter names between the pieces - the declaration rule would eat
     /// `green` as a name and then have nowhere to put the next colon.
     selector_arguments: "(" selector_name ")",
-    selector_name: IDENT | _selector_piece+,
-    _selector_piece: IDENT ":",
+    selector_name: &(_selector_piece) _selector_piece+ | _message_name,
+    _selector_piece: [_message_name] ":",
     encode_expression: "@encode" encode_arguments,
     encode_arguments: "(" type_name ")",
     arguments: "(" (_argument %? ",") ")",
-    _argument: _expression@assign,
-    message: "[" _expression [_message_selector] "]",
+    _argument:
+        compound_statement
+        | &(declaration_specifiers) _default_parameter
+        | &(cast_type _expression@unary) _expression@assign
+        | &(macro_param_list) macro_param_list
+        | _expression@assign,
+    macro_param_list: "(" (&(declaration_specifiers) _macro_param_head | &(plain_type_name [_type_arguments] _post_type_qual* IDENT) _macro_two_ident_head | _macro_param_pair) ")",
+    _macro_param_head: _default_parameter ("," _macro_param)*,
+    _macro_two_ident_head: _user_type_parameter ("," _macro_param)*,
+    _macro_param_pair: _macro_param "," (_macro_param % ","),
+    _macro_param:
+        &(declaration_specifiers) _default_parameter
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator) _user_type_parameter
+        | &(plain_type_name [_type_arguments] _post_type_qual* _abstract_declarator) _user_abstract_parameter
+        | "...",
+    message: "[" (&(_scoped_ident _type_arguments) generic_receiver | _expression) [_message_selector] "]",
+    generic_receiver: _scoped_ident _type_arguments,
     _message_selector: _message_name | _message_keyword+,
-    _message_keyword: _message_name ":" _expression ("," _expression)*,
+    _message_keyword: [_message_name] ":" _expression ("," _expression)*,
     /// `[RACSignal return:value]`, `[formatter default]`: a C keyword is a
     /// perfectly good Objective-C selector, and a lexer that keeps `return` a
     /// keyword leaves an error node inside every message that spells one - which
@@ -594,8 +727,21 @@ rust_graph_deep::grammar! { OBJC {
 
 /// One token at the cursor.
 pub fn lex(c: &mut Cursor) -> Kind {
-    if let Some(kind) = trivia(c) {
-        return kind;
+    loop {
+        if let Some(kind) = trivia(c) {
+            return kind;
+        }
+        if c.peek() == b'\\' && matches!(c.peek_at(1), b'\n' | b'\r') {
+            c.bump();
+            if c.peek() == b'\r' {
+                c.bump();
+            }
+            if c.peek() == b'\n' {
+                c.bump();
+            }
+            continue;
+        }
+        break;
     }
     if directive(c) {
         return DIRECTIVE;
@@ -630,18 +776,27 @@ fn at_word(c: &mut Cursor) -> Kind {
         c.bump();
         return if quoted(c, b'"') { STR } else { BAD_LITERAL };
     }
-    // `@{ @"k": @1 }` and `@[ @1, @2 ]`: the collection literals take their
-    // bracket with the `@`, so the rule that opens the literal sees one token.
-    // `@{ … }` and `@[ … ]`: only the `@` is a token here; the bracket stays a
-    // bracket so it pairs inside an enclosing message.
-    if matches!(c.peek_at(1), b'{' | b'[') {
+    // `@{ … }`, `@[ … ]`, `@( … )`, `@ { … }`: only the `@` is a token here;
+    // the bracket or paren stays itself so it pairs inside an enclosing message.
+    if matches!(c.peek_at(1), b'{' | b'[' | b'(' | b' ' | b'\t') {
         c.bump();
         return AT;
     }
-    // `@1`, `@3.5`: a boxed number, which is how every modern file writes an
-    // NSNumber in a collection literal.
-    if c.peek_at(1).is_ascii_digit() {
+    // `@'a'`: a boxed character literal.
+    if c.peek_at(1) == b'\'' {
         c.bump();
+        c.bump();
+        return if quoted(c, b'\'') { AT_NUMBER } else { BAD_LITERAL };
+    }
+    // `@1`, `@3.5`, `@-1`, `@+1`: a boxed number, which is how every modern
+    // file writes an NSNumber in a collection literal.
+    if c.peek_at(1).is_ascii_digit()
+        || (matches!(c.peek_at(1), b'-' | b'+') && c.peek_at(2).is_ascii_digit())
+    {
+        c.bump();
+        if matches!(c.peek(), b'-' | b'+') {
+            c.bump();
+        }
         number(c, false);
         return AT_NUMBER;
     }
@@ -670,6 +825,7 @@ fn at_word(c: &mut Cursor) -> Kind {
         b"import" => AT_IMPORT,
         b"available" => AT_AVAILABLE,
         b"defs" => AT_DEFS,
+        b"compatibility_alias" => AT_COMPATIBILITY_ALIAS,
         b"public" => AT_PUBLIC,
         b"protected" => AT_PROTECTED,
         b"private" => AT_PRIVATE,
@@ -705,7 +861,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"break" => KW_BREAK,
         b"case" => KW_CASE,
         b"char" => KW_CHAR,
-        b"const" => KW_CONST,
+        b"const" | b"__const" => KW_CONST,
         b"continue" => KW_CONTINUE,
         b"default" => KW_DEFAULT,
         b"do" => KW_DO,
@@ -734,7 +890,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"__bridge_transfer" => KW_BRIDGE_TRANSFER,
         b"__bridge_retained" => KW_BRIDGE_RETAINED,
         b"IBInspectable" => KW_IBINSPECTABLE,
-        b"inline" => KW_INLINE,
+        b"inline" | b"__inline" | b"__inline__" => KW_INLINE,
         b"int" => KW_INT,
         b"long" => KW_LONG,
         b"register" => KW_REGISTER,
@@ -749,7 +905,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"union" => KW_UNION,
         b"unsigned" => KW_UNSIGNED,
         b"void" => KW_VOID,
-        b"volatile" => KW_VOLATILE,
+        b"volatile" | b"__volatile" | b"__volatile__" => KW_VOLATILE,
         b"while" => KW_WHILE,
         b"BOOL" => KW_BOOL,
         b"id" => KW_ID,
@@ -762,6 +918,11 @@ fn keyword(text: &[u8]) -> Kind {
         b"NO" => KW_NO,
         b"__covariant" => KW_COVARIANT,
         b"__contravariant" => KW_CONTRAVARIANT,
+        b"typeof" | b"__typeof" | b"__typeof__" => KW_TYPEOF,
+        b"__auto_type" => KW_AUTO_TYPE,
+        b"oneway" => KW_ONEWAY,
+        b"namespace" => KW_NAMESPACE,
+        b"using" => KW_USING,
         _ => IDENT,
     }
 }
@@ -811,6 +972,7 @@ fn operator(c: &mut Cursor) -> Kind {
         (b'}', _, _) => (RBRACE, 1),
         (b',', _, _) => (COMMA, 1),
         (b';', _, _) => (SEMI, 1),
+        (b':', b':', _) => (COLONCOLON, 2),
         (b':', _, _) => (COLON, 1),
         (b'?', _, _) => (QUESTION, 1),
         (b'.', _, _) => (DOT, 1),
