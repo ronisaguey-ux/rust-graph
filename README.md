@@ -190,6 +190,7 @@ rust-graph is not a parser runtime that hands you a CST and a query language. It
 ## Benchmarks
 
 Measured 2026-12-26 on the Acer box: Linux x86-64, AMD Ryzen 5 7520U (8 logical CPUs), rustc 1.97.1. **rust-graph** is the in-tree release binary built from this branch with `--features deep,parser` (profile `release`, opt-level 3, thin LTO, static musl target), invoked as `rust-graph build <root> --no-cache --stdout` with stdout on /dev/null. It runs the whole pipeline for every file: directory walk, language detection, lexing or CST parse, fact extraction, cross-file resolution and JSON serialisation. The four tree-sitter-family harnesses each parse the same file manifest in-process after loading the bytes into memory, three timed passes after a warm-up, reporting the median. That is a parser-only job (plus each library own extraction where it has one); it is **not** an end-to-end code-graph builder. The MB/s columns compare how fast each library does the work it actually ships, and rust-graph pays for walk, facts, resolution and output inside its number. Run the caveat with the table: higher is better, and rust-graph is not given credit for the work the others do not do.
+rust-graph skips files larger than its default 2 MiB limit and reports them as `too_large`; the single 8.4 MB file in the large scenario was measured with `--max-file-bytes 67108864` so it is actually parsed.
 
 ### All 10 scenarios at a glance — end-to-end throughput in MB/s (higher is better)
 
@@ -202,7 +203,7 @@ Measured 2026-12-26 on the Acer box: Linux x86-64, AMD Ryzen 5 7520U (8 logical 
 | 5 | C corpus | 1,842 | 11.4 MB | 11.8 | 4.0 | 0.7 | 4.0 | 5.8 |
 | 6 | Bash corpus | 166 | 988.4 KB | 13.4 | 6.2 | 15.1 | 6.3 | 11.6 |
 | 7 | Polyglot (6 languages mixed) | 6,812 | 66.9 MB | 3.0 | 7.8 | 3.2 | 7.7 | 8.9 |
-| 8 | One large Python file | 1 | 8.4 MB | 5,054.7 | 9.5 | 11.7 | 9.1 | 9.6 |
+| 8 | One large Python file | 1 | 8.4 MB | 0.2 | 9.5 | 11.7 | 9.1 | 9.6 |
 | 9 | 2,000 tiny Python files | 2,000 | 65.8 KB | 0.9 | 6.1 | 7.1 | 5.4 | 6.0 |
 | 10 | Error recovery (broken Python) | 300 | 2.1 MB | 4.7 | 8.5 | 10.6 | 8.3 | 9.0 |
 
@@ -229,9 +230,9 @@ Measured 2026-12-26 on the Acer box: Linux x86-64, AMD Ryzen 5 7520U (8 logical 
 
 | Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
 |:--|:--:|:--:|:--:|:--:|:--:|
-| Per-file latency | 2 ms | 888 ms | 726 ms | 922 ms | 874 ms |
-| Throughput (MB/s) | 5,054.66 | 9.48 | 11.65 | 9.14 | 9.63 |
-| Peak RSS (MB) | 14.7 | 243.2 | 287.5 | 243.2 | 244.1 |
+| Per-file latency | 49,917 ms | 888 ms | 726 ms | 922 ms | 874 ms |
+| Throughput (MB/s) | 0.17 | 9.48 | 11.65 | 9.14 | 9.63 |
+| Peak RSS (MB) | 293.3 | 243.2 | 287.5 | 243.2 | 244.1 |
 
 ### Error recovery — truncated and broken Python files
 
