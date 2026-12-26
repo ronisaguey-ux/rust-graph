@@ -470,7 +470,7 @@ const PS1_CALLS: &[&str] = &["command_expression"];
 const AWK_DEFS: &[Def] = &[
     Def { kind: "function_definition", name: &["identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
 ];
-const AWK_CALLS: &[&str] = &["call"];
+const AWK_CALLS: &[&str] = &["call", "indirect_call"];
 
 const PAS_DEFS: &[Def] = &[
     Def { kind: "routine_declaration", name: &["identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
@@ -1326,6 +1326,7 @@ impl<'a> Walker<'a> {
                 // one argument from every call that takes a regex
                 // (`arg.replace(/x/, 's')`, 69 js first-loss rows).
                 | "regex"
+                | "typed_regex"
                 // C# `$"{...}"` is a single token leaf with no children; read as
                 // layout it was skipped by `arguments` and `merge_form` before
                 // `form` could parse its interpolation holes.
@@ -3232,13 +3233,18 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            "begin_block" if self.facts.tag == "AWK" => {
-                self.lexer_event(b'x', self.line(id), &[], "[\"n\",\"BEGIN\"]", false);
+            "begin_block" | "beginfile_block" if self.facts.tag == "AWK" => {
+                let word = if kind == "beginfile_block" { "BEGINFILE" } else { "BEGIN" };
+                self.lexer_event(b'x', self.line(id), &[], &format!("[\"n\",\"{word}\"]"), false);
             }
-            "end_block" if self.facts.tag == "AWK" => {
-                self.lexer_event(b'x', self.line(id), &[], "[\"n\",\"END\"]", false);
+            "end_block" | "endfile_block" if self.facts.tag == "AWK" => {
+                let word = if kind == "endfile_block" { "ENDFILE" } else { "END" };
+                self.lexer_event(b'x', self.line(id), &[], &format!("[\"n\",\"{word}\"]"), false);
             }
-            "print_statement" | "delete_statement" if self.facts.tag == "AWK" => {
+            "print_statement" if self.facts.tag == "AWK" => {
+                self.awk_print_statement(id);
+            }
+            "delete_statement" if self.facts.tag == "AWK" => {
                 self.decl_statement(id);
             }
             "pattern_rule" if self.facts.tag == "AWK" => {
@@ -6076,6 +6082,9 @@ impl<'a> Walker<'a> {
         }
         if self.is_kotlin() {
             return self.kotlin_form(id);
+        }
+        if self.facts.tag == "AWK" {
+            return self.awk_form(id);
         }
         None
     }

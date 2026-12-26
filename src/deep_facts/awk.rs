@@ -4,6 +4,330 @@ use super::*;
 
 
 impl<'a> Walker<'a> {
+    pub(crate) fn awk_form(&mut self, id: u32) -> Option<String> {
+        let kind = self.kind(id);
+        match kind {
+            "call" => {
+                if let Some(cached) = self.call_texts.get(&id) {
+                    return Some(cached.clone());
+                }
+                let children = self.children(id);
+                let mut name_parts: Vec<String> = Vec::new();
+                let mut args_node = None;
+                for c in children {
+                    let ck = self.kind(c);
+                    if ck == "call_arguments" {
+                        args_node = Some(c);
+                    } else if ck == "identifier" {
+                        name_parts.push(self.text_string(c));
+                    }
+                }
+                let path = name_parts.join(".");
+                let recv = if name_parts.len() > 1 {
+                    let mut r = String::from("[\"n\",");
+                    push_string(&mut r, &name_parts[..name_parts.len() - 1].join("."));
+                    r.push(']');
+                    r
+                } else {
+                    "0".to_string()
+                };
+                let line = self.line(id);
+                let idx = self.push_call(path, line);
+                let args = args_node
+                    .map(|a| self.awk_call_args(a))
+                    .unwrap_or_else(|| "[]".to_string());
+                let out = format!("[\"c\",{idx},{recv},{args}]");
+                self.call_texts.insert(id, out.clone());
+                Some(out)
+            }
+            "indirect_call" => {
+                if let Some(cached) = self.call_texts.get(&id) {
+                    return Some(cached.clone());
+                }
+                let children = self.children(id);
+                let mut name_parts: Vec<String> = Vec::new();
+                let mut args_node = None;
+                for c in children {
+                    let ck = self.kind(c);
+                    if ck == "call_arguments" {
+                        args_node = Some(c);
+                    } else if ck == "identifier" {
+                        name_parts.push(self.text_string(c));
+                    } else if !self.is_layout(c) && !matches!(ck, "@" | "::") {
+                        let p = self.path_of(c);
+                        if !p.is_empty() && name_parts.is_empty() {
+                            name_parts.push(p);
+                        }
+                        let _ = self.form(c);
+                    }
+                }
+                let path = name_parts.join(".");
+                let recv = if name_parts.len() > 1 {
+                    let mut r = String::from("[\"n\",");
+                    push_string(&mut r, &name_parts[..name_parts.len() - 1].join("."));
+                    r.push(']');
+                    r
+                } else {
+                    "0".to_string()
+                };
+                let line = self.line(id);
+                let idx = self.push_call(path, line);
+                let args = args_node
+                    .map(|a| self.awk_call_args(a))
+                    .unwrap_or_else(|| "[]".to_string());
+                let out = format!("[\"c\",{idx},{recv},{args}]");
+                self.call_texts.insert(id, out.clone());
+                Some(out)
+            }
+            "index" => {
+                let children: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| !self.is_layout(c))
+                    .collect();
+                let base = children.first().copied()?;
+                for &extra in children.iter().skip(1) {
+                    if self.kind(extra) == "array_reference" {
+                        for sub in self.children(extra) {
+                            let sk = self.kind(sub);
+                            if !self.is_layout(sub) && !matches!(sk, "[" | "]" | ",") {
+                                let _ = self.form(sub);
+                            }
+                        }
+                    }
+                }
+                Some(self.form(base))
+            }
+            "field" => {
+                let operand = self
+                    .children(id)
+                    .into_iter()
+                    .find(|&c| !self.is_layout(c) && self.kind(c) != "$");
+                Some(operand.map(|c| self.form(c)).unwrap_or_else(|| "0".to_string()))
+            }
+            "unary" | "increment" => {
+                let operand = self.children(id).into_iter().find(|&c| {
+                    !self.is_layout(c)
+                        && !matches!(self.kind(c), "!" | "-" | "+" | "++" | "--")
+                });
+                Some(operand.map(|c| self.form(c)).unwrap_or_else(|| "0".to_string()))
+            }
+            "paren_expression" => {
+                let inner: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| !self.is_layout(c) && !matches!(self.kind(c), "(" | ")" | ","))
+                    .collect();
+                match inner.len() {
+                    0 => Some("0".to_string()),
+                    1 => Some(self.form(inner[0])),
+                    _ => {
+                        let parts: Vec<String> = inner.into_iter().map(|c| self.form(c)).collect();
+                        Some(format!("[\"m\",[{}]]", parts.join(",")))
+                    }
+                }
+            }
+            "concatenation"
+            | "arithmetic"
+            | "comparison"
+            | "logical_expression"
+            | "match_expression"
+            | "membership"
+            | "ternary"
+            | "pipe_getline" => {
+                let mut parts: Vec<String> = Vec::new();
+                for c in self.children(id) {
+                    let ck = self.kind(c);
+                    if self.is_layout(c)
+                        || matches!(
+                            ck,
+                            "+" | "-"
+                                | "*"
+                                | "/"
+                                | "%"
+                                | "^"
+                                | "**"
+                                | "=="
+                                | "!="
+                                | "<"
+                                | "<="
+                                | ">"
+                                | ">="
+                                | "~"
+                                | "!~"
+                                | "&&"
+                                | "||"
+                                | "in"
+                                | "?"
+                                | ":"
+                                | "|"
+                                | "|&"
+                        )
+                    {
+                        continue;
+                    }
+                    parts.push(self.form(c));
+                }
+                if parts.is_empty() || parts.iter().all(|p| p == "0") {
+                    Some("0".to_string())
+                } else if parts.len() == 1 {
+                    Some(parts.remove(0))
+                } else {
+                    Some(format!("[\"m\",[{}]]", parts.join(",")))
+                }
+            }
+            "getline_expression" => {
+                let mut parts: Vec<String> = vec!["[\"n\",\"getline\"]".to_string()];
+                for c in self.children(id) {
+                    let ck = self.kind(c);
+                    if self.is_layout(c) || matches!(ck, "getline" | "<") {
+                        continue;
+                    }
+                    parts.push(self.form(c));
+                }
+                if parts.len() == 1 {
+                    Some(parts.remove(0))
+                } else {
+                    Some(format!("[\"m\",[{}]]", parts.join(",")))
+                }
+            }
+            "assignment" => {
+                let mut parts: Vec<String> = Vec::new();
+                for c in self.children(id) {
+                    let ck = self.kind(c);
+                    if self.is_layout(c)
+                        || matches!(ck, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "**=")
+                    {
+                        continue;
+                    }
+                    parts.push(self.form(c));
+                }
+                if parts.is_empty() {
+                    Some("0".to_string())
+                } else if parts.len() == 1 {
+                    Some(parts.remove(0))
+                } else {
+                    Some(format!("[\"m\",[{}]]", parts.join(",")))
+                }
+            }
+            "regex" | "typed_regex" | "number" | "string" => Some("0".to_string()),
+            "identifier" => {
+                let mut out = String::from("[\"n\",");
+                push_string(&mut out, &self.text_string(id));
+                out.push(']');
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn awk_arg_form(&mut self, id: u32) -> String {
+        if self.kind(id) == "assignment" {
+            let raw = self.children(id);
+            if let Some(eq_pos) = raw.iter().position(|&c| self.kind(c) == "=") {
+                let lhs = raw[..eq_pos].iter().copied().find(|&c| !self.is_layout(c));
+                let rhs = raw[eq_pos + 1..].iter().copied().find(|&c| !self.is_layout(c));
+                if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                    let target = self.path_of(lhs);
+                    if !target.is_empty() {
+                        let val = self.form(rhs);
+                        let mut out = String::from("[\"k\",");
+                        push_string(&mut out, &target);
+                        out.push(',');
+                        out.push_str(&val);
+                        out.push(']');
+                        return out;
+                    }
+                }
+            }
+        }
+        self.form(id)
+    }
+
+    fn awk_call_args(&mut self, id: u32) -> String {
+        let mut items: Vec<String> = Vec::new();
+        for c in self.children(id) {
+            let ck = self.kind(c);
+            if self.is_layout(c) || matches!(ck, "(" | ")" | ",") {
+                continue;
+            }
+            items.push(self.awk_arg_form(c));
+        }
+        format!("[{}]", items.join(","))
+    }
+
+    pub(crate) fn awk_print_statement(&mut self, id: u32) {
+        let raw = self.children(id);
+        let Some(kw_pos) = raw.iter().position(|&c| matches!(self.kind(c), "print" | "printf")) else {
+            self.decl_statement(id);
+            return;
+        };
+        let kw = self.text_string(raw[kw_pos]);
+        let rest: Vec<u32> = raw[kw_pos + 1..]
+            .iter()
+            .copied()
+            .filter(|&c| !self.is_layout(c))
+            .collect();
+        let paren_info: Option<(u32, Vec<u32>)> = match rest.first().copied() {
+            Some(first) if self.kind(first) == "paren_expression" => {
+                Some((first, rest[1..].to_vec()))
+            }
+            Some(first) if matches!(self.kind(first), "comparison" | "concatenation") => {
+                let sub: Vec<u32> = self
+                    .children(first)
+                    .into_iter()
+                    .filter(|&c| !self.is_layout(c))
+                    .collect();
+                if sub.first().copied().is_some_and(|c| self.kind(c) == "paren_expression") {
+                    let mut tail: Vec<u32> = sub[1..].to_vec();
+                    tail.extend_from_slice(&rest[1..]);
+                    Some((sub[0], tail))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((pnode, tail)) = paren_info {
+            let mut args: Vec<String> = Vec::new();
+            for c in self.children(pnode) {
+                let ck = self.kind(c);
+                if self.is_layout(c) || matches!(ck, "(" | ")" | ",") {
+                    continue;
+                }
+                args.push(self.awk_arg_form(c));
+            }
+            let line = self.line(id);
+            let idx = self.push_call(kw, line);
+            let call_val = format!("[\"c\",{idx},0,[{}]]", args.join(","));
+            let mut tail_vals: Vec<String> = Vec::new();
+            for t in tail {
+                let tk = self.kind(t);
+                if matches!(tk, "," | ">" | ">>" | "|" | "|&") {
+                    continue;
+                }
+                if tk == "redirection" {
+                    for rc in self.children(t) {
+                        if !self.is_layout(rc) && !matches!(self.kind(rc), ">" | ">>" | "|" | "|&") {
+                            tail_vals.push(self.form(rc));
+                        }
+                    }
+                } else {
+                    tail_vals.push(self.form(t));
+                }
+            }
+            if tail_vals.is_empty() {
+                self.lexer_event(b'x', line, &[], &call_val, false);
+            } else {
+                let mut all = vec![call_val];
+                all.extend(tail_vals);
+                self.lexer_event(b'x', line, &[], &format!("[\"m\",[{}]]", all.join(",")), false);
+            }
+            return;
+        }
+        self.decl_statement(id);
+    }
+
     pub(crate) fn augment_awk(&mut self) {
         let text = String::from_utf8_lossy(self.src);
         let mut cleaned_lines: Vec<String> = Vec::new();
