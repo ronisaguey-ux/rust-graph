@@ -35,7 +35,11 @@ fn dump_class51() {
     let path = std::env::var("SCRATCH_FILE").unwrap_or_else(|_| {
         "/tmp/opencode/lean/corpus45-large/javascript/45fad83e-edit.js".to_string()
     });
-    let source = std::fs::read_to_string(&path).expect("read");
+    // The dump reads a file of one machine; without it there is nothing to show.
+    let Ok(source) = std::fs::read_to_string(&path) else {
+        eprintln!("skipped: no file at {path} (set SCRATCH_FILE)");
+        return;
+    };
     let language = langs::by_content("js", source.as_bytes()).expect("a JavaScript row");
     let lexer = parser::parse(source.as_bytes(), language);
     let cst = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript).expect("tree");
