@@ -246,6 +246,16 @@ fn looks_like_signature(line: &str, name: &str) -> bool {
     starts && trimmed.ends_with(';') && (trimmed.contains(": ") || trimmed.contains("):"))
 }
 
+/// Whether `line` writes `name` as a whole word that is not called there.
+fn reads_name(line: &str, name: &str) -> bool {
+    let word = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$');
+    !name.is_empty()
+        && line.match_indices(name).any(|(at, _)| {
+            let rest = &line[at + name.len()..];
+            !line[..at].ends_with(word) && !rest.starts_with(word) && !rest.starts_with('(')
+        })
+}
+
 /// The categories a disagreement may fall into, and which side is right.
 fn category(name: &'static str) -> &'static str {
     match name {
@@ -265,6 +275,7 @@ fn category(name: &'static str) -> &'static str {
             "an arrow function / function expression the lexer does not name; the CST opens a symbol for every callable (right)"
         }
         "cst-call" => "a call in a place the lexer does not look (class field, decorator, default argument); the CST sees it (right)",
+        "cst-reference" => "a name read as a value (an argument, a member, a right-hand side, a key in a string): the CST lists it beside the calls as a reference, the lexer has calls only (right)",
         "cst-tagged-template" => "a tagged template is a call (`tag`x ${y}`); the lexer has no tag for that shape, the CST does (right)",
         "cst-receiver-less" => "a call the CST knows the receiver of and the lexer does not (right)",
         "call-receiver-prefix" => {
@@ -317,6 +328,15 @@ fn classify(report: &mut Report, src: &str) -> Vec<(&'static str, String)> {
             if let Some(at) = deep_symbols.iter().position(|deep| deep.0 == symbol.0) {
                 deep_symbols.remove(at);
                 out.push(("line-of-definition", show_symbol(&symbol)));
+                continue;
+            }
+        }
+        // `const f = (async () => { … }) as T`: the CST names the function
+        // after its binding, the lexer has only the line.
+        if symbol.0.starts_with("<anonymous>") {
+            if let Some(at) = deep_symbols.iter().position(|deep| deep.1 == symbol.1 && deep.2 == symbol.2) {
+                deep_symbols.remove(at);
+                out.push(("cst-definition", show_symbol(&symbol)));
                 continue;
             }
         }
@@ -404,6 +424,8 @@ fn classify(report: &mut Report, src: &str) -> Vec<(&'static str, String)> {
             out.push(("cst-call", format!("{}|{}", call.0, call.1)));
         } else if call.0.starts_with('.') {
             out.push(("cst-receiver-less", format!("{}|{}", call.0, call.1)));
+        } else if reads_name(line, name) {
+            out.push(("cst-reference", format!("{}|{}", call.0, call.1)));
         } else {
             out.push(("UNEXPLAINED", format!("deep-only call {}|{}", call.0, call.1)));
         }
@@ -480,7 +502,12 @@ fn deep_facts_the_fixtures_the_mapping_owns_agree_exactly() {
         let src = fs::read_to_string(&path).expect("fixture");
         let mut report = compare(&path);
         for (kind, detail) in classify(&mut report, &src) {
-            if kind != "cst-call" && kind != "cst-receiver-less" && kind != "lexer-receiver-concatenation" && kind != "lexer-string-line" {
+            // Fields of a class body are member symbols, and a name read as a
+            // value is a reference; the lexer has a row for neither.
+            if !matches!(
+                kind,
+                "cst-call" | "cst-receiver-less" | "cst-reference" | "cst-definition" | "lexer-receiver-concatenation" | "lexer-string-line"
+            ) {
                 differences.push(format!("{}: {kind} {detail}", path.display()));
             }
         }
@@ -574,7 +601,8 @@ fn deep_facts_a_member_call_from_the_corpus_is_one_path() {
         "function f(req, res, header) {\n  res.setHeader(header.key, header.value);\n}\n",
     );
     assert_eq!(call_paths(&lexer, "f"), vec!["res.setHeader"]);
-    assert_eq!(call_paths(&deep, "f"), vec!["res.setHeader"]);
+    // The arguments are references of their own.
+    assert_eq!(call_paths(&deep, "f"), vec!["header.key", "header.value", "res.setHeader"]);
 }
 
 #[test]
@@ -584,7 +612,7 @@ fn deep_facts_an_optional_call_from_the_corpus_is_one_path() {
         "function f(req, options) {\n  options.skip?.(req.path);\n}\n",
     );
     assert_eq!(call_paths(&lexer, "f"), vec!["options.skip"]);
-    assert_eq!(call_paths(&deep, "f"), vec!["options.skip"]);
+    assert_eq!(call_paths(&deep, "f"), vec!["req.path", "options.skip"]);
 }
 
 #[test]
