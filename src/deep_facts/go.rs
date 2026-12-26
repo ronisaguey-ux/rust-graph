@@ -3282,23 +3282,24 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn python_target_attr(&self, target: &str) -> Option<(String, String)> {
+    fn python_target_attr(&mut self, target: &str) -> Option<(String, String)> {
         let (owner, name) = target.rsplit_once('.')?;
         Some((self.python_owner_of_path(owner), name.to_string()))
     }
 
-    fn python_object_owner(&self, object: u32) -> String {
-        self.python_owner_of_path(&self.path_of(object))
+    fn python_object_owner(&mut self, object: u32) -> String {
+        let path = self.path_of(object);
+        self.python_owner_of_path(&path)
     }
 
-    fn python_owner_of_path(&self, path: &str) -> String {
+    fn python_owner_of_path(&mut self, path: &str) -> String {
         if path == "self" {
             return self.frame().class.clone();
         }
-        if let Some((_, class)) = self.facts.vars.iter().rev().find(|(name, _)| name == path) {
-            return class.clone();
+        if let Some(class) = self.var_class(path) {
+            return class;
         }
-        if self.facts.symbols.iter().any(|symbol| symbol.kind == KIND_CLASS && symbol.name == path) {
+        if self.has_class(path) {
             return path.to_string();
         }
         String::new()
