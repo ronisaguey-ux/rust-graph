@@ -239,6 +239,12 @@ pub struct Facts {
     /// Python's `__all__`, CommonJS `module.exports = { … }`, and
     /// `export default { … }`. The line is where the name is written.
     pub exports: Vec<(String, u32)>,
+    /// JavaScript: what the file exports of another module as its own. The
+    /// module, and what is taken of it: one name (`exports.b = require('./a').b`),
+    /// `*` for every name (`export * from './a'`), or nothing for the module
+    /// itself (`module.exports = require('./a')`). A `require` the file only
+    /// uses is not here, and its row in `imports` looks the same.
+    pub reexports: Vec<(String, String)>,
     /// Member accesses whose target the resolver decides from the declared
     /// accessors.
     pub attrs: Vec<Attr>,
@@ -334,6 +340,11 @@ impl Facts {
             put_str(&mut out, name);
             put_u32(&mut out, *line);
         }
+        put_u32(&mut out, self.reexports.len() as u32);
+        for (module, name) in &self.reexports {
+            put_str(&mut out, module);
+            put_str(&mut out, name);
+        }
         put_u32(&mut out, self.attrs.len() as u32);
         for attr in &self.attrs {
             put_u32(&mut out, attr.caller);
@@ -404,6 +415,9 @@ impl Facts {
             let name = reader.string()?;
             let line = reader.u32()?;
             facts.exports.push((name, line));
+        }
+        for _ in 0..reader.u32()? {
+            facts.reexports.push((reader.string()?, reader.string()?));
         }
         for _ in 0..reader.u32()? {
             let caller = reader.u32()?;
@@ -726,6 +740,7 @@ mod tests {
             imports: vec![Import { line: 1, module: "a.b".into(), name: "c".into(), alias: "d".into(), kind: IMPORT_STAR }],
             vars: vec![("r".into(), "Repo".into())],
             exports: vec![("f".into(), 7)],
+            reexports: vec![("./a".into(), String::new()), ("./b".into(), "g".into())],
             attrs: vec![Attr { caller: 0, owner: "A".into(), name: "x".into(), mode: ATTR_READ, line: 3 }],
             symbols: vec![Symbol {
                 key: "A.f".into(),

@@ -26,7 +26,7 @@ const SKIPPED_DIRS: [&str; 14] = [
 ];
 const PACK_MAGIC: &[u8; 8] = b"RGPACK01";
 /// Bump when a parser change alters what a record holds: old records are void.
-const FACTS_VERSION: u32 = 1;
+const FACTS_VERSION: u32 = 2;
 const TOP_LIST: usize = 15;
 
 pub struct Options {
