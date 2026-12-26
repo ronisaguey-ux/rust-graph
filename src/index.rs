@@ -33,9 +33,17 @@ pub fn family(tag: &str) -> u8 {
         "C" | "CPP" | "OBJC" => 1,
         "JS" | "TS" => 2,
         "JAVA" | "KT" | "SCALA" | "GROOVY" => 3,
-        other => 16u8.wrapping_add(other.bytes().fold(0, |sum, byte| sum.wrapping_mul(31).wrapping_add(byte))),
+        // One number per language. A hash of the tag gave Elixir the number of
+        // COBOL and Swift that of Java, so a call could bind in the other one.
+        other => LONERS.iter().position(|lone| *lone == other).map_or(u8::MAX, |at| 16 + at as u8),
     }
 }
+
+/// The tags of languages that call only their own files.
+const LONERS: [&str; 35] = [
+    "AWK", "CLJ", "COBOL", "CR", "CS", "D", "DART", "ELM", "ERL", "EX", "F90", "FS", "GO", "HS", "JL", "JSON", "LUA", "M",
+    "ML", "NIM", "PAS", "PHP", "PL", "PS1", "PY", "R", "RB", "RS", "SH", "SOL", "SQL", "SWIFT", "TCL", "VB", "ZIG",
+];
 
 /// Where the tree names one thing at its top level.
 #[derive(Clone, Copy, Default)]
