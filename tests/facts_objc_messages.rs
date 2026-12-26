@@ -106,3 +106,46 @@ fn both_readers_write_the_same_call() {
     let deep_symbol = deep.symbols.iter().find(|symbol| symbol.key == "f").expect("the function");
     assert_eq!(lexer_symbol.events, deep_symbol.events, "the two readers disagree on the events");
 }
+
+#[test]
+fn modern_objc_constructs_parse_without_errors_and_preserve_facts() {
+    let source = "\
+@import Darwin.POSIX.netdb;
+NS_ASSUME_NONNULL_BEGIN
+typedef NS_ERROR_ENUM(MyErrorDomain, MyError) { MyErrorNone = 0 };
+NSString * const kMyNotification = @\"my.notif\";
+@interface Widget<__covariant T> : NSObject
+@property (nonatomic, strong) IBOutlet UIView *view;
+@property (nonatomic, copy) BOOL (^onReady)(void);
+- (instancetype _Nonnull)initWithTitle:(nullable NSString *)title NS_SWIFT_NAME(init(title:));
++ (Widget *)return:(id)value;
+@end
+@implementation Widget {
+    NSUInteger _count;
+}
+- (BOOL)run:(id)arg;
+{
+    __weak typeof(self) weakSelf = self;
+    CFTypeRef ref = (__bridge CFTypeRef)arg;
+    CGRect box = (CGRect){ .origin = CGPointZero };
+    int vals[2];
+    vals[0] = 1;
+    free(vals);
+    if (!weakSelf) { return NO; }
+    [arg setEnabled:NO];
+    return YES;
+}
+@end
+NS_ASSUME_NONNULL_END
+";
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::ObjC).expect("a deep parse");
+    assert_eq!(cst.errors, 0, "expected 0 parse errors on modern ObjC constructs");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::ObjC);
+    assert!(deep.symbols.iter().any(|s| s.name == "NS_ERROR_ENUM"), "missing NS_ERROR_ENUM symbol");
+    let module = &deep.symbols[0];
+    assert!(module.events.contains("\"Darwin.POSIX.netdb\""), "missing @import path: {}", module.events);
+    assert!(module.events.contains("[\"n\",\"NO\"]"), "missing NO literal: {}", module.events);
+    assert!(module.events.contains("[\"n\",\"YES\"]"), "missing YES literal: {}", module.events);
+    assert!(module.events.contains("[\"a\",20,[\"vals\"],"), "missing subscript assignment: {}", module.events);
+    assert!(module.events.contains("[\"n\",\"CGRect\"]"), "missing compound literal type: {}", module.events);
+}
