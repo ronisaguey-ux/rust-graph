@@ -607,6 +607,14 @@ impl<'a> Parser<'a> {
     /// new line, ignoring spaces and tabs: `.name` or `?.name`.
     fn next_is_member_access(&self, end: usize) -> bool {
         let Some(at) = self.next_line_start(end) else { return false };
+        if self.lang.tag == "PS1" && self.src.get(at) == Some(&b'.') {
+            // `. $PSScriptRoot\Foo.ps1` / `. .\script.ps1` is dot-sourcing
+            // (a new statement), never a member-access continuation.
+            return self
+                .src
+                .get(at + 1)
+                .is_some_and(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'.' | b'/' | b'\\'));
+        }
         matches!(self.src.get(at), Some(b'.')) || self.src.get(at..at + 2) == Some(b"?.")
     }
 
@@ -1187,11 +1195,25 @@ impl<'a> Parser<'a> {
                         && self.is_op(&self.stmt[self.stmt.len() - 3], b".")
                         && self.stmt[self.stmt.len() - 3].end == self.stmt[self.stmt.len() - 2].start
                         && self.stmt[self.stmt.len() - 2].end == last.start));
+            // PowerShell: a bare `.` / `..` / `*` preceded by whitespace
+            // (`Get-ChildItem .`, `Push-Location ..`, `Get-Item *`), a path
+            // `\`, or a trailing background-job `&` ends the statement rather
+            // than continuing onto the next line as a binary/member operator.
+            let ps1_non_cont = self.lang.tag == "PS1"
+                && (self.is_op(last, b"\\")
+                    || self.is_op(last, b"&")
+                    || self.is_op(last, b"~")
+                    || (self.is_op(last, b".")
+                        && self.stmt.len() >= 2
+                        && self.is_op(&self.stmt[self.stmt.len() - 2], b"."))
+                    || (matches!(self.raw(last), b"." | b".." | b"*")
+                        && (self.stmt.len() < 2 || self.stmt[self.stmt.len() - 2].end < last.start)));
             let continues = self.lang.operator_continues
                 && last.kind == Kind::Op
                 && !kotlin_closing_angle
                 && !elixir_non_cont
                 && !scala_member_op
+                && !ps1_non_cont
                 && !matches!(self.raw(last), b")" | b"]" | b"}" | b":" | b"++" | b"--" | b"=" | b"!" | b"?");
             let trailing_equal = last.kind == Kind::Op && self.raw(last) == b"=" && self.lang.blocks != Blocks::Indent;
             let trailing_nullish = self.stmt.len() >= 2
@@ -2578,6 +2600,7 @@ impl<'a> Parser<'a> {
         // into one value on the `else` line.
         if last.kind == Kind::Ident
             && !BLOCK_WORDS.contains(&self.raw(&last))
+            && self.lang.tag != "PS1"
             && !(self.lang.tag == "GO" && self.raw(&last) == b"else")
             && !(self.lang.tag == "ZIG"
                 && matches!(self.raw(&last), b"comptime" | b"else" | b"defer" | b"errdefer" | b"nosuspend"))
@@ -7323,7 +7346,9 @@ impl<'a> Parser<'a> {
         // Neither do Kotlin's (`tasks.register("x") {`) or Tcl's
         // (`html::tag* div class $config(class.main) {`, where `$arr(key)`
         // before `{` is an array element, not a parameter list).
-        if matches!(self.lang.tag, "GO" | "KT" | "TCL" | "SCALA") {
+        if matches!(self.lang.tag, "GO" | "KT" | "TCL" | "SCALA")
+            || (self.lang.tag == "PS1" && self.top().class.is_empty())
+        {
             return None;
         }
         // `T Table<K, V>::find(const std::map<K, V>& in)`: the arguments of a

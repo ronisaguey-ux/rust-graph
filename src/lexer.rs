@@ -396,7 +396,9 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 continue;
             }
-            if byte == b'\\' && matches!(self.peek(1), b'\n' | b'\r') {
+            if (byte == b'\\' && self.lang.tag != "PS1" || byte == b'`' && self.lang.tag == "PS1")
+                && matches!(self.peek(1), b'\n' | b'\r')
+            {
                 self.pos += 1;
                 if self.peek(0) == b'\r' {
                     self.pos += 1;
@@ -713,6 +715,11 @@ impl<'a> Lexer<'a> {
             // one of its own.
             let raw = close.len() == 3 && matches!(self.lang.tag, "KT" | "FS");
             if rest.starts_with(close) {
+                // PowerShell double-quoted strings escape `"` by doubling (`""`).
+                if self.lang.tag == "PS1" && close == b"\"" && self.peek(1) == b'"' {
+                    self.pos += 2;
+                    continue;
+                }
                 self.pos += close.len();
                 while raw && self.peek(0) == close[0] {
                     self.pos += 1;
@@ -720,8 +727,17 @@ impl<'a> Lexer<'a> {
                 return parts;
             }
             let byte = rest[0];
-            if raw && byte == b'\\' {
+            if (raw || self.lang.tag == "PS1") && byte == b'\\' {
                 self.pos += 1;
+                continue;
+            }
+            if self.lang.tag == "PS1" && byte == b'`' {
+                self.pos += 1;
+                if self.peek(0) == b'\n' {
+                    self.newline();
+                } else {
+                    self.pos = (self.pos + 1).min(self.src.len());
+                }
                 continue;
             }
             match byte {
@@ -794,14 +810,17 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     parts.push(self.balanced_expr(b'{', b'}'));
                 }
-                b'$' if interp == Interp::Dollar && self.lang.tag == "SH" && self.peek(1) == b'(' => {
+                b'$' if interp == Interp::Dollar && matches!(self.lang.tag, "SH" | "PS1") && self.peek(1) == b'(' => {
                     // `"$(cmd "arg")"`: the substitution is code of its own, so a
                     // quote inside it closes there and not the string around it.
                     // Read as plain text, `"an alias's --only"` opened a single
                     // quote that ran on to the next apostrophe in the file and
                     // the word that followed became a call (`_∞`).
                     self.pos += 2;
-                    self.balanced_expr(b'(', b')');
+                    let span = self.balanced_expr(b'(', b')');
+                    if self.lang.tag == "PS1" {
+                        parts.push(span);
+                    }
                 }
                 b'$' if interp == Interp::Dollar => {
                     if self.peek(1) == b'{' {
@@ -833,7 +852,12 @@ impl<'a> Lexer<'a> {
                         let start = self.pos;
                         // Dart `$ident` interpolation uses IDENTIFIER_NO_DOLLAR so
                         // `"$host$uri"` stops at the second `$` rather than merging.
-                        while self.is_ident(self.peek(0)) && !(self.lang.tag == "DART" && self.peek(0) == b'$') {
+                        // PowerShell variable names never contain `-`, so `"$bytes-"`
+                        // interpolates `bytes`, not `bytes-`.
+                        while self.is_ident(self.peek(0))
+                            && !(self.lang.tag == "DART" && self.peek(0) == b'$')
+                            && !(self.lang.tag == "PS1" && self.peek(0) == b'-')
+                        {
                             self.pos += 1;
                         }
                         if !(self.lang.tag == "TCL"
@@ -1214,6 +1238,24 @@ impl<'a> Lexer<'a> {
             }
             if self.src[self.pos..].starts_with(close) {
                 self.pos += close.len();
+            }
+            Vec::new()
+        } else if self.lang.tag == "PS1" && quote == b'\'' {
+            // PowerShell single-quoted strings span lines, treat `\` as literal,
+            // and escape single quotes by doubling (`''`).
+            while self.pos < self.src.len() {
+                match self.src[self.pos] {
+                    b'\'' => {
+                        if self.src.get(self.pos + 1) == Some(&b'\'') {
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                    b'\n' => self.newline(),
+                    _ => self.pos += 1,
+                }
             }
             Vec::new()
         } else if self.lang.tag == "PAS" && quote == b'\'' {
@@ -1600,7 +1642,7 @@ impl<'a> Lexer<'a> {
             if is_ident_start(next) || (byte == b'$' && next.is_ascii_digit()) {
                 self.pos += 1;
                 let name = self.pos;
-                while self.is_ident(self.peek(0)) {
+                while self.is_ident(self.peek(0)) && !(self.lang.tag == "PS1" && self.peek(0) == b'-') {
                     self.pos += 1;
                 }
                 // Purely numeric `$1` / `$4` in Tcl (crypt salts `{$1$}`, troff
