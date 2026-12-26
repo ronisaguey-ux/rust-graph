@@ -3747,9 +3747,9 @@ impl Emit<'_> {
             }
             // OCaml applies by juxtaposition, and a group is one more argument
             // (`min (f x) (g y)`): `juxtaposed` reads them together.
-            // A Kotlin or Go argument list starts on the line its callee ends
-            // on: a parenthesis below it opens the next statement.
-            if matches!(self.lang.tag, "KT" | "GO")
+            // A Kotlin, Go or PowerShell argument list starts on the line its
+            // callee ends on: a parenthesis below it opens the next statement.
+            if matches!(self.lang.tag, "KT" | "GO" | "PS1")
                 && self.op_byte(0) == b'('
                 && self.pos > 0
                 && self.toks[self.pos - 1].line < self.toks[self.pos].line
