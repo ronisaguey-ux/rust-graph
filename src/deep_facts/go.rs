@@ -8369,9 +8369,37 @@ fn dotted_piece(text: &str) -> bool {
         }
         // `[obj insertObject:x atIndex:1]`: an Objective-C message send is a
         // call whose receiver is the expression before the selector.
-        if self.language.name == "objc" && kind == "message" {
-            if let Some(out) = self.c_message_form(id) {
-                return out;
+        if self.language.name == "objc" {
+            match kind {
+                "message" => {
+                    if let Some(out) = self.c_message_form(id) {
+                        return out;
+                    }
+                }
+                "macro_param_list" => {
+                    return self.c_macro_param_list_form(id);
+                }
+                "block_literal" => {
+                    return self.c_block_literal_form(id);
+                }
+                "at_literal" => {
+                    return self.c_at_literal_form(id);
+                }
+                "selector_expression" => {
+                    return self.c_selector_form(id);
+                }
+                "at_macro_expression" => {
+                    return self.c_at_macro_form(id);
+                }
+                "call_expression" => {
+                    if let Some(out) = self.c_objc_paren_call_form(id) {
+                        return out;
+                    }
+                }
+                "@number" => {
+                    return "0".to_string();
+                }
+                _ => {}
             }
         }
         if self.facts.tag == "DART" && kind == "const_object_expression" {
@@ -8434,7 +8462,9 @@ fn dotted_piece(text: &str) -> bool {
         // here, and the lexer reads each of them as a name: `channel = null`
         // is `a:[n:channel,n:null]` there and formed as the constant 0 here,
         // which lost every such assignment.
-        if (self.is_kotlin() || self.language.name == "scala") && matches!(kind, "true" | "false" | "null" | "nil") {
+        if ((self.is_kotlin() || self.language.name == "scala") && matches!(kind, "true" | "false" | "null" | "nil"))
+            || (self.language.name == "objc" && matches!(kind, "nil" | "YES" | "NO" | "self" | "super"))
+        {
             let text = self.text_string(id);
             let mut out = "[\"n\",".to_string();
             push_string(&mut out, &text);
@@ -10903,6 +10933,10 @@ fn dotted_piece(text: &str) -> bool {
             "token_tree" | "token_tree_bracket" | "token_tree_brace" => {}
             // What C++ writes in `<...>` is a type, which `cpp_type_uses` records.
             "template_arguments" if self.facts.tag == "CPP" => {}
+            // An Objective-C message send `[Foo alloc]` is a call whose
+            // receiver and selector are read by `c_message_form`, not bare
+            // function-value references.
+            "message" if self.language.name == "objc" => {}
             // A member is a reference of its own (a dotted path), not a bare
             // name: `obj.method` without parens is not a call to `method`.
             "member_expression" | "attribute" | "field_expression" | "member_access"

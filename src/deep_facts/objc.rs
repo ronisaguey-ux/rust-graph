@@ -1118,4 +1118,270 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// `(id expected, id within)` passed as a macro argument.
+    pub(crate) fn c_macro_param_list_form(&mut self, id: u32) -> String {
+        let mut items: Vec<String> = Vec::new();
+        let mut group: Vec<String> = Vec::new();
+        for child in self.children(id) {
+            match self.kind(child) {
+                "(" | ")" => continue,
+                "," => {
+                    let f = self.c_param_form(&group);
+                    if !f.is_empty() {
+                        items.push(f);
+                    }
+                    group.clear();
+                }
+                _ => group.extend(self.c_words_of(child)),
+            }
+        }
+        let f = self.c_param_form(&group);
+        if !f.is_empty() {
+            items.push(f);
+        }
+        match items.len() {
+            0 => "0".to_string(),
+            1 => items.pop().unwrap(),
+            _ => format!("[\"t\",[{}]]", items.join(",")),
+        }
+    }
+
+    /// `^{ ... }`, `^BOOL(NSData *data) { ... }`: fold block parameters and
+    /// body statements into the argument value to match the one-pass reader.
+    pub(crate) fn c_block_literal_form(&mut self, id: u32) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let has_ret = self.child_of_kind(id, "block_return_type").is_some();
+        let line = self.line(id);
+        for child in self.children(id) {
+            match self.kind(child) {
+                "block_return_type" => {
+                    for w in self.c_words_of(child) {
+                        if w == "void" {
+                            parts.push("0".to_string());
+                        } else {
+                            let mut f = String::from("[\"n\",");
+                            push_string(&mut f, &w);
+                            f.push(']');
+                            parts.push(f);
+                        }
+                    }
+                }
+                "block_parameters" => {
+                    let pparts = self.c_objc_decl_parts(child);
+                    if has_ret {
+                        let idx = self.push_call(".call".to_string(), line);
+                        parts.push(format!("[\"c\",{idx},0,[{}]]", pparts.join(",")));
+                    } else {
+                        parts.extend(pparts);
+                    }
+                }
+                "compound_statement" => self.c_block_body_forms(child, &mut parts),
+                _ => {}
+            }
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap(),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        }
+    }
+
+    fn c_block_body_forms(&mut self, id: u32, out: &mut Vec<String>) {
+        let kind = self.kind(id);
+        if let Some(kw) = match kind {
+            "break_statement" => Some("break"),
+            "continue_statement" => Some("continue"),
+            "while_statement" => Some("while"),
+            "switch_statement" => Some("switch"),
+            "case_statement" => Some("case"),
+            "autoreleasepool_statement" => Some("autoreleasepool"),
+            "try_statement" => Some("try"),
+            "catch_clause" => Some("catch"),
+            "finally_clause" => Some("finally"),
+            "synchronized_statement" => Some("synchronized"),
+            "throw_statement" => Some("throw"),
+            _ => None,
+        } {
+            out.push(format!("[\"n\",\"{kw}\"]"));
+            if matches!(kind, "break_statement" | "continue_statement") {
+                return;
+            }
+            for child in self.children(id) {
+                if !self.is_layout(child) {
+                    self.c_block_body_forms(child, out);
+                }
+            }
+            return;
+        }
+        match kind {
+            "compound_statement" | "if_statement" | "do_statement" | "for_statement"
+            | "classic_for_statement" | "for_in_statement" | "switch_body" | "default_statement"
+            | "labeled_statement" | "expression_statement" | "return_statement"
+            | "parenthesized_expression" | "synchronized_arguments" => {
+                for child in self.children(id) {
+                    if !self.is_layout(child) {
+                        self.c_block_body_forms(child, out);
+                    }
+                }
+            }
+            "for_header" | "for_in_header" => {
+                for child in self.children(id) {
+                    if matches!(self.kind(child), "declaration_specifiers" | "plain_type_name" | "type_name" | "direct_declarator") {
+                        out.extend(self.c_objc_decl_parts(child));
+                    } else if !self.is_layout(child) {
+                        self.c_block_body_forms(child, out);
+                    }
+                }
+            }
+            "assignment_expression" => {
+                for child in self.children(id) {
+                    if !self.is_layout(child) {
+                        let f = self.form(child);
+                        if f != "0" {
+                            out.push(f);
+                        }
+                    }
+                }
+            }
+            "declaration_statement" => {
+                let mut inits = Vec::new();
+                self.c_initializers(id, None, &mut inits);
+                for (name, node, _) in inits {
+                    let mut nf = String::from("[\"n\",");
+                    push_string(&mut nf, &name);
+                    nf.push(']');
+                    out.push(nf);
+                    out.push(self.form(node));
+                }
+                let mut decl_is_void = false;
+                for child in self.children(id) {
+                    if self.kind(child) == "declaration_specifiers" && self.text_string(child).trim() == "void" {
+                        decl_is_void = true;
+                    }
+                    if self.kind(child) == "direct_declarator"
+                        && self.child_of_kind(child, "block_direct_declarator").is_some()
+                        && self.child_of_kind(child, "parameter_list").is_some()
+                    {
+                        self.c_objc_block_declarator_parts(child, decl_is_void, out);
+                    } else if !matches!(self.kind(child), "compound_statement" | "initializer_list" | "block_literal" | "message" | "call_expression") {
+                        out.extend(self.c_objc_decl_parts(child));
+                    }
+                }
+            }
+            "macro_call_statement" | "macro_block_statement" => {
+                if let Some(node) = self.child_of_kind(id, "identifier") {
+                    let name = self.text_string(node);
+                    let line = self.line(id);
+                    if let Some(list) = self.child_of_kind(id, "arguments") {
+                        let idx = self.push_call(name, line);
+                        let args = self.arguments(list);
+                        out.push(format!("[\"c\",{idx},0,{args}]"));
+                    } else {
+                        let mut nf = String::from("[\"n\",");
+                        push_string(&mut nf, &name);
+                        nf.push(']');
+                        out.push(nf);
+                    }
+                }
+                if let Some(body) = self.child_of_kind(id, "compound_statement") {
+                    self.c_block_body_forms(body, out);
+                }
+            }
+            _ => out.push(self.form(id)),
+        }
+    }
+
+    /// `@selector(foo:bar:)`: call of `selector` with the selector pieces as names.
+    pub(crate) fn c_selector_form(&mut self, id: u32) -> String {
+        let line = self.line(id);
+        let idx = self.push_call("selector".to_string(), line);
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(sa) = self.child_of_kind(id, "selector_arguments") {
+            let raw = self.text_string(sa);
+            let inside = raw.trim().trim_start_matches('(').trim_end_matches(')');
+            for seg in inside.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+                let mut f = String::from("[\"n\",");
+                push_string(&mut f, seg);
+                f.push(']');
+                parts.push(f);
+            }
+        }
+        format!("[\"c\",{idx},0,[{}]]", parts.join(","))
+    }
+
+    /// `(CGFloat)(x / 4)`: preserve a parenthesised type cast name in the receiver slot.
+    pub(crate) fn c_objc_paren_call_form(&mut self, id: u32) -> Option<String> {
+        let kids: Vec<u32> = self.children(id).into_iter().filter(|&c| !self.is_layout(c)).collect();
+        if kids.len() != 2 || self.kind(kids[0]) != "parenthesized_expression" || self.kind(kids[1]) != "arguments" {
+            return None;
+        }
+        let words = self.c_words_of(kids[0]);
+        if words.len() != 1 {
+            return None;
+        }
+        let line = self.line(id);
+        let idx = self.push_call(".call".to_string(), line);
+        let mut recv = String::from("[\"n\",");
+        push_string(&mut recv, &words[0]);
+        recv.push(']');
+        let args = self.arguments(kids[1]);
+        Some(format!("[\"c\",{idx},{recv},{args}]"))
+    }
+
+    /// `@B19200` or `@weakify(self)`: bare `@word` is a name, `@word(args)` is a call.
+    pub(crate) fn c_at_macro_form(&mut self, id: u32) -> String {
+        let line = self.line(id);
+        let name = self
+            .children(id)
+            .into_iter()
+            .find(|&c| self.kind(c) == "@macro")
+            .map(|n| self.text_string(n).trim_start_matches('@').to_string())
+            .unwrap_or_default();
+        if let Some(list) = self.child_of_kind(id, "arguments") {
+            let idx = self.push_call(name, line);
+            let args = self.arguments(list);
+            format!("[\"c\",{idx},0,{args}]")
+        } else if !name.is_empty() {
+            let mut f = String::from("[\"n\",");
+            push_string(&mut f, &name);
+            f.push(']');
+            f
+        } else {
+            "0".to_string()
+        }
+    }
+
+    /// `@(expr)`, `@[a, b]`, `@{k: v}`: unwrap boxed expressions and collect literal elements.
+    pub(crate) fn c_at_literal_form(&mut self, id: u32) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for child in self.children(id) {
+            match self.kind(child) {
+                "parenthesized_expression" => return self.form(child),
+                "array_group" => {
+                    for elem in self.children(child) {
+                        if !self.is_layout(elem) {
+                            parts.push(self.form(elem));
+                        }
+                    }
+                }
+                "dictionary_group" => {
+                    for entry in self.children(child) {
+                        if self.kind(entry) == "dictionary_entry" {
+                            for item in self.children(entry) {
+                                if !self.is_layout(item) {
+                                    parts.push(self.form(item));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match parts.len() {
+            0 => "0".to_string(),
+            1 => parts.pop().unwrap(),
+            _ => format!("[\"m\",[{}]]", parts.join(",")),
+        }
+    }
 }
