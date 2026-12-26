@@ -5689,19 +5689,23 @@ impl<'a> Parser<'a> {
         if at >= rhs_start && self.crosses_a_body(&stmt[rhs_start..at]) {
             return false;
         }
-        let Some(equal) = equal else {
-            self.facts.imports.push(Import { line, module, kind: IMPORT_STAR, ..Import::default() });
-            return true;
-        };
         // `webidl ??= require('internal/crypto/webidl')`: a conditional or
         // compound assignment updates a value the program already has, so it
         // creates no binding and the target does not name the module. Only `=`
         // initializes one; the CST records the module without an alias here
         // (measured: node's webcrypto.js).
-        if !self.is_op(&stmt[equal], b"=") {
+        let Some(equal) = equal.filter(|&at| self.is_op(&stmt[at], b"=")) else {
+            // `__exportStar(require('./a'), exports)` exports what `./a` does.
+            // The helper of older TypeScript, `__export(require('./a'))`, too.
+            // `typeof exports === 'object' ? factory(exports, require('./a')) : …`
+            // is the head of a bundle, which uses it.
+            let has = |names: &[&[u8]]| stmt.iter().any(|token| token.kind == Kind::Ident && names.contains(&self.raw(token)));
+            if has(&[b"exports", b"__export"]) && !has(&[b"typeof"]) {
+                self.facts.reexports.push((module.clone(), String::new()));
+            }
             self.facts.imports.push(Import { line, module, kind: IMPORT_STAR, ..Import::default() });
             return true;
-        }
+        };
         let targets = &stmt[..equal];
         // `require('npmlog').level = 'warn'` writes a property of the module:
         // the target IS the require call, so `level` is not a binding and the
@@ -5749,6 +5753,9 @@ impl<'a> Parser<'a> {
                     String::new()
                 };
                 let kind = if alias.is_empty() { IMPORT_STAR } else { IMPORT_MODULE };
+                if kind == IMPORT_STAR {
+                    self.facts.reexports.push((module.into(), "*".into()));
+                }
                 self.facts.imports.push(Import { line, module: module.into(), alias, kind, ..Import::default() });
                 return;
             }

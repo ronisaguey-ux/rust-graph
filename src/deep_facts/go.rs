@@ -8141,6 +8141,9 @@ fn dotted_piece(text: &str) -> bool {
                 String::new()
             };
             let kind = if alias.is_empty() { IMPORT_STAR } else { IMPORT_MODULE };
+            if kind == IMPORT_STAR {
+                self.facts.reexports.push((module.clone(), "*".into()));
+            }
             self.facts.imports.push(Import { line, module, alias, kind, ..Import::default() });
             return;
         }
