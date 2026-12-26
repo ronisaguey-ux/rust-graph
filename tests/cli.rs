@@ -118,7 +118,7 @@ fn an_edit_reparses_that_file_and_re_resolves_its_callers() {
 fn a_corrupt_cache_is_an_empty_cache() {
     let tree = Tree::new("corrupt", TWO_FILES);
     fs::create_dir_all(tree.0.join(".rust-graph")).unwrap();
-    fs::write(tree.0.join(".rust-graph/facts.pack"), b"RGPACK01\x01\0\0\0garbage").unwrap();
+    fs::write(tree.0.join(".rust-graph/facts.pack"), b"RGPACK01\x02\0\0\0garbage").unwrap();
     let out = tree.build(&["--stdout"]);
     assert!(stderr(&out).contains("2 parsed, 0 cached"), "{}", stderr(&out));
 }
