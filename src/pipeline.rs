@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::facts::{Facts, Import, Symbol, ATTR_DELETE, ATTR_READ, ATTR_WRITE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
@@ -115,6 +116,7 @@ fn language_of(path: &str, bytes: &[u8]) -> Option<&'static Language> {
 }
 
 struct OldPack {
+    path: PathBuf,
     file: File,
     rows: HashMap<String, ([u8; 32], u64, u32)>,
 }
@@ -163,7 +165,7 @@ fn open_old_pack(path: &Path) -> Option<OldPack> {
         rows.insert(String::from_utf8(name).ok()?, (sha, body, length));
         at = body + u64::from(length);
     }
-    Some(OldPack { file, rows })
+    Some(OldPack { path: path.to_path_buf(), file, rows })
 }
 
 struct Scratch {
@@ -191,7 +193,7 @@ impl Drop for Scratch {
 
 struct PackReader {
     file: File,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     imports: Cached<Vec<Import>>,
     classes: Cached<Vec<(String, Vec<String>)>>,
     barrels: Cached<Barrel>,
@@ -284,30 +286,62 @@ fn classes_of(symbols: &[Symbol]) -> Vec<(String, Vec<String>)> {
     symbols.iter().filter(|s| s.kind == KIND_CLASS).map(|s| (s.name.clone(), s.bases.clone())).collect()
 }
 
-/// One section of the document, spooled so memory stays flat.
+/// One section of the document, spooled so memory stays flat. A resolve
+/// worker collects its one file's rows in memory and the main thread drains
+/// them into the spooled section in file order.
+enum SectionInner {
+    File(BufWriter<File>),
+    Rows(Vec<String>),
+}
+
 struct Section {
     path: PathBuf,
-    writer: BufWriter<File>,
+    inner: SectionInner,
     rows: u64,
 }
 
 impl Section {
     fn new(path: PathBuf) -> io::Result<Self> {
         let writer = BufWriter::with_capacity(64 * 1024, File::create(&path)?);
-        Ok(Section { path, writer, rows: 0 })
+        Ok(Section { path, inner: SectionInner::File(writer), rows: 0 })
     }
 
+    fn memory() -> Self {
+        Section { path: PathBuf::new(), inner: SectionInner::Rows(Vec::new()), rows: 0 }
+    }
     fn row(&mut self, text: &str) -> io::Result<()> {
-        if self.rows > 0 {
-            self.writer.write_all(b",\n")?;
+        match &mut self.inner {
+            SectionInner::File(writer) => {
+                if self.rows > 0 {
+                    writer.write_all(b",\n")?;
+                }
+                self.rows += 1;
+                writer.write_all(text.as_bytes())
+            }
+            SectionInner::Rows(rows) => {
+                rows.push(text.to_string());
+                self.rows += 1;
+                Ok(())
+            }
         }
-        self.rows += 1;
-        self.writer.write_all(text.as_bytes())
     }
 
+    fn drain_rows(&mut self, dest: &mut Section) -> io::Result<()> {
+        if let SectionInner::Rows(rows) = &mut self.inner {
+            for row in rows.drain(..) {
+                dest.row(&row)?;
+            }
+        }
+        Ok(())
+    }
     fn drain_into(mut self, out: &mut impl Write) -> io::Result<()> {
-        self.writer.flush()?;
-        io::copy(&mut File::open(&self.path)?, out)?;
+        match &mut self.inner {
+            SectionInner::File(writer) => {
+                writer.flush()?;
+                io::copy(&mut File::open(&self.path)?, out)?;
+            }
+            SectionInner::Rows(_) => {}
+        }
         Ok(())
     }
 }
@@ -322,6 +356,29 @@ struct Stats {
     called: HashMap<String, u64>,
     ambiguous: HashMap<String, u64>,
     strategies: BTreeMap<&'static str, u64>,
+}
+
+impl Stats {
+    fn merge(&mut self, other: Stats) {
+        self.extracted += other.extracted;
+        self.inferred += other.inferred;
+        self.external += other.external;
+        self.unknown += other.unknown;
+        for (key, value) in other.called {
+            *self.called.entry(key).or_default() += value;
+        }
+        for (key, value) in other.ambiguous {
+            *self.ambiguous.entry(key).or_default() += value;
+        }
+        for (key, value) in other.strategies {
+            *self.strategies.entry(key).or_default() += value;
+        }
+        for (key, (files, symbols)) in other.languages {
+            let slot = self.languages.entry(key).or_default();
+            slot.0 += files;
+            slot.1 += symbols;
+        }
+    }
 }
 
 fn symbol_row(path: &str, tag: &str, symbol: &Symbol) -> String {
@@ -728,6 +785,111 @@ fn scope_of(tag: &str) -> Scope {
     }
 }
 
+/// One file pass one kept after parsing it, ready to be written in path order.
+struct ParsedFile {
+    path: String,
+    sha: [u8; 32],
+    body: Vec<u8>,
+    facts: Facts,
+    bytes: u64,
+    parsed: bool,
+}
+
+enum FileOutcome {
+    Skip,
+    TooLarge,
+    Done(ParsedFile),
+}
+
+/// Parse a run of files. Pure with respect to everything except the
+/// thread-local record tables (deep_run, frce), so several workers can run
+/// slices at once and the caller merges their state in path order.
+fn parse_files(options: &Options, paths: &[String], old: Option<&OldPack>) -> Vec<FileOutcome> {
+    let mut outcomes = Vec::with_capacity(paths.len());
+    let mut content = Vec::new();
+    let mut old_file: Option<File> = None;
+    for path in paths {
+        let full = options.root.join(path);
+        let Ok(metadata) = fs::metadata(&full) else { outcomes.push(FileOutcome::Skip); continue };
+        if metadata.len() > options.max_file_bytes {
+            outcomes.push(FileOutcome::TooLarge);
+            continue;
+        }
+        content.clear();
+        if File::open(&full).and_then(|mut file| file.read_to_end(&mut content)).is_err() {
+            outcomes.push(FileOutcome::Skip);
+            continue;
+        }
+        // A UTF-8 BOM is not source text. The one-pass lexer skipped it and the
+        // CST reader read it as an error node, so every BOM'd file lost its
+        // first line to the tree alone - `namespace X;` in most C# files. Strip
+        // it once, here, before either reader sees the bytes.
+        if content.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            content.drain(..3);
+        }
+        let sha = sha256::digest(&content);
+        let mut reused_body = None;
+        if let Some(pack) = old {
+            if let Some(&(old_sha, offset, length)) = pack.rows.get(path) {
+                if old_sha == sha {
+                    if old_file.is_none() {
+                        old_file = File::open(&pack.path).ok();
+                    }
+                    if let Some(file) = old_file.as_mut() {
+                        let mut body = vec![0u8; length as usize];
+                        if file.seek(SeekFrom::Start(offset)).is_ok() && file.read_exact(&mut body).is_ok() {
+                            reused_body = Some(body);
+                        }
+                    }
+                }
+            }
+        }
+        let (body, facts, parsed) = match reused_body.and_then(|body| Facts::decode(&body).map(|facts| (body, facts))) {
+            Some((body, facts)) => (body, facts, false),
+            None => {
+                let Some(language) = language_of(path, &content) else { outcomes.push(FileOutcome::Skip); continue };
+                #[cfg(not(all(feature = "deep", feature = "parser")))] let facts = parser::parse(&content, language); #[cfg(all(feature = "deep", feature = "parser"))] let facts = parse_source(&content, path, language);
+                let encoded = facts.encode();
+                (encoded, facts, true)
+            }
+        };
+        outcomes.push(FileOutcome::Done(ParsedFile { path: path.clone(), sha, body, facts, bytes: content.len() as u64, parsed }));
+    }
+    outcomes
+}
+
+struct WorkerState {
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    deep: deep_run::ThreadDrain,
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    frce: frce::FrceThread,
+}
+
+fn drain_worker_state() -> WorkerState {
+    WorkerState {
+        #[cfg(all(feature = "deep", feature = "parser"))]
+        deep: deep_run::drain_thread(),
+        #[cfg(all(feature = "deep", feature = "parser"))]
+        frce: frce::drain_thread(),
+    }
+}
+fn merge_worker_state(state: WorkerState) {
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    {
+        deep_run::merge_thread(state.deep);
+        frce::merge_thread(state.frce);
+    }
+    #[cfg(not(all(feature = "deep", feature = "parser")))]
+    let _ = state;
+}
+fn worker_count() -> usize {
+    if let Ok(value) = std::env::var("RG_THREADS") {
+        if let Ok(threads) = value.parse::<usize>() {
+            return threads.max(1);
+        }
+    }
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
+}
 fn parse_pass(
     options: &Options,
     paths: &[String],
@@ -740,54 +902,53 @@ fn parse_pass(
     pack.write_all(&pack_header())?;
     let mut at = 12u64;
     let mut entries = Vec::with_capacity(paths.len());
-    let mut content = Vec::new();
-    for path in paths {
-        let full = options.root.join(path);
-        let Ok(metadata) = fs::metadata(&full) else { continue };
-        if metadata.len() > options.max_file_bytes {
-            totals.too_large += 1;
-            continue;
-        }
-        content.clear();
-        if File::open(&full).and_then(|mut file| file.read_to_end(&mut content)).is_err() {
-            continue;
-        }
-        // A UTF-8 BOM is not source text. The one-pass lexer skipped it and the
-        // CST reader read it as an error node, so every BOM'd file lost its
-        // first line to the tree alone - `namespace X;` in most C# files. Strip
-        // it once, here, before either reader sees the bytes.
-        if content.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            content.drain(..3);
-        }
-        let sha = sha256::digest(&content);
-        let reused = old.as_mut().and_then(|pack| {
-            let (old_sha, offset, length) = *pack.rows.get(path)?;
-            if old_sha != sha {
-                return None;
+    let threads = worker_count();
+    // Read and parse in bounded batches so only a slice of the tree is in
+    // memory at once while every core works on its share of the files.
+    const BATCH: usize = 128;
+    for chunk in paths.chunks(BATCH) {
+        let outcomes: Vec<FileOutcome> = if threads <= 1 || chunk.len() < 2 {
+            parse_files(options, chunk, old.as_ref())
+        } else {
+            let workers = threads.min(chunk.len());
+            let per = chunk.len().div_ceil(workers);
+            let old_ref = old.as_ref();
+            let joined: Vec<(Vec<FileOutcome>, WorkerState)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for part in chunk.chunks(per) {
+                    handles.push(scope.spawn(move || {
+                        let outcomes = parse_files(options, part, old_ref);
+                        (outcomes, drain_worker_state())
+                    }));
+                }
+                handles.into_iter().map(|handle| handle.join()).collect::<Result<Vec<_>, _>>().expect("parse worker panicked")
+            });
+            let mut merged = Vec::with_capacity(chunk.len());
+            for (part, state) in joined {
+                merge_worker_state(state);
+                merged.extend(part);
             }
-            let mut body = vec![0u8; length as usize];
-            pack.file.seek(SeekFrom::Start(offset)).ok()?;
-            pack.file.read_exact(&mut body).ok()?;
-            Some(body)
-        });
-        let (body, facts) = match reused.and_then(|body| Facts::decode(&body).map(|facts| (body, facts))) {
-            Some(pair) => {
-                totals.reused += 1;
-                pair
-            }
-            None => {
-                let Some(language) = language_of(path, &content) else { continue };
-                #[cfg(not(all(feature = "deep", feature = "parser")))] let facts = parser::parse(&content, language); #[cfg(all(feature = "deep", feature = "parser"))] let facts = parse_source(&content, path, language);
-                totals.parsed += 1;
-                (facts.encode(), facts)
-            }
+            merged
         };
-        write_record(&mut pack, path, &sha, &body)?;
-        let offset = at + 4 + path.len() as u64 + 32 + 4;
-        at = offset + body.len() as u64;
-        index.add_file(path, &facts);
-        totals.bytes += content.len() as u64;
-        entries.push(Entry { path: path.clone(), sha, bytes: content.len() as u64, offset, length: body.len() as u32 });
+        for outcome in outcomes {
+            match outcome {
+                FileOutcome::Skip => {}
+                FileOutcome::TooLarge => totals.too_large += 1,
+                FileOutcome::Done(file) => {
+                    if file.parsed {
+                        totals.parsed += 1;
+                    } else {
+                        totals.reused += 1;
+                    }
+                    write_record(&mut pack, &file.path, &file.sha, &file.body)?;
+                    let offset = at + 4 + file.path.len() as u64 + 32 + 4;
+                    at = offset + file.body.len() as u64;
+                    index.add_file(&file.path, &file.facts);
+                    totals.bytes += file.bytes;
+                    entries.push(Entry { path: file.path, sha: file.sha, bytes: file.bytes, offset, length: file.body.len() as u32 });
+                }
+            }
+        }
     }
     pack.flush()?;
     Ok(entries)
@@ -808,6 +969,29 @@ struct Sections {
     imports: Section,
     unresolved: Section,
     flows: Section,
+}
+
+impl Sections {
+    fn memory() -> Self {
+        Sections {
+            sources: Section::memory(),
+            symbols: Section::memory(),
+            edges: Section::memory(),
+            imports: Section::memory(),
+            unresolved: Section::memory(),
+            flows: Section::memory(),
+        }
+    }
+
+    fn append(&mut self, mut other: Sections) -> io::Result<()> {
+        other.sources.drain_rows(&mut self.sources)?;
+        other.symbols.drain_rows(&mut self.symbols)?;
+        other.edges.drain_rows(&mut self.edges)?;
+        other.imports.drain_rows(&mut self.imports)?;
+        other.unresolved.drain_rows(&mut self.unresolved)?;
+        other.flows.drain_rows(&mut self.flows)?;
+        Ok(())
+    }
 }
 
 /// The two sides of a JNI name, collected while files resolve and linked once
@@ -831,6 +1015,13 @@ struct JniMethod {
     owner: String,
     name: String,
     id: String,
+}
+
+impl JniRefs {
+    fn merge(&mut self, other: JniRefs) {
+        self.exports.extend(other.exports);
+        self.java.extend(other.java);
+    }
 }
 
 /// The class and method a JNI export name encodes: `Java_com_x_Y_foo` is
@@ -1632,6 +1823,75 @@ fn resolve_file(
 }
 
 /// The kernel's high-water mark for this process; 0 where there is no procfs.
+/// One resolve worker's result for a file: its rows, its stats and its JNI
+/// references, merged by the main thread in path order.
+struct ResolvedFile {
+    sections: Sections,
+    stats: Stats,
+    jni: JniRefs,
+}
+
+const RESOLVE_BATCH: usize = 128;
+
+fn resolve_slice(
+    index: &Index,
+    entries: &Arc<Vec<Entry>>,
+    pack_path: &Path,
+    jobs: &[(u32, String, Facts)],
+) -> io::Result<Vec<ResolvedFile>> {
+    let mut reader = PackReader {
+        file: File::open(pack_path)?,
+        entries: Arc::clone(entries),
+        imports: Cached::new(256),
+        classes: Cached::new(256),
+        barrels: Cached::new(MAX_BARRELS),
+        links: Rc::default(),
+    };
+    let mut out = Vec::with_capacity(jobs.len());
+    for (id, path, facts) in jobs {
+        let mut sections = Sections::memory();
+        let mut stats = Stats::default();
+        let mut jni = JniRefs::default();
+        resolve_file(*id, facts, path, &mut reader, index, &mut sections, &mut stats, &mut jni)?;
+        out.push(ResolvedFile { sections, stats, jni });
+    }
+    Ok(out)
+}
+
+fn resolve_batch(
+    pending: &mut Vec<(u32, String, Facts)>,
+    index: &Index,
+    entries: &Arc<Vec<Entry>>,
+    pack_path: &Path,
+    sections: &mut Sections,
+    stats: &mut Stats,
+    jni: &mut JniRefs,
+    threads: usize,
+) -> io::Result<()> {
+    let workers = threads.min(pending.len()).max(1);
+    let per = pending.len().div_ceil(workers);
+    let joined: Vec<io::Result<Vec<ResolvedFile>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for part in pending.chunks(per) {
+            let entries_ref = Arc::clone(entries);
+            handles.push(scope.spawn(move || resolve_slice(index, &entries_ref, pack_path, part)));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|_| Err(io::Error::other("resolve worker panicked"))))
+            .collect()
+    });
+    for result in joined {
+        for file in result? {
+            sections.append(file.sections)?;
+            stats.merge(file.stats);
+            jni.merge(file.jni);
+        }
+    }
+    pending.clear();
+    Ok(())
+}
+
 fn peak_rss_kb() -> u64 {
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap_or("");
@@ -1657,7 +1917,7 @@ pub fn build(options: &Options) -> io::Result<()> {
     let mut old = old_path.as_deref().and_then(open_old_pack); #[cfg(all(feature = "deep", feature = "parser"))] let old_meta = cache_dir.as_ref().and_then(|dir| deep_run::load(dir));
     let pack_path = scratch.file("facts.pack");
     let mut index = Index::default(); #[cfg(all(feature = "deep", feature = "parser"))] let mut parser_state = deep_run::State::default();
-    let entries = parse_pass(options, &paths, &mut old, &pack_path, &mut index, &mut totals)?; #[cfg(all(feature = "deep", feature = "parser"))] { parser_state.absorb(); parser_state.merge(old_meta); if deep_run::compare_mode() { deep_run::print_compare()?; return Ok(()); } }
+    let entries = Arc::new(parse_pass(options, &paths, &mut old, &pack_path, &mut index, &mut totals)?); #[cfg(all(feature = "deep", feature = "parser"))] { parser_state.absorb(); parser_state.merge(old_meta); if deep_run::compare_mode() { deep_run::print_compare()?; return Ok(()); } }
     drop(old);
     drop(paths);
     index.seal();
@@ -1683,6 +1943,8 @@ pub fn build(options: &Options) -> io::Result<()> {
     let mut packages: HashMap<String, PackageKind> = HashMap::new();
     let mut symbol_count = 0u64;
     let total_files = reader.entries.len();
+    let threads = worker_count();
+    let mut pending: Vec<(u32, String, Facts)> = Vec::new();
     for id in 0..total_files as u32 {
         let facts = reader.facts(id)?;
         let entry = &reader.entries[id as usize];
@@ -1712,8 +1974,18 @@ pub fn build(options: &Options) -> io::Result<()> {
         let language = stats.languages.entry(facts.tag.clone()).or_default();
         language.0 += 1;
         language.1 += defined;
-        reader.keep(id, &facts);
-        resolve_file(id, &facts, &path, &mut reader, &index, &mut sections, &mut stats, &mut jni)?;
+        if threads <= 1 {
+            reader.keep(id, &facts);
+            resolve_file(id, &facts, &path, &mut reader, &index, &mut sections, &mut stats, &mut jni)?;
+        } else {
+            pending.push((id, path, facts));
+            if pending.len() >= RESOLVE_BATCH {
+                resolve_batch(&mut pending, &index, &reader.entries, &pack_path, &mut sections, &mut stats, &mut jni, threads)?;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        resolve_batch(&mut pending, &index, &reader.entries, &pack_path, &mut sections, &mut stats, &mut jni, threads)?;
     }
     jni_links(&jni, &mut sections)?;
 
@@ -1879,6 +2151,7 @@ pub mod frce;
 
 pub(crate) static PAIR_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+
 /// The machine name of a fallback reason. The prose says what happened; this
 /// says which bucket a count belongs in, so a histogram never parses English.
 /// It is tested against the strings the corpus actually produces.
@@ -2019,6 +2292,28 @@ mod deep_run {
 
     pub(super) fn record(path: &str, taken: Taken) {
         RECORDS.with(|records| records.borrow_mut().push((path.to_string(), taken)));
+    }
+
+    /// The thread-local provenance a parse worker accumulated, lifted out for
+    /// the caller to merge into the main thread.
+    pub(super) struct ThreadDrain {
+        records: Vec<(String, Taken)>,
+        micros: Vec<(String, u64)>,
+        compared: Vec<Compared>,
+    }
+
+    pub(super) fn drain_thread() -> ThreadDrain {
+        ThreadDrain {
+            records: RECORDS.with(|records| std::mem::take(&mut *records.borrow_mut())),
+            micros: MICROS.with(|rows| std::mem::take(&mut *rows.borrow_mut())),
+            compared: COMPARED.with(|rows| std::mem::take(&mut *rows.borrow_mut())),
+        }
+    }
+
+    pub(super) fn merge_thread(state: ThreadDrain) {
+        RECORDS.with(|records| records.borrow_mut().extend(state.records));
+        MICROS.with(|rows| rows.borrow_mut().extend(state.micros));
+        COMPARED.with(|rows| rows.borrow_mut().extend(state.compared));
     }
 
     /// One file's audit row: its weight on each path, and the CST's errors.
@@ -5719,7 +6014,8 @@ fn parse_source_untimed(bytes: &[u8], path: &str, language: &'static Language) -
         return lexer;
     };
     let lexer = parser::parse(bytes, language);
-    let Some(cst) = deep_integration::parse_file(bytes, lang) else {
+    let cst_parsed = deep_integration::parse_file(bytes, lang);
+    let Some(cst) = cst_parsed else {
         let fallback = Some("the deep parser returned no tree".to_string());
         deep_run::record(path, deep_run::Taken { fallback, ..deep_run::Taken::default() });
         if mode == PathMode::Compare {
