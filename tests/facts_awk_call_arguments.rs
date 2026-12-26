@@ -47,12 +47,18 @@ fn awk_call_arguments_keep_the_argument_expressions() {
     let cst = deep_integration::parse_file(bytes, Lang::Awk).expect("deep parse");
     let record = deep_facts::extract(bytes, &cst, Lang::Awk);
     let events: String = record.symbols.iter().map(|s| s.events.as_str()).collect::<Vec<_>>().join("\n");
+    let idx = record.symbols[0]
+        .calls
+        .iter()
+        .position(|c| c.path == "f")
+        .expect("call to f recorded on module");
+    let expected = format!("[\"c\",{idx},0,[[\"n\",\"b\"],[\"n\",\"c\"]]]");
     assert!(
-        events.contains("[\"c\",0,0,[[\"n\",\"b\"],[\"n\",\"c\"]]]"),
-        "the call's arguments are not in the record: {events}"
+        events.contains(&expected),
+        "the call's arguments are not in the record (wanted {expected}): {events}"
     );
     assert!(
-        !events.contains("[\"c\",0,[0,0]]"),
+        !events.contains(&format!("[\"c\",{idx},0,[0,0]]")),
         "an argument was read as the constant: {events}"
     );
 }
