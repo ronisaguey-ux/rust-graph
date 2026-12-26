@@ -10938,6 +10938,16 @@ fn dotted_piece(text: &str) -> bool {
             // receiver and selector are read by `c_message_form`, not bare
             // function-value references.
             "message" if self.language.name == "objc" => {}
+            // `x as T` and `x satisfies T` read x; T is a type, and so is all
+            // that `<...>` or a `:` holds. `record_type_names` has those.
+            "as_expression" | "satisfies_expression" if matches!(self.facts.tag.as_str(), "JS" | "TS") => {
+                let children = self.children(id);
+                let end = children.iter().position(|&child| matches!(self.kind(child), "as" | "satisfies"));
+                for &child in &children[..end.unwrap_or(children.len())] {
+                    self.note_value_refs(child);
+                }
+            }
+            "type_arguments" | "type_parameters" | "type_annotation" if matches!(self.facts.tag.as_str(), "JS" | "TS") => {}
             // A member is a reference of its own (a dotted path), not a bare
             // name: `obj.method` without parens is not a call to `method`.
             "member_expression" | "attribute" | "field_expression" | "member_access"

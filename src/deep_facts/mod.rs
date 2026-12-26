@@ -2800,13 +2800,9 @@ impl<'a> Walker<'a> {
             "field_declaration" if matches!(self.language.name, "java" | "csharp") => self.member_declaration(id),
             "property_declaration" if self.is_kotlin() && self.frame().container => self.member_declaration(id),
             "type_parameter" if self.is_rust() => self.rust_type_parameter(id),
-            "property_signature" | "method_signature" | "abstract_method_signature"
-            | "public_field_definition" | "field_definition" if self.facts.tag == "TS" => self.member_declaration(id),
-            // A named type in a type position is a reference to it. Recorded on
-            // the enclosing symbol's bases, never as a call: a type-only use
-            // must not make a value symbol look called. The declaration's own
-            // name was marked when its symbol opened, and a type parameter's
-            // name is marked just below, so neither counts as a reference.
+            "property_signature" | "public_field_definition" | "field_definition" if self.facts.tag == "TS" => {
+                self.member_declaration(id)
+            }
             // A named type in a type position is a reference to it. Recorded on
             // the enclosing symbol's bases, never as a call: a type-only use
             // must not make a value symbol look called.
@@ -2815,7 +2811,10 @@ impl<'a> Walker<'a> {
             }
             // `foo(): Baz`: the return type sits beside the parameter list, and
             // the parameters' own types were already read as annotations.
-            "method_signature" | "call_signature" if self.facts.tag == "TS" => {
+            "method_signature" | "abstract_method_signature" | "call_signature" if self.facts.tag == "TS" => {
+                if kind != "call_signature" {
+                    self.member_declaration(id);
+                }
                 let children = self.children(id);
                 let after = children
                     .iter()
@@ -2823,6 +2822,15 @@ impl<'a> Walker<'a> {
                     .map_or(1, |at| at + 1);
                 for &child in &children[after..] {
                     self.record_type_names(child);
+                }
+            }
+            // `x as T`: x is a value, T a reference like any other type name.
+            "as_expression" | "satisfies_expression" if self.facts.tag == "TS" => {
+                let children = self.children(id);
+                if let Some(at) = children.iter().position(|&child| matches!(self.kind(child), "as" | "satisfies")) {
+                    let mut names = Vec::new();
+                    self.type_names_in(&children[at + 1..], &mut names);
+                    self.add_bases(names);
                 }
             }
             // `typeof v` names a value in a type position; it is a reference
@@ -6340,7 +6348,12 @@ impl<'a> Walker<'a> {
     /// `type_identifier` is a named type, while a `type_parameter`'s own name
     /// is a declaration and only its constraint is read.
     fn type_names(&mut self, id: u32, out: &mut Vec<String>) {
-        for child in self.children(id) {
+        let children = self.children(id);
+        self.type_names_in(&children, out);
+    }
+
+    fn type_names_in(&mut self, nodes: &[u32], out: &mut Vec<String>) {
+        for &child in nodes {
             match self.kind(child) {
                 "type_identifier" | "identifier" | "nested_type_identifier" | "qualified_name" => {
                     if self.declared_variants.contains(&child) {
@@ -6371,6 +6384,11 @@ impl<'a> Walker<'a> {
     fn record_type_names(&mut self, id: u32) {
         let mut names = Vec::new();
         self.type_names(id, &mut names);
+        self.add_bases(names);
+    }
+
+    /// Add `names` to the bases of the enclosing symbol, each once.
+    fn add_bases(&mut self, names: Vec<String>) {
         if names.is_empty() {
             return;
         }
