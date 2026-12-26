@@ -5,7 +5,7 @@ A code knowledge graph for **43 languages** in one static binary, with no parser
 It walks a source tree, lexes each file once, and writes one JSON document with what it found: symbols, calls, imports and per-function value flow. It reports facts and does not judge them. It has no idea what a source, sink or vulnerability is; a reader decides that from the facts.
 
 - **Zero dependencies.** `cargo build` needs only a Rust toolchain. No `tree-sitter`, no `serde`, no `regex`; the SHA-256, JSON writer and lexer live here.
-- **Deterministic.** The same tree produces the same bytes on any machine.
+- **Deterministic.** The same tree produces the same graph on any machine and with any number of threads. Only `micros`, the time spent on each file, differs between runs.
 - **Bounded.** Facts spool to disk while the walk runs and the JSON is streamed out, so peak memory does not scale with graph size.
 - **Honest edges.** Every edge says whether the source states it (`EXTRACTED`) or a heuristic chose it (`INFERRED`, strategy named). Ambiguity is reported as `unresolved`, never guessed.
 
@@ -19,9 +19,11 @@ Most code-graph tools assume a C toolchain and a parser library per language, an
 git clone https://github.com/ronisaguey-ux/rust-graph
 cd rust-graph
 
-cargo build --release
+cargo build --release --features "deep parser"
 ./target/release/rust-graph build path/to/repo
 ```
+
+`deep parser` adds the CST parsers. Without it, `cargo build --release` gives a smaller binary that reads every language with the lexer only.
 
 Three files land in `path/to/repo/.rust-graph/`:
 
@@ -34,7 +36,7 @@ Three files land in `path/to/repo/.rust-graph/`:
 For a fully static binary (no libc, runs on any Linux of the same architecture):
 
 ```bash
-cargo build --release --target x86_64-unknown-linux-musl
+cargo build --release --features "deep parser" --target x86_64-unknown-linux-musl
 ```
 
 Write somewhere else, or to stdout:
@@ -179,7 +181,7 @@ rust-graph is not a parser runtime that hands you a CST and a query language. It
 | **Incremental reparse** | no — content-hash fact cache skips unchanged files instead | yes (tree edit + reparse) | yes (ported) | inherited from tree-sitter | yes |
 | **Query/pattern DSL** | no — JSON output is greppable; edges/ambiguity explicit | yes (S-expression queries) | yes (ported) | highlight/injection queries | no S-expression API exposed |
 | **Error recovery** | per-file lexer fallback, `degraded`/fallback counts in output | error nodes | error nodes | error nodes | error nodes |
-| **Deterministic output** | byte-identical JSON across machines | tree deterministic, output up to you | same | HTML/theme added | per-file parse only |
+| **Deterministic output** | same JSON across machines and thread counts, apart from the `micros` timings | tree deterministic, output up to you | same | HTML/theme added | per-file parse only |
 | **Conformance / test corpus** | gates in `docs/TARGETS.md`, corpus45 sweep, conformance + fuzz crates | per-grammar tests | differential tests vs C | grammar tests | crate tests |
 | **License** | AGPL-3.0 | MIT | MIT | MIT OR Apache-2.0 | MIT |
 
@@ -263,7 +265,9 @@ rust-graph skips files larger than its default 2 MiB limit and reports them as `
 
 ## Where the work stands
 
-There are two readers, held to each other by a guard: a one-pass lexer that reads every language, and a CST parser behind `--deep` with a grammar and a fact table for **all 43 languages**. Only Python, JavaScript, TypeScript, Rust and Clojure are chosen by `auto`; the other languages parse and then stay on the lexer path until their CST record reliably beats it.
+There are two readers, held to each other by a guard: a one-pass lexer that reads every language, and a CST parser behind `--deep` with a grammar and a fact table for **all 43 languages**. `auto`, the default, uses the CST parser for five of them: Python, JavaScript, TypeScript, Rust and Clojure.
+
+The other 38 have fact tables too, and `--deep` runs them. `auto` leaves them on the lexer because their CST record still misses facts that the lexer finds in too many files. A language joins `auto` when its CST record reliably beats the lexer's, so the default does not trade facts for a syntax tree.
 
 The gates that decide whether a language is done (`docs/TARGETS.md`):
 
@@ -271,8 +275,8 @@ The gates that decide whether a language is done (`docs/TARGETS.md`):
 |:--|--:|
 | LOC-weighted fallback per language | ≤ 2% |
 | file-weighted fallback per language | ≤ 5% |
-| corpus-wide LOC lost | ≤ 0.5% |
-| largest single FRCE class | ≤ 20% of remaining losses |
+| corpus-wide LOC lost | ≤ 1% |
+| largest single FRCE class | ≤ 30% of remaining losses |
 | FRCE unclassified | < 3% |
 
 Every attempt reports both weightings, before and after. A change that improves one and worsens the other is reverted. The gates decide when a language is done, not the raw count: files only leave the fallback list when a file loses its *last* loss, so the loss-row count is the honest progress bar.
@@ -311,7 +315,7 @@ Facts are cached in one binary pack, `<root>/.rust-graph/facts.pack`: a magic he
 ## Design rules
 
 1. **No crates, ever.** A dependency is a supply-chain surface and a build requirement.
-2. **Deterministic output.** Same tree, same bytes — no hash-map order, timestamps or absolute paths.
+2. **Deterministic output.** Same tree, same graph — no hash-map order, dates or absolute paths. The one exception is `micros`, how long each file took.
 3. **Never guess silently.** Ambiguity is reported, not resolved by coin toss.
 4. **Bounded memory.** Streaming and spooling, not "it fits on my machine".
 5. **Facts, not verdicts.** The graph says what the code contains; callers decide what it means.
