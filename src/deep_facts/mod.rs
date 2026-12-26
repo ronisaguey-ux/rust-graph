@@ -939,6 +939,7 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         if matches!(lang, Lang::TypeScript | Lang::Tsx) { walker.augment_typescript_r45(); }
         if lang == Lang::JavaScript { walker.augment_javascript_r48(); }
         if lang == Lang::JavaScript { walker.augment_javascript_r54(); }
+        walker.record_js_reexports();
     }
     if lang == Lang::Pascal {
         walker.augment_pascal();

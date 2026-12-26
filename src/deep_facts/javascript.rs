@@ -3,6 +3,38 @@
 use super::*;
 
 
+/// The variable a CommonJS file fills with what it exports.
+const EXPORTS: &[u8] = b"exports";
+
+/// All of a value, where a member of it could be named.
+const WHOLE: &[u8] = b"";
+
+/// The values written into each variable or into what it holds. With a value
+/// goes what is taken of it, a member (`const { y: x } = v`) or the whole
+/// (`x.y = v`), or nothing if the variable is the value itself (`x = v`).
+type JsWritten<'a> = std::collections::HashMap<&'a [u8], Vec<(u32, Option<&'a [u8]>)>>;
+
+/// Where a value comes from.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum JsOrigin<'a> {
+    Variable(&'a [u8]),
+    Module(String),
+}
+
+/// Whether a call returns what it is given, or a copy of it. The name of the
+/// function has to say so: `Object.assign`, `Object.freeze`, `_.extend`, and the
+/// helpers a compiler writes, `__importStar` or `_interopRequireDefault`.
+fn js_copies(callee: &[u8]) -> bool {
+    // A function written on the spot has no name.
+    if callee.contains(&b'{') {
+        return false;
+    }
+    let name = String::from_utf8_lossy(callee).to_ascii_lowercase();
+    // `assignFunctionName(name, f)` returns the function.
+    let assigns = name.split("assign").skip(1).any(|rest| !rest.starts_with(|next: char| next.is_ascii_alphabetic()));
+    assigns || ["__", "copy", "xtend", "freeze", "interop", "merge", "mixin", "spread"].iter().any(|word| name.contains(word))
+}
+
 impl<'a> Walker<'a> {
     pub(crate) fn augment_js(&mut self) {
         let src_str = std::str::from_utf8(self.src).unwrap_or("");
@@ -1474,6 +1506,229 @@ impl<'a> Walker<'a> {
             self.facts.imports.push(Import { alias, line, ..import });
         }
     }
+
+    /// Which modules the file exports as its own. CommonJS has no statement for
+    /// it: a module is re-exported when what `require` returns ends up in the
+    /// exports, at once (`module.exports = require('./a')`) or by way of
+    /// variables (`const a = require('./a'); exports.b = a.b`). So the values
+    /// written into the exports are followed back to where they come from. A
+    /// `require` that is not met on the way is one the file only uses.
+    pub(crate) fn record_js_reexports(&mut self) {
+        if !self.facts.imports.iter().any(|row| row.kind == IMPORT_STAR) {
+            return;
+        }
+        let written = self.js_written();
+        let mut known = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        // What is taken of which variable. `WHOLE` is the first of the names, and
+        // a variable that is taken whole needs no look at its members.
+        let mut pending = std::collections::BTreeSet::from([(WHOLE, EXPORTS)]);
+        while let Some((name, variable)) = pending.pop_first() {
+            if seen.contains(&(WHOLE, variable)) || !seen.insert((name, variable)) {
+                continue;
+            }
+            // Minified code takes thousands of members of one variable. The
+            // origins that have a member of their own are the same for all.
+            let first = !known.contains_key(variable);
+            let origins = known.entry(variable).or_insert_with(|| self.js_origins(variable, &written));
+            for (member, origin) in origins.iter().take_while(|(member, _)| first || member.is_none()) {
+                let name = member.unwrap_or(name);
+                match origin {
+                    JsOrigin::Variable(from) => drop(pending.insert((name, *from))),
+                    JsOrigin::Module(module) => {
+                        self.facts.reexports.push((module.clone(), String::from_utf8_lossy(name).into_owned()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where the values written into a variable come from. With each goes the
+    /// member of it they are, or nothing if it is the one that is taken of the
+    /// variable; those come first.
+    fn js_origins(&self, variable: &[u8], written: &JsWritten<'a>) -> Vec<(Option<&'a [u8]>, JsOrigin<'a>)> {
+        let mut origins = Vec::new();
+        let mut pending = written.get(variable).cloned().unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        while let Some((id, name)) = pending.pop() {
+            // `exports.a = exports.b = …` writes the end of the chain twice.
+            if !seen.insert((id, name)) {
+                continue;
+            }
+            if let Some(module) = self.direct_require_module(id) {
+                origins.push((name, JsOrigin::Module(module)));
+                continue;
+            }
+            let parts = self.js_operands(id);
+            let (values, name) = match (self.kind(id), &parts[..]) {
+                // A variable, or a literal, which no variable is called.
+                (_, []) => {
+                    if written.contains_key(self.text(id)) {
+                        origins.push((name, JsOrigin::Variable(self.text(id))));
+                    }
+                    continue;
+                }
+                // A getter stands for what it returns.
+                ("method_definition", _) if self.text(id).starts_with(b"get ") => (self.js_returned(id), Some(WHOLE)),
+                ("pair", [key, function]) if self.text(*key) == b"get" && self.is_js_function(*function) => {
+                    (self.js_returned(*function), Some(WHOLE))
+                }
+                ("pair", [.., value]) => (vec![*value], Some(WHOLE)),
+                ("object" | "array" | "export_clause" | "lexical_declaration" | "variable_declaration", _) => {
+                    (parts.clone(), Some(WHOLE))
+                }
+                (
+                    "assignment_expression" | "augmented_assignment_expression" | "sequence_expression" | "variable_declarator"
+                    | "import_alias",
+                    [.., last],
+                ) => (vec![*last], name),
+                (
+                    "parenthesized_expression" | "spread_element" | "await_expression" | "as_expression" | "satisfies_expression"
+                    | "non_null_expression" | "export_specifier",
+                    [first, ..],
+                ) => (vec![*first], name),
+                ("ternary_expression", [_, branches @ ..]) => (branches.to_vec(), name),
+                ("binary_expression", _) if self.children(id).iter().any(|&part| matches!(self.kind(part), "||" | "&&" | "??")) => {
+                    (parts.clone(), name)
+                }
+                // `x.default`: the member may be spelled like a keyword.
+                ("member_expression", [object, ..]) => {
+                    (vec![*object], Some(self.children(id).last().map_or(WHOLE, |&member| self.text(member))))
+                }
+                ("subscript_expression", [object, key]) => (vec![*object], Some(self.js_quoted(*key))),
+                ("call_expression", [callee, .., given]) if js_copies(self.text(*callee)) => (self.js_operands(*given), name),
+                _ => continue,
+            };
+            pending.extend(values.into_iter().map(|value| (value, name)));
+        }
+        origins.sort_unstable();
+        origins.dedup();
+        origins
+    }
+
+    fn js_written(&self) -> JsWritten<'a> {
+        let mut written = JsWritten::new();
+        let mut write = |variable: &'a [u8], value: u32, of: Option<&'a [u8]>| {
+            written.entry(variable).or_default().push((value, of));
+        };
+        for id in 0..self.nodes.len() as u32 {
+            match self.kind(id) {
+                "variable_declarator" | "assignment_expression" | "augmented_assignment_expression" | "import_alias" => {
+                    let parts = self.js_operands(id);
+                    let [target, .., value] = parts[..] else { continue };
+                    if self.kind(target) == "object_pattern" {
+                        for member in self.js_operands(target) {
+                            let parts = self.children(member);
+                            let (first, last) = (*parts.first().unwrap_or(&member), *parts.last().unwrap_or(&member));
+                            let (key, bound) = match self.kind(member) {
+                                "pair_pattern" => (self.text(first), last),
+                                "rest_pattern" => (WHOLE, last),
+                                _ => (self.text(first), first),
+                            };
+                            // `{ a: b = 1 }` binds `b`.
+                            let bound = self.children(bound).first().copied().unwrap_or(bound);
+                            write(self.text(bound), value, Some(key));
+                        }
+                    } else if let Some(variable) = self.js_variable(target) {
+                        let itself = self.node(target).first_child == NONE;
+                        write(variable, value, if itself { None } else { Some(WHOLE) });
+                        // `const x = module.exports = …`: what is written into
+                        // `x` is written into the exports.
+                        if itself && self.is_in_js_exports(value) {
+                            write(EXPORTS, target, None);
+                        }
+                    }
+                }
+                "call_expression" => {
+                    let parts = self.js_operands(id);
+                    let [callee, .., given] = parts[..] else { continue };
+                    let (callee, given) = (self.text(callee), self.js_operands(given));
+                    let defines = callee.ends_with(b"efineProperty") || callee.ends_with(b"efineProperties");
+                    let is_exports = |one: u32| matches!(self.text(one), b"exports" | b"module.exports");
+                    let of_object = callee.starts_with(b"Object");
+                    let into = match given[..] {
+                        // `__exportStar(require('./a'), exports)` fills the
+                        // exports. The helper of older TypeScript, `__export`,
+                        // does without being given them.
+                        [.., last] if callee == b"__export" || is_exports(last) => Some(EXPORTS),
+                        // `Object.assign(exports, require('./a'))` does too, but
+                        // `factory(exports, require('./a'))` uses the module.
+                        [first, ..] if is_exports(first) && (of_object || callee == b"_export" || js_copies(callee)) => Some(EXPORTS),
+                        // Not `Object.setPrototypeOf(x, y)`: `x` has a parent then.
+                        [first, ..] if of_object && (defines || callee.ends_with(b"ssign")) => self.js_variable(first),
+                        _ => None,
+                    };
+                    let Some(into) = into else { continue };
+                    // The key of a property is only used.
+                    let used = if defines { given.len().saturating_sub(1) } else { 0 };
+                    for one in given.into_iter().skip(used) {
+                        write(into, one, None);
+                        // `_export(exports, { a: () => b.a })`: the functions a
+                        // compiler gives its helper are getters.
+                        if matches!(callee, b"_export" | b"__export") && self.kind(one) == "object" {
+                            for getter in self.js_operands(one).into_iter().filter_map(|member| self.js_operands(member).pop()) {
+                                self.js_returned(getter).into_iter().for_each(|value| write(into, value, None));
+                            }
+                        }
+                    }
+                }
+                // `export default x`, `export const x = …`, and TypeScript's
+                // `export = x`. With a `from` it is an import.
+                "export_statement" if self.child_of_kind(id, "from").is_none() => {
+                    self.js_operands(id).into_iter().for_each(|one| write(EXPORTS, one, None));
+                }
+                _ => {}
+            }
+        }
+        written
+    }
+
+    /// The variable an expression is or starts from: `x` for `x.y.z`, `exports`
+    /// for `module.exports.y`.
+    fn js_variable(&self, mut id: u32) -> Option<&'a [u8]> {
+        while matches!(self.kind(id), "member_expression" | "subscript_expression") {
+            if self.text(id) == b"module.exports" {
+                return Some(EXPORTS);
+            }
+            id = self.node(id).first_child;
+        }
+        (self.node(id).first_child == NONE).then(|| self.text(id))
+    }
+
+    /// Whether a value is the exports or a part of them: `exports.a`, and
+    /// `module.exports = {}`, which is what it assigns.
+    fn is_in_js_exports(&self, value: u32) -> bool {
+        match self.kind(value) {
+            "assignment_expression" => self.js_operands(value).into_iter().any(|side| self.is_in_js_exports(side)),
+            _ => self.js_variable(value) == Some(EXPORTS),
+        }
+    }
+
+    /// The children of a node that are not punctuation or a keyword.
+    fn js_operands(&self, id: u32) -> Vec<u32> {
+        self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect()
+    }
+
+    /// The member that `['name']` names. A computed one can be any.
+    fn js_quoted(&self, subscript: u32) -> &'a [u8] {
+        let string = self.child_of_kind(subscript, "string").map_or(WHOLE, |string| self.text(string));
+        string.get(1..string.len().saturating_sub(1)).unwrap_or(WHOLE)
+    }
+
+    fn is_js_function(&self, id: u32) -> bool {
+        matches!(self.kind(id), "function_expression" | "arrow_function")
+    }
+
+    /// What a function returns at the end of its body.
+    fn js_returned(&self, function: u32) -> Vec<u32> {
+        let Some(body) = self.js_operands(function).pop() else { return Vec::new() };
+        if self.kind(body) != "statement_block" {
+            return vec![body];
+        }
+        let returns = self.children(body).into_iter().filter(|&child| self.kind(child) == "return_statement");
+        returns.filter_map(|id| self.js_operands(id).first().copied()).collect()
+    }
+
     /// `for (var i = 0; i < a.length; i++) {`: the one-pass lexer reads the
     /// header as one statement on the `for` line, a flat merge of the init's
     /// binder, the condition's names and `0` for the update. The `for_header`
