@@ -906,4 +906,216 @@ impl<'a> Walker<'a> {
             sym.events = prefix;
         }
     }
+
+    /// Collect value forms from an Objective-C declaration subtree
+    /// (`objc_method_declaration`, `objc_property_declaration`, `export_macro_declaration`),
+    /// preserving nested calls for block parameters, type macros, and trailing attributes.
+    pub(crate) fn c_objc_decl_parts(&mut self, id: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        self.c_objc_decl_walk(id, &mut out);
+        out
+    }
+
+    fn c_objc_decl_walk(&mut self, id: u32, out: &mut Vec<String>) {
+        let kind = self.kind(id);
+        let line = self.line(id);
+        match kind {
+            "macro_attribute" | "attribute_macro" => {
+                let name = self
+                    .child_of_kind(id, "identifier")
+                    .map(|n| self.text_string(n))
+                    .unwrap_or_default();
+                if let Some(args_node) = self.child_of_kind(id, "macro_attribute_arguments") {
+                    let idx = self.push_call(name, line);
+                    let mut args = Vec::new();
+                    self.c_objc_attr_group_walk(args_node, &mut args);
+                    out.push(format!("[\"c\",{idx},0,[{}]]", args.join(",")));
+                } else if !name.is_empty() {
+                    let mut f = String::from("[\"n\",");
+                    push_string(&mut f, &name);
+                    f.push(']');
+                    out.push(f);
+                }
+                return;
+            }
+            "block_pointer_type" => {
+                let mut is_void_ret = false;
+                if let Some(bt) = self.child_of_kind(id, "block_type_name") {
+                    is_void_ret = self.text_string(bt).trim() == "void";
+                    self.c_objc_decl_walk(bt, out);
+                }
+                if let Some(bp) = self.child_of_kind(id, "block_pointer_parameters") {
+                    let bname = self
+                        .child_of_kind(bp, "block_caret_group")
+                        .and_then(|g| self.child_of_kind(g, "identifier"))
+                        .map(|n| self.text_string(n))
+                        .unwrap_or_default();
+                    let recv = if bname.is_empty() {
+                        "0".to_string()
+                    } else {
+                        let mut f = String::from("[\"n\",");
+                        push_string(&mut f, &bname);
+                        f.push(']');
+                        f
+                    };
+                    let mut params = Vec::new();
+                    if let Some(pl) = self.child_of_kind(bp, "parameter_list") {
+                        self.c_objc_decl_walk(pl, &mut params);
+                    }
+                    let cname = if bname.is_empty() { ".call".to_string() } else { bname };
+                    if is_void_ret {
+                        let idx = self.push_call(cname, line);
+                        out.push(format!("[\"c\",{idx},{recv},[{}]]", params.join(",")));
+                    } else {
+                        let idx1 = self.push_call(".call".to_string(), line);
+                        let idx2 = self.push_call(cname, line);
+                        let inner = format!("[\"c\",{idx1},0,[{recv}]]");
+                        out.push(format!("[\"c\",{idx2},{inner},[{}]]", params.join(",")));
+                    }
+                }
+                return;
+            }
+            "direct_declarator" => {
+                if self.child_of_kind(id, "block_direct_declarator").is_some()
+                    && self.child_of_kind(id, "parameter_list").is_some()
+                {
+                    self.c_objc_block_declarator_parts(id, true, out);
+                    return;
+                }
+            }
+            "typeof_specifier" => {
+                let mut args = Vec::new();
+                if let Some(ta) = self.child_of_kind(id, "typeof_arguments") {
+                    self.c_objc_decl_walk(ta, &mut args);
+                }
+                let idx = self.push_call("typeof".to_string(), line);
+                out.push(format!("[\"c\",{idx},0,[{}]]", args.join(",")));
+                return;
+            }
+            "void" | "..." | "string" | "string_literal" | "number" | "char_literal" | "@number" => {
+                out.push("0".to_string());
+                return;
+            }
+            _ => {}
+        }
+        let kids = self.children(id);
+        if kids.is_empty() {
+            let text = self.text_string(id);
+            if text == "void" {
+                out.push("0".to_string());
+            } else if !text.is_empty()
+                && text.as_bytes()[0].is_ascii_alphabetic()
+                || text.starts_with('_')
+            {
+                let mut f = String::from("[\"n\",");
+                push_string(&mut f, &text);
+                f.push(']');
+                out.push(f);
+            }
+            return;
+        }
+        let mut i = 0;
+        while i < kids.len() {
+            let child = kids[i];
+            if self.kind(child) == "plain_type_name"
+                && i + 1 < kids.len()
+                && self.kind(kids[i + 1]) == "type_macro_arguments"
+            {
+                let mname = self.text_string(child);
+                let idx = self.push_call(mname, line);
+                let mut args = Vec::new();
+                self.c_objc_decl_walk(kids[i + 1], &mut args);
+                out.push(format!("[\"c\",{idx},0,[{}]]", args.join(",")));
+                i += 2;
+                continue;
+            }
+            self.c_objc_decl_walk(child, out);
+            i += 1;
+        }
+    }
+
+    fn c_objc_attr_group_walk(&mut self, id: u32, out: &mut Vec<String>) {
+        let kids = self.children(id);
+        let line = self.line(id);
+        let mut i = 0;
+        while i < kids.len() {
+            let child = kids[i];
+            let ck = self.kind(child);
+            if ck == "macro_attribute_group" {
+                let mut inner = Vec::new();
+                self.c_objc_attr_group_walk(child, &mut inner);
+                if inner.is_empty() {
+                    out.push("0".to_string());
+                } else {
+                    out.extend(inner);
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(ck, "string_literal" | "number" | "char_literal") {
+                out.push("0".to_string());
+                i += 1;
+                continue;
+            }
+            let text = self.text_string(child);
+            if !text.is_empty() && (text.as_bytes()[0].is_ascii_alphabetic() || text.starts_with('_')) {
+                if i + 1 < kids.len() && self.kind(kids[i + 1]) == "macro_attribute_group" {
+                    let idx = self.push_call(text, line);
+                    let mut inner = Vec::new();
+                    self.c_objc_attr_group_walk(kids[i + 1], &mut inner);
+                    out.push(format!("[\"c\",{idx},0,[{}]]", inner.join(",")));
+                    i += 2;
+                    continue;
+                }
+                let mut f = String::from("[\"n\",");
+                push_string(&mut f, &text);
+                f.push(']');
+                out.push(f);
+            }
+            i += 1;
+        }
+    }
+
+    pub(crate) fn c_objc_block_declarator_parts(&mut self, id: u32, is_void_ret: bool, out: &mut Vec<String>) {
+        let line = self.line(id);
+        let (Some(bd), Some(pl)) = (
+            self.child_of_kind(id, "block_direct_declarator"),
+            self.child_of_kind(id, "parameter_list"),
+        ) else {
+            return;
+        };
+        let bname = self
+            .children(bd)
+            .into_iter()
+            .filter(|&c| self.kind(c) == "identifier")
+            .last()
+            .map(|n| self.text_string(n))
+            .unwrap_or_default();
+        let recv = if bname.is_empty() {
+            "0".to_string()
+        } else {
+            let mut f = String::from("[\"n\",");
+            push_string(&mut f, &bname);
+            f.push(']');
+            f
+        };
+        let mut params = Vec::new();
+        self.c_objc_decl_walk(pl, &mut params);
+        let cname = if bname.is_empty() { ".call".to_string() } else { bname };
+        if is_void_ret {
+            let idx = self.push_call(cname, line);
+            out.push(format!("[\"c\",{idx},{recv},[{}]]", params.join(",")));
+        } else {
+            let idx1 = self.push_call(".call".to_string(), line);
+            let idx2 = self.push_call(cname, line);
+            let inner = format!("[\"c\",{idx1},0,[{recv}]]");
+            out.push(format!("[\"c\",{idx2},{inner},[{}]]", params.join(",")));
+        }
+        for child in self.children(id) {
+            if child != bd && child != pl {
+                self.c_objc_decl_walk(child, out);
+            }
+        }
+    }
+
 }
