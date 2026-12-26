@@ -2295,6 +2295,9 @@ impl<'a> Parser<'a> {
     }
 
     fn is_block(&mut self) -> bool {
+        if self.lang.tag == "AWK" {
+            return true;
+        }
         if self.classify_brace_context() != BraceContext::Block {
             return false;
         }
