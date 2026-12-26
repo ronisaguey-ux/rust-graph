@@ -6,34 +6,44 @@
 //! bounds them by the peak of live small data.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 const SMALLEST_SHIFT: usize = 4;
 const CLASSES: usize = 9;
 const LARGEST: usize = 1 << (SMALLEST_SHIFT + CLASSES - 1);
 const CHUNK: usize = 256 * 1024;
+/// One front-end cache per worker thread, backed by a shared overflow stack
+/// per class. A parse in parallel allocates on worker threads and frees on the
+/// main thread; without a shared stack the freed blocks would sit in the main
+/// thread's private list forever while every batch carved fresh chunks.
+const SHARDS: usize = 32;
+/// Blocks kept in a thread's local free list per class before half overflow to
+/// the shared stack.
+const LOCAL_LIMIT: u32 = 2048;
+const FLUSH_COUNT: u32 = 1024;
 
 struct State {
     free: [*mut u8; CLASSES],
+    counts: [u32; CLASSES],
     bump: *mut u8,
     left: usize,
 }
 
-pub struct Pool {
+struct Shard {
     locked: AtomicBool,
     state: UnsafeCell<State>,
 }
 
-// The lock below serialises every access to `state`.
-unsafe impl Sync for Pool {}
+// Each shard's lock serialises access to its own `state`.
+unsafe impl Sync for Shard {}
 
-impl Pool {
-    pub const fn new() -> Self {
-        Pool {
+impl Shard {
+    const fn new() -> Self {
+        Shard {
             locked: AtomicBool::new(false),
-            state: UnsafeCell::new(State { free: [null_mut(); CLASSES], bump: null_mut(), left: 0 }),
+            state: UnsafeCell::new(State { free: [null_mut(); CLASSES], counts: [0; CLASSES], bump: null_mut(), left: 0 }),
         }
     }
 
@@ -45,6 +55,108 @@ impl Pool {
         let result = work(unsafe { &mut *self.state.get() });
         self.locked.store(false, Ordering::Release);
         result
+    }
+}
+
+pub struct Pool {
+    shards: [Shard; SHARDS],
+}
+
+static SHARED: [AtomicPtr<u8>; CLASSES] = [const { AtomicPtr::new(null_mut()) }; CLASSES];
+static SHARED_LOCK: [AtomicBool; CLASSES] = [const { AtomicBool::new(false) }; CLASSES];
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+/// The shared stacks move whole chains at a time, so one small lock per class
+/// is touched once per hundred allocations; a lock-free stack would need
+/// hazard pointers to rule out ABA on these recycled addresses.
+fn lock_shared(class: usize) {
+    while SHARED_LOCK[class].compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        std::hint::spin_loop();
+    }
+}
+
+fn unlock_shared(class: usize) {
+    SHARED_LOCK[class].store(false, Ordering::Release);
+}
+
+thread_local! {
+    static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Hand `count` blocks from the front of the local list to the shared stack.
+unsafe fn overflow(state: &mut State, class: usize, mut count: u32) {
+    if state.counts[class] < count {
+        count = state.counts[class];
+    }
+    if count == 0 {
+        return;
+    }
+    let head = state.free[class];
+    let mut tail = head;
+    for _ in 1..count {
+        tail = *(tail as *mut *mut u8);
+    }
+    state.free[class] = *(tail as *mut *mut u8);
+    state.counts[class] -= count;
+    lock_shared(class);
+    let old = SHARED[class].load(Ordering::Relaxed);
+    *(tail as *mut *mut u8) = old;
+    SHARED[class].store(head, Ordering::Release);
+    unlock_shared(class);
+}
+
+/// Move up to `want` blocks from the shared stack into the local list, and
+/// return the first one (or null when the shared stack is empty).
+unsafe fn steal(state: &mut State, class: usize, want: u32) -> *mut u8 {
+    lock_shared(class);
+    let mut head = SHARED[class].load(Ordering::Relaxed);
+    if head.is_null() {
+        unlock_shared(class);
+        return null_mut();
+    }
+    let mut tail = head;
+    let mut count = 1u32;
+    let mut next = *(tail as *mut *mut u8);
+    while !next.is_null() && count < want {
+        tail = next;
+        next = *(tail as *mut *mut u8);
+        count += 1;
+    }
+    SHARED[class].store(next, Ordering::Release);
+    unlock_shared(class);
+    let local = state.free[class];
+    *(tail as *mut *mut u8) = local;
+    state.free[class] = head;
+    state.counts[class] += count;
+    let block = state.free[class];
+    state.free[class] = *(block as *mut *mut u8);
+    state.counts[class] -= 1;
+    block
+}
+
+impl Pool {
+    pub const fn new() -> Self {
+        Pool { shards: [const { Shard::new() }; SHARDS] }
+    }
+
+    #[inline]
+    fn shard(&self) -> &Shard {
+        let index = SHARD
+            .try_with(|cell| {
+                let mut id = cell.get();
+                if id == usize::MAX {
+                    id = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
+                    cell.set(id);
+                }
+                id
+            })
+            .unwrap_or(0);
+        &self.shards[index]
+    }
+
+    #[inline]
+    fn with<T>(&self, work: impl FnOnce(&mut State) -> T) -> T {
+        self.shard().with(work)
     }
 }
 
@@ -66,7 +178,12 @@ unsafe impl GlobalAlloc for Pool {
             let head = state.free[class];
             if !head.is_null() {
                 state.free[class] = *(head as *mut *mut u8);
+                state.counts[class] -= 1;
                 return head;
+            }
+            let stolen = steal(state, class, FLUSH_COUNT);
+            if !stolen.is_null() {
+                return stolen;
             }
             // Classes are powers of two and chunks are aligned to the largest,
             // so padding to the class aligns the block for any layout it serves.
@@ -95,6 +212,10 @@ unsafe impl GlobalAlloc for Pool {
         self.with(|state| {
             *(block as *mut *mut u8) = state.free[class];
             state.free[class] = block;
+            state.counts[class] += 1;
+            if state.counts[class] > LOCAL_LIMIT {
+                overflow(state, class, FLUSH_COUNT);
+            }
         });
     }
 

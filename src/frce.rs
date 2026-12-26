@@ -753,6 +753,65 @@ pub fn dump_jsonl(path: &str, per_reason: usize) -> std::io::Result<usize> {
     Ok(written)
 }
 
+/// A parse worker's FRCE state, lifted out so the main thread can fold it in.
+/// Samples carry path ids into the worker's own table, so merging rewrites
+/// them into the main table's ids.
+pub struct FrceThread {
+    stats: [ReasonStats; FallbackReason::COUNT],
+    langs: HashMap<u16, [u64; FallbackReason::COUNT]>,
+    paths: Vec<String>,
+}
+
+pub fn drain_thread() -> FrceThread {
+    let stats = STATS.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let taken = *borrow;
+        *borrow = std::array::from_fn(|_| ReasonStats::default());
+        taken
+    });
+    let langs = LANGS.with(|langs| std::mem::take(&mut *langs.borrow_mut()));
+    let paths = PATHS.with(|paths| std::mem::take(&mut *paths.borrow_mut()));
+    PATH_IDS.with(|ids| ids.borrow_mut().clear());
+    FrceThread { stats, langs, paths }
+}
+
+pub fn merge_thread(thread: FrceThread) {
+    let remap: Vec<u16> = thread.paths.iter().map(|path| path_id(path)).collect();
+    STATS.with(|stats| {
+        let mut stats = stats.borrow_mut();
+        for (index, from) in thread.stats.iter().enumerate() {
+            if from.files == 0 {
+                continue;
+            }
+            let into = &mut stats[index];
+            into.files += from.files;
+            into.loc += from.loc;
+            for (slot, count) in into.channels.iter_mut().zip(from.channels.iter()) {
+                *slot += *count;
+            }
+            for sample in from.samples.iter().take(from.kept as usize) {
+                if (into.kept as usize) < into.samples.len() {
+                    let mut sample = *sample;
+                    if sample.path != u16::MAX {
+                        sample.path = remap.get(sample.path as usize).copied().unwrap_or(u16::MAX);
+                    }
+                    into.samples[into.kept as usize] = sample;
+                    into.kept += 1;
+                }
+            }
+        }
+    });
+    LANGS.with(|langs| {
+        let mut langs = langs.borrow_mut();
+        for (lang, counts) in thread.langs {
+            let slot = langs.entry(lang).or_insert([0; FallbackReason::COUNT]);
+            for (into, from) in slot.iter_mut().zip(counts.iter()) {
+                *into += *from;
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
