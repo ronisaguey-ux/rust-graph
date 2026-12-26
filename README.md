@@ -114,7 +114,7 @@ A call name with more than one plausible target goes to `unresolved` with the ca
 | C | `.c` `.h` | 1,849 | 0 | 0 |
 | C++ | `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` `.ipp` | 514 | 1 | 1 |
 | C# | `.cs` | 22,100 | 30 | 20 |
-| Clojure | `.clj` `.cljc` `.cljs` | 348 | 11 | 21 |
+| Clojure | `.clj` `.cljc` `.cljs` | 348 | 0 | 0 |
 | COBOL | `.cbl` `.cob` `.cpy` | 3,576 | 11 | 4 |
 | Crystal | `.cr` | 899 | 1 | 1 |
 | D | `.d` | 441 | 2 | 2 |

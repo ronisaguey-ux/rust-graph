@@ -8,7 +8,7 @@ lang	files	deep	lexer	fallbacks	rows
 c	1849	1849	0	0	0
 cpp	514	513	1	1	1
 csharp	22100	22070	30	30	20
-clojure	348	337	11	11	21
+clojure	348	348	0	0	0
 cobol	3576	3564	12	11	4
 crystal	899	898	1	1	1
 d	441	439	2	2	2
