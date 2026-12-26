@@ -3715,6 +3715,28 @@ fn uncovered(
             }
             continue;
         }
+        // A tail `match`: the lexer writes one event for all of it, the CST the
+        // scrutinee's row and then each arm's inside the block it opens.
+        if lexer.tag == "RS" && want.0 == b'x' && want.1.value.starts_with("m:[n:match,") {
+            if let Some(range) = block_after(&paired.events, want.1.line) {
+                let rows = raw_events(&paired.events[range.clone()]);
+                let mut parts: Vec<String> = Vec::with_capacity(rows.len());
+                for row in rows.iter().filter(|row| matches!(row.tag, b'a' | b'r' | b'x')) {
+                    let mut none = Accepted::default();
+                    parts.push(shape_event(row.tag, row.line, row.payload, &paired.calls, &mut none, lines, macro_lines).value);
+                }
+                let whole = Shape { line: want.1.line, targets: String::new(), value: format!("m:[{}]", parts.join(",")) };
+                let wanted = Shape {
+                    line: want.1.line,
+                    targets: String::new(),
+                    value: want.1.value.replacen("n:match,", "", 1),
+                };
+                if covers_value(&whole, &wanted, lines, &lexer.tag).is_ok() {
+                    accepted.positional_events += 1;
+                    continue;
+                }
+            }
+        }
         // The candidate a reader would compare against: a nearby event with the
         // same marker and targets when there is one, so the reason names the
         // closest thing the CST wrote rather than an event on another statement.
@@ -5575,6 +5597,33 @@ fn raw_events(events: &str) -> Vec<RawEvent<'_>> {
         at = end.max(at + 1);
     }
     out
+}
+
+/// The bytes of the first `x` event on `line` that opens a block, through the
+/// join (`["j"]`) that closes the block.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn block_after(events: &str, line: u32) -> Option<std::ops::Range<usize>> {
+    let bytes = events.as_bytes();
+    let head = format!("[\"x\",{line},");
+    let mut at = 0;
+    // Where the statement starts, and how many blocks are open inside it.
+    let mut open: Option<(usize, usize)> = None;
+    while at < bytes.len() {
+        if bytes[at] != b'[' {
+            at += 1;
+            continue;
+        }
+        let end = element_end(bytes, at).max(at + 1);
+        match (&events[at..end], open) {
+            ("[\"b\"]", Some((start, depth))) => open = Some((start, depth + 1)),
+            ("[\"j\"]", Some((start, 1))) => return Some(start..end),
+            ("[\"j\"]", Some((start, depth))) if depth > 1 => open = Some((start, depth - 1)),
+            (event, None | Some((_, 0))) => open = event.starts_with(&head).then_some((at, 0)),
+            _ => {}
+        }
+        at = end;
+    }
+    None
 }
 
 /// The index just past the `]` that closes the `[` at `start`.
