@@ -729,6 +729,19 @@ struct Walker<'a> {
     /// a scan of every symbol answered, without the O(symbols) scan per add.
     keys: std::collections::HashSet<String>,
     keys_upto: usize,
+    /// Class names already in `facts.symbols[..class_names_upto]`: a lookup
+    /// for `X.y`'s owner would otherwise scan every symbol per member access.
+    class_names: std::collections::HashSet<String>,
+    class_names_upto: usize,
+    /// The latest class bound to each variable name, folded from
+    /// `facts.vars[..var_index_upto]`. Python attributes read the most recent
+    /// binding of `obj` on every access, which is a reverse scan of all vars.
+    var_index: std::collections::HashMap<String, String>,
+    var_index_upto: usize,
+    /// The `(path, line)` rows each symbol's `calls` already holds, synced
+    /// lazily by length: `push_call_once` deduped with a scan of the whole
+    /// list on every call.
+    calls_seen: std::collections::HashMap<usize, (usize, std::collections::HashSet<(String, u32)>)>,
     /// How deep the reader is inside its recursive value readers (`form`,
     /// `path_of`, `decl_value`): a call recurses through its callee and
     /// receiver, a path through its subscripts, and a nested expression
@@ -1022,6 +1035,11 @@ impl<'a> Walker<'a> {
             go_literal_frames: std::collections::HashMap::new(),
             keys: std::collections::HashSet::new(),
             keys_upto: 0,
+            class_names: std::collections::HashSet::new(),
+            class_names_upto: 0,
+            var_index: std::collections::HashMap::new(),
+            var_index_upto: 0,
+            calls_seen: std::collections::HashMap::new(),
             reader_depth: std::cell::Cell::new(0),
         }
     }
@@ -1755,9 +1773,49 @@ impl<'a> Walker<'a> {
     /// is still one reference.
     pub(crate) fn push_call_once(&mut self, path: String, line: u32) {
         let symbol = self.frame().symbol;
-        if !self.facts.symbols[symbol].calls.iter().any(|call| call.path == path && call.line == line) {
+        let fresh = {
+            let entry = self.calls_seen.entry(symbol).or_insert_with(|| (0, std::collections::HashSet::new()));
+            let calls = &self.facts.symbols[symbol].calls;
+            if entry.0 > calls.len() {
+                entry.0 = 0;
+                entry.1.clear();
+            }
+            for call in &calls[entry.0..] {
+                entry.1.insert((call.path.clone(), call.line));
+            }
+            entry.0 = calls.len();
+            entry.1.insert((path.clone(), line))
+        };
+        if fresh {
             self.push_call(path, line);
         }
+    }
+
+    /// Whether `name` names a class declared in this file, from the cached set.
+    pub(crate) fn has_class(&mut self, name: &str) -> bool {
+        while self.class_names_upto < self.facts.symbols.len() {
+            let symbol = &self.facts.symbols[self.class_names_upto];
+            if symbol.kind == KIND_CLASS {
+                self.class_names.insert(symbol.name.clone());
+            }
+            self.class_names_upto += 1;
+        }
+        self.class_names.contains(name)
+    }
+
+    /// The class the most recent `vars` binding of `name` carries, from the
+    /// cached map.
+    pub(crate) fn var_class(&mut self, name: &str) -> Option<String> {
+        if self.var_index_upto > self.facts.vars.len() {
+            self.var_index.clear();
+            self.var_index_upto = 0;
+        }
+        while self.var_index_upto < self.facts.vars.len() {
+            let (var, class) = &self.facts.vars[self.var_index_upto];
+            self.var_index.insert(var.clone(), class.clone());
+            self.var_index_upto += 1;
+        }
+        self.var_index.get(name).cloned()
     }
 
     /// `base`, or `base@line` when `base` is taken, or `base@line#n` when
@@ -6890,7 +6948,7 @@ impl<'a> Walker<'a> {
     /// the type in both spellings (`Place place`, `place: Place`) and the outer
     /// name of a generic (`List<Item>` is `List`). A receiver or `self` binds
     /// no variable here.
-    pub(crate) fn param_types(&self, list: u32) -> Vec<(String, String)> {
+    pub(crate) fn param_types(&mut self, list: u32) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let list_kind = self.kind(list);
         if list_kind == "class_heritage" {
@@ -6928,9 +6986,8 @@ impl<'a> Walker<'a> {
 
     /// Whether the file can name the type: it declares a class of that name
     /// or imports one under it.
-    pub(crate) fn type_is_known(&self, ty: &str) -> bool {
-        self.facts.symbols.iter().any(|symbol| symbol.kind == KIND_CLASS && symbol.name == ty)
-            || self.facts.imports.iter().any(|import| import.name == ty || import.alias == ty)
+    pub(crate) fn type_is_known(&mut self, ty: &str) -> bool {
+        self.has_class(ty) || self.facts.imports.iter().any(|import| import.name == ty || import.alias == ty)
     }
 
     /// The value of one enum member as a flow form: a literal is `0`, and a

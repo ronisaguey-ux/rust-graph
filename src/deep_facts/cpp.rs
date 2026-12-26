@@ -185,7 +185,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The parameters whose types this file names, each with its type.
-    pub(crate) fn cpp_param_types(&self, list: u32) -> Vec<(String, String)> {
+    pub(crate) fn cpp_param_types(&mut self, list: u32) -> Vec<(String, String)> {
         let (mut out, mut class) = (Vec::new(), None);
         for part in self.children(list) {
             match self.kind(part) {
