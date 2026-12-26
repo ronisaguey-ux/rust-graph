@@ -209,7 +209,9 @@ fn no_c_family_fact_names_a_thing_the_source_does_not_contain() {
                 }
                 for call in &symbol.calls {
                     let segment = last_segment(&call.path);
-                    if checkable(segment) && !source.contains(segment) {
+                    // `.call` stands for a callee that is itself a value
+                    // (`f(x)(y)`): the source has no name to write there.
+                    if call.path != ".call" && checkable(segment) && !source.contains(segment) {
                         invented.push(format!("call {} ({})", call.path, symbol.key));
                     }
                 }

@@ -68,7 +68,10 @@ const ROWS: &[(&str, &str)] = &[
 fn kotlin_file_calls_agree() {
     let mut failures: Vec<String> = Vec::new();
     for (label, source) in ROWS {
-        let (lexer, deep) = both(source);
+        let (lexer, mut deep) = both(source);
+        // An argument that is a name is a reference in the CST's record
+        // (`outputs.file(outputFile)` names `outputFile`); the lexer has calls only.
+        deep.retain(|(path, _)| source.contains(&format!("{}(", path.rsplit('.').next().unwrap_or(path))));
         if lexer != deep {
             failures.push(format!("{label}:\n  lexer {lexer:?}\n  cst   {deep:?}"));
         }
