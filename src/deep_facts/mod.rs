@@ -1278,6 +1278,11 @@ impl<'a> Walker<'a> {
         if self.facts.tag == "PHP" && self.kind(id) == "variable_name" {
             return false;
         }
+        if self.language.name == "objc"
+            && matches!(self.kind(id), "nil" | "YES" | "NO" | "@number")
+        {
+            return false;
+        }
         let text = self.text(id);
         if text.is_empty() {
             return true;

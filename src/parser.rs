@@ -822,9 +822,22 @@ impl<'a> Parser<'a> {
         if !self.brackets.is_empty() || self.stmt.is_empty() {
             return;
         }
-        if self.lang.tag == "OBJC" && self.is_op(&self.stmt[0], b"@") {
+        if self.lang.tag == "OBJC"
+            && (self.is_op(&self.stmt[0], b"@")
+                || (self.stmt.len() >= 2 && self.is_op(&self.stmt[1], b"@")))
+        {
             self.stmt.clear();
             return;
+        }
+        // `NS_ASSUME_NONNULL_BEGIN`, `SENTRY_NO_INIT`: a bare all-caps macro
+        // on its own line in Objective-C expands to declarations or pragmas
+        // and ends at the newline instead of fusing with the next declaration.
+        if self.lang.tag == "OBJC" && self.stmt.len() == 1 {
+            let raw = self.raw(&self.stmt[0]);
+            if raw.len() > 1 && raw.iter().all(|&byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_') {
+                self.stmt.clear();
+                return;
+            }
         }
         // `bprintf b "%s"` newline `progname arg`: every OCaml item opens with a
         // keyword, so an atom after an atom is one more argument, and a `=` or
