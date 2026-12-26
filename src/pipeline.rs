@@ -2285,7 +2285,7 @@ mod deep_run {
         // Wall time per file, in microseconds. Recorded even when the row is
         // cached: a coverage fix that cost throughput is only visible when the
         // time beside the facts is too.
-        static MICROS: RefCell<Vec<(String, u64)>> = const { RefCell::new(Vec::new()) };
+        static MICROS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
     }
 
     pub(super) fn enter(path: &str) {
@@ -2298,11 +2298,11 @@ mod deep_run {
 
     /// One file's parse time, in microseconds.
     pub(super) fn note_micros(path: &str, micros: u64) {
-        MICROS.with(|rows| rows.borrow_mut().push((path.to_string(), micros)));
+        MICROS.with(|rows| rows.borrow_mut().insert(path.to_string(), micros));
     }
 
     pub(super) fn micros_for(path: &str) -> Option<u64> {
-        MICROS.with(|rows| rows.borrow().iter().rev().find(|(at, _)| at == path).map(|(_, micros)| *micros))
+        MICROS.with(|rows| rows.borrow().get(path).copied())
     }
 
     pub(super) fn record(path: &str, taken: Taken) {
@@ -2313,7 +2313,7 @@ mod deep_run {
     /// the caller to merge into the main thread.
     pub(super) struct ThreadDrain {
         records: Vec<(String, Taken)>,
-        micros: Vec<(String, u64)>,
+        micros: HashMap<String, u64>,
         compared: Vec<Compared>,
     }
 
@@ -3304,7 +3304,7 @@ return verdict(Some("var"), detail, accepted);
         // the record, just under a name the lexer never invents, so a nested
         // anonymous symbol whose span sits inside the paired one contributes
         // its events to the comparison.
-        let nested: Vec<crate::facts::Symbol> = if symbol.kind == KIND_MODULE {
+        let nested: Vec<&crate::facts::Symbol> = if symbol.kind == KIND_MODULE {
             Vec::new()
         } else {
             let mut candidates: Vec<usize> = odd_spans.clone();
@@ -3336,7 +3336,6 @@ return verdict(Some("var"), detail, accepted);
                             || row.name == paired.name
                             || row.name.starts_with(&format!("{}@", paired.name)))
                 })
-                .cloned()
                 .collect()
         };
         // A file may hold the same definition twice (the corpus copies whole
@@ -3346,18 +3345,21 @@ return verdict(Some("var"), detail, accepted);
         // 363, and the events of 320 were reported as absent because the twin
         // at 363 was the partner. Adding the twins to the pool costs nothing
         // when the names are unique.
-        let mut pool: Vec<crate::facts::Symbol> = nested;
-        if symbol.kind != KIND_MODULE {
+        // The pool borrows: copying the rows, events and all, was a fifth of
+        // the build of an 8 MB module.
+        let mut pool: Vec<&crate::facts::Symbol> = nested;
+        if symbol.kind == KIND_MODULE {
+            pool.extend(&deep.symbols);
+        } else {
             for &at in by_leaf.get(&(paired.kind, leaf_of(paired))).map_or(&[][..], Vec::as_slice) {
                 let row = &deep.symbols[at];
                 if row.key != paired.key {
-                    pool.push(row.clone());
+                    pool.push(row);
                 }
             }
         }
-        let extra: &[crate::facts::Symbol] = if symbol.kind == KIND_MODULE { &deep.symbols } else { &pool };
         phase!(4);
-        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, extra, &mut shapes, &shared_keys);
+        let details = uncovered(lexer, symbol, paired, &mut accepted, &lines, &macro_lines, &pool, &mut shapes, &shared_keys);
         if let Some(first) = details.first() {
             // `RG_LOSSES=1` prints every loss of the symbol, not just the one the
             // fallback names, so a corpus sweep can be grouped by construct
@@ -3389,7 +3391,7 @@ fn uncovered(
     accepted: &mut Accepted,
     lines: &Lines<'_>,
     macro_lines: &[bool],
-    extra: &[crate::facts::Symbol],
+    extra: &[&crate::facts::Symbol],
     shapes: &mut std::collections::HashMap<String, Vec<(u8, u32, usize, usize)>>,
     shared_keys: &std::collections::HashSet<String>,
 ) -> Vec<String> {
