@@ -6,11 +6,16 @@
 //! rust-graph-deep-scan sexp  FILE [--all]    the tree as an S-expression
 //! rust-graph-deep-scan probe FILE [--reps N] [--max-depth D] [--stack-kb K]
 //! rust-graph-deep-scan bench LIST [--reps N]  files named one per line in LIST
+//! rust-graph-deep-scan bench LIST --rounds N  whole-corpus passes, JSON on stdout
 //! rust-graph-deep-scan compare LIST [--reps N]  JSON: the grammar! parser against the hand one
 //! rust-graph-deep-scan conformance DIR [--reps N]  per-file coverage, recovery and parse time
 //! ```
 //! `bench` mirrors the Tree-sitter driver used in Phase 1: every file is read
 //! first, then each is parsed `--reps` times and the best time counts.
+//! `bench --rounds` is the loop the rival harnesses in the README run: one
+//! untimed pass over every file, then N timed passes in corpus order, and every
+//! timed parse counts. It never picks the best run, and no file is parsed twice
+//! in a row on warm caches. LIST may be a `lang<TAB>path` manifest.
 //! `probe` prints one line of measurements. `--stack-kb` parses on a thread with
 //! exactly that stack, to measure stack use per nesting level. `compare` fails
 //! unless both JSON parsers give the same events, tree and outcome for every
@@ -64,16 +69,25 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if command == "bench" || command == "compare" {
         let is_bench = command == "bench";
-        let reps = match options {
-            [flag, value] if flag == "--reps" => value.parse().map_err(|_| "--reps needs a number".to_string())?,
-            [] => 5,
+        let (reps, rounds) = match options {
+            [flag, value] if flag == "--reps" => (value.parse().map_err(|_| "--reps needs a number".to_string())?, false),
+            [flag, value] if flag == "--rounds" && is_bench => (value.parse().map_err(|_| "--rounds needs a number".to_string())?, true),
+            [] => (5, false),
             _ => return Err(usage()),
         };
         let list = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-        let files: Vec<String> = list.lines().filter(|line| !line.is_empty()).map(str::to_string).collect();
+        let files: Vec<String> = list
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split_once('\t').map_or(line, |(_, file)| file).to_string())
+            .collect();
         return std::thread::Builder::new()
             .stack_size(PARSE_STACK)
-            .spawn(move || if is_bench { bench(&files, reps) } else { compare(&files, reps) })
+            .spawn(move || match (is_bench, rounds) {
+                (true, true) => bench_rounds(&files, reps),
+                (true, false) => bench(&files, reps),
+                (false, _) => compare(&files, reps),
+            })
             .map_err(|error| format!("cannot start the parse thread: {error}"))?
             .join()
             .map_err(|_| "the parse thread panicked".to_string())?;
@@ -339,6 +353,64 @@ fn bench(files: &[String], reps: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The rival harnesses' loop, field for field: `mb_s` is all timed bytes over
+/// the sum of all timed parses, and the percentiles are over single parses.
+fn bench_rounds(files: &[String], rounds: usize) -> Result<(), String> {
+    let rounds = rounds.max(1);
+    let mut inputs = Vec::new();
+    for path in files {
+        let language = deep::language_for(path).ok_or_else(|| format!("{path}: no grammar for this file type yet"))?;
+        inputs.push((std::fs::read(path).map_err(|error| format!("{path}: {error}"))?, language));
+    }
+    if inputs.is_empty() {
+        return Err("the list names no files".to_string());
+    }
+    let budget = Budget::default();
+    let mut workspace = Workspace::default();
+    let (mut errors, mut incomplete) = (0usize, 0usize);
+    for (src, language) in &inputs {
+        let outcome = workspace.parse(src, language, &budget).map_err(|_| "a file over 4 GiB".to_string())?;
+        errors += usize::from(workspace.tree.root().flags & HAS_ERROR != 0);
+        incomplete += usize::from(!outcome.complete());
+    }
+    let mut times: Vec<u64> = Vec::with_capacity(inputs.len() * rounds);
+    let mut round_ns: Vec<u64> = Vec::with_capacity(rounds);
+    let wall = Instant::now();
+    for _ in 0..rounds {
+        let before = times.len();
+        for (src, language) in &inputs {
+            let start = Instant::now();
+            let outcome = workspace.parse(src, language, &budget).map_err(|_| "a file over 4 GiB".to_string())?;
+            times.push(start.elapsed().as_nanos() as u64);
+            std::hint::black_box(outcome);
+        }
+        round_ns.push(times[before..].iter().sum());
+    }
+    let wall = wall.elapsed().as_secs_f64();
+    let corpus: usize = inputs.iter().map(|(src, _)| src.len()).sum();
+    let seconds = round_ns.iter().sum::<u64>() as f64 / 1e9;
+    times.sort_unstable();
+    let percentile = |p: f64| times[((times.len() - 1) as f64 * p).round() as usize] as f64 / 1e3;
+    let best = *round_ns.iter().min().expect("at least one round") as f64 / 1e9;
+    println!(
+        "{{\"parser\":\"rust-graph\",\"files\":{},\"iters\":{},\"bytes\":{},\"wall_s\":{:.4},\"mb_s\":{:.2},\"best_round_mb_s\":{:.2},\"files_s\":{:.0},\"median_us\":{:.2},\"p95_us\":{:.2},\"max_us\":{:.2},\"peak_rss_mb\":{:.1},\"error_files\":{},\"incomplete_files\":{}}}",
+        inputs.len(),
+        rounds,
+        corpus * rounds,
+        wall,
+        (corpus * rounds) as f64 / 1e6 / seconds,
+        corpus as f64 / 1e6 / best,
+        times.len() as f64 / seconds,
+        percentile(0.50),
+        percentile(0.95),
+        percentile(1.0),
+        peak_rss_kb() as f64 / 1024.0,
+        errors,
+        incomplete,
+    );
+    Ok(())
+}
+
 fn compare(files: &[String], reps: usize) -> Result<(), String> {
     let mut inputs = Vec::new();
     for path in files {
@@ -399,5 +471,5 @@ fn peak_rss_kb() -> u64 {
 }
 
 fn usage() -> String {
-    "usage: rust-graph-deep-scan --version | tree FILE | sexp FILE [--all] | probe FILE [--reps N] [--max-depth D] [--stack-kb K] | bench LIST [--reps N] | compare LIST [--reps N] | conformance DIR [--reps N]".into()
+    "usage: rust-graph-deep-scan --version | tree FILE | sexp FILE [--all] | probe FILE [--reps N] [--max-depth D] [--stack-kb K] | bench LIST [--reps N | --rounds N] | compare LIST [--reps N] | conformance DIR [--reps N]".into()
 }
