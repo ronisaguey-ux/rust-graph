@@ -32,7 +32,7 @@ separately.
 | Julia | `.jl` | 238 | 1 | 1 |
 | Kotlin | `.kt` `.kts` | 8,780 | 44 | 26 |
 | Lua | `.lua` | 669 | 3 | 0 |
-| MATLAB | `.m` (by content) | 1,641 | 109 | 129 |
+| MATLAB | `.m` (by content) | 1,641 | 2 | 2 |
 | Nim | `.nim` | 379 | 0 | 0 |
 | Objective-C | `.mm` `.m` (by content) | 2,445 | 768 | 762 |
 | OCaml | `.ml` `.mli` | 355 | 6 | 6 |

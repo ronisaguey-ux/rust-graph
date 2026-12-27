@@ -1,6 +1,6 @@
 # corpus45 sweep — 2026-12-25 (43 languages)
 
-A non-LTO release binary built from this branch, full sweep on 2026-12-25; JavaScript row re-swept 2026-12-26 with the final release binary;
+A non-LTO release binary built from this branch, full sweep on 2026-12-25; JavaScript row re-swept 2026-12-26 with the final release binary, MATLAB row 2026-12-27;
 run per corpus directory with `RG_AUDIT=1 RG_LOSSES=1 rust-graph build <dir> --no-cache`.
 
 ```
@@ -26,7 +26,7 @@ javascript	1105	1105	0	0	0
 julia	238	237	1	1	1
 kotlin	8780	8719	61	44	26
 lua	669	666	3	3	0
-matlab	1641	1529	112	109	129
+matlab	1641	1639	2	2	2
 nim	379	379	0	0	0
 objective-c	2445	1677	768	768	762
 ocaml	355	349	6	6	6
