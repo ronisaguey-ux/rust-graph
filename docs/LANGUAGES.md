@@ -34,7 +34,7 @@ separately.
 | Lua | `.lua` | 669 | 3 | 0 |
 | MATLAB | `.m` (by content) | 1,641 | 2 | 2 |
 | Nim | `.nim` | 379 | 0 | 0 |
-| Objective-C | `.mm` `.m` (by content) | 2,445 | 768 | 762 |
+| Objective-C | `.mm` `.m` (by content) | 2,481 | 4 | 4 |
 | OCaml | `.ml` `.mli` | 355 | 0 | 0 |
 | Pascal | `.dpr` `.pas` `.pp` | 3,670 | 31 | 12 |
 | Perl | `.pl` `.pm` | 345 | 63 | 6 |
