@@ -485,10 +485,6 @@ const SH_DEFS: &[Def] = &[
 ];
 const SH_CALLS: &[&str] = &["simple_command"];
 
-const ZIG_DEFS: &[Def] = &[
-    Def { kind: "fn_declaration", name: &["identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const ZIG_CALLS: &[&str] = &["call", "builtin_call"];
 
 const PS1_IMPORTS: &[&str] = &["using_statement"];
 
@@ -563,7 +559,7 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: PS1_DEFS, calls: PS1_CALLS, imports: PS1_IMPORTS, soft: &[], family: Family::Plain }
         }
         Lang::Zig => {
-            Kinds { definitions: ZIG_DEFS, calls: ZIG_CALLS, imports: &[], soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Awk => {
             Kinds { definitions: AWK_DEFS, calls: AWK_CALLS, imports: &[], soft: &[], family: Family::Plain }
@@ -878,6 +874,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_cobol();
     } else if lang == Lang::Solidity {
         walker.run_solidity();
+    } else if lang == Lang::Zig {
+        walker.run_zig();
     } else if lang == Lang::Lua {
         walker.run_lua();
     } else if lang == Lang::Matlab {
@@ -965,10 +963,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::FSharp {
         walker.augment_fsharp();
         walker.augment_fsharp_r47();
-    }
-    if lang == Lang::Zig {
-        walker.augment_zig();
-        walker.augment_zig_r47();
     }
     if matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx) {
         walker.augment_js();
@@ -3307,16 +3301,6 @@ impl<'a> Walker<'a> {
             "expression_statement" if self.language.name == "objc" && self.child_of_kind(id, ",").is_some() => self.objc_comma_statement(id),
             "expression_statement" if self.language.name == "objc" && self.objc_assignment(id) => {}
             "expression_statement" => self.expression_statement(id),
-            "var_declaration" if self.facts.tag == "ZIG" => {
-                let children = self.children(id);
-                if let Some(eq) = children.iter().position(|&c| self.kind(c) == "=") {
-                    if let Some(name) = children[..eq].iter().rev().find_map(|&c| self.leaf_name(c)) {
-                        let rhs = children[eq + 1..].iter().copied().find(|&c| !self.is_layout(c));
-                        let val = rhs.map(|c| self.form(c)).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".to_string());
-                        self.lexer_event(b'a', self.line(id), &[name], &val, false);
-                    }
-                }
-            }
             "begin_block" | "beginfile_block" if self.facts.tag == "AWK" => {
                 let word = if kind == "beginfile_block" { "BEGINFILE" } else { "BEGIN" };
                 self.lexer_event(b'x', self.line(id), &[], &format!("[\"n\",\"{word}\"]"), false);
@@ -4827,16 +4811,6 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            "builtin_call" if self.facts.tag == "ZIG" => {
-                if let Some(bn) = self.child_of_kind(id, "builtin_name") {
-                    let raw = self.text_string(bn);
-                    let name = raw.trim_start_matches('@').to_string();
-                    if !name.is_empty() {
-                        let line = self.line(id);
-                        self.push_call(name, line);
-                    }
-                }
-            }
             "variable_declaration" | "local_declaration" if self.facts.tag == "DART" => {
                 let line = self.line(id);
                 let children = self.children(id);
@@ -5133,7 +5107,7 @@ impl<'a> Walker<'a> {
                 let line = self.line(id);
                 self.push_call("param".to_string(), line);
             }
-            _ if matches!(self.facts.tag.as_str(), "R" | "DART" | "PHP" | "PS1" | "FS" | "ZIG" | "AWK" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "DART" | "PHP" | "PS1" | "FS" | "AWK" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {
