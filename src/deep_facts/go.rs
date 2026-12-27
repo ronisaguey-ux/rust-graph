@@ -5055,33 +5055,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-                                break;
-                            }
-                            push(last, &mut chain);
-                        } else {
-                            break;
-                        }
-                        j += 1;
-                        limit += 1;
-                    }
-                    if chain.len() > 1 {
-                        let tj: Vec<String> = chain
-                            .iter()
-                            .map(|t| {
-                                let mut ts = String::new();
-                                push_string(&mut ts, t);
-                                ts
-                            })
-                            .collect();
-                        push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped}]", tj.join(",")));
-                    }
-                }
-            }
-        }
-    }
-
-
-
     pub(crate) fn augment_php(&mut self) {
         let src = std::str::from_utf8(self.src).unwrap_or("").to_string();
         let raw_lines: Vec<&str> = src.lines().collect();
@@ -7004,7 +6977,7 @@ fn dotted_piece(text: &str) -> bool {
             return out;
         }
         if self.language.name == "cpp" {
-            if let Some(out) = self.cpp_form(id) {
+            if let Some(out) = self.cpp_form(id).or_else(|| self.cpp_value(id)) {
                 return out;
             }
         }
@@ -9702,6 +9675,8 @@ fn dotted_piece(text: &str) -> bool {
             // (`path.Join(os.Getenv(..))`) would come back as `0`.
             let value = if ellipsis {
                 "0".to_string()
+            } else if let Some(form) = Some(child).filter(|_| self.is_c()).and_then(|child| self.c_argument_form(child)) {
+                form
             } else if self.language.name == "objc" && objc::is_statement(kind) {
                 self.objc_statement_form(child)
             } else if kind == "named_argument" && (self.is_kotlin() || self.language.name == "scala" || self.facts.tag == "DART") {
