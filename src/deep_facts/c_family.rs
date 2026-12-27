@@ -72,7 +72,7 @@ impl<'a> Walker<'a> {
             // `weak_alias(a, b)` at file scope: the grammar gives the statement
             // its own node, and nothing read it, so every macro invocation the
             // lexer files as a call was lost (185 of the C corpus's losses).
-            "macro_call_statement" | "macro_block_statement" => {
+            "macro_call_statement" | "macro_block_statement" | "macro_line" => {
                 if let Some(node) = self.child_of_kind(id, "identifier") {
                     let name = self.text_string(node);
                     let line = self.line(id);
@@ -629,6 +629,7 @@ impl<'a> Walker<'a> {
             // the declaration path read it - it never filed the call, so every
             // redis-style prototype on an unknown type lost it (10 files).
             "user_pointer_declaration" => {
+                self.c_macro_named_table(id);
                 if self.child_of_kind(id, "parameter_list").is_some() {
                     // `lua_State *(lua_newstate) (lua_Alloc f, void *ud);`: the
                     // declarator is parenthesised, so there is no identifier
@@ -766,7 +767,8 @@ impl<'a> Walker<'a> {
                 // follows it is filed there, not on its own line.
                 let line = self.line(id);
                 for child in self.children(id) {
-                    if matches!(self.kind(child), "declaration_statement" | "declaration") {
+                    // `} names[] = {`: what follows a body has its own line.
+                    if matches!(self.kind(child), "declaration_statement" | "declaration") && !self.c_has_kind(child, "struct_body") {
                         self.statement_lines.insert(child, line);
                     }
                 }
@@ -812,6 +814,7 @@ impl<'a> Walker<'a> {
             // there is one), so the CST writes the same event instead of
             // dropping the statement as layout.
             "declaration_statement" | "declaration" => {
+                self.c_macro_named_table(id);
                 // `typedef enum { A = 0, B } T;`: the C grammar flattens the
                 // enumerators into the body itself, so the shared `enum_body`
                 // arm (which reads `enum_member` nodes) writes nothing for a C
@@ -998,6 +1001,10 @@ impl<'a> Walker<'a> {
                                 let args: Vec<String> = args.into_iter().filter(|a| !a.is_empty()).collect();
                                 let index = self.push_call(name.clone(), line);
                                 let call = format!("[\"c\",{index},0,[{}]]", args.join(","));
+                                if let Some(typed) = self.c_macro_type(id) {
+                                    self.c_typed_prototype(id, typed, &name, call);
+                                    return true;
+                                }
                                 let mut parts: Vec<String> = names
                                     .iter()
                                     .map(|name| {
@@ -1205,10 +1212,15 @@ impl<'a> Walker<'a> {
                     } else {
                         let (name, node, line) = first;
                         let mut parts = vec![self.form(node)];
-                        for (other, _, _) in &inits[1..] {
+                        for (other, node, _) in &inits[1..] {
                             let mut form = "[\"n\",".to_string();
                             push_string(&mut form, other);
                             form.push(']');
+                            // `a[2] = { x, y }, b[2] = { z, w };`
+                            if self.kind(*node) == "initializer_list" {
+                                let list = self.c_initializer_elements(*node);
+                                form = format!("[\"m\",[{form},[\"m\",[{}]]]]", list.join(","));
+                            }
                             parts.push(form);
                         }
                         let value = format!("[\"t\",[{}]]", parts.join(","));
@@ -1426,7 +1438,17 @@ impl<'a> Walker<'a> {
             format!("[\"m\",[{}]]", parts.join(","))
         };
         let operand_form = self.form(operand);
-        if self.language.name == "objc" && self.kind(operand) == "parenthesized_expression" {
+        // `(void *) (uintptr_t) x`: after a pointer the lexer reads the next
+        // type as the arguments of a call.
+        let inner = self.children(operand).into_iter().find(|&child| matches!(self.kind(child), "cast_type" | "user_cast_head"));
+        if let Some(inner) = inner.filter(|_| self.c_has_kind(ty, "pointer")) {
+            let words = self.c_words_of(inner);
+            let index = self.push_call(".call".to_string(), self.line(inner));
+            return Some(format!("[\"m\",[{ty_form},[\"c\",{index},0,[{}]],{operand_form}]]", self.c_param_form(&words)));
+        }
+        // `(char *)(p + 1)`: after a pointer the lexer reads the group as the
+        // arguments of a call, in Objective-C after every type.
+        if self.kind(operand) == "parenthesized_expression" && (self.language.name == "objc" || self.c_has_kind(ty, "pointer")) {
             let line = self.line(id);
             let idx = self.push_call(".call".to_string(), line);
             return Some(format!("[\"c\",{idx},{ty_form},[{operand_form}]]"));
@@ -2199,7 +2221,14 @@ impl<'a> Walker<'a> {
                     args.push(form);
                 }
             }
-            let value = format!("[\"c\",{index},0,[{}]]", args.join(","));
+            let mut value = format!("[\"c\",{index},0,[{}]]", args.join(","));
+            // `HRESULT (STDCALL *add)(node *next);`: how the function is called
+            // stands before its name, and the parameters follow.
+            if let (true, Some(list)) = (self.c_has_kind(child, "calling_convention"), self.child_of_kind(child, "parameter_list")) {
+                let outer = self.push_call(".call".to_string(), line);
+                let parameters = self.c_parameter_forms(list);
+                value = format!("[\"c\",{outer},[\"c\",{index},0,[[\"m\",[{}]]]],[{}]]", args.join(","), parameters.join(","));
+            }
             self.lexer_event(b'x', line, &[], &value, false);
             macro_members.push(child);
         }
@@ -2274,9 +2303,23 @@ impl<'a> Walker<'a> {
                 macro_typed_lines.push(line);
             }
         }
+        // `ALIGNED(8) node_t first;`, `int *sizes[] COUNTED(n);`
+        for child in self.children(body) {
+            let line = self.line(child);
+            if self.kind(child) != "user_struct_declaration" || macro_members.contains(&child) || pointer_lines.contains(&line) {
+                continue;
+            }
+            let Some(value) = self.c_macro_member(child, line) else { continue };
+            self.lexer_event(b'x', line, &[], &value, false);
+            pointer_lines.push(line);
+        }
+        let apart = self.c_members_apart(body, &pointer_lines);
         let mut by_line: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
+            if apart.contains(&node) {
+                continue;
+            }
             // `BIT(persist);` in a struct body: a member the lexer reads as a
             // call, because a macro member is a call to anyone reading tokens.
             // 48 files of the C++ corpus are curl's bit fields alone.
@@ -2388,6 +2431,150 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The value of a member that a macro with arguments is a part of.
+    fn c_macro_member(&mut self, id: u32, line: u32) -> Option<String> {
+        let mut parts = Vec::new();
+        let mut called = false;
+        for child in self.children(id) {
+            let arguments = match self.kind(child) {
+                "user_type_name" | "trailing_macro" => self.child_of_kind(child, "arguments"),
+                _ => None,
+            };
+            if let Some(arguments) = arguments {
+                let name = self.first_identifier(child).unwrap_or_default();
+                let words = self.c_words_of(arguments);
+                let index = self.push_call(name, line);
+                parts.push(format!("[\"c\",{index},0,[{}]]", self.c_param_form(&words)));
+                called = true;
+            } else {
+                parts.extend(self.c_words_of(child).iter().map(|word| self.c_param_form(std::slice::from_ref(word))));
+            }
+        }
+        called.then(|| format!("[\"m\",[{}]]", parts.join(",")))
+    }
+
+    /// Writes `int size; int used;` as the two statements the lexer reads, and
+    /// returns the nodes of all members that share their line this way.
+    fn c_members_apart(&mut self, body: u32, taken: &[u32]) -> std::collections::HashSet<u32> {
+        let mut members: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut bodies = vec![body];
+        while let Some(id) = bodies.pop() {
+            if self.kind(id) != "struct_body" {
+                bodies.extend(self.children(id));
+                continue;
+            }
+            let mut member = Vec::new();
+            for child in self.children(id) {
+                if matches!(self.kind(child), "{" | "}") {
+                    continue;
+                }
+                member.push(child);
+                if !matches!(self.kind(child), ";" | "user_struct_declaration") {
+                    continue;
+                }
+                let member = std::mem::take(&mut member);
+                let line = self.line(member[0]);
+                let nested = member.iter().any(|&node| self.c_has_kind(node, "struct_body") || self.c_has_kind(node, "enum_body"));
+                if nested {
+                    bodies.extend(&member);
+                } else if self.end_line(child) == line && !taken.contains(&line) {
+                    members.push((line, member));
+                }
+            }
+        }
+        members.sort_by_key(|(line, member)| (*line, member[0]));
+        let mut apart = std::collections::HashSet::new();
+        for (at, (line, member)) in members.iter().enumerate() {
+            let shares = |other: Option<&(u32, Vec<u32>)>| other.is_some_and(|other| other.0 == *line);
+            if !shares(members.get(at + 1)) && !(at > 0 && shares(members.get(at - 1))) {
+                continue;
+            }
+            let words: Vec<String> = member.iter().flat_map(|&node| self.c_words_of(node)).collect();
+            if !words.is_empty() {
+                self.lexer_event(b'x', *line, &[], &self.c_param_form(&words), false);
+            }
+            apart.extend(member);
+        }
+        apart
+    }
+
+    /// The macro that is the type of the declaration: `API(int) f(void);`.
+    fn c_macro_type(&self, id: u32) -> Option<u32> {
+        let start = self.node(id).start;
+        let typed = self.c_descendant(id, "user_type_name")?;
+        (self.node(typed).start == start && self.child_of_kind(typed, "arguments").is_some()).then_some(typed)
+    }
+
+    /// `API(int) f(node *next);`: a call of the macro and a call of `f`, which
+    /// are two statements if they stand on two lines.
+    fn c_typed_prototype(&mut self, id: u32, typed: u32, name: &str, call: String) {
+        let line = self.line(id);
+        let Some(arguments) = self.child_of_kind(typed, "arguments") else { return };
+        // `API(const char *)`: the words of the language in front of a `*` name
+        // nothing, `API(node *)` names `node`.
+        let pointer = self.c_has_kind(arguments, "pointer");
+        let mut words = self.c_words_of(arguments);
+        words.retain(|word| word != "const" && !(pointer && crate::expr::c_declaration_word(word)));
+        let form = if words.is_empty() { "0".to_string() } else { self.c_param_form(&words) };
+        let macro_name = self.first_identifier(typed).unwrap_or_default();
+        let index = self.push_call(macro_name, line);
+        let typed_form = format!("[\"c\",{index},0,[{form}]]");
+        let mut pending = vec![id];
+        let mut named = line;
+        while let Some(node) = pending.pop() {
+            if self.kind(node) == "identifier" && self.text_string(node) == name {
+                named = self.line(node);
+                break;
+            }
+            pending.extend(self.children(node).into_iter().filter(|&child| child != typed && self.kind(child) != "parameter_list"));
+        }
+        if named > line {
+            self.lexer_event(b'x', line, &[], &typed_form, false);
+            self.lexer_event(b'x', named, &[], &call, false);
+        } else {
+            self.lexer_event(b'x', line, &[], &format!("[\"m\",[{typed_form},{call}]]"), false);
+        }
+    }
+
+    /// `const row TABLE(name)[] = { … };`: a macro makes the name of the table,
+    /// so the lexer reads no declarator and writes the elements as one value.
+    fn c_macro_named_table(&mut self, id: u32) {
+        let children = self.children(id);
+        let Some(equal) = children.iter().position(|&child| self.kind(child) == "=") else { return };
+        let (head, tail) = children.split_at(equal);
+        let sized = head.iter().any(|&child| self.kind(child) == "array_suffix" || self.child_of_kind(child, "array_suffix").is_some());
+        let made = head.iter().any(|&child| {
+            self.kind(child) == "parenthesized_declarator"
+                || self.kind(child) == "direct_declarator" && self.child_of_kind(child, "parameter_list").is_some()
+        });
+        let Some(&value) = tail.get(1).filter(|_| sized && made) else { return };
+        let parts = if self.kind(value) == "initializer_list" {
+            self.c_initializer_elements(value)
+        } else {
+            let words = tail[1..].iter().flat_map(|&child| self.c_words_of(child));
+            words.map(|word| self.c_param_form(&[word])).collect()
+        };
+        if !parts.is_empty() {
+            self.lexer_event(b'x', self.line(id), &[], &format!("[\"m\",[{}]]", parts.join(",")), false);
+        }
+    }
+
+    /// Each parameter of a list as the lexer reads it.
+    fn c_parameter_forms(&self, list: u32) -> Vec<String> {
+        let mut forms = Vec::new();
+        let mut group = Vec::new();
+        for child in self.children(list) {
+            if self.kind(child) == "," {
+                forms.push(self.c_param_form(&std::mem::take(&mut group)));
+            } else {
+                group.extend(self.c_words_of(child));
+            }
+        }
+        forms.push(self.c_param_form(&group));
+        forms.retain(|form| !form.is_empty());
+        forms
+    }
+
     /// `namespace app { ... }`: the lexer files a namespace as a class, and its
     /// members take the namespace as their owner.
     pub(crate) fn c_namespace(&mut self, id: u32) {
@@ -2427,12 +2614,40 @@ impl<'a> Walker<'a> {
             .collect()
     }
 
+    /// `"at " QUOTE(name) " of"`: a macro called between the pieces of a string
+    /// is a call beside constants.
+    fn c_string_form(&mut self, id: u32) -> String {
+        let children = self.children(id);
+        let mut parts = Vec::new();
+        for (at, &child) in children.iter().enumerate() {
+            let called = children.get(at + 1).copied().filter(|&next| self.kind(next) == "arguments");
+            match self.kind(child) {
+                "identifier" => {
+                    let name = self.text_string(child);
+                    if let Some(list) = called {
+                        let index = self.push_call(name, self.line(child));
+                        let args = self.arguments(list);
+                        parts.push(format!("[\"c\",{index},0,{args}]"));
+                    } else {
+                        parts.push(self.c_param_form(&[name]));
+                    }
+                }
+                "arguments" => {}
+                _ => parts.push("0".to_string()),
+            }
+        }
+        format!("[\"m\",[{}]]", parts.join(","))
+    }
+
     /// `s = ++star_s`: the one-pass reader writes the name under the
     /// increment, so an update expression forms as its operand. The shared
     /// fallback below took the `++` token itself - a leaf with no name - and
     /// wrote the constant 0, so every assignment whose value was `++x`,
     /// `x++` or `--x` disagreed with the lexer (curl's fnmatch loop).
     pub(crate) fn c_update_form(&mut self, id: u32) -> Option<String> {
+        if self.kind(id) == "string" && self.child_of_kind(id, "arguments").is_some() {
+            return Some(self.c_string_form(id));
+        }
         if self.kind(id) != "update_expression" {
             return None;
         }
