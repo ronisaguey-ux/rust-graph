@@ -572,6 +572,9 @@ impl<'a> Parser<'a> {
                 Kind::Directive => self.directive(&token),
                 Kind::Op => self.on_op(token),
                 _ => {
+                    if self.objc_pragma_alone() {
+                        self.end_statement();
+                    }
                     self.settle_branch(Some(&token));
                     self.stmt.push(token);
                 }
@@ -856,10 +859,13 @@ impl<'a> Parser<'a> {
         if !self.brackets.is_empty() || self.stmt.is_empty() {
             return;
         }
-        if self.lang.tag == "OBJC"
-            && (self.is_op(&self.stmt[0], b"@")
-                || (self.stmt.len() >= 2 && self.is_op(&self.stmt[1], b"@")))
-        {
+        if self.lang.tag == "OBJC" && self.is_op(&self.stmt[0], b"@") {
+            if !self.objc_directive_goes_on() {
+                self.stmt.clear();
+            }
+            return;
+        }
+        if self.lang.tag == "OBJC" && self.stmt.len() >= 2 && self.is_op(&self.stmt[1], b"@") {
             self.stmt.clear();
             return;
         }
@@ -1341,12 +1347,32 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// `_Pragma("…")` is a statement of its own: no `;` follows it, and what
+    /// stands behind it is the next declaration.
+    fn objc_pragma_alone(&self) -> bool {
+        self.lang.tag == "OBJC"
+            && self.stmt.len() == 4
+            && self.raw(&self.stmt[0]) == b"_Pragma"
+            && self.is_op(&self.stmt[1], b"(")
+            && self.is_op(&self.stmt[3], b")")
+    }
+
     /// `operator==`, `operator()`, `operator[]`: the sign belongs to the name of
     /// a C++ operator. Whether `token` was read as a part of it.
     fn cpp_operator_sign(&mut self, token: &Token) -> bool {
-        let Some(last) = self.stmt.last().filter(|last| self.lang.tag == "CPP" && last.kind == Kind::Ident) else {
+        let Some(last) = self.stmt.last().filter(|last| matches!(self.lang.tag, "CPP" | "OBJC") && last.kind == Kind::Ident) else {
             return false;
         };
+        // Outside C++ `operator` is an ordinary name: only signs that touch it
+        // and end in front of the parameters are a part of it.
+        if self.lang.tag == "OBJC" {
+            let Some(name) = self.src[last.start as usize..].strip_prefix(b"operator") else { return false };
+            let signs = if name.starts_with(b"()") { 2 } else { name.iter().take_while(|byte| b"=!<>+-*/%&|^~[]".contains(byte)).count() };
+            let called = name[signs..].iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'(');
+            if !called || token.end as usize > last.start as usize + b"operator".len() + signs {
+                return false;
+            }
+        }
         let Some(sign) = self.raw(last).strip_prefix(b"operator") else { return false };
         let next = self.raw(token);
         let joins = match sign.trim_ascii() {
@@ -1403,6 +1429,32 @@ impl<'a> Parser<'a> {
         {
             self.end_statement();
         }
+        // `SU_EXPORT @interface A`: the macro belongs to the class.
+        if raw[0] == b'@'
+            && self.lang.tag == "OBJC"
+            && !self.stmt.is_empty()
+            && self.stmt.iter().all(|token| token.kind == Kind::Ident)
+        {
+            let next = self.peek_word(0);
+            if matches!(self.raw(&next), b"interface" | b"protocol" | b"implementation" | b"class") {
+                self.stmt.clear();
+            }
+        }
+        // `MACRO_OF_THE_CLASS` on its own line, then `- (void)run`: a method
+        // goes on with nothing either.
+        if (raw[0] == b'-' || raw[0] == b'+')
+            && self.stmt.last().is_some_and(|last| last.line < token.line)
+            && self.objc_method_head(std::slice::from_ref(&token))
+        {
+            self.end_statement();
+        }
+        // `@try {`, `@synchronized (lock) {`: the sign only marks the keyword.
+        if raw[0] == b'@' && self.lang.tag == "OBJC" && self.stmt.is_empty() {
+            let next = self.peek_word(0);
+            if matches!(self.raw(&next), b"try" | b"catch" | b"finally" | b"throw" | b"synchronized" | b"autoreleasepool") {
+                return;
+            }
+        }
         match raw[0] {
             b'(' | b'[' => {
                 self.brackets.push(raw[0]);
@@ -1423,6 +1475,12 @@ impl<'a> Parser<'a> {
             // statement there wrote the init as an event of its own and left
             // the body brace to be read as a composite literal, which folded
             // every statement of the body into one value.
+            // `- (id)value; { … }`: the `;` in front of a method's body ends
+            // nothing.
+            b';' if self.objc_method_head(&self.stmt) && {
+                let next = self.peek_word(0);
+                self.is_op(&next, b"{")
+            } => {}
             b';' if self.brackets.is_empty() && !self.go_header_open() => {
                 self.declaring = false;
                 self.end_statement();
@@ -1868,7 +1926,175 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether an Objective-C statement that opens with `@` runs on to the next
+    /// line: `@property` and the like end with `;`, and the header of a class
+    /// goes on while its protocol list is open.
+    fn objc_directive_goes_on(&self) -> bool {
+        match self.word_at(&self.stmt, 1).as_deref() {
+            Some("property" | "class" | "synthesize" | "dynamic" | "import" | "compatibility_alias") => true,
+            Some("interface" | "implementation" | "protocol") => {
+                let last = self.stmt.last().expect("the directive is there");
+                let angles = self.stmt.iter().fold(0i32, |open, token| match self.raw(token) {
+                    b"<" => open + 1,
+                    b">" => open - 1,
+                    b">>" => open - 2,
+                    _ => open,
+                });
+                angles > 0 || matches!(self.raw(last), b":" | b",") || matches!(self.c_next_byte(last.end as usize), Some(b':' | b'<' | b',' | b'('))
+            }
+            _ => false,
+        }
+    }
+
+    /// The first byte of code behind `at`: blanks, comments and preprocessor
+    /// lines are none.
+    fn c_next_byte(&self, mut at: usize) -> Option<u8> {
+        let mut fresh = false;
+        loop {
+            let rest = self.src.get(at..)?;
+            let line = |from: &[u8]| from.iter().position(|&byte| byte == b'\n').unwrap_or(from.len());
+            match *rest.first()? {
+                byte if byte.is_ascii_whitespace() => {
+                    fresh |= byte == b'\n';
+                    at += 1;
+                }
+                b'/' if rest.starts_with(b"//") => at += line(rest),
+                b'/' if rest.starts_with(b"/*") => at += rest.windows(2).skip(2).position(|pair| pair == b"*/")? + 4,
+                b'#' if fresh => {
+                    let mut end = line(rest);
+                    while end < rest.len() && rest[..end].trim_ascii_end().ends_with(b"\\") {
+                        end += 1 + line(&rest[end + 1..]);
+                    }
+                    at += end;
+                }
+                byte => return Some(byte),
+            }
+        }
+    }
+
+    /// Whether the statement declares something of an Objective-C class and has
+    /// no value: a class header, a property, a method declaration.
+    fn objc_declares(&self, stmt: &[Token]) -> bool {
+        if self.lang.tag != "OBJC" {
+            return false;
+        }
+        if self.objc_method_head(stmt) {
+            return true;
+        }
+        stmt.first().is_some_and(|first| self.is_op(first, b"@"))
+            && matches!(
+                self.word_at(stmt, 1).as_deref(),
+                Some(
+                    "interface" | "implementation" | "protocol" | "end" | "class" | "property" | "optional" | "required"
+                        | "compatibility_alias"
+                )
+            )
+            && !stmt.get(2).is_some_and(|token| self.word_at(stmt, 1).as_deref() == Some("protocol") && self.is_op(token, b"("))
+    }
+
+    /// `- (void)run`, `+ (id)make:(int)x`: the head of an Objective-C method,
+    /// which no function holds.
+    fn objc_method_head(&self, stmt: &[Token]) -> bool {
+        self.lang.tag == "OBJC"
+            && self.brackets.is_empty()
+            && stmt.first().is_some_and(|first| self.is_op(first, b"-") || self.is_op(first, b"+"))
+            && !self.frames.iter().any(|frame| matches!(frame.kind, FrameKind::Function | FrameKind::Control))
+    }
+
+    /// `typedef NS_ENUM(NSInteger, Side) {`: the macro declares the type its
+    /// last argument names.
+    fn objc_enum_macro(&self, stmt: &[Token]) -> Option<String> {
+        if self.lang.tag != "OBJC" {
+            return None;
+        }
+        // `__attribute__((deprecated)) typedef NS_ENUM(…)`
+        let attributed = self.word_at(stmt, 0).as_deref() == Some("__attribute__");
+        let stmt = if attributed { &stmt[self.group_at(stmt, 1)?.1 + 1..] } else { stmt };
+        if self.word_at(stmt, 0).as_deref() != Some("typedef") {
+            return None;
+        }
+        let (inner, close) = self.group_at(stmt, 2)?;
+        if close + 1 != stmt.len() || stmt[1].kind != Kind::Ident {
+            return None;
+        }
+        self.word_at(&stmt[inner..close], (close - inner).checked_sub(1)?)
+    }
+
+    /// Where the `^` of a block literal stands whose head the statement ends
+    /// with: `^`, `^(id each)`, `^NSString *(id each)`.
+    fn objc_block_head(&self, stmt: &[Token]) -> Option<usize> {
+        if self.lang.tag != "OBJC" {
+            return None;
+        }
+        let mut at = stmt.len();
+        // `x = ({ T y = f(); y; })`: the statements stand in a value too.
+        if let Some(last) = stmt.last().filter(|last| self.is_op(last, b"(")) {
+            return self.objc_braces_hold_statements(last.end as usize).then_some(at);
+        }
+        if at > 0 && self.is_op(&stmt[at - 1], b")") {
+            let mut depth = 0i32;
+            loop {
+                at = at.checked_sub(1)?;
+                if self.is_op(&stmt[at], b")") {
+                    depth += 1;
+                } else if self.is_op(&stmt[at], b"(") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut angles = 0i32;
+        while let Some(before) = at.checked_sub(1) {
+            let token = &stmt[before];
+            match self.raw(token) {
+                b"^" => return Some(before),
+                b">" => angles += 1,
+                b">>" => angles += 2,
+                b"<" => angles -= 1,
+                b"*" => {}
+                b"," if angles > 0 => {}
+                _ if token.kind == Kind::Ident => {}
+                _ => return None,
+            }
+            at = before;
+        }
+        None
+    }
+
+    /// Whether a `;` stands in the braces that open behind `at`.
+    fn objc_braces_hold_statements(&self, at: usize) -> bool {
+        let mut depth = 0i32;
+        let mut quote = None;
+        let mut bytes = self.src[at..].iter();
+        while let Some(&byte) = bytes.next() {
+            match (quote, byte) {
+                (Some(_), b'\\') => {
+                    bytes.next();
+                }
+                (Some(open), _) => quote = Some(open).filter(|&open| open != byte),
+                (None, b'"' | b'\'') => quote = Some(byte),
+                (None, b';') => return depth > 0,
+                (None, b'{') => depth += 1,
+                (None, b'}') => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn on_open_brace(&mut self, token: Token) {
+        // `@interface A : NSObject {`: the brace holds the variables of the
+        // class, and the header in front of it states no value.
+        if self.brackets.is_empty() && self.stmt.first().is_some_and(|first| self.is_op(first, b"@")) && self.objc_declares(&self.stmt) {
+            self.stmt.clear();
+        }
         // `r.(interface{ ForceFlush(ctx) error })`: the interface type of a
         // type assertion. Its members are method specifications, not calls,
         // so the body opens as a type body.
@@ -1892,7 +2118,8 @@ impl<'a> Parser<'a> {
                     let index = self.skip_modifiers(&self.stmt);
                     self.word_at(&self.stmt, index).is_some_and(|w| matches!(w.as_str(), "struct" | "enum" | "union"))
                 })
-                || self.c_enum_body()
+                || (self.c_enum_body() && self.objc_block_head(&self.stmt).is_none())
+                || self.objc_enum_macro(&self.stmt).is_some()
                 || self.java_annotation_type_body()
                 || self.go_type_body()
                 || go_type_literal
@@ -2311,6 +2538,11 @@ impl<'a> Parser<'a> {
         }
         if self.classify_brace_context() != BraceContext::Block {
             return false;
+        }
+        // `[list each:^(id one) {`: a block literal holds statements wherever
+        // it is written.
+        if self.objc_block_head(&self.stmt).is_some() {
+            return true;
         }
         // `class json { PRIVATE_UNLESS_TESTED: … }`: a macro that stands for an
         // access label is no key of a value.
@@ -2739,7 +2971,7 @@ impl<'a> Parser<'a> {
         // `int sides() const {`: in C++ a trailing `const` before `{` qualifies
         // a member function, never a JS-style `const { a } = x` destructuring.
         if last_word.is_some_and(|word| {
-            VALUE_FOLLOWS.contains(&word.as_str()) && !(self.lang.tag == "CPP" && word == "const")
+            VALUE_FOLLOWS.contains(&word.as_str()) && !(matches!(self.lang.tag, "CPP" | "OBJC") && word == "const")
                 // `x is { Size: 1 } y`: the brace opens a pattern.
                 || self.lang.tag == "CS" && matches!(word.as_str(), "is" | "not" | "and" | "or")
         }) {
@@ -2764,7 +2996,15 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "JAVA" && self.is_op(&last, b"]") {
             return false;
         }
-        !(self.top_level_assign(&self.stmt).is_some() && !self.is_op(&last, b")"))
+        let assign = self.top_level_assign(&self.stmt);
+        // `T a = (T){ 0, YES };`: a value of the type in the brackets.
+        if self.lang.tag == "OBJC" && self.is_op(&last, b")") {
+            let group = assign.filter(|&at| self.stmt.get(at + 1).is_some_and(|next| self.is_op(next, b"(")));
+            if group.and_then(|at| self.group_at(&self.stmt, at + 1)).is_some_and(|(_, close)| close + 1 == self.stmt.len()) {
+                return false;
+            }
+        }
+        !(assign.is_some() && !self.is_op(&last, b")"))
     }
 
     /// Whether `self.stmt` is a Dart constructor header with a `: field = expr`
@@ -3460,7 +3700,8 @@ impl<'a> Parser<'a> {
             && self.go_header(&stmt)
             && self.go_signature_start(&stmt).is_some()
             && self.function_head(&stmt, true).is_none();
-        if in_expression || arrow || expr_function || header_function {
+        let block_literal = self.objc_block_head(&stmt);
+        if in_expression || arrow || expr_function || header_function || block_literal.is_some() {
             // `else h(function() { … });`: the brace opens a function inside the
             // arm's statement, not the arm's block. The arm ends with that
             // statement, so it is settled here rather than carried into the
@@ -3481,6 +3722,18 @@ impl<'a> Parser<'a> {
                 if self.frames.len() > 1 {
                     self.pop_frame();
                 }
+            }
+            // A block literal is a constant of the statement it is written in,
+            // and its own statements belong to the method around it.
+            if let Some(at) = block_literal {
+                stmt.truncate(at);
+                let brackets = std::mem::take(&mut self.brackets);
+                let symbol = self.top().symbol;
+                let class = self.top().class.clone();
+                let receiver = self.top().receiver.clone();
+                let saved = Some(SavedStmt::Expr(stmt, brackets, self.declaring));
+                self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved, defines: None, type_only: false, initialiser: false, enumerators: false });
+                return;
             }
             let head = self.lambda_head(&stmt);
             let brackets = std::mem::take(&mut self.brackets);
@@ -3511,7 +3764,7 @@ impl<'a> Parser<'a> {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             self.frames.push(Frame { kind: FrameKind::Class, symbol, class, receiver: String::new(), col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
-        } else if self.lang.tag == "JAVA"
+        } else if matches!(self.lang.tag, "JAVA" | "OBJC")
             && self.word_at(&stmt, 0).as_deref() == Some("synchronized")
             && stmt.get(1).is_some_and(|token| self.is_op(token, b"("))
         {
@@ -3521,7 +3774,7 @@ impl<'a> Parser<'a> {
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
             self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
-        } else if label_only {
+        } else if label_only || self.lang.tag == "OBJC" && self.word_at(&stmt, 0).as_deref() == Some("autoreleasepool") {
             let symbol = self.top().symbol;
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
@@ -3554,7 +3807,7 @@ impl<'a> Parser<'a> {
             let class = self.top().class.clone();
             let receiver = self.top().receiver.clone();
             self.frames.push(Frame { kind: FrameKind::Plain, symbol, class, receiver, col: start_col, saved: None, defines: None, type_only: false, initialiser: false, enumerators: false });
-        } else if let Some((name, bases)) = self.class_head(&stmt).or_else(|| {
+        } else if let Some((name, bases)) = self.class_head(&stmt).or_else(|| Some((self.objc_enum_macro(&stmt)?, Vec::new()))).or_else(|| {
             matches!(self.lang.tag, "JS" | "JSX" | "TS" | "TSX")
                 .then(|| {
                     self.top_level_assign(&stmt)
@@ -3712,7 +3965,9 @@ impl<'a> Parser<'a> {
             self.event("[\"b\"]");
             stmt = &stmt[end + 1..];
         }
+        let clauses = self.lang.tag == "OBJC" && stmt.iter().any(|token| self.is_op(token, b";"));
         if (peeled
+            || clauses
             || (matches!(self.lang.tag, "JS" | "TS" | "JSX" | "TSX")
                 && stmt.iter().any(|t| self.is_op(t, b","))
                 && stmt.iter().any(|t| self.is_op(t, b";"))))
@@ -4488,6 +4743,20 @@ impl<'a> Parser<'a> {
         // were calls too (`visibility("protected")`, `alloc_size(1)`). The CST
         // writes no value for a declaration, so nothing the lexer read out of
         // one is a fact the record should keep (18 corpus files).
+        // `@private int x;` declares `x`. A class header, a property or a method
+        // without a body declares something and has no value.
+        while self.lang.tag == "OBJC"
+            && self.is_op(&self.stmt[0], b"@")
+            && matches!(self.word_at(&self.stmt, 1).as_deref(), Some("public" | "private" | "protected" | "package"))
+            && self.stmt.len() > 2
+        {
+            self.stmt.drain(..2);
+        }
+        if self.objc_declares(&self.stmt) {
+            self.brackets.clear();
+            self.stmt.clear();
+            return;
+        }
         // `typedef uint8_t art_key_chunk_t;` names a type: no runtime value is
         // bound, and a reader of the record needs no event for it. The C++
         // grammar's declaration_statement keeps the name and the C grammar keeps
@@ -4541,7 +4810,11 @@ impl<'a> Parser<'a> {
             self.stmt.clear();
             return;
         }
-        if self.cpp_declares() && !self.cpp_initialises() {
+        // `Queue() = default;`
+        let without_body = self.lang.tag == "OBJC"
+            && self.stmt.last().is_some_and(|last| last.kind == Kind::Ident && matches!(self.raw(last), b"default" | b"delete"))
+            && !self.cpp_initialises();
+        if without_body || self.cpp_declares() && !self.cpp_initialises() {
             self.brackets.clear();
             self.stmt.clear();
             return;
@@ -4637,6 +4910,11 @@ impl<'a> Parser<'a> {
         if at == stmt.len() {
             return true;
         }
+        let runs = self.frames.iter().any(|frame| matches!(frame.kind, FrameKind::Function | FrameKind::Control));
+        // `SWIFT_CC(swift) SWIFT_API id describe(T *value);`
+        if !runs && self.lang.tag == "OBJC" {
+            at += self.leading_macro(&stmt[at..]);
+        }
         // `return callee(y);` also opens with two words in a row, and the
         // "two words declare a type" rule below read it as a prototype: the
         // returned call vanished from every C function that returns one (the
@@ -4674,8 +4952,19 @@ impl<'a> Parser<'a> {
         // function. Outside of a function nothing can be called; inside of one
         // the second brackets hold parameters, or `done(*next)(job)` is a call.
         let pointer = stmt[at..].windows(3).position(|part| self.is_op(&part[0], b"(") && self.is_op(&part[1], b"*") && part[2].kind == Kind::Ident);
-        let runs = self.frames.iter().any(|frame| matches!(frame.kind, FrameKind::Function | FrameKind::Control));
         if pointer.is_some_and(|open| !runs || self.c_parameters(stmt, at + open + 4)) {
+            return true;
+        }
+        // `NSArray<Pet *> *pets(NSString *name);`, `node *next(node *n);`: a
+        // file runs nothing, so stars and type arguments between two names
+        // belong to a type there.
+        if !runs && self.lang.tag != "CPP" && self.typed_declarator(&stmt[at..]) {
+            return true;
+        }
+        // `ArrayRef<T> parts(start, count);` declares `parts` in a body too.
+        // There a star alone may multiply.
+        let named = |sign: &[u8]| stmt.get(at + 1).is_some_and(|token| self.is_op(token, sign));
+        if runs && self.lang.tag == "OBJC" && (named(b"<") || named(b"::")) && self.typed_declarator(&stmt[at..]) {
             return true;
         }
         // `size_t art_shrink_to_fit(art_t *art);`: the type is a name the
@@ -4686,6 +4975,43 @@ impl<'a> Parser<'a> {
         // declaration writes no value, and reading the declarator as a call
         // cost the header its file (3 rows on the croaring corpus).
         stmt.get(at + 1).is_some_and(|next| next.kind == Kind::Ident)
+    }
+
+    /// The length of a macro call in front of a function's type and name:
+    /// `SWIFT_CC(swift) id describe(T *value)`.
+    fn leading_macro(&self, toks: &[Token]) -> usize {
+        if toks.first().is_none_or(|token| token.kind != Kind::Ident) || !toks.get(1).is_some_and(|token| self.is_op(token, b"(")) {
+            return 0;
+        }
+        let Some((_, close)) = self.group_at(toks, 1) else { return 0 };
+        let rest = &toks[close + 1..];
+        let open = rest.iter().position(|token| self.is_op(token, b"(")).unwrap_or(0);
+        let names = rest[..open].iter().filter(|token| token.kind == Kind::Ident).count();
+        let plain = rest[..open].iter().all(|token| token.kind == Kind::Ident || self.is_op(token, b"*"));
+        if plain && names > 1 { close + 1 } else { 0 }
+    }
+
+    /// Whether `stmt` opens with a type, a name and a parameter list:
+    /// `T *f(`, `id<P> f(`, `T<X *> *_Nullable f(`.
+    fn typed_declarator(&self, stmt: &[Token]) -> bool {
+        let (mut angles, mut names) = (0i32, 0);
+        for (at, token) in stmt.iter().enumerate() {
+            if token.kind == Kind::Ident {
+                let scoped = at > 0 && self.is_op(&stmt[at - 1], b"::");
+                names += i32::from(angles == 0 && !scoped);
+                continue;
+            }
+            match self.raw(token) {
+                b"*" | b"::" if names > 0 => {}
+                b"," if angles > 0 => {}
+                b"<" if names > 0 => angles += 1,
+                b">" => angles -= 1,
+                b">>" => angles -= 2,
+                b"(" => return angles == 0 && names > 1 && stmt[at - 1].kind == Kind::Ident,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Whether the brackets at `open` end the statement and declare what they
@@ -5836,6 +6162,10 @@ impl<'a> Parser<'a> {
         }
         let line = stmt[0].line;
         let rest = &stmt[start + 1..];
+        // `local source="$1"` assigns a shell variable that is called `source`.
+        if self.lang.tag == "SH" && rest.first().is_some_and(|token| self.is_op(token, b"=")) {
+            return false;
+        }
         // In Elixir, `alias = expr`, `alias: val`, `use(...)`, and clause
         // patterns (`alias when is_atom(alias) ->`) are never import directives.
         if self.lang.tag == "EX"
@@ -7317,8 +7647,9 @@ impl<'a> Parser<'a> {
         }
         // `T Table<K, V>::find(const std::map<K, V>& in)`: the arguments of a
         // template name neither the function nor its owner nor a parameter.
-        let plain = if self.lang.tag == "CPP" { self.cpp_plain_names(toks) } else { Vec::new() };
-        let toks = if self.lang.tag == "CPP" { &plain } else { toks };
+        let templates = matches!(self.lang.tag, "CPP" | "OBJC");
+        let plain = if templates { self.cpp_plain_names(toks) } else { Vec::new() };
+        let toks = if templates { &plain } else { toks };
         // Skip leading modifiers (`private protected override (A, B) F()`):
         // otherwise a modifier before a tuple return type looks like `name(`.
         let mut mod_skip = self.skip_modifiers(toks);
@@ -7328,21 +7659,32 @@ impl<'a> Parser<'a> {
         if matches!(self.lang.tag, "JAVA" | "DART") {
             mod_skip += self.skip_java_annotations(&toks[mod_skip..]);
         }
+        if self.lang.tag == "OBJC" {
+            mod_skip += self.leading_macro(&toks[mod_skip..]);
+        }
         let toks = &toks[mod_skip..];
+        // `guard(x) else {`: a macro in front of a block of its own.
+        if self.lang.tag == "OBJC" && toks.last().is_some_and(|last| self.raw(last) == b"else") {
+            return None;
+        }
         if self.top_level_assign(toks).is_some_and(|equal| !toks[..equal].iter().any(|t| self.is_op(t, b"("))) {
             return None;
         }
         // `- (void)f:(char *)c`.
         if self.lang.tag == "OBJC" && toks.first().is_some_and(|t| self.is_op(t, b"-") || self.is_op(t, b"+")) {
-            let (_, close) = self.group_at(toks, 1)?;
-            let name = self.word_at(toks, close + 1)?;
+            // `- copyWithZone:(NSZone *)zone`: a method may leave its type out.
+            let typed = toks.get(1).is_some_and(|token| self.is_op(token, b"("));
+            let named = if typed { self.group_at(toks, 1)?.1 + 1 } else { 1 };
+            let name = self.word_at(toks, named)?;
             let mut params = Vec::new();
-            let mut at = close + 2;
+            let mut at = named + 1;
             while at < toks.len() {
                 if self.is_op(&toks[at], b":") {
                     if let Some((_, end)) = self.group_at(toks, at + 1) {
-                        params.extend(self.word_at(toks, end + 1));
-                        at = end + 1;
+                        // `(id)__unused sender`.
+                        let unused = self.word_at(toks, end + 1).is_some_and(|word| word == "__unused");
+                        at = end + 1 + usize::from(unused);
+                        params.extend(self.word_at(toks, at));
                     }
                 }
                 at += 1;
@@ -7509,7 +7851,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         // `Node::~Node() {`: the sign is part of the name.
-        let destructor = self.lang.tag == "CPP" && name_at > 0 && self.is_op(&toks[name_at - 1], b"~");
+        let destructor = templates && name_at > 0 && self.is_op(&toks[name_at - 1], b"~");
         let name = if destructor { format!("~{name}") } else { name };
         let owner = if computed {
             String::new()
@@ -7887,8 +8229,9 @@ impl<'a> Parser<'a> {
         // variable assignment.
         if self.lang.tag != "EX" && matches!(word.as_deref(), Some("return")) {
             // A comment may part a Java `return` from its value, and the
-            // statement is on the line of the word.
-            let line = if self.lang.tag == "JAVA" { first.line } else { stmt.get(1).map_or(first.line, |token| token.line) };
+            // statement is on the line of the word. So may a block literal,
+            // whose body has been read when the statement ends.
+            let line = if matches!(self.lang.tag, "JAVA" | "OBJC") { first.line } else { stmt.get(1).map_or(first.line, |token| token.line) };
             self.expression_event_at("r", &stmt[1..], line);
             return;
         }
@@ -9413,7 +9756,7 @@ impl<'a> Parser<'a> {
         // `size_t a = 1, b = f(a);`: every declarator has its own value.
         let mut value = value;
         let declares = |pair: &[Token]| pair[1].kind == Kind::Ident && (pair[0].kind == Kind::Ident || matches!(self.raw(&pair[0]), b"*" | b"&"));
-        if self.lang.tag == "CPP" && !augmented && targets.windows(2).any(declares) {
+        if matches!(self.lang.tag, "CPP" | "OBJC") && !augmented && targets.windows(2).any(declares) {
             let cuts = self.cpp_declarator_cuts(value);
             if let Some(&first) = cuts.first() {
                 for (index, &cut) in cuts.iter().enumerate() {
