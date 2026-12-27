@@ -26,161 +26,6 @@ pub(crate) fn mixed(mut parts: Vec<String>) -> String {
 }
 
 impl<'a> Walker<'a> {
-                        }
-                        if !vals.is_empty() {
-                            let mut ev = format!(r#"["a",{ln32},["#);
-                            push_string(&mut ev, lhs);
-                            ev.push_str(r#"],["m",["#);
-                            ev.push_str(&vals.join(","));
-                            ev.push_str("]],0]");
-                            extra_ev[top_si].push(ev);
-                        }
-                    }
-                }
-            }
-
-            // 3. @property (getter=..., setter=...:) Type name;
-            if tr.starts_with("@property") && tr.contains("setter=") {
-                let mut toks: Vec<String> = Vec::new();
-                if let Some(lp) = tr.find('(') {
-                    if let Some(rp) = tr[lp..].find(')') {
-                        let attrs = &tr[lp + 1..lp + rp];
-                        for part in attrs.split(',') {
-                            let pt = part.trim();
-                            if let Some((k, v)) = pt.split_once('=') {
-                                let k = k.trim();
-                                let v = v.trim().trim_end_matches(':');
-                                if !k.is_empty() && !v.is_empty() {
-                                    let mut kv = format!(r#"["k","#);
-                                    push_string(&mut kv, k);
-                                    kv.push_str(r#",["n","#);
-                                    push_string(&mut kv, v);
-                                    kv.push_str("]]");
-                                    toks.push(kv);
-                                }
-                            }
-                        }
-                        let rest = tr[lp + rp + 1..].trim().trim_end_matches(';');
-                        for w in rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()) {
-                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
-                            toks.push(nw);
-                        }
-                    }
-                }
-                if !toks.is_empty() {
-                    let mut ev = format!(r#"["x",{ln32},["m",[["c",{s0},0,["#);
-                    ev.push_str(&toks.join(","));
-                    ev.push_str("]],");
-                    ev.push_str(&toks.join(","));
-                    ev.push_str("]]]");
-                    extra_ev[top_si].push(ev);
-                }
-            }
-
-            // 4. Function pointer array call: `ident[...](`
-            if !tr.starts_with("//") && tr.contains("](") {
-                let bytes = tr.as_bytes();
-                let mut i = 0usize;
-                while i + 1 < bytes.len() {
-                    if bytes[i] == b']' && bytes[i + 1] == b'(' {
-                        let mut b = i;
-                        let mut depth = 0i32;
-                        while b > 0 {
-                            if bytes[b] == b']' { depth += 1; }
-                            else if bytes[b] == b'[' { depth -= 1; if depth == 0 { break; } }
-                            b -= 1;
-                        }
-                        if depth == 0 && b > 0 {
-                            let mut st = b;
-                            while st > 0 && (bytes[st - 1].is_ascii_alphanumeric() || bytes[st - 1] == b'_') { st -= 1; }
-                            let callee = &tr[st..b];
-                            if !callee.is_empty() && (callee.as_bytes()[0].is_ascii_alphabetic() || callee.as_bytes()[0] == b'_') {
-                                let si = enc_sym(ln32, &self.facts.symbols);
-                                extra_calls.push((si, callee.to_string(), ln32));
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-
-            // 5. ObjC++ message send with C++ `::` inside argument: `[Cls sel:ns1::ns2::Type::...]`
-            if !tr.starts_with("//") && tr.contains('[') && tr.contains("::") {
-                if let Some(cc) = tr.find("::") {
-                    let pre = &tr[..cc];
-                    if let Some(colon) = pre.rfind(':') {
-                        let sel = pre[..colon].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).last().unwrap_or("");
-                        let first_ns = pre[colon + 1..].trim();
-                        let tail = &tr[cc + 2..];
-                        let mut parts: Vec<&str> = Vec::new();
-                        if !sel.is_empty() && !first_ns.is_empty() && first_ns.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                            parts.push(sel);
-                            parts.push(first_ns);
-                            for seg in tail.split("::") {
-                                let w = seg.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
-                                if w.is_empty() { break; }
-                                if seg.contains('(') { break; }
-                                parts.push(w);
-                            }
-                            if parts.len() >= 3 {
-                                let mut path = parts.join(":");
-                                path.push(':');
-                                let si = enc_sym(ln32, &self.facts.symbols);
-                                extra_calls.push((si, path, ln32));
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 6. Doc-comment `///` lexer quirk: `the [...]` call and `constructor ... destination = object:sub(i,j)`
-            if tr.starts_with("///") {
-                if tr.contains(" the [") {
-                    extra_calls.push((top_si, "the".to_string(), ln32));
-                }
-                if tr.contains("`destination = object:sub(i,j):asTable()") && idx >= 3 {
-                    let target_ln = (idx - 2) as u32;
-                    extra_ev[top_si].push(format!(
-                        r#"["a",{target_ln},["constructor","destination"],["m",[["n","object"],["c",{s0},0,[["n","i"],["n","j"]]],["c",{s0},0,[]],["c",{s0},0,[["n","help.hs.styledtext"]]],["n","See"],["n","the"],["n","module"],["n","description"],["n","a"],["n","attributes"],["n","table"],["n","format"]]],0]"#
-                    ));
-                }
-            }
-        }
-
-        // 7. Tiny file with only comment header + single top-level string global (`variables.m`)
-        if n_lines <= 20 {
-            if let Some(first_code) = lines.iter().position(|l| {
-                let t = l.trim();
-                !t.is_empty() && !t.starts_with("//") && !t.starts_with('#')
-            }) {
-                let ctr = lines[first_code].trim();
-                if let Some(ep) = ctr.find("= @\"") {
-                    let lhs = ctr[..ep].trim().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).last().unwrap_or("");
-                    if !lhs.is_empty() && first_code >= 4 {
-                        let mut ev = format!(r#"["a",4,["#);
-                        push_string(&mut ev, lhs);
-                        ev.push_str("],0,0]");
-                        extra_ev[top_si].push(ev);
-                    }
-                }
-            }
-        }
-
-        for (si, path, line) in extra_calls {
-            let sym = &mut self.facts.symbols[si];
-            if !sym.calls.iter().any(|c| c.path == path && c.line == line) {
-                sym.calls.push(Call { path, line });
-            }
-        }
-        for (si, evs) in extra_ev.into_iter().enumerate() {
-            if evs.is_empty() { continue; }
-            let sym = &mut self.facts.symbols[si];
-            let mut prefix = evs.join(",");
-            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
-            sym.events = prefix;
-        }
-    }
-
     /// Collect value forms from an Objective-C declaration subtree
     /// (`objc_method_declaration`, `objc_property_declaration`, `export_macro_declaration`),
     /// preserving nested calls for block parameters, type macros, and trailing attributes.
@@ -221,7 +66,7 @@ impl<'a> Walker<'a> {
                 if let Some(bp) = self.child_of_kind(id, "block_pointer_parameters") {
                     let bname = self
                         .child_of_kind(bp, "block_caret_group")
-                        .and_then(|g| self.child_of_kind(g, "identifier"))
+                        .and_then(|g| self.children(g).into_iter().rfind(|&part| self.kind(part) == "identifier"))
                         .map(|n| self.text_string(n))
                         .unwrap_or_default();
                     let recv = if bname.is_empty() {
@@ -262,7 +107,8 @@ impl<'a> Walker<'a> {
                 if let Some(ta) = self.child_of_kind(id, "typeof_arguments") {
                     self.c_objc_decl_walk(ta, &mut args);
                 }
-                let idx = self.push_call("typeof".to_string(), line);
+                let word = self.children(id).first().map_or_else(|| "typeof".to_string(), |&word| self.text_string(word));
+                let idx = self.push_call(word, line);
                 out.push(format!("[\"c\",{idx},0,[{}]]", args.join(",")));
                 return;
             }
@@ -420,14 +266,229 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// `^{ ... }`, `^BOOL(NSData *data) { ... }`: fold block parameters and
-    /// body statements into the argument value to match the one-pass reader.
-    pub(crate) fn c_block_literal_form(&mut self, id: u32) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        let has_ret = self.child_of_kind(id, "block_return_type").is_some();
+    /// Opens the symbol of `- (id)initWithName:(NSString *)name age:(int)age`,
+    /// named by the first part of the selector, with the names behind the
+    /// colons as its parameters.
+    pub(crate) fn objc_method(&mut self, id: u32) {
+        let mut parts: Vec<u32> = Vec::new();
+        for child in self.children(id) {
+            if self.kind(child) == "method_selector" {
+                parts.extend(self.children(child));
+            } else {
+                parts.push(child);
+            }
+        }
+        let mut name = String::new();
+        let mut params: Vec<String> = Vec::new();
+        let mut behind_colon = false;
+        for part in parts {
+            match self.kind(part) {
+                "-" | "+" | "method_type" | "__unused" => {}
+                ":" => behind_colon = true,
+                "," | "..." | ";" | "macro_attribute" | "compound_statement" => behind_colon = false,
+                _ if behind_colon => {
+                    params.push(self.text_string(part));
+                    behind_colon = false;
+                }
+                _ if name.is_empty() => name = self.text_string(part),
+                _ => {}
+            }
+        }
         let line = self.line(id);
+        let index = self.add_symbol(name, String::new(), KIND_FUNCTION, line, params);
+        self.stack.push(Frame { node: id, symbol: index, class: String::new(), receiver: String::new(), container: false, defines: Some(index) });
+    }
+
+    /// `X(int a) : b(a) { … }` in the body of `X` defines, `X(int a);` does not.
+    pub(crate) fn objc_constructor(&mut self, id: u32) {
+        if self.child_of_kind(id, "compound_statement").is_none() {
+            return;
+        }
+        let children = self.children(id);
+        let Some(list) = children.iter().position(|&child| self.kind(child) == "parameter_list") else { return };
+        let Some(name) = children[..list].last().map(|&name| self.text_string(name)) else { return };
+        let destroys = children[..list].iter().any(|&child| self.kind(child) == "~");
+        let name = if destroys { format!("~{name}") } else { name };
+        let (class, params) = (self.frame().class.clone(), self.c_params(children[list]));
+        let index = self.add_symbol(name, class.clone(), KIND_FUNCTION, self.line(id), params);
+        self.stack.push(Frame { node: id, symbol: index, class, receiver: String::new(), container: false, defines: Some(index) });
+        for member in children {
+            if self.kind(member) != "member_initializer" {
+                continue;
+            }
+            if let Some(name) = self.first_identifier(member) {
+                self.push_call(name, self.line(member));
+            }
+        }
+    }
+
+    /// `static void f(a, b) float a[4], b; { … }`: the types of the parameters.
+    pub(crate) fn objc_parameter_declarations(&mut self, id: u32) {
+        let children = self.children(id);
+        let Some(at) = children.iter().position(|&child| self.kind(child) == "direct_declarator") else { return };
+        let declarations: Vec<&[u32]> = children[at + 1..].split_inclusive(|&child| self.kind(child) == ";").collect();
+        for declaration in declarations {
+            if !declaration.last().is_some_and(|&last| self.kind(last) == ";") {
+                continue;
+            }
+            let words: Vec<String> = declaration.iter().flat_map(|&part| self.c_words_of(part)).collect();
+            let (line, value) = (self.line(declaration[0]), self.c_param_form(&words));
+            self.lexer_event(b'x', line, &[], &value, false);
+        }
+    }
+
+    /// `struct A { int n = 0; T *p = nil; }`: a member with a value.
+    pub(crate) fn objc_member_values(&mut self, body: u32) {
+        let children = self.children(body);
+        let ends = |&child: &u32| matches!(self.kind(child), ";" | "{" | "}" | "access_label");
+        let members: Vec<&[u32]> = children.split(ends).collect();
+        for member in members {
+            if member.iter().any(|&part| self.kind(part) == "=") && !member.iter().any(|&part| self.c_has_kind(part, "parameter_list")) {
+                self.objc_declarators(member);
+            }
+        }
+    }
+
+    /// The owner and the name in `A::f(int x)`.
+    pub(crate) fn objc_scoped_function(&self, declarator: u32) -> Option<(String, String)> {
+        let head = self.children(declarator).into_iter().take_while(|&child| self.kind(child) != "parameter_list");
+        let head: Vec<u32> = head.flat_map(|child| if self.kind(child) == "scoped_identifier" { self.children(child) } else { vec![child] }).collect();
+        let [.., owner, colons, name] = head.as_slice() else { return None };
+        (self.kind(*colons) == "::").then(|| (self.text_string(*owner), self.text_string(*name)))
+    }
+
+    /// `_Pragma("…")` on a line of its own behind `@interface A : B` is a
+    /// statement to the lexer.
+    pub(crate) fn objc_head_macros(&mut self, id: u32) {
+        let head = self.line(id);
+        for child in self.children(id) {
+            let line = self.line(child);
+            if self.kind(child) == "macro_attribute" && line > head && self.child_of_kind(child, "macro_attribute_arguments").is_some() {
+                let value = mixed(self.c_objc_decl_parts(child));
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
+        }
+    }
+
+    /// The name a declarator declares: `x[4]`, `(^done)(int)`, `self`.
+    fn objc_declared(&self, id: u32) -> Option<u32> {
+        let mut names = Vec::new();
         for child in self.children(id) {
             match self.kind(child) {
+                "identifier" | "self" | "scoped_identifier" => names.push(child),
+                "block_direct_declarator" | "parenthesized_declarator" | "direct_declarator" => names.extend(self.objc_declared(child)),
+                _ => {}
+            }
+        }
+        // `(__MACRO ^done)`: the name stands last.
+        if self.kind(id) == "block_direct_declarator" { names.pop() } else { names.first().copied() }
+    }
+
+    /// Writes one assignment for each declarator among `parts` that has a
+    /// value: `T *a = x, *b = y`. Returns whether there was any.
+    fn objc_declarators(&mut self, parts: &[u32]) -> bool {
+        let (mut declared, mut assigned) = (None, false);
+        for (at, &part) in parts.iter().enumerate() {
+            match self.kind(part) {
+                "direct_declarator" => {
+                    declared = self.objc_declared(part);
+                    if let Some(name) = declared {
+                        self.note_local(&self.text_string(name));
+                    }
+                }
+                "=" => {
+                    let (Some(name), Some(&value)) = (declared.take(), parts.get(at + 1)) else { continue };
+                    assigned = true;
+                    // `uintptr_t swift::mask = 1;`
+                    let (line, name) = (self.line(name), self.c_path(name).unwrap_or_else(|| self.text_string(name)));
+                    if self.kind(value) == "initializer_list" {
+                        let elements = self.c_initializer_elements(value);
+                        self.lexer_event(b'a', line, &[name], &format!("[\"m\",[{}]]", elements.join(",")), false);
+                    } else {
+                        self.assignment_parts(vec![name], value, line, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assigned
+    }
+
+    /// `NSString *a = nil, *b = [x y];`. Whether the declaration is read here:
+    /// a type with a body, and variables without a value, are not.
+    pub(crate) fn objc_declaration(&mut self, id: u32) -> bool {
+        if self.c_has_kind(id, "struct_body") || self.c_has_kind(id, "enum_body") {
+            return false;
+        }
+        let parts = self.children(id);
+        if self.objc_declarators(&parts) {
+            return true;
+        }
+        // `NSUInteger busy:1;`: the width of a bit-field is not its value.
+        if parts.iter().any(|&part| self.kind(part) == ":") {
+            let names = self.c_words_of(id);
+            let value = self.c_param_form(&names);
+            self.lexer_event(b'x', self.line(id), &[], &value, false);
+            return true;
+        }
+        // `CGFloat parts[[color count]];`: the message is a call.
+        let mut sizes: Vec<u32> = parts.iter().copied().filter(|&part| self.kind(part) == "direct_declarator").collect();
+        for kind in ["array_suffix", "message"] {
+            sizes = sizes.iter().flat_map(|&part| self.children(part)).filter(|&child| self.kind(child) == kind).collect();
+        }
+        for size in sizes {
+            self.form(size);
+        }
+        // `typedef int T;`, `id f(int x);`, `void (^done)(int);`
+        let specifiers = parts.first().copied().filter(|&first| self.kind(first) == "declaration_specifiers");
+        specifiers.is_some_and(|first| self.child_of_kind(first, "typedef").is_some())
+            || parts.iter().any(|&part| self.kind(part) == "direct_declarator" && self.child_of_kind(part, "parameter_list").is_some())
+    }
+
+    /// `for (int i = 0; i < n; i++)`, `for (id each in list)`.
+    pub(crate) fn objc_for(&mut self, id: u32) {
+        self.event("[\"b\"]");
+        if let Some(header) = self.child_of_kind(id, "for_in_header") {
+            let parts = self.children(header);
+            let Some(at) = parts.iter().position(|&part| self.kind(part) == "in") else { return };
+            let name = parts[..at].iter().rev().find_map(|&part| match self.kind(part) {
+                "identifier" => Some(part),
+                "direct_declarator" => self.objc_declared(part),
+                _ => None,
+            });
+            if let (Some(name), Some(&list)) = (name, parts.get(at + 1)) {
+                self.assignment_parts(vec![self.text_string(name)], list, self.line(id), false);
+            }
+            return;
+        }
+        let Some(header) = self.child_of_kind(id, "for_header") else { return };
+        let parts = self.children(header);
+        let mut clauses = parts.split(|&part| self.kind(part) == ";");
+        let init = clauses.next().unwrap_or_default().to_vec();
+        let rest: Vec<u32> = clauses.flatten().copied().filter(|&part| !self.is_layout(part)).collect();
+        if !self.objc_declarators(&init) {
+            for part in init {
+                self.for_init(part);
+            }
+        }
+        for part in rest {
+            self.objc_value_event(part);
+        }
+    }
+
+    /// `@synchronized (self.lock) { … }` reads its lock.
+    pub(crate) fn objc_synchronized(&mut self, id: u32) {
+        let Some(group) = self.child_of_kind(id, "synchronized_arguments") else { return };
+        if let Some(lock) = self.children(group).into_iter().find(|&part| !matches!(self.kind(part), "(" | ")")) {
+            self.objc_value_event(lock);
+        }
+    }
+
+    /// `@catch (NSException *e)`: the words between the brackets.
+    pub(crate) fn objc_catch(&mut self, id: u32) {
+        let words: Vec<String> = self.children(id).into_iter().filter(|&part| self.kind(part) != "compound_statement").flat_map(|part| self.objc_type_words(part)).collect();
+        if !words.is_empty() {
+            let (line, value) = (self.line(id), self.c_param_form(&words));
                 "block_return_type" => {
                     for w in self.c_words_of(child) {
                         if w == "void" {
