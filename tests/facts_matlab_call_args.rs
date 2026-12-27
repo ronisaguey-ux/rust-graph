@@ -1,11 +1,9 @@
 //! MATLAB call arguments are named inside the call.
 //!
-//! The deep MATLAB grammar is a flat text grammar, so the reader rebuilds every
-//! event from the source lines. Each call was written as `c(0;recv,[0])` - a
-//! placeholder argument - while the one-pass lexer writes the names it read
-//! inside the call. The guard scopes a lost call to the calls a merge contains,
-//! so every argument name became "a name the lexer read is not in the CST's
-//! value": 7866 of the 8288 loss rows on the Octave corpus.
+//! A call was once written as `c(0;recv,[0])`, a placeholder argument, by one of
+//! the two readers, while the other wrote the names it read inside the call. The
+//! guard scopes a lost call to the calls a merge contains, so every argument name
+//! became "a name the lexer read is not in the CST's value".
 //!
 //! Pinned: the guard pairs a call whose argument is a name, a literal, a nested
 //! call or an operator expression.
