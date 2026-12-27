@@ -1,14 +1,13 @@
 //! Two streaming passes. Pass one reads each file once and appends its facts to
-//! the pack, copying the old record when the SHA-256 matches. Pass two reads the
-//! pack a file at a time, resolves calls, and writes each section to its own
-//! spool; the spools are then concatenated into one sorted document.
+//! the pack, or leaves the record in the old pack when the SHA-256 matches. Pass
+//! two reads the records a file at a time, resolves calls, and writes each section
+//! to its own spool; the spools are then concatenated into one sorted document.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::facts::{Facts, Import, Symbol, ATTR_DELETE, ATTR_READ, ATTR_WRITE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
@@ -64,6 +63,8 @@ struct Entry {
     bytes: u64,
     offset: u64,
     length: u32,
+    /// The record is where the build before this one left it, in the old pack.
+    kept: bool,
 }
 
 #[derive(Default)]
@@ -115,9 +116,80 @@ fn language_of(path: &str, bytes: &[u8]) -> Option<&'static Language> {
     langs::by_content(&suffix_of(path)?, bytes)
 }
 
-struct OldPack {
-    path: PathBuf,
+/// A pack that several workers read at once, through the one handle: a build that
+/// replaces the file meanwhile does not change what they see.
+struct Pack {
     file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl Pack {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Pack {
+            file: File::open(path)?,
+            #[cfg(not(unix))]
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Read into `buffer`, which only grows, so that it serves one record after
+    /// the other without being cleared for each.
+    fn read<'a>(&self, offset: u64, length: usize, buffer: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
+        if buffer.len() < length {
+            buffer.resize(length, 0);
+        }
+        let body = &mut buffer[..length];
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, body, offset)?;
+        #[cfg(not(unix))]
+        {
+            let mut file = File::open(&self.path)?;
+            io::Seek::seek(&mut file, io::SeekFrom::Start(offset))?;
+            file.read_exact(body)?;
+        }
+        Ok(body)
+    }
+}
+
+/// Where the records are: those of this build, and the old ones it did not touch.
+struct Packs {
+    fresh: Pack,
+    old: Option<Pack>,
+}
+
+impl Packs {
+    /// The first `length` bytes of a record, or all of it if it is shorter.
+    fn record<'a>(&self, entry: &Entry, length: usize, buffer: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
+        let pack = if entry.kept { self.old.as_ref() } else { Some(&self.fresh) };
+        let pack = pack.ok_or_else(|| io::Error::other(format!("no pack holds {}", entry.path)))?;
+        pack.read(entry.offset, length.min(entry.length as usize), buffer)
+    }
+
+    /// Write the pack of the next build. One that holds the same records as the
+    /// old one is there already.
+    fn save(&self, dir: &Path, scratch: &Path, entries: &[Entry], unchanged: bool) -> io::Result<()> {
+        if unchanged {
+            return Ok(());
+        }
+        let temporary = dir.join("facts.pack.tmp");
+        if entries.iter().any(|entry| entry.kept) {
+            let mut pack = BufWriter::with_capacity(256 * 1024, File::create(&temporary)?);
+            pack.write_all(&pack_header())?;
+            let mut buffer = Vec::new();
+            for entry in entries {
+                write_record(&mut pack, &entry.path, &entry.sha, self.record(entry, usize::MAX, &mut buffer)?)?;
+            }
+            pack.flush()?;
+        } else {
+            fs::copy(scratch, &temporary)?;
+        }
+        fs::rename(&temporary, dir.join("facts.pack"))
+    }
+}
+
+struct OldPack {
+    pack: Pack,
     rows: HashMap<String, ([u8; 32], u64, u32)>,
 }
 
@@ -143,14 +215,14 @@ fn pack_header() -> Vec<u8> {
 
 /// An unreadable or older pack is an empty cache, never an error.
 fn open_old_pack(path: &Path) -> Option<OldPack> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file.try_clone().ok()?);
+    let pack = Pack::open(path).ok()?;
+    let mut reader = BufReader::new(pack.file.try_clone().ok()?);
     let mut header = vec![0u8; 12];
     reader.read_exact(&mut header).ok()?;
     if header != pack_header() {
         return None;
     }
-    let total = file.metadata().ok()?.len();
+    let total = pack.file.metadata().ok()?.len();
     let mut rows = HashMap::new();
     let mut at = 12u64;
     while at < total {
@@ -165,7 +237,7 @@ fn open_old_pack(path: &Path) -> Option<OldPack> {
         rows.insert(String::from_utf8(name).ok()?, (sha, body, length));
         at = body + u64::from(length);
     }
-    Some(OldPack { path: path.to_path_buf(), file, rows })
+    Some(OldPack { pack, rows })
 }
 
 struct Scratch {
@@ -191,13 +263,14 @@ impl Drop for Scratch {
     }
 }
 
-struct PackReader {
-    file: File,
-    entries: Arc<Vec<Entry>>,
+struct PackReader<'a> {
+    packs: &'a Packs,
+    entries: &'a [Entry],
     imports: Cached<Vec<Import>>,
     classes: Cached<Vec<(String, Vec<String>)>>,
     barrels: Cached<Barrel>,
     links: Rc<Links>,
+    buffer: Vec<u8>,
 }
 
 /// Files whose re-exports are kept. One takes a few bytes for each name and import
@@ -207,21 +280,23 @@ const MAX_BARRELS: usize = 1 << 14;
 /// What is read of a record at first for the imports at its head.
 const RECORD_HEAD: usize = 4096;
 
-impl PackReader {
-    fn facts(&mut self, id: u32) -> io::Result<Facts> {
-        let body = self.record(id, usize::MAX)?;
-        Facts::decode(&body).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("bad record for {}", self.entries[id as usize].path))
-        })
+impl<'a> PackReader<'a> {
+    fn new(packs: &'a Packs, entries: &'a [Entry]) -> Self {
+        PackReader {
+            packs,
+            entries,
+            imports: Cached::new(256),
+            classes: Cached::new(256),
+            barrels: Cached::new(MAX_BARRELS),
+            links: Rc::default(),
+            buffer: Vec::new(),
+        }
     }
 
-    /// The first `length` bytes of a record, or all of it if it is shorter.
-    fn record(&mut self, id: u32, length: usize) -> io::Result<Vec<u8>> {
+    fn facts(&mut self, id: u32) -> io::Result<Facts> {
         let entry = &self.entries[id as usize];
-        let mut body = vec![0u8; length.min(entry.length as usize)];
-        self.file.seek(SeekFrom::Start(entry.offset))?;
-        self.file.read_exact(&mut body)?;
-        Ok(body)
+        let body = self.packs.record(entry, usize::MAX, &mut self.buffer)?;
+        Facts::decode(body).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("bad record for {}", entry.path)))
     }
 
     /// Keep what a resolver asks about the file it is on: the facts are at hand.
@@ -243,12 +318,13 @@ impl PackReader {
     }
 }
 
-impl ImportSource for PackReader {
+impl ImportSource for PackReader<'_> {
     fn imports_of(&mut self, file: u32) -> Rc<Vec<Import>> {
         if let Some(found) = self.imports.entries.get(&file) {
             return found.clone();
         }
-        let head = self.record(file, RECORD_HEAD).ok().and_then(|head| Facts::decode_imports(&head));
+        let head = self.packs.record(&self.entries[file as usize], RECORD_HEAD, &mut self.buffer);
+        let head = head.ok().and_then(Facts::decode_imports);
         let loaded = head.or_else(|| self.facts(file).ok().map(|facts| facts.imports)).unwrap_or_default();
         self.imports.get_or(file, || loaded)
     }
@@ -800,10 +876,15 @@ fn scope_of(tag: &str) -> Scope {
 struct ParsedFile {
     path: String,
     sha: [u8; 32],
-    body: Vec<u8>,
+    record: Record,
     facts: Facts,
     bytes: u64,
-    parsed: bool,
+}
+
+enum Record {
+    /// Where the record is in the old pack, and its length.
+    Kept(u64, u32),
+    Fresh(Vec<u8>),
 }
 
 enum FileOutcome {
@@ -818,7 +899,7 @@ enum FileOutcome {
 fn parse_files(options: &Options, paths: &[String], old: Option<&OldPack>) -> Vec<FileOutcome> {
     let mut outcomes = Vec::with_capacity(paths.len());
     let mut content = Vec::new();
-    let mut old_file: Option<File> = None;
+    let mut record = Vec::new();
     for path in paths {
         let full = options.root.join(path);
         let Ok(metadata) = fs::metadata(&full) else { outcomes.push(FileOutcome::Skip); continue };
@@ -839,32 +920,20 @@ fn parse_files(options: &Options, paths: &[String], old: Option<&OldPack>) -> Ve
             content.drain(..3);
         }
         let sha = sha256::digest(&content);
-        let mut reused_body = None;
-        if let Some(pack) = old {
-            if let Some(&(old_sha, offset, length)) = pack.rows.get(path) {
-                if old_sha == sha {
-                    if old_file.is_none() {
-                        old_file = File::open(&pack.path).ok();
-                    }
-                    if let Some(file) = old_file.as_mut() {
-                        let mut body = vec![0u8; length as usize];
-                        if file.seek(SeekFrom::Start(offset)).is_ok() && file.read_exact(&mut body).is_ok() {
-                            reused_body = Some(body);
-                        }
-                    }
-                }
-            }
-        }
-        let (body, facts, parsed) = match reused_body.and_then(|body| Facts::decode(&body).map(|facts| (body, facts))) {
-            Some((body, facts)) => (body, facts, false),
+        let kept = old.and_then(|old| {
+            let &(old_sha, offset, length) = old.rows.get(path)?;
+            let body = (old_sha == sha).then(|| old.pack.read(offset, length as usize, &mut record).ok())??;
+            Some((Record::Kept(offset, length), Facts::decode(body)?))
+        });
+        let (record, facts) = match kept {
+            Some(kept) => kept,
             None => {
                 let Some(language) = language_of(path, &content) else { outcomes.push(FileOutcome::Skip); continue };
                 #[cfg(not(all(feature = "deep", feature = "parser")))] let facts = parser::parse(&content, language); #[cfg(all(feature = "deep", feature = "parser"))] let facts = parse_source(&content, path, language);
-                let encoded = facts.encode();
-                (encoded, facts, true)
+                (Record::Fresh(facts.encode()), facts)
             }
         };
-        outcomes.push(FileOutcome::Done(ParsedFile { path: path.clone(), sha, body, facts, bytes: content.len() as u64, parsed }));
+        outcomes.push(FileOutcome::Done(ParsedFile { path: path.clone(), sha, record, facts, bytes: content.len() as u64 }));
     }
     outcomes
 }
@@ -904,7 +973,7 @@ fn worker_count() -> usize {
 fn parse_pass(
     options: &Options,
     paths: &[String],
-    old: &mut Option<OldPack>,
+    old: Option<&OldPack>,
     pack_path: &Path,
     index: &mut Index,
     totals: &mut Totals,
@@ -919,16 +988,15 @@ fn parse_pass(
     const BATCH: usize = 128;
     for chunk in paths.chunks(BATCH) {
         let outcomes: Vec<FileOutcome> = if threads <= 1 || chunk.len() < 2 {
-            parse_files(options, chunk, old.as_ref())
+            parse_files(options, chunk, old)
         } else {
             let workers = threads.min(chunk.len());
             let per = chunk.len().div_ceil(workers);
-            let old_ref = old.as_ref();
             let joined: Vec<(Vec<FileOutcome>, WorkerState)> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for part in chunk.chunks(per) {
                     handles.push(scope.spawn(move || {
-                        let outcomes = parse_files(options, part, old_ref);
+                        let outcomes = parse_files(options, part, old);
                         (outcomes, drain_worker_state())
                     }));
                 }
@@ -946,17 +1014,22 @@ fn parse_pass(
                 FileOutcome::Skip => {}
                 FileOutcome::TooLarge => totals.too_large += 1,
                 FileOutcome::Done(file) => {
-                    if file.parsed {
-                        totals.parsed += 1;
-                    } else {
-                        totals.reused += 1;
-                    }
-                    write_record(&mut pack, &file.path, &file.sha, &file.body)?;
-                    let offset = at + 4 + file.path.len() as u64 + 32 + 4;
-                    at = offset + file.body.len() as u64;
+                    let (offset, length, kept) = match file.record {
+                        Record::Kept(offset, length) => {
+                            totals.reused += 1;
+                            (offset, length, true)
+                        }
+                        Record::Fresh(body) => {
+                            totals.parsed += 1;
+                            write_record(&mut pack, &file.path, &file.sha, &body)?;
+                            let offset = at + 4 + file.path.len() as u64 + 32 + 4;
+                            at = offset + body.len() as u64;
+                            (offset, body.len() as u32, false)
+                        }
+                    };
                     index.add_file(&file.path, &file.facts);
                     totals.bytes += file.bytes;
-                    entries.push(Entry { path: file.path, sha: file.sha, bytes: file.bytes, offset, length: file.body.len() as u32 });
+                    entries.push(Entry { path: file.path, sha: file.sha, bytes: file.bytes, offset, length, kept });
                 }
             }
         }
@@ -1854,18 +1927,11 @@ const RESOLVE_BATCH: usize = 128;
 
 fn resolve_slice(
     index: &Index,
-    entries: &Arc<Vec<Entry>>,
-    pack_path: &Path,
+    packs: &Packs,
+    entries: &[Entry],
     jobs: &[(u32, String, Facts)],
 ) -> io::Result<Vec<ResolvedFile>> {
-    let mut reader = PackReader {
-        file: File::open(pack_path)?,
-        entries: Arc::clone(entries),
-        imports: Cached::new(256),
-        classes: Cached::new(256),
-        barrels: Cached::new(MAX_BARRELS),
-        links: Rc::default(),
-    };
+    let mut reader = PackReader::new(packs, entries);
     let mut out = Vec::with_capacity(jobs.len());
     for (id, path, facts) in jobs {
         let mut sections = Sections::memory();
@@ -1880,8 +1946,8 @@ fn resolve_slice(
 fn resolve_batch(
     pending: &mut Vec<(u32, String, Facts)>,
     index: &Index,
-    entries: &Arc<Vec<Entry>>,
-    pack_path: &Path,
+    packs: &Packs,
+    entries: &[Entry],
     sections: &mut Sections,
     stats: &mut Stats,
     jni: &mut JniRefs,
@@ -1892,8 +1958,7 @@ fn resolve_batch(
     let joined: Vec<io::Result<Vec<ResolvedFile>>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for part in pending.chunks(per) {
-            let entries_ref = Arc::clone(entries);
-            handles.push(scope.spawn(move || resolve_slice(index, &entries_ref, pack_path, part)));
+            handles.push(scope.spawn(move || resolve_slice(index, packs, entries, part)));
         }
         handles
             .into_iter()
@@ -1954,22 +2019,16 @@ pub fn build(options: &Options) -> io::Result<()> {
     let scratch = Scratch::new()?;
     let cache_dir = (!options.no_cache).then(|| options.cache.clone().unwrap_or_else(|| options.root.join(".rust-graph")));
     let old_path = cache_dir.as_ref().map(|dir| dir.join("facts.pack"));
-    let mut old = old_path.as_deref().and_then(open_old_pack); #[cfg(all(feature = "deep", feature = "parser"))] let old_meta = cache_dir.as_ref().and_then(|dir| deep_run::load(dir));
+    let old = old_path.as_deref().and_then(open_old_pack); #[cfg(all(feature = "deep", feature = "parser"))] let old_meta = cache_dir.as_ref().and_then(|dir| deep_run::load(dir));
     let pack_path = scratch.file("facts.pack");
     let mut index = Index::default(); #[cfg(all(feature = "deep", feature = "parser"))] let mut parser_state = deep_run::State::default();
-    let entries = Arc::new(parse_pass(options, &paths, &mut old, &pack_path, &mut index, &mut totals)?); #[cfg(all(feature = "deep", feature = "parser"))] { parser_state.absorb(); parser_state.merge(old_meta); if deep_run::compare_mode() { deep_run::print_compare()?; return Ok(()); } }
-    drop(old);
+    let entries = parse_pass(options, &paths, old.as_ref(), &pack_path, &mut index, &mut totals)?; #[cfg(all(feature = "deep", feature = "parser"))] { parser_state.absorb(); parser_state.merge(old_meta); if deep_run::compare_mode() { deep_run::print_compare()?; return Ok(()); } }
+    let unchanged = old.as_ref().is_some_and(|old| totals.parsed == 0 && old.rows.len() == entries.len());
+    let packs = Packs { fresh: Pack::open(&pack_path)?, old: old.map(|old| old.pack) };
     drop(paths);
     index.seal();
 
-    let mut reader = PackReader {
-        file: File::open(&pack_path)?,
-        entries,
-        imports: Cached::new(256),
-        classes: Cached::new(256),
-        barrels: Cached::new(MAX_BARRELS),
-        links: Rc::default(),
-    };
+    let mut reader = PackReader::new(&packs, &entries);
     let mut sections = Sections {
         sources: Section::new(scratch.file("sources"))?,
         symbols: Section::new(scratch.file("symbols"))?,
@@ -1982,12 +2041,12 @@ pub fn build(options: &Options) -> io::Result<()> {
     let mut jni = JniRefs::default();
     let mut packages: HashMap<String, PackageKind> = HashMap::new();
     let mut symbol_count = 0u64;
-    let total_files = reader.entries.len();
+    let total_files = entries.len();
     let threads = worker_count();
     let mut pending: Vec<(u32, String, Facts)> = Vec::new();
     for id in 0..total_files as u32 {
         let facts = reader.facts(id)?;
-        let entry = &reader.entries[id as usize];
+        let entry = &entries[id as usize];
         let path = entry.path.clone();
         let package = package_kind(options.root.as_path(), &path, &mut packages);
         let mut row = String::from("{\"path\":");
@@ -2020,12 +2079,12 @@ pub fn build(options: &Options) -> io::Result<()> {
         } else {
             pending.push((id, path, facts));
             if pending.len() >= RESOLVE_BATCH {
-                resolve_batch(&mut pending, &index, &reader.entries, &pack_path, &mut sections, &mut stats, &mut jni, threads)?;
+                resolve_batch(&mut pending, &index, &packs, &entries, &mut sections, &mut stats, &mut jni, threads)?;
             }
         }
     }
     if !pending.is_empty() {
-        resolve_batch(&mut pending, &index, &reader.entries, &pack_path, &mut sections, &mut stats, &mut jni, threads)?;
+        resolve_batch(&mut pending, &index, &packs, &entries, &mut sections, &mut stats, &mut jni, threads)?;
     }
     jni_links(&jni, &mut sections)?;
 
@@ -2052,9 +2111,7 @@ pub fn build(options: &Options) -> io::Result<()> {
     }
     if let Some(dir) = cache_dir {
         fs::create_dir_all(&dir)?;
-        let temporary = dir.join("facts.pack.tmp");
-        fs::copy(&pack_path, &temporary)?;
-        fs::rename(&temporary, dir.join("facts.pack"))?; #[cfg(all(feature = "deep", feature = "parser"))] parser_state.save(&dir)?;
+        packs.save(&dir, &pack_path, &entries, unchanged)?; #[cfg(all(feature = "deep", feature = "parser"))] parser_state.save(&dir)?;
     }
     eprintln!(
         "rust-graph: {} files ({} parsed, {} cached), {symbol_count} symbols, {} ms, peak {} KB",

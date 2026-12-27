@@ -114,6 +114,67 @@ fn an_edit_reparses_that_file_and_re_resolves_its_callers() {
     assert_eq!(without_timing(json.as_bytes()), without_timing(&tree.json().into_bytes()), "a cached build must equal a clean one");
 }
 
+/// The graph of a tree of 300 JavaScript files that take names from two barrels,
+/// built over the cache in `cache` on so many threads.
+fn cached_build(tree: &Tree, cache: &Path, threads: &str) -> (String, String) {
+    let args = ["--stdout", "--cache", cache.to_str().unwrap()];
+    let out = Command::new(BIN).arg("build").arg(&tree.0).args(args).env("RG_THREADS", threads).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    (without_timing(&out.stdout), stderr(&out))
+}
+
+#[test]
+fn a_cache_gives_the_clean_graph_on_any_number_of_threads() {
+    let body = |file: usize, name: &str| {
+        let barrel = file % 2;
+        format!("import {{ {name}, f{} }} from './barrel{barrel}.js';\nexport function f{file}() {{ return {name}(f{}()); }}\n", file / 2, file / 2)
+    };
+    let mut files: Vec<(String, String)> = (0..300).map(|file| (format!("m{file:03}.js"), body(file, "f1"))).collect();
+    for barrel in 0..2 {
+        files.push((format!("barrel{barrel}.js"), (0..300).map(|file| format!("export * from './m{file:03}.js';\n")).collect()));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let tree = Tree::new("warm-threads", &files);
+    let caches = Tree::new("warm-threads-caches", &[]);
+    let pack = |threads: &str| caches.0.join(threads).join("facts.pack");
+    let all = ["1", "3", "8"];
+
+    let clean = without_timing(tree.json().as_bytes());
+    assert!(clean.contains(r#""caller":"m299.js:f299","callee":"m149.js:f149""#), "no call through a barrel");
+    for threads in all {
+        let cache = caches.0.join(threads);
+        assert_eq!(cached_build(&tree, &cache, threads).0, clean, "cold on {threads}");
+        let written = fs::metadata(pack(threads)).unwrap().modified().unwrap();
+        let (warm, says) = cached_build(&tree, &cache, threads);
+        assert_eq!(warm, clean, "warm on {threads}");
+        assert!(says.contains("0 parsed, 302 cached"), "{says}");
+        assert_eq!(fs::metadata(pack(threads)).unwrap().modified().unwrap(), written, "the same records were written again");
+    }
+
+    fs::write(tree.0.join("m150.js"), body(150, "f2")).unwrap();
+    fs::write(tree.0.join("added.js"), body(7, "f3")).unwrap();
+    fs::remove_file(tree.0.join("m001.js")).unwrap();
+    let edited = without_timing(tree.json().as_bytes());
+    assert_ne!(edited, clean);
+    for threads in all {
+        let cache = caches.0.join(threads);
+        let (warm, says) = cached_build(&tree, &cache, threads);
+        assert_eq!(warm, edited, "after an edit on {threads}");
+        assert!(says.contains("2 parsed, 300 cached"), "{says}");
+        assert_eq!(cached_build(&tree, &cache, threads).0, edited, "again on {threads}");
+    }
+
+    fs::remove_file(tree.0.join("m002.js")).unwrap();
+    let fewer = without_timing(tree.json().as_bytes());
+    let sizes = all.map(|threads| {
+        let before = fs::metadata(pack(threads)).unwrap().len();
+        assert_eq!(cached_build(&tree, &caches.0.join(threads), threads).0, fewer, "with a file less on {threads}");
+        assert!(fs::metadata(pack(threads)).unwrap().len() < before, "the record of a file that is gone was kept");
+        fs::read(pack(threads)).unwrap()
+    });
+    assert!(sizes[0] == sizes[1] && sizes[1] == sizes[2], "the packs differ");
+}
+
 #[test]
 fn a_corrupt_cache_is_an_empty_cache() {
     let tree = Tree::new("corrupt", TWO_FILES);
