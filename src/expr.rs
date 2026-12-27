@@ -48,15 +48,6 @@ const RS_NOISE: [&str; 20] = [
 const GO_NOISE: [&str; 14] = [
     "if", "else", "for", "return", "var", "const", "type", "defer", "go", "chan", "select", "switch", "case", "default",
 ];
-/// Zig keywords that shape expressions without naming a value or callee.
-/// `orelse` and `catch` before `(` (`x orelse (try f())`) are operators, not
-/// calls; meanwhile words in `NOISE` like `in`, `as`, `is`, `new`, `let`, `my`,
-/// `local`, `our`, `ref`, `mut`, `go`, `do` are ordinary Zig identifiers or
-/// `@builtin` names.
-const ZIG_NOISE: [&str; 22] = [
-    "if", "else", "for", "while", "switch", "return", "var", "const", "pub", "defer", "errdefer", "try", "catch",
-    "orelse", "and", "or", "comptime", "inline", "noinline", "nosuspend", "extern", "export",
-];
 const NAMED_ARGS_WITH_COLON: [&str; 2] = ["DART", "EX"];
 /// Kotlin's own keywords, which name no value. [`NOISE`] mixes in words of
 /// other languages that are ordinary names here: skipping them lost the callee
@@ -2649,23 +2640,6 @@ impl Emit<'_> {
             RS_NOISE.contains(&word.as_str())
         } else if self.lang.tag == "GO" {
             GO_NOISE.contains(&word.as_str())
-        } else if self.lang.tag == "ZIG" {
-            // Zig `if (cond) (expr)` / `while (cond) (expr)`: the parenthesised
-            // condition is followed by the branch expression, never a call on
-            // the condition itself. Reading `(cond)` via `list()` without
-            // `chain()` stops a following `(expr)` from becoming a call.
-            if matches!(word.as_str(), "if" | "while" | "switch") && self.op_byte(1) == b'(' {
-                self.pos += 2;
-                let mut items = String::new();
-                let count = self.list(&mut items, b')', false);
-                match count {
-                    0 => {}
-                    1 => out.push_str(&items),
-                    _ => out.push_str(&format!("[\"t\",[{items}]]")),
-                }
-                return;
-            }
-            ZIG_NOISE.contains(&word.as_str())
         } else if self.lang.tag == "OBJC" {
             OBJC_NOISE.contains(&word.as_str())
         } else {
@@ -4310,19 +4284,6 @@ mod tests {
         let (out, _) = form("sql", "WHEN (NEW.b < 0 AND OLD.b <> NEW.a)");
         assert!(out.contains(r#"["n","new.b"]"#), "{out}");
         assert!(out.contains(r#"["n","new.a"]"#), "{out}");
-    }
-
-    #[test]
-    fn zig_try_decl_literal_does_not_bind_try_as_receiver() {
-        let (out, calls) = form("zig", r#"try .init("127.0.0.1")"#);
-        assert_eq!(calls, ["init"]);
-        assert_eq!(out, r#"["c",0,0,[0]]"#);
-
-        let (ov, ocalls) = form("zig", "(try p.f()) orelse (try p.g())");
-        assert!(!ocalls.iter().any(|c| c == "orelse"), "orelse must not be a callee: {ocalls:?} ({ov})");
-
-        let (iv, _) = form("zig", "if (F != f80) (@as(rep_t, 1) << sig_bits) else 0");
-        assert!(!iv.starts_with("[\"c\","), "if (cond) (expr) must not call (cond): {iv}");
     }
 
     #[test]
