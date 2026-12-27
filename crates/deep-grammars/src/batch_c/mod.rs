@@ -44,6 +44,7 @@ mod cpp_shape;
 mod cpp_tests;
 mod cpp_types;
 mod cpp_values;
+mod feed;
 pub mod objc;
 
 use crate::deep::lexer::Cursor;
