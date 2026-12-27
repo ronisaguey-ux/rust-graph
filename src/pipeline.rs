@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::facts::{Facts, Import, Symbol, ATTR_DELETE, ATTR_READ, ATTR_WRITE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
@@ -1897,65 +1898,36 @@ fn resolve_file(
     Ok(())
 }
 
-/// One resolve worker's result for a file: its rows, its stats and its JNI
-/// references, merged by the main thread in path order.
+/// What a resolve worker makes of a file, merged by the main thread in path order.
 struct ResolvedFile {
+    id: u32,
+    tag: String,
+    lines: u32,
+    /// The symbols it defines, without the module that it is.
+    defined: u64,
+    /// What its row says of its comments.
+    comments: String,
     sections: Sections,
     stats: Stats,
     jni: JniRefs,
 }
 
-const RESOLVE_BATCH: usize = 128;
-
-fn resolve_slice(
-    index: &Index,
-    packs: &Packs,
-    entries: &[Entry],
-    jobs: &[(u32, String, Facts)],
-) -> io::Result<Vec<ResolvedFile>> {
-    let mut reader = PackReader::new(packs, entries);
-    let mut out = Vec::with_capacity(jobs.len());
-    for (id, path, facts) in jobs {
-        let mut sections = Sections::memory();
-        let mut stats = Stats::default();
-        let mut jni = JniRefs::default();
-        resolve_file(*id, facts, path, &mut reader, index, &mut sections, &mut stats, &mut jni)?;
-        out.push(ResolvedFile { sections, stats, jni });
+/// `sections` are empty: those of a file that is done with, or new ones.
+fn resolve_entry(id: u32, reader: &mut PackReader, index: &Index, mut sections: Sections) -> io::Result<ResolvedFile> {
+    let facts = reader.facts(id)?;
+    reader.keep(id, &facts);
+    let mut stats = Stats::default();
+    let mut jni = JniRefs::default();
+    let entries = reader.entries;
+    resolve_file(id, &facts, &entries[id as usize].path, reader, index, &mut sections, &mut stats, &mut jni)?;
+    let defined = facts.symbols.iter().filter(|symbol| symbol.kind != KIND_MODULE).count() as u64;
+    #[allow(unused_mut)]
+    let mut comments = String::new();
+    #[cfg(feature = "coroner-facts")]
+    if let Some(file) = facts.coroner.as_deref() {
+        push_comment_metrics(&mut comments, &file.comments, "comment_metrics");
     }
-    Ok(out)
-}
-
-fn resolve_batch(
-    pending: &mut Vec<(u32, String, Facts)>,
-    index: &Index,
-    packs: &Packs,
-    entries: &[Entry],
-    sections: &mut Sections,
-    stats: &mut Stats,
-    jni: &mut JniRefs,
-    threads: usize,
-) -> io::Result<()> {
-    let workers = threads.min(pending.len()).max(1);
-    let per = pending.len().div_ceil(workers);
-    let joined: Vec<io::Result<Vec<ResolvedFile>>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for part in pending.chunks(per) {
-            handles.push(scope.spawn(move || resolve_slice(index, packs, entries, part)));
-        }
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or_else(|_| Err(io::Error::other("resolve worker panicked"))))
-            .collect()
-    });
-    for result in joined {
-        for mut file in result? {
-            sections.append(&mut file.sections)?;
-            stats.merge(file.stats);
-            jni.merge(file.jni);
-        }
-    }
-    pending.clear();
-    Ok(())
+    Ok(ResolvedFile { id, tag: facts.tag, lines: facts.lines, defined, comments, sections, stats, jni })
 }
 
 /// The document: a heading, then the sections in the order they are given.
@@ -2010,7 +1982,6 @@ pub fn build(options: &Options) -> io::Result<()> {
     drop(paths);
     index.seal();
 
-    let mut reader = PackReader::new(&packs, &entries);
     let mut sections = Sections {
         sources: Section::new(scratch.file("sources"))?,
         symbols: Section::new(scratch.file("symbols"))?,
@@ -2024,50 +1995,46 @@ pub fn build(options: &Options) -> io::Result<()> {
     let mut packages: HashMap<String, PackageKind> = HashMap::new();
     let mut symbol_count = 0u64;
     let total_files = entries.len();
-    let threads = worker_count();
-    let mut pending: Vec<(u32, String, Facts)> = Vec::new();
-    for id in 0..total_files as u32 {
-        let facts = reader.facts(id)?;
-        let entry = &entries[id as usize];
-        let path = entry.path.clone();
-        let package = package_kind(options.root.as_path(), &path, &mut packages);
+    let threads = worker_count().min(total_files);
+    // Sections that were written out, for the next files to fill: to get as much
+    // memory anew for each file, and give it back, takes longer than to fill it.
+    let spare: Mutex<Vec<Sections>> = Mutex::default();
+    let spare_sections = || spare.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let work = |reader: &mut PackReader, id: usize| {
+        let empty = spare_sections().pop();
+        resolve_entry(id as u32, reader, &index, empty.unwrap_or_else(Sections::memory))
+    };
+    in_order(total_files, threads, || PackReader::new(&packs, &entries), work, |mut file| {
+        let entry = &entries[file.id as usize];
+        let package = package_kind(options.root.as_path(), &entry.path, &mut packages);
         let mut row = String::from("{\"path\":");
-        push_string(&mut row, &path);
+        push_string(&mut row, &entry.path);
         row.push_str(&format!(
             ",\"lang\":\"{}\",\"sha256\":\"{}\",\"bytes\":{},\"lines\":{},\"package_kind\":\"{}\"",
-            facts.tag,
+            file.tag,
             hex(&entry.sha),
             entry.bytes,
-            facts.lines,
+            file.lines,
             package.text()
         ));
-        #[cfg(feature = "coroner-facts")]
-        {
-            if let Some(file) = facts.coroner.as_deref() {
-                push_comment_metrics(&mut row, &file.comments, "comment_metrics");
-            }
-        }
+        row.push_str(&file.comments);
         row.push('}');
-        #[cfg(all(feature = "deep", feature = "parser"))] parser_state.note(&mut row, &path);
+        #[cfg(all(feature = "deep", feature = "parser"))] parser_state.note(&mut row, &entry.path);
         sections.sources.row(&row)?;
-        let defined = facts.symbols.iter().filter(|symbol| symbol.kind != KIND_MODULE).count() as u64;
-        symbol_count += defined;
-        let language = stats.languages.entry(facts.tag.clone()).or_default();
+        symbol_count += file.defined;
+        let language = stats.languages.entry(file.tag).or_default();
         language.0 += 1;
-        language.1 += defined;
-        if threads <= 1 {
-            reader.keep(id, &facts);
-            resolve_file(id, &facts, &path, &mut reader, &index, &mut sections, &mut stats, &mut jni)?;
-        } else {
-            pending.push((id, path, facts));
-            if pending.len() >= RESOLVE_BATCH {
-                resolve_batch(&mut pending, &index, &packs, &entries, &mut sections, &mut stats, &mut jni, threads)?;
-            }
+        language.1 += file.defined;
+        sections.append(&mut file.sections)?;
+        let mut spare = spare_sections();
+        if spare.len() < threads {
+            spare.push(file.sections);
         }
-    }
-    if !pending.is_empty() {
-        resolve_batch(&mut pending, &index, &packs, &entries, &mut sections, &mut stats, &mut jni, threads)?;
-    }
+        drop(spare);
+        stats.merge(file.stats);
+        jni.merge(file.jni);
+        Ok(())
+    })?;
     jni_links(&jni, &mut sections)?;
 
     let mut heading = Vec::new();
