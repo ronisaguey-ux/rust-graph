@@ -49,6 +49,17 @@ fn repeats(last: Kind, next: Kind) -> bool {
     matches!(last, IDENT | NUMBER | STR | CHAR_LITERAL | RPAREN | RBRACKET) && matches!(next, NUMBER | BANG | TILDE | CHAR_LITERAL)
 }
 
+/// How much a word looks like a macro: 2 when it has no small letter, 1 when it
+/// starts as a reserved word does. `virtual` is never the name of a type.
+fn level(kind: Kind, text: &[u8]) -> u8 {
+    match text {
+        _ if kind != IDENT => 0,
+        b"virtual" => 3,
+        _ if !text.iter().any(u8::is_ascii_lowercase) => 2,
+        _ => u8::from(text.starts_with(b"__")),
+    }
+}
+
 pub(super) fn shape(src: &[u8]) -> Vec<Token> {
     let (mut tokens, mut code) = (Vec::new(), Vec::<Code>::new());
     let mut branches = Vec::new();
@@ -70,8 +81,7 @@ pub(super) fn shape(src: &[u8]) -> Vec<Token> {
                 tokens.push(Token { kind: COMMENT, end: cursor.pos() });
                 continue;
             }
-            let shouts = kind == IDENT && !cursor.since(start).iter().any(u8::is_ascii_lowercase);
-            code.push(Code { kind, index: tokens.len(), opens_line, after_directive, shouts });
+            code.push(Code { kind, index: tokens.len(), opens_line, after_directive, level: level(kind, cursor.since(start)) });
             (opens_line, after_directive) = (false, false);
         }
         tokens.push(Token { kind, end: cursor.pos() });
@@ -89,7 +99,7 @@ pub(super) fn shape(src: &[u8]) -> Vec<Token> {
     let mut from = 0;
     for &(at, kind) in &shaper.marks {
         let to = shaper.index(at);
-        marked.extend_from_slice(&tokens[from..to]);
+        marked.extend_from_slice(&tokens[from.min(to)..to]);
         marked.push(Token { kind, end: marked.last().map_or(0, |token: &Token| token.end) });
         from = to;
     }

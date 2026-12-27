@@ -103,6 +103,8 @@ rust_graph_deep::grammar! { C {
         KW_DECLSPEC = "__declspec",
         /// GCC's "ignore the following construct's extension warning".
         KW_EXTENSION = "__extension__",
+        KW_REAL = "__real__",
+        KW_IMAG = "__imag__",
         /// `asm`, `__asm`, `__asm__`: one inline-assembly statement.
         KW_ASM = "asm",
         /// `typeof`, `__typeof`, `__typeof__`: the GNU type-of operator.
@@ -157,6 +159,25 @@ rust_graph_deep::grammar! { C {
         TYPE_MACRO = "marks type macro",
         /// An argument that is a type.
         TYPE_ARGUMENT = "marks type argument",
+        /// A macro among the words of a declaration.
+        QUALIFIER = "marks qualifying macro",
+        /// A macro that makes the name of what is declared.
+        NAMING = "marks macro name",
+        /// A macro that stands for `struct`.
+        AGGREGATE = "marks aggregate",
+        /// `public:` in a part of a header that is for C++.
+        LABEL = "marks label",
+        /// An argument that is a list of parameters, or a constructor.
+        PARAMETERS = "marks parameters",
+        /// What comes after `extern "C"`.
+        LINKED = "marks linked item",
+        /// An argument that names a function of another language.
+        SELECTOR = "marks selector",
+        /// Before the `{` of a block that is an argument.
+        BLOCK = "marks block",
+        /// A macro that takes members, and the first of them.
+        GROUP = "marks member group",
+        MEMBERS = "marks members",
     }
 
     /// A block alone is the body of a function whose header is in another `#if`.
@@ -165,38 +186,48 @@ rust_graph_deep::grammar! { C {
 
     _top_item:
         STATEMENT_MACRO macro_line
+        | NAMING macro_named_item
         | &(_body_head) declaration_statement
-        | &(declaration_specifiers _declarator "{") function_definition
-        | &(declaration_specifiers user_type_name _declarator "{") user_function_definition
-        | &(user_type_name _declarator "{") bare_user_function_definition
+        | &(declaration_specifiers _defined "{") function_definition
+        | &(declaration_specifiers user_type_name _defined "{") user_function_definition
+        | &(user_type_name _defined "{") bare_user_function_definition
         | &("extern" string) linkage_specification
         | &(IDENT IDENT _qualified_tail) double_qualified_item
         | &(IDENT _qualified_tail) macro_qualified_item
         | &(declaration_specifiers IDENT _qualified_tail) specified_macro_item
         | &(IDENT parameter_list "{") implicit_function
         | &(user_type_name "*") user_pointer_declaration
+        | &(user_type_name run_declarator parameter_list) user_pointer_declaration
         | declaration_statement
         | static_assert_statement
         | asm_statement
         | ";"
         | macro_call_statement,
 
-    function_definition: declaration_specifiers _declarator compound_statement,
+    /// The declarator of a definition: `run(void) FAST {`.
+    _defined: _declarator (attribute | _qualifying_macro)*,
+    _qualifying_macro: QUALIFIER (macro_specifier | attribute),
+    macro_specifier: IDENT [arguments],
+    /// `STDMETHOD(Close)(THIS) PURE;`: a macro makes the name and the type.
+    macro_named_item: macro_name parameter_list (compound_statement | _declarator_tail ";"),
+    macro_name: IDENT arguments,
+
+    function_definition: declaration_specifiers _defined compound_statement,
     /// A definition whose return type is a typedef name: `PyObject *f(void) {`.
-    user_function_definition: declaration_specifiers user_type_name _declarator compound_statement,
-    bare_user_function_definition: user_type_name _declarator compound_statement,
+    user_function_definition: declaration_specifiers user_type_name _defined compound_statement,
+    bare_user_function_definition: user_type_name _defined compound_statement,
     /// `PyDoc_STRVAR(name, "...");`: a macro that expands to a declaration, at
     /// file scope. Nothing else is a statement there, so this is the only
     /// expression-shaped form the root accepts.
     /// The semicolon is optional: `E(ENOTEMPTY, "Directory not empty")` is a
     /// whole macro statement of its own in musl's `__strerror.h`, and requiring
     /// the `;` made every one of its 95 lines an error.
-    macro_call_statement: IDENT arguments [";"],
+    macro_call_statement: IDENT arguments _qualifying_macro* [";"],
     /// `GUARD(1, 2)`: a macro that is a statement, a member or an item and has
     /// no `;` of its own.
-    macro_line: IDENT [arguments],
+    macro_line: IDENT [arguments | PARAMETERS parameter_list],
     /// `extern "C" { ... }` and `extern "C" int f(void);`: a linkage block.
-    linkage_specification: "extern" string ("{" _top_item* "}" | _top_item),
+    linkage_specification: "extern" string LINKED ("{" _top_item* "}" | _top_item),
     /// A visibility macro in front of a declaration: `NPY_NO_EXPORT int f(void);`,
     /// `XMLPUBFUN xmlRegexpPtr xmlRegexpCompile(...)`. The guard above claims
     /// the name only when a whole declaration follows it, so a macro *call*
@@ -209,9 +240,9 @@ rust_graph_deep::grammar! { C {
     /// declaration, and marks the name where no declarator follows.
     specified_macro_item: declaration_specifiers IDENT _qualified_tail,
     _qualified_tail:
-        &(declaration_specifiers _declarator "{") function_definition
-        | &(declaration_specifiers user_type_name _declarator "{") user_function_definition
-        | &(user_type_name _declarator "{") bare_user_function_definition
+        &(declaration_specifiers _defined "{") function_definition
+        | &(declaration_specifiers user_type_name _defined "{") user_function_definition
+        | &(user_type_name _defined "{") bare_user_function_definition
         | &(IDENT parameter_list "{") implicit_function
         | &(user_type_name "*") user_pointer_declaration
         // `REDISMODULE_API mstime_t (*GetExpire)(RedisModuleKey *key) ATTR;`: a
@@ -227,40 +258,50 @@ rust_graph_deep::grammar! { C {
 
     declaration_statement:
         &(_body_head) _default_declaration
-        | &(declaration_specifiers user_type_name ("*" | IDENT)) specified_user_declaration
+        | &(declaration_specifiers user_type_name ("*" | IDENT | NAMING)) specified_user_declaration
         | &("typedef" user_type_name _declarator) typedef_user_declaration
-        | &(user_type_name IDENT) bare_user_declaration
+        | &(declaration_specifiers user_type_name pointed_name) specified_user_declaration
+        | &(declaration_specifiers user_type_name run_declarator parameter_list) specified_user_declaration
+        | &(user_type_name (IDENT | NAMING)) bare_user_declaration
         | _default_declaration,
+    /// `extern status_t (*run)(int);`
+    pointed_name: "(" "*" IDENT ")",
+    /// `status_t (CALL *run)(int) = NULL;`
+    run_declarator: "(" [IDENT] pointer _declarator ")",
     /// `static const Foo *f(void);`: a keyword-qualified typedef name.
     specified_user_declaration: declaration_specifiers user_type_name (_init_declarator % ",") ";",
     /// `buffer *buffer_new(int size);`: a typedef name and a pointer declarator.
     /// Only file scope accepts this: inside a function `x * y;` must stay a
     /// multiplication.
     user_pointer_declaration: user_type_name _pointer_named_declarator ("," _pointer_named_declarator)* ";",
-    _pointer_named_declarator: pointer* _named_declarator_head _declarator_suffix* attribute* ["=" _initializer] trailing_macro*,
+    _pointer_named_declarator: pointer* _named_declarator_head _declarator_suffix* _declarator_tail,
     /// `lua_State *(lua_newstate) (lua_Alloc f, void *ud);`: the declarator is
     /// parenthesised, so its name sits inside `(…)` and not directly after the
     /// pointers. The IDENT-only form read the parenthesis as a missing name and
     /// the whole prototype became an ERROR node.
-    _named_declarator_head: IDENT | parenthesized_declarator,
+    _named_declarator_head: IDENT | NAMING macro_name | parenthesized_declarator,
     /// `typedef Foo (*handler)(void);`: a typedef whose type is a typedef name.
     typedef_user_declaration: "typedef" user_type_name _init_declarator ("," _init_declarator)* ";",
     /// `Foo x;`: a typedef name and a named declarator. It never starts with a
     /// `*`, so `x * y;` in a function stays a multiplication.
     bare_user_declaration: user_type_name _named_init_declarator ("," _pointer_named_declarator)* ";",
-    _named_init_declarator: IDENT _declarator_suffix* attribute* ["=" _initializer] trailing_macro*,
+    _named_init_declarator: (IDENT | NAMING macro_name) _declarator_suffix* _declarator_tail,
     _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
     /// A typedef name where a type specifier is expected.
-    user_type_name: IDENT | TYPE_MACRO IDENT arguments,
+    user_type_name: (IDENT | TYPE_MACRO IDENT arguments) (_pointer_qualifier | _qualifying_macro)*,
     /// `register long long r4 __asm__("$4") = fd;`: a declarator may name the
     /// machine register it lives in, and the label sits where an attribute
     /// would, in front of the initializer.
     /// `REDISMODULE_API void * (*Alloc)(size_t n) REDISMODULE_ATTR;`: a macro
     /// after the declarator is an attribute suffix, not another declarator.
-    _init_declarator: _declarator attribute* [asm_label] ["=" _initializer] trailing_macro*,
+    _init_declarator: _declarator _declarator_tail,
+    /// Attributes, labels and macros come in any order: `THROW __asm("x") PURE`.
+    _declarator_tail: (attribute | asm_label | trailing_macro | _qualifying_macro)* ["=" _initializer (attribute | trailing_macro)*],
     asm_label: "asm" asm_label_arguments,
-    asm_label_arguments: "(" string ")",
+    asm_label_arguments: "(" (STR | IDENT [arguments])+ ")",
     _initializer: designated_field | designated_index | _expression@assign | initializer_list,
+    /// `= PROGRAM ".1"`: the macro is a string.
+    macro_string: IDENT string,
     /// The separator is optional because a macro element can carry its own
     /// comma: `A(1)` and `A(2)` on consecutive lines are two elements when `A`
     /// expands to `{ ... },`, which is how the Arm libm tables are written. A
@@ -279,7 +320,7 @@ rust_graph_deep::grammar! { C {
     /// `__asm__ __volatile__ ("..." : "=m"(x) : : "memory");`. The template and
     /// each operand are string literals, so the colons are separators rather
     /// than punctuation the expression grammar would have to swallow.
-    asm_statement: "asm" _asm_qualifier* asm_body ";",
+    asm_statement: "asm" _asm_qualifier* (asm_body | IDENT+) ";",
     _asm_qualifier: "volatile" | "inline" | "goto",
     asm_body: "(" [asm_template] _asm_operand_list* ")",
     /// A template is string literals with macros spliced between them:
@@ -293,12 +334,15 @@ rust_graph_deep::grammar! { C {
     declaration_specifiers: _declaration_specifier+,
     _declaration_specifier:
         "typedef" | "extern" | "static" | "auto" | "register" | "inline" | "_Noreturn"
-        | "_Thread_local" | "const" | "volatile" | "restrict" | "_Atomic"
+        | "_Thread_local" | "const" | "volatile" | "restrict"
+        | "_Atomic" [atomic_type]
+        | _qualifying_macro
         | "_Alignas" alignment_arguments
         | "__extension__"
         | attribute
         | type_specifier,
     alignment_arguments: "(" _expression ")",
+    atomic_type: "(" (&(type_name) type_name | user_type_name pointer*) ")",
 
     /// `__attribute__((packed, aligned(4)))` and `__declspec(dllexport)`.
     attribute: ("__attribute__" | "__declspec") attribute_arguments,
@@ -317,7 +361,10 @@ rust_graph_deep::grammar! { C {
         | "signed" | "unsigned" | "_Bool" | "_Complex" | "_Imaginary"
         | typeof_specifier
         | struct_or_union_specifier
+        | AGGREGATE macro_aggregate
         | enum_specifier,
+    /// `interface Shape : public Base {`: a macro stands for `struct`.
+    macro_aggregate: IDENT [arguments] IDENT* [":" (IDENT ","?)+] struct_body,
     typeof_specifier: "typeof" typeof_arguments,
     typeof_arguments: "(" _expression ")",
 
@@ -325,12 +372,18 @@ rust_graph_deep::grammar! { C {
     _body_head: _qualifier* ("struct" | "union" | "enum") [IDENT [arguments]] "{",
     _qualifier: "typedef" | "extern" | "static" | "const" | "volatile",
 
-    struct_or_union_specifier: ("struct" | "union") [_tag] [struct_body],
+    struct_or_union_specifier: ("struct" | "union") attribute* [_tag] [struct_body],
     // `struct TAG(node) {`: a macro makes the name.
     _tag:
-        &(IDENT arguments "{") IDENT arguments
+        &(IDENT arguments ("{" | "*" | IDENT)) IDENT arguments
         | IDENT,
-    struct_body: "{" (STATEMENT_MACRO macro_line | _struct_declaration | ";")* "}",
+    struct_body: "{" (STATEMENT_MACRO macro_line | NAMING macro_named_item | LABEL access_label | PARAMETERS constructor_declaration | GROUP member_group | _struct_declaration | ";")* "}",
+    /// `GROUP(, addrs, , int from; int to;);`
+    member_group: IDENT group_members ";",
+    group_members: "(" ([IDENT] ",")* MEMBERS _struct_declaration* ")",
+    access_label: IDENT ":",
+    /// `Point(int x, int y);` in a part of a header that is for C++.
+    constructor_declaration: IDENT parameter_list _declarator_tail ";",
     _struct_declaration:
         // Read before the other forms: each of them would read the body again,
         // and a body in a body would double that work at every level.
@@ -358,34 +411,39 @@ rust_graph_deep::grammar! { C {
     macro_field: IDENT,
     /// A struct member's declarator: no parameter list, so a bare field macro
     /// can never be mistaken for the start of `Foo Bar(...)`.
-    _member_declarator: pointer* _member_direct attribute* [trailing_macro] [":" _expression@assign],
+    _member_declarator: pointer* _member_direct _member_tail | _bit_width,
+    _member_tail: (attribute | trailing_macro)* [_bit_width | "=" _expression@assign],
+    /// `unsigned flags : 3, : 5;`: a field may have no name.
+    _bit_width: ":" _expression@assign (attribute | trailing_macro)*,
     /// A deprecation macro after a member's declarator: `char **names
     /// XML_DEPRECATED_MEMBER;`.
     /// `int log(const char *fmt, ...) MUST_CHECK PRINTF_LIKE(1, 2);`: an
     /// attribute under another name, which may take arguments of its own.
     trailing_macro: IDENT [arguments],
-    _member_direct: IDENT array_suffix* | parenthesized_declarator _declarator_suffix*,
-    _struct_declarator: _declarator attribute* [trailing_macro] [":" _expression@assign],
+    _member_direct: (IDENT | NAMING macro_name) array_suffix* | parenthesized_declarator _declarator_suffix*,
+    _struct_declarator: _declarator _member_tail | _bit_width,
 
-    enum_specifier: "enum" [IDENT] [enum_body],
+    enum_specifier: "enum" attribute* [IDENT] [enum_body],
     /// A macro of enumerators brings its own commas: `COLORS(ENTRY)`.
     enum_body: "{" (_enumerator ","?)* "}",
-    _enumerator: IDENT [arguments] attribute* ["=" _expression@assign],
+    _enumerator: IDENT [arguments] (attribute | _qualifying_macro)* ["=" _expression@assign],
 
     _declarator: pointer* direct_declarator,
-    pointer: "*" _pointer_qualifier*,
+    /// `^` is the pointer to a block.
+    pointer: ("*" | "^") (_pointer_qualifier | attribute | _qualifying_macro)*,
     _pointer_qualifier: "const" | "volatile" | "restrict",
     direct_declarator: _direct_base _declarator_suffix*,
-    _direct_base: IDENT | parenthesized_declarator,
+    _direct_base: IDENT | NAMING macro_name | parenthesized_declarator,
     parenthesized_declarator: "(" _pointed_declarator ")",
-    _pointed_declarator: &(IDENT "*") calling_convention _declarator | _declarator,
+    _pointed_declarator: &(IDENT "*") calling_convention _declarator | _qualifying_macro _declarator | _declarator,
     /// `int (WINAPI *run)(void *)`: how a pointed-to function is called.
     calling_convention: IDENT,
     _declarator_suffix: array_suffix | parameter_list,
     /// `int buf[static 1]`, `char canon[static 256]`: C99 array-parameter
     /// qualifiers sit between the brackets and the size, and musl uses the
     /// `static` form in every lookup prototype.
-    array_suffix: "[" array_qualifier* [_expression] "]",
+    array_suffix: "[" array_qualifier* [_array_size] "]",
+    _array_size: &("*" "]") "*" | _expression,
     array_qualifier: "static" | "const" | "volatile" | "restrict",
     parameter_list: "(" (_parameter % ",") ")",
     _parameter:
@@ -393,16 +451,20 @@ rust_graph_deep::grammar! { C {
         // parenthesised abstract declarator and matched nothing below, so every
         // prototype with a callback parameter kept an error node.
         &(declaration_specifiers parenthesized_abstract)
-            declaration_specifiers parenthesized_abstract abstract_suffix* attribute* trailing_macro*
-        | declaration_specifiers [user_type_name] [_declarator_or_abstract] attribute* trailing_macro*
+            declaration_specifiers parenthesized_abstract abstract_suffix* _parameter_tail
+        // `int run(int)`: the name is no type.
+        | &(declaration_specifiers IDENT parameter_list) declaration_specifiers _declarator _parameter_tail
+        | declaration_specifiers [user_type_name] [_declarator_or_abstract] _parameter_tail
         | user_parameter
         | "...",
     /// `Foo *self`, `Foo*`, `Foo`: a typedef name and either a named or an
     /// abstract declarator. `void *key __stored_key`: a macro after it is an
     /// attribute of the parameter (`__attribute__((unused))` under another
     /// name), and a parameter never ends with two names in a row otherwise.
-    user_parameter: [TYPE_ARGUMENT] user_type_name _declarator_or_abstract attribute* trailing_macro*,
-    _declarator_or_abstract: pointer* [direct_declarator] abstract_suffix*,
+    user_parameter: [TYPE_ARGUMENT] user_type_name _declarator_or_abstract _parameter_tail,
+    /// A header for C++ too may give a parameter a value.
+    _parameter_tail: (attribute | trailing_macro)* ["=" _expression@assign],
+    _declarator_or_abstract: pointer* [&(parenthesized_abstract) parenthesized_abstract | direct_declarator] abstract_suffix*,
 
     /// `*`, `**`, `*(*)(void)`: pointers, an optional parenthesised part and
     /// suffixes. It always starts with a `*`, so a `(` after a type id is still
@@ -482,8 +544,10 @@ rust_graph_deep::grammar! { C {
     /// expression, so the declaration was read as a merge and the whole family
     /// of `for` loops over a user type was an error node (46 rows in one
     /// croaring header, every bitset loop on the corpus).
-    _for_init: _for_declaration | &(user_type_name IDENT) _for_user_declaration | _expression,
+    _for_init: &(declaration_specifiers user_type_name ("*" | IDENT)) _for_specified_declaration | _for_declaration | &(user_type_name IDENT) _for_user_declaration | _expression,
     _for_declaration: declaration_specifiers (_init_declarator % ","),
+    /// `for (const node *p = first; p; p = p->next)`
+    _for_specified_declaration: declaration_specifiers user_type_name (_init_declarator % ","),
     _for_user_declaration: user_type_name (_named_init_declarator % ","),
     /// `(w LS 24)`: a macro can spell the operator (`#define LS <<`), so an
     /// identifier sits between two operands. No C expression puts two operands
@@ -512,7 +576,7 @@ rust_graph_deep::grammar! { C {
         shift: left "<<" | GT_JOINED ">" => binary_expression,
         add: left "+" | "-" => binary_expression,
         mul: left "*" | "/" | "%" => binary_expression,
-        unary: prefix "!" | "~" | "-" | "+" | "*" | "&" => unary_expression,
+        unary: prefix "__real__" | "__imag__" | "!" | "~" | "-" | "+" | "*" | "&" => unary_expression,
         prefix "++" | "--" => update_expression,
         postfix "++" | "--" => update_expression,
         postfix arguments => call_expression,
@@ -527,11 +591,12 @@ rust_graph_deep::grammar! { C {
         | &(user_cast_head (IDENT | NUMBER | STR | CHAR_LITERAL | "sizeof" | "~" | "!")) user_cast_expression
         // `(word)(unsigned char)in[3]`: a cast of a cast.
         | &(user_cast_head cast_type) user_cast_expression
-        | &(user_cast_head user_cast_head (IDENT | NUMBER)) user_cast_expression
+        | &(user_cast_head user_cast_head (IDENT | NUMBER | "{")) user_cast_expression
         | sizeof_expression
         | alignof_expression
         | parenthesized_expression
         | string
+        | &(IDENT STR) macro_string
         | _name
         | NUMBER
         | CHAR_LITERAL,
@@ -590,9 +655,18 @@ rust_graph_deep::grammar! { C {
     _argument:
         &(IDENT NUMBER) platform_version
         | TYPE_ARGUMENT _user_cast_type
+        | PARAMETERS (parameter_list | prototype_argument)
+        | designated_field
+        | SELECTOR (IDENT ":")+
+        | BLOCK compound_statement
+        | initializer_list
         | &(type_name) type_name
-        // `make(size FROM_HERE)`: a macro that brings more arguments.
-        | _expression@assign trailing_macro*,
+        | "%" (NUMBER | IDENT)
+        // `make(size FROM_HERE)`: a macro that brings more arguments, and
+        // `OPTIONS(NONE AVAILABLE(15.0) = 1)`.
+        | _expression@assign trailing_macro* ["=" _expression@assign],
+    /// `int NOTHROW(run(int n)) {`: a macro is given all but the type.
+    prototype_argument: IDENT parameter_list,
     /// `__builtin_available(macOS 10.9, iOS 7, *)`: the versions it asks for.
     /// The `*` that ends the list stands for every other platform.
     platform_version: &(IDENT NUMBER "," "*") IDENT NUMBER "," "*" | IDENT NUMBER,
@@ -631,6 +705,11 @@ pub(super) fn spell(c: &mut Cursor) -> Kind {
         }
         b'0'..=b'9' => {
             number(c, false);
+            // `AVAILABLE(macos(10.13.4))`
+            while c.peek() == b'.' && c.peek_at(1).is_ascii_digit() {
+                c.bump();
+                c.eat_while(|byte| byte.is_ascii_digit());
+            }
             NUMBER
         }
         b'.' if c.peek_at(1).is_ascii_digit() => {
@@ -684,6 +763,9 @@ fn keyword(text: &[u8]) -> Kind {
         b"__attribute" | b"__attribute__" => KW_ATTRIBUTE,
         b"__declspec" => KW_DECLSPEC,
         b"__extension__" => KW_EXTENSION,
+        b"__real" | b"__real__" => KW_REAL,
+        b"__imag" | b"__imag__" => KW_IMAG,
+        b"__complex" | b"__complex__" => KW_COMPLEX,
         b"asm" | b"__asm" | b"__asm__" => KW_ASM,
         b"typeof" | b"__typeof" | b"__typeof__" => KW_TYPEOF,
         b"auto" => KW_AUTO,
@@ -1008,6 +1090,7 @@ mod kinds {
     #[test]
     fn a_macro_may_take_part_in_any_declaration() {
         for (src, name, text) in [
+            ("enum state next(int n) { state_t made = first(n); return made; }", "compound_statement", "{ state_t made = first(n); return made; }"),
             ("char *join(const char *fmt, ...) MUST_CHECK PRINTF_LIKE(1, 2);", "trailing_macro", "MUST_CHECK"),
             ("void log(const char *fmt, ...) PRINTF_LIKE(1, 2);", "trailing_macro", "PRINTF_LIKE(1, 2)"),
             ("status_t start(int n) MUST_CHECK;", "trailing_macro", "MUST_CHECK"),
@@ -1037,7 +1120,8 @@ mod kinds {
             ("int f(MAP(node) *map);", "user_type_name", "MAP(node)"),
             ("void f(void) { p = make(node *, 3); }", "user_type_name", "node"),
             ("void f(void) { EACH { step(x); } }", "macro_block_statement", "EACH { step(x); }"),
-            ("int f(UNUSED node *n) { return 1; }", "user_parameter", "node *n"),
+            ("int f(UNUSED node *n) { return 1; }", "macro_specifier", "UNUSED"),
+            ("struct EXPORTED node { int id; };", "struct_or_union_specifier", "struct EXPORTED node { int id; }"),
             ("int f(node *n UNUSED FAST) { return 1; }", "trailing_macro", "UNUSED"),
             ("struct TAG(node) { int a; };", "arguments", "(node)"),
             ("enum color { COLORS(ENTRY) LAST };", "arguments", "(ENTRY)"),
