@@ -130,7 +130,7 @@ impl Brackets<'_> {
 
     /// The class or the `enum` whose keyword is at `index`.
     pub fn class(&self, index: usize) -> Class {
-        let mut at = index + 1;
+        let mut at = self.macro_end(index);
         if matches!(self.kind(at), KW_CLASS | KW_STRUCT) {
             at += 1;
         }
@@ -150,7 +150,8 @@ impl Brackets<'_> {
             let after = self.macro_end(at);
             let next = self.attribute(after);
             let rest = self.name(next);
-            let heads = matches!(self.kind(rest), LBRACE | COLON | KW_FINAL | IDENT) && self.kind(rest + 1) != NUMBER;
+            let more = self.kind(rest) == LPAREN && self.kind(self.past(rest)) == IDENT;
+            let heads = after > at + 1 || more || matches!(self.kind(rest), LBRACE | COLON | KW_FINAL | IDENT) && self.kind(rest + 1) != NUMBER;
             if rest == next || !heads || (self.kind(rest) == IDENT && self.name(rest) > rest && self.kind(self.name(rest)) == LPAREN) {
                 break;
             }
@@ -182,7 +183,11 @@ impl Brackets<'_> {
             let at = types.end;
             let attribute = self.attribute(at);
             types.end = match self.kind(at) {
+                // `BEGIN_NAMESPACE [[nodiscard]] int f();`
+                ATTRIBUTE_OPEN if types.user.is_some() => return types,
                 _ if attribute > at => attribute,
+                // `Incrementable auto step`
+                KW_AUTO if types.user.is_some() => at + 1,
                 kind if is_basic(kind) || kind == KW_AUTO => {
                     if types.user.is_some() {
                         return types;
@@ -209,9 +214,16 @@ impl Brackets<'_> {
                     types.built_in = true;
                     self.macro_end(at)
                 }
+                // `inline DEPRECATED("...") int f();`
+                IDENT if types.specified && !types.typed() && self.is_called_macro(at) => self.macro_end(at),
+                // `interface Shape : public Base {`
+                IDENT if !types.typed() && self.is_interface(at) => {
+                    types.built_in = true;
+                    self.class(at).end
+                }
                 IDENT | GLOBAL if !types.typed() || self.is_macro_type(at) => {
                     let end = self.name(at);
-                    if end == at + 1 && self.is_macro(at) {
+                    if end == at + 1 && (types.typed() || self.is_macro(at)) {
                         end
                     } else if types.typed() {
                         return types;
@@ -219,7 +231,7 @@ impl Brackets<'_> {
                         types.user = Some((at, end));
                         // What follows belongs to the name, not to the keywords.
                         let mut end = end;
-                        while matches!(self.kind(end), KW_CONST | KW_VOLATILE) {
+                        while matches!(self.kind(end), KW_CONST | KW_VOLATILE | KW_CONSTEXPR) {
                             end += 1;
                         }
                         types.end = end;
@@ -239,7 +251,8 @@ impl Brackets<'_> {
     /// `typedef REMOVE_CONST(T) Plain;` and `static DEFINE_LOCK(lock);`.
     fn names_type(&self, index: usize) -> bool {
         let end = self.macro_end(index);
-        let named = self.kind(end) == IDENT && matches!(self.kind(end + 1), SEMI | ASSIGN);
+        let name = if self.kind(end) == STAR { end + 1 } else { end };
+        let named = self.kind(name) == IDENT && matches!(self.kind(name + 1), SEMI | ASSIGN);
         end > index + 1 && (named || self.kind(end) == SEMI && self.kind(index.wrapping_sub(1)) == KW_STATIC)
     }
 
@@ -252,18 +265,123 @@ impl Brackets<'_> {
                 let end = self.name(next);
                 matches!(self.kind(end), IDENT | STAR | AMP | ANDAND | GLOBAL | KW_OPERATOR | KW_CONST)
                     || self.kind(end) == LPAREN && self.constructs(next, end)
+                    || self.kind(end) == LPAREN && matches!(self.kind(end + 1), STAR | AMP | ANDAND) && self.wraps(end)
+                    || self.kind(next) == IDENT && end == next + 1 && self.is_macro(next)
             }
             KW_CONST | KW_VOLATILE => {
                 let end = self.name(next + 1);
-                is_basic(self.kind(next + 1)) || end > next + 1 && matches!(self.kind(end), IDENT | STAR | AMP | ANDAND)
+                is_basic(self.kind(next + 1))
+                    || matches!(self.kind(next + 1), KW_TYPENAME | KW_CLASS | KW_STRUCT | KW_UNION | KW_ENUM | KW_AUTO | KW_DECLTYPE)
+                    || end > next + 1 && matches!(self.kind(end), IDENT | STAR | AMP | ANDAND)
+            }
+            // `Size constexpr limit = 3;`: the word is the type itself.
+            KW_CONSTEXPR | KW_STATIC | KW_INLINE => {
+                let name = next + 1;
+                !(self.kind(name) == IDENT && matches!(self.kind(name + 1), ASSIGN | SEMI | COMMA | LBRACKET))
             }
             kind => is_specifier(kind) && kind != KW_ATTRIBUTE && kind != KW_ALIGNAS,
         }
     }
 
+    /// Whether a macro with arguments stands among specifiers at `index`.
+    fn is_called_macro(&self, index: usize) -> bool {
+        let end = self.macro_end(index);
+        let name = self.name(end);
+        end > index + 1
+            && (is_specifier(self.kind(end)) && !matches!(self.kind(end), KW_ATTRIBUTE | KW_ALIGNAS)
+                || name > end && matches!(self.kind(name), IDENT | STAR | AMP | ANDAND | GLOBAL | KW_OPERATOR))
+    }
+
+    /// Whether the macro at `index` stands for `struct`:
+    /// `MIDL_INTERFACE("...") Shape : public Base {`.
+    pub fn is_interface(&self, index: usize) -> bool {
+        let start = self.macro_end(index);
+        let end = self.name(start);
+        self.kind(index) == IDENT
+            && self.kind(start) == IDENT
+            && match self.kind(end) {
+                COLON if matches!(self.kind(end + 1), KW_PUBLIC | KW_PRIVATE | KW_PROTECTED | KW_VIRTUAL) => {
+                    self.kind(self.find(end, end + 64, |kind| matches!(kind, LBRACE | SEMI))) == LBRACE
+                }
+                // `interface Shape { int area(); };`, where `Shape shape{1};` has a value.
+                LBRACE => self.kind(self.past(end)) == SEMI && self.is_block(end),
+                _ => false,
+            }
+    }
+
+    /// Whether the braces at `open` hold statements rather than values.
+    pub fn is_block(&self, open: usize) -> bool {
+        let close = self.mate(open);
+        self.kind(open) == LBRACE && self.find(open + 1, close, |kind| kind == SEMI) < close
+    }
+
+    /// Whether two words are side by side in the brackets at `open`: `(int fd)`.
+    fn holds_two_words(&self, open: usize) -> bool {
+        let word = |at: usize| self.kind(at) == IDENT || is_basic(self.kind(at));
+        (open + 1..self.mate(open)).any(|at| word(at) && word(self.pointers(at + 1)))
+    }
+
+    /// Whether the block at `open`, which a macro heads, holds declarations and
+    /// no statements: `BEGIN_NAMESPACE {`, `DECLARE_INTERFACE(Shape) {`.
+    pub fn holds_members(&self, open: usize, called: bool) -> bool {
+        let (mut at, close, mut starts, mut found) = (open + 1, self.mate(open), true, false);
+        while at < close {
+            let kind = self.kind(at);
+            if starts {
+                let calls = kind == IDENT && self.kind(at + 1) == LPAREN;
+                let values = calls.then(|| self.past(at + 1)).filter(|&next| self.kind(next) == LPAREN);
+                // `CALL(run)(fd, size);` declares nothing.
+                let declares = values.is_some_and(|next| self.kind(self.past(next)) != SEMI || self.holds_two_words(next));
+                match kind {
+                    KW_PUBLIC | KW_PRIVATE | KW_PROTECTED | KW_VIRTUAL | KW_TEMPLATE | KW_NAMESPACE => return true,
+                    KW_IF | KW_FOR | KW_WHILE | KW_SWITCH | KW_DO | KW_RETURN => return false,
+                    _ if declares => return true,
+                    _ if calls => return false,
+                    _ => found = true,
+                }
+            }
+            starts = matches!(kind, SEMI | COLON | LBRACE);
+            at = self.past(at);
+        }
+        found && !called
+    }
+
+    /// Whether the brackets at `open` are followed by the parameters or the
+    /// length of what is declared in them: `(*name)(int)`.
+    pub fn wraps(&self, open: usize) -> bool {
+        matches!(self.kind(self.past(open)), LPAREN | LBRACKET) && self.past(open) > open + 2
+    }
+
+    /// Whether the brackets at `open` hold a pointer to a function: `(*name)(int)`.
+    pub fn points(&self, open: usize) -> bool {
+        self.wraps(open)
+            && self.kind(self.past(open)) == LPAREN
+            && (self.kind(open + 1) == STAR || self.kind(open + 1) == IDENT && self.kind(open + 2) == STAR)
+    }
+
     /// Whether the word at `index`, after a type, is a macro before a name.
     fn is_macro_type(&self, index: usize) -> bool {
-        self.kind(index) == IDENT && matches!(self.kind(index + 1), IDENT | KW_OPERATOR | KW_INLINE | KW_STATIC | KW_CONST) 
+        self.kind(index) == IDENT
+            && match self.kind(index + 1) {
+                IDENT => {
+                    let (word, next) = (self.level(index), self.level(index + 1));
+                    let sure = || self.kind(index + 2) == LPAREN && self.parameters(index + 2, false);
+                    word > next || (word > 0 || next == 0) && self.kind(index + 2) == IDENT || word == next && sure()
+                }
+                STAR | AMP => self.level(index) == 2,
+                kind => matches!(kind, KW_OPERATOR | KW_INLINE | KW_STATIC | KW_CONST | KW_CONSTEXPR),
+            }
+    }
+
+    /// How much the word at `index` looks like a macro: `WINAPI` more than
+    /// `__cdecl`, and that more than `name`.
+    pub fn level(&self, index: usize) -> u8 {
+        let text = self.text(index);
+        match text {
+            _ if text.len() > 1 && !text.iter().any(u8::is_ascii_lowercase) => 2,
+            [b'_', b'_', ..] => 1,
+            _ => 0,
+        }
     }
 
     /// The end of what follows a type without naming anything: `*const &`, `(*)[3]`,
@@ -275,7 +393,7 @@ impl Brackets<'_> {
                 STAR | AMP | ANDAND | KW_CONST | KW_VOLATILE | ELLIPSIS => at + 1,
                 KW_NOEXCEPT => self.macro_end(at),
                 LBRACKET if self.opens(at) => self.past(at),
-                LPAREN if self.opens(at) && (matches!(self.kind(at + 1), STAR | AMP | ANDAND) || self.member_pointer(at + 1).is_some() || self.parameters(at, all)) => self.past(at),
+                LPAREN if self.opens(at) && (matches!(self.kind(at + 1), STAR | AMP | ANDAND) || self.kind(at + 1) == IDENT && self.kind(at + 2) == STAR && self.kind(self.past(at)) == LPAREN || self.member_pointer(at + 1).is_some() || self.parameters(at, all)) => self.past(at),
                 IDENT | GLOBAL => match self.member_pointer(at) {
                     Some(end) => end,
                     None => return at,
@@ -396,6 +514,28 @@ impl Brackets<'_> {
         open
     }
 
+    /// The end of `requires A<T> && (B || C)`, whose `requires` is at `index`.
+    fn constraint(&self, index: usize) -> usize {
+        let mut at = index + 1;
+        loop {
+            while self.kind(at) == BANG {
+                at += 1;
+            }
+            let end = match self.kind(at) {
+                KW_REQUIRES => {
+                    let body = if self.kind(at + 1) == LPAREN { self.past(at + 1) } else { at + 1 };
+                    if self.kind(body) == LBRACE { self.past(body) } else { body }
+                }
+                LPAREN => self.past(at),
+                _ => self.name(at),
+            };
+            if end == at || !matches!(self.kind(end), ANDAND | OROR) {
+                return end;
+            }
+            at = end + 1;
+        }
+    }
+
     /// The end of what may follow the parameters of a function.
     pub fn tail(&self, index: usize) -> usize {
         let mut at = index;
@@ -405,6 +545,7 @@ impl Brackets<'_> {
                 _ if attribute > at => attribute,
                 KW_CONST | KW_VOLATILE | KW_MUTABLE | KW_CONSTEXPR | KW_OVERRIDE | KW_FINAL | AMP | ANDAND => at + 1,
                 KW_NOEXCEPT | KW_THROW | IDENT => self.macro_end(at),
+                KW_REQUIRES => self.constraint(at),
                 ARROW => {
                     let types = self.types(at + 1);
                     if !types.typed() {

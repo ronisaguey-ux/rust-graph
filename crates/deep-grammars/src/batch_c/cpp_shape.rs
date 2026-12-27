@@ -145,7 +145,15 @@ impl<'a> Shaper<'a> {
             }
             KW_PUBLIC | KW_PRIVATE | KW_PROTECTED => self.code.find(index, to, |kind| kind == COLON) + 1,
             KW_IF | KW_WHILE | KW_SWITCH => {
-                let open = if self.kind(next) == KW_CONSTEXPR { next + 1 } else { next };
+                let open = if self.kind(next) == KW_CONSTEXPR {
+                    next + 1
+                } else if self.kind(next) == IDENT && self.kind(next + 1) == LPAREN {
+                    // `if CONSTEXPR (ready) {`
+                    self.mark(next, SPECIFIER);
+                    next + 1
+                } else {
+                    next
+                };
                 self.condition(open);
                 self.code.past(open)
             }
@@ -208,9 +216,20 @@ impl<'a> Shaper<'a> {
         let end = self.semicolon(index, to);
         let equals = self.code.find(index, end, |kind| kind == ASSIGN);
         if equals < end {
+            // `using Pointer NODEBUG = T *;`
+            let mut at = index + 2;
+            while at < equals {
+                at = if self.kind(at) == IDENT { self.macro_use(at) } else { self.code.past(at) };
+            }
             self.type_id(equals + 1, end - 1);
         } else {
             self.name(index + 1, end);
+            // `using ::tm IF_IT_EXISTS;`
+            for at in index + 2..end {
+                if self.kind(at) == IDENT && self.kind(at - 1) == IDENT {
+                    self.mark(at, QUALIFIER);
+                }
+            }
             // `using ns::LITERAL(_km);`
             let open = self.code.find(index, end, |kind| kind == LPAREN);
             if open < end {
@@ -259,7 +278,11 @@ impl<'a> Shaper<'a> {
         while at < close {
             let end = self.semicolon(at, close);
             let arrow = self.code.find(at, end, |kind| kind == ARROW);
-            if self.kind(at) == LBRACE && arrow < end {
+            let block = if self.kind(at + 1) == LPAREN { self.code.past(at + 1) } else { at + 1 };
+            if self.kind(at) == KW_REQUIRES && self.kind(block) != LBRACE {
+                self.mark(at, NESTED);
+                self.requires(at, end - 1);
+            } else if self.kind(at) == LBRACE && arrow < end {
                 self.expression(at, arrow);
                 self.type_id(arrow + 1, end - 1);
             } else {
@@ -284,6 +307,8 @@ impl<'a> Shaper<'a> {
     /// body or its `;`.
     pub fn body(&mut self, index: usize, to: usize) -> usize {
         let mut at = self.tail(index);
+        let tries = self.kind(at) == KW_TRY;
+        at += usize::from(tries);
         if self.kind(at) == COLON {
             at += 1;
             while at < to {
@@ -308,11 +333,35 @@ impl<'a> Shaper<'a> {
             return self.semicolon(at, to);
         }
         self.items(at + 1, self.code.mate(at), Place::Block);
-        self.code.past(at)
+        at = self.code.past(at);
+        while tries && self.kind(at) == KW_CATCH && self.kind(self.code.past(at + 1)) == LBRACE {
+            self.parameters(at + 1);
+            at = self.code.past(at + 1);
+            self.items(at + 1, self.code.mate(at), Place::Block);
+            at = self.code.past(at);
+        }
+        at
     }
 
     /// A declaration, a macro or an expression.
     fn general(&mut self, index: usize, to: usize, place: Place<'a>) -> usize {
+        // `explicit Box(T *) -> Box<T>;`
+        let guide = index + usize::from(self.kind(index) == KW_EXPLICIT);
+        if self.kind(guide) == IDENT {
+            let open = guide + 1;
+            if place != Place::Block && self.kind(open) == LPAREN && self.kind(self.code.past(open)) == ARROW {
+                self.mark(index, SPECIAL);
+                self.parameters(open);
+                let end = self.tail(self.code.past(open));
+                return self.semicolon(end, to);
+            }
+        }
+        // `METHOD(Close)(THIS) PURE;` in the members of a macro.
+        if place == Place::Class(b"") && self.code.level(index) == 2 && self.kind(index + 1) == LPAREN && self.kind(self.code.past(index + 1)) == LPAREN {
+            if let Some(end) = self.expands(index, to, place) {
+                return end;
+            }
+        }
         if let Some(types) = self.declares(index, place) {
             return self.declaration(index, to, types, place);
         }
@@ -358,7 +407,11 @@ impl<'a> Shaper<'a> {
             }
             MACRO_CALL => end + 1,
             BLOCK_MACRO => {
-                self.items(end + 1, self.code.mate(end), Place::Block);
+                let members = place != Place::Block && self.code.holds_members(end, called);
+                if members {
+                    self.mark(end, MEMBERS);
+                }
+                self.items(end + 1, self.code.mate(end), if members { Place::Class(b"") } else { Place::Block });
                 self.code.past(end)
             }
             _ => end,
@@ -395,6 +448,14 @@ impl<'a> Shaper<'a> {
                 types.end = start;
                 return Some(types);
             }
+            // `HIDDEN Foo(int);` in the class `Foo`.
+            let hidden = matches!(place, Place::Class(name) if self.text_is(end, name)) && self.kind(end + 1) == LPAREN && end == start + 1;
+            if hidden {
+                types.user = None;
+                types.specified = true;
+                types.end = end;
+                return Some(types);
+            }
         }
         let at = types.end;
         if !types.typed() {
@@ -412,6 +473,8 @@ impl<'a> Shaper<'a> {
                 tail if self.kind(tail) == ASSIGN && !matches!(self.kind(tail + 1), KW_DEFAULT | KW_DELETE | NUMBER) => EOF,
                 tail => self.kind(tail),
             },
+            // `END_NAMESPACE BEGIN_NAMESPACE {`
+            LBRACE if self.code.is_block(end) => EOF,
             after => after,
         };
         let ends = matches!(last, SEMI | ASSIGN | COMMA | LPAREN | LBRACE | LBRACKET | COLON | KW_ASM | KW_TRY)
@@ -430,6 +493,8 @@ impl<'a> Shaper<'a> {
             LBRACKET => types.built_in,
             SEMI => types.specified || !block,
             COLON | COMMA => types.built_in,
+            // `Stream *(*open)(int)`
+            _ if self.kind(name) == LPAREN && name > at && self.code.points(name) => true,
             _ => self.kind(name) == LPAREN && types.specified && name > at || self.kind(name) == LBRACKET && types.built_in && name > at,
         };
         declares.then_some(types)
@@ -508,6 +573,10 @@ impl<'a> Shaper<'a> {
     /// arguments of a constructor.
     pub fn constructed(&self, open: usize, place: Place<'a>) -> bool {
         self.kind(open) == LPAREN && !self.code.parameters(open, place != Place::Block)
+    }
+
+    fn text_is(&self, index: usize, name: &[u8]) -> bool {
+        self.kind(index) == IDENT && self.code.text(index) == name
     }
 
     pub fn is_scoped(&self, start: usize, end: usize) -> bool {
