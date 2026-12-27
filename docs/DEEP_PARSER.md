@@ -653,8 +653,8 @@ on a symbol the source does not contain. With it, the fallback count on that
 tree went from 99 to 91, and the remaining ones name a real gap (a `var`
 binding, an event shape).
 
-What `auto` picks today: **Python, JavaScript, TypeScript, TSX and Rust**.
-Go, Java, C, C++, PHP and Ruby have tables and are reachable with `--deep`, but
+What `auto` picks today: **Python, JavaScript, TypeScript, TSX, Rust and
+Clojure**. The other 38 languages have tables and are reachable with `--deep`, but
 their records still lose real facts on enough files that choosing them
 automatically would cost a second parse and then discard it. Each is measured,
 and the numbers are in the branch notes and in `lang_for`'s comment.

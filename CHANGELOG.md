@@ -5,6 +5,29 @@ Ubuntu 24.04.4 LTS, Intel Core i7-8550U, 8 cores, `x86_64-unknown-linux-musl`,
 rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 §10 and §11.
 
+## [Unreleased]
+
+### Fixed
+
+- **A large module no longer takes quadratic time.** The resolver compared every
+  attribute access with every other one, and the guard copied each candidate
+  symbol. One 8.4 MB Python file now builds in 3.9 s instead of 40.5 s (AMD
+  Ryzen 5 7520U, 2026-12-26). Trees of ordinary files take the same time.
+- **Languages do not share a family number.** Elixir had COBOL's and Swift had
+  Java's, so a call could bind in a file of the other language.
+- **Bound names are not references.** Names bound by a comprehension, closure,
+  `let`, match arm, receiver or local declaration were recorded as references to
+  a symbol of the same name.
+- **A bare name in a Python function is never a method of its class**, and
+  `import *` hands on every name without a leading underscore.
+- **TypeScript `as` and `satisfies` name a type**, and only an object literal
+  opens member symbols.
+
+### Added
+
+- `rust-graph-deep-scan bench LIST --rounds N` times whole-corpus parser passes
+  the way the harnesses of the other parsers do.
+
 ## [0.2.2] - 2026-11-09
 
 ### Fixed
