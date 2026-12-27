@@ -20,6 +20,19 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **Zig is read as a language.** Both readers cut a file into the same tokens and
+  build one tree, so a pass that wrote every name of a line, and calls that the
+  source does not hold, is gone. Without it 1,012 of the 1,020 Zig files of the
+  corpus fell back to the lexer; none does now. The graph of zls has 3,718 call
+  edges, where the line reader found 1,250 and `--deep` wrote 14,057, most of them
+  untrue. Its 357 types are classes with their methods, and its 301 imports are
+  there. A method is found through the type of a variable or a field, and a file is
+  a type as well.
+- **C and C++ read past more macros.** A macro may stand beside a declarator, open
+  a body, make a member or join two strings, and C++ knows constraints and
+  `decltype` in types. Of the 15,005 files of the Zig corpus, most of them C
+  headers, 1,248 fell back to the lexer, now 114 do. A comment behind an
+  `#include` is no part of its path any more.
 - **Objective-C and Objective-C++ are read from the grammar.** Blocks, literals,
   casts, lambdas, C++ classes, `new` and `delete`, and functions with a macro
   before or behind their name are in the tree now, so nothing is guessed from the
