@@ -485,30 +485,238 @@ impl Shaper {
         self.judged[heads[0].1..open].fill(true);
         self.bodies.push(open);
         true
+    }
+
+    /// Marks the macros among the words before `name` that the grammar cannot
+    /// tell from the type. It takes some at file scope, unless `strict`.
+    fn settle(&mut self, parts: &[Span], name: Option<usize>, strict: bool) {
+        let before = &parts[..name.unwrap_or(parts.len())];
+        let star = before.iter().position(|part| part.0 == Part::Pointer).unwrap_or(before.len());
+        // `char *COUNTED(n) names`
+        for part in before[star..].iter().filter(|part| matches!(part.0, Part::Word | Part::Called)) {
+            self.mark(part.1, QUALIFIER);
+        }
+        let head = &before[..star];
+        let word = |index: &usize| head[*index].0 == Part::Word;
+        let typed = head.iter().position(|part| part.0 == Part::Type).or_else(|| {
+            (0..head.len()).rev().filter(word).min_by_key(|&index| self.level(head[index].1))
+        });
+        let Some(typed) = typed else { return };
+        // `vector_t __attribute__((const)) load(int n)`
+        for part in head[typed..].iter().filter(|_| head[typed].0 == Part::Word) {
+            if matches!(self.kind(part.1), KW_ATTRIBUTE | KW_DECLSPEC) {
+                self.mark(part.1, QUALIFIER);
+            }
+        }
+        for index in (0..head.len()).filter(|&index| index != typed && head[index].0 == Part::Called) {
+            self.mark(head[index].1, QUALIFIER);
+        }
+        let others: Vec<usize> = (0..head.len()).filter(word).filter(|&index| index != typed).collect();
+        let leading = others.iter().filter(|&&index| index < typed).count();
+        let supported = match others.len() {
+            _ if strict => others.is_empty(),
+            0 | 1 => true,
+            2 => leading == 2 && others == [0, 1],
+            _ => false,
+        };
+        if !supported {
+            for index in others {
+                self.mark(head[index].1, QUALIFIER);
+            }
+        }
+    }
+
+    /// Judges the parameters in the parentheses at `open`.
+    fn parameters(&mut self, open: usize) {
+        let close = self.mates[open];
+        let mut from = open + 1;
+        while from < close {
+            let mut to = from;
+            while to < close && self.kind(to) != COMMA {
+                to = self.mates[to].max(to) + 1;
+            }
+            self.parameter(from, to);
+            from = to + 1;
+        }
+    }
+
+    fn parameter(&mut self, from: usize, to: usize) {
+        let (parts, end) = self.parts(from, to);
+        let references = parts.iter().map(|part| part.1).filter(|&at| self.kind(at) == AMP);
+        self.annotations.extend(references.collect::<Vec<_>>());
+        if let ([(Part::Called, start, _)], true) = (&parts[..], end == to) {
+            // `run(CHECKED(int *, n), int m)`
+            return self.mark(*start, TYPE_MACRO);
+        }
+        if parts.len() < 2 || !matches!(self.kind(end), COMMA | RPAREN | LBRACKET) {
+            return;
+        }
+        let words: Vec<usize> = (0..parts.len()).filter(|&index| parts[index].0 == Part::Word).collect();
+        // The name comes after the type, the pointers and what qualifies them.
+        let fixed = parts.iter().rposition(|part| match part.0 {
+            Part::Pointer | Part::Type => true,
+            Part::Specifier => !matches!(self.kind(part.1), KW_ATTRIBUTE | KW_DECLSPEC),
+            _ => false,
+        });
+        let typed = parts.iter().any(|part| part.0 == Part::Type);
+        let pointed = parts.iter().any(|part| part.0 == Part::Pointer);
+        let after = match fixed {
+            Some(fixed) if typed || pointed || words.first().is_some_and(|&first| first < fixed) => fixed,
+            _ => words.first().copied().unwrap_or(0),
+        };
+        // `int run(int)`
+        let function = parts.iter().rposition(|part| part.0 == Part::Called && self.holds_parameters(part.1 + 1)).filter(|&index| index > after);
+        if let Some(index) = function {
+            self.settle(&parts, function, true);
+            return self.parameters(parts[index].1 + 1);
+        }
+        let names = words.iter().copied().filter(|&index| index > after);
+        // `void *key __stored_key`: the plainest spelling is the name.
+        let plain = |level: u8| names.clone().rfind(|&index| self.level(parts[index].1) <= level);
+        let name = plain(0).or_else(|| plain(1)).or_else(|| names.clone().next_back());
+        // One macro before a type is `inside`'s to judge.
+        if self.before(from, 1) != EOF && parts[0].0 == Part::Word && Some(0) != name && self.annotates(from + 1, Area::File) {
+            let rest = &parts[1..];
+            let plain = rest.iter().filter(|part| matches!(part.0, Part::Word | Part::Called)).count();
+            // `make(OUT node_t **first)`: the macro is a part of the parameter.
+            let directed = parts[1].0 == Part::Word && pointed && name.is_some();
+            if !directed && (typed || name.is_some()) && plain <= usize::from(!typed) + usize::from(name.is_some()) {
+                return;
+            }
+        }
+        self.settle(&parts, name, true);
+    }
+
+    /// Judges the words after a pointer in parentheses, and a macro before one:
+    /// `int (*NONNULL run)(void)`, `void (CALL run)(void)`.
+    fn pointed(&mut self, at: usize, area: Area) {
+        let (parts, end) = self.parts(at + 1, self.mates[at]);
+        let declares = matches!(area, Area::File | Area::Members) && self.kind(self.mates[at] + 1) == LPAREN;
+        if declares {
+            self.parameters(self.mates[at] + 1);
+        }
+        // `(*mask & bit)`
+        let operates = !declares && parts.iter().skip_while(|part| part.0 == Part::Pointer).any(|part| part.0 == Part::Pointer);
+        match parts[..] {
+            _ if operates => {}
+            [(Part::Pointer, ..), .., (last, start, _)] if end == self.mates[at] || self.kind(end) == LBRACKET => {
+                if last == Part::Called && declares && !self.holds_parameters(start + 1) {
+                    self.mark(start, NAMING);
+                }
+                for part in &parts[..parts.len() - 1] {
+                    if matches!(part.0, Part::Word | Part::Called) {
+                        self.mark(part.1, QUALIFIER);
+                    }
+                }
+            }
+            [(Part::Word, start, _), (Part::Word, ..)] if declares && end == self.mates[at] && self.kind(end + 2) != RPAREN => {
+                self.mark(start, QUALIFIER);
+            }
+            _ => {}
+        }
+    }
+
+    /// `} ALIGNED(8);`: what stands between a body and the end of the item.
+    fn trailing(&mut self, at: usize) {
+        let (parts, end) = self.parts(at, self.code.len());
+        if !matches!(self.kind(end), SEMI | COMMA | ASSIGN | LBRACKET) {
+            return;
+        }
+        let name = parts.iter().position(|part| part.0 == Part::Word && (self.level(part.1) == 0 || parts.len() == 1));
+        for part in &parts[..name.unwrap_or(parts.len())] {
+            if matches!(part.0, Part::Word | Part::Called) {
+                self.mark(part.1, QUALIFIER);
+            }
+        }
+    }
+
     pub fn run(&mut self) {
         // The brackets around the token, each with what it holds.
         let mut open: Vec<(usize, Area)> = Vec::new();
-        // The last token of a macro that is a statement.
-        let mut closed = usize::MAX;
+        // What comes after a macro that is a statement.
+        let mut closed = 0;
+        // What comes after a body.
+        let mut bodied = usize::MAX;
         // An initializer is being read at file scope.
         let mut assigned = false;
         for at in 0..self.code.len() {
+            if self.before(at, 1) == STR && self.before(at, 2) == KW_EXTERN {
+                self.marks.push((at, LINKED));
+            }
             let area = open.last().map_or(Area::File, |bracket| bracket.1);
             let bracket = open.last().map_or(EOF, |bracket| self.kind(bracket.0));
-            match self.kind(at) {
-                LPAREN | LBRACKET if self.mates[at] > at => open.push((at, area)),
-                LBRACE if self.mates[at] > at => open.push((at, self.area(at, area))),
+            let kind = self.kind(at);
+            let items = matches!(area, Area::File | Area::Members) && !matches!(bracket, LPAREN | LBRACKET);
+            if items && !self.judged[at] && (is_word(kind) || matches!(kind, KW_ATTRIBUTE | KW_EXTENSION)) && (self.begins(at) || closed == at) {
+                match bodied == at {
+                    true => self.trailing(at),
+                    false => self.declaration(at, area == Area::Members),
+                }
+            }
+            match kind {
+                // `[range(0, 9)] int size`: an attribute of an interface file.
+                LBRACKET if area != Area::Values && self.mates[at] > at && self.leads(at, bracket) => {
+                    self.annotations.extend(at..=self.mates[at]);
+                    self.judged[at..=self.mates[at]].fill(true);
+                    closed = self.mates[at] + 1;
+                    open.push((at, area));
+                }
+                LPAREN if self.mates[at] > at => {
+                    if matches!(self.kind(at + 1), STAR | CARET | IDENT) {
+                        self.pointed(at, area);
+                    }
+                    if bracket == LPAREN && self.is_prototype_argument(at, area) {
+                        self.mark(at, PARAMETERS);
+                        self.parameters(at);
+                    }
+                    open.push((at, area));
+                }
+                LBRACKET if self.mates[at] > at => open.push((at, area)),
+                LBRACE if self.mates[at] > at => {
+                    let block = self.is_block_argument(at);
+                    if block {
+                        self.mark(at, BLOCK);
+                    }
+                    open.push((at, if block { Area::Block } else { self.area(at, area) }));
+                }
                 RPAREN | RBRACKET | RBRACE if self.mates[at] < at => {
+                    if kind == RBRACE && matches!(area, Area::Members | Area::Values) {
+                        bodied = at + 1;
+                    }
                     while open.pop().is_some_and(|bracket| bracket.0 > self.mates[at]) {}
                 }
+                // `return __extension__ (vec){ 0 };`
+                KW_EXTENSION if self.kind(at + 1) == LPAREN || !self.begins(at) && !matches!(area, Area::File | Area::Members) => self.annotations.push(at),
                 ASSIGN if area == Area::File => assigned = true,
                 SEMI => assigned = false,
+                IDENT if self.judged[at] => {
+                    if self.marks.iter().rev().take(32).any(|mark| *mark == (at, STATEMENT_MACRO)) {
+                        closed = self.past(at);
+                    }
+                }
+                // `struct EXPORTED node {`
+                IDENT if matches!(self.before(at, 1), KW_STRUCT | KW_UNION) && self.kind(at + 1) == IDENT && self.kind(at + 2) == LBRACE => {
+                    self.annotations.push(at);
+                }
+                IDENT if bracket == LPAREN && self.is_selector(at) => self.mark(at, SELECTOR),
+                IDENT if area == Area::Values && self.kind(at.wrapping_sub(1)) == IDENT && matches!(self.before(at, 2), COMMA | LBRACE) => {
+                    // `RED DEPRECATED("use BLUE") = 1`
+                    if bracket == LBRACE && matches!(self.kind(self.past(at)), ASSIGN | COMMA | RBRACE) {
+                        self.mark(at, QUALIFIER);
+                    }
+                }
                 IDENT if matches!(bracket, LPAREN | LBRACKET) => self.inside(at, bracket, area, assigned),
+                IDENT if area == Area::Members && kind == IDENT && self.kind(at + 1) == COLON && self.begins(at) && self.opens_line(at + 2) => {
+                    self.mark(at, LABEL);
+                }
                 IDENT => {
-                    let begins = closed == at.wrapping_sub(1) || self.begins(at);
+                    let begins = closed == at || self.begins(at);
                     if begins && self.is_statement(at, area) {
-                        self.marks.push((at, STATEMENT_MACRO));
-                        closed = self.past(at) - 1;
+                        self.mark(at, STATEMENT_MACRO);
+                        closed = self.past(at);
+                        if area == Area::File {
+                            self.declares(at + 1);
+                        }
                     } else if area != Area::Values {
                         self.outside(at, area, begins);
                     }
@@ -516,13 +724,80 @@ impl Shaper {
                 _ => {}
             }
         }
+        self.marks.sort_by_key(|mark| mark.0);
+        self.annotations.sort_unstable();
+        self.annotations.dedup();
+    }
+
+    /// Whether the bracket at `at` opens an item or a parameter.
+    fn leads(&self, at: usize, around: Kind) -> bool {
+        let mut next = self.mates[at] + 1;
+        // `[case(1)] [string] text_t name;`
+        while self.kind(next) == LBRACKET && self.mates[next] > next {
+            next = self.mates[next] + 1;
+        }
+        let declares = |kind: Kind| kind == IDENT || is_type_word(kind) || is_specifier(kind);
+        matches!(self.kind(at + 1), IDENT | KW_CASE | KW_DEFAULT)
+            && declares(self.kind(next))
+            && match self.before(at, 1) {
+                KW_TYPEDEF => true,
+                LPAREN | COMMA => around == LPAREN,
+                EOF | SEMI | LBRACE | RBRACE | RBRACKET => around != LPAREN,
+                _ => false,
+            }
+    }
+
+    /// `REDIRECT(open, (const char *path, int flags), open64)`
+    fn is_prototype_argument(&self, at: usize, area: Area) -> bool {
+        let argues = matches!(self.before(at, 1), LPAREN | COMMA) && matches!(self.kind(self.mates[at] + 1), COMMA | RPAREN);
+        if !argues || matches!(self.before(at, 2), KW_ATTRIBUTE | KW_DECLSPEC) {
+            return false;
+        }
+        if matches!(area, Area::File | Area::Members) && self.kind(at + 1) != RPAREN && self.holds_parameters(at) {
+            return true;
+        }
+        (at + 1..self.mates[at]).any(|at| self.kind(at) == COMMA || self.kind(at) == IDENT && self.kind(at + 1) == RPAREN)
+            && {
+                let first = self.kind(at + 1);
+                is_type_word(first) || is_specifier(first) || first == IDENT && matches!(self.kind(at + 2), IDENT)
+            }
+    }
+
+    /// `NAME(Queue.init(label:target:))`: the name of a function elsewhere.
+    fn is_selector(&self, at: usize) -> bool {
+        let mut end = at;
+        while self.kind(end) == IDENT && self.kind(end + 1) == COLON {
+            end += 2;
+        }
+        end > at && self.kind(end) == RPAREN && self.before(at, 1) == LPAREN && self.before(at, 2) == IDENT
+    }
+
+    /// `ON_EACH(cpu, { start(cpu); })`: an argument may be a block.
+    fn is_block_argument(&self, at: usize) -> bool {
+        let argues = match self.before(at, 1) {
+            LPAREN => self.before(at, 2) == IDENT,
+            COMMA => true,
+            _ => false,
+        };
+        argues && matches!(self.kind(self.mates[at] + 1), COMMA | RPAREN) && matches!(self.before(self.mates[at], 1), SEMI | RBRACE) && {
+            let mut inner = at + 1;
+            while inner < self.mates[at] && self.kind(inner) != SEMI && !is_control(self.kind(inner)) {
+                inner = self.mates[inner].max(inner) + 1;
+            }
+            inner < self.mates[at]
+        }
     }
 
     /// What the brace at `at` holds, inside `around`.
     fn area(&self, at: usize, around: Area) -> Area {
-        // `struct PACKED node {`, `enum __attribute__((packed)) color {`.
+        if self.bodies.contains(&at) {
+            return Area::Members;
+        }
+        // `struct PACKED node {`, `enum __attribute__((packed)) color {`. But
+        // `struct node make(int id) {` is a function.
         let mut head = at;
-        for _ in 0..5 {
+        let called = self.before(at, 1) == RPAREN && self.before(self.mates[at - 1], 1) == IDENT;
+        for _ in 0..if called { 0 } else { 5 } {
             match self.before(head, 1) {
                 KW_STRUCT | KW_UNION => return Area::Members,
                 KW_ENUM => return Area::Values,
@@ -548,6 +823,8 @@ impl Shaper {
     fn begins(&self, at: usize) -> bool {
         match self.before(at, 1) {
             EOF | SEMI | LBRACE | RBRACE | COLON | KW_ELSE | KW_DO => true,
+            // `extern "C++" int run(void);`
+            STR => self.before(at, 2) == KW_EXTERN,
             RPAREN => matches!(self.before(self.mates[at - 1], 1), KW_IF | KW_FOR | KW_WHILE | KW_SWITCH),
             _ => false,
         }
@@ -592,6 +869,7 @@ impl Shaper {
             // `node *CALL make(void)`, `static FAST node_t CALL make(void)`: how
             // a function is called.
             let declares = match self.before(at, 1) {
+                STAR if area == Area::Members => self.holds_parameters(next + 1),
                 STAR => area != Area::Block,
                 IDENT => {
                     let words = (1..5).take_while(|&back| self.before(at, back) == IDENT).count();
@@ -605,13 +883,18 @@ impl Shaper {
                     IDENT => match self.before(at, 2) {
                         KW_STRUCT | KW_UNION | KW_ENUM => false,
                         // `LOCAL state_t state = STOP;` has as many words.
-                        IDENT => self.code[at].shouts,
+                        IDENT => self.level(at) == 2,
                         kind => kind == STAR || is_type_word(kind),
                     },
                     last => last == RBRACKET,
                 };
             // `ATOMIC int paused;`
-            let leads = begins && area != Area::File && !self.opens_line(next) && (is_type_word(kind) || is_specifier(kind));
+            let leads = (begins || area == Area::Block && is_specifier(self.before(at, 1))) && area != Area::File && !self.opens_line(next) && (is_type_word(kind) || is_specifier(kind));
+            // `vector bool int mask = compare(a, b);`
+            if begins && area == Area::Block && kind == IDENT && is_type_word(self.kind(next + 1)) && !self.opens_line(next) {
+                self.annotations.extend([at, next]);
+                return;
+            }
             if trails || leads || declares && kind == IDENT && self.kind(next + 1) == LPAREN {
                 self.annotations.push(at);
             }
@@ -636,7 +919,7 @@ impl Shaper {
             _ => true,
         };
         if typed {
-            self.marks.push((at, TYPE_MACRO));
+            self.mark(at, TYPE_MACRO);
         }
     }
 
@@ -673,13 +956,26 @@ impl Shaper {
                 first && pointed && ends
             };
             if typed {
-                self.marks.push((at, TYPE_MACRO));
+                self.mark(at, TYPE_MACRO);
             }
         } else if first && pointed && ends && !self.is_cast(at, name) {
-            self.marks.push((at, TYPE_ARGUMENT));
+            self.mark(at, TYPE_ARGUMENT);
+        } else if self.is_vector_cast(at) {
+            // `(vector bool char)value`
+            self.annotations.push(at);
         } else if first && self.annotates(next, area) {
             self.annotations.push(at);
         }
+    }
+
+    /// Whether `at` is one of two names before a type that fills parentheses.
+    fn is_vector_cast(&self, at: usize) -> bool {
+        let first = if self.before(at, 1) == IDENT { at - 1 } else { at };
+        let mut end = first + 2;
+        while is_type_word(self.kind(end)) || self.kind(end) == STAR {
+            end += 1;
+        }
+        self.before(first, 1) == LPAREN && self.kind(first + 1) == IDENT && is_type_word(self.kind(first + 2)) && self.kind(end) == RPAREN
     }
 
     /// Whether `(` at the left of `at` and `)` at `end` hold only a type.
@@ -690,10 +986,13 @@ impl Shaper {
     /// Whether what is at `next` is complete, so the word before it annotates.
     fn annotates(&self, next: usize, area: Area) -> bool {
         match self.kind(next) {
-            KW_CONST | KW_VOLATILE => match self.kind(next + 1) {
-                IDENT => matches!(self.kind(next + 2), IDENT | STAR),
-                kind => is_type_word(kind),
-            },
+            KW_CONST | KW_VOLATILE => {
+                let typed = (next + 1..).find(|&at| !is_specifier(self.kind(at))).unwrap_or(next);
+                match self.kind(typed) {
+                    IDENT => matches!(self.kind(typed + 1), IDENT | STAR),
+                    kind => is_type_word(kind),
+                }
+            }
             IDENT if self.kind(next + 1) == STAR => true,
             // `f(AS_TEXT name(node))`; in a header `T name(int)` is a parameter.
             IDENT if self.kind(next + 1) == LPAREN => {
