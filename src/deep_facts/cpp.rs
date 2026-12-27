@@ -100,6 +100,10 @@ impl<'a> Walker<'a> {
                     self.form(id);
                 }
             }
+            "template_declaration" => {
+                self.cpp_constraint(id);
+                return false;
+            }
             "for_statement" => {
                 self.cpp_range(id);
                 return false;
@@ -224,7 +228,8 @@ impl<'a> Walker<'a> {
     /// `std::is_same<T, U>::value` is each name in it, for it holds more than one
     /// path. A name without template arguments is left to its own reader.
     pub(crate) fn cpp_form(&mut self, id: u32) -> Option<String> {
-        if !matches!(self.kind(id), "qualified_expression" | "template_id_expression") || !self.c_has_kind(id, "template_arguments") {
+        let named = matches!(self.kind(id), "qualified_expression" | "template_id_expression");
+        if !named || !(self.c_has_kind(id, "template_arguments") || self.c_has_kind(id, "decltype_arguments")) {
             return None;
         }
         let (mut path, mut parts) = (String::new(), Vec::new());
@@ -256,6 +261,8 @@ impl<'a> Walker<'a> {
                         cpp_end_name(path, parts);
                     }
                 }
+                // `decltype(make<T>(0))::value`
+                "decltype_arguments" => parts.extend(self.child_of_kind(child, "call_expression").map(|call| self.form(call))),
                 _ => self.cpp_names(child, path, parts),
             }
         }
@@ -294,6 +301,8 @@ impl<'a> Walker<'a> {
                 "initializer_list" => {
                     if let Some(name) = declared.take() {
                         self.cpp_initialiser(name, part);
+                        let form = self.c_item_form(&parts[..at]);
+                        self.lexer_event(b'x', self.line(id), &[], &form, false);
                     }
                 }
                 _ => {}
@@ -338,6 +347,12 @@ impl<'a> Walker<'a> {
             let elements = self.c_initializer_elements(value);
             self.lexer_event(b'a', line, &[name], &format!("[\"m\",[{}]]", elements.join(",")), false);
             return;
+        }
+        // `auto twice = [](int n) { return 2 * n; };`
+        if let ("lambda_expression", Some(list)) = (self.kind(value), self.child_of_kind(value, "parameter_list")) {
+            let index = self.push_call(".call".to_string(), line);
+            let form = format!("[\"c\",{index},0,[{}]]", self.c_parameter_forms(list).join(","));
+            return self.lexer_event(b'a', line, &[name], &form, false);
         }
         if self.kind(value) == "call_expression" {
             let path = self.decl_path(value);
