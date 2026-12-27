@@ -2555,6 +2555,15 @@ impl Emit<'_> {
                 }
             }
         }
+        // `L"wide"`, `u8"text"`: the same for the encoding of a C literal.
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC") && matches!(word.as_str(), "L" | "u" | "U" | "u8") {
+            if let (Some(current), Some(next)) = (self.tok(0), self.tok(1)) {
+                if next.kind == Kind::Str && current.end == next.start {
+                    self.pos += 1;
+                    return;
+                }
+            }
+        }
         // `pub(crate) meter: T`: the visibility is not part of the field. `pub`
         // is already noise, but the parenthesised group survived it and its
         // constant became a member of the merge - the CST writes neither.
@@ -2730,7 +2739,7 @@ impl Emit<'_> {
         // `decltype(f(x))`, `noexcept(a.b())`: a keyword that asks something
         // about the expression in its brackets. It is called by nobody.
         if self.lang.tag == "CPP"
-            && matches!(word.as_str(), "decltype" | "noexcept" | "alignas" | "alignof")
+            && matches!(word.as_str(), "decltype" | "noexcept" | "alignas" | "alignof" | "requires")
             && (self.op_byte(1) == b'(' || word == "noexcept")
         {
             self.pos += 1;

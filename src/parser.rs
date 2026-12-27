@@ -576,6 +576,13 @@ impl<'a> Parser<'a> {
                         self.end_statement();
                     }
                     self.settle_branch(Some(&token));
+                    // `if constexpr (small<T>)` tests like any `if`.
+                    if self.lang.tag == "CPP"
+                        && self.raw(&token) == b"constexpr"
+                        && self.stmt.last().is_some_and(|last| self.raw(last) == b"if")
+                    {
+                        continue;
+                    }
                     self.stmt.push(token);
                 }
             }
@@ -776,7 +783,10 @@ impl<'a> Parser<'a> {
         }
         let head_ok = if open_at == 1 {
             let name = self.raw(&self.stmt[0]);
+            let end = self.stmt.last().map_or(0, |last| last.end as usize);
             is_all_caps(name)
+                // `make_op(and, &)` above `make_op(or, |)`: a file calls nothing.
+                || at_top_level && self.next_starts_with_word(end, name)
                 || (separated
                     && at_top_level
                     && !matches!(
@@ -4752,6 +4762,13 @@ impl<'a> Parser<'a> {
         {
             self.stmt.drain(..2);
         }
+        // `[unique, size_is(count)] node *first;`: an interface file's attribute.
+        if self.lang.tag == "C" && self.is_op(&self.stmt[0], b"[") {
+            let close = self.stmt.iter().position(|token| self.is_op(token, b"]"));
+            if let Some(close) = close.filter(|&close| self.stmt.get(close + 1).is_some_and(|next| next.kind == Kind::Ident)) {
+                self.stmt.drain(..=close);
+            }
+        }
         if self.objc_declares(&self.stmt) {
             self.brackets.clear();
             self.stmt.clear();
@@ -5834,19 +5851,12 @@ impl<'a> Parser<'a> {
         let line = self.raw(token);
         let text = String::from_utf8_lossy(line);
         let rest = text.trim_start_matches('#').trim_start();
-        let is_include = rest.starts_with("include") || rest.starts_with("import");
-        if !is_include {
-            return;
-        }
-        if let (Some(open), Some(close)) = (rest.find('"'), rest.rfind('"')) {
-            if open < close {
-                self.facts.imports.push(Import {
-                    line: token.line,
-                    module: rest[open + 1..close].to_string(),
-                    kind: IMPORT_STAR,
-                    ..Import::default()
-                });
-            }
+        let Some(operand) = rest.strip_prefix("include").or_else(|| rest.strip_prefix("import")) else { return };
+        let operand = operand.strip_prefix("_next").unwrap_or(operand).trim_start();
+        // `#include <a.h> /* for "struct a" */` has a string in its comment.
+        let Some((module, _)) = operand.strip_prefix('"').and_then(|path| path.split_once('"')) else { return };
+        if !module.is_empty() {
+            self.facts.imports.push(Import { line: token.line, module: module.to_string(), kind: IMPORT_STAR, ..Import::default() });
         }
     }
 
@@ -6830,6 +6840,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "CPP" && matches!(keyword.as_str(), "class" | "struct" | "union") {
             return self.cpp_class_head(&toks[at..]);
+        }
+        // `struct EXPORTED node {`: the macro comes first.
+        while self.lang.tag == "C" && !tagged && toks.get(at + 1).is_some_and(|token| token.kind == Kind::Ident) {
+            at += 1;
         }
         let mut name = self.word_at(toks, at)?;
         // `impl tonic::client::X {`: a path names its type by its last segment.
@@ -9083,6 +9097,29 @@ impl<'a> Parser<'a> {
         kept
     }
 
+    /// Where the declarator in front of a `=` ends: `static fn_t table[] SECTION(".a") USED`
+    /// declares `table`, and macros follow it.
+    fn c_declarator_end(&self, toks: &[Token]) -> usize {
+        if !matches!(self.lang.tag, "C" | "CPP" | "OBJC") {
+            return toks.len();
+        }
+        let mut open = Vec::new();
+        for (at, token) in toks.iter().enumerate().filter(|(_, token)| token.kind == Kind::Op) {
+            match self.raw(token) {
+                b"(" | b"[" => open.push(at),
+                b")" => drop(open.pop()),
+                b"]" => {
+                    let sizes = open.pop().is_some_and(|start| start > 0 && toks[start - 1].kind == Kind::Ident);
+                    if sizes && open.is_empty() && toks.get(at + 1).is_some_and(|next| next.kind == Kind::Ident) {
+                        return at + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        toks.len()
+    }
+
     fn target_path(&self, toks: &[Token]) -> Option<String> {
         // `swatch.textBlock!.verticalAlignment = v`: TypeScript's non-null
         // assertion is erased at runtime, so the binding is
@@ -9887,6 +9924,7 @@ impl<'a> Parser<'a> {
                 targets = &trimmed;
             }
         }
+        targets = &targets[..self.c_declarator_end(targets)];
         let unpacked = self.unpack_targets(targets);
         let weak = augmented || targets.last().is_some_and(|token| self.is_op(token, b"]"));
         let names = match unpacked {
