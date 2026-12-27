@@ -16,8 +16,8 @@ pub(super) struct Code {
     pub opens_line: bool,
     /// A directive is between it and the token before it.
     pub after_directive: bool,
-    /// It has no small letter, as most macros.
-    pub shouts: bool,
+    /// How much it looks like a macro, from 0 to 3.
+    pub level: u8,
 }
 
 /// What a pair of braces holds.
@@ -39,7 +39,25 @@ pub(super) struct Shaper {
     pub marks: Vec<(usize, Kind)>,
     /// The tokens that only annotate.
     pub annotations: Vec<usize>,
+    /// The words that `declaration` has already judged.
+    judged: Vec<bool>,
+    /// The braces of the bodies that a macro heads.
+    bodies: Vec<usize>,
 }
+
+/// What a word of a declaration is, before the name is known.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Specifier,
+    Type,
+    Word,
+    /// A word with arguments, or with parameters.
+    Called,
+    Pointer,
+}
+
+/// A part of a declaration and the tokens it covers.
+type Span = (Part, usize, usize);
 
 fn is_type_word(kind: Kind) -> bool {
     matches!(
@@ -67,7 +85,8 @@ fn is_word(kind: Kind) -> bool {
 
 impl Shaper {
     pub fn new(code: Vec<Code>, mates: Vec<usize>) -> Self {
-        Shaper { code, mates, marks: Vec::new(), annotations: Vec::new() }
+        let judged = vec![false; code.len()];
+        Shaper { code, mates, marks: Vec::new(), annotations: Vec::new(), judged, bodies: Vec::new() }
     }
 
     /// Where the token at `at` is among all tokens.
@@ -101,6 +120,371 @@ impl Shaper {
         at
     }
 
+    fn level(&self, at: usize) -> u8 {
+        self.code.get(at).map_or(0, |token| token.level)
+    }
+
+    /// Marks the word at `at`, once.
+    fn mark(&mut self, at: usize, mark: Kind) {
+        if !std::mem::replace(&mut self.judged[at], true) {
+            self.marks.push((at, mark));
+        }
+    }
+
+    /// The words and pointers from `at` on, and what comes after them.
+    fn parts(&self, mut at: usize, end: usize) -> (Vec<Span>, usize) {
+        let mut parts = Vec::new();
+        while at < end && parts.len() < 32 {
+            let past = self.past(at);
+            let (part, next) = match self.kind(at) {
+                KW_STRUCT | KW_UNION | KW_ENUM => {
+                    let mut next = at + 1;
+                    while matches!(self.kind(next), KW_ATTRIBUTE | KW_DECLSPEC) {
+                        next = self.past(next);
+                    }
+                    let body = if self.kind(next) == IDENT { self.past(next) } else { next };
+                    (Part::Type, if self.kind(body) == LBRACE { self.mates[body] + 1 } else { body })
+                }
+                KW_ATTRIBUTE | KW_DECLSPEC | KW_ALIGNAS => (Part::Specifier, past),
+                KW_TYPEOF => (Part::Type, past),
+                KW_ATOMIC if past > at + 1 => (Part::Type, past),
+                KW_ATOMIC | KW_EXTENSION | KW_NORETURN | KW_THREAD_LOCAL | KW_RESTRICT => (Part::Specifier, at + 1),
+                KW_COMPLEX | KW_IMAGINARY => (Part::Type, at + 1),
+                STAR | CARET | AMP => (Part::Pointer, at + 1),
+                IDENT => (if past > at + 1 { Part::Called } else { Part::Word }, past),
+                kind if is_type_word(kind) => (Part::Type, at + 1),
+                kind if is_specifier(kind) => (Part::Specifier, at + 1),
+                _ => break,
+            };
+            if next <= at || next > end {
+                break;
+            }
+            parts.push((part, at, next));
+            at = next;
+        }
+        (parts, at)
+    }
+
+    /// Whether the parentheses at `open` may hold parameters.
+    fn holds_parameters(&self, open: usize) -> bool {
+        let close = self.mates[open];
+        let first = self.kind(open + 1);
+        if first == KW_SIZEOF {
+            return false;
+        }
+        first == RPAREN
+            || matches!((first, self.kind(close - 1)), (ELLIPSIS, _) | (IDENT, ELLIPSIS))
+            || is_type_word(first)
+            || is_specifier(first)
+            || (open + 1..close).any(|at| match (self.kind(at), self.before(at, 1)) {
+                (IDENT, LPAREN | COMMA) => match self.kind(at + 1) {
+                    IDENT | KW_CONST | KW_VOLATILE => true,
+                    STAR => matches!(self.kind(self.past_pointers(at + 1)), IDENT | COMMA | RPAREN),
+                    // `(signature_t &data)` in a part of a header that is for C++.
+                    AMP => self.kind(at + 2) == IDENT && matches!(self.kind(at + 3), COMMA | RPAREN),
+                    _ => false,
+                },
+                (kind, LPAREN | COMMA) => is_type_word(kind) || is_specifier(kind),
+                _ => false,
+            })
+    }
+
+    /// Whether the parentheses at `open` hold what no parameter list does:
+    /// `OPTIONS(flags, uint32_t, NONE = 0)`, `NAME(read, (int fd), (fd))`.
+    fn holds_values(&self, open: usize) -> bool {
+        let mut at = open + 1;
+        while at < self.mates[open] {
+            match self.kind(at) {
+                STR | NUMBER | ASSIGN => return true,
+                LPAREN if matches!(self.before(at, 1), LPAREN | COMMA) => return true,
+                _ => at = self.mates[at].max(at) + 1,
+            }
+        }
+        false
+    }
+
+    /// Whether the braces at `open`, which a call heads, hold members:
+    /// `METHOD(Close)(THIS) PURE;` is no statement, unless a statement is by it.
+    fn holds_members(&self, open: usize) -> bool {
+        let (mut at, mut found) = (open + 1, false);
+        while at < self.mates[open] {
+            if self.kind(at) == ASSIGN || is_control(self.kind(at)) {
+                return false;
+            }
+            if (self.begins(at) || self.opens_line(at)) && self.kind(at) == IDENT {
+                let next = self.past(at);
+                found |= next > at + 1 && self.kind(next) == LPAREN;
+            }
+            at = self.mates[at].max(at) + 1;
+        }
+        found
+    }
+
+    /// Judges the words of the declaration at `at`: which is the name, which
+    /// the type, and which are macros that stand among them.
+    fn declaration(&mut self, at: usize, strict: bool) {
+        let (all, end) = self.parts(at, self.code.len());
+        if !strict && self.kind(end) == SEMI && self.is_old_function(&all, end) {
+            return;
+        }
+        // `END_DECLS` and other macros alone at the end of the file.
+        if !strict && self.kind(end) == EOF && all.iter().all(|part| matches!(part.0, Part::Word | Part::Called) && self.opens_line(part.1)) {
+            for part in &all {
+                self.mark(part.1, STATEMENT_MACRO);
+                self.declares(part.1 + 1);
+            }
+            return;
+        }
+        if let ([(Part::Word, start, _)], SEMI, false) = (&all[..], self.kind(end), strict) {
+            return self.mark(*start, STATEMENT_MACRO);
+        }
+        if let ([(Part::Called, start, _)], SEMI, true) = (&all[..], self.kind(end), strict) {
+            if let Some(first) = self.first_member(start + 1) {
+                self.mark(*start, GROUP);
+                self.marks.push((first, MEMBERS));
+                return;
+            }
+            // `Point(int x, int y);`
+            if self.kind(start + 2) != RPAREN && self.holds_parameters(start + 1) {
+                self.mark(*start, PARAMETERS);
+                self.parameters(start + 1);
+            }
+            return;
+        }
+        let mut parts = &all[..];
+        // `HEADER_FIELDS`, and a member on the next line.
+        while let ([(Part::Word, start, _), (part, next, _), _, ..], true) = (parts, strict) {
+            if self.level(*start) != 2 || !self.opens_line(*start) || !self.opens_line(*next) || *part == Part::Called {
+                break;
+            }
+            self.judged[*start] = true;
+            parts = &parts[1..];
+        }
+        // `BEGIN_DECLS`, and `ENUM(color, RED = 1);` on a line below.
+        let alone = parts.iter().take_while(|part| part.0 == Part::Word && self.level(part.1) == 2 && self.opens_line(part.1)).count();
+        if let Some(&(Part::Called, next, _)) = parts.get(alone).filter(|_| !strict) {
+            if self.opens_line(next) && self.holds_values(next + 1) {
+                for part in &parts[..alone] {
+                    self.mark(part.1, STATEMENT_MACRO);
+                }
+                parts = &parts[alone..];
+            }
+        }
+        // `TYPEDEFS(font)`, and `INTERFACE(font, base) {` on the next line.
+        if self.kind(end) == LBRACE && parts.len() > 1 && parts.iter().all(|part| part.0 == Part::Called && self.opens_line(part.1)) && self.holds_members(end) {
+            for part in &parts[..parts.len() - 1] {
+                self.mark(part.1, STATEMENT_MACRO);
+            }
+            parts = &parts[parts.len() - 1..];
+        }
+        // `TYPEDEFS(font)` lines, and `int size;` or `RESULT(int) draw(font *f);` below.
+        let lines = parts.iter().take_while(|part| part.0 == Part::Called && self.opens_line(part.1) && self.opens_line(part.2)).count();
+        let returns = matches!(&parts[lines..], [(Part::Called, _, next), (Part::Called, ..)] if !self.opens_line(*next));
+        if !strict && lines < parts.len() && (lines > 1 || lines == 1 && returns) {
+            for part in &parts[..lines] {
+                self.mark(part.1, STATEMENT_MACRO);
+            }
+            parts = &parts[lines..];
+        }
+        // `AVAILABLE(10.6) int run(void);`: an item of its own.
+        while let [(Part::Called, start, next), rest @ ..] = parts {
+            let declares = rest.iter().position(|part| part.0 != Part::Called).is_some_and(|first| {
+                matches!(rest[first].0, Part::Word | Part::Type | Part::Specifier) && first + 1 < rest.len()
+            });
+            if !declares || self.kind(*next) == LPAREN {
+                break;
+            }
+            self.mark(*start, STATEMENT_MACRO);
+            self.declares(start + 1);
+            parts = rest;
+        }
+        // `BEGIN_INTERFACE`, and `METHOD(Close)(THIS) PURE;` on the next line.
+        if let ([(first, start, _), (Part::Called, next, _)], LPAREN) = (parts, self.kind(end)) {
+            let alone = *first == Part::Called || *first == Part::Word && self.level(*start) == 2;
+            if alone && self.opens_line(*start) && self.opens_line(*next) {
+                self.mark(*start, STATEMENT_MACRO);
+                parts = &parts[1..];
+            }
+        }
+        // `MATHCALL(modf, (double x)) NONNULL((2));`
+        if let ([(Part::Called, start, _), rest @ ..], SEMI, false) = (parts, self.kind(end), strict) {
+            let annotates = |part: &Span| match part.0 {
+                Part::Word => !self.opens_line(part.1) || rest.len() == 1 && self.level(part.1) == 1,
+                Part::Called => !self.opens_line(part.1) && !self.holds_parameters(part.1 + 1),
+                _ => false,
+            };
+            if rest.iter().all(annotates) {
+                self.judged[*start] = true;
+                for part in rest {
+                    self.mark(part.1, QUALIFIER);
+                }
+                return;
+            }
+        }
+        if parts.is_empty() || self.aggregate(parts, end) {
+            return;
+        }
+        let ends = self.kind(end);
+        let called = |part: &Span| part.0 == Part::Called;
+        // `METHOD(Close)(THIS) PURE;`, `static T NAME(run)(int n) {`
+        if let (Some(&(Part::Called, start, next)), LPAREN) = (parts.last(), ends) {
+            if self.names(start + 1) {
+                self.mark(start, NAMING);
+                self.parameters(next);
+                self.settle(parts, Some(parts.len() - 1), strict);
+                self.define(self.mates[next] + 1);
+            } else if let [.., before, _] = parts {
+                // `void CALL (*run)(int);`
+                let typed = parts.iter().any(|part| part.0 == Part::Type);
+                if typed || before.0 == Part::Word && self.level(before.1) < self.level(start) {
+                    self.annotations.push(start);
+                }
+            }
+            return;
+        }
+        if parts.len() < 2 {
+            return;
+        }
+        let mut function = (1..parts.len())
+            .filter(|&index| called(&parts[index]) && self.holds_parameters(parts[index].1 + 1))
+            .min_by_key(|&index| self.level(parts[index].1));
+        // `int run OF((void));`: the macro keeps or drops the parameters.
+        let kept = function.filter(|&index| {
+            let open = parts[index].1 + 1;
+            index > 1 && parts[index - 1].0 == Part::Word && self.kind(open + 1) == LPAREN && self.mates[open + 1] + 1 == self.mates[open]
+        });
+        if let Some(index) = kept {
+            for part in parts[index..].iter().filter(|part| matches!(part.0, Part::Word | Part::Called)) {
+                self.mark(part.1, QUALIFIER);
+            }
+            return self.settle(parts, Some(index - 1), strict);
+        }
+        // `double NAME(state)[32];`
+        let words = parts.iter().filter(|part| part.0 == Part::Word).count();
+        let typed = parts.iter().any(|part| part.0 == Part::Type);
+        // `void run(count_t);`, `double *NAME(state) = &initial;`
+        let last = parts[parts.len() - 1];
+        if function.is_none() && words == usize::from(!typed) && called(&last) && (strict || typed || matches!(ends, ASSIGN | LBRACKET)) {
+            function = Some(parts.len() - 1);
+        }
+        let sized = (ends == LBRACKET && last.0 == Part::Word).then_some(parts.len() - 1);
+        // `API const HIDDEN TYPE NAME = { 1 };`: no word is plainer than a macro.
+        let valued = ends == ASSIGN && words > 2 && last.0 == Part::Word && parts.iter().all(|part| part.0 != Part::Word || self.level(part.1) > 0);
+        if valued {
+            self.judged[last.1] = true;
+        }
+        let sized = sized.or(valued.then_some(parts.len() - 1));
+        let name = function.or(sized).or_else(|| parts.iter().rposition(|part| part.0 == Part::Word && self.level(part.1) < 2)).or_else(|| {
+            parts.iter().rposition(|part| part.0 == Part::Word)
+        });
+        self.settle(parts, name, strict);
+        if let Some(index) = function {
+            let (at, end) = (parts[index].1, parts[index].2);
+            let area = if strict { Area::Members } else { Area::File };
+            if !self.holds_parameters(at + 1) && (strict || matches!(ends, ASSIGN | LBRACKET)) || (at + 2..end).any(|at| self.kind(at) == LPAREN && self.is_prototype_argument(at, area)) {
+                self.mark(at, NAMING);
+                return;
+            }
+            let inner = self.kind(at + 2) == IDENT && self.kind(at + 3) == LPAREN && self.mates[at + 3] + 2 == end;
+            // `char *read(OVERLOADED(char *, , buffer))` has one parameter.
+            if inner && !(at + 4..end).any(|at| self.kind(at) == COMMA && self.kind(at + 1) == COMMA) {
+                // `int NOTHROW(run(int n)) {`
+                self.mark(at, NAMING);
+                self.mark(at + 2, PARAMETERS);
+                self.parameters(at + 3);
+            } else {
+                self.parameters(at + 1);
+            }
+            self.define(end);
+        }
+    }
+
+    /// `int add(a, b)`, `int a;`, `int b;`, `{ … }`: the parameters have their
+    /// types below, and the first of them ends at `end`.
+    fn is_old_function(&self, parts: &[Span], end: usize) -> bool {
+        let named = parts.windows(2).any(|pair| {
+            let (called, next) = (pair[0], pair[1]);
+            called.0 == Part::Called
+                && self.opens_line(next.1)
+                && matches!(next.0, Part::Specifier | Part::Type | Part::Word)
+                && (called.1 + 2..called.2 - 1).all(|at| matches!(self.kind(at), IDENT | COMMA))
+                && called.1 + 3 < called.2
+        });
+        let brace = |at: &usize| matches!(self.kind(*at), LBRACE | RBRACE | EOF);
+        named && (end..end + 128).find(brace).is_some_and(|at| self.kind(at) == LBRACE && self.before(at, 1) == SEMI)
+    }
+
+    /// Whether the arguments at `open` make a name: `METHOD(void *, Lock)(…)`
+    /// and not `T (*run)(…)`.
+    fn names(&self, open: usize) -> bool {
+        let last = self.mates[open];
+        let mut at = open + 1;
+        while at < last && self.kind(at) != COMMA {
+            at = self.mates[at].max(at) + 1;
+        }
+        at < last || !matches!(self.kind(open + 1), STAR | LPAREN | CARET) && self.kind(open + 2) != STAR
+    }
+
+    /// The first of the members in the parentheses at `open`, after the commas.
+    fn first_member(&self, open: usize) -> Option<usize> {
+        let (mut first, mut at) = (None, open + 1);
+        while at < self.mates[open] {
+            match self.kind(at) {
+                SEMI => return first,
+                kind if first.is_none() && is_word(kind) && !matches!(self.kind(at + 1), COMMA | RPAREN) => first = Some(at),
+                _ => {}
+            }
+            at = self.mates[at].max(at) + 1;
+        }
+        None
+    }
+
+    /// `MACHINE(int abs(int n))`: what the parentheses at `open` hold may be a
+    /// whole declaration.
+    fn declares(&mut self, open: usize) {
+        if self.kind(open) != LPAREN || self.mates[open] <= open {
+            return;
+        }
+        let (parts, end) = self.parts(open + 1, self.mates[open]);
+        let named = parts.last().is_some_and(|part| part.0 == Part::Called && self.holds_parameters(part.1 + 1));
+        if parts.len() > 1 && end == self.mates[open] && named {
+            self.mark(open, PARAMETERS);
+            self.parameters(open);
+        }
+    }
+
+    /// `int run(void) FAST {`: marks what is before the body at `at`.
+    fn define(&mut self, at: usize) {
+        let (parts, end) = self.parts(at, self.code.len());
+        if self.kind(end) == LBRACE && parts.iter().all(|part| matches!(part.0, Part::Word | Part::Called | Part::Specifier)) {
+            for part in parts.iter().filter(|part| part.0 != Part::Specifier) {
+                self.mark(part.1, QUALIFIER);
+            }
+        }
+    }
+
+    /// `interface Shape : public Base {`, `STRUCT_STATE {`: a macro stands for
+    /// `struct`, so what follows is its body.
+    fn aggregate(&mut self, parts: &[Span], end: usize) -> bool {
+        let heads = &parts[parts.iter().position(|part| part.0 != Part::Specifier).unwrap_or(0)..];
+        let words = heads.iter().filter(|part| part.0 == Part::Word).count();
+        let calls = heads.iter().filter(|part| part.0 == Part::Called).count();
+        if heads.is_empty() || words + calls < heads.len() || calls > 1 || calls == 1 && heads[0].0 != Part::Called {
+            return false;
+        }
+        let mut open = end;
+        if self.kind(end) == COLON && words > 0 {
+            while matches!(self.kind(open), COLON | COMMA | IDENT) {
+                open += 1;
+            }
+        }
+        if self.kind(open) != LBRACE || self.mates[open] <= open || words == 0 && !self.holds_members(open) {
+            return false;
+        }
+        self.mark(heads[0].1, AGGREGATE);
+        self.judged[heads[0].1..open].fill(true);
+        self.bodies.push(open);
+        true
     pub fn run(&mut self) {
         // The brackets around the token, each with what it holds.
         let mut open: Vec<(usize, Area)> = Vec::new();
