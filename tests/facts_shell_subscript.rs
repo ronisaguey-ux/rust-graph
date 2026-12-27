@@ -63,3 +63,10 @@ fn a_subscripted_assignment_inside_a_case_arm_keeps_its_value() {
     let source = "f() {\n  local -A levelpos lastoflevel matching\n  for char in a b; do\n    case $char in\n      x)\n        levelpos[$pos]=$((++level))\n        lastoflevel[$level]=$pos\n        ;;\n    esac\n  done\n  if (( $+levelpos[$pos] )) && (( $+matching[$pos] )); then\n    local -i otherpos=$matching[$pos]\n    g $otherpos\n  fi\n}\n";
     no_loss(source);
 }
+
+/// `lib$package` is one word and runs no `lib`.
+#[test]
+fn a_part_of_a_word_is_no_command() {
+    no_loss("f() {\n  for package in a b; do\n    test -f lib$package && x=lib\"$package\"\n  done\n}\n");
+    no_loss("name=lib$package\n");
+}

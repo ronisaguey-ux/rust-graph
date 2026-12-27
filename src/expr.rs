@@ -3216,14 +3216,15 @@ impl Emit<'_> {
             }
             let ident_end = self.toks[self.pos - 1].end as usize;
             // Slash-separated paths (`/usr/bin/env`, `./run.sh`, `>/dev/null`,
-            // `a/b`) and colon-joined words (`kube::util::read-array`, `a:b`) are
+            // `a/b`), colon-joined words (`kube::util::read-array`, `a:b`) and
+            // words that go on with a value (`lib$package`, `lib"$name"`) are
             // composite shell words (`is_ident == false` in the CST reader, save
             // `zsh/<mod>`), never bare command callees.
             let after_zsh = ident_start >= 4 && &self.src[ident_start - 4..ident_start] == b"zsh/";
             let prev_sep = ident_start > 0
                 && matches!(self.src[ident_start - 1], b'/' | b':')
                 && !after_zsh;
-            let next_sep = matches!(self.src.get(ident_end), Some(b'/' | b':'));
+            let next_sep = matches!(self.src.get(ident_end), Some(b'/' | b':' | b'$' | b'"' | b'\''));
             if prev_sep || next_sep {
                 return;
             }
