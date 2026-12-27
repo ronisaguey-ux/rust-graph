@@ -20,6 +20,8 @@ const MAX_LINEAGE: usize = 128;
 const MAX_DEAD_ENDS: usize = 1 << 16;
 /// The files whose module lookups are kept at a time.
 const MAX_LOOKUPS: usize = 1 << 10;
+/// Searches through the imports whose end is kept.
+const MAX_SEARCHES: usize = 1 << 14;
 const CONSTRUCTORS: [&str; 6] = ["__init__", "constructor", "initialize", "init", "new", "this"];
 const EXTENSIONS: [&str; 19] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d"];
 
@@ -318,7 +320,17 @@ pub struct Links {
     modules: RefCell<HashMap<u32, HashMap<String, Option<u32>>>>,
     /// Per file, the files whose names its globs hand on.
     globs: RefCell<Vec<Option<Rc<[u32]>>>>,
+    /// Per search through the imports, where it ends. A hundred files that take
+    /// a name from one barrel search all that it hands on for the same thing.
+    searches: RefCell<HashMap<Vec<Start>, Search, BuildHasherDefault<Mixer>>>,
 }
+
+/// One of the steps a search starts with: the file, the names it looks for as
+/// their hash and number, the depth, and the file whose glob led there.
+type Start = (u32, u64, u64, usize, Option<u32>);
+
+/// What a search found, or else the dead ends that it leaves behind.
+type Search = (Option<(Row, bool)>, Rc<[((u32, u64, u64), usize)]>);
 
 /// Searches that found nothing, each with the shallowest depth it failed from.
 ///
@@ -407,6 +419,9 @@ pub struct Resolver<'a, S: ImportSource> {
     source: &'a mut S,
     dead_methods: DeadEnds,
     dead_paths: DeadEnds,
+    /// Some of `dead_paths` failed only because a name was private to a glob.
+    /// They end other searches too, so those are this file's own.
+    saw_private: bool,
     /// Per contract of Solidity, its direct bases and all it inherits from.
     bases: HashMap<(u32, u64), Rc<Vec<(u32, String)>>>,
     lineages: HashMap<(u32, u64), Rc<Vec<(u32, u64)>>>,
@@ -537,6 +552,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             source,
             dead_methods: DeadEnds::default(),
             dead_paths: DeadEnds::default(),
+            saw_private: false,
             bases: HashMap::new(),
             lineages: HashMap::new(),
             receivers: HashMap::new(),
@@ -928,12 +944,43 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         targets
     }
 
+    /// Where `walk` ends. That depends on its first steps and the tree alone, so
+    /// what one file learned holds for the next.
+    fn search_imports(&mut self, walk: Walk<'a>) -> Option<(Row, bool)> {
+        if walk.steps.is_empty() {
+            return None;
+        }
+        if self.saw_private {
+            return self.search(walk).0;
+        }
+        let steps = walk.steps.iter();
+        let start: Vec<Start> = steps.map(|(file, wanted, depth, glob)| (*file, wanted.path, wanted.names.len() as u64, *depth, *glob)).collect();
+        let known = self.links.searches.borrow().get(&start).cloned();
+        if let Some((found, dead)) = known {
+            for (key, depth) in dead.iter() {
+                self.dead_paths.record(*key, *depth);
+            }
+            return found;
+        }
+        let (found, dead) = self.search(walk);
+        if !self.saw_private {
+            let mut searches = self.links.searches.borrow_mut();
+            if searches.len() >= MAX_SEARCHES {
+                searches.clear();
+            }
+            searches.insert(start, (found, dead.into()));
+        }
+        found
+    }
+
     /// Breadth-first search across import and star-reexport edges up to `MAX_FOLLOW`.
     /// Because steps are taken in non-decreasing depth order, the first visit to
     /// any `(file, path)` is guaranteed to be at its shortest depth, breaking dense
     /// `IMPORT_STAR` cycles in O(V + E) instead of `branches^MAX_FOLLOW`.
-    fn search_imports(&mut self, mut walk: Walk<'a>) -> Option<(Row, bool)> {
+    fn search(&mut self, mut walk: Walk<'a>) -> (Option<(Row, bool)>, Vec<((u32, u64, u64), usize)>) {
         let mut dead: Vec<((u32, u64, u64), usize)> = Vec::new();
+        let mut hidden = false;
+        let elm = family("ELM");
         while let Some((file, wanted, depth, glob)) = walk.steps.pop_front() {
             let Some((first, rest)) = wanted.names.split_first() else { continue };
             // A default import names no row of its own: the file's one
@@ -941,11 +988,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             let default_first = first == "default";
             if default_first && self.has_default_export(file) {
                 if let Some(row) = self.unique_top_level(file) {
-                    return Some((row, false));
+                    return (Some((row, false)), Vec::new());
                 }
             }
             // A module of Elm hands on nothing that it imports.
-            let closed = self.index.families[file as usize] == family("ELM");
+            let closed = self.index.families[file as usize] == elm;
             // A name this file imports is that binding, not a same-named local:
             // `export { missing } from './a'` beside a local `missing` still
             // re-exports the other module's name.
@@ -960,18 +1007,20 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             if reexported.is_empty() {
                 if let Some(row) = self.index.held(wanted.holders, file) {
-                    if glob.is_none_or(|from| self.glob_visible(&row, from)) {
+                    let visible = glob.is_none_or(|from| self.glob_visible(&row, from));
+                    hidden |= !visible;
+                    if visible {
                         if row.kind == KIND_CLASS {
                             if let Some(method) = rest.first() {
                                 if let Some(found) = self.method(file, first, method, depth) {
-                                    return Some((found, false));
+                                    return (Some((found, false)), Vec::new());
                                 }
                                 continue;
                             }
-                            return Some(self.construct(row, file, first));
+                            return (Some(self.construct(row, file, first)), Vec::new());
                         }
                         if rest.is_empty() {
-                            return Some((row, false));
+                            return (Some((row, false)), Vec::new());
                         }
                         continue;
                     }
@@ -992,19 +1041,24 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if reexported.is_empty() && rest.is_empty() {
                 let origin = glob.unwrap_or(file);
                 let rows = globs.iter().filter_map(|target| self.index.held(wanted.holders, *target));
-                let mut hits = rows.filter(|row| self.glob_visible(row, origin));
+                let mut hits = rows.filter(|row| {
+                    let visible = self.glob_visible(row, origin);
+                    hidden |= !visible;
+                    visible
+                });
                 if let Some(row) = hits.next() {
-                    return hits.next().is_none().then_some((row, false));
+                    return (hits.next().is_none().then_some((row, false)), Vec::new());
                 }
             }
             for target in globs.iter() {
                 walk.add(*target, &wanted, depth + 1, glob.or(Some(file)));
             }
         }
-        for (key, depth) in dead {
-            self.dead_paths.record(key, depth);
+        for (key, depth) in &dead {
+            self.dead_paths.record(*key, *depth);
         }
-        None
+        self.saw_private |= hidden;
+        (None, dead)
     }
 
     fn enqueue_through(
@@ -2275,7 +2329,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let star_idxs: Vec<usize> = self
             .import_index
             .as_ref()
-            .filter(|_| self.holders(parts[0]).is_some())
+            .filter(|(_, _, _, stars)| !stars.is_empty() && self.holders(parts[0]).is_some())
             .map(|(_, _, _, stars)| stars.clone())
             .unwrap_or_default();
         if !star_idxs.is_empty() {
@@ -2451,6 +2505,57 @@ mod tests {
             }
         }
         assert!(source.asked <= 200, "the imports of 200 files were read {} times", source.asked);
+    }
+
+    /// `barrel.js` hands on what `a.js` declares, where `kept` is private, and
+    /// each user imports both names from it.
+    fn barrel(users: u32) -> (Index, Counted) {
+        let import = |module: &str, name: &str, kind: u8| Import { module: module.into(), name: name.into(), alias: name.into(), kind, ..Import::default() };
+        let symbol = |name: &str, visibility: u8| Symbol { key: name.into(), name: name.into(), kind: KIND_FUNCTION, visibility, ..Symbol::default() };
+        let mut a = Facts { tag: "JS".into(), ..Facts::default() };
+        a.symbols = vec![symbol("shown", VIS_PUBLIC), symbol("kept", crate::facts::VIS_PRIVATE)];
+        let mut hub = Facts { tag: "JS".into(), ..Facts::default() };
+        hub.imports = vec![Import { module: "./a".into(), kind: IMPORT_STAR, ..Import::default() }];
+        let mut tree = vec![("a.js".to_string(), a), ("barrel.js".to_string(), hub)];
+        for user in 0..users {
+            let mut facts = Facts { tag: "JS".into(), ..Facts::default() };
+            facts.imports = ["shown", "kept", "gone"].map(|name| import("./barrel", name, 0)).into();
+            tree.push((format!("user{user}.js"), facts));
+        }
+        let mut index = Index::default();
+        for (path, facts) in &tree {
+            index.add_file(path, facts);
+        }
+        index.seal();
+        (index, Counted { tree: tree.into_iter().map(|file| file.1).collect(), links: Rc::default(), asked: 0 })
+    }
+
+    #[test]
+    fn what_a_search_finds_does_not_depend_on_who_searched_before() {
+        let names = ["shown", "kept", "gone", "a.shown", "shown"];
+        let (index, mut source) = barrel(6);
+        for user in 2..8 {
+            for at in 0..names.len() {
+                let name = names[(at + user as usize) % names.len()];
+                let shared = call(&index, &mut source, user, name);
+                let (_, mut alone) = barrel(6);
+                assert_eq!(shared, call(&index, &mut alone, user, name), "{name} in user {user}");
+            }
+        }
+        assert_eq!(call(&index, &mut source, 2, "shown").map(|found| found.0), Some("a.js:shown".into()));
+        assert_eq!(call(&index, &mut source, 2, "kept"), None, "a glob does not hand on what is private");
+    }
+
+    #[test]
+    fn files_that_import_one_name_from_a_barrel_search_it_once() {
+        let (index, mut source) = barrel(50);
+        call(&index, &mut source, 2, "shown");
+        let asked = source.asked;
+        for user in 3..52 {
+            assert!(call(&index, &mut source, user, "shown").is_some());
+        }
+        assert_eq!(source.links.searches.borrow().len(), 1);
+        assert_eq!(source.asked, asked, "the barrel was read again");
     }
 
     #[test]
