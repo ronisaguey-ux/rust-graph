@@ -20,6 +20,14 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **Objective-C and Objective-C++ are read from the grammar.** Blocks, literals,
+  casts, lambdas, C++ classes, `new` and `delete`, and functions with a macro
+  before or behind their name are in the tree now, so nothing is guessed from the
+  text of a line. Of the 3,078 files of the Objective-C corpus 59 fell back to
+  the lexer, now 11 do, and 4 of these are Objective-C. `--deep` reads the corpus
+  in 2.4 s instead of 7.0 s. `NS_ENUM` declares the type it names and is no
+  function. A here-string (`<<<"$x"`) in a shell script no longer hides the lines
+  below it.
 - **OCaml is read as a language.** Both readers cut a file into the same tokens
   and build one tree in which operators bind, functors apply and labels name
   their argument. None of the 355 files of the OCaml corpus falls back to the
