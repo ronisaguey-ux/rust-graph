@@ -475,3 +475,77 @@ impl Scanner<'_> {
         self.value = value;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{scan, Sort};
+
+    /// The code of `src`: `~` marks the blank that separates, `|` a line that
+    /// ends, `!` what is broken and `$` what a command is given.
+    fn cut(src: &str) -> String {
+        let found = scan(src.as_bytes()).code.into_iter().map(|token| {
+            let text = &src[token.start..token.end];
+            match token.sort {
+                Sort::Space => "~".to_string(),
+                Sort::Newline => "|".to_string(),
+                Sort::Broken | Sort::Other => format!("{text}!"),
+                Sort::Argument => format!("${text}"),
+                _ => text.to_string(),
+            }
+        });
+        found.collect::<Vec<String>>().join(" ")
+    }
+
+    #[test]
+    fn the_tokens_cover_the_file() {
+        let src = "a = [1 -2 % b\n 'c' d']; # e\n%{\nf\n%}\nhold on ;\ng (h, ...\n i)) \"\n";
+        let found = scan(src.as_bytes());
+        let mut all: Vec<(usize, usize)> = found.code.iter().chain(&found.gaps).map(|token| (token.start, token.end)).collect();
+        all.sort_unstable();
+        assert_eq!((all[0].0, all[all.len() - 1].1), (0, src.len()));
+        assert!(all.windows(2).all(|pair| pair[0].1 == pair[1].0));
+    }
+
+    #[test]
+    fn a_quote_after_a_value_transposes_it() {
+        assert_eq!(cut("a' + b.' * c(1)' - [d]''"), "a ' + b .' * c ( 1 ) ' - [ d ] ' '");
+        assert_eq!(cut("x = 'it''s' ; y = \"a\\\"b\" \"c\"\"d\""), "x = 'it''s' ; y = \"a\\\"b\" \"c\"\"d\"");
+        assert_eq!(cut("z = \"C:\\\"; case 'a"), "z = \"C:\\\" ; case 'a!");
+    }
+
+    #[test]
+    fn a_blank_separates_the_elements_of_a_matrix() {
+        assert_eq!(cut("[a' b' 'c' -d - e -f']"), "[ a ' ~ b ' ~ 'c' ~ - d - e ~ - f ' ]");
+        assert_eq!(cut("[a (1) b(1, c -2) ~d ~= e .5 .* 2]"), "[ a ~ ( 1 ) ~ b ( 1 , c - 2 ) ~ ~ d ~= e ~ .5 .* 2 ]");
+        assert_eq!(cut("{@(x) x' 1; @sin, ...\n 'a'\n 2\n}"), "{ @ ( x ) x ' ~ 1 ; @ sin , 'a' | 2 | }");
+        assert_eq!(cut("[a ...\n b]"), "[ a ~ b ]");
+        assert_eq!(cut("a{b (1), {c (1)}} {d (1)}"), "a { b ( 1 ) , { c ~ ( 1 ) } } { d ( 1 ) }");
+    }
+
+    #[test]
+    fn a_number_keeps_no_operator() {
+        assert_eq!(cut("1./x 2.^-1e-3 0x1F 3i 4.5.*6 7...\n+8"), "1 ./ x 2 .^ - 1e-3 0x1F 3i 4.5 .* 6 7 + 8");
+    }
+
+    #[test]
+    fn a_comment_may_have_many_lines() {
+        assert_eq!(cut("a # b\n#{\nc\n %{\n d\n %}\ne\n#}\nf %{ g\nh"), "a | | f | h");
+        assert_eq!(cut("a \\ % b\n + c \\ d"), "a + c \\ d");
+    }
+
+    #[test]
+    fn a_word_after_a_word_is_the_argument_of_a_command() {
+        assert_eq!(cut("hold on; warning off all % why\nclose all, axis equal"), "hold $on ; warning $off all | close $all , axis $equal");
+        assert_eq!(cut("if (a) hold on, end\ndisp 'a; b'\npkg load x-y"), "if ( a ) hold $on , end | disp $'a; b' | pkg $load x-y");
+        assert_eq!(cut("variable x(m, n) y; cd ..\naddpath ../a, cd ."), "variable $x(m, n) y ; cd $.. | addpath $../a , cd $.");
+        assert_eq!(cut("a -1; a - b; a (1); b '; try c end; x.y z"), "a - 1 ; a - b ; a ( 1 ) ; b ' ; try c end ; x . y z");
+        assert_eq!(cut("classdef A\nproperties\n b double = 1\nend\n c d"), "classdef A | properties | b double = 1 | end | c $d");
+    }
+
+    #[test]
+    fn a_word_that_begins_a_statement_ends_the_brackets_before_it() {
+        assert_eq!(cut("a(b(end)\nend\nx.end(1:end)"), "a ( b ( end ) end | x . end ( 1 : end )");
+        let found = scan(b"a(b(1]\nif c)");
+        assert!(found.mates.iter().enumerate().all(|(index, mate)| index == *mate));
+    }
+}
