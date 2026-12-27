@@ -4,15 +4,18 @@
 //! `#import` is an ordinary preprocessor directive, so it is trivia. A message
 //! is one postfix row, `[receiver selector]`, which is also how `a[0]` reads:
 //! Objective-C has no separate subscript syntax, and the tree names it
-//! `message_expression` either way.
+//! `message` either way.
 //!
-//! Not modelled: blocks (`^{...}`), `@available`, generics on classes
-//! (`NSArray<NSString *> *`), NSString format-checking attributes, and
-//! property `getter=`/`setter=` selectors are read as plain identifiers.
+//! Objective-C++ is read by the same grammar: classes, templates, lambdas,
+//! `new` and `delete`. Its words are names wherever C allows them, which
+//! `contextual` decides from the tokens around them.
+//!
+//! No macro is known by name. One that stands for a word of a declaration is
+//! told from the name by what follows it.
 
 use super::{directive, is_word_byte, is_word_start, literal_prefix, number, quoted, trivia};
 use crate::deep::lexer::Cursor;
-use crate::deep::syntax::{Kind, UNKNOWN};
+use crate::deep::syntax::{Kind, UNKNOWN, WHITESPACE};
 
 rust_graph_deep::grammar! { OBJC {
     name = "objc";
@@ -83,6 +86,21 @@ rust_graph_deep::grammar! { OBJC {
         KW_ONEWAY = "oneway",
         KW_NAMESPACE = "namespace",
         KW_USING = "using",
+        /// `restrict`, `_Atomic`, `_Complex`, `_Thread_local`, `constexpr`:
+        /// qualifiers that say nothing the facts need.
+        KW_QUALIFIER = "type_qualifier",
+        KW_NEW = "new",
+        KW_DELETE = "delete",
+        KW_TRY = "try",
+        /// `_Atomic(T)`; without the parentheses it is a qualifier.
+        KW_ATOMIC = "_Atomic",
+        KW_CATCH = "catch",
+        /// Objective-C++: `class X : public Y {`, `template <typename T>`.
+        KW_CPP_CLASS = "class",
+        KW_TEMPLATE = "template",
+        /// The last `*` of a type that stands alone, as in `va_arg(args, T *)`:
+        /// no operand follows it, so it cannot be a product.
+        TYPE_STAR = "*type",
 
         AT_INTERFACE = "@interface",
         AT_IMPLEMENTATION = "@implementation",
@@ -192,28 +210,36 @@ rust_graph_deep::grammar! { OBJC {
 
     _top_item:
         &("extern" STR "{") extern_c_block
+        | &("extern" STR) extern_c_item
+        | template_declaration
+        | &(_record_key [_struct_name] "{") declaration_statement
         | &("namespace") namespace_definition
         | &("using" "namespace") using_directive
+        | using_declaration
         | &(IDENT "@interface") bare_macro_item
         | &(IDENT "@protocol") bare_macro_item
         | &(IDENT "@implementation") bare_macro_item
         | &(IDENT "@class") bare_macro_item
-        | &("typedef" IDENT arguments) macro_enum_declaration
-        | &(declaration_specifiers _declarator "{") function_definition
-        | &(declaration_specifiers IDENT (declaration_specifiers | plain_type_name [_type_arguments] _post_type_qual*) _declarator "{") macro_qualified_function
-        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "{") user_function
+        | &("typedef" IDENT arguments "{") macro_enum_declaration
+        | &(_function_shape) _function_item
         | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator "{") static_user_function
-        | &(IDENT [macro_attribute_arguments] _export_type_head _declarator "{") export_macro_function
+        | &(declaration_specifiers _declarator "{") function_definition
+        | &(declaration_specifiers _declarator type_specifier) function_definition
+        | &(declaration_specifiers _declarator ("=" | "," | ";")) declaration_statement
+        | &(_qualified_user_head _declarator ("=" | "," | ";")) declaration_statement
+        | &(_macro_qualified_head _declarator ("=" | ";")) macro_qualified_declaration
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "{") user_function
         | objc_interface
         | objc_implementation
         | objc_method_definition
+        | &(AT_MACRO) at_macro_definition
         | &("@protocol" IDENT (";" | ",")) objc_forward_declaration
         | objc_protocol
         | objc_class_declaration
         | objc_compatibility_alias
         | objc_import
-        | &(IDENT arguments "{") macro_block_statement
-        | &(IDENT arguments) macro_call_statement
+        | &(IDENT macro_text_parens "{") macro_block_statement
+        | &(IDENT macro_text_parens) macro_call_statement
         // `FOUNDATION_EXPORT double IQKeyboardManagerSwiftVersionNumber;`:
         // an export macro in front of a declaration is one statement to the
         // one-pass reader - the macro's name, then the type and the name it
@@ -230,9 +256,17 @@ rust_graph_deep::grammar! { OBJC {
         | ";",
 
     extern_c_block: "extern" STR "{" _top_item* "}",
+    /// `extern "C" BOOL f(id x) { … }`
+    extern_c_item: "extern" STR _top_item,
+    /// `template <typename T, int N = 1> T f(T x) { … }`
+    template_declaration: template_head _top_item,
+    template_head: KW_TEMPLATE _template_parameters,
+    _template_parameters: "<" _template_word* _gt,
+    _template_word: IDENT | NUMBER | type_specifier | "const" | "," | "..." | "=" | "*" | TYPE_STAR | "&" | "::" | _template_parameters,
     namespace_definition: "namespace" [IDENT] "{" _top_item* "}",
     using_directive: "using" "namespace" _scoped_ident ";",
-    _scoped_ident: IDENT ("::" IDENT)*,
+    using_declaration: "using" _scoped_ident ["=" type_name] ";",
+    _scoped_ident: IDENT ("::" (IDENT | "id"))*,
     objc_compatibility_alias: "@compatibility_alias" IDENT IDENT ";",
     macro_block_statement: IDENT arguments compound_statement,
 
@@ -251,11 +285,24 @@ rust_graph_deep::grammar! { OBJC {
     /// reader and the declaration follows it on the same line.
     _export_qual: "auto" | "register" | "inline" | "const" | "volatile" | nullability,
     _export_type_head:
-        &(_export_qual* type_specifier _export_specifier* _post_type_qual* _declarator) _export_qual* type_specifier _export_specifier* _post_type_qual*
+        &(_export_qual* type_specifier _export_specifier* _post_type_qual* _declarator_start) _export_qual* type_specifier _export_specifier* _post_type_qual*
         | _export_qual* plain_type_name [_type_arguments] _post_type_qual*,
-    export_macro_declaration: IDENT [macro_attribute_arguments] _export_type_head (_init_declarator % ",") macro_attribute* ";",
-    export_macro_function: IDENT [macro_attribute_arguments] _export_type_head _declarator compound_statement,
-    macro_qualified_function: declaration_specifiers IDENT (declaration_specifiers | plain_type_name [_type_arguments] _post_type_qual*) _declarator compound_statement,
+    /// What a declarator opens with. A lookahead over all of it reads every
+    /// parameter list once more.
+    _declarator_start: pointer* ["&" | "&&"] (IDENT | "self" | "id" | macro_text_parens),
+    /// `CF_INLINE WARN_UNUSED CGSize scale(CGSize s) { … }`: a second macro
+    /// stands in front of the type.
+    _function_type_head:
+        &(IDENT _export_type_head _function_name "{") IDENT _export_type_head
+        | &(IDENT IDENT _export_type_head _function_name "{") IDENT IDENT _export_type_head
+        | _export_type_head,
+    export_macro_declaration: IDENT [macro_attribute_arguments] _export_type_head [_init_declarators] macro_attribute* ";",
+    export_macro_function: IDENT [macro_attribute_arguments] _function_type_head _declarator compound_statement,
+    /// `static inline __attribute__((always_inline)) BOOL f(id x) { … }`: the
+    /// macro stands between the storage class and the type.
+    _macro_qualified_head: declaration_specifiers IDENT [macro_attribute_arguments] (&(_export_qual* type_specifier) declaration_specifiers | plain_type_name [_type_arguments] _post_type_qual*),
+    macro_qualified_function: _macro_qualified_head _declarator compound_statement,
+    macro_qualified_declaration: _macro_qualified_head [_init_declarators] macro_attribute* ";",
     /// Every specifier an export declaration opens with, storage classes
     /// (`typedef`, `extern`, `static`) excepted: a bare macro like
     /// `NS_ASSUME_NONNULL_BEGIN` over `extern NSString * const X;` or
@@ -266,8 +313,15 @@ rust_graph_deep::grammar! { OBJC {
     /// closes with. Nothing else at file scope is a single name, so the guard
     /// is the top item that follows it.
     bare_macro_item: IDENT,
+    /// `@safecategory(NSObject, Extra) … @end`: a macro that opens a class.
+    at_macro_definition: AT_MACRO [arguments] _implementation_item* "@end",
+    /// `@synthesizeAssociation(Foo, bar);`, `@concrete`: a libextobjc macro
+    /// that stands among the members of a class or protocol.
+    at_macro_item: AT_MACRO [arguments] [";"],
 
-    function_definition: declaration_specifiers _declarator compound_statement,
+    function_definition: declaration_specifiers _declarator _parameter_declaration* compound_statement,
+    /// `static void f(a, b) float a[4]; int b; { … }`
+    _parameter_declaration: declaration_specifiers [_init_declarators] ";",
     user_function: plain_type_name [_type_arguments] _post_type_qual* _declarator compound_statement,
     /// `static dispatch_queue_t f(void) { … }`: a storage class in front of a
     /// typedef'd return type. `declaration_specifiers` has no room for an
@@ -276,48 +330,117 @@ rust_graph_deep::grammar! { OBJC {
     static_user_function: declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator compound_statement,
 
     _post_type_qual:
-        "const" | "volatile" | nullability
+        "const" | "volatile" | KW_QUALIFIER | nullability
         | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_UNUSED,
     declaration_statement:
-        &(_qualified_user_head _declarator) _qualified_user_declaration
+        &(_record_key [_struct_name] "{") _default_declaration
+        // `const int result __attribute__((unused)) = f();`: the type is
+        // complete, so the first name is the variable.
+        | &(_typed_specifiers pointer* IDENT IDENT macro_text_parens "=") _default_declaration
+        | &(_typed_specifiers _function_name (";" | ",")) _default_declaration
+        | &(_qualified_user_head _declarator) _qualified_user_declaration
         | &(plain_type_name [_type_arguments] _post_type_qual* _declarator) _user_type_declaration
         | _default_declaration,
+    /// `*f(T x) MACRO`: behind a complete type, the name in front of the
+    /// parentheses is the function. Read as `f (T x)`, it was a type.
+    /// Words, a group and a brace: one pass over the head of an item tells a
+    /// function from a declaration, which most items of a header are.
+    _function_shape: _function_shape_word+ macro_text_parens (_function_shape_word | macro_text_parens)* "{",
+    _function_shape_word:
+        IDENT | _specifier_word | "struct" | "union" | "enum" | "void" | "char" | "short" | "int" | "long" | "float"
+        | "double" | "signed" | "unsigned" | "id" | "SEL" | "Class" | "BOOL" | KW_AUTO_TYPE | "*" | TYPE_STAR | "&"
+        | "&&" | "::" | "->" | _type_arguments,
+    _function_item:
+        &(_typed_specifiers _function_name "{") function_definition
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _function_name "{") static_user_function
+        | &(plain_type_name [_type_arguments] _post_type_qual* _function_name "{") user_function
+        | &(_macro_qualified_head _function_name "{") macro_qualified_function
+        | &(IDENT [macro_attribute_arguments] _function_type_head _function_name "{") export_macro_function
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator "{") static_user_function
+        | &(declaration_specifiers _declarator "{") function_definition
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "{") user_function
+        | &(IDENT macro_text_parens "{") macro_block_statement
+        | &(declaration_specifiers) declaration_statement
+        | &(IDENT macro_text_parens) macro_call_statement
+        | bare_macro_item,
+    _function_name:
+        &(pointer) pointer+ ["&" | "&&"] _function_callee macro_text_parens _function_word*
+        | ["&" | "&&"] _name macro_text_parens _function_word*,
+    _function_callee: &(IDENT IDENT) IDENT IDENT | _name,
+    _function_word: "const" | IDENT [macro_text_parens],
+    _typed_specifiers: _specifier_word* type_specifier (type_specifier | _specifier_word)*,
+    _specifier_word:
+        "extern" | "static" | "auto" | "register" | "inline" | "const" | "volatile" | KW_QUALIFIER
+        | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_UNUSED | nullability,
     _qualified_user_head: declaration_specifiers plain_type_name [_type_arguments] _post_type_qual*,
-    _qualified_user_declaration: _qualified_user_head (_init_declarator % ",") macro_attribute* ";",
-    _user_type_declaration: plain_type_name [_type_arguments] _post_type_qual* (_init_declarator % ",") macro_attribute* ";",
-    _default_declaration: declaration_specifiers (_init_declarator % ",") macro_attribute* ";",
-    _init_declarator: _declarator ["=" _initializer],
-    _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign | initializer_list,
+    _qualified_user_declaration: _qualified_user_head [_init_declarators] macro_attribute* ";",
+    _user_type_declaration: plain_type_name [_type_arguments] _post_type_qual* [_init_declarators] macro_attribute* ";",
+    _default_declaration: declaration_specifiers [_init_declarators] macro_attribute* ";",
+    _init_declarators: _init_declarator ("," _pointer_qualifier* _init_declarator)*,
+    _init_declarator: _declarator [":" _expression@assign] ["=" _initializer],
+    _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign,
     initializer_list: "{" (_initializer %? ",") "}",
-    designated_field: "." IDENT "=" _initializer,
+    designated_field: "." _message_name "=" _initializer,
     designated_index: array_suffix "=" _initializer,
 
 
     declaration_specifiers: _declaration_specifier+,
     _declaration_specifier:
-        "typedef" | "extern" | "static" | "auto" | "register" | "inline" | "const" | "volatile"
+        "typedef" | "extern" | "static" | "auto" | "register" | "inline" | "const" | "volatile" | KW_QUALIFIER
         | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF
         | KW_UNUSED | KW_IBOUTLET | KW_IBINSPECTABLE | nullability
         | type_specifier,
     type_specifier:
         "void" | "char" | "short" | "int" | "long" | "float" | "double"
-        | "signed" | "unsigned" | _qualified_id | "SEL" | "Class" | "BOOL"
+        | "signed" | "unsigned" | _qualified_id | "SEL" | "Class" [_type_arguments] | "BOOL"
         | KW_AUTO_TYPE
         | typeof_specifier
+        | atomic_specifier
         | struct_or_union_specifier
         | enum_specifier,
     typeof_specifier: KW_TYPEOF typeof_arguments,
     typeof_arguments: "(" (&(_type_prefixed | _user_cast_type) type_name | _expression) ")",
+    /// `_Atomic(BOOL) done;`
+    atomic_specifier: KW_ATOMIC typeof_arguments,
     _qualified_id: "id" [_type_arguments],
-    plain_type_name: _scoped_ident,
+    /// `std::vector<T>::size_type` names a type behind the arguments.
+    plain_type_name: &(_scoped_ident _type_arguments "::") _scoped_ident _type_arguments "::" _scoped_ident | _scoped_ident,
 
-    struct_or_union_specifier: ("struct" | "union") [IDENT] [struct_body],
+    struct_or_union_specifier: _record_key [_struct_name] [struct_body],
+    _record_key: "struct" | "union" | KW_CPP_CLASS,
+    /// `struct Class : Object { … }`, in Objective-C++.
+    _struct_name: &(IDENT (":" | IDENT ":") IDENT) IDENT [IDENT] base_clause | IDENT,
+    base_clause: ":" (_base_name % ","),
+    _base_name: &(IDENT IDENT) IDENT _base_name | plain_type_name [_type_arguments],
     struct_body: "{" _struct_declaration* "}",
     _struct_declaration:
-        &(declaration_specifiers (":" _expression@assign)? ";") declaration_specifiers [":" _expression@assign] ";"
+        &(IDENT ":" (IDENT | type_specifier | "~" | "}" | "static" | "const" | _record_key | KW_TEMPLATE)) access_label
+        | ";"
+        | template_member
+        | &(_record_key [_struct_name] "{") declaration_specifiers [_struct_declarator % ","] ";"
+        | &(IDENT (type_specifier | "const" | "static" | IDENT (IDENT | pointer | "::" | _type_arguments))) _qualified_member
+        | &("~") cpp_constructor
+        | &(IDENT macro_text_parens (":" | "{" | ";" | "=" | IDENT)) cpp_constructor
+        | &(IDENT "~") cpp_constructor
+        | &(IDENT IDENT macro_text_parens ":") cpp_constructor
+        | &(_function_shape) _function_item
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator "{") static_user_function
+        | &(declaration_specifiers _declarator "{") function_definition
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "{") user_function
+        | &(declaration_specifiers (":" _expression@assign)? ";") declaration_specifiers [":" _expression@assign] ";"
+        | &(_typed_specifiers _function_name) declaration_specifiers (_struct_declarator % ",") ";"
         | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _struct_declarator) declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* (_struct_declarator % ",") ";"
-        | (declaration_specifiers | plain_type_name [_type_arguments]) (_struct_declarator % ",") ";",
-    _struct_declarator: _declarator [":" _expression@assign],
+        | (declaration_specifiers | plain_type_name [_type_arguments] _post_type_qual*) (_struct_declarator % ",") ";",
+    _struct_declarator: _declarator [":" _expression@assign] ["=" ("default" | _initializer)],
+    /// `virtual void f() = 0;`, `unowned T *x;`, `mutable std::atomic<int> n;`
+    _qualified_member: IDENT _struct_declaration,
+    /// `public:`
+    access_label: IDENT ":",
+    template_member: template_head _struct_declaration,
+    /// `X(int a) : a(a), b{2} { … }`, `~X() = default;`
+    cpp_constructor: &(IDENT (IDENT | "~")) IDENT _constructor | _constructor,
+    _constructor: ["~"] IDENT parameter_list IDENT* [":" (member_initializer % ",")] (compound_statement | "=" ("default" | IDENT) ";" | ";"),
+    member_initializer: _scoped_ident [_type_arguments] (arguments | initializer_list),
 
     /// `typedef NS_ENUM(NSUInteger, YYTextGrabberDirection) { kStart = 1, … };`
     /// and `typedef NS_OPTIONS(NSUInteger, X) { … };`: the Foundation macro that
@@ -325,33 +448,41 @@ rust_graph_deep::grammar! { OBJC {
     /// body, so the ordinary declaration path saw `typedef NS_ENUM` as a type
     /// and then a brace it could not place — one error node per enum, and every
     /// Apple-flavoured header has one.
-    macro_enum_declaration: "typedef" IDENT arguments enum_body ";",
+    macro_enum_declaration: "typedef" IDENT arguments enum_body macro_attribute* ";",
 
     enum_specifier: "enum" [IDENT] [":" (declaration_specifiers | plain_type_name)] [enum_body],
     enum_body: "{" (_enumerator %? ",") "}",
-    _enumerator: IDENT macro_attribute* ["=" _expression@assign],
+    _enumerator: IDENT [macro_attribute_arguments] macro_attribute* ["=" _expression@assign],
 
-    _declarator: pointer* direct_declarator,
-    pointer: "*" _pointer_qualifier*,
+    /// `void *JNICALL f(int x)`: a calling convention behind the stars.
+    _declarator:
+        &(pointer+ IDENT IDENT macro_text_parens "{") pointer+ IDENT direct_declarator
+        | pointer* ["&" | "&&"] direct_declarator,
+    pointer: ("*" | TYPE_STAR) _pointer_qualifier*,
     _pointer_qualifier:
-        "const" | "volatile" | nullability
+        "const" | "volatile" | KW_QUALIFIER | nullability
         | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_UNUSED,
     direct_declarator: _direct_base _declarator_suffix*,
-    _direct_base: block_direct_declarator | IDENT | "self" | parenthesized_declarator,
+    _direct_base: block_direct_declarator | _name | "self" | "id" | parenthesized_declarator,
     /// `@property (copy) id (^handler)(id);`: the property holds a block, so
     /// its name sits inside a caret's parentheses and its parameter list
     /// follows as an ordinary declarator suffix.
-    block_direct_declarator: "(" [IDENT] "^" _pointer_qualifier* [IDENT] ")",
+    block_direct_declarator: "(" [IDENT] "^" _pointer_qualifier* [IDENT [IDENT] array_suffix*] ")",
     parenthesized_declarator: "(" _declarator ")",
-    _declarator_suffix: array_suffix | parameter_list | attribute_macro | KW_UNUSED,
-    array_suffix: "[" _pointer_qualifier* [_expression] "]",
+    _declarator_suffix: trailing_return | array_suffix | parameter_list | attribute_macro | KW_UNUSED | "const",
+    /// `auto f(int x) -> int { … }`
+    trailing_return: "->" type_name,
+    array_suffix: "[" _pointer_qualifier* [_expression ["..." _expression]] "]",
     parameter_list: "(" [_parameter % ","] ")",
     /// `API_AVAILABLE(macos(10.12))` before a declaration is one item to the
     /// one-pass reader, and the parenthesised body reads as a declarator: a
     /// number is the only piece of a macro body `_parameter` cannot hold.
     _any_declarator: &(_declarator) _declarator | _abstract_declarator,
     _parameter:
-        &(block_type_name block_caret_group) block_pointer_type
+        &(IDENT (type_specifier | IDENT "*")) _macro_parameter
+        | &(IDENT IDENT nullability) _qualified_macro_parameter
+        | &(IDENT IDENT IDENT) _infix_macro_parameter
+        | &(block_type_name block_caret_group) block_pointer_type
         | &(declaration_specifiers plain_type_name type_macro_arguments _post_type_qual* _any_declarator) declaration_specifiers plain_type_name type_macro_arguments _post_type_qual* _any_declarator
         | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _any_declarator) _qualified_user_parameter
         | &(plain_type_name type_macro_arguments _post_type_qual* _any_declarator) plain_type_name type_macro_arguments _post_type_qual* _any_declarator
@@ -363,6 +494,12 @@ rust_graph_deep::grammar! { OBJC {
         | parenthesized_expression
         | NUMBER
         | "...",
+    /// `f(block_t NS_NOESCAPE _Nullable work)`
+    _qualified_macro_parameter: plain_type_name IDENT nullability+ _any_declarator,
+    /// `f(block_t NS_NOESCAPE work)`
+    _infix_macro_parameter: plain_type_name IDENT _declarator,
+    /// `f(NS_NOESCAPE void (^work)(size_t i))`: a macro in front of the type.
+    _macro_parameter: IDENT (&(block_type_name block_caret_group) block_pointer_type | &(declaration_specifiers) _default_parameter | plain_type_name [_type_arguments] _post_type_qual* [_any_declarator]),
     numeric_arguments: "(" (NUMBER %? ",") ")",
     _qualified_user_parameter: declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _any_declarator,
     _user_type_parameter: plain_type_name [_type_arguments] _post_type_qual* _declarator,
@@ -370,7 +507,9 @@ rust_graph_deep::grammar! { OBJC {
     _user_bare_parameter: plain_type_name [_type_arguments] _post_type_qual*,
     _default_parameter: declaration_specifiers [_any_declarator],
 
-    _abstract_declarator: pointer+ abstract_suffix* | "&" _pointer_qualifier* | array_suffix+,
+    /// `void (*)(id, SEL)`, `id (^)(int)`: a pointer to a function, or a block.
+    function_pointer_head: "(" ("*" | TYPE_STAR | "^") _pointer_qualifier* ")",
+    _abstract_declarator: &(pointer* function_pointer_head) pointer* function_pointer_head (parameter_list | array_suffix) | pointer+ abstract_suffix* | "&" _pointer_qualifier* | array_suffix+,
     abstract_suffix: array_suffix | parameter_list | attribute_macro | KW_UNUSED,
     type_name: _type_prefixed | &(plain_type_name type_macro_arguments) _macro_user_type_name | _user_type_name,
     _type_prefixed: declaration_specifiers [plain_type_name [_type_arguments]] _post_type_qual* [_abstract_declarator],
@@ -378,13 +517,13 @@ rust_graph_deep::grammar! { OBJC {
     _user_type_name: plain_type_name [_type_arguments] _post_type_qual* [_abstract_declarator],
     type_macro_arguments: "(" (type_name % ",") ")",
     _type_arguments: "<" (_type_argument % ",") _gt,
-    _type_argument: [_variance] type_name,
+    _type_argument: &(IDENT (type_specifier | IDENT)) IDENT type_name | [_variance] type_name,
     _variance: "__covariant" | "__contravariant",
 
     compound_statement: "{" _statement* "}",
 
     _statement:
-        compound_statement
+        &("{") compound_statement
         | if_statement
         | switch_statement
         | while_statement
@@ -401,33 +540,73 @@ rust_graph_deep::grammar! { OBJC {
         | autoreleasepool_statement
         | objc_synthesize
         | objc_dynamic
+        | &(_record_key [_struct_name] "{") declaration_statement
+        | &(declaration_specifiers _declarator ("=" | "," | ";")) declaration_statement
+        | &(_qualified_user_head _declarator ("=" | "," | ";")) declaration_statement
+        | &(_macro_qualified_head _declarator ("=" | ";")) macro_qualified_declaration
         | &(declaration_specifiers) declaration_statement
-        | &(IDENT parenthesized_ident ";") expression_statement
+        | &(IDENT called_name ";") expression_statement
+        | &(plain_type_name [_type_arguments] IDENT prototype_parameters ";") declaration_statement
+        | &(plain_type_name [_type_arguments] IDENT macro_text_parens ";") constructor_declaration
+        | &(IDENT plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";")) export_macro_declaration
+        | &("using" "namespace") using_directive
+        | using_declaration
         | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
-        | &(IDENT arguments ("}" | IDENT)) macro_call_statement
+        | stray_else
+        // `updateValidationTestPrologue` on a line of its own: a macro whose
+        // expansion ends in a semicolon.
+        | &(IDENT _statement_word) bare_macro_item
+        | &(AT_MACRO "{") at_macro_block
+        | &(AT_MACRO macro_text_parens "{") at_macro_block
+        | cpp_try_statement
         | ";"
         | expression_statement,
 
-    parenthesized_ident: "(" IDENT ")",
+    /// `T f(const U *u, int n);`: a prototype names its parameters.
+    prototype_parameters: "(" (_prototype_parameter % ",") ")",
+    _prototype_parameter: "const"* (type_specifier | plain_type_name) pointer* IDENT,
+    /// `MutexLocker l(lock);`: an object built where it is declared.
+    constructor_declaration: plain_type_name [_type_arguments] IDENT arguments ";",
+    /// `guard(x) else { return; }`: the macro in front expands to the `if`.
+    stray_else: "else" _statement,
+    /// `try { … } catch (const std::exception &e) { … }`, in Objective-C++.
+    cpp_try_statement: "try" compound_statement cpp_catch_clause+,
+    cpp_catch_clause: "catch" catch_parameter compound_statement,
+    /// `@onExit { … };`
+    at_macro_block: AT_MACRO [arguments] compound_statement,
+    /// What can only open a new statement.
+    _statement_word:
+        "if" | "for" | "while" | "do" | "switch" | "return" | "break" | "continue" | "goto" | "case" | "default"
+        | "@try" | "@throw" | "@synchronized" | "@autoreleasepool"
+        | "static" | "extern" | "auto" | "register" | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_UNUSED
+        | type_specifier,
 
-    if_statement: "if" parenthesized_expression _statement ["else" _statement],
+    /// `f(g);`, `f(g(x));`: a call of `f`, not a declaration of `g`.
+    called_name: "(" IDENT _declarator_suffix* ")",
+
+    if_statement: "if" (parenthesized_expression | macro_condition) _statement ["else" _statement],
+    /// `if CMTIME_IS_VALID(time)`: the macro brings the parentheses.
+    macro_condition: IDENT arguments,
     switch_statement: "switch" parenthesized_expression switch_body,
     switch_body: "{" _switch_item* "}",
     _switch_item: case_statement | default_statement | _statement,
-    case_statement: "case" _expression@assign ":" _statement*,
+    case_statement: "case" _expression@assign ["..." _expression@assign] ":" _statement*,
     default_statement: "default" ":" _statement*,
     while_statement: "while" parenthesized_expression _statement,
     do_statement: "do" _statement "while" parenthesized_expression ";",
-    for_statement: &("for" for_in_header) for_in_statement | classic_for_statement,
-    classic_for_statement: "for" for_header _statement,
-    for_header: "(" [_for_init] ";" [_expression] ";" [_expression] ")",
-    _for_init: &(declaration_specifiers) _for_declaration | &(plain_type_name _declarator) _qualified_for_declaration | _expression,
+    for_statement: "for" (&(for_in_header) for_in_header | for_header) _statement,
+    for_header: "(" [_for_init] ";" [_expression] ";" [_expression ("," _expression)*] ")",
+    _for_init: &(declaration_specifiers) _for_declaration | &(plain_type_name _declarator) _qualified_for_declaration | _expression ("," _expression)*,
     _qualified_for_declaration: plain_type_name (_init_declarator % ","),
     _for_declaration: declaration_specifiers (_init_declarator % ","),
-    for_in_statement: "for" for_in_header _statement,
-    for_in_header: "(" (declaration_specifiers [_declarator] | plain_type_name [_type_arguments] _post_type_qual* _declarator) "in" _expression ")",
-    parenthesized_expression: "(" _expression ")",
-    return_statement: "return" [_expression] ";",
+    for_in_header: "(" (&(IDENT "in") IDENT | &(_qualified_user_head _declarator) _qualified_user_head _declarator | declaration_specifiers [_declarator] | plain_type_name [_type_arguments] _post_type_qual* _declarator) ("in" | ":") _expression ")",
+    parenthesized_expression: "(" _parenthesized ")",
+    /// `if (CFTypeRef element = f())` declares what it tests, in Objective-C++.
+    _parenthesized:
+        &(declaration_specifiers _declarator "=") argument_declaration
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "=") argument_declaration
+        | _expression ("," _expression)* [IDENT],
+    return_statement: "return" [&(IDENT macro_text_parens "{") macro_block | _expression] ";",
     break_statement: "break" ";",
     continue_statement: "continue" ";",
     goto_statement: "goto" (IDENT | "*" _expression) ";",
@@ -440,14 +619,20 @@ rust_graph_deep::grammar! { OBJC {
     synchronized_statement: "@synchronized" synchronized_arguments compound_statement,
     synchronized_arguments: "(" _expression ")",
     autoreleasepool_statement: "@autoreleasepool" compound_statement,
-    expression_statement: _expression ";",
+    /// The `;` may be in what a macro expands to: `weakify(self)`, `NS_HANDLER`.
+    expression_statement: _expression ("," _expression)* [";"],
 
     // ---- @-declarations ----
 
     // A category is the same line with a parenthesised name where a
     // superclass would be: `@interface Foo ()` is the anonymous extension a
     // class continues itself with, `@interface Foo (Bar)` a named one.
-    objc_interface: "@interface" IDENT [_type_arguments] [":" IDENT [_type_arguments]] [category] [_type_arguments] [protocol_list] macro_attribute* [ivar_block] _interface_item* "@end",
+    /// Two heads under `#if` / `#else` share the members behind the second one.
+    objc_interface: _interface_head+ _interface_item* "@end",
+    _interface_head: "@interface" IDENT [_type_parameters] [":" IDENT [_type_arguments]] [category] [_type_arguments] [protocol_list] macro_attribute* [ivar_block],
+    /// `<__covariant ObjectType : id<NSCopying>>`
+    _type_parameters: "<" (_type_parameter % ",") _gt,
+    _type_parameter: [_variance] type_name [":" type_name],
     category: "(" [IDENT] ")",
     protocol_list: "<" (protocol_name % ",") _gt,
     protocol_name: IDENT,
@@ -456,40 +641,45 @@ rust_graph_deep::grammar! { OBJC {
     _ivar_item:
         ivar_visibility
         | &(declaration_specifiers) declaration_statement
-        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
-        | &(IDENT arguments) macro_call_statement
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | ":" | IDENT)) declaration_statement
+        | &(IDENT macro_text_parens) macro_call_statement
         | &(IDENT) bare_macro_item
         | ";",
     ivar_visibility: "@public" | "@protected" | "@private" | "@package",
     _interface_item:
-        &("typedef" IDENT arguments) macro_enum_declaration
+        &("typedef" IDENT arguments "{") macro_enum_declaration
         | objc_method_declaration
         | objc_property_declaration
         | &(declaration_specifiers) declaration_statement
         | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
-        | &(IDENT arguments) macro_call_statement
+        | &(IDENT macro_text_parens) macro_call_statement
         | &(IDENT) bare_macro_item
         | ";",
 
     objc_implementation: "@implementation" IDENT [":" IDENT] [category] [ivar_block] _implementation_item* "@end",
     _implementation_item:
-        &("typedef" IDENT arguments) macro_enum_declaration
+        &("typedef" IDENT arguments "{") macro_enum_declaration
         | objc_method_definition
+        | &(_function_shape) _function_item
+        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator "{") static_user_function
         | &(declaration_specifiers _declarator "{") function_definition
         | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "{") user_function
-        | &(declaration_specifiers plain_type_name [_type_arguments] _post_type_qual* _declarator "{") static_user_function
-        | &(IDENT [macro_attribute_arguments] _export_type_head _declarator "{") export_macro_function
+        | &(declaration_specifiers _declarator type_specifier) function_definition
         | objc_synthesize
         | objc_dynamic
+        | at_macro_item
+        | &("namespace") namespace_definition
+        | &(IDENT macro_text_parens "{") macro_block_statement
         | &(declaration_specifiers) declaration_statement
         | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
-        | &(IDENT arguments) macro_call_statement
+        | &(IDENT macro_text_parens) macro_call_statement
         | &(IDENT) bare_macro_item
         | ";",
-    objc_method_definition: ("-" | "+") [method_type] method_selector _method_def_tail,
+    // Two heads under `#if` / `#else` share the body behind the second one.
+    objc_method_definition: ("-" | "+") [method_type] method_selector [_method_def_tail],
     _method_def_tail:
-        &(_message_name ":") _selector_keyword _method_def_tail
-        | &(":" ) _selector_keyword _method_def_tail
+        &(_message_name ":") _selector_keyword [_method_def_tail]
+        | &(":" ) _selector_keyword [_method_def_tail]
         | macro_attribute* [";"] compound_statement,
     /// `- (instancetype)initWithFrame:(CGRect)frame NS_REQUIRES_SUPER;`: a
     /// declaration may carry attribute macros after its parameter list, and a
@@ -509,8 +699,8 @@ rust_graph_deep::grammar! { OBJC {
     macro_attribute_arguments: "(" _macro_attribute_item* ")",
     _macro_attribute_item:
         macro_attribute_group
-        | _message_name | KW_CLASS | NUMBER | STR | CHAR_LITERAL
-        | ":" | "," | "=" | "." | "*" | "<" | ">" | "&" | "-" | "+" | "!" | "~",
+        | _message_name | nullability | KW_CLASS | KW_YES | KW_NO | KW_NIL | "..." | NUMBER | STR | CHAR_LITERAL
+        | ":" | "," | "=" | "." | "*" | TYPE_STAR | "<" | ">" | "&" | "-" | "+" | "!" | "~",
     macro_attribute_group: "(" _macro_attribute_item* ")",
     /// `NSNotification * __attribute__((unused))`: the same name-and-body shape
     /// written after a pointer or a declarator instead of after a method.
@@ -522,8 +712,16 @@ rust_graph_deep::grammar! { OBJC {
     /// `(nullable NSDate *)date`, `(nonnull NSString *)name`: a nullability
     /// qualifier in front of a parameter's type is written on every modern
     /// header, and the type rule had no room for the word.
-    method_type: "(" _method_qualifier* (&(block_type_name block_caret_group) block_pointer_type | type_name) ")",
-    _method_qualifier: nullability | KW_ONEWAY | KW_UNUSED | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_IBOUTLET | KW_IBINSPECTABLE,
+    method_type: "(" _method_type_words ")",
+    /// `(NS_NOESCAPE Block)b`, `(__attribute__((noescape)) void (^)(id))b`,
+    /// `(inout CGPoint *)p`: words in front of the type.
+    _method_type_words:
+        &(_method_qualifier) _method_qualifier _method_type_words
+        | &(IDENT (type_specifier | IDENT | "in")) IDENT _method_type_words
+        | &(IDENT macro_attribute_arguments (type_specifier | IDENT)) macro_attribute _method_type_words
+        | &(block_type_name block_caret_group) block_pointer_type
+        | type_name,
+    _method_qualifier: nullability | KW_IN | KW_ONEWAY | KW_UNUSED | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_IBOUTLET | KW_IBINSPECTABLE,
     nullability: KW_NULLABLE | KW_NONNULL | KW_NULL_UNSPECIFIED | KW_NULL_RESETTABLE,
     block_pointer_type: block_type_name block_pointer_parameters,
     /// `(RACDisposable * (^)(id s))`: a block's return type may be a class
@@ -531,23 +729,30 @@ rust_graph_deep::grammar! { OBJC {
     /// parameter that returns an object was an error node.
     block_type_name: (plain_type_name [_type_arguments] | declaration_specifiers) _post_type_qual* pointer* _post_type_qual* | pointer+,
     block_pointer_parameters: block_caret_group parameter_list,
-    block_caret_group: "(" [IDENT] "^" _pointer_qualifier* [IDENT] ")",
-    method_selector: &(_message_name ":") _selector_keyword | _message_name,
+    block_caret_group: "(" [IDENT] "^" _pointer_qualifier* [IDENT [IDENT]] ")",
+    method_selector:
+        &(_message_name ":") _selector_keyword
+        // `- (id)PREFIXED(find):(id)x;`: a macro builds the first name.
+        | &(IDENT macro_text_parens ":") IDENT arguments _selector_keyword
+        | &(IDENT macro_text_parens) IDENT arguments
+        | _message_name,
     /// `format:(NSString *)format, ...`: a variadic method's last parameter is
     /// followed by a comma and an ellipsis.
-    _selector_keyword: [_message_name] ":" [method_type] [_param_name] ["," "..."],
-    _param_name: IDENT | "self" | "super" | "id" | KW_NULLABLE | KW_NONNULL,
+    _selector_keyword: [_message_name] ":" [method_type] [KW_UNUSED] [_param_name] ["," "..."],
+    _param_name: IDENT | KW_NEW | KW_DELETE | "self" | "super" | "id" | KW_NULLABLE | KW_NONNULL,
 
-    objc_protocol: "@protocol" IDENT [protocol_list] macro_attribute* _protocol_item* "@end",
+    objc_protocol: _protocol_head+ _protocol_item* "@end",
+    _protocol_head: "@protocol" IDENT [protocol_list] macro_attribute*,
     _protocol_item:
-        &("typedef" IDENT arguments) macro_enum_declaration
+        &("typedef" IDENT arguments "{") macro_enum_declaration
         | objc_method_declaration
         | objc_property_declaration
         | optional_marker
+        | at_macro_item
         | required_marker
         | &(declaration_specifiers) declaration_statement
         | &(plain_type_name [_type_arguments] _post_type_qual* _declarator ("=" | "," | ";" | IDENT)) declaration_statement
-        | &(IDENT arguments) macro_call_statement
+        | &(IDENT macro_text_parens) macro_call_statement
         | &(IDENT) bare_macro_item
         | ";",
     optional_marker: "@optional",
@@ -564,7 +769,7 @@ rust_graph_deep::grammar! { OBJC {
         | &(plain_type_name type_macro_arguments _post_type_qual* _declarator) plain_type_name type_macro_arguments
         | declaration_specifiers
         | plain_type_name [_type_arguments],
-    property_attributes: "(" (_property_attribute % ",") ")",
+    property_attributes: "(" (_property_attribute %? ",") ")",
     /// `@property (nonatomic, weak, readonly, nullable) id target;`: the
     /// nullability words are attributes here, and making them tokens for the
     /// parameter rule turned every such property into an error node.
@@ -595,6 +800,8 @@ rust_graph_deep::grammar! { OBJC {
         unary: prefix "!" | "~" | "-" | "+" | "*" | "&" | "++" | "--" => unary_expression,
         postfix "++" | "--" => update_expression,
         postfix arguments => call_expression,
+        // `X ".suffix"`, `f(y) "…"`: the preprocessor joins the pieces.
+        postfix string => concatenated_string,
         postfix message => subscript_expression,
         postfix "." _member => field_expression,
         postfix "->" _member => field_expression,
@@ -611,10 +818,18 @@ rust_graph_deep::grammar! { OBJC {
         | availability_expression
         | at_literal
         | encode_expression
+        | &(statement_expression) statement_expression
         | parenthesized_expression
         | block_literal
+        | &(lambda_capture [parameter_list] ["->" type_name] "{") lambda_expression
         | message
         | string
+        | initializer_list
+        | &(_scoped_ident _type_arguments macro_text_parens) template_call
+        | &(_scoped_ident initializer_list) type_initializer
+        | &(IDENT macro_text_braces) macro_block
+        | new_expression
+        | delete_expression
         | "self"
         | "super"
         | "nil"
@@ -627,6 +842,10 @@ rust_graph_deep::grammar! { OBJC {
 
     compound_literal_expression: compound_literal_type initializer_list,
     compound_literal_type: "(" type_name ")",
+    /// `[&total](int x) -> int { … }`, in Objective-C++.
+    lambda_expression: lambda_capture [parameter_list] ["->" type_name] compound_statement,
+    lambda_capture: "[" (_capture %? ",") "]",
+    _capture: "=" | "&" [IDENT | "self"] | IDENT ["=" _expression@assign] | "self" | "*" "self",
     at_literal: "@" (dictionary_group | array_group | parenthesized_expression),
 
     /// `^{ … }`, `^void (void) { … }`, `^(int x) { … }`, `^NSString * _Nullable (NSString * _Nonnull key) { … }`:
