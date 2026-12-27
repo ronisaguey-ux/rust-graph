@@ -530,3 +530,277 @@ fn after(mut value: Expr, parts: &mut std::iter::Peekable<std::vec::IntoIter<Par
     }
     value
 }
+
+/// A piece of a pattern.
+pub(crate) enum Mould {
+    /// A variable, or an operator in brackets.
+    Word(String),
+    Upper,
+    Dot,
+    /// `#`: what follows names a type.
+    Hash,
+    Mark,
+    Label(String),
+    /// `,`, `|`, `::`, `..`, `-`, `lazy`, `exception`
+    Joint,
+    As,
+    Constant,
+    Inner(Pattern),
+}
+
+pub(crate) struct Bit {
+    pub mould: Mould,
+    pub line: u32,
+}
+
+/// The pattern that all of `bits` make.
+pub(crate) fn pattern(bits: Vec<Bit>, line: u32) -> Pattern {
+    let line = bits.first().map_or(line, |bit| bit.line);
+    if let [_] | [_, _] = bits[..] {
+        let single = matches!(&bits[0].mould, Mould::Word(_) | Mould::Inner(_)) && bits.len() == 1;
+        if single || matches!(&bits[0].mould, Mould::Mark | Mould::Label(_)) {
+            return params(bits).into_iter().next().unwrap_or_default();
+        }
+    }
+    let mut out = Pattern { line, ..Pattern::default() };
+    let (mut hash, mut alias) = (false, false);
+    for bit in bits {
+        let typed = std::mem::replace(&mut hash, matches!(bit.mould, Mould::Hash));
+        match bit.mould {
+            Mould::Word(_) if typed => {}
+            Mould::Word(name) if alias => {
+                out.names.insert(0, name);
+                out.whole = true;
+                alias = false;
+            }
+            Mould::Word(name) => out.bind([name]),
+            Mould::Inner(inner) => out.bind(inner.names),
+            Mould::As => alias = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The patterns side by side: `x (a, b) ~f ?(limit = 3)`.
+pub(crate) fn params(bits: Vec<Bit>) -> Vec<Pattern> {
+    let mut out: Vec<Pattern> = Vec::new();
+    let (mut label, mut marked, mut dot) = (None, false, false);
+    for bit in bits {
+        let follows = std::mem::take(&mut dot);
+        let line = bit.line;
+        let mut made = match bit.mould {
+            Mould::Word(name) => Pattern { names: vec![name], whole: true, line, ..Pattern::default() },
+            Mould::Inner(inner) => {
+                if follows {
+                    // `M.(p)`
+                    out.pop();
+                }
+                Pattern { line, ..inner }
+            }
+            Mould::Upper if follows => continue,
+            Mould::Upper | Mould::Constant => Pattern { line, ..Pattern::default() },
+            Mould::Dot => {
+                dot = true;
+                continue;
+            }
+            Mould::Mark => {
+                marked = true;
+                continue;
+            }
+            Mould::Label(name) => {
+                label = Some(name);
+                continue;
+            }
+            Mould::Hash | Mould::Joint | Mould::As => continue,
+        };
+        made.label = label.take();
+        if std::mem::take(&mut marked) {
+            made.label = made.names.first().cloned();
+        }
+        out.push(made);
+    }
+    out
+}
+
+/// What stands before the `=` of a `let`, with its value.
+pub(crate) fn binding(mut bits: Vec<Bit>, value: Option<Expr>, line: u32, end: u32) -> Binding {
+    let joint = bits.iter().any(|bit| matches!(bit.mould, Mould::Joint | Mould::As));
+    if !joint && bits.len() > 1 {
+        if let Mould::Word(name) = &mut bits[0].mould {
+            let name = std::mem::take(name);
+            bits.remove(0);
+            return Binding { name: Some(name), params: params(bits), pattern: Pattern::default(), value, line, end };
+        }
+    }
+    let pattern = pattern(bits, line);
+    let name = if pattern.whole && pattern.names.len() == 1 { pattern.names.first().cloned() } else { None };
+    Binding { name, params: Vec::new(), pattern, value, line, end }
+}
+
+/// `open M`, `include struct ... end`. What a functor makes has a name only for
+/// a module that includes it.
+pub(crate) fn opened(shape: Shape, whole: bool, line: u32, end: u32) -> Expr {
+    let mut items = shape.given;
+    match shape.path {
+        Some(path) if items.is_empty() => return Expr::new(Node::Open(path, whole), line, end),
+        Some(path) => items.push(Expr::new(Node::Open(path, whole), line, end)),
+        None => items.extend(shape.items),
+    }
+    Expr::new(Node::Structure(items), line, end)
+}
+
+/// `(module struct ... end)`
+pub(crate) fn packed(mut shape: Shape, line: u32, end: u32) -> Expr {
+    shape.given.extend(shape.items);
+    match shape.given.is_empty() {
+        true => Expr::nothing(line, end),
+        false => Expr::new(Node::Structure(shape.given), line, end),
+    }
+}
+
+/// `class type name = object ... end`
+pub(crate) fn class_type(name: String, body: Expr, line: u32, end: u32) -> Expr {
+    let items = match body.node {
+        Node::Object(_, items) => items,
+        _ => Vec::new(),
+    };
+    let shape = Shape { items, ..Shape::default() };
+    Expr::new(Node::Module(Box::new(Module { name, kind: true, shape })), line, end)
+}
+
+/// `[a; b]`: values side by side, unless lines stand between them.
+pub(crate) fn list(value: Expr) -> Expr {
+    let (line, end) = (value.line, value.end);
+    match value.node {
+        Node::Block(items) if !items.iter().any(|item| matches!(item.node, Node::Let(_) | Node::Module(_) | Node::Open(..))) => {
+            Expr::new(Node::Group(items), line, end)
+        }
+        node => Expr::new(node, line, end),
+    }
+}
+
+/// `method run x = ...`, `val mutable size = 0`, `method virtual run : t`
+pub(crate) fn member(method: bool, made: Binding) -> Option<Node> {
+    Some(match (&made.name, &made.value) {
+        (None, _) => return None,
+        _ if !method => Node::Attribute(Box::new(made)),
+        (Some(name), None) => Node::Declared(name.clone()),
+        _ => Node::Action(Box::new(made)),
+    })
+}
+
+/// The lines of a block. One value alone is that value.
+pub(crate) fn block(mut items: Vec<Expr>, line: u32) -> Expr {
+    if items.is_empty() {
+        return Expr::nothing(line, line);
+    }
+    if items.len() == 1 && !matches!(items[0].node, Node::Let(_) | Node::Module(_) | Node::Open(..)) {
+        return items.remove(0);
+    }
+    let (first, end) = (items.first().map_or(line, |item| item.line), items.last().map_or(line, |item| item.end));
+    Expr::new(Node::Block(items), first, end)
+}
+
+/// The name an operator in brackets has: `( + )`, `( let* )`, `( .%() )`.
+pub(crate) fn operator_name<'a>(texts: impl IntoIterator<Item = &'a [u8]>) -> String {
+    texts.into_iter().map(String::from_utf8_lossy).collect()
+}
+
+/// The name in `~name:` and `?name:`.
+pub(crate) fn label_name(text: &[u8]) -> String {
+    String::from_utf8_lossy(&text[1..text.len() - 1]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(piece: Piece) -> Part {
+        Part { piece, line: 1, end: 1 }
+    }
+
+    /// Pieces from words: `M` is a module, `+` an operator, `.` and `#` themselves.
+    fn read(src: &str) -> Expr {
+        let piece = |word: &str| match word {
+            "." => Piece::Dot,
+            "#" => Piece::Hash,
+            "new" => Piece::New,
+            "!" => Piece::Sign,
+            "()" => Piece::Value(Expr::new(Node::Unit, 1, 1)),
+            _ if word.ends_with(':') => Piece::Label(word[1..word.len() - 1].into()),
+            _ if word.starts_with(char::is_uppercase) => Piece::Upper(word.into()),
+            _ if word.starts_with(char::is_alphanumeric) => Piece::Word(word.into()),
+            _ => Piece::Operator(word.into()),
+        };
+        chain(src.split(' ').map(piece).map(part).collect(), 1)
+    }
+
+    fn show(expr: &Expr) -> String {
+        let all = |items: &[Expr]| items.iter().map(show).collect::<Vec<_>>().join(" ");
+        match &expr.node {
+            Node::Constant => "0".into(),
+            Node::Unit => "()".into(),
+            Node::Name(name) => name.clone(),
+            Node::New(name) => format!("new:{name}"),
+            Node::Field(base, name) => format!("{}.{name}", show(base)),
+            Node::Method(base, name) => format!("{}#{name}", show(base)),
+            Node::Index(base, index) => format!("{}[{}]", show(base), show(index)),
+            Node::Group(items) => format!("{{{}}}", all(items)),
+            Node::Assign(left, right) => format!("{} := {}", show(left), show(right)),
+            Node::Apply(head, args) => {
+                let args = args.iter().map(|arg| arg.name.iter().map(|name| format!("{name}:")).collect::<String>() + &show(&arg.value));
+                format!("{}({})", show(head), args.collect::<Vec<_>>().join(", "))
+            }
+            _ => "?".into(),
+        }
+    }
+
+    #[test]
+    fn a_chain_becomes_the_value_its_operators_make() {
+        for (src, want) in [
+            ("f x y", "f(x, y)"),
+            ("f a . b M . x", "f(a.b, M.x)"),
+            ("x |> f a |> M . g", "M.g(f(a, x))"),
+            ("f a @@ g @@ x", "f(a, g(x))"),
+            ("m >>= f", "f(m)"),
+            ("Some x", "x"),
+            ("M . Some", "0"),
+            ("a + b * c", "{a b c}"),
+            ("- a", "a"),
+            ("a = - b", "{a b}"),
+            ("a . x <- f b", "a.x := f(b)"),
+            ("! r := x , y", "r := {x y}"),
+            ("o # m x", "o#m(x)"),
+            ("new M . c x", "new:M.c(x)"),
+            ("a +! b", "+!(a, b)"),
+            ("f ~k: v ()", "f(k:v, ())"),
+            ("a && f b || c", "{a f(b) c}"),
+        ] {
+            assert_eq!(show(&read(src)), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn what_a_let_binds_is_a_function_a_name_or_a_pattern() {
+        let word = |name: &str| Bit { mould: Mould::Word(name.into()), line: 1 };
+        let bit = |mould: Mould| Bit { mould, line: 1 };
+        let made = binding(vec![word("f"), word("x"), bit(Mould::Mark), word("y")], None, 1, 1);
+        assert_eq!(made.name.as_deref(), Some("f"));
+        assert_eq!(made.params.len(), 2);
+        assert_eq!(made.params[1].label.as_deref(), Some("y"));
+        let made = binding(vec![word("a"), bit(Mould::Joint), word("b")], None, 1, 1);
+        assert_eq!((made.name, made.pattern.names), (None, vec!["a".to_string(), "b".to_string()]));
+        let made = binding(vec![bit(Mould::Upper), word("x"), bit(Mould::As), word("all")], None, 1, 1);
+        assert_eq!((made.name, made.pattern.whole, made.pattern.names), (None, true, vec!["all".to_string(), "x".to_string()]));
+    }
+
+    #[test]
+    fn what_is_too_deep_names_nothing() {
+        let mut expr = Expr::new(Node::Name("x".into()), 1, 1);
+        for _ in 0..MAX_DEPTH + 5 {
+            expr = Expr::new(Node::Field(Box::new(expr), "y".into()), 1, 1);
+        }
+        assert!(expr.height <= MAX_DEPTH);
+    }
+}
