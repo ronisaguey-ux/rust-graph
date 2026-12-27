@@ -32,6 +32,11 @@ const NOISE: [&str; 38] = [
     "or", "if", "else", "for", "of", "as", "then", "do", "instanceof", "sizeof", "return", "my", "local", "let", "var",
     "const", "final", "mut", "ref", "unsafe", "defer", "go", "our", "pub",
 ];
+/// `ref`, `local`, `go` and `is` are names in C and Objective-C.
+const OBJC_NOISE: [&str; 16] = [
+    "typeof", "delete", "new", "void", "throw", "in", "if", "else", "for", "do", "sizeof", "return", "const", "_Nonnull",
+    "_Nullable", "_Null_unspecified",
+];
 /// Words the Rust reader must skip. `NOISE` above is a mix of JavaScript,
 /// Python and Perl operators, and only a handful of them are Rust keywords;
 /// skipping the rest lost real names (`self.line(lambda)` read as a call with
@@ -407,7 +412,8 @@ impl Emit<'_> {
                 if raw == open {
                     depth += 1;
                 } else if raw == close {
-                    depth -= 1;
+                    // Closed before it opened: nothing is balanced here.
+                    depth = depth.checked_sub(1)?;
                     if depth == 0 {
                         return Some(index + 1);
                     }
@@ -1217,6 +1223,37 @@ impl Emit<'_> {
                         // the selector with one colon per keyword part — which
                         // is the shape the CST reader writes, so the guard can
                         // pair the line instead of losing it.
+                        // `@[a, b]` is an array, and `@encode(Point)` a string.
+                        b'[' if self.lang.tag == "OBJC" && self.pos > 0 && self.op_byte_at(self.pos - 1) == b'@' => {
+                            // `@[ @1 ]`: a list of one constant is a constant.
+                            let mut list = String::new();
+                            self.display(&mut list, b']', "m");
+                            out.push_str(if list == "[\"m\",[0]]" { "0" } else { &list });
+                        }
+                        b'@' if self.lang.tag == "OBJC"
+                            && self.toks.get(self.pos + 1).is_some_and(|token| token.kind == Kind::Ident && self.src[token.start as usize..token.end as usize] == *b"encode")
+                            && self.op_byte_at(self.pos + 2) == b'(' =>
+                        {
+                            self.pos = self.objc_group_end(self.pos + 2);
+                            out.push('0');
+                        }
+                        // `[self map][key]`: an index and no message.
+                        b'[' if self.lang.tag == "OBJC"
+                            && self.pos > 0
+                            && (self.toks[self.pos - 1].kind != Kind::Op || matches!(self.op_byte_at(self.pos - 1), b')' | b']' | b'}'))
+                            && !self.objc_message_at(self.pos) =>
+                        {
+                            self.display(out, b']', "m")
+                        }
+                        // `{ [0 ... 7] = x }`: the index of an element.
+                        b'[' if self.lang.tag == "OBJC" && self.toks.get(self.pos + 1).is_some_and(|token| token.kind == Kind::Num) => {
+                            self.display(out, b']', "m")
+                        }
+                        // `[sum, &items](const Item &item) { … }`: a lambda and
+                        // what it captures.
+                        b'[' if self.lang.tag == "OBJC" && self.objc_captures_at(self.pos).is_some() => {
+                            self.pos = self.objc_captures_at(self.pos).unwrap_or(self.pos + 1);
+                        }
                         b'[' if self.lang.tag == "OBJC" => self.objc_message(out),
                         b'[' => {
                             let mut key = String::new();
@@ -1625,6 +1662,11 @@ impl Emit<'_> {
             self.pos = close + 1;
             return;
         }
+        if let Some((end, names)) = Some(self.pos).filter(|_| self.lang.tag == "OBJC").and_then(|open| self.objc_cast_end(open)) {
+            out.push_str(&names_form(&names));
+            self.pos = end;
+            return;
+        }
         self.pos += 1;
         if self.lang.prefix_calls {
             if let Some(name) = self.word(0) {
@@ -1827,6 +1869,28 @@ impl Emit<'_> {
         None
     }
 
+    /// The source text of a token.
+    fn objc_raw(&self, token: &Token) -> &[u8] {
+        &self.src[token.start as usize..token.end as usize]
+    }
+
+    /// The token behind the `)` that closes the group opened at `at`.
+    fn objc_group_end(&self, mut at: usize) -> usize {
+        let mut depth = 0usize;
+        while at < self.toks.len() {
+            match self.op_byte_at(at) {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            at += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        at
+    }
+
     /// `[receiver selector]` at the cursor, read as one call. Objective-C has
     /// no other meaning for a `[` that opens a value.
     fn objc_message(&mut self, out: &mut String) {
@@ -1859,100 +1923,179 @@ impl Emit<'_> {
             self.pos += 1;
             return;
         };
-        // The selector starts at the first name with a `:` after it; a message
-        // with no keyword part (`[obj go]`) is the last name before the `]`.
-        let mut selector_start = None;
-        let mut d = 0usize;
-        for i in start + 1..end {
-            if all[i].kind == Kind::Op {
-                match self.op_byte_at(i) {
-                    b'(' | b'[' | b'{' => d += 1,
-                    b')' | b']' | b'}' => d = d.saturating_sub(1),
-                    _ => {}
-                }
-                continue;
-            }
-            if d == 0 && all[i].kind == Kind::Ident && self.op_byte_at(i + 1) == b':' {
-                selector_start = Some(i);
-                break;
-            }
+        let colons = self.objc_selector_colons(start + 1, end);
+        // Where the name of each keyword part starts. `:0.1f :p`: a part may
+        // have none, and what stands in front of its colon is an argument.
+        let mut names = Vec::with_capacity(colons.len());
+        let mut from = start + 1;
+        for &colon in &colons {
+            let name = colon - 1;
+            let named = name > from && all[name].kind == Kind::Ident && {
+                let before = &all[name - 1];
+                before.kind != Kind::Op || matches!(self.objc_raw(before), b")" | b"]" | b"}" | b">" | b"++" | b"--")
+            };
+            names.push(if named { name } else { colon });
+            from = colon + 1;
         }
-        let (receiver_end, selector_start) = match selector_start {
-            Some(s) => (s, s),
-            None => {
-                let last = (start + 1..end).rev().find(|&i| all[i].kind == Kind::Ident);
-                match last {
-                    Some(l) if l > start + 1 => (l, l),
-                    // `[]`: no name to read, so there is no message to write.
-                    // Skipping the group is what keeps the caller's loop moving.
-                    _ => {
-                        self.pos = end + 1;
-                        return;
-                    }
+        let receiver_end = match names.first() {
+            Some(&first) => first,
+            // `[obj go]`: the last name in front of the `]`.
+            None => match (start + 2..end).rev().find(|&at| all[at].kind == Kind::Ident) {
+                Some(last) => last,
+                // `[]`: no name to read, so there is no message to write.
+                // Skipping the group is what keeps the caller's loop moving.
+                None => {
+                    self.pos = end + 1;
+                    return;
                 }
-            }
+            },
         };
         let receiver = self.token_range_value(start + 1, receiver_end);
         let line = all[start].line;
         let mut selector = String::new();
         let mut args: Vec<String> = Vec::new();
-        let mut i = selector_start;
-        while i < end {
-            if all[i].kind != Kind::Ident {
-                i += 1;
-                continue;
-            }
-            selector.push_str(&lexeme(self.src, &all[i], self.lang));
-            if self.op_byte_at(i + 1) != b':' {
-                i += 1;
-                continue;
+        if colons.is_empty() {
+            selector.push_str(&lexeme(self.src, &all[receiver_end], self.lang));
+        }
+        for (part, &colon) in colons.iter().enumerate() {
+            if names[part] < colon {
+                selector.push_str(&lexeme(self.src, &all[names[part]], self.lang));
             }
             selector.push(':');
             // The argument runs to the next keyword part or the `]`, and a
             // comma separates several arguments of one part.
-            let mut arg_end = i + 2;
-            let mut d2 = 0usize;
-            while arg_end < end {
-                if all[arg_end].kind == Kind::Op {
-                    match self.op_byte_at(arg_end) {
-                        b'(' | b'[' | b'{' => d2 += 1,
-                        b')' | b']' | b'}' => d2 = d2.saturating_sub(1),
-                        _ => {}
-                    }
-                } else if d2 == 0 && all[arg_end].kind == Kind::Ident && self.op_byte_at(arg_end + 1) == b':' {
-                    break;
-                }
-                arg_end += 1;
-            }
-            let mut from = i + 2;
-            let mut d3 = 0usize;
-            for at in i + 2..=arg_end {
-                let split = at == arg_end
-                    || (all[at].kind == Kind::Op && self.op_byte_at(at) == b',' && d3 == 0);
-                if !split {
+            let stop = names.get(part + 1).copied().unwrap_or(end);
+            let mut from = colon + 1;
+            let mut depth = 0usize;
+            for at in colon + 1..=stop {
+                if at < stop {
                     if all[at].kind == Kind::Op {
                         match self.op_byte_at(at) {
-                            b'(' | b'[' | b'{' => d3 += 1,
-                            b')' | b']' | b'}' => d3 = d3.saturating_sub(1),
+                            b'(' | b'[' | b'{' => depth += 1,
+                            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
                             _ => {}
                         }
                     }
-                    continue;
+                    if depth > 0 || self.op_byte_at(at) != b',' {
+                        continue;
+                    }
                 }
                 args.push(self.token_range_value(from, at));
                 from = at + 1;
             }
-            i = arg_end;
-        }
-        if selector.is_empty() {
-            // `[ ]` and `@[]` spell no selector: nothing to call, and the group
-            // still has to be consumed or the caller reads `[` forever.
-            self.pos = end + 1;
-            return;
         }
         let id = self.new_call(selector, line);
         out.push_str(&format!("[\"c\",{id},{receiver},[{}]]", args.join(",")));
         self.pos = end + 1;
+    }
+
+    /// The colons of a message's selector between `from` and `to`, without
+    /// those that belong to a `a ? b : c`.
+    fn objc_selector_colons(&self, from: usize, to: usize) -> Vec<usize> {
+        let mut colons = Vec::new();
+        let mut depth = 0usize;
+        let mut choices = 0usize;
+        for at in from..to {
+            if self.toks[at].kind != Kind::Op {
+                continue;
+            }
+            match self.objc_raw(&self.toks[at]) {
+                b"(" | b"[" | b"{" => depth += 1,
+                b")" | b"]" | b"}" => depth = depth.saturating_sub(1),
+                b"?" if depth == 0 => choices += 1,
+                b":" if depth == 0 && choices > 0 => choices -= 1,
+                b":" if depth == 0 => colons.push(at),
+                _ => {}
+            }
+        }
+        colons
+    }
+
+    /// Whether the brackets at `open` hold a message and no index: `[x go]`,
+    /// `[[x y] go:1]`, not `[i]` and not `[(int)i]`.
+    fn objc_message_at(&self, open: usize) -> bool {
+        let Some(end) = self.skip_balanced(open, b"[", b"]") else { return false };
+        if !self.objc_selector_colons(open + 1, end - 1).is_empty() {
+            return true;
+        }
+        let Some(last) = end.checked_sub(2).filter(|&last| last > open + 1) else { return false };
+        let before = &self.toks[last - 1];
+        // `[(id)x]` holds a cast, `[f(x) y]` a message to what a call returns.
+        let ends_value = match before.kind {
+            Kind::Op => match self.objc_raw(before) {
+                b"]" => true,
+                b")" => !self.objc_group_opens(open, last - 1),
+                _ => false,
+            },
+            _ => true,
+        };
+        self.toks[last].kind == Kind::Ident && ends_value
+    }
+
+    /// The end of the brackets at `open` when they name what a lambda captures:
+    /// names with a `,` or a `&`, in front of its parameters or its body.
+    fn objc_captures_at(&self, open: usize) -> Option<usize> {
+        let end = self.skip_balanced(open, b"[", b"]")?;
+        let inner = &self.toks[open + 1..end - 1];
+        let opens = self.toks.get(end).is_some_and(|next| next.kind == Kind::Op && matches!(self.objc_raw(next), b"(" | b"{"));
+        let is = |token: &Token, sign: &[u8]| token.kind == Kind::Op && self.objc_raw(token) == sign;
+        let names = inner.iter().any(|token| is(token, b",") || is(token, b"&"))
+            && inner.split(|token| is(token, b",")).all(|part| match part {
+                [name] => name.kind == Kind::Ident || is(name, b"&") || is(name, b"="),
+                [by, name] => is(by, b"&") && name.kind == Kind::Ident,
+                _ => false,
+            });
+        (opens && names).then_some(end)
+    }
+
+    /// Whether the group that the `)` at `close` ends starts right behind the
+    /// bracket at `open`.
+    fn objc_group_opens(&self, open: usize, close: usize) -> bool {
+        self.op_byte_at(open + 1) == b'(' && self.skip_balanced(open + 1, b"(", b")") == Some(close + 1)
+    }
+
+    /// The end of a cast whose `(` stands at `open` and the names of its type:
+    /// `(CGFloat)(a + b)`, `(id)[x y]`, `(void (*)(id, SEL))send`. A type that
+    /// holds other types, as a pointer to a function does, is given no name.
+    fn objc_cast_end(&self, open: usize) -> Option<(usize, Vec<String>)> {
+        let end = self.skip_balanced(open, b"(", b")")?;
+        let inner = &self.toks[open + 1..end - 1];
+        let first = inner.first().filter(|token| token.kind == Kind::Ident)?;
+        let is = |token: &Token, bytes: &[u8]| token.kind == Kind::Op && self.objc_raw(token) == bytes;
+        let next = self.toks.get(end)?;
+        // `(void (*)(int))`, `(id (^ _Nullable)(id))`
+        let points = (1..inner.len()).any(|at| {
+            is(&inner[at - 1], b"(")
+                && (is(&inner[at], b"*") || is(&inner[at], b"^"))
+                && inner[at + 1..].iter().find(|token| token.kind != Kind::Ident).is_some_and(|token| is(token, b")"))
+                && inner[at + 1..].iter().position(|token| token.kind != Kind::Ident).is_some_and(|close| inner.get(at + close + 2).is_some_and(|token| is(token, b"(")))
+        });
+        if points || matches!(self.objc_raw(first), b"typeof" | b"__typeof" | b"__typeof__") {
+            return Some((end, Vec::new()));
+        }
+        if next.kind != Kind::Op || is(next, b"[") && !self.objc_message_at(end) || !matches!(self.objc_raw(next), b"(" | b"[") {
+            return None;
+        }
+        let plain = inner.iter().all(|token| match token.kind {
+            Kind::Ident => true,
+            Kind::Op => matches!(self.objc_raw(token), b"*" | b"<" | b">" | b">>" | b"," | b"::"),
+            _ => false,
+        });
+        // `(a * b)(…)` and `(a < b)` are no types: a `*` ends one, and what is
+        // in angle brackets is closed.
+        let ends = inner.last().is_some_and(|last| last.kind == Kind::Ident || is(last, b"*") || is(last, b">") || is(last, b">>"));
+        let product = inner.windows(2).any(|pair| {
+            is(&pair[0], b"*") && pair[1].kind == Kind::Ident && !matches!(self.objc_raw(&pair[1]), b"const" | b"_Nullable" | b"_Nonnull" | b"__autoreleasing" | b"__strong" | b"__unsafe_unretained")
+        });
+        if !plain || !ends || product {
+            return None;
+        }
+        let names = inner
+            .iter()
+            .filter(|token| token.kind == Kind::Ident && !matches!(self.objc_raw(token), b"const" | b"void"))
+            .map(|token| lexeme(self.src, token, self.lang).to_string())
+            .collect();
+        Some((end, names))
     }
 
     /// The value of one run of tokens, read by the same machinery as the rest
@@ -2514,6 +2657,8 @@ impl Emit<'_> {
                 return;
             }
             ZIG_NOISE.contains(&word.as_str())
+        } else if self.lang.tag == "OBJC" {
+            OBJC_NOISE.contains(&word.as_str())
         } else {
             // C#'s `checked` / `unchecked` are operator keywords that wrap an
             // expression in parentheses without being a call; `default(T)` is
@@ -3102,7 +3247,14 @@ impl Emit<'_> {
                 && matches!(self.src[ident_start - 1], b'/' | b':')
                 && !after_zsh;
             let next_sep = matches!(self.src.get(ident_end), Some(b'/' | b':' | b'$' | b'"' | b'\''));
-            if prev_sep || next_sep {
+            // `*.h` is a pattern, and `-gt` in `[ $a -gt 2 ]` a comparison.
+            let pattern = self.src[..ident_start].ends_with(b"*.");
+            let compares = self.src[..ident_start].ends_with(b" -")
+                && matches!(&self.src[ident_start..ident_end], b"eq" | b"ne" | b"gt" | b"ge" | b"lt" | b"le");
+            // `grep --color=never @rpath/x`: the value of an option.
+            let word_start = self.src[..ident_start].iter().rposition(|byte| byte.is_ascii_whitespace()).map_or(0, |space| space + 1);
+            let option = self.src[..ident_start].ends_with(b"=") && self.src[word_start..].starts_with(b"-");
+            if prev_sep || next_sep || pattern || compares || option {
                 return;
             }
         }
