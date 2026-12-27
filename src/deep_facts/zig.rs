@@ -230,275 +230,143 @@ impl Walker<'_> {
                     if self.kind(*key) == "enum_literal" {
                         let name = self.children(*key).last().map_or(&b""[..], |name| self.text(*name));
                         return Expr::pair(declared(name, None, line), self.zig_value(*value, depth));
-                        continue;
                     }
-                    if b == q { q = 0; }
-                    i += ch.len_utf8();
-                    continue;
                 }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                    break;
-                }
-                let b = bytes[i];
-                if b == b'"' || b == b'\'' {
-                    q = b;
-                } else if b == b'(' || b == b'[' || b == b'{' {
-                    pdelta += 1;
-                } else if b == b')' || b == b']' || b == b'}' {
-                    pdelta -= 1;
-                }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                stripped_code.push(ch);
-                i += ch.len_utf8();
+                // `(-> T)`: the type of what assembly results in.
+                let result = parts.first().is_some_and(|part| self.kind(*part) == "->");
+                return parts.last().filter(|_| !result).map_or_else(|| Expr::nothing(line, end), |inner| self.zig_value(*inner, depth));
             }
-            let code = stripped_code.trim();
-            if code.is_empty() {
-                continue;
+            "paren_expression" => return Expr::list(values(), false, line, end),
+            "expression_statement" => return listed(values(), line, end),
+            "enum_literal" => {
+                let Some(name) = parts.last() else { return Expr::nothing(line, end) };
+                return literal(name_of(self.text(*name)), self.line(*name));
             }
-            per_line_code[ln] = code.to_string();
-            per_line_pdelta[ln] = pdelta;
-
-            let cb = code.as_bytes();
-            let mut toks: Vec<String> = Vec::new();
-            let mut j = 0usize;
-            while j < cb.len() {
-                if cb[j].is_ascii_digit() {
-                    while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_' || cb[j] == b'.') {
-                        j += 1;
-                    }
-                    toks.push("0".to_string());
-                    continue;
-                }
-                if cb[j] == b'"' || cb[j] == b'\'' {
-                    let qch = cb[j];
-                    j += 1;
-                    while j < cb.len() && cb[j] != qch {
-                        if cb[j] == b'\\' && j + 1 < cb.len() { j += 2; continue; }
-                        j += 1;
-                    }
-                    if j < cb.len() { j += 1; }
-                    toks.push("0".to_string());
-                    continue;
-                }
-                if is_id_start(cb[j]) {
-                    let st = j;
-                    j += 1;
-                    while j < cb.len() {
-                        if is_id_cont(cb[j]) { j += 1; }
-                        else if cb[j] == b'.' && j + 1 < cb.len() && is_id_start(cb[j + 1]) { j += 1; }
-                        else { break; }
-                    }
-                    let raw_id = &code[st..j];
-                    let norm = raw_id.trim_start_matches('@');
-                    if norm.is_empty() { continue; }
-                    let mut kf = j;
-                    while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
-                    if kf < cb.len() && cb[kf] == b'(' {
-                        let recv = if let Some((h, _)) = norm.rsplit_once('.') {
-                            let mut r = r#"["n","#.to_string();
-                            push_string(&mut r, h);
-                            r.push(']');
-                            r
-                        } else {
-                            "0".to_string()
-                        };
-                        let args_s = if kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]" } else { "[0]" };
-                        toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
-                    }
-                    let mut n_out = r#"["n","#.to_string();
-                    push_string(&mut n_out, norm);
-                    n_out.push(']');
-                    toks.push(n_out);
-                    if let Some((head, last_seg)) = norm.rsplit_once('.') {
-                        if !head.is_empty() {
-                            let mut nh = r#"["n","#.to_string();
-                            push_string(&mut nh, head);
-                            nh.push(']');
-                            toks.push(nh);
-                        }
-                        if !last_seg.is_empty() {
-                            let mut n2 = r#"["n","#.to_string();
-                            push_string(&mut n2, last_seg);
-                            n2.push(']');
-                            toks.push(n2);
-                        }
-                    }
-                    continue;
-                }
-                j += 1;
+            "struct_literal" => Node::Merge(parts.last().map_or_else(Vec::new, |body| self.zig_inside(*body, depth))),
+            "block" => Node::Body(self.zig_items(&parts, depth)),
+            "array_literal" => {
+                let sizes = parts.first().and_then(|sizes| self.child_of_kind(*sizes, "array_items"));
+                let sizes = sizes.map_or_else(Vec::new, |sizes| self.zig_inside(sizes, depth));
+                let of = self.zig_find(&parts, "type_suffix").and_then(|of| self.children(of).last().copied());
+                let of = of.map_or_else(|| Expr::nothing(line, line), |of| self.zig_value(of, depth));
+                return array(of, sizes, line, end);
             }
-            per_line_tokens[ln] = toks;
-        }
-
-        let is_safe_callee = |path: &str| -> bool {
-            if path.is_empty() || path.starts_with('.') || path.ends_with('.') || path.contains("().") {
-                return false;
+            "builtin_call" => {
+                let Some((callee, args)) = parts.split_first() else { return Expr::nothing(line, end) };
+                let of = self.children(*callee).last().map_or(&b""[..], |name| self.text(*name));
+                let callee = Expr::new(Node::Name(format!("@{}", String::from_utf8_lossy(of))), line, line);
+                let args = args.first().copied();
+                let path = args.and_then(|args| self.children(args).get(1).copied()).and_then(|path| quoted(self.text(path)));
+                return call(callee, args.map_or_else(Vec::new, |args| self.zig_inside(args, depth)), path, end);
             }
-            !matches!(
-                path,
-                "assert" | "return" | "yield" | "await" | "throw" | "raise" | "del" | "delete"
-                    | "new" | "sizeof" | "defined" | "if" | "elif" | "else" | "for" | "foreach"
-                    | "while" | "until" | "unless" | "switch" | "try" | "catch" | "finally"
-                    | "with" | "do" | "match"
-            )
+            "container_declaration" => {
+                let given = self.zig_find(&parts, "paren_expression").map_or_else(Vec::new, |given| self.zig_inside(given, depth));
+                return match self.zig_find(&parts, "container_body") {
+                    Some(body) => contained(given, self.zig_items(&self.children(body), depth), line, end),
+                    None => aside(given, line),
+                };
+            }
+            "fn_declaration" => return self.zig_routine(&parts, shown, line, end, depth),
+            "var_declaration" => return self.zig_variable(&parts, shown, line, end, depth),
+            "comptime_declaration" => return parts.last().map_or_else(|| Expr::nothing(line, end), |inner| self.zig_nested(*inner, depth, shown)),
+            "labeled_statement" => return parts.last().map_or_else(|| Expr::nothing(line, end), |inner| self.zig_value(*inner, depth)),
+            "field_declaration" => {
+                let name = parts.first().map_or(&b""[..], |name| bare(self.text(*name)));
+                let mut values = self.zig_values(&parts[1..], depth).into_iter();
+                let of = values.next();
+                return field(name, of, values.next(), line, end);
+            }
+            "container_expr_item" => {
+                let mut values = values().into_iter();
+                let of = values.next().unwrap_or_else(|| Expr::nothing(line, end));
+                return entry(of, values.next(), line);
+            }
+            "usingnamespace_declaration" => {
+                return opened(values().pop().unwrap_or_else(|| Expr::nothing(line, end)), line, end);
+            }
+            "test_declaration" => {
+                let named: Vec<&[u8]> = parts.iter().filter(|part| matches!(self.kind(**part), "string" | "identifier" | ".")).map(|part| self.text(*part)).collect();
+                let body = self.zig_find(&parts, "block").map_or_else(|| Expr::nothing(line, line), |body| self.zig_value(body, depth));
+                return tested(&named.concat(), body, line, end);
+            }
+            "if_statement" | "type_choice" => return self.zig_chosen(id, depth),
+            "while_statement" | "for_statement" => return self.zig_turns(id, depth),
+            "switch_statement" => return self.zig_switched(&parts, line, end, depth),
+            "defer_statement" => {
+                let Some((inner, before)) = parts.split_last() else { return Expr::nothing(line, end) };
+                let inner = self.zig_value(*inner, depth);
+                if self.zig_find(before, "errdefer").is_none() {
+                    return inner;
+                }
+                let binds = self.zig_find(before, "capture").map(|capture| self.zig_failed(capture));
+                Node::Branch(vec![(None, within(binds, inner))])
+            }
+            "return_statement" => Node::Return(values().pop().map(Box::new)),
+            "break_statement" | "continue_statement" => {
+                let label = parts.iter().position(|part| self.kind(*part) == ":").map_or(1, |at| at + 2);
+                match self.zig_values(parts.get(label..).unwrap_or_default(), depth).pop() {
+                    Some(value) => return handed(value),
+                    None => Node::Constant,
+                }
+            }
+            "asm_expr" => Node::Merge(self.zig_assembly(id, depth)),
+            _ => Node::Constant,
         };
-        let safe_call_idx: Vec<usize> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|sym| {
-                sym.calls
-                    .iter()
-                    .position(|c| is_safe_callee(&c.path) && c.line != sym.line && c.path != sym.name)
-                    .or_else(|| sym.calls.iter().position(|c| is_safe_callee(&c.path)))
-                    .unwrap_or(0)
-            })
-            .collect();
-        let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        Expr::new(node, line, end)
+    }
 
-        for ln in 1..=n_lines {
-            let code = per_line_code[ln].as_str();
-            if code.is_empty() {
-                continue;
-            }
-            let ln32 = ln as u32;
-            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
-            let mut target_syms: Vec<usize> = vec![0];
-            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(last_si) = last_open {
-                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
-            }
+    /// `const a: b = c;`, `const a, var b = c;`
+    fn zig_variable(&self, parts: &[u32], shown: bool, line: u32, end: u32, depth: u32) -> Expr {
+        let split = parts.iter().position(|part| self.kind(*part) == "=").unwrap_or(parts.len());
+        let mut targets = Vec::new();
+        for target in parts[..split].split(|part| self.kind(*part) == ",") {
+            let mut named = target.iter().copied().filter(|part| self.zig_is_value(*part) || self.kind(*part) == "label_name");
+            let Some(name) = named.next() else { continue };
+            targets.push(match self.kind(name) {
+                "identifier" | "field_name" | "label_name" => {
+                    let of = named.next().map(|of| self.zig_value(of, depth));
+                    declared(bare(self.text(name)), of, self.line(name))
+                }
+                _ => self.zig_value(name, depth),
+            });
+        }
+        let value = self.zig_values(&parts[split..], depth).pop();
+        bound(targets, value, shown, line, end)
+    }
 
-            let is_enum_assign = code.contains('=') && code.ends_with(',') && per_line_pdelta[ln] == 0;
-            let is_big_assign = code.contains('=')
-                && (per_line_pdelta[ln] > 0 || (ln < n_lines && per_line_pdelta[ln + 1] > 0));
-            let (z_cap, c_cap, max_span) = if is_big_assign {
-                (131072usize, 8192usize, 25000usize)
-            } else if is_enum_assign {
-                (4096usize, 512usize, 4000usize)
-            } else {
-                (256usize, 128usize, 60usize)
-            };
-            let mut vals: Vec<String> = vec!["0".to_string()];
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut zc = 1usize;
-            let mut cc = 0usize;
-            let mut pdepth = per_line_pdelta[ln];
-            for t in &per_line_tokens[ln] {
-                if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
-                else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
-                else if seen.insert(t.clone()) { vals.push(t.clone()); }
+    /// `fn name(params) result { ... }`
+    fn zig_routine(&self, parts: &[u32], shown: bool, line: u32, end: u32, depth: u32) -> Expr {
+        let name = self.zig_find(parts, "identifier").map_or(&b""[..], |name| self.text(name));
+        let at = parts.iter().position(|part| self.kind(*part) == "parameters").unwrap_or(parts.len() - 1);
+        let body = parts.last().copied().filter(|body| self.kind(*body) == "block");
+        let params = self.children(parts[at]).into_iter().filter(|part| self.kind(*part) == "parameter").filter_map(|part| {
+            let inner = self.children(part);
+            let mut values = inner.iter().copied().filter(|part| self.zig_is_value(*part));
+            let first = values.next()?;
+            match (self.kind(first), values.next()) {
+                ("field_name", Some(of)) => Some(param(bare(self.text(first)), self.zig_value(of, depth), self.line(first))),
+                _ => Some(self.zig_value(first, depth)),
             }
-            let mut cur = ln + 1;
-            let max_cur = (ln + max_span).min(n_lines);
-            while cur <= max_cur {
-                let prev_c = per_line_code[cur - 1].as_str();
-                if pdepth <= 0 && (prev_c.ends_with(';') || prev_c.ends_with('}') || prev_c == "};") {
-                    break;
-                }
-                if !is_enum_assign && pdepth <= 0 && cur > ln + 4 {
-                    break;
-                }
-                for t in &per_line_tokens[cur] {
-                    if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
-                    else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
-                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
-                }
-                pdepth += per_line_pdelta[cur];
-                cur += 1;
-            }
-            let mut val_json = String::from(r#"["m",["#);
-            for (ti, tok) in vals.iter().enumerate() {
-                if ti > 0 { val_json.push(','); }
-                val_json.push_str(tok);
-            }
-            val_json.push_str("]]");
+        });
+        let params = params.collect();
+        let between = &parts[at + 1..parts.len() - usize::from(body.is_some())];
+        let result = self.zig_values(between, depth).into_iter().next();
+        let body = body.map(|body| self.zig_value(body, depth));
+        routine(name, Signature { params, result }, body, shown, line, end)
+    }
 
-            let cb_a = code.as_bytes();
-            let mut eq_pos: Option<usize> = None;
-            let mut qch: u8 = 0;
-            let mut bd = 0i32;
-            for ci in 0..cb_a.len() {
-                let b = cb_a[ci];
-                if qch != 0 {
-                    if b == b'\\' { continue; }
-                    if b == qch { qch = 0; }
-                    continue;
-                }
-                if b == b'"' || b == b'\'' { qch = b; continue; }
-                if matches!(b, b'(' | b'[' | b'{') { bd += 1; continue; }
-                if matches!(b, b')' | b']' | b'}') { if bd > 0 { bd -= 1; } continue; }
-                if bd == 0 && b == b'=' {
-                    let prev = if ci > 0 { cb_a[ci - 1] } else { 0 };
-                    let next = if ci + 1 < cb_a.len() { cb_a[ci + 1] } else { 0 };
-                    if next != b'=' && next != b'>' && !matches!(prev, b'=' | b'!' | b'<' | b'>') {
-                        eq_pos = Some(ci);
-                        break;
-                    }
-                }
-            }
-            if let Some(ep) = eq_pos {
-                let lhs_full = code[..ep].trim_end().trim_end_matches(|c: char| matches!(c, '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~')).trim_end();
-                let lhs_before_col = lhs_full.split(':').next().unwrap_or(lhs_full).trim_end();
-                let mut cand_targets: Vec<String> = Vec::new();
-                for lp in [lhs_before_col, lhs_full] {
-                    let lb = lp.as_bytes();
-                    let mut li = lb.len();
-                    while li > 0 && (is_id_cont(lb[li - 1]) || lb[li - 1] == b'.') { li -= 1; }
-                    let nm = lp[li..].trim_matches('.');
-                    if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) && !cand_targets.iter().any(|x| x == nm) {
-                        cand_targets.push(nm.to_string());
-                    }
-                }
-                for nm in cand_targets {
-                    let mut ev = format!(r#"["a",{ln32},["#);
-                    push_string(&mut ev, &nm);
-                    ev.push_str("],");
-                    ev.push_str(&val_json);
-                    ev.push_str(",0]");
-                    for &tsi in &target_syms {
-                        let sidx = safe_call_idx[tsi];
-                        if sidx == 0 {
-                            extra_events[tsi].push(ev.clone());
-                        } else {
-                            extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
-                        }
-                    }
-                }
-            } else {
-                let decl_rest = code.strip_prefix("pub ").unwrap_or(code);
-                let decl_rest = decl_rest.strip_prefix("const ").or_else(|| decl_rest.strip_prefix("var "));
-                if let Some(dr) = decl_rest {
-                    let nm: String = dr.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                    if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) {
-                        let mut ev = format!(r#"["a",{ln32},["#);
-                        push_string(&mut ev, &nm);
-                        ev.push_str("],");
-                        ev.push_str(&val_json);
-                        ev.push_str(",0]");
-                        for &tsi in &target_syms {
-                            let sidx = safe_call_idx[tsi];
-                            if sidx == 0 {
-                                extra_events[tsi].push(ev.clone());
-                            } else {
-                                extra_events[tsi].push(ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)));
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(rest_for) = code.strip_prefix("for (").or_else(|| code.strip_prefix("for(")) {
-                let iter_nm: String = rest_for.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
-                if !iter_nm.is_empty() && is_id_start(iter_nm.as_bytes()[0]) {
-                    let mut ev = format!(r#"["a",{ln32},["#);
-                    push_string(&mut ev, &iter_nm);
-                    ev.push_str("],0,0]");
-                    for &tsi in &target_syms {
-                        extra_events[tsi].push(ev.clone());
-                    }
-                }
-            }
+    /// `switch (a) { b, c...d => |e| f, else => g }`
+    fn zig_switched(&self, parts: &[u32], line: u32, end: u32, depth: u32) -> Expr {
+        let of = self.zig_find(parts, "paren_expression").map_or_else(|| Expr::nothing(line, line), |of| self.zig_value(of, depth));
+        let cases = self.zig_find(parts, "switch_body").map_or_else(Vec::new, |body| self.children(body));
+        let cases = cases.into_iter().filter(|case| self.kind(*case) == "switch_case").map(|case| {
+            let inner = self.children(case);
+            let split = inner.iter().position(|part| self.kind(*part) == "=>").unwrap_or(inner.len());
+            let items = inner[..split].iter().filter(|item| self.kind(**item) == "switch_item");
+            let values = items.flat_map(|item| {
+                let mut sides = self.zig_inside(*item, depth).into_iter();
+                let first = sides.next();
+                match (first, sides.next()) {
             if code.starts_with("return ") || code.starts_with("return;") || code.contains(" return ") {
                 let ev_r = format!(r#"["r",{ln32},{val_json}]"#);
                 for &tsi in &target_syms {
