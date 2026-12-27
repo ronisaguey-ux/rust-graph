@@ -52,7 +52,7 @@ separately.
 | Tcl | `.tcl` | 927 | 21 | 1 |
 | TypeScript | `.cts` `.mts` `.ts` `.tsx` | 1,101 | 0 | 0 |
 | Visual Basic | `.bas` `.cls` `.vb` `.vbs` | 13,702 | 135 | 81 |
-| Zig | `.zig` | 15,005 | 1,739 | 47,291 |
+| Zig | `.zig` | 15,005 | 114 | 184 |
 | AWK | `.awk` | 810 | 300 | 135 |
 
 Adding a language is one table row in `src/langs.rs` — extensions, tag, keyword
