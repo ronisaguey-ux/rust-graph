@@ -430,3 +430,169 @@ fn extends(word: &[u8]) -> bool {
                 | b"type" | b"val" | b"while"
         )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Class::*;
+    use super::*;
+
+    /// The tokens of `src`, blanks left out.
+    fn cuts(src: &str) -> Vec<(Class, &str)> {
+        let (mut cutter, mut start, mut out) = (Cutter::default(), 0, Vec::new());
+        while start < src.len() {
+            let (class, end) = cutter.next(src.as_bytes(), start);
+            assert!(end > start && end <= src.len(), "no step at {start} of {src:?}");
+            if class != Blank {
+                out.push((class, &src[start..end]));
+            }
+            start = end;
+        }
+        out
+    }
+
+    fn classes(src: &str) -> Vec<Class> {
+        cuts(src).into_iter().map(|cut| cut.0).collect()
+    }
+
+    #[test]
+    fn a_comment_holds_comments_and_texts() {
+        assert_eq!(cuts("(* a (* b *) \"*)\" '\"' don't {|*)|} *) x"), [
+            (Comment, "(* a (* b *) \"*)\" '\"' don't {|*)|} *)"),
+            (Name, "x")
+        ]);
+        assert_eq!(classes("(* never"), [Comment]);
+    }
+
+    #[test]
+    fn texts_run_over_lines_and_quoted_ones_have_no_escapes() {
+        assert_eq!(cuts("\"a\\\"\nb\" {|a\\|} {id|a|b|id}"), [(Text, "\"a\\\"\nb\""), (Text, "{|a\\|}"), (Text, "{id|a|b|id}")]);
+        assert_eq!(cuts("x \"never"), [(Name, "x"), (Broken, "\"never")]);
+        assert_eq!(classes("{%sql|select 1|} {%%sql x|a|x} {\u{e0}|a|\u{e0}}"), [Text, Attribute, Text]);
+    }
+
+    #[test]
+    fn a_quote_starts_a_character_or_a_type_variable() {
+        assert_eq!(cuts(r"'x' '\'' '\123' 'é' 'a x'"), [
+            (Char, "'x'"),
+            (Char, r"'\''"),
+            (Char, r"'\123'"),
+            (Char, "'é'"),
+            (TypeVar, "'a"),
+            (Name, "x'")
+        ]);
+        assert_eq!(cuts("'\\n\nx"), [(Broken, "'\\n"), (Name, "x")]);
+    }
+
+    #[test]
+    fn numbers_take_their_fraction_exponent_and_letter() {
+        assert_eq!(classes("1 1_000 0x1F 1. 2.e3 0x1p-3 3L 1.5e+9"), [Number; 8]);
+        assert_eq!(classes("0..9"), [Number, Dots, Number]);
+    }
+
+    #[test]
+    fn attributes_and_the_name_of_an_extended_word_stand_apart() {
+        assert_eq!(cuts("let%lwt x = [%e y] [@@a \"]\"] ;%lwt"), [
+            (Keyword, "let"),
+            (Attribute, "%lwt"),
+            (Name, "x"),
+            (Operator, "="),
+            (Open(Bracket::List), "["),
+            (Extension, "%e"),
+            (Name, "y"),
+            (Close(Bracket::List), "]"),
+            (Attribute, "[@@a \"]\"]"),
+            (Semicolon, ";"),
+            (Attribute, "%lwt")
+        ]);
+        assert_eq!(classes("a %b"), [Name, Operator, Name]);
+        assert_eq!(cuts("open! %ext M"), [(Keyword, "open"), (Prefix, "!"), (Attribute, "%ext"), (Upper, "M")]);
+    }
+
+    #[test]
+    fn a_name_may_be_a_keyword_or_have_an_accent() {
+        assert_eq!(cuts("\\#let ~\\#rec ?\\#in:x '\\#a `\\#of \u{c9}t \u{e9}t"), [
+            (Name, "\\#let"),
+            (Mark, "~"),
+            (Name, "\\#rec"),
+            (OptLabel, "?\\#in:"),
+            (Name, "x"),
+            (TypeVar, "'\\#a"),
+            (Tag, "`\\#of"),
+            (Upper, "\u{c9}t"),
+            (Name, "\u{e9}t")
+        ]);
+    }
+
+    #[test]
+    fn a_run_of_operator_bytes_is_one_token() {
+        assert_eq!(cuts("a >>= b := !c |> ~-d <- e##f"), [
+            (Name, "a"),
+            (Operator, ">>="),
+            (Name, "b"),
+            (Operator, ":="),
+            (Prefix, "!"),
+            (Name, "c"),
+            (Operator, "|>"),
+            (Prefix, "~-"),
+            (Name, "d"),
+            (Operator, "<-"),
+            (Name, "e"),
+            (Operator, "##"),
+            (Name, "f")
+        ]);
+        assert_eq!(cuts("let* x and+ y"), [(Keyword, "let*"), (Name, "x"), (Keyword, "and+"), (Name, "y")]);
+        assert_eq!(classes("a -> b | c :> d : e :: f"), [Name, Arrow, Name, Bar, Name, Coerce, Name, Colon, Name, Operator, Name]);
+    }
+
+    #[test]
+    fn labels_hold_their_name_and_colon() {
+        assert_eq!(cuts("~f:x ?g:y ~h ?(i) ?j"), [
+            (Label, "~f:"),
+            (Name, "x"),
+            (OptLabel, "?g:"),
+            (Name, "y"),
+            (Mark, "~"),
+            (Name, "h"),
+            (Mark, "?"),
+            (Open(Bracket::Group), "("),
+            (Name, "i"),
+            (Close(Bracket::Group), ")"),
+            (Mark, "?"),
+            (Name, "j")
+        ]);
+    }
+
+    #[test]
+    fn brackets_of_two_bytes_are_one_token() {
+        assert_eq!(cuts("[| x |] {< y >} [> `A ] t.%(i)"), [
+            (Open(Bracket::Array), "[|"),
+            (Name, "x"),
+            (Close(Bracket::Array), "|]"),
+            (Open(Bracket::Record), "{<"),
+            (Name, "y"),
+            (Close(Bracket::Record), ">}"),
+            (Open(Bracket::List), "[>"),
+            (Tag, "`A"),
+            (Close(Bracket::List), "]"),
+            (Name, "t"),
+            (Dot, ".%"),
+            (Open(Bracket::Group), "("),
+            (Name, "i"),
+            (Close(Bracket::Group), ")")
+        ]);
+    }
+
+    #[test]
+    fn a_hash_calls_a_method_or_starts_a_line_for_tools() {
+        assert_eq!(classes("#!/usr/bin/env ocaml\n# 12 \"a.ml\"\n#use \"x\";;\no#m"), [
+            Comment, Comment, Hash, Name, Text, Stop, Name, Hash, Name
+        ]);
+    }
+
+    #[test]
+    fn every_input_is_cut_to_its_end() {
+        for src in ["'", "'\\", "\"\\", "{%", "{a", "[%", "(*", "~", "?", "`", "\\", "0x", "\u{e9}", "\0", "#", "{%a", "'\u{e9}"] {
+            cuts(src);
+        }
+    }
+}
