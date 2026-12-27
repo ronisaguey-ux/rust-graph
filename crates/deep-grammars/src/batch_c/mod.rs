@@ -36,6 +36,8 @@
 //!   nested `[[a b] c]`.
 
 pub mod c;
+mod c_marks;
+mod c_shape;
 pub mod cpp;
 mod cpp_brackets;
 mod cpp_marks;

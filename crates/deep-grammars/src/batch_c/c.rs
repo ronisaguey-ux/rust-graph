@@ -24,9 +24,13 @@
 //! spelling other than the punctuation forms. Everything listed here as
 //! modelled has a fixture or a test.
 
+use std::cell::RefCell;
+
+use super::c_shape::shape;
+use super::feed::Feed;
 use super::{directive, is_word_byte, is_word_start, literal_prefix, number, quoted, trivia};
 use crate::deep::lexer::Cursor;
-use crate::deep::syntax::{Kind, UNKNOWN};
+use crate::deep::syntax::{Kind, UNKNOWN, WHITESPACE};
 
 rust_graph_deep::grammar! { C {
     name = "c";
@@ -47,6 +51,8 @@ rust_graph_deep::grammar! { C {
         BAD_LITERAL = "bad_literal" bad,
         /// One preprocessor line, with its continuations: trivia.
         DIRECTIVE = "preprocessor" trivia,
+        /// A macro that only annotates what follows it (`UNUSED node *n`).
+        ANNOTATION = "annotation" trivia,
 
         KW_AUTO = "auto",
         KW_BREAK = "break",
@@ -143,12 +149,24 @@ rust_graph_deep::grammar! { C {
         PIPE_EQ = "|=",
         CARET_EQ = "^=",
         SHL_EQ = "<<=",
+
+        // Marks: `c_shape` puts them, without bytes, before what they name.
+        /// A macro that is a whole statement, member or item.
+        STATEMENT_MACRO = "marks statement macro",
+        /// A macro that names a type.
+        TYPE_MACRO = "marks type macro",
+        /// An argument that is a type.
+        TYPE_ARGUMENT = "marks type argument",
     }
 
-    translation_unit: _top_item*,
+    /// A block alone is the body of a function whose header is in another `#if`.
+    /// A file that is included in the middle of a table holds rows: `{ 1, "a" },`.
+    translation_unit: (_top_item | &(compound_statement) compound_statement | initializer_list ","?)*,
 
     _top_item:
-        &(declaration_specifiers _declarator "{") function_definition
+        STATEMENT_MACRO macro_line
+        | &(_body_head) declaration_statement
+        | &(declaration_specifiers _declarator "{") function_definition
         | &(declaration_specifiers user_type_name _declarator "{") user_function_definition
         | &(user_type_name _declarator "{") bare_user_function_definition
         | &("extern" string) linkage_specification
@@ -174,6 +192,9 @@ rust_graph_deep::grammar! { C {
     /// whole macro statement of its own in musl's `__strerror.h`, and requiring
     /// the `;` made every one of its 95 lines an error.
     macro_call_statement: IDENT arguments [";"],
+    /// `GUARD(1, 2)`: a macro that is a statement, a member or an item and has
+    /// no `;` of its own.
+    macro_line: IDENT [arguments],
     /// `extern "C" { ... }` and `extern "C" int f(void);`: a linkage block.
     linkage_specification: "extern" string ("{" _top_item* "}" | _top_item),
     /// A visibility macro in front of a declaration: `NPY_NO_EXPORT int f(void);`,
@@ -205,7 +226,8 @@ rust_graph_deep::grammar! { C {
     implicit_function: IDENT parameter_list compound_statement,
 
     declaration_statement:
-        &(declaration_specifiers user_type_name ("*" | IDENT)) specified_user_declaration
+        &(_body_head) _default_declaration
+        | &(declaration_specifiers user_type_name ("*" | IDENT)) specified_user_declaration
         | &("typedef" user_type_name _declarator) typedef_user_declaration
         | &(user_type_name IDENT) bare_user_declaration
         | _default_declaration,
@@ -229,7 +251,7 @@ rust_graph_deep::grammar! { C {
     _named_init_declarator: IDENT _declarator_suffix* attribute* ["=" _initializer] trailing_macro*,
     _default_declaration: declaration_specifiers (_init_declarator % ",") ";",
     /// A typedef name where a type specifier is expected.
-    user_type_name: IDENT,
+    user_type_name: IDENT | TYPE_MACRO IDENT arguments,
     /// `register long long r4 __asm__("$4") = fd;`: a declarator may name the
     /// machine register it lives in, and the label sits where an attribute
     /// would, in front of the initializer.
@@ -299,10 +321,21 @@ rust_graph_deep::grammar! { C {
     typeof_specifier: "typeof" typeof_arguments,
     typeof_arguments: "(" _expression ")",
 
-    struct_or_union_specifier: ("struct" | "union") [IDENT] [struct_body],
-    struct_body: "{" (_struct_declaration | ";")* "}",
+    /// `const struct node {`: a type that is defined where it is used.
+    _body_head: _qualifier* ("struct" | "union" | "enum") [IDENT [arguments]] "{",
+    _qualifier: "typedef" | "extern" | "static" | "const" | "volatile",
+
+    struct_or_union_specifier: ("struct" | "union") [_tag] [struct_body],
+    // `struct TAG(node) {`: a macro makes the name.
+    _tag:
+        &(IDENT arguments "{") IDENT arguments
+        | IDENT,
+    struct_body: "{" (STATEMENT_MACRO macro_line | _struct_declaration | ";")* "}",
     _struct_declaration:
-        &(user_type_name _member_declarator_list ";") user_struct_declaration
+        // Read before the other forms: each of them would read the body again,
+        // and a body in a body would double that work at every level.
+        &(_body_head) declaration_specifiers (_struct_declarator % ",") ";"
+        | &(user_type_name _member_declarator_list ";") user_struct_declaration
         | &(declaration_specifiers user_type_name _struct_declarator)
             _specified_user_struct_declaration
         | &(declaration_specifiers _struct_declarator "," _struct_declarator)
@@ -335,8 +368,9 @@ rust_graph_deep::grammar! { C {
     _struct_declarator: _declarator attribute* [":" _expression@assign],
 
     enum_specifier: "enum" [IDENT] [enum_body],
-    enum_body: "{" (_enumerator %? ",") "}",
-    _enumerator: IDENT ["=" _expression@assign],
+    /// A macro of enumerators brings its own commas: `COLORS(ENTRY)`.
+    enum_body: "{" (_enumerator ","?)* "}",
+    _enumerator: IDENT [arguments] attribute* ["=" _expression@assign],
 
     _declarator: pointer* direct_declarator,
     pointer: "*" _pointer_qualifier*,
@@ -359,18 +393,16 @@ rust_graph_deep::grammar! { C {
         // parenthesised abstract declarator and matched nothing below, so every
         // prototype with a callback parameter kept an error node.
         &(declaration_specifiers parenthesized_abstract)
-            declaration_specifiers parenthesized_abstract abstract_suffix* [_parameter_macro]
-        | declaration_specifiers [user_type_name] [_declarator_or_abstract] [_parameter_macro]
+            declaration_specifiers parenthesized_abstract abstract_suffix* attribute* trailing_macro*
+        | declaration_specifiers [user_type_name] [_declarator_or_abstract] attribute* trailing_macro*
         | user_parameter
         | "...",
     /// `Foo *self`, `Foo*`, `Foo`: a typedef name and either a named or an
-    /// abstract declarator.
-    user_parameter: user_type_name _declarator_or_abstract,
-    _declarator_or_abstract: pointer* [direct_declarator] abstract_suffix*,
-    /// `void *key __stored_key`: a macro after a parameter's declarator is an
+    /// abstract declarator. `void *key __stored_key`: a macro after it is an
     /// attribute of the parameter (`__attribute__((unused))` under another
     /// name), and a parameter never ends with two names in a row otherwise.
-    _parameter_macro: attribute* trailing_macro,
+    user_parameter: [TYPE_ARGUMENT] user_type_name _declarator_or_abstract attribute* trailing_macro*,
+    _declarator_or_abstract: pointer* [direct_declarator] abstract_suffix*,
 
     /// `*`, `**`, `*(*)(void)`: pointers, an optional parenthesised part and
     /// suffixes. It always starts with a `*`, so a `(` after a type id is still
@@ -391,7 +423,8 @@ rust_graph_deep::grammar! { C {
     compound_statement: "{" _statement* "}",
 
     _statement:
-        compound_statement
+        STATEMENT_MACRO macro_line
+        | compound_statement
         | empty_statement
         | if_statement
         | switch_statement
@@ -419,13 +452,13 @@ rust_graph_deep::grammar! { C {
         // the block. The shape is the macro name, its arguments, then a
         // compound statement, and it is guarded by the block so a plain call
         // keeps its statement.
-        | &(IDENT arguments "{") macro_block_statement
+        | &(IDENT [arguments] "{") macro_block_statement
         | declaration_statement
         | expression_statement,
 
     /// A macro invocation that is the header of a block, with or without the
     /// semicolon some macros still write after the body.
-    macro_block_statement: IDENT arguments compound_statement [";"],
+    macro_block_statement: IDENT [arguments] compound_statement [";"],
 
     /// A body that is nothing: `while ((r=read())==-1);`, `for (; *p; p++);`.
     /// The null statement is also what follows a label with no work of its own:
@@ -491,7 +524,10 @@ rust_graph_deep::grammar! { C {
     _primary:
         &(compound_head "{") compound_literal
         | &(cast_type) cast_expression
-        | &(user_cast_head (IDENT | NUMBER | STR | CHAR_LITERAL)) user_cast_expression
+        | &(user_cast_head (IDENT | NUMBER | STR | CHAR_LITERAL | "sizeof" | "~" | "!")) user_cast_expression
+        // `(word)(unsigned char)in[3]`: a cast of a cast.
+        | &(user_cast_head cast_type) user_cast_expression
+        | &(user_cast_head user_cast_head (IDENT | NUMBER)) user_cast_expression
         | sizeof_expression
         | alignof_expression
         | parenthesized_expression
@@ -520,14 +556,13 @@ rust_graph_deep::grammar! { C {
         &(type_name) type_name
         | &(_user_cast_type) _user_cast_type
         | _array_only_type
-        | _named_array_type
-        | user_type_name,
+        | _named_type,
     /// `long[]`, `long[6]`: a keyword type with an abstract suffix. `type_name`
     /// does not accept one — its abstract declarator always starts with a `*` —
     /// and a compound literal writes `(long[]){ … }` without one.
     _array_only_type: declaration_specifiers abstract_suffix+,
-    /// `Foo[]`, `Foo[3]`: the same for a typedef name.
-    _named_array_type: user_type_name abstract_suffix+,
+    /// `Foo[]`, `Foo[3]`, `Foo`: the same for a typedef name.
+    _named_type: user_type_name abstract_suffix*,
     /// `(PyCFunction) f`: a cast to a typedef name. It is read as a cast only
     /// when an operand that cannot be a binary operator follows, so `(a) * b`
     /// stays a multiplication.
@@ -554,16 +589,26 @@ rust_graph_deep::grammar! { C {
     /// the first token and no expression is ever read as one.
     _argument:
         &(IDENT NUMBER) platform_version
+        | TYPE_ARGUMENT _user_cast_type
         | &(type_name) type_name
-        | _expression@assign,
+        // `make(size FROM_HERE)`: a macro that brings more arguments.
+        | _expression@assign trailing_macro*,
     /// `__builtin_available(macOS 10.9, iOS 7, *)`: the versions it asks for.
     /// The `*` that ends the list stands for every other platform.
     platform_version: &(IDENT NUMBER "," "*") IDENT NUMBER "," "*" | IDENT NUMBER,
     subscript: "[" _expression "]",
 } }
 
-/// One token at the cursor.
 pub fn lex(c: &mut Cursor) -> Kind {
+    FEED.with(|feed| feed.borrow_mut().step(c, shape))
+}
+
+thread_local! {
+    static FEED: RefCell<Feed> = const { RefCell::new(Feed::new()) };
+}
+
+/// One token at the cursor, by its spelling alone.
+pub(super) fn spell(c: &mut Cursor) -> Kind {
     if let Some(kind) = trivia(c) {
         return kind;
     }
@@ -571,6 +616,11 @@ pub fn lex(c: &mut Cursor) -> Kind {
         return DIRECTIVE;
     }
     match c.peek() {
+        // A line goes on after a backslash, outside a directive too.
+        b'\\' if matches!(c.peek_at(1), b'\n' | b'\r') => {
+            c.bump_n(2);
+            WHITESPACE
+        }
         b'"' => {
             c.bump();
             if quoted(c, b'"') { STR } else { BAD_LITERAL }
@@ -595,7 +645,16 @@ pub fn lex(c: &mut Cursor) -> Kind {
 /// A word, or a literal with one of the C prefixes (`L"..."`, `u8"..."`).
 fn word(c: &mut Cursor) -> Kind {
     let start = c.rest();
-    let length = c.eat_while(is_word_byte);
+    let mut length = c.eat_while(is_word_byte);
+    // `Group\\Name`: a macro is given the name of a class in another language.
+    loop {
+        let slashes = c.rest().iter().take_while(|&&byte| byte == b'\\').count();
+        if slashes < 2 || !is_word_byte(c.peek_at(slashes)) {
+            break;
+        }
+        c.bump_n(slashes);
+        length += slashes + c.eat_while(is_word_byte);
+    }
     let text = &start[..length];
     if matches!(c.peek(), b'"' | b'\'') {
         if literal_prefix(text).is_some() {
@@ -964,6 +1023,44 @@ mod kinds {
             let node = nodes.iter().find(|node| node.kind == kind_of(&C, name)).unwrap_or_else(|| panic!("{src}: no {name}"));
             assert_eq!(&src[node.start as usize..node.end as usize], text, "{src}");
         }
+    }
+
+    /// A macro without its `;`, by what stands around it.
+    #[test]
+    fn a_macro_is_shaped_by_its_neighbours() {
+        for (src, name, text) in [
+            ("void f(void) { GUARD(x) step(x); }", "macro_line", "GUARD(x)"),
+            ("void f(void) { begin();\nRESET\nif (a) step(a); }", "macro_line", "RESET"),
+            ("struct state { ALIGN_MEMBER(64, unsigned char secret[SIZE])\n int size; };", "macro_line", "ALIGN_MEMBER(64, unsigned char secret[SIZE])"),
+            ("LIB_API(const char *) name(void);", "user_type_name", "LIB_API(const char *)"),
+            ("int f(MAP(node) *map);", "user_type_name", "MAP(node)"),
+            ("void f(void) { p = make(node *, 3); }", "user_type_name", "node"),
+            ("void f(void) { EACH { step(x); } }", "macro_block_statement", "EACH { step(x); }"),
+            ("int f(UNUSED node *n) { return 1; }", "user_parameter", "node *n"),
+            ("int f(node *n UNUSED FAST) { return 1; }", "trailing_macro", "UNUSED"),
+            ("struct TAG(node) { int a; };", "arguments", "(node)"),
+            ("enum color { COLORS(ENTRY) LAST };", "arguments", "(ENTRY)"),
+            ("void f(void) { x = (word)(unsigned char)in[3]; }", "user_cast_expression", "(word)(unsigned char)in[3]"),
+            ("int f(int a) {\n#if A\n  if (a &&\n#else\n  if (!a &&\n#endif\n      ready) return 1;\n}\n", "return_statement", "return 1;"),
+        ] {
+            let mut workspace = Workspace::default();
+            workspace.parse(src.as_bytes(), &C, &Budget::default()).unwrap();
+            let nodes = &workspace.tree.nodes;
+            assert!(nodes.iter().all(|node| node.kind != ERROR), "{src}\n{}", workspace.tree.sexp(&C, true));
+            let node = nodes.iter().find(|node| node.kind == kind_of(&C, name)).unwrap_or_else(|| panic!("{src}: no {name}"));
+            assert_eq!(&src[node.start as usize..node.end as usize], text, "{src}");
+        }
+    }
+
+    /// Each level is read once: read twice, thirty levels would not finish.
+    #[test]
+    fn bodies_in_bodies_are_read_once() {
+        let depth = 30;
+        let src = format!("{}int a;{}", "struct node { ".repeat(depth), " } next;".repeat(depth));
+        let mut workspace = Workspace::default();
+        let outcome = workspace.parse(src.as_bytes(), &C, &Budget::default()).unwrap();
+        assert!(outcome.complete(), "the parse did not finish");
+        assert!(workspace.tree.nodes.iter().all(|node| node.kind != ERROR));
     }
 
     #[test]
