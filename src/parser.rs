@@ -4667,10 +4667,11 @@ impl<'a> Parser<'a> {
             return true;
         }
         // `CURLcode (*done)(struct job *job);`: a field that points to a
-        // function. Outside of a function nothing can be called.
-        let pointer = stmt[at..].windows(3).any(|part| self.is_op(&part[0], b"(") && self.is_op(&part[1], b"*") && part[2].kind == Kind::Ident);
+        // function. Outside of a function nothing can be called; inside of one
+        // the second brackets hold parameters, or `done(*next)(job)` is a call.
+        let pointer = stmt[at..].windows(3).position(|part| self.is_op(&part[0], b"(") && self.is_op(&part[1], b"*") && part[2].kind == Kind::Ident);
         let runs = self.frames.iter().any(|frame| matches!(frame.kind, FrameKind::Function | FrameKind::Control));
-        if pointer && !runs {
+        if pointer.is_some_and(|open| !runs || self.c_parameters(stmt, at + open + 4)) {
             return true;
         }
         // `size_t art_shrink_to_fit(art_t *art);`: the type is a name the
@@ -4681,6 +4682,21 @@ impl<'a> Parser<'a> {
         // declaration writes no value, and reading the declarator as a call
         // cost the header its file (3 rows on the croaring corpus).
         stmt.get(at + 1).is_some_and(|next| next.kind == Kind::Ident)
+    }
+
+    /// Whether the brackets at `open` end the statement and declare what they
+    /// hold: `(int, node *next)`, not `(a, b + 1)`.
+    fn c_parameters(&self, stmt: &[Token], open: usize) -> bool {
+        if open + 2 >= stmt.len() || self.matching_close(stmt, open) != Some(stmt.len() - 1) {
+            return false;
+        }
+        let name = |token: &Token| token.kind == Kind::Ident;
+        self.top_commas(&stmt[open + 1..stmt.len() - 1]).iter().any(|part| match part {
+            [first, ..] if crate::expr::c_declaration_word(&self.text(first)) => true,
+            [first, second] => name(first) && (name(second) || self.is_op(second, b"*")),
+            [first, star, last] => name(first) && self.is_op(star, b"*") && name(last),
+            _ => false,
+        })
     }
 
     /// The token that ends the label of a `case` or a `default`.
