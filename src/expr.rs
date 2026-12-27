@@ -3153,6 +3153,28 @@ impl Emit<'_> {
         }
     }
 
+    /// `parts=(core css dom)`: the words of a shell array call nothing. Its
+    /// `(` touches the `=`; that of a subshell or a `$(…)` does not.
+    fn shell_array_word(&self) -> bool {
+        let mut depth = 0usize;
+        for at in (0..self.pos).rev() {
+            let token = &self.toks[at];
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.src[token.end as usize - 1] {
+                b')' => depth += 1,
+                b'(' if depth == 0 => {
+                    let start = token.start as usize;
+                    return start > 0 && self.src[start] == b'(' && self.src[start - 1] == b'=';
+                }
+                b'(' => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn juxtaposed(&mut self, out: &mut String, close: u8, line: u32, ident_start: usize) {
         if self.depth >= MAX_EMIT_DEPTH {
             return;
@@ -3187,6 +3209,9 @@ impl Emit<'_> {
                         && matches!(&self.src[t.start as usize..t.end as usize], b"for" | b"select")
                 })
             {
+                return;
+            }
+            if close == b')' && self.shell_array_word() {
                 return;
             }
             let ident_end = self.toks[self.pos - 1].end as usize;
