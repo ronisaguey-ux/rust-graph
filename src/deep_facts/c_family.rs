@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// One value, or several side by side.
+pub(crate) fn mixed(mut parts: Vec<String>) -> String {
+    match parts.len() {
+        0 => "0".to_string(),
+        1 => parts.remove(0),
+        _ => format!("[\"m\",[{}]]", parts.join(",")),
+    }
+}
+
 impl<'a> Walker<'a> {
     // -- C and C++ ----------------------------------------------------------
     //
@@ -47,6 +56,7 @@ impl<'a> Walker<'a> {
             "class_specifier" | "struct_or_union_specifier" | "struct_specifier" | "enum_specifier" => {
                 self.c_class(id)
             }
+            "macro_aggregate" => self.c_macro_aggregate(id),
             "translation_unit" => {
                 self.c_rows(id);
                 return false;
@@ -61,15 +71,22 @@ impl<'a> Walker<'a> {
                 let text = self.text_string(id);
                 let mut rest = text.trim_start();
                 let mut first = true;
+                let mut called = None;
                 for _ in 0..3 {
                     let Some(word) = leading_word(rest) else { break };
                     if first || word == "volatile" || word == "__volatile__" {
-                        self.push_call(word.to_string(), line);
+                        called = Some(self.push_call(word.to_string(), line));
                     }
                     first = false;
                     rest = rest[word.len()..].trim_start();
                     if rest.starts_with('(') {
                         break;
+                    }
+                }
+                // `__asm__(".global " START "\n");`: the template names macros.
+                if let Some(index) = called {
+                    if let Some(template) = self.c_asm_template(id) {
+                        self.lexer_event(b'x', line, &[], &format!("[\"c\",{index},0,[{template}]]"), false);
                     }
                 }
             }
@@ -117,6 +134,7 @@ impl<'a> Walker<'a> {
             // the lexer reads the attribute as a call of the token and nothing
             // read the node, so every attributed typedef and prototype in musl
             // lost a call.
+            "attribute" if self.call_texts.contains_key(&id) => {}
             "attribute" => {
                 let line = self.line(id);
                 self.push_call("__attribute__".to_string(), line);
@@ -1332,7 +1350,8 @@ impl<'a> Walker<'a> {
     /// `(name, value node, line)` for each declarator of a declaration that has
     /// an initializer, in source order.
     pub(crate) fn c_initializers(&mut self, id: u32, statement: Option<u32>, out: &mut Vec<(String, u32, u32)>) {
-        let mut pending: Option<String> = None;
+        let mut pending: Option<(String, u32)> = None;
+        let (mut valued, mut joined) = (false, false);
         for child in self.children(id) {
             match self.kind(child) {
                 "declaration_specifiers" => continue,
@@ -1355,7 +1374,7 @@ impl<'a> Walker<'a> {
                     continue;
                 }
                 "direct_declarator" => {
-                    pending = self.declarator_of(child);
+                    pending = self.declarator_of(child).map(|name| (name, self.line(child)));
                     continue;
                 }
                 // A pointer belongs to the declarator that follows it, not to
@@ -1369,7 +1388,12 @@ impl<'a> Walker<'a> {
                 }
                 // `int f(void) ATTR;`: the suffix macro is an attribute of the
                 // declaration, not the value of the name before it.
-                "trailing_macro" | "macro_attribute" => continue,
+                "macro_attribute" | "attribute" => continue,
+                "trailing_macro" => {
+                    joined |= valued;
+                    continue;
+                }
+                "=" => valued = true,
                 _ => {}
             }
             if self.is_layout(child)
@@ -1378,10 +1402,16 @@ impl<'a> Walker<'a> {
             {
                 continue;
             }
-            if let Some(name) = pending.take() {
-                let line = statement.unwrap_or_else(|| self.line(child));
-                out.push((name, child, line));
+            // The value may stand below the name: `node_t first\n#if A\n= { 1 }`.
+            if let Some((name, line)) = pending.take() {
+                out.push((name, child, statement.unwrap_or(line)));
             }
+        }
+        // `char names[] = NAME_A NAME_B;`: each macro is a piece of the string.
+        if joined {
+            let pieces = self.children(id).into_iter().filter(|&child| self.kind(child) == "trailing_macro");
+            let forms = pieces.map(|piece| self.c_param_form(&self.c_words_of(piece))).collect();
+            self.lexer_event(b'x', self.line(id), &[], &mixed(forms), false);
         }
     }
 
@@ -1399,7 +1429,7 @@ impl<'a> Walker<'a> {
         if self.is_layout(value) {
             return;
         }
-        let line = statement.unwrap_or_else(|| self.line(value));
+        let line = statement.unwrap_or_else(|| self.line(kids[name_at]));
         out.push((name, value, line));
     }
 
@@ -1632,7 +1662,8 @@ impl<'a> Walker<'a> {
                 continue;
             };
             let Some(rest) = after_hash
-                .strip_prefix("include")
+                .strip_prefix("include_next")
+                .or_else(|| after_hash.strip_prefix("include"))
                 .or_else(|| after_hash.strip_prefix("import"))
             else {
                 continue;
@@ -1943,7 +1974,7 @@ impl<'a> Walker<'a> {
     }
 
     /// One `x` event per member line inside an aggregate body.
-    fn c_field_events(&mut self, body: u32) {
+    pub(crate) fn c_field_events(&mut self, body: u32) {
         // A member declaration is a field symbol owned by its class:
         // `int x;`, `Foo* p;`, `static const int N = 3;`. A method
         // declaration has a parameter list and is not a field.
@@ -2091,10 +2122,17 @@ impl<'a> Walker<'a> {
             }
         }
         // `ALIGNED(8) node_t first;`, `int *sizes[] COUNTED(n);`
-        let mut parts = Vec::new();
+        let (mut parts, mut members) = (Vec::new(), Vec::new());
         for child in self.children(body) {
             match self.kind(child) {
                 "{" | "}" => continue,
+                "member_group" => {
+                    let line = self.line(child);
+                    let form = self.c_member_group(child);
+                    self.lexer_event(b'x', line, &[], &form, false);
+                    pointer_lines.push(line);
+                    continue;
+                }
                 "user_struct_declaration" => parts = self.children(child),
                 _ => parts.push(child),
             }
@@ -2106,10 +2144,15 @@ impl<'a> Walker<'a> {
             if macro_members.contains(&child) || pointer_lines.contains(&line) {
                 continue;
             }
+            if self.language.name != "objc" {
+                members.push(member);
+                continue;
+            }
             let Some(value) = self.c_macro_member(&member, line) else { continue };
             self.lexer_event(b'x', line, &[], &value, false);
             pointer_lines.push(line);
         }
+        self.c_member_events(&members, &mut pointer_lines);
         let apart = self.c_members_apart(body, &pointer_lines);
         let mut by_line: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
         let mut stack = vec![body];
@@ -2146,9 +2189,11 @@ impl<'a> Walker<'a> {
                 }
                 continue;
             }
-            for child in self.children(node).into_iter().rev() {
-                stack.push(child);
+            let children = self.children(node);
+            for line in self.c_unnamed_fields(&children) {
+                by_line.entry(line).or_default().push(String::new());
             }
+            stack.extend(children.into_iter().rev());
         }
         // Multi-line C struct member declarations (`uint8_t a:1,\n b:1;`,
         // `zend_llist keys,\n allocations;`, `unsigned long long\n user, ...;`):
@@ -2171,6 +2216,7 @@ impl<'a> Walker<'a> {
                         && !self.c_has_kind(child, "enum_body")
                     {
                         let entry = by_line.entry(start_line).or_default();
+                        entry.extend(self.c_unnamed_fields(&self.children(child)).iter().map(|_| String::new()));
                         for name in self.c_words_of(child) {
                             if !entry.iter().any(|existing| existing == &name) {
                                 entry.push(name);
@@ -2199,6 +2245,7 @@ impl<'a> Walker<'a> {
                         && self.end_line(last) > start_line
                     {
                         let entry = by_line.entry(start_line).or_default();
+                        entry.extend(self.c_unnamed_fields(&children[start..end]).iter().map(|_| String::new()));
                         for i in start..end {
                             if macro_members.contains(&children[i]) {
                                 continue;
@@ -2225,12 +2272,73 @@ impl<'a> Walker<'a> {
                 if index > 0 {
                     value.push(',');
                 }
+                if name.is_empty() {
+                    value.push('0');
+                    continue;
+                }
                 value.push_str("[\"n\",");
                 push_string(&mut value, name);
                 value.push(']');
             }
             value.push_str("]]");
             self.lexer_event(b'x', line, &[], &value, false);
+        }
+    }
+
+    /// The line of each bit-field of a member that has no name: `int a : 1, : 3;`.
+    fn c_unnamed_fields(&self, parts: &[u32]) -> Vec<u32> {
+        let unnamed = |at: &usize| {
+            self.kind(parts[*at]) == ":" && at.checked_sub(1).is_some_and(|before| matches!(self.kind(parts[before]), "," | "user_type_name" | "declaration_specifiers"))
+        };
+        (0..parts.len()).filter(unnamed).map(|at| self.line(parts[at])).collect()
+    }
+
+    /// The value of an `asm` template that names macros between its strings.
+    fn c_asm_template(&mut self, id: u32) -> Option<String> {
+        let template = self.c_descendant(id, "asm_template")?;
+        let children = self.children(template);
+        if !children.iter().any(|&child| self.c_has_kind(child, "identifier")) {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for child in children {
+            self.c_template_parts(child, &mut parts);
+        }
+        Some(format!("[\"m\",[{}]]", parts.join(",")))
+    }
+
+    /// `"call " NAME(exit) "\n"`: a constant, a name or call, and a constant.
+    fn c_template_parts(&mut self, id: u32, parts: &mut Vec<String>) {
+        match self.kind(id) {
+            "identifier" => parts.push(self.c_param_form(&[self.text_string(id)])),
+            "arguments" => {
+                let Some(name) = parts.pop().and_then(|form| Some(form.strip_prefix("[\"n\",\"")?.strip_suffix("\"]")?.to_string())) else { return };
+                let index = self.push_call(name, self.line(id));
+                let args = self.arguments(id);
+                parts.push(format!("[\"c\",{index},0,{args}]"));
+            }
+            "string" | "asm_template" if self.c_has_kind(id, "identifier") => {
+                for child in self.children(id) {
+                    self.c_template_parts(child, parts);
+                }
+            }
+            _ => parts.push("0".to_string()),
+        }
+    }
+
+    /// What a macro takes that is no expression: `ARG(struct node *)`,
+    /// `WRAP(f, (int a, int b), VERSION_1.0)`.
+    pub(crate) fn c_argument_form(&self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            // `ARG(node_t *)`
+            "type_name" | "user_type_name" => {
+                let mut words = self.c_words_of(id);
+                words.retain(|word| !matches!(word.as_str(), "struct" | "union" | "enum" | "const" | "volatile"));
+                Some(if words.is_empty() { "0".to_string() } else { self.c_param_form(&words) })
+            }
+            "parameter_list" => Some(format!("[\"t\",[{}]]", self.c_parameter_forms(id).join(","))),
+            "platform_version" => Some(self.c_param_form(&[self.first_identifier(id)?])),
+            _ => None,
         }
     }
 
@@ -2363,12 +2471,14 @@ impl<'a> Walker<'a> {
     }
 
     /// Each parameter of a list as the lexer reads it.
-    fn c_parameter_forms(&self, list: u32) -> Vec<String> {
+    pub(crate) fn c_parameter_forms(&self, list: u32) -> Vec<String> {
         let mut forms = Vec::new();
         let mut group = Vec::new();
         for child in self.children(list) {
             if self.kind(child) == "," {
                 forms.push(self.c_param_form(&std::mem::take(&mut group)));
+            } else if group.is_empty() && self.text(child) == b"..." {
+                forms.push("0".to_string());
             } else {
                 group.extend(self.c_words_of(child));
             }
@@ -2448,7 +2558,7 @@ impl<'a> Walker<'a> {
     /// wrote the constant 0, so every assignment whose value was `++x`,
     /// `x++` or `--x` disagreed with the lexer (curl's fnmatch loop).
     pub(crate) fn c_update_form(&mut self, id: u32) -> Option<String> {
-        if self.kind(id) == "string" && self.child_of_kind(id, "arguments").is_some() {
+        if self.kind(id) == "macro_string" || self.kind(id) == "string" && self.child_of_kind(id, "arguments").is_some() {
             return Some(self.c_string_form(id));
         }
         if self.kind(id) != "update_expression" {
@@ -2495,7 +2605,7 @@ impl<'a> Walker<'a> {
             let mut ends = self.children(suffix);
             ends.retain(|&child| !self.is_layout(child) && self.kind(child) != "...");
             let ends: Vec<String> = ends.into_iter().map(|child| self.form(child)).collect();
-            let index = if ends.len() > 1 { super::objc::mixed(ends) } else { ends.into_iter().next()? };
+            let index = if ends.len() > 1 { mixed(ends) } else { ends.into_iter().next()? };
             let mut out = format!("[\"t\",[{index}]]");
             let Some(&value) = kids.iter().find(|&&child| child != suffix) else { return Some(out) };
             let form = self.form(value);
@@ -2728,7 +2838,7 @@ impl<'a> Walker<'a> {
                 // `[x f:@"%@" VERSION]`: the preprocessor joins the pieces.
                 "trailing_macro" => {
                     let last = args.pop();
-                    args.push(super::objc::mixed(last.into_iter().chain([self.c_param_form(&self.c_words_of(kid))]).collect()));
+                    args.push(mixed(last.into_iter().chain([self.c_param_form(&self.c_words_of(kid))]).collect()));
                 }
                 _ => selector.push_str(&self.text_string(kid)),
             }

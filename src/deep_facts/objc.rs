@@ -1,5 +1,6 @@
 //! Language-specific walk extensions, split out of mod.rs.
 
+use super::c_family::mixed;
 use super::*;
 
 /// What holds statements, among the arguments of a macro.
@@ -14,15 +15,6 @@ pub(crate) fn is_statement(kind: &str) -> bool {
 /// The types that are keywords of the language.
 fn is_type_word(kind: &str) -> bool {
     matches!(kind, "int" | "char" | "short" | "long" | "float" | "double" | "signed" | "unsigned" | "BOOL" | "id" | "SEL" | "Class" | "IMP")
-}
-
-/// One value, or several side by side.
-pub(crate) fn mixed(mut parts: Vec<String>) -> String {
-    match parts.len() {
-        0 => "0".to_string(),
-        1 => parts.remove(0),
-        _ => format!("[\"m\",[{}]]", parts.join(",")),
-    }
 }
 
 impl<'a> Walker<'a> {
