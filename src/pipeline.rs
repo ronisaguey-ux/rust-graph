@@ -287,11 +287,11 @@ fn classes_of(symbols: &[Symbol]) -> Vec<(String, Vec<String>)> {
 }
 
 /// One section of the document, spooled so memory stays flat. A resolve
-/// worker collects its one file's rows in memory and the main thread drains
-/// them into the spooled section in file order.
+/// worker collects its one file's rows in memory, as the text they are in the
+/// document, and the main thread appends that to the spool in file order.
 enum SectionInner {
     File(BufWriter<File>),
-    Rows(Vec<String>),
+    Rows(String),
 }
 
 struct Section {
@@ -307,37 +307,48 @@ impl Section {
     }
 
     fn memory() -> Self {
-        Section { path: PathBuf::new(), inner: SectionInner::Rows(Vec::new()), rows: 0 }
+        Section { path: PathBuf::new(), inner: SectionInner::Rows(String::new()), rows: 0 }
     }
     fn row(&mut self, text: &str) -> io::Result<()> {
+        self.rows_of(&[text], 1)
+    }
+
+    /// Append `count` rows, given as the parts of their text in the document.
+    fn rows_of(&mut self, parts: &[&str], count: u64) -> io::Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let between = if self.rows > 0 { ",\n" } else { "" };
+        self.rows += count;
         match &mut self.inner {
             SectionInner::File(writer) => {
-                if self.rows > 0 {
-                    writer.write_all(b",\n")?;
-                }
-                self.rows += 1;
-                writer.write_all(text.as_bytes())
+                writer.write_all(between.as_bytes())?;
+                parts.iter().try_for_each(|part| writer.write_all(part.as_bytes()))
             }
             SectionInner::Rows(rows) => {
-                rows.push(text.to_string());
-                self.rows += 1;
+                rows.push_str(between);
+                rows.extend(parts.iter().copied());
                 Ok(())
             }
         }
     }
 
-    fn drain_rows(&mut self, dest: &mut Section) -> io::Result<()> {
-        if let SectionInner::Rows(rows) = &mut self.inner {
-            for row in rows.drain(..) {
-                dest.row(&row)?;
-            }
+    /// Take the rows of a section in memory, which is then empty.
+    fn append(&mut self, other: &mut Section) -> io::Result<()> {
+        if let SectionInner::Rows(text) = &mut other.inner {
+            self.rows_of(&[text.as_str()], std::mem::take(&mut other.rows))?;
+            text.clear();
         }
         Ok(())
     }
-    fn drain_into(mut self, out: &mut impl Write) -> io::Result<()> {
+
+    /// `out` is taken as the type it is: the kernel copies one file into another
+    /// where the standard library can see that both are files.
+    fn drain_into<W: Write>(mut self, out: &mut W) -> io::Result<()> {
         match &mut self.inner {
             SectionInner::File(writer) => {
                 writer.flush()?;
+                out.flush()?;
                 io::copy(&mut File::open(&self.path)?, out)?;
             }
             SectionInner::Rows(_) => {}
@@ -983,14 +994,13 @@ impl Sections {
         }
     }
 
-    fn append(&mut self, mut other: Sections) -> io::Result<()> {
-        other.sources.drain_rows(&mut self.sources)?;
-        other.symbols.drain_rows(&mut self.symbols)?;
-        other.edges.drain_rows(&mut self.edges)?;
-        other.imports.drain_rows(&mut self.imports)?;
-        other.unresolved.drain_rows(&mut self.unresolved)?;
-        other.flows.drain_rows(&mut self.flows)?;
-        Ok(())
+    fn append(&mut self, other: &mut Sections) -> io::Result<()> {
+        self.sources.append(&mut other.sources)?;
+        self.symbols.append(&mut other.symbols)?;
+        self.edges.append(&mut other.edges)?;
+        self.imports.append(&mut other.imports)?;
+        self.unresolved.append(&mut other.unresolved)?;
+        self.flows.append(&mut other.flows)
     }
 }
 
@@ -1493,15 +1503,10 @@ fn resolve_file(
             }
         }
         if !symbol.events.is_empty() {
-            let mut row = String::with_capacity(symbol.events.len() + calls.len() + 64);
-            row.push_str("{\"symbol\":");
+            let mut row = String::from("{\"symbol\":");
             push_string(&mut row, &caller);
             row.push_str(",\"events\":[");
-            row.push_str(&symbol.events);
-            row.push_str("],\"calls\":");
-            row.push_str(&calls);
-            row.push('}');
-            out.flows.row(&row)?;
+            out.flows.rows_of(&[&row, &symbol.events, "],\"calls\":", &calls, "}"], 1)?;
         }
     }
     // An export table names symbols the file's API exposes. It is a reference,
@@ -1837,7 +1842,6 @@ fn resolve_file(
     Ok(())
 }
 
-/// The kernel's high-water mark for this process; 0 where there is no procfs.
 /// One resolve worker's result for a file: its rows, its stats and its JNI
 /// references, merged by the main thread in path order.
 struct ResolvedFile {
@@ -1897,8 +1901,8 @@ fn resolve_batch(
             .collect()
     });
     for result in joined {
-        for file in result? {
-            sections.append(file.sections)?;
+        for mut file in result? {
+            sections.append(&mut file.sections)?;
             stats.merge(file.stats);
             jni.merge(file.jni);
         }
@@ -1907,6 +1911,27 @@ fn resolve_batch(
     Ok(())
 }
 
+/// The document: a heading, then the sections in the order they are given.
+fn render<W: Write>(out: &mut BufWriter<W>, heading: &[u8], sections: Sections) -> io::Result<()> {
+    out.write_all(heading)?;
+    let parts = [
+        ("sources", sections.sources),
+        ("symbols", sections.symbols),
+        ("edges", sections.edges),
+        ("imports", sections.imports),
+        ("unresolved", sections.unresolved),
+        ("flows", sections.flows),
+    ];
+    for (name, section) in parts {
+        write!(out, ",\n\"{name}\":[\n")?;
+        section.drain_into(out)?;
+        out.write_all(b"\n]")?;
+    }
+    out.write_all(b"}\n")?;
+    out.flush()
+}
+
+/// The kernel's high-water mark for this process; 0 where there is no procfs.
 fn peak_rss_kb() -> u64 {
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap_or("");
@@ -2004,42 +2029,21 @@ pub fn build(options: &Options) -> io::Result<()> {
     }
     jni_links(&jni, &mut sections)?;
 
-    let render = |out: &mut dyn Write, sections: Sections| -> io::Result<()> {
-        write!(
-            out,
-            "{{\"version\":1,\"tool\":\"rust-graph\",\"files\":{},\"bytes\":{},\"truncated\":{},\"too_large\":{}",
-            total_files, totals.bytes, totals.truncated, totals.too_large
-        )?; #[cfg(all(feature = "deep", feature = "parser"))] parser_state.heading(out)?;
-        let parts = [
-            ("sources", sections.sources),
-            ("symbols", sections.symbols),
-            ("edges", sections.edges),
-            ("imports", sections.imports),
-            ("unresolved", sections.unresolved),
-            ("flows", sections.flows),
-        ];
-        for (name, section) in parts {
-            write!(out, ",\n\"{name}\":[\n")?;
-            let mut boxed: Box<&mut dyn Write> = Box::new(out);
-            section.drain_into(&mut boxed)?;
-            out.write_all(b"\n]")?;
-        }
-        out.write_all(b"}\n")
-    };
+    let mut heading = Vec::new();
+    write!(
+        heading,
+        "{{\"version\":1,\"tool\":\"rust-graph\",\"files\":{},\"bytes\":{},\"truncated\":{},\"too_large\":{}",
+        total_files, totals.bytes, totals.truncated, totals.too_large
+    )?; #[cfg(all(feature = "deep", feature = "parser"))] parser_state.heading(&mut heading)?;
 
     let target_dir = options.out.clone().or_else(|| (!options.stdout).then(|| options.root.join(".rust-graph")));
     if options.stdout {
         let stdout = io::stdout();
-        let mut out = BufWriter::with_capacity(256 * 1024, stdout.lock());
-        render(&mut out, sections)?;
-        out.flush()?;
+        render(&mut BufWriter::with_capacity(256 * 1024, stdout.lock()), &heading, sections)?;
     } else if let Some(dir) = &target_dir {
         fs::create_dir_all(dir)?;
         let temporary = dir.join("graph.json.tmp");
-        let mut out = BufWriter::with_capacity(256 * 1024, File::create(&temporary)?);
-        render(&mut out, sections)?;
-        out.flush()?;
-        drop(out);
+        render(&mut BufWriter::with_capacity(256 * 1024, File::create(&temporary)?), &heading, sections)?;
         fs::rename(&temporary, dir.join("graph.json"))?;
     }
     let text = report(&totals, stats, total_files, symbol_count); #[cfg(all(feature = "deep", feature = "parser"))] let text = parser_state.report_line(&text);
