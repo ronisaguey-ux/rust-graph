@@ -1,315 +1,93 @@
-//! Language-specific walk extensions, split out of mod.rs.
+//! OCaml off the CST: the tree `src/parser/ocaml.rs` builds from tokens.
+//!
+//! What the tree means is in `src/parser/ocaml_record.rs`, for both readers.
 
 use super::*;
+use crate::parser::fortran::MAX_DEPTH;
+use crate::parser::ocaml_record::Writer;
+use crate::parser::ocaml_tree::{
+    binding, block, chain, class_type, field, group, label_name, list, member, opened, operator_name, packed, params, pattern, Arm, Binding, Bit,
+    Class, Expr, Module, Mould, Node, Part, Pattern, Piece, Shape,
+};
 
-mod code_text;
-use code_text::{argument_atoms, code_text, declaration_end, is_callee, is_reserved};
-
-/// What one line says, in the order it says it.
-#[derive(Clone)]
-enum Item {
-    Constant,
-    /// A name, already written as a value.
-    Name(String),
-    /// A call: its callee and line, then its receiver and arguments as values.
-    Call { path: String, line: u32, receiver: String, arguments: String },
-}
-
-/// The merged value of `items` for a symbol whose calls are numbered in `calls`.
-/// A call the symbol does not make keeps its arguments and names no callee.
-fn merged_value(items: &[Item], calls: &std::collections::HashMap<(String, u32), usize>) -> String {
-    let mut out = String::from(r#"["m",["#);
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
+impl Walker<'_> {
+    pub(crate) fn run_ocaml(&mut self) {
+        let line = self.line_starts.len() as u32;
+        if !self.nodes.is_empty() {
+            let items = self.ocaml_items(self.stack[0].node, 0);
+            Writer::write(self, &items);
         }
-        match item {
-            Item::Constant => out.push('0'),
-            Item::Name(name) => out.push_str(name),
-            Item::Call { path, line, receiver, arguments } => match calls.get(&(path.clone(), *line)) {
-                Some(id) => out.push_str(&format!(r#"["c",{id},{receiver},[{arguments}]]"#)),
-                None => out.push_str(&format!(r#"["m",[{arguments}]]"#)),
-            },
-        }
+        self.facts.lines = line;
+        self.facts.symbols[0].end_line = line;
     }
-    out.push_str("]]");
-    out
-}
 
-impl<'a> Walker<'a> {
-    pub(crate) fn augment_ocaml(&mut self) {
-        let source_code = code_text(std::str::from_utf8(self.src).unwrap_or(""));
-        let lines: Vec<&str> = source_code.lines().collect();
-        let n_lines = lines.len();
-        if n_lines == 0 || self.facts.symbols.is_empty() {
-            return;
+    fn ocaml_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
+        parts.iter().copied().find(|part| self.kind(*part) == kind)
+    }
+
+    /// The first sequence among `parts`.
+    fn ocaml_value(&self, parts: &[u32], depth: u32) -> Option<Expr> {
+        self.ocaml_find(parts, "sequence").map(|value| self.ocaml_sequence(value, depth))
+    }
+
+    // ---- structure ----
+
+    fn ocaml_items(&self, id: u32, depth: u32) -> Vec<Expr> {
+        if depth >= MAX_DEPTH {
+            return Vec::new();
         }
-        let orig_n_syms = self.facts.symbols.len();
-        let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
-        let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'';
+        self.children(id).into_iter().filter_map(|item| self.ocaml_item(item, depth + 1)).collect()
+    }
 
-        // 1. Missing OCaml let/and/val/external/method/module/class symbols
-        let mut existing_syms: std::collections::HashSet<(String, u32)> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|s| (s.name.clone(), s.line))
-            .collect();
-        let mut existing_keys: std::collections::HashSet<String> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|s| s.key.clone())
-            .collect();
-        for (idx, raw_line) in lines.iter().enumerate() {
-            let ln32 = (idx + 1) as u32;
-            let tr = raw_line.trim();
-            if tr.is_empty() || tr.starts_with("(*") { continue; }
-            for (kw, kind) in [
-                ("let rec ", KIND_FUNCTION),
-                ("let ", KIND_FUNCTION),
-                ("and ", KIND_FUNCTION),
-                ("val ", KIND_FUNCTION),
-                ("external ", KIND_FUNCTION),
-                ("method private ", KIND_FUNCTION),
-                ("method ", KIND_FUNCTION),
-                ("module type ", KIND_CLASS),
-                ("module rec ", KIND_CLASS),
-                ("module ", KIND_CLASS),
-                ("class virtual ", KIND_CLASS),
-                ("class ", KIND_CLASS),
-            ] {
-                if let Some(rest) = tr.strip_prefix(kw) {
-                    // `method virtual private clean`: modifiers come in any order.
-                    let mut rest = rest.trim_start();
-                    while let Some(bare) = ["rec ", "private ", "virtual ", "mutable "].iter().find_map(|word| rest.strip_prefix(word)) {
-                        rest = bare.trim_start();
-                    }
-                    let nm: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\'').collect();
-                    if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) && !is_reserved(&nm) {
-                        if existing_syms.insert((nm.clone(), ln32)) {
-                            let key = if existing_keys.insert(nm.clone()) {
-                                nm.clone()
-                            } else {
-                                let k = format!("{nm}@{ln32}");
-                                existing_keys.insert(k.clone());
-                                k
-                            };
-                            self.facts.symbols.push(Symbol {
-                                key, name: nm, owner: String::new(), kind,
-                                line: ln32, end_line: declaration_end(&lines, idx + 1) as u32, bases: Vec::new(), calls: Vec::new(),
-                                events: String::new(), ..Symbol::default()
-                            });
-                        }
-                    }
-                    break;
-                }
+    fn ocaml_item(&self, id: u32, depth: u32) -> Option<Expr> {
+        let (parts, line, end) = (self.children(id), self.line(id), self.end_line(id));
+        let node = match self.kind(id) {
+            "let_definition" => {
+                let made = self.ocaml_bound(id, depth);
+                return Some(match self.ocaml_value(&parts, depth) {
+                    Some(rest) => block(vec![made, rest], line),
+                    None => made,
+                });
+            }
+            "expression_statement" => return Some(self.ocaml_sequence(id, depth)),
+            kind @ ("open_statement" | "include_statement") => {
+                let shape = self.ocaml_shape(self.ocaml_find(&parts, "module_expression")?, depth);
+                return Some(opened(shape, kind == "include_statement", line, end));
+            }
+            "module_definition" => return self.ocaml_joined(id, &|part, line| self.ocaml_module(part, false, line, depth)),
+            "module_type_definition" => return self.ocaml_joined(id, &|part, line| self.ocaml_module(part, true, line, depth)),
+            "class_definition" => return self.ocaml_joined(id, &|part, line| self.ocaml_class(part, line, depth)),
+            "class_type_definition" => {
+                return self.ocaml_joined(id, &|part, line| {
+                    let parts = self.children(part);
+                    let name = self.text_string(self.ocaml_find(&parts, "identifier")?);
+                    let types = self.children(self.ocaml_find(&parts, "type_expression")?);
+                    let body = types.into_iter().rev().find(|part| self.kind(*part) == "class_object");
+                    let body = body.map_or_else(|| Expr::nothing(line, line), |body| self.ocaml_object(body, depth));
+                    Some(class_type(name, body, line, self.end_line(part)))
+                })
+            }
+            "external_definition" => Node::External(self.ocaml_value_name(&parts)?),
+            "val_specification" => Node::Declared(self.ocaml_value_name(&parts)?),
+            _ => return None,
+        };
+        Some(Expr::new(node, line, end))
+    }
+
+    /// What `read` makes of each binding between the `and`s.
+    fn ocaml_joined(&self, id: u32, read: &dyn Fn(u32, u32) -> Option<Expr>) -> Option<Expr> {
+        let mut start = self.line(id);
+        let mut out = Vec::new();
+        for part in self.children(id) {
+            match self.kind(part) {
+                "and" => start = self.line(part),
+                "module_binding" | "class_binding" | "class_type_binding" => out.extend(read(part, start)),
+                _ => {}
             }
         }
-
-        // 2. OCaml juxtaposition + paren call scanner (allowing fun/exception/begin/open/include/etc.)
-        let n_syms = self.facts.symbols.len();
-        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|sym| sym.calls.iter().map(|c| (c.path.clone(), c.line)).collect())
-            .collect();
-        let mut sym_spans: Vec<(u32, u32, usize)> = self
-            .facts
-            .symbols
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
-            .collect();
-        sym_spans.sort_by_key(|&(st, _, _)| st);
-        // Each line's owning spans, read once for every pass (see span_owners).
-        let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
-        // The declaration at the margin each line belongs to, 0 for none: what
-        // a nested `let` does is done by the function around it as well.
-        let mut outermost = vec![0usize; n_lines + 1];
-        for &(start, end, symbol) in &sym_spans {
-            if lines.get(start as usize - 1).is_some_and(|line| !line.starts_with([' ', '\t'])) {
-                outermost[start as usize..=(end as usize).min(n_lines)].fill(symbol);
-            }
-        }
-
-        let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
-        let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
-        let mut per_line_tokens: Vec<Vec<Item>> = vec![Vec::new(); n_lines + 1];
-        let mut prev_last_id: Option<String> = None;
-        let mut prev_arrow_id: Option<String> = None;
-        // The byte that ends the binding head being read: in `let f x y =` and
-        // `fun x y ->` the names are bound, not applied.
-        let mut head_end: Option<u8> = None;
-
-        for (idx, raw_line) in lines.iter().enumerate() {
-            let ln = idx + 1;
-            let ln32 = ln as u32;
-            let code = raw_line.trim().to_string();
-            if code.is_empty() { continue; }
-            per_line_code[ln] = code.clone();
-
-            let mut pdelta = 0i32;
-            for &b in code.as_bytes() {
-                if matches!(b, b'(' | b'[' | b'{') { pdelta += 1; }
-                else if matches!(b, b')' | b']' | b'}') { pdelta -= 1; }
-            }
-            per_line_pdelta[ln] = pdelta;
-
-            let (inner_sym, orig_inner_sym, _) = owners[ln];
-            let mut target_syms: Vec<usize> = vec![0];
-            for symbol in [orig_inner_sym, outermost[ln], inner_sym] {
-                if !target_syms.contains(&symbol) { target_syms.push(symbol); }
-            }
-
-            let cb = code.as_bytes();
-            // Where this line's code starts in the file, for the arguments a
-            // call takes from the lines below it.
-            let code_at = raw_line.as_ptr() as usize - source_code.as_ptr() as usize
-                + (raw_line.len() - raw_line.trim_start().len());
-            if code.starts_with('(') && !code.starts_with("(*") {
-                if let Some(callee) = prev_last_id.as_ref().filter(|callee| !is_reserved(callee)) {
-                    let mut mcands: Vec<String> = vec![callee.clone()];
-                    if let Some((_, tail)) = callee.rsplit_once('.') {
-                        mcands.push(tail.to_string());
-                    }
-                    if let Some(ref aid) = prev_arrow_id {
-                        mcands.push(format!("{aid}.{callee}"));
-                    }
-                    for cand in mcands {
-                        for &si in &target_syms {
-                            if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
-                                self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: ln32 });
-                            }
-                        }
-                    }
-                }
-            }
-            let mut toks: Vec<Item> = Vec::new();
-            let mut last_id_on_line: Option<String> = None;
-            let mut j = 0usize;
-            while j < cb.len() {
-                if cb[j].is_ascii_digit() {
-                    while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_' || cb[j] == b'.') { j += 1; }
-                    toks.push(Item::Constant);
-                    continue;
-                }
-                if cb[j] == b'"' {
-                    toks.push(Item::Constant);
-                    j += 1;
-                    continue;
-                }
-                if is_id_start(cb[j]) {
-                    let st = j;
-                    j += 1;
-                    while j < cb.len() {
-                        if is_id_cont(cb[j]) { j += 1; }
-                        else if cb[j] == b'.' && j + 1 < cb.len() && is_id_start(cb[j + 1]) { j += 1; }
-                        else { break; }
-                    }
-                    let raw_id = &code[st..j];
-                    let mut kf = j;
-                    while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
-                    let is_paren_call = kf < cb.len() && cb[kf] == b'(' && (kf + 1 >= cb.len() || cb[kf + 1] != b'*');
-                    let is_juxt_call = kf > j && kf < cb.len() && (
-                        is_id_start(cb[kf]) || cb[kf].is_ascii_digit()
-                        || matches!(cb[kf], b'"' | b'\'' | b'[' | b'{' | b'`' | b'~' | b'?' | b'!' | b'(')
-                    );
-                    last_id_on_line = Some(raw_id.to_string());
-                    match raw_id {
-                        "let" | "and" | "method" => head_end = Some(b'='),
-                        "fun" => head_end = Some(b'>'),
-                        "in" | "val" | "type" | "external" | "exception" | "module" | "open" | "include" | "class" | "end" => {
-                            head_end = None;
-                        }
-                        _ => {}
-                    }
-                    let next_word_end = code[kf..].bytes().position(|b| !is_id_cont(b)).map_or(code.len(), |length| kf + length);
-                    if (is_paren_call || is_juxt_call)
-                        && head_end.is_none()
-                        && !is_reserved(raw_id)
-                        && is_callee(&source_code, code_at + st)
-                        && !is_reserved(&code[kf..next_word_end])
-                    {
-                        let mut cands: Vec<String> = vec![raw_id.to_string()];
-                        if let Some((_, tail)) = raw_id.rsplit_once('.') {
-                            cands.push(tail.to_string());
-                        }
-                        for cand in cands {
-                            for &si in &target_syms {
-                                if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
-                                    self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: ln32 });
-                                }
-                            }
-                        }
-                        let recv = if let Some((h, _)) = raw_id.rsplit_once('.') {
-                            let mut r = r#"["n","#.to_string();
-                            push_string(&mut r, h);
-                            r.push(']');
-                            r
-                        } else {
-                            "0".to_string()
-                        };
-                        let mut args = String::new();
-                        if !code[kf..].starts_with("()") {
-                            for atom in argument_atoms(&source_code, code_at + j) {
-                                if !args.is_empty() { args.push(','); }
-                                if atom == "0" {
-                                    args.push('0');
-                                } else {
-                                    args.push_str(r#"["n","#);
-                                    push_string(&mut args, atom);
-                                    args.push(']');
-                                }
-                            }
-                        }
-                        toks.push(Item::Call { path: raw_id.to_string(), line: ln32, receiver: recv, arguments: args });
-                    }
-                    let mut n_out = r#"["n","#.to_string();
-                    push_string(&mut n_out, raw_id);
-                    n_out.push(']');
-                    toks.push(Item::Name(n_out));
-                    if raw_id.contains('.') {
-                        for seg in raw_id.split('.') {
-                            if !seg.is_empty() && is_id_start(seg.as_bytes()[0]) {
-                                let mut ns = r#"["n","#.to_string();
-                                push_string(&mut ns, seg);
-                                ns.push(']');
-                                toks.push(Item::Name(ns));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                // `=` ends a `let` head and the `>` of `->` a `fun` head; a
-                // `:` ends a method's, which a class type gives no body.
-                if head_end == Some(cb[j]) || (cb[j] == b':' && code.starts_with("method ")) {
-                    head_end = None;
-                }
-                j += 1;
-            }
-            per_line_tokens[ln] = toks;
-            if code.ends_with("->") {
-                prev_arrow_id = last_id_on_line.clone();
-                prev_last_id = None;
-            } else if last_id_on_line.is_some() && code.ends_with(last_id_on_line.as_deref().unwrap_or("")) {
-                prev_last_id = last_id_on_line;
-            } else {
-                prev_last_id = None;
-                prev_arrow_id = None;
-            }
-        }
-
-        // 3. OCaml a/r/x event pass
-        // Each symbol's calls by callee and line, for the values that hold them.
-        let call_index: Vec<std::collections::HashMap<(String, u32), usize>> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|sym| sym.calls.iter().enumerate().map(|(id, call)| ((call.path.clone(), call.line), id)).collect())
-            .collect();
+        match out.len() {
+            0 | 1 => out.pop(),
+            _ => Some(Expr::new(Node::Structure(out), self.line(id), self.end_line(id))),
         let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
         // Inside an `external`, whose `=` names a primitive and binds no value.
         let mut in_external = false;

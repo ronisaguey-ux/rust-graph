@@ -882,6 +882,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_haskell();
     } else if lang == Lang::Elm {
         walker.run_elm();
+    } else if lang == Lang::Ocaml {
+        walker.run_ocaml();
     } else {
         walker.run();
     }
@@ -988,10 +990,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Elixir {
         walker.augment_elixir();
         walker.augment_elixir_r49();
-    }
-    if lang == Lang::Ocaml {
-        walker.augment_ocaml();
-        walker.augment_ocaml_r49();
     }
     if lang == Lang::ObjC {
         walker.augment_objc_full();
