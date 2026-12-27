@@ -799,14 +799,20 @@ fn word_then(text: &str, word: &str, ok: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-fn is_objc(text: &str) -> bool {
-    is_objc_header(text) || ["- (", "+ ("].iter().any(|marker| line_starts(text, marker))
+/// An expression may go on with such a line in any language.
+fn has_objc_method(text: &str) -> bool {
+    ["- (", "+ ("].iter().any(|marker| line_starts(text, marker))
+}
+
+/// `= @"text"`: nothing in MATLAB has a text after its `@`.
+fn has_objc_text(text: &str) -> bool {
+    text.contains("@\"")
 }
 
 /// A line of a C header may start with `+ (` where an expression goes on, and
 /// a header declares its methods between `@interface` or `@protocol` and `@end`.
 fn is_objc_header(text: &str) -> bool {
-    ["#import", "@interface", "@implementation", "@protocol", "@end"].iter().any(|marker| line_starts(text, marker))
+    ["#import", "@import", "@interface", "@implementation", "@protocol", "@end"].iter().any(|marker| line_starts(text, marker))
 }
 
 fn is_cpp(text: &str) -> bool {
@@ -820,7 +826,7 @@ fn is_cpp(text: &str) -> bool {
 }
 
 fn is_matlab(text: &str) -> bool {
-    line_starts(text, "function") || line_starts(text, "classdef") || line_starts(text, "%")
+    ["function", "classdef", "%", "##"].iter().any(|marker| line_starts(text, marker))
 }
 
 fn is_perl(text: &str) -> bool {
@@ -885,9 +891,8 @@ pub fn by_content(suffix: &str, head: &[u8]) -> Option<&'static Language> {
         }
         "m" => {
             let text = text();
-            if is_objc(&text) {
-                row("OBJC")
-            } else if is_matlab(&text) || !(text.contains('{') || text.trim().is_empty()) {
+            let objc = is_objc_header(&text);
+            if !objc && (is_matlab(&text) || !(has_objc_method(&text) || has_objc_text(&text) || text.contains('{') || text.trim().is_empty())) {
                 Some(&MATLAB)
             } else {
                 row("OBJC")
@@ -943,6 +948,15 @@ mod tests {
         assert_eq!(tag("pl", "parent(tom, bob).\n"), None);
         assert_eq!(tag("ts", "export const y = 1;\n"), Some("TS"));
         assert_eq!(tag("ts", "<!DOCTYPE TS>\n<TS version=\"2.1\">\n"), None);
+    }
+
+    #[test]
+    fn a_line_that_goes_on_with_a_sign_is_no_objective_c_method() {
+        assert_eq!(tag("m", "## Copyright\nx = {a ...\n  + (b)};\n"), Some("M"));
+        assert_eq!(tag("m", "function y = f(c)\n  y = c ...\n    - (1);\nend\n"), Some("M"));
+        assert_eq!(tag("m", "- (void)run {\n}\n"), Some("OBJC"));
+        assert_eq!(tag("m", "// A\nNSString* a = @\"b\";\n"), Some("OBJC"));
+        assert_eq!(tag("m", "@import Cocoa;\n/* A\n   function of one value. */\n"), Some("OBJC"));
     }
 
     #[test]
