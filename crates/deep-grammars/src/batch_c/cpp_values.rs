@@ -209,7 +209,8 @@ impl<'a> Shaper<'a> {
     /// The mark of the cast at `open`, if the brackets there are one.
     fn cast(&self, open: usize) -> Option<Kind> {
         let close = self.code.mate(open);
-        if close == open || close == open + 1 {
+        // `(value<T> && ...)` folds a pack.
+        if close == open || close == open + 1 || self.kind(close - 1) == ELLIPSIS {
             return None;
         }
         if self.is_type(open + 1, close, false) {

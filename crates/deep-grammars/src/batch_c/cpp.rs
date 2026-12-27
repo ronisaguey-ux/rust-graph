@@ -229,6 +229,12 @@ rust_graph_deep::grammar! { CPP {
         QUALIFIER = "marks qualifying macro",
         SPECIFIER = "marks specifying macro",
         MACRO_CALL = "marks macro call",
+        /// A `requires A<T>;` inside a `requires { ... }`.
+        NESTED = "marks nested requirement",
+        /// The body of a macro's block that holds declarations.
+        MEMBERS = "marks members",
+        /// A macro that stands for `struct`.
+        INTERFACE = "marks interface",
         BLOCK_MACRO = "marks macro block",
         /// A loop over a range.
         RANGE = "marks range",
@@ -301,13 +307,13 @@ rust_graph_deep::grammar! { CPP {
     /// `MATCHER`, `ACTION` and every other googletest entry macro. The body is
     /// an ordinary compound statement; the semicolon some macros still write
     /// after it is optional.
-    macro_block: IDENT [arguments] [parameter_list _function_tail] compound_statement [";"],
+    macro_block: IDENT [arguments] [parameter_list _function_tail] (compound_statement | MEMBERS class_body) [";"],
 
     /// The definitions of functions. What is before the name tells them apart.
     function_definition: declaration_specifiers _declarator _function_tail _function_body,
     specified_user_function: declaration_specifiers _user_type _declarator _function_tail _function_body,
-    scoped_user_function: SCOPED scoped_type_name _cv_qualifier* _declarator _function_tail _function_body,
-    plain_user_function: PLAIN plain_type_name _cv_qualifier* _declarator _function_tail _function_body,
+    scoped_user_function: SCOPED scoped_type_name _type_qualifier* _declarator _function_tail _function_body,
+    plain_user_function: PLAIN plain_type_name _type_qualifier* _declarator _function_tail _function_body,
     /// `Greenlet::Greenlet(PyGreenlet *p) : base(p) { ... }`: an out-of-line
     /// constructor, and its destructor.
     scoped_member_definition: SCOPED scoped_type_name parameter_list _function_tail _function_body,
@@ -320,11 +326,11 @@ rust_graph_deep::grammar! { CPP {
     destructor_definition: "~" IDENT parameter_list _function_tail _function_body,
     destructor_declaration: "~" IDENT parameter_list _function_tail ["=" ("default" | "delete" | NUMBER)] ";",
     /// `Foo();`, `Foo() = default;`, `Foo(const Foo&) = delete;`.
-    special_member_declaration: (IDENT | SCOPED scoped_type_name) parameter_list _function_tail ["=" ("default" | "delete" | NUMBER)] ";",
+    special_member_declaration: ["explicit"] (IDENT | SCOPED scoped_type_name) parameter_list _function_tail ["=" ("default" | "delete" | NUMBER)] ";",
     /// `operator bool() const;`, `operator T*() { ... }`: an operator member
     /// whose return type is absent.
     operator_member: operator_name parameter_list _function_tail (["=" ("default" | "delete" | NUMBER)] ";" | _function_body),
-    _function_body: [member_initializer_list] compound_statement,
+    _function_body: [member_initializer_list] compound_statement | "try" [member_initializer_list] compound_statement catch_clause*,
     member_initializer_list: ":" (_member_initializer % ","),
     _member_initializer: user_type_name member_initializer_args ["..."],
     member_initializer_args: arguments | initializer_list,
@@ -342,12 +348,14 @@ rust_graph_deep::grammar! { CPP {
     throw_specification: "throw" parameter_list,
     trailing_return: "->" _type_id,
     _cv_qualifier: "const" | "volatile",
+    /// What may stand between the name of a type and what it declares.
+    _type_qualifier: _cv_qualifier | "constexpr" | "auto" | SPECIFIER macro_specifier,
 
     // ---- declarations ----
 
     declaration_statement:
-        SCOPED scoped_type_name _cv_qualifier* (_init_declarator % ",") ";"
-        | PLAIN plain_type_name _cv_qualifier* (_init_declarator % ",") ";"
+        SCOPED scoped_type_name _type_qualifier* (_init_declarator % ",") ";"
+        | PLAIN plain_type_name _type_qualifier* (_init_declarator % ",") ";"
         | CONSTRUCTS constructor_declaration
         | SPECIFIED specified_user_declaration
         | DECLARES declaration_specifiers (_init_declarator % ",") ";",
@@ -360,7 +368,9 @@ rust_graph_deep::grammar! { CPP {
     _asm_label: "asm" asm_body,
     /// `auto [key, value] = pair;`
     structured_binding: "[" (IDENT % ",") "]",
-    initializer_list: "{" (_initializer %? ",") "}",
+    initializer_list: "{" [_initializer_list_items] "}",
+    /// `ENTRY(a) ENTRY(b)` are two elements: a macro may carry its own comma.
+    _initializer_list_items: (_initializer ","?)+,
     _initializer: designated_field | &(array_suffix "=") designated_index | _expression@assign | initializer_list,
     designated_field: "." IDENT ("=" (_expression@assign | initializer_list) | initializer_list),
     designated_index: array_suffix "=" _initializer,
@@ -417,7 +427,7 @@ rust_graph_deep::grammar! { CPP {
 
     enum_specifier: "enum" ["class" | "struct"] _class_qualifier* [_class_name] [":" _type_id] [enum_body],
     enum_body: "{" (_enumerator %? ",") "}",
-    _enumerator: IDENT [arguments] (standard_attribute | attribute)* ["=" _expression@assign],
+    _enumerator: IDENT [arguments] _class_qualifier* ["=" _expression@assign],
 
     // ---- namespaces, using, templates ----
 
@@ -429,8 +439,8 @@ rust_graph_deep::grammar! { CPP {
 
     using_declaration:
         "using" "namespace" [GLOBAL] _namespace_name ";"
-        | "using" IDENT standard_attribute* "=" _type_id ";"
-        | "using" (_used_name % ",") ";",
+        | "using" IDENT _class_qualifier* "=" _type_id ";"
+        | "using" (_used_name % ",") (QUALIFIER macro_specifier)* ";",
     _used_name: ["typename"] [GLOBAL] _name_part ("::" (_name_part | operator_name | "~" IDENT))* [arguments | "..."],
 
     /// `template <class T> ...`, and `template class X<int>;`, which makes one.
@@ -439,7 +449,7 @@ rust_graph_deep::grammar! { CPP {
     _template_parameter: type_parameter | template_template_parameter | VALUE non_type_parameter,
     type_parameter: ("typename" | "class") ["..."] [IDENT] ["=" _type_id],
     template_template_parameter: "template" template_parameter_list ("typename" | "class") ["..."] [IDENT] ["=" _type_id],
-    non_type_parameter: _parameter_type _parameter_declarator ["=" _expression@assign],
+    non_type_parameter: _parameter_type _parameter_declarator ["=" (TYPE _type_id | _expression@assign)],
 
     template_arguments: "<template" (_template_argument % ",") ">template",
     /// A template argument is a type, a function type (`bool(int)`), an
@@ -452,12 +462,12 @@ rust_graph_deep::grammar! { CPP {
     _primary_constraint: parenthesized_expression | requires_expression | [GLOBAL] _name_part ("::" _name_part)*,
     requires_expression: "requires" [parameter_list] requirement_body,
     requirement_body: "{" _requirement* "}",
-    _requirement: compound_requirement | _expression ";",
+    _requirement: compound_requirement | NESTED requires_clause ";" | _expression ";",
     compound_requirement: initializer_list ["noexcept"] ["->" _type_id] ";",
 
     // ---- classes ----
 
-    class_specifier: ("class" | "struct" | "union") _class_qualifier* [_class_name] ["final"] [base_clause] [class_body],
+    class_specifier: ("class" | "struct" | "union" | INTERFACE macro_specifier) _class_qualifier* [_class_name] ["final"] [base_clause] [class_body],
     _class_qualifier: attribute | standard_attribute | SPECIFIER macro_specifier,
     _class_name: IDENT [template_arguments] | SCOPED scoped_type_name,
     base_clause: ":" (_base_specifier % ","),
@@ -503,17 +513,17 @@ rust_graph_deep::grammar! { CPP {
     parameter_list: "(" (_parameter % ",") ")",
     _parameter: _parameter_type _parameter_declarator ["=" (_expression@assign | initializer_list)] | "...",
     _parameter_type:
-        SCOPED scoped_type_name _cv_qualifier*
-        | PLAIN plain_type_name _cv_qualifier*
-        | declaration_specifiers [SCOPED scoped_type_name _cv_qualifier* | PLAIN user_type_name _cv_qualifier*],
+        SCOPED scoped_type_name _type_qualifier*
+        | PLAIN plain_type_name _type_qualifier*
+        | declaration_specifiers [SCOPED scoped_type_name _type_qualifier* | PLAIN user_type_name _type_qualifier*],
     _parameter_declarator: pointer* ["..."] [direct_declarator] abstract_suffix* _parameter_macro*,
     _parameter_macro: attribute | SPECIFIER macro_specifier,
-    abstract_suffix: array_suffix | parameter_list | "const" | "&" | "&&" | noexcept_spec | "...",
+    abstract_suffix: array_suffix | parameter_list | "const" | "volatile" | "&" | "&&" | noexcept_spec | "...",
 
     _type_id: _parameter_type _abstract_part*,
-    _abstract_part: pointer | array_suffix | parameter_list | INNER parenthesized_declarator | "const" | noexcept_spec | "...",
+    _abstract_part: pointer | array_suffix | parameter_list | INNER parenthesized_declarator | "const" | "volatile" | noexcept_spec | "...",
     /// The name of a type after specifiers.
-    _user_type: (PLAIN | SCOPED) user_type_name _cv_qualifier*,
+    _user_type: (PLAIN | SCOPED) user_type_name _type_qualifier*,
     user_type_name: [GLOBAL] _name_part ("::" _type_part)*,
     scoped_type_name: [GLOBAL] _name_part ("::" _type_part)*,
     plain_type_name: _name_part,
@@ -552,7 +562,7 @@ rust_graph_deep::grammar! { CPP {
         | expression_statement
         | ";",
 
-    if_statement: "if" ["constexpr"] parenthesized_expression _statement ["else" _statement],
+    if_statement: "if" ["constexpr" | SPECIFIER IDENT] parenthesized_expression _statement ["else" _statement],
     switch_statement: "switch" parenthesized_expression _statement,
     case_statement: "case" _expression@assign ["..." _expression@assign] ":",
     default_statement: "default" ":",
@@ -569,8 +579,8 @@ rust_graph_deep::grammar! { CPP {
     parenthesized_expression: "(" (compound_statement | _condition [";" [_condition]]) ")",
     _condition: _tested_declaration | _comma_expression,
     _tested_declaration:
-        SCOPED scoped_type_name _cv_qualifier* (_init_declarator % ",")
-        | PLAIN plain_type_name _cv_qualifier* (_init_declarator % ",")
+        SCOPED scoped_type_name _type_qualifier* (_init_declarator % ",")
+        | PLAIN plain_type_name _type_qualifier* (_init_declarator % ",")
         | DECLARES declaration_specifiers [_user_type] (_init_declarator % ","),
     _comma_expression: _expression ("," _expression)*,
     return_statement: "return" [_comma_expression | initializer_list] ";",
@@ -635,6 +645,7 @@ rust_graph_deep::grammar! { CPP {
         | "false"
         | "nullptr"
         | GLOBAL (_name | operator_name | new_expression | delete_expression)
+        | &(IDENT STR) macro_string
         | _name
         | operator_name
         | functional_type
@@ -649,6 +660,8 @@ rust_graph_deep::grammar! { CPP {
     destructor_member: "~" (IDENT | _basic_type | "decltype" decltype_arguments),
     /// String literals side by side, with macros and user suffixes between them.
     string: STR (STR | IDENT)*,
+    /// `PROGRAM ".1"`: the macro is a string.
+    macro_string: IDENT string,
     /// `unsigned(x)`, `typename T::type{}`: a type that is called.
     functional_type:
         _basic_type+
@@ -828,7 +841,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"catch" => KW_CATCH,
         b"char" => KW_CHAR,
         b"class" => KW_CLASS,
-        b"const" => KW_CONST,
+        b"const" | b"__const" | b"__const__" => KW_CONST,
         b"constexpr" | b"consteval" | b"constinit" => KW_CONSTEXPR,
         b"continue" => KW_CONTINUE,
         b"decltype" => KW_DECLTYPE,
@@ -863,7 +876,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"register" => KW_REGISTER,
         b"return" | b"co_return" => KW_RETURN,
         b"short" => KW_SHORT,
-        b"signed" => KW_SIGNED,
+        b"signed" | b"__signed" | b"__signed__" => KW_SIGNED,
         b"sizeof" => KW_SIZEOF,
         b"static" => KW_STATIC,
         b"static_assert" | b"_Static_assert" => KW_STATIC_ASSERT,
@@ -885,7 +898,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"using" => KW_USING,
         b"virtual" => KW_VIRTUAL,
         b"void" => KW_VOID,
-        b"volatile" => KW_VOLATILE,
+        b"volatile" | b"__volatile" | b"__volatile__" => KW_VOLATILE,
         b"while" => KW_WHILE,
         b"bool" => KW_BOOL,
         _ => IDENT,
