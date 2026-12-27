@@ -19,6 +19,10 @@ use crate::langs::{self, Language};
 use crate::parser;
 use crate::resolve::{import_file, import_target, Cached, ImportSource, Links, Outcome, Resolver, Tag, Scope};
 use crate::sha256;
+use turns::in_order;
+
+#[path = "turns.rs"]
+mod turns;
 
 const SKIPPED_DIRS: [&str; 14] = [
     ".git", ".hg", ".svn", ".rust-graph", "node_modules", "target", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache",
@@ -893,49 +897,41 @@ enum FileOutcome {
     Done(ParsedFile),
 }
 
-/// Parse a run of files. Pure with respect to everything except the
-/// thread-local record tables (deep_run, frce), so several workers can run
-/// slices at once and the caller merges their state in path order.
-fn parse_files(options: &Options, paths: &[String], old: Option<&OldPack>) -> Vec<FileOutcome> {
-    let mut outcomes = Vec::with_capacity(paths.len());
-    let mut content = Vec::new();
-    let mut record = Vec::new();
-    for path in paths {
-        let full = options.root.join(path);
-        let Ok(metadata) = fs::metadata(&full) else { outcomes.push(FileOutcome::Skip); continue };
-        if metadata.len() > options.max_file_bytes {
-            outcomes.push(FileOutcome::TooLarge);
-            continue;
-        }
-        content.clear();
-        if File::open(&full).and_then(|mut file| file.read_to_end(&mut content)).is_err() {
-            outcomes.push(FileOutcome::Skip);
-            continue;
-        }
-        // A UTF-8 BOM is not source text. The one-pass lexer skipped it and the
-        // CST reader read it as an error node, so every BOM'd file lost its
-        // first line to the tree alone - `namespace X;` in most C# files. Strip
-        // it once, here, before either reader sees the bytes.
-        if content.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            content.drain(..3);
-        }
-        let sha = sha256::digest(&content);
-        let kept = old.and_then(|old| {
-            let &(old_sha, offset, length) = old.rows.get(path)?;
-            let body = (old_sha == sha).then(|| old.pack.read(offset, length as usize, &mut record).ok())??;
-            Some((Record::Kept(offset, length), Facts::decode(body)?))
-        });
-        let (record, facts) = match kept {
-            Some(kept) => kept,
-            None => {
-                let Some(language) = language_of(path, &content) else { outcomes.push(FileOutcome::Skip); continue };
-                #[cfg(not(all(feature = "deep", feature = "parser")))] let facts = parser::parse(&content, language); #[cfg(all(feature = "deep", feature = "parser"))] let facts = parse_source(&content, path, language);
-                (Record::Fresh(facts.encode()), facts)
-            }
-        };
-        outcomes.push(FileOutcome::Done(ParsedFile { path: path.clone(), sha, record, facts, bytes: content.len() as u64 }));
+/// Parse a file. Pure with respect to everything except the thread-local record
+/// tables (deep_run, frce), so several workers can parse at once and the caller
+/// merges their state in path order.
+fn parse_file(options: &Options, path: &str, old: Option<&OldPack>, content: &mut Vec<u8>, record: &mut Vec<u8>) -> FileOutcome {
+    let full = options.root.join(path);
+    let Ok(metadata) = fs::metadata(&full) else { return FileOutcome::Skip };
+    if metadata.len() > options.max_file_bytes {
+        return FileOutcome::TooLarge;
     }
-    outcomes
+    content.clear();
+    if File::open(&full).and_then(|mut file| file.read_to_end(content)).is_err() {
+        return FileOutcome::Skip;
+    }
+    // A UTF-8 BOM is not source text. The one-pass lexer skipped it and the
+    // CST reader read it as an error node, so every BOM'd file lost its
+    // first line to the tree alone - `namespace X;` in most C# files. Strip
+    // it once, here, before either reader sees the bytes.
+    if content.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        content.drain(..3);
+    }
+    let sha = sha256::digest(content);
+    let kept = old.and_then(|old| {
+        let &(old_sha, offset, length) = old.rows.get(path)?;
+        let body = (old_sha == sha).then(|| old.pack.read(offset, length as usize, record).ok())??;
+        Some((Record::Kept(offset, length), Facts::decode(body)?))
+    });
+    let (record, facts) = match kept {
+        Some(kept) => kept,
+        None => {
+            let Some(language) = language_of(path, content) else { return FileOutcome::Skip };
+            #[cfg(not(all(feature = "deep", feature = "parser")))] let facts = parser::parse(content, language); #[cfg(all(feature = "deep", feature = "parser"))] let facts = parse_source(content, path, language);
+            (Record::Fresh(facts.encode()), facts)
+        }
+    };
+    FileOutcome::Done(ParsedFile { path: path.to_string(), sha, record, facts, bytes: content.len() as u64 })
 }
 
 struct WorkerState {
@@ -970,6 +966,7 @@ fn worker_count() -> usize {
     }
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
 }
+
 fn parse_pass(
     options: &Options,
     paths: &[String],
@@ -982,58 +979,43 @@ fn parse_pass(
     pack.write_all(&pack_header())?;
     let mut at = 12u64;
     let mut entries = Vec::with_capacity(paths.len());
-    let threads = worker_count();
-    // Read and parse in bounded batches so only a slice of the tree is in
-    // memory at once while every core works on its share of the files.
-    const BATCH: usize = 128;
-    for chunk in paths.chunks(BATCH) {
-        let outcomes: Vec<FileOutcome> = if threads <= 1 || chunk.len() < 2 {
-            parse_files(options, chunk, old)
-        } else {
-            let workers = threads.min(chunk.len());
-            let per = chunk.len().div_ceil(workers);
-            let joined: Vec<(Vec<FileOutcome>, WorkerState)> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for part in chunk.chunks(per) {
-                    handles.push(scope.spawn(move || {
-                        let outcomes = parse_files(options, part, old);
-                        (outcomes, drain_worker_state())
-                    }));
-                }
-                handles.into_iter().map(|handle| handle.join()).collect::<Result<Vec<_>, _>>().expect("parse worker panicked")
-            });
-            let mut merged = Vec::with_capacity(chunk.len());
-            for (part, state) in joined {
-                merge_worker_state(state);
-                merged.extend(part);
-            }
-            merged
-        };
-        for outcome in outcomes {
-            match outcome {
-                FileOutcome::Skip => {}
-                FileOutcome::TooLarge => totals.too_large += 1,
-                FileOutcome::Done(file) => {
-                    let (offset, length, kept) = match file.record {
-                        Record::Kept(offset, length) => {
-                            totals.reused += 1;
-                            (offset, length, true)
-                        }
-                        Record::Fresh(body) => {
-                            totals.parsed += 1;
-                            write_record(&mut pack, &file.path, &file.sha, &body)?;
-                            let offset = at + 4 + file.path.len() as u64 + 32 + 4;
-                            at = offset + body.len() as u64;
-                            (offset, body.len() as u32, false)
-                        }
-                    };
-                    index.add_file(&file.path, &file.facts);
-                    totals.bytes += file.bytes;
-                    entries.push(Entry { path: file.path, sha: file.sha, bytes: file.bytes, offset, length, kept });
-                }
-            }
+    let threads = worker_count().min(paths.len());
+    let work = |(content, record): &mut (Vec<u8>, Vec<u8>), file: usize| {
+        let outcome = parse_file(options, &paths[file], old, content, record);
+        let parsed = !matches!(&outcome, FileOutcome::Done(ParsedFile { record: Record::Kept(..), .. }));
+        // Alone, this is the thread that the state is merged into.
+        Ok((outcome, (threads > 1 && parsed).then(drain_worker_state)))
+    };
+    in_order(paths.len(), threads, Default::default, work, |(outcome, state)| {
+        if let Some(state) = state {
+            merge_worker_state(state);
         }
-    }
+        let file = match outcome {
+            FileOutcome::Skip => return Ok(()),
+            FileOutcome::TooLarge => {
+                totals.too_large += 1;
+                return Ok(());
+            }
+            FileOutcome::Done(file) => file,
+        };
+        let (offset, length, kept) = match file.record {
+            Record::Kept(offset, length) => {
+                totals.reused += 1;
+                (offset, length, true)
+            }
+            Record::Fresh(body) => {
+                totals.parsed += 1;
+                write_record(&mut pack, &file.path, &file.sha, &body)?;
+                let offset = at + 4 + file.path.len() as u64 + 32 + 4;
+                at = offset + body.len() as u64;
+                (offset, body.len() as u32, false)
+            }
+        };
+        index.add_file(&file.path, &file.facts);
+        totals.bytes += file.bytes;
+        entries.push(Entry { path: file.path, sha: file.sha, bytes: file.bytes, offset, length, kept });
+        Ok(())
+    })?;
     pack.flush()?;
     Ok(entries)
 }
