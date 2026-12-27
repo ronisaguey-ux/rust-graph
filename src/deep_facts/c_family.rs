@@ -2731,17 +2731,6 @@ impl<'a> Walker<'a> {
                     args.push(super::objc::mixed(last.into_iter().chain([self.c_param_form(&self.c_words_of(kid))]).collect()));
                 }
                 _ => selector.push_str(&self.text_string(kid)),
-            // A name with a `:` after it is a keyword part of the selector
-            // (`insertObject:`); every other node is an argument of the part
-            // before it.
-            if self.children(kid).is_empty() && self.colon_follows(kid) {
-                selector.push_str(&self.text_string(kid));
-                selector.push(':');
-            } else if selector.is_empty() {
-                selector.push_str(&self.text_string(kid));
-            } else {
-                let value = self.form(kid);
-                args.push(value);
             }
         }
         if selector.is_empty() {
@@ -2752,18 +2741,7 @@ impl<'a> Walker<'a> {
         Some(format!("[\"c\",{index},{receiver_value},[{}]]", args.join(",")))
     }
 
-    /// Whether the token right after `id` is a `:` — how a message's keyword
-    /// part is told from an argument, since the grammar keeps the colons out
-    /// of the tree.
-    fn colon_follows(&self, id: u32) -> bool {
-        let end = self.node(id).end as usize;
-        self.src[end..]
-            .iter()
-            .find(|byte| !byte.is_ascii_whitespace())
-            .is_some_and(|byte| *byte == b':')
-    }
-
-    fn c_receiver_path(&self, id: u32) -> Option<String> {
+    pub(crate) fn c_receiver_path(&self, id: u32) -> Option<String> {
         if let Some(path) = self.c_path(id) {
             return Some(path);
         }
@@ -2823,6 +2801,8 @@ impl<'a> Walker<'a> {
                 named.or_else(|| self.text_string(id).split_whitespace().last().map(str::to_string))
             }
             "destructor_name" => Some(self.text_string(id).split_whitespace().collect()),
+            // `std::ceil`: the parts of a name are joined like members.
+            "scoped_identifier" => Some(self.text_string(id).split_whitespace().collect::<String>().replace("::", ".")),
             "plain_type_name" => {
                 let child = self.children(id).into_iter().next()?;
                 let path = self.path_of(child);
