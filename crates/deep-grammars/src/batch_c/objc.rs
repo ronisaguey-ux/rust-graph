@@ -846,6 +846,16 @@ rust_graph_deep::grammar! { OBJC {
     lambda_expression: lambda_capture [parameter_list] ["->" type_name] compound_statement,
     lambda_capture: "[" (_capture %? ",") "]",
     _capture: "=" | "&" [IDENT | "self"] | IDENT ["=" _expression@assign] | "self" | "*" "self",
+    template_call: _scoped_ident _type_arguments arguments,
+    /// `CGRect{.origin = p}`
+    type_initializer: _scoped_ident initializer_list,
+    /// `f:BlockProvider { … }`: a macro that opens a block.
+    macro_block: IDENT [arguments] compound_statement,
+    /// `new (place) T(x)` builds the object in memory that exists.
+    new_expression: ["::"] "new" [new_placement] (plain_type_name | type_specifier) [_type_arguments] [arguments],
+    new_placement: "(" (_expression@assign % ",") ")",
+    delete_expression: "delete" [empty_brackets] _expression@unary,
+    empty_brackets: "[" "]",
     at_literal: "@" (dictionary_group | array_group | parenthesized_expression),
 
     /// `^{ … }`, `^void (void) { … }`, `^(int x) { … }`, `^NSString * _Nullable (NSString * _Nonnull key) { … }`:
@@ -857,10 +867,32 @@ rust_graph_deep::grammar! { OBJC {
          | plain_type_name [_type_arguments]) _post_type_qual* pointer* _post_type_qual*,
     block_parameters: "(" [_parameter %? ","] ")",
 
-    _name: _scoped_ident,
-    _member: IDENT,
-    string: STR+,
-    cast_expression: cast_type _expression@unary,
+    _name: &(IDENT "::") scoped_identifier | IDENT,
+    scoped_identifier: _scoped_ident,
+    /// `({ int q = one(); two(q); q; })`: the last statement is the value.
+    statement_expression: "(" compound_statement ")",
+    /// `event.default`, `node.id`: a keyword is a member like any name.
+    _member: _message_name | "~" IDENT,
+    /// `@"%" PRIx64 ": %@"`, `@"" APP_ID`: a macro among the pieces. A name
+    /// after a string is a macro unless it is the selector of a message.
+    string: _string_pieces,
+    _string_pieces:
+        &(STR (STR | AT_MACRO)) STR _string_more
+        | &(STR IDENT macro_attribute_arguments) STR _string_more
+        | &(STR IDENT (STR | IDENT | AT_MACRO | "," | ";")) STR _string_more
+        | STR,
+    _string_more:
+        _string_pieces
+        | &(AT_MACRO (STR | AT_MACRO)) AT_MACRO _string_more
+        | AT_MACRO
+        | &(IDENT (STR | AT_MACRO)) IDENT _string_more
+        | &(IDENT macro_attribute_arguments) string_macro [_string_more]
+        | &(IDENT IDENT (STR | IDENT | AT_MACRO | "," | ";")) IDENT _string_more
+        | IDENT,
+    /// `"." VERSION_STRING(MINOR)`
+    string_macro: IDENT arguments,
+    /// `f:(__bridge NSString *)(name) size:n`: the selector goes on.
+    cast_expression: cast_type (&(parenthesized_name _message_name ":") parenthesized_expression | _expression@unary),
     /// `(__bridge CFStringRef)domain`, `(__bridge_transfer id)obj`: a bridged
     /// cast names the ownership transfer and then the type, with or without a
     /// trailing `*`.
@@ -869,18 +901,23 @@ rust_graph_deep::grammar! { OBJC {
     /// read as a cast only when an operand follows, so `(DDLogFlagError),` in an
     /// enum body and `(y);` stay parenthesised expressions.
     user_cast_expression: user_cast_head _expression@unary,
-    user_cast_head: "(" plain_type_name [_type_arguments] ")",
-    _user_cast_type: plain_type_name [_type_arguments] _nonempty_abstract_declarator,
-    _nonempty_abstract_declarator: pointer+ abstract_suffix*,
+    user_cast_head: "(" plain_type_name [_type_arguments] _post_type_qual* ")",
+    /// `(NSString *)x`. No attribute macro is read behind the `*`: `(a * B)`
+    /// is a product.
+    _user_cast_type: plain_type_name [_type_arguments] _post_type_qual* _nonempty_abstract_declarator,
+    _nonempty_abstract_declarator: &(pointer* function_pointer_head) pointer* function_pointer_head parameter_list | pointer+ (array_suffix | parameter_list)*,
     /// What may follow a class-name cast: a token that starts an expression and
     /// is never a binary operator, so `(a) * b` stays a product and `(a) - b`
     /// a subtraction.
     _cast_operand:
         IDENT | NUMBER | STR | CHAR_LITERAL | AT_NUMBER
-        | "self" | "super" | "nil" | "YES" | "NO" | "sizeof" | "!" | "~",
+        | "self" | "super" | "nil" | "YES" | "NO" | "sizeof" | "!" | "~"
+        | &(cast_type) cast_type | parenthesized_expression | at_literal | block_literal | "@selector" | selector_message,
+    selector_message: "[" _expression _message_selector "]",
     bridge_qualifier: KW_BRIDGE | KW_BRIDGE_TRANSFER | KW_BRIDGE_RETAINED,
     sizeof_expression: "sizeof" sizeof_operand,
-    sizeof_operand: &(cast_type) cast_type | _expression@unary,
+    sizeof_operand: &(cast_type) cast_type | &(parenthesized_name) parenthesized_expression | _expression@unary,
+    parenthesized_name: "(" _name ")",
     selector_expression: "@selector" selector_arguments,
     /// `@protocol(NSObject)`: a directive that names a protocol, like
     /// `@selector`. With no rule it was an error node, and the call the lexer
@@ -898,28 +935,81 @@ rust_graph_deep::grammar! { OBJC {
     /// and the `if` around it took the rest of the method with it.
     availability_expression: "@available" availability_arguments,
     availability_arguments: "(" (_availability_entry % ",") ")",
-    _availability_entry: IDENT [_availability_version] | "*",
+    _availability_entry: IDENT [_availability_version] | "*" | TYPE_STAR,
     _availability_version: NUMBER ("." NUMBER)*,
     /// `@{ @"key": @1 }`, `@[ @1, @2 ]`, and `@(expr)`: the literal forms every
     /// modern Objective-C file writes.
     dictionary_group: "{" (dictionary_entry %? ",") "}",
-    dictionary_entry: _expression ":" _expression,
+    dictionary_entry: _expression [":" _expression],
     array_group: "[" (_expression %? ",") "]",
     /// `@selector(getRed:green:blue:alpha:)`: the selector's spelling, with
     /// no parameter names between the pieces - the declaration rule would eat
     /// `green` as a name and then have nowhere to put the next colon.
-    selector_arguments: "(" selector_name ")",
+    selector_arguments: "(" (selector_name | selector_arguments) ")",
     selector_name: &(_selector_piece) _selector_piece+ | _message_name,
-    _selector_piece: [_message_name] ":",
+    _selector_piece: [_message_name] (":" | "::"),
     encode_expression: "@encode" encode_arguments,
     encode_arguments: "(" type_name ")",
-    arguments: "(" (_argument %? ",") ")",
+    arguments: "(" (_argument_text %? ",") ")",
+    /// `SHADER_STRING(varying highp vec2 at; void main() { … })`: three words in
+    /// a row open no C, so the argument is text of another language.
+    macro_text: _macro_text_item+,
+    macro_text_parens: "(" _macro_text_item* ")",
+    macro_text_brackets: "[" _macro_text_item* "]",
+    macro_text_braces: "{" _macro_text_item* "}",
+    _macro_text_item:
+        _message_name | nullability | bridge_qualifier | macro_text_parens | macro_text_brackets | macro_text_braces
+        | NUMBER | STR | CHAR_LITERAL | AT_NUMBER | AT_MACRO | AT
+        | "," | ";" | "." | "..." | "?" | ":" | "::" | "->" | "=" | "==" | "!=" | "<" | "<=" | ">" | ">=" | GT_JOINED | "<<"
+        | "+" | "-" | "*" | TYPE_STAR | "/" | "%" | "&" | "&&" | "|" | "||" | "^" | "~" | "!" | "++" | "--"
+        | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<="
+        | "typedef" | "sizeof" | "SEL" | "Class" | "nil" | "YES" | "NO" | KW_TYPEOF | KW_AUTO_TYPE | KW_ONEWAY | KW_QUALIFIER
+        | KW_IBOUTLET | KW_IBINSPECTABLE | KW_BLOCK | KW_WEAK | KW_STRONG | KW_UNSAFE_UNRETAINED | KW_AUTORELEASING | KW_KINDOF | KW_UNUSED
+        | "@selector" | "@encode" | "@protocol" | "@try" | "@catch" | "@finally" | "@throw" | "@autoreleasepool" | "@synchronized" | "@available",
+    /// `LOCK(a = b; c = d;)`: a macro takes statements as well as values.
+    _argument_text: _argument [IDENT] [";" _statement*],
     _argument:
-        compound_statement
+        &(initializer_list) initializer_list
+        | &("{") compound_statement
+        | &(["const"] IDENT IDENT (IDENT | type_specifier)) macro_text
+        | &(["const"] IDENT type_specifier) macro_text
+        | &("const"* type_specifier IDENT "=" _macro_constant_item+ ";" (IDENT IDENT IDENT | type_specifier IDENT macro_text_parens)) macro_text
+        | &(IDENT NUMBER) macro_text
+        | macro_operator
+        | &(IDENT "::" _scoped_ident macro_text_parens) _expression@assign
+        | &(_scoped_ident _type_arguments macro_text_parens) _expression@assign
+        | &(IDENT (":" | "::")) selector_text
+        | bridged_argument
+        | &(_statement_open) _statement+
+        | &(declaration_specifiers _declarator "=") argument_declaration
+        | &(_qualified_user_head _declarator "=") argument_declaration
+        | &(plain_type_name [_type_arguments] _post_type_qual* _declarator "=") argument_declaration
+        | &(plain_type_name [_type_arguments] _post_type_qual* "*"* TYPE_STAR) macro_type_argument
+        | &(plain_type_name _type_arguments pointer) _user_type_or_parameter
+        | &(plain_type_name [_type_arguments] _post_type_qual* IDENT) _user_type_parameter
+        | &(_generic_text) _user_bare_parameter
         | &(declaration_specifiers) _default_parameter
         | &(cast_type _expression@unary) _expression@assign
         | &(macro_param_list) macro_param_list
         | _expression@assign,
+    _macro_constant_item: NUMBER | IDENT | "+" | "-" | "*" | "/" | macro_text_parens,
+    /// `CMTIME_COMPARE_INLINE(a, ==, b)`
+    macro_operator: "==" | "!=" | "<" | "<=" | ">" | ">=" | "=" | "/" | "%" | "|" | "||" | "&&",
+    _statement_open: "if" | "for" | "while" | "do" | "switch" | "return" | "break" | "continue" | "goto" | "@try" | "@throw" | "@synchronized" | "@autoreleasepool",
+    /// `LOCK(NSUInteger n = list.count)`
+    argument_declaration: (&(_qualified_user_head _declarator) _qualified_user_head | declaration_specifiers | plain_type_name [_type_arguments] _post_type_qual*) _init_declarator,
+    /// `va_arg(args, NSString *)`
+    macro_type_argument: plain_type_name [_type_arguments] _post_type_qual* pointer+,
+    _user_type_or_parameter: plain_type_name _type_arguments pointer+ [direct_declarator],
+    /// `M(NSArray<T *>, x)`: no product or comparison ends in `*>`.
+    _generic_text: _scoped_ident "<" (_generic_pointer % ",") _gt,
+    _generic_pointer: plain_type_name [_type_arguments] _post_type_qual* pointer,
+    /// `f(__bridge T, x)`: a macro that writes the cast.
+    bridged_argument: bridge_qualifier _expression@assign,
+    /// `M(compare:options:)`, `M(colorWithHue:0.5 alpha:1)`: a selector, or the
+    /// tail of a message, as the text of a macro argument.
+    selector_text: _selector_text_piece+,
+    _selector_text_piece: [IDENT] (":" | "::") [_expression@assign],
     macro_param_list: "(" (&(declaration_specifiers) _macro_param_head | &(plain_type_name [_type_arguments] _post_type_qual* IDENT) _macro_two_ident_head | _macro_param_pair) ")",
     _macro_param_head: _default_parameter ("," _macro_param)*,
     _macro_two_ident_head: _user_type_parameter ("," _macro_param)*,
@@ -929,9 +1019,23 @@ rust_graph_deep::grammar! { OBJC {
         | &(plain_type_name [_type_arguments] _post_type_qual* _declarator) _user_type_parameter
         | &(plain_type_name [_type_arguments] _post_type_qual* _abstract_declarator) _user_abstract_parameter
         | "...",
-    message: "[" (&(_scoped_ident _type_arguments) generic_receiver | _expression) [_message_selector] "]",
+    message: "[" _receiver [_message_selector] "]",
+    /// `[(view) hide]`, `[(__bridge NSArray *)(list) firstObject]`: the name in
+    /// parentheses is the receiver, unless an operand of a cast follows.
+    _receiver:
+        &(_scoped_ident _type_arguments macro_text_parens) _expression
+        | &(_scoped_ident _type_arguments) generic_receiver
+        | &([cast_type] parenthesized_name _message_name (_message_name | "." | "->" | macro_text_parens | macro_text_brackets)) _expression
+        | &(cast_type parenthesized_name _message_name) receiver_cast
+        | &(parenthesized_name _message_name) parenthesized_expression
+        | _expression,
+    receiver_cast: cast_type parenthesized_expression,
     generic_receiver: _scoped_ident _type_arguments,
-    _message_selector: _message_name | _message_keyword+,
+    _message_selector: _message_name | _message_keywords,
+    _message_keywords: _message_keyword [_message_rest],
+    _message_rest: &(_message_name ":") _message_keywords | &(":") _message_keywords | trailing_macro,
+    /// `[NSString stringWithFormat:@"%@", @""VERSION]`
+    trailing_macro: IDENT,
     _message_keyword: [_message_name] ":" _expression ("," _expression)*,
     /// `[RACSignal return:value]`, `[formatter default]`: a C keyword is a
     /// perfectly good Objective-C selector, and a lexer that keeps `return` a
@@ -941,26 +1045,21 @@ rust_graph_deep::grammar! { OBJC {
         IDENT | KW_RETURN | KW_DEFAULT | KW_IN | KW_FOR | KW_IF | KW_ELSE | KW_CASE
         | KW_WHILE | KW_DO | KW_BREAK | KW_CONTINUE | KW_GOTO | KW_ENUM | KW_STRUCT
         | KW_UNION | KW_SIGNED | KW_UNSIGNED | KW_STATIC | KW_AUTO | KW_EXTERN
-        | KW_CONST | KW_VOLATILE | KW_INLINE | KW_SWITCH,
+        | KW_CONST | KW_VOLATILE | KW_INLINE | KW_SWITCH | KW_ID | KW_SELF | KW_SUPER
+        | KW_NAMESPACE | KW_USING | KW_INT | KW_VOID | KW_REGISTER | KW_SHORT | KW_LONG
+        | KW_CHAR | KW_FLOAT | KW_DOUBLE | KW_BOOL | KW_NEW | KW_DELETE | KW_TRY | KW_CATCH,
 } }
 
 /// One token at the cursor.
 pub fn lex(c: &mut Cursor) -> Kind {
-    loop {
-        if let Some(kind) = trivia(c) {
-            return kind;
-        }
-        if c.peek() == b'\\' && matches!(c.peek_at(1), b'\n' | b'\r') {
-            c.bump();
-            if c.peek() == b'\r' {
-                c.bump();
-            }
-            if c.peek() == b'\n' {
-                c.bump();
-            }
-            continue;
-        }
-        break;
+    if let Some(kind) = trivia(c) {
+        return kind;
+    }
+    if c.peek() == b'\\' && matches!(c.peek_at(1), b'\n' | b'\r') {
+        c.bump();
+        c.eat(b'\r');
+        c.eat(b'\n');
+        return WHITESPACE;
     }
     if directive(c) {
         return DIRECTIVE;
@@ -977,6 +1076,14 @@ pub fn lex(c: &mut Cursor) -> Kind {
         }
         b'0'..=b'9' => {
             number(c, false);
+            // `UIColorHex(5D5C5A)`, `API(X, 7_0)`: digits and letters without
+            // a break are one preprocessing number.
+            c.eat_while(is_word_byte);
+            // `@available(macOS 10.14.4, *)`
+            while c.peek() == b'.' && c.peek_at(1).is_ascii_digit() {
+                c.bump();
+                c.eat_while(|byte| byte.is_ascii_digit());
+            }
             NUMBER
         }
         b'.' if c.peek_at(1).is_ascii_digit() => {
@@ -997,7 +1104,7 @@ fn at_word(c: &mut Cursor) -> Kind {
     }
     // `@{ … }`, `@[ … ]`, `@( … )`, `@ { … }`: only the `@` is a token here;
     // the bracket or paren stays itself so it pairs inside an enclosing message.
-    if matches!(c.peek_at(1), b'{' | b'[' | b'(' | b' ' | b'\t') {
+    if matches!(c.peek_at(1), b'{' | b'[' | b'(' | b' ' | b'\t' | b'\r' | b'\n') {
         c.bump();
         return AT;
     }
@@ -1007,10 +1114,10 @@ fn at_word(c: &mut Cursor) -> Kind {
         c.bump();
         return if quoted(c, b'\'') { AT_NUMBER } else { BAD_LITERAL };
     }
-    // `@1`, `@3.5`, `@-1`, `@+1`: a boxed number, which is how every modern
+    // `@1`, `@3.5`, `@.5`, `@-1`, `@+1`: a boxed number, which is how every modern
     // file writes an NSNumber in a collection literal.
     if c.peek_at(1).is_ascii_digit()
-        || (matches!(c.peek_at(1), b'-' | b'+') && c.peek_at(2).is_ascii_digit())
+        || (matches!(c.peek_at(1), b'-' | b'+' | b'.') && c.peek_at(2).is_ascii_digit())
     {
         c.bump();
         if matches!(c.peek(), b'-' | b'+') {
@@ -1071,7 +1178,93 @@ fn word(c: &mut Cursor) -> Kind {
             };
         }
     }
-    keyword(text)
+    match keyword(text) {
+        IDENT if text == b"class" && opens_cpp_class(c) => KW_CPP_CLASS,
+        IDENT if text == b"template" && next_byte(c) == b'<' => KW_TEMPLATE,
+        IDENT if text == b"operator" => operator_name(c),
+        kind @ (KW_IN | KW_NAMESPACE | KW_USING | KW_NEW | KW_DELETE | KW_TRY | KW_CATCH) if !contextual(kind, c) => IDENT,
+        KW_QUALIFIER if text == b"_Atomic" && c.peek() == b'(' => KW_ATOMIC,
+        kind => kind,
+    }
+}
+
+/// `in`, `namespace`, `using`, `new` and `delete` are words of the language only in front
+/// of what they introduce; a parameter or a local may carry the same name.
+fn contextual(kind: Kind, c: &Cursor) -> bool {
+    let next = next_byte(c);
+    match kind {
+        // `(NSArray *)in { … }`, `[in count]`, `(id)in with:(id)x`
+        KW_IN if next == b'{' => false,
+        KW_IN if is_word_start(next) => !matches!(behind_word(c), b':' | b']'),
+        KW_IN => !matches!(next, b')' | b',' | b';' | b']' | b'.' | b'=' | b':' | b'+' | b'-' | b'/' | b'<' | b'>' | b'&' | b'|' | b'?' | b'%' | b'}' | 0),
+        KW_TRY => next == b'{',
+        KW_CATCH => next == b'(',
+        KW_NAMESPACE => is_word_start(next) || next == b'{',
+        // `new (place) T(x)`; `T *new(int size)` declares a function.
+        KW_NEW if next == b'(' => !matches!(c.previous(), IDENT | STAR | TYPE_STAR | KW_VOID | KW_ID) && word_behind_group(c),
+        KW_DELETE if next == b'[' => c.rest().iter().copied().filter(|byte| !byte.is_ascii_whitespace()).nth(1) == Some(b']'),
+        _ => is_word_start(next),
+    }
+}
+
+/// Does a word follow the parentheses that are next?
+fn word_behind_group(c: &Cursor) -> bool {
+    let mut depth = 0usize;
+    let mut rest = c.rest().iter().copied().skip_while(u8::is_ascii_whitespace);
+    for byte in rest.by_ref().take(256) {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 1 => break,
+            b')' => depth -= 1,
+            b';' | b'{' | b'}' => return false,
+            _ => {}
+        }
+    }
+    rest.find(|byte| !byte.is_ascii_whitespace()).is_some_and(is_word_start)
+}
+
+fn next_byte(c: &Cursor) -> u8 {
+    c.rest().iter().copied().find(|byte| !byte.is_ascii_whitespace()).unwrap_or(0)
+}
+
+/// The byte behind the word that follows.
+fn behind_word(c: &Cursor) -> u8 {
+    let mut rest = c.rest().iter().copied().skip_while(u8::is_ascii_whitespace).skip_while(|&byte| is_word_byte(byte));
+    rest.find(|byte| !byte.is_ascii_whitespace()).unwrap_or(0)
+}
+
+/// `class X {`, `class X : public Y<int> {`, `class X;`. A method, a property
+/// and a parameter may be called `class` too.
+fn opens_cpp_class(c: &Cursor) -> bool {
+    if !is_word_start(next_byte(c)) {
+        return false;
+    }
+    let rest = c.rest();
+    let end = rest.iter().position(|&byte| !is_word_byte(byte) && !byte.is_ascii_whitespace() && !matches!(byte, b':' | b',' | b'<' | b'>'));
+    match end.map(|at| rest[at]) {
+        Some(b'{') => true,
+        Some(b';') => !rest[..end.unwrap_or(0)].contains(&b':'),
+        _ => false,
+    }
+}
+
+/// `operator==(`, `operator()(`, `operator bool(`: one name.
+fn operator_name(c: &mut Cursor) -> Kind {
+    let rest = c.rest();
+    let signs = if rest.starts_with(b"()") { 2 } else { rest.iter().take_while(|byte| b"=!<>+-*/%&|^~[]".contains(byte)).count() };
+    if rest[signs..].iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'(') {
+        for _ in 0..signs {
+            c.bump();
+        }
+    }
+    IDENT
+}
+
+/// `T *)` and `T *,`: nothing to multiply with follows.
+fn closes_type(c: &Cursor) -> bool {
+    let rest = c.rest();
+    let next = rest.iter().skip(1).find(|byte| !byte.is_ascii_whitespace());
+    matches!(next, Some(b')' | b',' | b'>'))
 }
 
 fn keyword(text: &[u8]) -> Kind {
@@ -1137,11 +1330,16 @@ fn keyword(text: &[u8]) -> Kind {
         b"NO" => KW_NO,
         b"__covariant" => KW_COVARIANT,
         b"__contravariant" => KW_CONTRAVARIANT,
-        b"typeof" | b"__typeof" | b"__typeof__" => KW_TYPEOF,
+        b"typeof" | b"__typeof" | b"__typeof__" | b"decltype" => KW_TYPEOF,
         b"__auto_type" => KW_AUTO_TYPE,
         b"oneway" => KW_ONEWAY,
         b"namespace" => KW_NAMESPACE,
         b"using" => KW_USING,
+        b"new" => KW_NEW,
+        b"delete" => KW_DELETE,
+        b"try" => KW_TRY,
+        b"catch" => KW_CATCH,
+        b"restrict" | b"__restrict" | b"__restrict__" | b"_Atomic" | b"_Complex" | b"_Thread_local" | b"__thread" | b"thread_local" | b"constexpr" => KW_QUALIFIER,
         _ => IDENT,
     }
 }
@@ -1177,7 +1375,7 @@ fn operator(c: &mut Cursor) -> Kind {
         (b'-', b'=', _) => (MINUS_EQ, 2),
         (b'-', _, _) => (MINUS, 1),
         (b'*', b'=', _) => (STAR_EQ, 2),
-        (b'*', _, _) => (STAR, 1),
+        (b'*', _, _) => (if closes_type(c) { TYPE_STAR } else { STAR }, 1),
         (b'/', b'=', _) => (SLASH_EQ, 2),
         (b'/', _, _) => (SLASH, 1),
         (b'%', b'=', _) => (PERCENT_EQ, 2),
