@@ -523,174 +523,31 @@ fn operator(text: &[u8]) -> Kind {
         b"::" => COLONCOLON,
         b"<-" => LARROW,
         b"||" => OROR,
-        _ => 0,
-    };
-    if width > 0 && c.peek_at(1 + width) == b'\'' {
-        c.bump_n(2 + width);
-        return CHAR;
-    }
-    c.bump();
-    c.eat_while(is_word_byte);
-    TYPE_VAR
-}
-
-/// A string from its opening quote. Newlines are legal inside an OCaml
-/// string, so only the end of the input can break one; a backslash escapes the
-/// next byte, including a line break.
-fn string(c: &mut Cursor) -> bool {
-    c.bump();
-    while !c.at_end() {
-        match c.peek() {
-            b'\\' => c.bump_n(2),
-            b'"' => {
-                c.bump();
-                return true;
-            }
-            _ => c.bump_char(),
-        }
-    }
-    false
-}
-
-/// `{|` or `{id|`, the opening of a quoted string.
-fn quoted_string_start(c: &Cursor) -> bool {
-    let mut at = 1;
-    while matches!(c.peek_at(at), b'a'..=b'z' | b'_') {
-        at += 1;
-    }
-    c.peek_at(at) == b'|'
-}
-
-/// `{id|...|id}`: no escapes, and only `|id}` with the same `id` closes it.
-fn quoted_string(c: &mut Cursor) {
-    let mut at = 1;
-    while matches!(c.peek_at(at), b'a'..=b'z' | b'_') {
-        at += 1;
-    }
-    let id = &c.rest()[1..at];
-    c.bump_n(at + 1);
-    while !c.at_end() {
-        let rest = c.rest();
-        if rest[0] == b'|' && rest[1..].starts_with(id) && rest.get(1 + id.len()) == Some(&b'}') {
-            c.bump_n(id.len() + 2);
-            return;
-        }
-        c.bump_char();
-    }
-}
-
-/// An OCaml number: decimal, `0x`/`0o`/`0b` with `_` between digits, a float
-/// whose fraction may be empty (`1.`, `2.e3`), a hexadecimal float exponent
-/// (`0x1p-3`), and one suffix letter (`l`, `L`, `n`, or a ppx's own).
-fn number(c: &mut Cursor) {
-    let radix = c.peek() == b'0' && matches!(c.peek_at(1), b'x' | b'X' | b'o' | b'O' | b'b' | b'B');
-    let hex = radix && matches!(c.peek_at(1), b'x' | b'X');
-    if radix {
-        c.bump_n(2);
-    }
-    let digit = move |byte: u8| byte == b'_' || if hex { byte.is_ascii_hexdigit() } else { byte.is_ascii_digit() };
-    c.eat_while(digit);
-    if c.peek() == b'.' && c.peek_at(1) != b'.' && (!radix || hex) {
-        c.bump();
-        c.eat_while(digit);
-    }
-    let exponent = if hex { matches!(c.peek(), b'p' | b'P') } else { !radix && matches!(c.peek(), b'e' | b'E') };
-    if exponent {
-        let sign = usize::from(matches!(c.peek_at(1), b'+' | b'-'));
-        if c.peek_at(1 + sign).is_ascii_digit() {
-            c.bump_n(1 + sign);
-            c.eat_while(|byte| byte.is_ascii_digit() || byte == b'_');
-        }
-    }
-    if c.peek().is_ascii_alphabetic() && !is_word_byte(c.peek_at(1)) {
-        c.bump();
-    }
-}
-
-/// Bytes an OCaml operator is made of, after its first.
-#[inline]
-fn is_operator_byte(byte: u8) -> bool {
-    matches!(byte, b'!' | b'$' | b'%' | b'&' | b'*' | b'+' | b'-' | b'.' | b'/' | b':' | b'<' | b'=' | b'>' | b'?' | b'@' | b'^' | b'|' | b'~')
-}
-
-/// Punctuation, and operators read the way OCaml's lexer reads them: the
-/// longest run of operator bytes is one token, and its first byte decides its
-/// precedence (`>>=` and `|>` compare, `@@` concatenates, `*.` multiplies,
-/// `!` and `~` runs are prefix). A run that is a fixed symbol keeps its own
-/// token.
-fn operator(c: &mut Cursor) -> Kind {
-    let (first, second) = (c.peek(), c.peek_at(1));
-    let fixed = match (first, second) {
-        (b'(', _) => Some((LPAREN, 1)),
-        (b')', _) => Some((RPAREN, 1)),
-        (b'[', b'|') => Some((ARRAY_OPEN, 2)),
-        (b'[', _) => Some((LBRACKET, 1)),
-        (b']', _) => Some((RBRACKET, 1)),
-        (b'{', _) => Some((LBRACE, 1)),
-        (b'}', _) => Some((RBRACE, 1)),
-        (b'|', b']') => Some((ARRAY_CLOSE, 2)),
-        (b';', b';') => Some((SEMISEMI, 2)),
-        (b';', _) => Some((SEMI, 1)),
-        (b',', _) => Some((COMMA, 1)),
-        (b'.', b'.') => Some((DOTDOT, 2)),
-        (b'.', _) => Some((DOT, 1)),
-        (b':', b':') => Some((COLONCOLON, 2)),
-        (b':', b'=') => Some((COLON_EQ, 2)),
-        (b':', b'>') => Some((COLON_GT, 2)),
-        (b':', _) => Some((COLON, 1)),
-        (b'#', _) => Some((HASH, 1)),
-        (b'!' | b'$' | b'%' | b'&' | b'*' | b'+' | b'-' | b'/' | b'<' | b'=' | b'>' | b'?' | b'@' | b'^' | b'|' | b'~', _) => None,
-        _ => {
-            c.bump_char();
-            return UNKNOWN;
-        }
-    };
-    if let Some((kind, width)) = fixed {
-        c.bump_n(width);
-        return kind;
-    }
-    let mut width = 1;
-    while is_operator_byte(c.peek_at(width)) {
-        width += 1;
-    }
-    let kind = match &c.rest()[..width] {
-        b"!" => BANG,
-        b"!=" => BANGEQ,
-        b"?" => QUESTION,
-        b"~" => TILDE,
         b"&" => AMP,
         b"&&" => ANDAND,
-        b"|" => BAR,
-        b"||" => OROR,
         b"=" => EQ,
-        b"==" => EQEQ,
         b"<>" => NE,
         b"<" => LT,
         b">" => GT,
         b"<=" => LE,
         b">=" => GE,
-        b"<-" => LARROW,
-        b"->" => ARROW,
+        b"==" => EQEQ,
+        b"!=" => BANGEQ,
         b"+" => PLUS,
         b"+." => PLUSDOT,
         b"+=" => PLUSEQ,
         b"-" => MINUS,
         b"-." => MINUSDOT,
         b"*" => STAR,
-        b"**" => STARSTAR,
         b"/" => SLASH,
         b"%" => PERCENT,
         b"@" => AT,
         b"^" => CARET,
-        _ => match (first, second) {
-            (b'!' | b'~' | b'?', _) => PREFIX_OP,
-            (b'*', b'*') => POWER_OP,
-            (b'*' | b'/' | b'%', _) => MUL_OP,
-            (b'+' | b'-', _) => ADD_OP,
-            (b'@' | b'^', _) => CONCAT_OP,
-            _ => COMPARE_OP,
-        },
-    };
-    c.bump_n(width);
-    kind
+        b"**" => STARSTAR,
+        [b'*', b'*', ..] | [b'#', ..] => POWER_OP,
+        [b'*' | b'/' | b'%', ..] => MUL_OP,
+        [b'+' | b'-', ..] => ADD_OP,
+        [b'@' | b'^', ..] => CONCAT_OP,
+        _ => COMPARE_OP,
+    }
 }
