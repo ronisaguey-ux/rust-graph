@@ -1771,6 +1771,24 @@ impl<'a> Lexer<'a> {
                     }
                 }
             }
+            // `5.`, `1.f`, `2.e5`: a C number may end in its point too. The
+            // three points of `1...3` are a range.
+            if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
+                && self.peek(0) == b'.'
+                && self.peek(1) != b'.'
+                && !self.src[start..self.pos].iter().any(|byte| matches!(byte, b'.' | b'x' | b'X'))
+            {
+                self.pos += 1;
+                while self.peek(0).is_ascii_alphanumeric() {
+                    self.pos += 1;
+                }
+                if matches!(self.src[self.pos - 1], b'e' | b'E') && matches!(self.peek(0), b'+' | b'-') {
+                    self.pos += 1;
+                    while self.peek(0).is_ascii_alphanumeric() {
+                        self.pos += 1;
+                    }
+                }
+            }
             // `0x1.fffp-1`: the letters behind the point of a hexadecimal
             // number are its digits, and its exponent carries a sign.
             if matches!(self.lang.tag, "JAVA" | "C" | "CPP" | "OBJC") && byte == b'0' && matches!(self.src.get(start + 1), Some(b'x' | b'X')) {
