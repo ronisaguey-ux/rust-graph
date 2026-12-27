@@ -498,6 +498,11 @@ path = "tests/facts_matlab_call_args.rs"
 required-features = ["deep", "parser"]
 
 [[test]]
+name = "facts_ocaml"
+path = "tests/facts_ocaml.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
 name = "facts_no_invented_suffix_calls"
 path = "tests/facts_no_invented_suffix_calls.rs"
 required-features = ["deep", "parser"]
