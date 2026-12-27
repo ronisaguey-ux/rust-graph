@@ -20,6 +20,15 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **C macros that take part in the code are read.** A macro may name a type or a
+  struct, be a member or a statement without its `;`, take a type as an argument
+  or only annotate its neighbour. Of the 3,414 files of the PHP tree, 161
+  fell back to the lexer, 157 of them C and C++ sources of php-src. Now 2 do:
+  templates with `%HEADER%` in place of code.
+- **A C function may be named `match`, `with` or `select`.** These control words
+  of other languages took away its symbol and its body.
+- **PHP calls of a value in brackets** (`(static::$run)($x)`), shell arrays and
+  `$1` as an argument are read by both readers.
 - **A large module no longer takes quadratic time.** The resolver compared every
   attribute access with every other one, and the guard copied each candidate
   symbol. One 8.4 MB Python file now builds in 3.9 s instead of 40.5 s (AMD
