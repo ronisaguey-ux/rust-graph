@@ -7,6 +7,17 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ## [Unreleased]
 
+### Changed
+
+- **A rebuild over a warm cache takes half the time.** The JavaScript tree of
+  1,102 files rebuilds in 0.69 s instead of 1.47 s when nothing changed, and
+  builds without a cache in 1.30 s instead of 2.25 s (AMD Ryzen 5 7520U, 8
+  threads, 2026-12-26). Unchanged records are read where they are instead of
+  being copied twice, workers take files as they get free instead of waiting for
+  the slowest of a batch, and files that import a name from one barrel share the
+  search for it. The graph and the pack are the same bytes as before, `micros`
+  aside.
+
 ### Fixed
 
 - **A large module no longer takes quadratic time.** The resolver compared every

@@ -199,16 +199,16 @@ Peak memory while parsing, MB (includes the source files every tool holds):
 
 | Tree | Files | Size | rust-graph, 8 threads | rust-graph, 1 thread | Wall time | Peak memory | tree-sitter | mesquite | arborium | language-pack |
 |:--|--:|--:|--:|--:|--:|--:|:--:|:--:|:--:|:--:|
-| Python | 2,510 | 38.2 MB | **7.7 MB/s** | 3.1 MB/s | 4.96 s | 163 MB | n/a | n/a | n/a | n/a |
-| JavaScript | 1,102 | 8.7 MB | **3.8 MB/s** | 1.7 MB/s | 2.31 s | 149 MB | n/a | n/a | n/a | n/a |
-| TypeScript | 1,099 | 6.0 MB | **2.7 MB/s** | 1.4 MB/s | 2.24 s | 168 MB | n/a | n/a | n/a | n/a |
-| Rust | 91 | 1.7 MB | **7.4 MB/s** | 2.6 MB/s | 228 ms | 34 MB | n/a | n/a | n/a | n/a |
-| C | 1,842 | 11.4 MB | **20.9 MB/s** | 10.8 MB/s | 543 ms | 65 MB | n/a | n/a | n/a | n/a |
-| Bash | 166 | 988.4 KB | **19.5 MB/s** | 12.2 MB/s | 51 ms | 10 MB | n/a | n/a | n/a | n/a |
-| All six mixed | 6,810 | 66.9 MB | **5.8 MB/s** | 2.7 MB/s | 11.56 s | 259 MB | n/a | n/a | n/a | n/a |
-| One 8.4 MB Python file | 1 | 8.4 MB | **2.2 MB/s** | 2.3 MB/s | 3.84 s | 188 MB | n/a | n/a | n/a | n/a |
-| 2,000 tiny Python files | 2,000 | 65.8 KB | **1.1 MB/s** | 0.86 MB/s | 59 ms | 15 MB | n/a | n/a | n/a | n/a |
-| Broken Python (error recovery) | 300 | 2.1 MB | **9.0 MB/s** | 4.3 MB/s | 233 ms | 26 MB | n/a | n/a | n/a | n/a |
+| Python | 2,510 | 38.2 MB | **12.7 MB/s** | 3.2 MB/s | 3.01 s | 122 MB | n/a | n/a | n/a | n/a |
+| JavaScript | 1,102 | 8.7 MB | **6.7 MB/s** | 1.8 MB/s | 1.30 s | 131 MB | n/a | n/a | n/a | n/a |
+| TypeScript | 1,099 | 6.0 MB | **5.8 MB/s** | 1.6 MB/s | 1.03 s | 152 MB | n/a | n/a | n/a | n/a |
+| Rust | 91 | 1.7 MB | **9.6 MB/s** | 2.7 MB/s | 176 ms | 34 MB | n/a | n/a | n/a | n/a |
+| C | 1,842 | 11.4 MB | **37.0 MB/s** | 11.2 MB/s | 307 ms | 68 MB | n/a | n/a | n/a | n/a |
+| Bash | 166 | 988.4 KB | **25.3 MB/s** | 12.8 MB/s | 39 ms | 10 MB | n/a | n/a | n/a | n/a |
+| All six mixed | 6,810 | 66.9 MB | **11.0 MB/s** | 2.9 MB/s | 6.11 s | 227 MB | n/a | n/a | n/a | n/a |
+| One 8.4 MB Python file | 1 | 8.4 MB | **2.4 MB/s** | 2.4 MB/s | 3.58 s | 188 MB | n/a | n/a | n/a | n/a |
+| 2,000 tiny Python files | 2,000 | 65.8 KB | **1.3 MB/s** | 0.88 MB/s | 52 ms | 15 MB | n/a | n/a | n/a | n/a |
+| Broken Python (error recovery) | 300 | 2.1 MB | **14.9 MB/s** | 4.4 MB/s | 141 ms | 25 MB | n/a | n/a | n/a | n/a |
 
 **n/a**: the other four are parser libraries and do not ship the rest of the job
 (file walk, language detection, symbol and call facts, cross-file resolution, a
@@ -227,17 +227,17 @@ because the walk skips directories named `venv`.
 
 | Tree | Symbols | Edges | of which calls | across files | Rebuild, nothing changed |
 |:--|--:|--:|--:|--:|--:|
-| Python | 101,565 | 210,588 | 177,242 | 56,048 | 1.88 s (cold 5.03 s) |
-| JavaScript | 19,782 | 49,963 | 38,183 | 16,775 | 1.48 s (cold 2.33 s) |
-| TypeScript | 30,185 | 81,342 | 62,094 | 993 | 1.37 s (cold 2.33 s) |
-| Rust | 4,246 | 7,095 | 7,000 | 395 | 87 ms (cold 238 ms) |
-| C | 9,963 | 43,828 | 43,828 | 29,820 | 331 ms (cold 569 ms) |
-| Bash | 668 | 1,204 | 1,182 | 0 | 24 ms (cold 57 ms) |
-| All six mixed | 166,409 | 394,131 | 329,640 | 104,156 | 5.90 s (cold 11.77 s) |
+| Python | 101,565 | 210,588 | 177,242 | 56,048 | 0.91 s (cold 3.17 s) |
+| JavaScript | 19,782 | 49,963 | 38,183 | 16,775 | 0.71 s (cold 1.49 s) |
+| TypeScript | 30,185 | 81,342 | 62,094 | 993 | 0.59 s (cold 1.25 s) |
+| Rust | 4,246 | 7,095 | 7,000 | 395 | 59 ms (cold 189 ms) |
+| C | 9,963 | 43,828 | 43,828 | 29,820 | 173 ms (cold 343 ms) |
+| Bash | 668 | 1,204 | 1,182 | 0 | 18 ms (cold 42 ms) |
+| All six mixed | 166,409 | 394,131 | 329,640 | 104,156 | 2.54 s (cold 6.75 s) |
 
 Every tree built with 8, 3 and 1 threads gave the same bytes apart from
 `micros`. Rebuilds skip parsing for unchanged SHA-256 files; resolution still
-runs over the whole tree.
+runs over the whole tree. Median of nine rebuilds and of three cold builds.
 
 ## Where the work stands
 
@@ -275,7 +275,8 @@ loss keeps the lexer record and is counted as a fallback; JSON reports per-file
 
 Facts live in `<root>/.rust-graph/facts.pack`: magic header, fact-format
 version, then one row per path with SHA-256 and facts. Rebuilds re-hash every
-file, reuse unchanged rows, parse the rest, then re-resolve the whole tree. A pack
+file, reuse unchanged rows, parse the rest, then re-resolve the whole tree. The
+pack is written again only if a file changed, was added or is gone. A pack
 from another fact format, or a torn/unreadable pack, is ignored and the tree is
 re-parsed. `.rust-graph/` shows as untracked in `git status` unless ignored.
 
