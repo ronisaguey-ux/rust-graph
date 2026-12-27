@@ -148,3 +148,279 @@ impl<'s> Reader<'s> {
         }
     }
 
+    // ---- structure ----
+
+    /// The lines of a file, a `struct` or a `sig`, up to what is none.
+    fn items(&mut self, out: &mut Vec<Expr>) {
+        while let Some(class) = self.class() {
+            let before = self.at;
+            match class {
+                Class::Stop => self.bump(),
+                Class::Keyword => match self.item() {
+                    Some(item) => out.push(item),
+                    None if self.at == before => return,
+                    None => {}
+                },
+                _ => {
+                    let made = self.sequence();
+                    if self.at > before {
+                        out.push(made);
+                    }
+                }
+            }
+            if self.at == before {
+                return;
+            }
+        }
+    }
+
+    fn item(&mut self) -> Option<Expr> {
+        let line = self.here();
+        let node = match self.word() {
+            b"let" => {
+                let (made, goes_on) = self.local();
+                if !goes_on {
+                    return Some(made);
+                }
+                let rest = self.sequence();
+                return Some(block(vec![made, rest], line));
+            }
+            b"open" | b"include" => return Some(self.opened()),
+            b"module" => return self.module(line),
+            b"type" => {
+                self.bump();
+                self.declared();
+                return None;
+            }
+            b"exception" => {
+                self.exception();
+                return None;
+            }
+            b"external" | b"val" => {
+                let external = self.word() == b"external";
+                self.bump();
+                let name = self.value_name()?;
+                if self.accept(Class::Colon) {
+                    self.skip_type();
+                }
+                // `= "f"`, `= M.f`
+                if self.accept_operator(b"=") && !self.accept(Class::Text) {
+                    self.shape();
+                }
+                while self.accept(Class::Text) {}
+                if external { Node::External(name) } else { Node::Declared(name) }
+            }
+            b"class" => return self.classes(line),
+            b"end" | b"and" | b"in" | b"then" | b"else" | b"do" | b"done" | b"with" | b"of" | b"to" | b"downto" | b"as" | b"when"
+            | b"method" | b"inherit" | b"initializer" | b"constraint" | b"virtual" | b"private" | b"mutable" | b"rec" | b"nonrec" => {
+                return None;
+            }
+            b"functor" | b"sig" | b"struct" => return None,
+            _ => return Some(self.sequence()),
+        };
+        Some(Expr::new(node, line, self.line))
+    }
+
+    /// `name`, `( + )`
+    fn value_name(&mut self) -> Option<String> {
+        if let Some(name) = self.operator_name() {
+            return Some(name);
+        }
+        let name = self.string();
+        self.accept(Class::Name).then_some(name)
+    }
+
+    /// `( + )`, `( let* )`, `( .%() )`
+    fn operator_name(&mut self) -> Option<String> {
+        let stands = |at: usize| match self.toks.get(at).map(|token| token.class) {
+            Some(Class::Operator | Class::Prefix) => true,
+            Some(Class::Mark) => true,
+            Some(Class::Keyword) => is_word_operator(self.text_at(at)) || self.text_at(at).last().is_some_and(|byte| !byte.is_ascii_lowercase()),
+            _ => false,
+        };
+        if self.class() != Some(Class::Open(Bracket::Group)) {
+            return None;
+        }
+        let first = self.at + 1;
+        let mut end = first;
+        if self.toks.get(first).is_some_and(|token| token.class == Class::Dot) {
+            // `( .%() )`, `( .%{;..}<- )`
+            let class = |at: usize| self.toks.get(at).map(|token| token.class);
+            let inner = if class(first + 2) == Some(Class::Semicolon) { 2 } else { 0 };
+            if matches!((class(first + 1), class(first + 2 + inner)), (Some(Class::Open(_)), Some(Class::Close(_)))) {
+                end = first + 3 + inner;
+                end += usize::from(class(end) == Some(Class::Operator));
+            }
+        } else if stands(first) {
+            end += 1;
+        }
+        if end == first || self.toks.get(end).is_none_or(|token| token.class != Class::Close(Bracket::Group)) {
+            return None;
+        }
+        let name = operator_name((first..end).map(|at| self.text_at(at)));
+        while self.at <= end {
+            self.bump();
+        }
+        Some(name)
+    }
+
+    fn opened(&mut self) -> Expr {
+        let line = self.here();
+        let whole = self.word() == b"include";
+        self.bump();
+        if self.class() == Some(Class::Prefix) {
+            self.bump();
+        }
+        let shape = self.shape();
+        opened(shape, whole, line, self.line)
+    }
+
+    /// `module M (X : S) : T = ... and N = ...`
+    fn module(&mut self, line: u32) -> Option<Expr> {
+        self.bump();
+        let kind = self.accept_word(b"type");
+        self.accept_word(b"rec");
+        self.joined(line, |reader, line| reader.module_binding(kind, line))
+    }
+
+    fn module_binding(&mut self, kind: bool, line: u32) -> Option<Expr> {
+        let name = self.string();
+        if !self.accept(Class::Upper) && !self.accept(Class::Name) && !self.accept(Class::Any) {
+            return None;
+        }
+        while self.accept(Class::Open(Bracket::Group)) {
+            self.module_group();
+        }
+        if self.accept(Class::Colon) {
+            self.shape();
+        }
+        if !self.accept_operator(b"=") && !self.accept_operator(b":=") {
+            return None;
+        }
+        let shape = self.shape();
+        Some(Expr::new(Node::Module(Box::new(Module { name, kind, shape })), line, self.line))
+    }
+
+    /// A module expression or a module type.
+    fn shape(&mut self) -> Shape {
+        let mut shape = Shape::default();
+        if self.depth >= MAX_DEPTH {
+            return shape;
+        }
+        self.depth += 1;
+        match self.class() {
+            Some(Class::Upper | Class::Name) => {
+                shape.path = Some(self.string());
+                self.bump();
+            }
+            Some(Class::Any) => self.bump(),
+            Some(Class::Open(Bracket::List)) => {
+                self.bump();
+                self.close(Bracket::List);
+            }
+            Some(Class::Open(Bracket::Group)) => {
+                self.bump();
+                shape = self.module_group();
+            }
+            Some(Class::Keyword) => match self.word() {
+                b"struct" | b"sig" => {
+                    self.bump();
+                    self.items(&mut shape.items);
+                    self.accept_word(b"end");
+                }
+                b"functor" => {
+                    self.bump();
+                    while self.accept(Class::Open(Bracket::Group)) {
+                        self.module_group();
+                    }
+                }
+                b"module" => {
+                    self.bump();
+                    self.accept_word(b"type");
+                    self.accept_word(b"of");
+                    shape = self.shape();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        loop {
+            match self.class() {
+                Some(Class::Dot) => {
+                    self.bump();
+                    let name = self.string();
+                    if self.accept(Class::Upper) || self.accept(Class::Name) {
+                        shape.path = shape.path.map(|path| format!("{path}.{name}"));
+                    }
+                }
+                Some(Class::Open(Bracket::Group)) => {
+                    let line = self.here();
+                    self.bump();
+                    let given = self.module_group();
+                    shape.give(given, line, self.line);
+                }
+                Some(Class::Keyword) if self.word() == b"with" => {
+                    self.bump();
+                    self.constraint();
+                    while self.word() == b"and" && matches!(self.word_at(self.at + 1), b"type" | b"module") {
+                        self.bump();
+                        self.constraint();
+                    }
+                }
+                Some(Class::Arrow) => {
+                    self.bump();
+                    shape = self.shape();
+                }
+                _ => break,
+            }
+        }
+        self.depth -= 1;
+        shape
+    }
+
+    /// `(M : S)`, `(val e : S)`, `()`, after its bracket.
+    fn module_group(&mut self) -> Shape {
+        let mut shape = Shape::default();
+        if self.accept_word(b"val") {
+            shape.given.push(self.sequence());
+        } else if self.class() != Some(Class::Close(Bracket::Group)) {
+            shape = self.shape();
+        }
+        while self.accept(Class::Colon) || self.accept(Class::Coerce) {
+            self.shape();
+        }
+        self.close(Bracket::Group);
+        shape
+    }
+
+    /// `type t = u`, `module N = P`, after a `with`.
+    fn constraint(&mut self) {
+        if self.accept_word(b"type") {
+            self.skip_type();
+            if self.accept_operator(b"=") || self.accept_operator(b":=") {
+                self.accept_word(b"private");
+                self.skip_type();
+            }
+            while self.accept_word(b"constraint") {
+                self.equal_types();
+            }
+        } else if self.accept_word(b"module") {
+            self.accept_word(b"type");
+            self.shape();
+            if self.accept_operator(b"=") || self.accept_operator(b":=") {
+                self.shape();
+            }
+        }
+    }
+
+    /// `exception E of t`, `exception E = M.E`
+    fn exception(&mut self) {
+        self.bump();
+        self.accept(Class::Upper);
+        if self.accept(Class::Colon) || self.accept_word(b"of") {
+            self.skip_type();
+        } else if self.accept_operator(b"=") {
+            self.shape();
+        }
+    }
+
