@@ -424,3 +424,299 @@ impl<'s> Reader<'s> {
         }
     }
 
+    // ---- types, which say nothing ----
+
+    /// What stands after a `type`.
+    fn declared(&mut self) {
+        while let Some(class) = self.class() {
+            match class {
+                Class::Bar | Class::Semicolon | Class::Prefix => self.bump(),
+                Class::Operator if !self.is_operator(b"<") => self.bump(),
+                Class::Keyword if matches!(self.word(), b"private" | b"constraint" | b"nonrec" | b"and") => self.bump(),
+                _ if !self.type_piece() => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// `'a = int`, after a `constraint`.
+    fn equal_types(&mut self) {
+        self.skip_type();
+        self.accept_operator(b"=");
+        self.skip_type();
+    }
+
+    fn skip_type(&mut self) {
+        while self.type_piece() {}
+    }
+
+    /// Past one piece of a type, if one comes next.
+    fn type_piece(&mut self) -> bool {
+        match self.class() {
+            Some(Class::Operator) if self.is_operator(b"<") => {
+                self.bump();
+                while self.type_piece() || self.accept(Class::Semicolon) {}
+                self.accept_operator(b">");
+            }
+            Some(Class::Operator) if self.is_operator(b"*") => self.bump(),
+            Some(Class::Keyword) => match self.word() {
+                b"as" | b"of" | b"true" | b"false" => self.bump(),
+                b"object" => {
+                    self.bump();
+                    self.object();
+                }
+                _ => return false,
+            },
+            Some(Class::Open(bracket)) => {
+                self.bump();
+                self.close(bracket);
+            }
+            Some(
+                Class::Name | Class::Upper | Class::Dot | Class::Arrow | Class::TypeVar | Class::Any | Class::Tag | Class::Hash | Class::Label
+                | Class::OptLabel | Class::Mark | Class::Dots | Class::Colon | Class::Text,
+            ) => self.bump(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// `: t`, `: type a. t`, `:> t` after a name or a value.
+    fn annotation(&mut self) {
+        while self.accept(Class::Colon) || self.accept(Class::Coerce) {
+            self.accept_word(b"type");
+            self.skip_type();
+        }
+    }
+
+    // ---- classes ----
+
+    /// `class virtual ['a] c x = ... and d = ...`, `class type c = object ... end`
+    fn classes(&mut self, line: u32) -> Option<Expr> {
+        self.bump();
+        let kind = self.accept_word(b"type");
+        self.joined(line, |reader, line| if kind { reader.class_type(line) } else { reader.class_binding(line) })
+    }
+
+    /// What `read` makes of each binding between the `and`s.
+    fn joined(&mut self, line: u32, read: impl Fn(&mut Self, u32) -> Option<Expr>) -> Option<Expr> {
+        let mut out = Vec::from_iter(read(self, line));
+        loop {
+            let start = self.here();
+            if !self.accept_word(b"and") {
+                break;
+            }
+            out.extend(read(self, start));
+        }
+        match out.len() {
+            0 | 1 => out.pop(),
+            _ => Some(Expr::new(Node::Structure(out), line, self.line)),
+        }
+    }
+
+    fn class_name(&mut self) -> Option<String> {
+        self.accept_word(b"virtual");
+        if self.accept(Class::Open(Bracket::List)) {
+            self.close(Bracket::List);
+        }
+        let name = self.string();
+        self.accept(Class::Name).then_some(name)
+    }
+
+    fn class_binding(&mut self, line: u32) -> Option<Expr> {
+        let name = self.class_name()?;
+        let bits = self.bits();
+        self.annotation();
+        if !self.accept_operator(b"=") {
+            return None;
+        }
+        if self.accept(Class::Open(Bracket::List)) {
+            self.close(Bracket::List);
+        }
+        let body = self.expression();
+        Some(Expr::new(Node::Class(Box::new(Object { name, params: params(bits), body })), line, self.line))
+    }
+
+    fn class_type(&mut self, line: u32) -> Option<Expr> {
+        let name = self.class_name()?;
+        if !self.accept_operator(b"=") {
+            return None;
+        }
+        while self.word() == b"let" {
+            self.local();
+        }
+        let mut body = Expr::nothing(self.here(), self.here());
+        loop {
+            if self.word() == b"object" {
+                let start = self.here();
+                self.bump();
+                let (own, items) = self.object();
+                body = Expr::new(Node::Object(own, items), start, self.line);
+            } else if !self.type_piece() {
+                break;
+            }
+        }
+        Some(class_type(name, body, line, self.line))
+    }
+
+    /// `(self) ... end`, after the `object`.
+    fn object(&mut self) -> (Option<String>, Vec<Expr>) {
+        let mut own = None;
+        if self.accept(Class::Open(Bracket::Group)) {
+            own = self.pattern_group().names.into_iter().next();
+        }
+        let mut items = Vec::new();
+        if self.depth >= MAX_DEPTH {
+            return (own, items);
+        }
+        self.depth += 1;
+        while self.class().is_some() {
+            let before = self.at;
+            items.extend(self.member());
+            if self.at == before {
+                break;
+            }
+        }
+        self.accept_word(b"end");
+        self.depth -= 1;
+        (own, items)
+    }
+
+    fn member(&mut self) -> Option<Expr> {
+        let line = self.here();
+        let word = self.word();
+        if !matches!(word, b"method" | b"val" | b"inherit" | b"initializer" | b"constraint") {
+            return None;
+        }
+        self.bump();
+        if self.class() == Some(Class::Prefix) {
+            self.bump();
+        }
+        let node = match word {
+            b"initializer" => return Some(self.sequence()),
+            b"constraint" => {
+                self.equal_types();
+                return None;
+            }
+            b"inherit" => {
+                if self.accept(Class::Open(Bracket::List)) {
+                    self.close(Bracket::List);
+                }
+                let base = self.expression();
+                if self.accept_word(b"as") {
+                    self.accept(Class::Name);
+                }
+                Node::Inherit(Box::new(base))
+            }
+            _ => {
+                while matches!(self.word(), b"private" | b"virtual" | b"mutable") {
+                    self.bump();
+                }
+                let bits = self.bits();
+                self.annotation();
+                let value = self.accept_operator(b"=").then(|| self.sequence());
+                member(word == b"method", binding(bits, value, line, self.line))?
+            }
+        };
+        Some(Expr::new(node, line, self.line))
+    }
+
+    // ---- patterns ----
+
+    fn pattern(&mut self) -> Pattern {
+        let line = self.here();
+        let bits = self.bits();
+        pattern(bits, line)
+    }
+
+    fn bits(&mut self) -> Vec<Bit> {
+        let mut out = Vec::new();
+        while let Some(class) = self.class() {
+            let line = self.here();
+            if let Some(name) = self.operator_name() {
+                out.push(Bit { mould: Mould::Word(name), line });
+                continue;
+            }
+            let mould = match class {
+                Class::Name => Mould::Word(self.string()),
+                Class::Upper => Mould::Upper,
+                Class::Dot => Mould::Dot,
+                Class::Hash => Mould::Hash,
+                Class::Mark => Mould::Mark,
+                Class::Label | Class::OptLabel => Mould::Label(label_name(self.text())),
+                Class::Any | Class::Tag | Class::Number | Class::Text | Class::Char | Class::Broken | Class::TypeVar => Mould::Constant,
+                Class::Comma | Class::Bar | Class::Dots => Mould::Joint,
+                Class::Operator if matches!(self.text(), b"::" | b"-" | b"-." | b"+" | b"+.") => Mould::Joint,
+                Class::Keyword => match self.word() {
+                    b"as" => Mould::As,
+                    b"lazy" | b"exception" => Mould::Joint,
+                    b"true" | b"false" => Mould::Constant,
+                    _ => break,
+                },
+                Class::Open(bracket) => {
+                    self.bump();
+                    out.push(Bit { mould: Mould::Inner(self.inner_pattern(bracket)), line });
+                    continue;
+                }
+                _ => break,
+            };
+            self.bump();
+            out.push(Bit { mould, line });
+        }
+        out
+    }
+
+    /// What stands in brackets, past the bracket that opens them.
+    fn inner_pattern(&mut self, bracket: Bracket) -> Pattern {
+        if self.depth >= MAX_DEPTH {
+            self.close(bracket);
+            return Pattern::default();
+        }
+        if self.class() == Some(Class::Extension) {
+            self.close(bracket);
+            return Pattern { line: self.line, ..Pattern::default() };
+        }
+        self.depth += 1;
+        let made = if bracket == Bracket::Group {
+            self.pattern_group()
+        } else {
+            let mut out = Pattern::default();
+            loop {
+                let mut part = self.pattern();
+                self.annotation();
+                if self.accept_operator(b"=") {
+                    // `{ size = x }` binds `x`.
+                    part = self.pattern();
+                }
+                out.bind(part.names);
+                if !self.accept(Class::Semicolon) {
+                    break;
+                }
+            }
+            self.close(bracket);
+            out
+        };
+        self.depth -= 1;
+        made
+    }
+
+    /// `(x : t)`, `(x = value)`, `(type a)`, `(module M : S)`, `()`
+    fn pattern_group(&mut self) -> Pattern {
+        let line = self.here();
+        if self.accept(Class::Close(Bracket::Group)) {
+            return Pattern { unit: true, line, ..Pattern::default() };
+        }
+        if matches!(self.word(), b"type" | b"module") {
+            // A type takes no value.
+            let unit = self.word() == b"type";
+            self.close(Bracket::Group);
+            return Pattern { unit, line, ..Pattern::default() };
+        }
+        let mut made = self.pattern();
+        self.annotation();
+        if self.accept_operator(b"=") {
+            made.default = Some(Box::new(self.sequence()));
+        }
+        self.close(Bracket::Group);
+        made
+    }
+
