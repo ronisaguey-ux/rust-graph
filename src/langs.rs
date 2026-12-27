@@ -834,6 +834,44 @@ fn is_cpp(text: &str) -> bool {
         || ["public:", "private:", "protected:"].iter().any(|word| line_starts(text, word))
 }
 
+/// Whether code here is C++ and nothing else, outside of comments, strings and
+/// directives. C++ reads the C beside it too, and a reader of C stops at it.
+fn has_cpp_code(text: &str) -> bool {
+    let (mut comment, mut directive) = (false, false);
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        if comment {
+            comment = !line.contains("*/");
+            return false;
+        }
+        let continued = directive;
+        directive = (continued || line.starts_with('#')) && line.trim_end().ends_with('\\');
+        let code = &line[..["//", "/*", "\""].iter().filter_map(|end| line.find(end)).min().unwrap_or(line.len())];
+        comment = line.rfind("/*").is_some_and(|open| !line[open..].contains("*/"));
+        !continued && !code.starts_with('#') && is_cpp_line(code.trim_end())
+    })
+}
+
+fn is_cpp_line(code: &str) -> bool {
+    let names = |rest: &str| rest.starts_with(|next: char| next.is_ascii_alphabetic() || next == '_');
+    let begins = ["friend ", "constexpr ", "inline constexpr ", "explicit ", "virtual ", "enum class "];
+    let holds = ["static_cast<", "const_cast<", "reinterpret_cast<", "= delete;", "= default;"];
+    begins.iter().any(|word| code.starts_with(word))
+        || holds.iter().any(|word| code.contains(word))
+        || code.match_indices("::").any(|(at, _)| names(&code[at + 2..]))
+        || code.strip_prefix("using ").is_some_and(names)
+        // `[[noreturn]] void stop();`. C since 2023 writes `[[fallthrough]];`.
+        || code.strip_prefix("[[").is_some_and(|rest| names(rest) && rest.contains("]]") && !rest.ends_with("]];"))
+        // `typedef engine<uint32_t> fast;`
+        || code.strip_prefix("typedef ").is_some_and(|rest| names(rest) && rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').starts_with('<'))
+        // `bool operator==(node a, node b)`
+        || code.match_indices("operator").any(|(at, word)| {
+            let rest = code[at + word.len()..].trim_start();
+            let after = rest.trim_start_matches(|c: char| "+-*/%^&|~!=<>[]".contains(c));
+            code[..at].ends_with([' ', '&', '*']) && after.len() < rest.len() && after.trim_start().starts_with('(')
+        })
+}
+
 fn is_matlab(text: &str) -> bool {
     ["function", "classdef", "%", "##"].iter().any(|marker| line_starts(text, marker))
 }
@@ -892,7 +930,7 @@ pub fn by_content(suffix: &str, head: &[u8]) -> Option<&'static Language> {
             let text = text();
             if is_objc_header(&text) {
                 row("OBJC")
-            } else if is_cpp(&text) {
+            } else if is_cpp(&text) || has_cpp_code(&text) {
                 row("CPP")
             } else if names_foundation(&text) {
                 row("OBJC")
@@ -959,6 +997,35 @@ mod tests {
         assert_eq!(tag("pl", "parent(tom, bob).\n"), None);
         assert_eq!(tag("ts", "export const y = 1;\n"), Some("TS"));
         assert_eq!(tag("ts", "<!DOCTYPE TS>\n<TS version=\"2.1\">\n"), None);
+    }
+
+    #[test]
+    fn a_header_is_cpp_by_its_code_alone() {
+        for code in [
+            "set(&value, zone::SHORT);",
+            "using node = int;",
+            "constexpr int size = 4;",
+            "int n = static_cast<int>(x);",
+            "node(const node &) = delete;",
+            "typedef engine<int> fast;",
+            "bool operator==(node a, node b);",
+            "[[noreturn]] void stop();",
+        ] {
+            assert_eq!(tag("h", &format!("{code}\n")), Some("CPP"), "{code}");
+        }
+        for code in [
+            "/* zone::SHORT */ int a;",
+            "/* a\n   using node = int;\n*/\nint a;",
+            "// zone::SHORT",
+            "const char *a = \"zone::SHORT\";",
+            "#define SIZE zone::SHORT",
+            "#define SIZE \\\n  zone::SHORT",
+            "typedef struct engine fast;",
+            "int operator;",
+            "[[fallthrough]];",
+        ] {
+            assert_eq!(tag("h", &format!("{code}\n")), Some("C"), "{code}");
+        }
     }
 
     #[test]
