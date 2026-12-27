@@ -35,6 +35,12 @@ mod groovy;
 pub(crate) mod groovy_record;
 #[path = "parser/groovy_tree.rs"]
 pub(crate) mod groovy_tree;
+#[path = "parser/zig.rs"]
+mod zig;
+#[path = "parser/zig_record.rs"]
+pub(crate) mod zig_record;
+#[path = "parser/zig_tree.rs"]
+pub(crate) mod zig_tree;
 #[path = "parser/solidity.rs"]
 mod solidity;
 #[path = "parser/solidity_record.rs"]
@@ -523,6 +529,10 @@ impl<'a> Parser<'a> {
             self.run_d();
             return self.facts;
         }
+        if self.lang.tag == "ZIG" {
+            self.run_zig();
+            return self.facts;
+        }
         if self.lang.tag == "SOL" {
             self.run_solidity();
             return self.facts;
@@ -926,23 +936,6 @@ impl<'a> Parser<'a> {
             // its event line onto the annotation and hiding `extension`/`class`
             // heads behind `@patch`/`@Since`.
             if self.lang.tag == "DART" && self.dart_annotation_alone(&self.stmt) {
-                self.end_statement();
-            }
-            // Zig container/struct/enum fields (`name: Type,`, `name: Type = default,`,
-            // `variant,`, `variant = expr,`, `@"variant",`) and switch prongs (`.tag,`,
-            // `'a'...'z',`, `.tag => body,`) terminate with `,` and carry no `;`. Left
-            // open across the newline, consecutive items merged into one statement.
-            if self.lang.tag == "ZIG"
-                && self.stmt.last().is_some_and(|t| self.is_op(t, b","))
-                && (self.stmt.iter().any(|t| self.is_op(t, b":") || self.is_op(t, b"=>") || self.is_op(t, b"="))
-                    || (self.stmt.len() == 2 && self.stmt[0].kind == Kind::Ident)
-                    || self.is_op(&self.stmt[0], b".")
-                    || matches!(self.stmt[0].kind, Kind::Str | Kind::Num)
-                    || (self.is_op(&self.stmt[0], b"@") && self.stmt.get(1).is_some_and(|t| t.kind == Kind::Str))
-                    || self.word_at(&self.stmt, 0).as_deref() == Some("else")
-                    || (self.stmt.iter().any(|t| self.is_op(t, b"."))
-                        && !self.stmt.iter().any(|t| self.is_op(t, b"("))))
-            {
                 self.end_statement();
             }
             return;
@@ -2858,8 +2851,6 @@ impl<'a> Parser<'a> {
             && !BLOCK_WORDS.contains(&self.raw(&last))
             && self.lang.tag != "PS1"
             && !(self.lang.tag == "GO" && self.raw(&last) == b"else")
-            && !(self.lang.tag == "ZIG"
-                && matches!(self.raw(&last), b"comptime" | b"else" | b"defer" | b"errdefer" | b"nosuspend"))
             && self.field_key_ahead()
         {
             return false;
@@ -2891,36 +2882,6 @@ impl<'a> Parser<'a> {
         {
             return false;
         }
-        // Zig `T{ ... }` after a type identifier (when not a `fn` return type,
-        // `test name {`, error-union `!T {`, or block keyword) is a struct/array
-        // literal initializer, not a statement block.
-        if self.lang.tag == "ZIG"
-            && last.kind == Kind::Ident
-            && self.word_at(&self.stmt, 0).as_deref() != Some("test")
-            && !self.stmt.iter().any(|t| self.is_op(t, b"!"))
-            && !matches!(
-                self.raw(&last),
-                b"struct"
-                    | b"enum"
-                    | b"union"
-                    | b"opaque"
-                    | b"error"
-                    | b"else"
-                    | b"defer"
-                    | b"errdefer"
-                    | b"comptime"
-                    | b"nosuspend"
-                    | b"try"
-                    | b"catch"
-                    | b"test"
-                    | b"if"
-                    | b"while"
-                    | b"for"
-                    | b"switch"
-            )
-        {
-            return false;
-        }
         if last.kind == Kind::Op {
             let raw = self.raw(&last);
             let dart_block_op = self.lang.tag == "DART"
@@ -2929,13 +2890,6 @@ impl<'a> Parser<'a> {
                     || (raw == b"*"
                         && self.stmt.len() >= 2
                         && matches!(self.word_at(&self.stmt, self.stmt.len() - 2).as_deref(), Some("sync" | "async"))));
-            let zig_block_op = self.lang.tag == "ZIG"
-                && self.top_level_assign(&self.stmt).is_none()
-                && (raw == b"|"
-                    || raw == b"=>"
-                    || (raw == b":"
-                        && self.stmt.len() >= 2
-                        && self.stmt[self.stmt.len() - 2].kind == Kind::Ident));
             if raw != b")"
                 && raw != b">"
                 && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS" | "JAVA") && raw == b">>")
@@ -2943,7 +2897,6 @@ impl<'a> Parser<'a> {
                 // `where T : IStore? {`: no C# value opens with a brace.
                 && !(self.lang.tag == "CS" && raw == b"?")
                 && !dart_block_op
-                && !zig_block_op
                 && raw != b"]"
                 && raw != b"}"
             {
@@ -4034,11 +3987,6 @@ impl<'a> Parser<'a> {
     }
 
     fn binding_index(&self, stmt: &[Token]) -> Option<usize> {
-        // Zig loops bind via `|capture|`, never via `in`/`of`/`as`; identifiers
-        // like `in.len` or `@as(...)` inside `for (...)` are expressions.
-        if self.lang.tag == "ZIG" {
-            return None;
-        }
         // `for (Item item : items)`: a Java loop binds across its colon, and
         // `in`, `of` and `as` are names (`: List.of(a, b)`).
         if self.lang.tag == "JAVA" {
@@ -5145,9 +5093,9 @@ impl<'a> Parser<'a> {
     /// for-in/of, the iterable as the value; a classic `for` keeps only its
     /// declarator and writes the constant value the CST writes.
     fn loop_header(&mut self, header: &[Token], line: u32) {
-        // Zig `for (iter1, iter2) |v1, v2|` and Scala `for (j <- expr)` carry
-        // generator/iterable expressions inside `(...)`, never C-style declarators.
-        if matches!(self.lang.tag, "ZIG" | "SCALA") {
+        // Scala `for (j <- expr)` carries generators inside `(...)`, never C-style
+        // declarators.
+        if self.lang.tag == "SCALA" {
             self.expression_event("x", header);
             return;
         }
@@ -6610,11 +6558,6 @@ impl<'a> Parser<'a> {
                     && found.is_none()
                     && !toks.get(index + 1).is_some_and(|t| self.is_op(t, b":")) =>
                 {
-                    // Zig has no ternary operator: `?` is always an optional
-                    // type prefix (`?u32`, `?*T`) or postfix unwrap (`.?`).
-                    if self.lang.tag == "ZIG" {
-                        continue;
-                    }
                     // `Class<?> x = ...;`: a `?` inside `<...>` in Java is a
                     // wildcard type argument, never a ternary operator.
                     if self.lang.tag == "JAVA" && angle > 0 {
@@ -9163,33 +9106,6 @@ impl<'a> Parser<'a> {
             }
             unasserted = kept;
             unasserted.as_slice()
-        } else if self.lang.tag == "ZIG"
-            && toks.windows(2).any(|w| {
-                self.is_op(&w[0], b".")
-                    && (self.is_op(&w[1], b"*") || self.is_op(&w[1], b"?") || self.is_op(&w[1], b"?."))
-            })
-        {
-            // Zig postfix dereference (`p.*`, `sect.*.index`) and optional unwrap
-            // (`p.?.field`, lexed as `.` + `?.`) name the underlying target path.
-            let mut stripped = Vec::with_capacity(toks.len());
-            let mut i = 0;
-            while i < toks.len() {
-                if i + 1 < toks.len() && self.is_op(&toks[i], b".") {
-                    if self.is_op(&toks[i + 1], b"?.") {
-                        stripped.push(toks[i].clone());
-                        i += 2;
-                        continue;
-                    }
-                    if self.is_op(&toks[i + 1], b"*") || self.is_op(&toks[i + 1], b"?") {
-                        i += 2;
-                        continue;
-                    }
-                }
-                stripped.push(toks[i].clone());
-                i += 1;
-            }
-            unasserted = stripped;
-            unasserted.as_slice()
         } else if self.lang.tag == "JAVA" && toks.first().is_some_and(|token| self.is_op(token, b"(")) {
             unasserted = self.java_uncast(toks);
             unasserted.as_slice()
@@ -9597,7 +9513,7 @@ impl<'a> Parser<'a> {
     /// Kotlin/Scala alone, so `val[i] = x` in JS stays a subscript assignment.
     fn decl_word(tag: &str, word: &str) -> bool {
         match tag {
-            "JS" | "TS" | "JSX" | "TSX" | "GO" | "CS" | "ZIG" | "DART" => {
+            "JS" | "TS" | "JSX" | "TSX" | "GO" | "CS" | "DART" => {
                 matches!(word, "const" | "let" | "var")
             }
             "KT" | "SCALA" => matches!(word, "const" | "val" | "var"),
@@ -9843,70 +9759,6 @@ impl<'a> Parser<'a> {
         // `implicit val s: Foo[Int, Bar] = ..`: the Scala annotation is a type,
         // and the comma inside its type arguments split the binder from its
         // type, so the statement named the type instead of `s`.
-        if self.lang.tag == "ZIG" {
-            // Inline control-header assignments (`for (...) |*d, s| d.* = s;`,
-            // `if (cond) arr[i] = v;`, `else x += 1;`, `.tag => state = v`):
-            // the target sits after the prong arrow, payload capture, or header.
-            let zig_decl = self.word_at(targets, 0).is_some_and(|w| {
-                matches!(w.as_str(), "pub" | "const" | "var" | "comptime" | "threadlocal" | "export" | "extern")
-            });
-            if !zig_decl {
-                let mut depth = 0i32;
-                let mut arrow = None;
-                let mut pipes = 0usize;
-                let mut last_pipe = None;
-                let mut last_else = None;
-                for (index, token) in targets.iter().enumerate() {
-                    if token.kind == Kind::Ident && depth == 0 && self.raw(token) == b"else" {
-                        last_else = Some(index);
-                        continue;
-                    }
-                    if token.kind != Kind::Op {
-                        continue;
-                    }
-                    match self.raw(token) {
-                        b"(" | b"[" | b"{" => depth += 1,
-                        b")" | b"]" | b"}" => depth -= 1,
-                        b"=>" if depth == 0 => arrow = Some(index),
-                        b"|" if depth == 0 => {
-                            pipes += 1;
-                            last_pipe = Some(index);
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(at) = last_else.filter(|&at| at + 1 < targets.len()) {
-                    targets = &targets[at + 1..];
-                    line = targets[0].line;
-                } else if let Some(at) = arrow.filter(|&at| at + 1 < targets.len()) {
-                    targets = &targets[at + 1..];
-                    line = targets[0].line;
-                } else if pipes >= 2 {
-                    if let Some(at) = last_pipe.filter(|&at| at + 1 < targets.len()) {
-                        targets = &targets[at + 1..];
-                        line = targets[0].line;
-                    }
-                } else {
-                    let head = self.word_at(targets, 0);
-                    let paren_at = match head.as_deref() {
-                        Some("if" | "while") => Some(1),
-                        Some("inline") if matches!(self.word_at(targets, 1).as_deref(), Some("if" | "while")) => Some(2),
-                        _ => None,
-                    };
-                    if let Some(open) = paren_at {
-                        if let Some(close) = self.matching_close(targets, open) {
-                            if close + 1 < targets.len() {
-                                targets = &targets[close + 1..];
-                                line = targets[0].line;
-                            }
-                        }
-                    } else if head.as_deref() == Some("else") && targets.len() > 1 {
-                        targets = &targets[1..];
-                        line = targets[0].line;
-                    }
-                }
-            }
-        }
         if self.lang.tag == "SCALA" {
             let mut skip = self.skip_modifiers(targets);
             while targets.get(skip).is_some_and(|t| t.kind == Kind::Ident && matches!(self.raw(t), b"val" | b"var")) {
@@ -9918,7 +9770,7 @@ impl<'a> Parser<'a> {
         }
         // `a: dict[str, int] = {}`: Python's annotation names no target either.
         // A one-line suite (`if c: x = 1`) was split at its colon before this.
-        if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "ZIG" | "PY") {
+        if matches!(self.lang.tag, "RS" | "TS" | "TSX" | "SCALA" | "PY") {
             if let Some(colon) = self.annotation_colon(targets) {
                 trimmed = targets[..colon].to_vec();
                 targets = &trimmed;
@@ -10320,70 +10172,6 @@ val :+ = scala.collection.:+
         assert!(facts.symbols.iter().any(|s| s.name == "E" && s.line == 9));
         assert!(facts.symbols.iter().any(|s| s.name == "F" && s.line == 12));
         assert!(facts.symbols.iter().any(|s| s.name == "gen" && s.line == 5));
-    }
-
-    #[test]
-    fn zig_fields_captures_optional_types_and_for_loops() {
-        let zig_src = b"tree: *const Tree,\ncomp: *aro.Compilation,\nmangle_count: ?u32 = null,\npub fn run(xs: []const u8, opt: ?u8) void {\n    if (opt) |v| {\n        const y: ?u8 = v;\n        _ = y;\n    }\n    for (0..xs.len) |i| {\n        _ = i;\n    }\n}\n";
-        let zig_lang = crate::langs::by_content("zig", zig_src).unwrap();
-        let facts = parse(zig_src, zig_lang);
-        let top = facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
-        assert!(
-            top.events.contains(r#"["a",3,["mangle_count"]"#),
-            "mangle_count should bind alone on line 3 without chaining earlier fields: {}",
-            top.events
-        );
-        let run = facts.symbols.iter().find(|s| s.name == "run").expect("run");
-        assert!(
-            run.events.contains(r#"["a",6,["y"]"#),
-            "if-capture block should open so `const y: ?u8 = v` stamps on line 6: {}",
-            run.events
-        );
-        assert!(
-            !run.events.contains(r#"["a",9,"#),
-            "Zig for-loop iterable should not emit an assignment target: {}",
-            run.events
-        );
-
-        let extra_src = b"pub const f: *align(1) const fn (?*anyopaque) c_long = @ptrFromInt(1);\npub fn g(in: []u8, out: []u8) void {\n    for (0..in.len) |i| {\n        _ = i;\n    }\n    for (out, in) |*d, s| d.* = s;\n    if (in.len > 0) blk: {\n        const z = in[0];\n        _ = z;\n    }\n}\n";
-        let extra = parse(extra_src, zig_lang);
-        let etop = extra.symbols.iter().find(|s| s.name.is_empty()).expect("etop");
-        assert!(
-            etop.events.contains(r#"["a",1,["f"]"#),
-            "Zig typed fn-ptr const should bind `f`, not return type `c_long`: {}",
-            etop.events
-        );
-        let g = extra.symbols.iter().find(|s| s.name == "g").expect("g");
-        assert!(
-            !g.events.contains(r#"["a",3,"#),
-            "Zig for (0..in.len) must not treat `in` as a for-in binder: {}",
-            g.events
-        );
-        assert!(
-            g.events.contains(r#"["a",6,["d"]"#),
-            "Zig inline for-capture assignment should target `d` alone: {}",
-            g.events
-        );
-        assert!(
-            g.events.contains(r#"["a",8,["z"]"#),
-            "Zig labeled block `if (...) blk: {{` should open a block: {}",
-            g.events
-        );
-
-        let else_src = b"const T = if (c) A\n    else B,\nconst x = 1;\npub fn h(a: bool, out: *u8) void {\n    if (a) foo()\n    else\n        out.* = 2;\n}\n";
-        let else_facts = parse(else_src, zig_lang);
-        let et = else_facts.symbols.iter().find(|s| s.name.is_empty()).expect("et");
-        assert!(
-            et.events.contains(r#"["a",3,["x"]"#),
-            "Zig `else B,` field should flush at newline before `const x = 1`: {}",
-            et.events
-        );
-        let h = else_facts.symbols.iter().find(|s| s.name == "h").expect("h");
-        assert!(
-            h.events.contains(r#"["a",7,["out"]"#),
-            "Zig multiline `if (...) ... else lhs = rhs` should bind `out` on line 7: {}",
-            h.events
-        );
     }
 
     #[test]

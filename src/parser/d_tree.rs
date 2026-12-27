@@ -1,7 +1,7 @@
-//! The tree both readers of D, Groovy, Swift, Perl and Solidity build, each pair for
-//! its own language: `src/parser/d.rs` from tokens and `src/deep_facts/d.rs` from the
-//! CST. What it records is in `d_record.rs`, `groovy_record.rs`, `swift_record.rs`,
-//! `perl_record.rs` and `solidity_record.rs`.
+//! The tree both readers of D, Groovy, Swift, Perl, Solidity and Zig build, each pair
+//! for its own language: `src/parser/d.rs` from tokens and `src/deep_facts/d.rs` from
+//! the CST. What it records is in `d_record.rs`, `groovy_record.rs`,
+//! `swift_record.rs`, `perl_record.rs`, `solidity_record.rs` and `zig_record.rs`.
 
 use super::fortran::MAX_DEPTH;
 
