@@ -10514,6 +10514,15 @@ fn dotted_piece(text: &str) -> bool {
             let arguments = list.map_or_else(|| "[]".to_string(), |list| self.arguments(list));
             return (format!("[\"c\",{index},{inner},{arguments}]"), Some((index as u32, inner)));
         }
+        // `($run)($x)`, `(static::$run)($x)`: what the brackets hold is called,
+        // and nothing names the call.
+        if self.facts.tag == "PHP" && self.kind(callee) == "parenthesized_expression" {
+            let value = self.form(callee);
+            let list = children.iter().copied().find(|&child| self.kind(child) == "arguments");
+            let index = self.push_call(".call".to_string(), self.line(list.unwrap_or(id)));
+            let arguments = list.map_or_else(|| "[]".to_string(), |list| self.arguments(list));
+            return (format!("[\"c\",{index},{value},{arguments}]"), Some((index as u32, value)));
+        }
         // `f().g()`: the receiver is a call, and it is a fact of its own. The
         // call's own index and receiver go in the slot above it, so the record
         // says which call produced the receiver: `A().run` records `A`, `.run`
