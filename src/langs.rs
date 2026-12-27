@@ -816,6 +816,14 @@ fn is_objc_header(text: &str) -> bool {
     ["#import", "@import", "@interface", "@implementation", "@protocol", "@end"].iter().any(|marker| line_starts(text, marker))
 }
 
+/// A header of enums and constants shows its language by what it takes from
+/// Foundation, or by a block type. One with a part `#ifdef __OBJC__` is C.
+fn names_foundation(text: &str) -> bool {
+    !text.contains("__OBJC__")
+        && (["NS_ENUM(", "NS_OPTIONS(", "NS_ERROR_ENUM(", "NS_ASSUME_NONNULL_BEGIN", "NSString *", "@available("].iter().any(|marker| text.contains(marker))
+            || word_then(text, "typedef", |rest| rest.contains("(^")))
+}
+
 fn is_cpp(text: &str) -> bool {
     text.contains("std::")
         || text.contains("template <")
@@ -886,6 +894,8 @@ pub fn by_content(suffix: &str, head: &[u8]) -> Option<&'static Language> {
                 row("OBJC")
             } else if is_cpp(&text) {
                 row("CPP")
+            } else if names_foundation(&text) {
+                row("OBJC")
             } else {
                 row("C")
             }
