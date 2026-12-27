@@ -47,6 +47,10 @@ impl<'a> Walker<'a> {
             "class_specifier" | "struct_or_union_specifier" | "struct_specifier" | "enum_specifier" => {
                 self.c_class(id)
             }
+            "translation_unit" => {
+                self.c_rows(id);
+                return false;
+            }
             // `__asm__("bsr %1,%0" : …)`: the grammar gives it its own node and
             // nothing read it, so every inline asm the lexer files as a call was
             // lost (161 of the C corpus's losses, the largest single cluster).
@@ -1638,6 +1642,20 @@ impl<'a> Walker<'a> {
         }
         let line = statement.unwrap_or_else(|| self.line(value));
         out.push((name, value, line));
+    }
+
+    /// `{ 0x80, name },`: a row of a table that includes this file. The lexer
+    /// reads a tuple of its values, and nothing where there is only one.
+    fn c_rows(&mut self, unit: u32) {
+        for row in self.children(unit) {
+            if self.kind(row) != "initializer_list" {
+                continue;
+            }
+            let values = self.c_initializer_elements(row);
+            if values.len() > 1 {
+                self.lexer_event(b'x', self.line(row), &[], &format!("[\"t\",[{}]]", values.join(",")), false);
+            }
+        }
     }
 
     /// One event per line for a header fragment: a file whose whole body is a
@@ -3291,6 +3309,14 @@ mod designated_initializer_tests {
     fn a_header_fragment_writes_a_tuple_per_brace_item() {
         let events = module_events("{ 0x80, 36 },\n{ 0x81, 37 },\n");
         assert_eq!(events.matches("[\"t\",[0,0]]").count(), 2, "{events}");
+    }
+
+    /// A row may hold names and rows too, and each value keeps its own form.
+    #[test]
+    fn a_row_of_a_table_keeps_its_names() {
+        let events = module_events("{ 0x81, NAME },\n{ \"a\", run, { 1, two } },\n");
+        assert!(events.contains("[\"t\",[0,[\"n\",\"NAME\"]]]"), "{events}");
+        assert!(events.contains("[\"t\",[0,[\"n\",\"run\"],[\"m\",[0,[\"n\",\"two\"]]]]]"), "{events}");
     }
 
     /// `int (*configure)(void *priv, int reconfigure);`: a struct field that is
