@@ -34,3 +34,4 @@ pub mod r;
 pub mod r_tokens;
 pub mod yaml;
 pub mod zig;
+pub mod zig_scan;
