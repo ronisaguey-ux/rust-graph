@@ -23,6 +23,8 @@
 use std::cell::RefCell;
 
 use super::cpp_shape::shape;
+pub(super) use super::feed::Token;
+use super::feed::Feed;
 use super::{directive, is_word_byte, is_word_start, number, quoted, trivia};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, UNKNOWN, WHITESPACE};
@@ -700,51 +702,11 @@ rust_graph_deep::grammar! { CPP {
 } }
 
 thread_local! {
-    /// The tokens of the file being lexed. A file is lexed in one pass from its
-    /// first byte, where it is read anew.
-    static TOKENS: RefCell<Tokens> = const { RefCell::new(Tokens { all: Vec::new(), next: 0, opening: false }) };
-}
-
-struct Tokens {
-    all: Vec<Token>,
-    /// The index of the token that is handed out next.
-    next: usize,
-    /// The marks before the first token have been announced.
-    opening: bool,
-}
-
-impl Tokens {
-    /// How many marks come next, where the file has been read up to `end`.
-    fn marks(&self, end: usize) -> usize {
-        self.all[self.next..].iter().take_while(|token| token.end == end).count()
-    }
-}
-
-/// A token and where it ends. A mark ends where it begins.
-#[derive(Clone, Copy)]
-pub(super) struct Token {
-    pub kind: Kind,
-    pub end: usize,
+    static FEED: RefCell<Feed> = const { RefCell::new(Feed::new()) };
 }
 
 pub fn lex(c: &mut Cursor) -> Kind {
-    TOKENS.with(|tokens| {
-        let tokens = &mut *tokens.borrow_mut();
-        if c.pos() == 0 && c.previous() == UNKNOWN && !std::mem::take(&mut tokens.opening) {
-            *tokens = Tokens { all: shape(c.source()), next: 0, opening: false };
-            let marks = tokens.marks(0);
-            if marks > 0 {
-                tokens.opening = true;
-                c.owe(marks);
-                return UNKNOWN;
-            }
-        }
-        let Some(token) = tokens.all.get(tokens.next).copied() else { return UNKNOWN };
-        tokens.next += 1;
-        c.bump_n(token.end - c.pos());
-        c.owe(tokens.marks(token.end));
-        token.kind
-    })
+    FEED.with(|feed| feed.borrow_mut().step(c, shape))
 }
 
 /// One token at the cursor, by its spelling alone.
