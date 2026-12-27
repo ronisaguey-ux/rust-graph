@@ -376,292 +376,86 @@ rust_graph_deep::grammar! { OCAML {
         | "_" | "true" | "false" | "." | ".." | "#" | "::" | "," | "|" | "-" | "-." | "+" | "+."
         | "as" | "lazy" | "exception" | "~" | "?" | LABEL | OPTLABEL
         | pattern_group
-    let_expression:
-        "let" [_binding_operator] ["rec"] _let_binding "=" sequence
-        ("and" [_binding_operator] _let_binding "=" sequence)* "in" sequence,
-    _let_local: let_open_expression | let_module_expression | let_exception_expression,
-    let_open_expression: "let" "open" ["!"] module_expression "in" sequence,
-    let_module_expression: "let" "module" _module_binding "in" sequence,
-    let_exception_expression: "let" "exception" UIDENT ["of" _type] "in" sequence,
-    new_expression: "new" module_path_or_name,
-    module_path_or_name: (UIDENT ".")* IDENT,
-    if_expression: "if" sequence "then" sequence ["else" sequence],
-    match_expression: "match" sequence "with" [BAR] match_arm (BAR match_arm)*,
-    match_arm: _pattern ["when" sequence] "->" sequence,
-    try_expression: "try" sequence "with" [BAR] match_arm (BAR match_arm)*,
-    function_expression: "function" [BAR] match_arm (BAR match_arm)*,
-    fun_expression: "fun" _pattern_atom+ "->" sequence,
-    while_expression: "while" sequence "do" sequence "done",
-    for_expression: "for" IDENT "=" sequence ("to" | "downto") sequence "do" sequence "done",
-    begin_expression: "begin" [sequence] "end",
-    lazy_expression: "lazy" _simple_atom,
-    assert_expression: "assert" _simple_atom,
-
-    // A `;` may close the sequence: `done;` before `end` or `)`.
-    sequence: _expression (";" [_expression])*,
-
-    // `(e)`, `(e : t)`, `(e :> t)`, `(e : t :> u)`, `(module M : S)`.
-    parenthesized_expression: "(" [
-        "module" module_expression [":" module_expression]
-        | sequence [":" _type] [":>" _type]
-    ] ")",
-    list_expression: "[" [(sequence %? ";")] "]",
-    array_expression: ARRAY_OPEN [(sequence %? ";")] ARRAY_CLOSE,
-    // `{ r with x = e }`; a field reads as a comparison, `x = e`, and the
-    // fields as a sequence, which is all the reader needs of them.
-    record_expression: "{" [_record_body] "}",
-    _record_body: &(_simple_atom _postfix_tail* "with") record_update | sequence,
-    record_update: _simple_atom _postfix_tail* "with" sequence,
-
-    // ---- patterns ----
-
-    // Lowest to highest as in OCaml: `as`, `|`, `,`, then `exception`/`lazy`.
-    _pattern: precedence _pattern_atom {
-        alias: left "as" => alias_pattern,
-        or: left "|" => or_pattern,
-        tuple: left "," => tuple_pattern,
-        guard: prefix "exception" | "lazy" => prefixed_pattern,
-        cons: right "::" => cons_pattern,
-        range: left ".." => range_pattern,
-        negative: prefix "-" | "-." | "+" | "+." => signed_pattern,
-        apply: postfix _pattern_atom => constructor_pattern,
-    },
-    _pattern_atom:
-        IDENT
-        | module_path
-        | UNDERSCORE
-        | NUMBER
-        | STRING
-        | CHAR
-        | "true"
-        | "false"
-        | POLY_VARIANT
-        | EXTENSION
-        | operator_name
-        | labeled_pattern
-        | parenthesized_pattern
         | pattern_list
-        | pattern_record
-        | pattern_array,
-    // `(type a)` names a locally abstract type.
-    // `(module M : S)` unpacks a first-class module.
-    parenthesized_pattern: "(" ["type" IDENT+ | module_pattern | _pattern [":" _type]] ")",
-    module_pattern: "module" (UIDENT | UNDERSCORE) [":" module_expression],
-    // `~x`, `~(x : t)`, `~x:p`, `?x`, `?(x = d)`, `?x:(p : t = d)`.
-    labeled_pattern:
-        "~" (IDENT | parenthesized_pattern)
-        | LABEL _pattern_atom
-        | "?" (IDENT | optional_default)
-        | OPTLABEL (IDENT | UNDERSCORE | optional_default),
-    optional_default: "(" _pattern [":" _type] ["=" sequence] ")",
-    pattern_list: "[" [(_pattern_item %? ";")] "]",
-    pattern_array: ARRAY_OPEN [(_pattern_item %? ";")] ARRAY_CLOSE,
-    pattern_record: "{" [_pattern_field %? ";"] "}",
-    _pattern_item: _pattern,
-    // `x`, `x = p`, `M.x = p`, `x : t = p`, and `_` for the fields left out.
-    _pattern_field: (IDENT | module_path "." IDENT) [":" _type] ["=" _pattern] | UNDERSCORE,
-
-    // ---- types ----
-
-    _type: precedence _type_atom {
-        variant: left "|" => variant_type,
-        // `A : t -> u`, a constructor that names its result type.
-        gadt: right ":" => constructor_signature,
-        alias: left "as" => alias_type,
-        payload: left "of" => constructor_declaration,
-        arrow: right "->" => function_type,
-        product: right "*" => tuple_type,
-        constructor: postfix _type_atom => type_constructor,
-    },
-    _type_atom:
-        // `f:int -> t`: a label reads as a name until its `:`.
-        &(IDENT ":") labeled_type
-        | &(OPTLABEL) labeled_type
-        | &("?" IDENT ":") labeled_type
-        | type_path
-        | IDENT
-        | &(TYPE_VAR+ ".") polymorphic_type
-        | TYPE_VAR
-        | UNDERSCORE
-        | POLY_VARIANT
-        | EXTENSION
-        | &(operator_name) operator_name
-        | parenthesized_type
-        | bracketed_type
-        | object_type
-        | class_type_path
-        | class_expression
-        // `type bool = false | true`
-        | "false"
-        | "true"
-        | record_type,
-    // A comment between the name and its `:` splits the label: `?random (* c *) :bool`.
-    labeled_type: (IDENT ":" | OPTLABEL | "?" IDENT ":") _type_atom,
-    // `Map.Make(Ord).t` names a type through a functor's result.
-    type_path: UIDENT [functor_argument] ("." (UIDENT [functor_argument] | IDENT))*,
-    functor_argument: "(" type_path ")",
-    // `'a 'b. 'a -> 'b`: the variables a field or method type is polymorphic in.
-    polymorphic_type: TYPE_VAR+ "." _type,
-    parenthesized_type: "(" ["module" module_expression | _type ("," _type)*] ")",
-    // `[]`, `[ `A | `B of t ]`, `[< `A ]`, `[> `A ]`.
-    bracketed_type: "[" ["<" | ">"] [BAR] [_type] "]",
-    // `< .. >`, `< get : int; .. >`.
-    object_type: "<" [_object_fields] ">",
-    _object_fields: ".." | method_type [";" [_object_fields]],
-    method_type: IDENT ":" _type,
-    class_type_path: "#" (IDENT | type_path),
+        | pattern_array
+        | pattern_record,
+    pattern_group:
+        "(" ["type" IDENT+ | "module" (UIDENT | "_") [":" module_expression] | _typed_pattern] ")",
+    _typed_pattern: pattern [":" type_expression] ["=" sequence],
+    pattern_list: "[" [pattern_item (";" [pattern_item])*] "]",
+    pattern_array: "[|" [pattern_item (";" [pattern_item])*] "|]",
+    pattern_record: "{" [pattern_item (";" [pattern_item])*] "}",
+    pattern_item: pattern [":" type_expression] ["=" pattern],
 } }
 
+thread_local! {
+    /// What the last token was, for the `%name` after a keyword. A file is lexed
+    /// in one pass from its first byte, where the cutter starts again.
+    static CUTTER: RefCell<Cutter> = RefCell::new(Cutter::default());
+}
+
 /// One token at the cursor.
-pub fn lex(c: &mut Cursor) -> Kind {
-    let byte = c.peek();
-    match byte {
-        b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | 0x0b => {
-            c.eat_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | 0x0b));
-            WHITESPACE
+pub fn lex_ocaml(c: &mut Cursor) -> Kind {
+    let (class, end) = CUTTER.with(|cutter| {
+        let mut cutter = cutter.borrow_mut();
+        if c.pos() == 0 {
+            *cutter = Cutter::default();
         }
-        0xef if c.starts_with(b"\xef\xbb\xbf") => {
-            c.bump_n(3);
-            WHITESPACE
-        }
-        b'(' if c.peek_at(1) == b'*' => {
-            // A comment runs to `*)`, nesting like OCaml's own.
-            lex::block_comment(c, b"(*", b"*)", true);
-            COMMENT
-        }
-        b'[' if matches!(c.peek_at(1), b'@' | b'%') => attribute_or_extension(c),
-        // `let%lwt`, `match%ext`: the extension name glued to a keyword.
-        b'%' if is_extensible_keyword(c.previous()) && is_word_byte(c.behind(1)) && is_word_start(c.peek_at(1)) => {
-            c.bump();
-            c.eat_while(|byte| is_word_byte(byte) || byte == b'.');
-            ATTRIBUTE
-        }
-        b'"' => if string(c) { STRING } else { BAD_LITERAL },
-        b'\'' => character_or_variable(c),
-        b'`' => {
-            c.bump();
-            c.eat_while(is_word_byte);
-            POLY_VARIANT
-        }
-        b'0'..=b'9' => {
-            number(c);
-            NUMBER
-        }
-        b'{' if quoted_string_start(c) => {
-            quoted_string(c);
-            STRING
-        }
-        b'a'..=b'z' => word(c),
-        b'_' if !is_word_byte(c.peek_at(1)) => {
-            c.bump();
-            UNDERSCORE
-        }
-        b'A'..=b'Z' => uword(c),
-        byte if byte == b'_' || byte >= 0x80 => word(c),
-        b'~' | b'?' => label_or_operator(c),
-        _ => operator(c),
+        cutter.next(c.source(), c.pos())
+    });
+    let text = &c.source()[c.pos()..end];
+    c.bump_n(end - c.pos());
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Comment => COMMENT,
+        Class::Attribute => ATTRIBUTE,
+        Class::Extension => EXT_NAME,
+        Class::Name => IDENT,
+        Class::Upper => UIDENT,
+        Class::Any => UNDERSCORE,
+        Class::TypeVar => TYPE_VAR,
+        Class::Tag => POLY_VARIANT,
+        Class::Number => NUMBER,
+        Class::Text => STRING,
+        Class::Char => CHAR,
+        Class::Broken => BAD_LITERAL,
+        Class::Keyword => keyword(text),
+        Class::Label => LABEL,
+        Class::OptLabel => OPTLABEL,
+        Class::Mark if text == b"~" => TILDE,
+        Class::Mark => QUESTION,
+        Class::Open(bracket) => pair(bracket).0,
+        Class::Close(bracket) => pair(bracket).1,
+        Class::Semicolon => SEMI,
+        Class::Stop => SEMISEMI,
+        Class::Comma => COMMA,
+        Class::Dot => DOT,
+        Class::Dots => DOTDOT,
+        Class::Colon => COLON,
+        Class::Coerce => COLON_GT,
+        Class::Arrow => ARROW,
+        Class::Bar => BAR,
+        Class::Hash => HASH,
+        Class::Prefix if text == b"!" => BANG,
+        Class::Prefix => PREFIX_OP,
+        Class::Operator => operator(text),
+        Class::Other => UNKNOWN,
     }
 }
 
-/// `[@...]`, `[@@...]`, `[@@@...]` and `[%%...]` are trivia; `[%...]` is one
-/// `EXTENSION` token. Either runs to the `]` that closes it, past nested
-/// brackets, strings, character literals and comments in the payload, or to
-/// the end of the input if nothing closes it.
-fn attribute_or_extension(c: &mut Cursor) -> Kind {
-    let kind = if c.peek_at(1) == b'%' && c.peek_at(2) != b'%' { EXTENSION } else { ATTRIBUTE };
-    let mut depth = 0usize;
-    while !c.at_end() {
-        match c.peek() {
-            b'[' => {
-                depth += 1;
-                c.bump();
-            }
-            b']' => {
-                c.bump();
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            b'"' => {
-                string(c);
-            }
-            b'\'' => {
-                character_or_variable(c);
-            }
-            b'(' if c.peek_at(1) == b'*' => {
-                lex::block_comment(c, b"(*", b"*)", true);
-            }
-            b'{' if quoted_string_start(c) => quoted_string(c),
-            _ => c.bump_char(),
-        }
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Group => (LPAREN, RPAREN),
+        Bracket::List => (LBRACKET, RBRACKET),
+        Bracket::Array => (ARRAY_OPEN, ARRAY_CLOSE),
+        Bracket::Record => (LBRACE, RBRACE),
     }
-    kind
 }
 
-/// The keywords that take an extension name with no space: `let%lwt`,
-/// `match%lwt`, `begin%ext`, `type%ext`, `module%ext`.
-fn is_extensible_keyword(kind: Kind) -> bool {
-    matches!(
-        kind,
-        KW_LET | KW_AND | KW_MATCH | KW_TRY | KW_FUN | KW_FUNCTION | KW_IF | KW_WHILE | KW_FOR | KW_BEGIN | KW_LAZY
-            | KW_ASSERT | KW_TYPE | KW_MODULE | KW_OPEN | KW_INCLUDE | KW_EXTERNAL | KW_EXCEPTION | KW_CLASS | KW_VAL
-            | KW_NEW | KW_OBJECT | KW_METHOD | KW_STRUCT | KW_SIG
-    )
-}
-
-#[inline]
-fn is_word_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
-}
-
-#[inline]
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
-}
-
-/// `~name:` and `?name:` are labels; a bare `~name` or `?name` is the sigil
-/// alone, so the name lexes on its own; anything else is an operator run.
-fn label_or_operator(c: &mut Cursor) -> Kind {
-    if !matches!(c.peek_at(1), b'a'..=b'z' | b'_') {
-        return operator(c);
-    }
-    let sigil = c.peek();
-    let rest = c.rest();
-    let mut length = 1;
-    while length < rest.len() && (is_word_byte(rest[length]) || rest[length] == b'\'') {
-        length += 1;
-    }
-    if rest.get(length) == Some(&b':') {
-        c.bump_n(length + 1);
-        return if sigil == b'~' { LABEL } else { OPTLABEL };
-    }
-    c.bump();
-    if sigil == b'~' { TILDE } else { QUESTION }
-}
-
-/// A lower-case identifier, which may carry primes (`x'`, `fold''`).
-fn word(c: &mut Cursor) -> Kind {
-    let start = c.rest();
-    let length = c.eat_while(is_word_byte);
-    eat_primes(c);
-    keyword(&start[..length])
-}
-
-/// An upper-case name: a constructor or a module.
-fn uword(c: &mut Cursor) -> Kind {
-    c.eat_while(is_word_byte);
-    eat_primes(c);
-    UIDENT
-}
-
-/// After its first byte a name takes every `'`: `x'`, `p''`, `f'a`.
-fn eat_primes(c: &mut Cursor) {
-    c.eat_while(|byte| is_word_byte(byte) || byte == b'\'');
-}
-
+/// The keyword that `text` is, or that it starts with: `let*`.
 fn keyword(text: &[u8]) -> Kind {
-    match text {
+    let end = text.iter().position(|byte| !byte.is_ascii_lowercase()).unwrap_or(text.len());
+    match &text[..end] {
         b"and" => KW_AND,
         b"as" => KW_AS,
         b"assert" => KW_ASSERT,
@@ -718,39 +512,17 @@ fn keyword(text: &[u8]) -> Kind {
         b"when" => KW_WHEN,
         b"while" => KW_WHILE,
         b"with" => KW_WITH,
-        _ => IDENT,
+        _ => UNKNOWN,
     }
 }
 
-/// A character literal, or a type variable when the quote is followed by a
-/// name instead of a character and a closing quote.
-fn character_or_variable(c: &mut Cursor) -> Kind {
-    if c.peek_at(1) == b'\\' {
-        // The escaped character is taken before looking for the closing
-        // quote: in `'\''` it is the quote itself.
-        c.bump_n(2);
-        c.bump_char();
-        while !c.at_end() {
-            match c.peek() {
-                b'\'' => {
-                    c.bump();
-                    return CHAR;
-                }
-                b'\n' | b'\r' => return BAD_LITERAL,
-                _ => c.bump_char(),
-            }
-        }
-        return BAD_LITERAL;
-    }
-    if c.peek_at(2) == b'\'' && c.peek_at(1) != b'\'' {
-        c.bump_n(3);
-        return CHAR;
-    }
-    // A character outside ASCII is one UTF-8 sequence between the quotes.
-    let width = match c.peek_at(1) {
-        0xc0..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf7 => 4,
+/// An operator by its text, or by its first byte.
+fn operator(text: &[u8]) -> Kind {
+    match text {
+        b":=" => COLON_EQ,
+        b"::" => COLONCOLON,
+        b"<-" => LARROW,
+        b"||" => OROR,
         _ => 0,
     };
     if width > 0 && c.peek_at(1 + width) == b'\'' {
