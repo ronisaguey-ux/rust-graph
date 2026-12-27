@@ -5410,6 +5410,11 @@ impl<'a> Walker<'a> {
                                 if !last.is_empty() {
                                     self.facts.vars.push((name, last));
                                 }
+                            } else if self.kind(value) == "new_expression" {
+                                // `p->node = new Node(x);`: the member holds a `Node`.
+                                if let Some(class) = self.constructed(value) {
+                                    self.facts.vars.push((name, class));
+                                }
                             }
                         }
                     }
