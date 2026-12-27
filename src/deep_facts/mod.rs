@@ -4193,7 +4193,10 @@ impl<'a> Walker<'a> {
                             n.push(']');
                             items.push((cline, Some(vn), n, true));
                         } else {
-                            items.push((cline, None, "0".to_string(), true));
+                            // `$0`, `$1`: a positional parameter is named by its number.
+                            let number = t.strip_prefix('$').filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+                            let form = number.map_or("0".to_string(), |number| format!("[\"n\",\"{number}\"]"));
+                            items.push((cline, None, form, true));
                         }
                     } else if ck == "string_literal" {
                         let inner = t.trim_matches(|ch| ch == '"' || ch == '\'');
