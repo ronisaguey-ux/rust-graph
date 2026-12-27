@@ -207,16 +207,16 @@ fn ocaml_lexes_comments_strings_characters_and_type_variables() {
 
 #[test]
 fn ocaml_lexes_attributes_extensions_and_literal_forms() {
-    // Attributes and `%name` are trivia; `[%e ...]` is one token wherever it
-    // stands; a quoted string has no escapes; `'\''` is one character.
+    // Attributes and `let%name` are trivia; the code in `[%e ...]` is cut like
+    // any other; a quoted string has no escapes; `'\''` is one character.
     assert_eq!(
         significant(
             &OCAML,
             r#"let[@inline] f x = x [@@ocaml.warning "-3"] [@@@alert a "]"] let%lwt y = [%e [z]] in {id|a "b|} |id} 1. 2.e3 0x1p-3 3L '\'' 'é'"#,
         ),
         [
-            "let", "identifier", "identifier", "=", "identifier", "let", "identifier", "=", "extension", "in", "string",
-            "number", "number", "number", "number", "char", "char"
+            "let", "identifier", "identifier", "=", "identifier", "let", "identifier", "=", "[", "extension_name",
+            "[", "identifier", "]", "]", "in", "string", "number", "number", "number", "number", "char", "char"
         ]
     );
 }

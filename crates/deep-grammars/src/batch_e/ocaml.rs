@@ -1,52 +1,38 @@
-//! OCaml: structure items (modules, types, `let` bindings, `external`,
-//! exceptions, classes), expressions with one precedence table, patterns and
-//! types with a table each, and the lexer for its comments, strings, character
-//! literals, type variables and numeric forms.
+//! OCaml: the items of a structure or a signature, classes, expressions,
+//! patterns and types.
 //!
-//! The shape is Tree-sitter's OCaml where that costs nothing; the tree is not
-//! the same tree.
+//! `ocaml_tokens` decides what each token is. The lexer-side reader cuts with
+//! the same file.
 //!
-//! # What is modelled
+//! Shapes worth knowing:
 //!
-//! - **Structure items.** `open`, `include`, `module`/`module type` with a
-//!   `struct ... end` or `sig ... end`, `type` with records, variants and `and`
-//!   groups, `external`, `exception`, `class ... object ... end`, `let` (with
-//!   or without `rec`), and `val` - an interface is a signature, and its
-//!   specifications sit at the top level of an `.mli` with no `sig` wrapper.
-//! - **Expressions.** One precedence table from `:=` down to application;
-//!   `let ... in`, `if`/`then`/`else`, `match`/`with`, `function`, `fun`,
-//!   `try`/`with`, `while`/`do`/`done`, `for ... to ... do ... done`,
-//!   `begin ... end`, `;` sequences, literals, lists, arrays, records.
-//! - **Juxtaposition.** Application is a row of the precedence table whose
-//!   "operator" is a simple atom. That is what makes `f x.y` parse as
-//!   `f (x.y)` and not `(f x).y`: the right operand of that row is parsed at a
-//!   tighter level, where the projection row still applies.
-//! - **Patterns and types** have their own tables, so `Some x :: rest` and
-//!   `int -> string list` come out as trees rather than flat token runs.
+//! - **An expression is flat**: names, literals, brackets and operators are
+//!   siblings, since a program declares operators of its own. `f x.y` is four
+//!   tokens; which of them hold together is for the reader of the tree.
+//! - **`if`, `match`, `fun` and their like end the run they stand in**, and only
+//!   an operator lets another value follow. That is what tells the `let` of the
+//!   next item from one that goes on with the last.
+//! - **Each `let ... in` is a sibling of what follows it**, so a function with
+//!   hundreds of them is not deep.
+//! - **A pattern is flat** as well, with its brackets as nodes. In `f x (y, z)`
+//!   before a `=` nothing tells the function from its parameters.
+//! - **A type is a run of tokens and brackets.** No fact comes from one.
 //!
 //! # What is missing, named here rather than accepted silently
 //!
-//! - **`let` inside an expression is not a statement prefix.** `let x = 1 in
-//!   ...` is an atom; a bare `let x = 1` after another expression on the same
-//!   line is not, so `e; let x = 1 in ...` is only accepted inside `begin`,
-//!   parentheses or a `let` body. OCaml's own rules are the same.
-//! - **A class body and a class type share one form.** Both are `object ...
-//!   end`; whether a `method` may lack its body is not checked.
-//! - **Labels and optional arguments** (`~f`, `?f`) are `~`/`?` plus a name,
-//!   not one token, so `~f:(fun x -> x)` is an application of three atoms.
-//! - **`match` arms are not or-patterns.** `| A | B -> e` reads as two arms,
-//!   the first of which has an empty body; the `|` separator is the arm
-//!   delimiter.
-//! - **Extension nodes** (`[%expr ...]`) and attributes (`[@warning ...]`) are
-//!   not modelled.
+//! - `[@name ...]`, `[%%name ...]` and the `%name` of `let%lwt` are trivia: the
+//!   code in them is not read.
+//! - Precedence, and what may stand where in a type.
 
-use super::super::batch_d::lex;
+use std::cell::RefCell;
+
+use super::ocaml_tokens::{Bracket, Class, Cutter};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
 rust_graph_deep::grammar! { OCAML {
     name = "ocaml";
-    lex = lex;
+    lex = lex_ocaml;
 
     tokens {
         LPAREN = "(" open parens,
@@ -70,8 +56,8 @@ rust_graph_deep::grammar! { OCAML {
         // `let%lwt`: annotations and item-level extensions no reader here
         // interprets, so the parser never sees them.
         ATTRIBUTE = "attribute" trivia,
-        // `[%name payload]`, which stands where an expression, pattern or type would.
-        EXTENSION = "extension",
+        // The `%name` of `[%name payload]`.
+        EXT_NAME = "extension_name",
 
         KW_AND = "and",
         KW_AS = "as",
@@ -111,7 +97,6 @@ rust_graph_deep::grammar! { OCAML {
         KW_MUTABLE = "mutable",
         KW_NEW = "new",
         KW_NONREC = "nonrec",
-        KW_NOT = "not",
         KW_OBJECT = "object",
         KW_OF = "of",
         KW_OPEN = "open",
@@ -166,7 +151,6 @@ rust_graph_deep::grammar! { OCAML {
         TILDE = "~",
         HASH = "#",
         UNDERSCORE = "_",
-        BACKTICK = "`",
         STARSTAR = "**",
         DOTDOT = "..",
         COLON_GT = ":>",
@@ -186,8 +170,7 @@ rust_graph_deep::grammar! { OCAML {
     program: _structure_item*,
 
     _structure_item:
-        &(_expression) expression_statement
-        | let_definition
+        let_definition
         | open_statement
         | include_statement
         | module_definition
@@ -195,169 +178,204 @@ rust_graph_deep::grammar! { OCAML {
         | type_definition
         | exception_definition
         | external_definition
-        | class_definition
         | val_specification
+        | class_definition
+        | class_type_definition
+        | expression_statement
         | ";;",
 
-    // ---- structure ----
+    /// `let f x = ...`, and at the top of a script `let x = 1 in ...`.
+    let_definition: "let" _bound ["in" sequence],
+    _bound:
+        &("exception") exception_definition
+        | type_definition
+        | external_definition
+        | class_definition
+        | class_type_definition
+        | ["rec"] binding ("and" binding)*
+        | open_statement
+        | module_definition,
+    binding: pattern [":" ["type"] type_expression] [":>" type_expression] ["=" sequence],
+    expression_statement: _chain (";" [_line])*,
 
     open_statement: "open" ["!"] module_expression,
     include_statement: "include" module_expression,
-    module_path: UIDENT ("." UIDENT)*,
+    module_definition: "module" ["rec"] module_binding ("and" module_binding)*,
+    module_type_definition: "module" "type" module_binding,
+    module_binding:
+        (UIDENT | IDENT | "_") module_argument* [":" module_expression] [("=" | ":=") module_expression],
 
-    // `=` is optional so an interface's `module X : S` reads as the same item.
-    module_definition: "module" ["rec"] _module_binding ("and" _module_binding)*,
-    _module_binding: (UIDENT | "_") module_parameter* [":" module_expression] ["=" module_expression],
-    // `(X : S)`, or `()` for a generative functor.
-    module_parameter: "(" [(UIDENT | "_") ":" module_expression] ")",
-    // Module expressions and module types share one form: the reader needs
-    // only the names, and `S with type t = u` and `F (X)` read alike in both.
-    module_expression: _module_atom module_argument* [module_constraints],
+    /// Modules and their types: `M.N`, `F (X)`, `S with type t = int`.
+    module_expression:
+        _module_atom (module_argument | "." (UIDENT | IDENT))* module_constraints* ["->" module_expression],
     _module_atom:
-        structure
+        UIDENT
+        | IDENT
+        | "_"
+        | extension
+        | structure
         | signature
-        | module_path
-        | module_type_of
-        | functor_expression
         | module_argument
-        | EXTENSION,
-    // `F (X)`, `F (struct ... end)`, `(val m : S)`, `(X : S)`, `F ()`.
-    module_argument: "(" [("val" _expression | module_expression) [(":" | ":>") module_expression]] ")",
+        | functor_expression
+        | module_type_of,
+    structure: "struct" _structure_item* "end",
+    signature: "sig" _structure_item* "end",
+    functor_expression: "functor" module_argument+ "->" module_expression,
     module_type_of: "module" "type" "of" module_expression,
-    functor_expression: "functor" module_parameter+ "->" module_expression,
+    module_argument:
+        "(" ["val" sequence | module_expression] ((":" | ":>") module_expression)* ")",
     module_constraints: "with" module_constraint ("and" module_constraint)*,
     module_constraint:
-        "type" [_type_params] (IDENT | type_path) ("=" | ":=") _type_body
-        | "module" module_path ("=" | ":=") module_expression,
-    structure: "struct" _structure_item* "end",
-    module_type_definition: "module" "type" UIDENT ["=" module_expression],
-    signature: "sig" _structure_item* "end",
-    val_specification: "val" _value_name ":" _type,
+        "type" type_expression [("=" | ":=") ["private"] type_expression] constraint_clause*
+        | "module" ["type"] module_path [("=" | ":=") module_expression],
+    module_path: (UIDENT | IDENT) ("." (UIDENT | IDENT))*,
+
+    exception_definition: "exception" UIDENT [("of" | ":") type_expression | "=" module_path],
+    /// `external f : t = "f"`, `external f = M.f`
+    external_definition: "external" _value_name [":" type_expression] ["=" (STRING+ | module_path)],
+    val_specification: "val" _value_name ":" type_expression ["=" STRING+],
     _value_name: IDENT | operator_name,
 
-    type_definition: "type" ["nonrec"] type_declarator ("and" type_declarator)*,
-    // `type t = M.t = A | B`, `type t = ..`, `type M.t += A`, `type t = private int`.
-    type_declarator: [_type_params] (IDENT | type_path) [("=" | "+=") _type_body ["=" _type_body]] type_constraint*,
-    _type_params: type_parameter | type_parameters,
-    type_parameters: "(" type_parameter ("," type_parameter)* ")",
-    // `'a`, `+'a`, `!-'a`, `_`.
-    type_parameter: ["+" | "-" | "!" | PREFIX_OP | ADD_OP] (TYPE_VAR | "_"),
-    _type_body: ["private"] (".." | [BAR] _type),
-    type_constraint: "constraint" _type "=" _type,
-    record_type: "{" [_field_declaration %? ";"] "}",
-    _field_declaration: ["mutable"] IDENT ":" _type,
+    type_definition: "type" _type_part*,
+    _type_part:
+        _type_piece
+        | "and" | "nonrec" | "private" | "constraint"
+        | "=" | ":=" | "+=" | "|" | "+" | "-" | "!" | ";" | PREFIX_OP | ADD_OP,
+    type_expression: _type_piece+,
+    _type_piece: _plain_type | "->",
+    _plain_type:
+        IDENT | UIDENT | TYPE_VAR | POLY_VARIANT | STRING | extension | LABEL | OPTLABEL
+        | "_" | "." | ".." | "*" | "#" | ":" | "?" | "~" | "as" | "of" | "true" | "false"
+        | type_group
+        | type_list
+        | type_record
+        | object_type
+        | class_object,
+    type_group: "(" _type_inner* ")",
+    type_list: "[" _type_inner* "]",
+    type_record: "{" _type_inner* "}",
+    /// `< size : int; .. >`
+    object_type: "<" (_type_piece | ";")* ">",
+    _type_inner:
+        _type_piece
+        | "," | ";" | "|" | "=" | ":=" | "module" | "type" | "with" | "and" | "private" | "mutable"
+        | "+" | "-" | "!" | "&" | ">" | "::" | PREFIX_OP | ADD_OP
+        | signature,
 
-    exception_definition: "exception" UIDENT [("of" | ":") _type | "=" module_path],
-    external_definition: "external" _value_name ":" _type "=" STRING STRING*,
-
-    // `class c x = object ... end`, `class c = d ()`, and in an interface
-    // `class c : t -> object ... end`.
-    class_definition: "class" (class_type_definition | _class_binding ("and" _class_binding)*),
-    class_type_definition: "type" _class_type_binding ("and" _class_type_binding)*,
-    _class_type_binding: ["virtual"] [class_parameters] IDENT "=" _type,
-    _class_binding: ["virtual"] [class_parameters] IDENT [binding] [":" _type] ["=" _expression],
-    class_parameters: "[" type_parameter ("," type_parameter)* "]",
-    // The body of a class and of a class type.
-    class_expression: "object" [self_pattern] _class_member* "end",
-    self_pattern: "(" _pattern [":" _type] ")",
-    _class_member:
+    class_definition: "class" class_binding ("and" class_binding)*,
+    class_binding:
+        ["virtual"] [type_list] IDENT [pattern] [":" type_expression] ["=" _class_value],
+    /// `[int] stack 3`: the types come first.
+    _class_value: &(type_list) type_list expression | expression,
+    class_type_definition: "class" "type" class_type_binding ("and" class_type_binding)*,
+    class_type_binding: ["virtual"] [type_list] IDENT ["=" ("let" open_statement "in")* type_expression],
+    class_object: "object" [pattern_group] _member* "end",
+    _member:
         method_definition
-        | initializer_member
-        | value_member
-        | inherit_member
-        | type_constraint,
-    // A class type and a virtual method state a type and no body.
-    method_definition: "method" ["!"] ("private" | "virtual")* IDENT [binding] [":" _type] ["=" sequence],
-    initializer_member: "initializer" sequence,
-    value_member: "val" ["!"] ("mutable" | "virtual")* IDENT [":" _type] ["=" sequence],
-    inherit_member: "inherit" ["!"] _expression ["as" IDENT],
+        | instance_variable
+        | inherit_clause
+        | initializer_clause
+        | constraint_clause,
+    method_definition: "method" ("!" | "private" | "virtual")* binding,
+    instance_variable: "val" ("!" | "mutable" | "virtual")* binding,
+    inherit_clause: "inherit" ["!"] _class_value ["as" IDENT],
+    initializer_clause: "initializer" sequence,
+    constraint_clause: "constraint" type_expression "=" type_expression,
 
-    let_definition: "let" ["rec"] _let_binding ["=" sequence] ("and" _let_binding "=" sequence)*,
-    // `let f : type a. a t -> a = ...` names its locally abstract types.
-    _let_binding: binding [":" [locally_abstract_types] _type],
-    locally_abstract_types: "type" IDENT+ ".",
-    // `let f x y`, `let a, b`, `let x :: rest`, `let (a, b) as p`.
-    binding: _pattern_atom+ [("," | "::" | "|" | "as") _pattern],
+    /// `a; let x = b in c`
+    sequence: _line (";" [_line])*,
+    _line: local_binding+ [_chain] | _chain,
+    local_binding: "let" _bound "in",
+    /// A value up to a `;`.
+    expression: _chain | let_expression,
+    let_expression: local_binding+ [_chain] (";" [_line])*,
 
-    expression_statement: _expression [";;"],
-
-    // ---- expressions ----
-
-    _expression: precedence _operand {
-        assign: right ":=" | "<-" => assignment_expression,
-        tuple: left "," => tuple_expression,
-        word_or: right "or" | "||" => binary_expression,
-        word_and: right "&" | "&&" => binary_expression,
-        compare: left "=" | "<>" | "<" | ">" | "<=" | ">=" | "==" | "!=" | COMPARE_OP => comparison_expression,
-        concat: right "@" | "^" | CONCAT_OP => binary_expression,
-        cons: right "::" => cons_expression,
-        add: left "+" | "+." | "-" | "-." | "+=" | ADD_OP => binary_expression,
-        mul: left "*" | "/" | "%" | "mod" | "land" | "lor" | "lxor" | MUL_OP => binary_expression,
-        power: right "**" | "lsl" | "lsr" | "asr" | POWER_OP => binary_expression,
-        unary: prefix "not" | "-" | "-." | "+" | "+." => unary_expression,
-        apply: postfix _application_argument => application_expression,
-        index: postfix _dot_index => index_expression,
-        // `r.x`, and `M.N.x` through each module of the path.
-        field: postfix "." (IDENT | UIDENT) => field_expression,
-        method: postfix "#" IDENT => method_call,
-    },
-
-    // `a.(i)`, `s.[i]`, `b.{i}`, and the local opens `M.(e)`, `M.[e]`, `M.{r with ..}`.
-    _dot_index: "." (parenthesized_expression | list_expression | record_expression),
-    _application_argument: _simple_atom _postfix_tail* | labeled_argument,
-    // `~f`, `?f`, `~f:e`, `?f:e`.
-    labeled_argument: ("~" | "?") IDENT | (LABEL | OPTLABEL) _simple_atom _postfix_tail*,
-    _postfix_tail: "." (IDENT | UIDENT) | _dot_index,
-
-    _operand: _let_atom | _simple_atom,
-    _let_atom:
-        &("let" ("open" | "module" | "exception")) _let_local
-        | let_expression
-        | if_expression
+    _chain: _run (_operator (_run | let_expression))*,
+    _run: _sign* (_block | _atom+),
+    _sign: "-" | "-." | "+" | "+." | "lazy" | "assert" | "new",
+    _operator:
+        "," | ":=" | "<-" | "=" | "::" | "||" | "&&" | "&" | "or"
+        | "<>" | "<" | ">" | "<=" | ">=" | "==" | "!="
+        | "@" | "^" | "+" | "+." | "-" | "-." | "*" | "/" | "%" | "**" | "+="
+        | "mod" | "land" | "lor" | "lxor" | "lsl" | "lsr" | "asr"
+        | COMPARE_OP | CONCAT_OP | ADD_OP | MUL_OP | POWER_OP,
+    _atom:
+        &(operator_name) operator_name
+        | IDENT | UIDENT | TYPE_VAR | POLY_VARIANT | NUMBER | STRING | CHAR | BAD_LITERAL | extension
+        | "_" | "true" | "false" | "." | "#" | "~" | "?" | LABEL | OPTLABEL | "!" | PREFIX_OP
+        | parenthesized
+        | list
+        | array
+        | record
+        | begin_block
+        | class_object,
+    _block:
+        if_expression
         | match_expression
         | try_expression
         | function_expression
         | fun_expression
         | while_expression
-        | for_expression
-        | new_expression
-        | lazy_expression
-        | assert_expression,
+        | for_expression,
 
-    _simple_atom:
-        // `( let* )` and `(let* x = e in e)` share three tokens.
+    /// `[%name code]`, `[%name: type]`, `[%name? pattern when test]`
+    extension: "[" EXT_NAME [_payload] "]",
+    _payload:
+        ":" (type_expression | _specification+)
+        | &("?") "?" pattern ["when" sequence]
+        | _structure_item+,
+    _specification:
+        open_statement
+        | include_statement
+        | module_definition
+        | module_type_definition
+        | type_definition
+        | exception_definition
+        | external_definition
+        | val_specification
+        | class_definition
+        | class_type_definition,
+
+    /// `( + )`, `( let* )`, `( .%() )`
+    operator_name: "(" (_operator_token | "." (empty_group | empty_list | empty_record) ["<-"]) ")",
+    empty_group: "(" [";" ".."] ")",
+    empty_list: "[" [";" ".."] "]",
+    empty_record: "{" [";" ".."] "}",
+    _operator_token:
+        ":=" | "<-" | "=" | "::" | "||" | "&&" | "&" | "or"
+        | "<>" | "<" | ">" | "<=" | ">=" | "==" | "!="
+        | "@" | "^" | "+" | "+." | "-" | "-." | "*" | "/" | "%" | "**" | "+="
+        | "mod" | "land" | "lor" | "lxor" | "lsl" | "lsr" | "asr"
+        | "!" | "~" | "?" | "#" | "let" | "and"
+        | COMPARE_OP | CONCAT_OP | ADD_OP | MUL_OP | POWER_OP | PREFIX_OP,
+
+    parenthesized:
+        "(" [first_class_module | sequence [":" type_expression] [":>" type_expression]] ")",
+    first_class_module: "module" module_expression [":" module_expression],
+    list: "[" [sequence] "]",
+    array: "[|" [sequence] "|]",
+    /// `{ x = 1; y }`, `{ r with x }`
+    record: "{" [record_item ["with" [record_item]] (";" [record_item])*] "}",
+    record_item: _chain [":" type_expression] [":>" type_expression] ["=" expression],
+    begin_block: "begin" [sequence] "end",
+
+    if_expression: "if" sequence "then" expression ["else" expression],
+    match_expression: "match" sequence "with" _arms,
+    try_expression: "try" sequence "with" _arms,
+    function_expression: "function" _arms,
+    _arms: ["|"] match_arm ("|" match_arm)*,
+    match_arm: pattern ["when" sequence] "->" sequence,
+    fun_expression: "fun" pattern [":" _plain_type+] "->" sequence,
+    while_expression: "while" sequence "do" [sequence] "done",
+    for_expression: "for" pattern "=" sequence ("to" | "downto") sequence "do" [sequence] "done",
+
+    pattern: _pattern_piece+,
+    _pattern_piece:
         &(operator_name) operator_name
-        | _name
-        | UIDENT
-        | POLY_VARIANT
-        | NUMBER
-        | STRING
-        | CHAR
-        | BAD_LITERAL
-        | EXTENSION
-        | "false"
-        | "true"
-        | prefix_expression
-        | parenthesized_expression
-        // `lazy begin ... end`, `f x begin fun () -> ... end`
-        | begin_expression
-        | list_expression
-        | array_expression
-        | record_expression
-        | class_expression,
-    _name: IDENT | UNDERSCORE,
-    // `!r`, `~-x`: a prefix operator binds tighter than application and `.`.
-    prefix_expression: ("!" | PREFIX_OP) _simple_atom,
-    // `( >>= )`, `( mod )`, `( let* )`: an operator used as a value.
-    operator_name: "(" _operator ")",
-    _operator:
-        "!" | PREFIX_OP | ":=" | "<-" | "or" | "||" | "&" | "&&" | "=" | "<>" | "<" | ">" | "<=" | ">=" | "=="
-        | "!=" | COMPARE_OP | "@" | "^" | CONCAT_OP | "::" | "+" | "+." | "-" | "-." | "+=" | ADD_OP | "*"
-        | "/" | "%" | "mod" | "land" | "lor" | "lxor" | MUL_OP | "**" | "lsl" | "lsr" | "asr" | POWER_OP
-        | ("let" | "and") _binding_operator,
-    // `let*`, `let+`: the operator that makes a `let` a binding operator.
-    _binding_operator: "*" | "+" | MUL_OP | ADD_OP | POWER_OP,
-
+        | IDENT | UIDENT | TYPE_VAR | POLY_VARIANT | NUMBER | STRING | CHAR | BAD_LITERAL | extension
+        | "_" | "true" | "false" | "." | ".." | "#" | "::" | "," | "|" | "-" | "-." | "+" | "+."
+        | "as" | "lazy" | "exception" | "~" | "?" | LABEL | OPTLABEL
+        | pattern_group
     let_expression:
         "let" [_binding_operator] ["rec"] _let_binding "=" sequence
         ("and" [_binding_operator] _let_binding "=" sequence)* "in" sequence,
