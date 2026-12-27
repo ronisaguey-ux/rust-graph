@@ -35,7 +35,7 @@ separately.
 | MATLAB | `.m` (by content) | 1,641 | 2 | 2 |
 | Nim | `.nim` | 379 | 0 | 0 |
 | Objective-C | `.mm` `.m` (by content) | 2,445 | 768 | 762 |
-| OCaml | `.ml` `.mli` | 355 | 6 | 6 |
+| OCaml | `.ml` `.mli` | 355 | 0 | 0 |
 | Pascal | `.dpr` `.pas` `.pp` | 3,670 | 31 | 12 |
 | Perl | `.pl` `.pm` | 345 | 63 | 6 |
 | PHP | `.php` `.phtml` | 2,925 | 142 | 54 |
