@@ -10,6 +10,10 @@ impl<'a> Shaper<'a> {
     pub fn name(&mut self, from: usize, to: usize) {
         let mut at = from;
         while at < to {
+            if self.kind(at) == KW_OPERATOR {
+                at = self.operator(at).max(at + 1);
+                continue;
+            }
             if self.kind(at) == ANGLE {
                 self.template_arguments(at);
             }
@@ -30,6 +34,13 @@ impl<'a> Shaper<'a> {
             }
             at = match self.kind(at) {
                 KW_CLASS | KW_STRUCT | KW_UNION | KW_ENUM => self.class(at),
+                IDENT if types.built_in && self.code.is_interface(at) => {
+                    self.mark(at, INTERFACE);
+                    if self.kind(at + 1) == LPAREN {
+                        self.arguments(at + 1);
+                    }
+                    self.class(at)
+                }
                 KW_ALIGNAS => {
                     self.arguments(at + 1);
                     self.code.past(at + 1)
@@ -52,7 +63,7 @@ impl<'a> Shaper<'a> {
     }
 
     /// Marks a macro inside a declaration and returns its end.
-    fn macro_use(&mut self, index: usize) -> usize {
+    pub fn macro_use(&mut self, index: usize) -> usize {
         self.mark(index, SPECIFIER);
         if self.kind(index + 1) == LPAREN {
             self.arguments(index + 1);
@@ -67,7 +78,7 @@ impl<'a> Shaper<'a> {
             return open;
         }
         let close = self.code.mate(open);
-        if self.is_type(open + 1, close, true) {
+        if self.is_type(open + 1, close, self.kind(index) != KW_DECLTYPE) {
             self.mark(open + 1, TYPE);
             self.type_id(open + 1, close);
         } else {
@@ -79,7 +90,7 @@ impl<'a> Shaper<'a> {
     fn class(&mut self, index: usize) -> usize {
         let class = self.code.class(index);
         let (start, end) = class.name;
-        let mut at = index + 1;
+        let mut at = if self.kind(index) == IDENT { self.code.macro_end(index) } else { index + 1 };
         while at < start {
             at = match self.kind(at) {
                 IDENT => self.macro_use(at),
@@ -117,6 +128,11 @@ impl<'a> Shaper<'a> {
                     self.arguments(at + 1);
                 }
                 let equals = self.code.find(at, next, |kind| kind == ASSIGN);
+                // `OLD DEPRECATED = 3,`
+                let mut word = self.code.macro_end(at);
+                while word < equals {
+                    word = if self.kind(word) == IDENT { self.macro_use(word) } else { self.code.past(word) };
+                }
                 self.expression((equals + 1).min(next), next);
                 at = next + 1;
             }
@@ -139,6 +155,8 @@ impl<'a> Shaper<'a> {
     /// can stand.
     pub fn declarator(&mut self, from: usize, to: usize, named: bool) -> usize {
         let (mut at, mut placed) = (from, !named);
+        // Nothing but pointers and macros has been read.
+        let mut fresh = true;
         while at < to {
             let start = at;
             at = match self.kind(at) {
@@ -156,7 +174,8 @@ impl<'a> Shaper<'a> {
                     }
                     let end = self.code.declared(at);
                     if self.kind(at) == IDENT && (placed || end == at + 1 && matches!(self.kind(end), IDENT | STAR | GLOBAL)) {
-                        self.macro_use(at)
+                        at = self.macro_use(at);
+                        continue;
                     } else {
                         if self.is_scoped(at, end) {
                             self.mark(at, SCOPED);
@@ -165,7 +184,8 @@ impl<'a> Shaper<'a> {
                         end
                     }
                 }
-                LPAREN if self.code.parameters(at, true) => {
+                // `(WINAPI *callback)(int)`: brackets before parameters hold a name.
+                LPAREN if !(fresh && self.code.wraps(at)) && self.code.parameters(at, true) => {
                     self.parameters(at);
                     self.code.past(at)
                 }
@@ -184,6 +204,7 @@ impl<'a> Shaper<'a> {
                 ATTRIBUTE_OPEN => self.code.past(at),
                 _ => return at,
             };
+            fresh &= !matches!(self.kind(start), IDENT | GLOBAL | LPAREN | LBRACKET | TILDE | KW_OPERATOR);
             placed |= matches!(self.kind(at - 1), RPAREN | RBRACKET) || matches!(self.kind(start), IDENT | GLOBAL | TILDE | KW_OPERATOR) && self.kind(at - 1) != STAR;
         }
         at
@@ -248,6 +269,9 @@ impl<'a> Shaper<'a> {
         self.specifiers(from, types);
         let end = self.declarator(types.end, to, true);
         if self.kind(end) == ASSIGN && end < to {
+            if self.is_type(end + 1, to, false) {
+                return self.type_id(end + 1, to);
+            }
             self.expression(end + 1, to);
         }
     }
@@ -268,6 +292,11 @@ impl<'a> Shaper<'a> {
             if !matches!(self.kind(key), KW_TYPENAME | KW_CLASS) || (after < end && self.kind(after) != ASSIGN) {
                 self.mark(at, VALUE);
                 self.parameter(at, end);
+                // `template <Range R = const Base>`
+                let equals = self.code.find(at, end, |kind| kind == ASSIGN);
+                if equals < end && self.is_type(equals + 1, end, false) {
+                    self.mark(equals + 1, TYPE);
+                }
             } else if after < end {
                 self.type_id(after + 1, end);
             }
@@ -280,8 +309,13 @@ impl<'a> Shaper<'a> {
             let (mut at, close) = (open + 1, shaper.code.mate(open));
             while at < close {
                 let end = shaper.code.comma(at, close);
-                let types = shaper.code.types(at);
-                if types.typed() && types.end <= end && shaper.code.abstract_end(types.end, true) == end {
+                let mut types = shaper.code.types(at);
+                // `long accum`: a type that only some compilers know.
+                if types.built_in && types.end + 1 == end && shaper.kind(types.end) == IDENT {
+                    types.end = end;
+                    shaper.mark(at, TYPE);
+                    shaper.specifiers(at, types);
+                } else if types.typed() && types.end <= end && shaper.code.abstract_end(types.end, true) == end {
                     shaper.mark(at, TYPE);
                     shaper.type_id(at, end);
                 } else {

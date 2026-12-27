@@ -41,7 +41,7 @@ struct Branch {
 /// if each holds whole statements. If they are pieces of one statement, such as
 /// two headers of the same function, only the first is read. A branch that
 /// takes a function away (`= delete;`) gives way to the one that defines it.
-fn branch(directive: &[u8], code: &mut Vec<Code>, gaps: &mut Vec<Code>, branches: &mut Vec<Branch>) {
+fn branch(src: &[u8], directive: &[u8], code: &mut Vec<Code>, gaps: &mut Vec<Code>, branches: &mut Vec<Branch>) {
     let word = directive[1..].trim_ascii_start();
     if word.starts_with(b"if") {
         branches.push(Branch { start: code.len(), skips: false });
@@ -60,9 +60,37 @@ fn branch(directive: &[u8], code: &mut Vec<Code>, gaps: &mut Vec<Code>, branches
             };
             let count = |kind: Kind| first.iter().filter(|token| token.kind == kind).count();
             let balanced = count(LBRACE) == count(RBRACE) && count(LPAREN) == count(RPAREN);
-            branch.skips |= !first.is_empty() && !(whole(before) && whole(first) && balanced);
+            let before = whole(before) || is_macro_line(src, before, false);
+            let first_whole = whole(first) || is_macro_line(src, first, true);
+            branch.skips |= !first.is_empty() && !(before && first_whole && balanced);
         }
     }
+}
+
+/// `BEGIN_NAMESPACE` or `DECLARE(node, 1)` on a line of its own, which are
+/// whole without a `;`.
+fn is_macro_line(src: &[u8], tokens: &[Code], called: bool) -> bool {
+    let mut at = tokens.len();
+    if tokens.last().is_some_and(|token| token.kind == RPAREN) {
+        let mut depth = 0;
+        while at > 0 {
+            at -= 1;
+            match tokens[at].kind {
+                RPAREN => depth += 1,
+                LPAREN => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+    } else if called {
+        return false;
+    }
+    let Some(name) = at.checked_sub(1).map(|name| tokens[name]) else { return false };
+    let opens = at < 2 || src[tokens[at - 2].end..name.start].contains(&b'\n');
+    let word = &src[name.start..name.end];
+    name.kind == IDENT && opens && word.len() > 2 && !word.iter().any(u8::is_ascii_lowercase)
 }
 
 impl<'a> Brackets<'a> {
@@ -74,7 +102,7 @@ impl<'a> Brackets<'a> {
             let kind = spell(&mut cursor);
             let token = Code { kind, start, end: cursor.pos() };
             if kind == DIRECTIVE {
-                branch(&src[start..token.end], &mut code, &mut gaps, &mut branches);
+                branch(src, &src[start..token.end], &mut code, &mut gaps, &mut branches);
             }
             let skipped = branches.iter().any(|branch| branch.skips);
             match kind {
@@ -162,7 +190,9 @@ impl<'a> Brackets<'a> {
     /// Every later `<` has been judged.
     fn angle(&self, open: usize, around: &[Kind]) -> Option<usize> {
         let before = self.before(open);
-        let named = before == IDENT;
+        // `value.template operator()<T>()`
+        let called = before == RPAREN && open >= 3 && self.kind(open - 2) == LPAREN && self.kind(open - 3) == KW_OPERATOR;
+        let named = before == IDENT || called && matches!(self.before(open - 3), KW_TEMPLATE | DOT | ARROW);
         if !named && !matches!(before, KW_TEMPLATE | KW_STATIC_CAST | KW_DYNAMIC_CAST | KW_REINTERPRET_CAST | KW_CONST_CAST | RBRACKET) {
             return None;
         }
