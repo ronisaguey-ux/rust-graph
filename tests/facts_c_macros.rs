@@ -1,0 +1,138 @@
+//! C and C++ sources whose macros stand where the grammar has no rule for a
+//! name: what both readers write, and that the audit finds nothing lost.
+//!
+//! Run with `cargo test --features "deep parser" --test facts_c_macros`.
+#![cfg(all(feature = "deep", feature = "parser"))]
+
+use std::process::Command;
+
+fn build(file: &str, body: &str, reader: Option<&str>) -> String {
+    let name = format!("rg-macros-{}-{file}{}", std::process::id(), reader.unwrap_or("--both"));
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join(file), body).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .args(reader)
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+/// The CST reader is chosen for `body`, and both readers write `facts`.
+#[track_caller]
+fn both(file: &str, body: &str, facts: &[&str]) {
+    let audited = build(file, body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "{file} falls back:\n{audited}");
+    for reader in ["--lexer", "--deep"] {
+        let graph = build(file, body, Some(reader));
+        for fact in facts {
+            assert!(graph.contains(fact), "{reader} writes no {fact} in:\n{graph}");
+        }
+    }
+}
+
+#[test]
+fn a_macro_beside_a_declarator_hides_no_name() {
+    let body = r##"static const char name[] SECTION() USED = "node";
+struct EXPORTED node { int id; char *text ALIGN(8); unsigned : 4; };
+int count(UNUSED struct node *item, OUT int **sizes) { return total(item); }
+void (CALL *hook)(int code) = NULL;
+"##;
+    both("beside.c", body, &[r#""name":"count""#, r#"["total",3"#]);
+}
+
+#[test]
+fn lines_of_macros_stand_before_a_declaration() {
+    let body = r##"BEGIN_DECLS(draw)
+MACHINE(any)
+RESULT(int) draw(struct font *f);
+int run(void) { return start(1); }
+"##;
+    both("lines.c", body, &[r#""name":"run""#, r#"["start",4"#]);
+}
+
+#[test]
+fn a_string_may_be_made_of_macros() {
+    let body = r##"const char *format = PREFIX "u";
+const char PRIVATE(names)[] =
+  NAME_A
+  NAME_B;
+void show(int n) { print(PREFIX "u", n); }
+"##;
+    both("string.c", body, &[r#"["n","PREFIX"]"#, r#"["n","NAME_B"]"#, r#"["print",5"#]);
+}
+
+#[test]
+fn a_body_with_a_statement_holds_no_members() {
+    let body = r##"MODULE_START(engine)
+{
+	entry *made;
+
+	persist(ARGUMENTS);
+	made = enter(kind);
+	made->create = object_new;
+	MODULE(types)(ARGUMENTS);
+	return SUCCESS;
+}
+"##;
+    both("body.c", body, &[r#"["persist",5"#, r#"["enter",6"#, r#"["n","object_new"]"#]);
+}
+
+#[test]
+fn elements_of_a_list_may_carry_their_own_comma() {
+    let body = r##"static const entry class_methods[] = {
+	METHOD(zone, make, info_make, IS_PUBLIC|IS_STATIC)
+	RAW("count", zone_count, info_count)
+	END
+};
+void fill(void) { set(&value, zone::SHORT); }
+"##;
+    both("list.h", body, &[r#"["METHOD",2"#, r#"["RAW",3"#, r#"["set",6"#, r#""lang":"CPP""#]);
+}
+
+#[test]
+fn an_old_function_is_told_from_a_product() {
+    let body = r##"int
+add(a, b)
+	int a;
+	char *b;
+{
+	return size(b) + a;
+}
+int mask(int x, int y) { return keep(x & y) + scale(x * y) + (WIDE long *)(x)[0]; }
+"##;
+    both("old.c", body, &[r#"["size",6"#, r#"["keep",8"#, r#"["scale",8"#]);
+}
+
+#[test]
+fn an_assembly_template_reads_its_names_and_calls() {
+    let body = r##"int halt(int code) {
+	asm (LOCK "xchg " WIDTH(4) "\n" : "=r" (code) : "0" (next(code)));
+	return code;
+}
+"##;
+    both("asm.c", body, &[r#"["next",2"#, r#"["WIDTH",2"#, r#"["n","LOCK"]"#]);
+}
+
+#[test]
+fn includes_name_their_file_and_not_their_comment() {
+    let body = "#include_next <stdio.h>\n#include \"node.h\" /* not \"other.h\" */\nint run(void) { return 0; }\n";
+    let graph = build("includes.c", body, None);
+    assert!(graph.contains(r#""fallbacks":0"#), "{graph}");
+    assert!(graph.contains(r#""module":"node.h""#) && !graph.contains("other.h"), "{graph}");
+}
+
+#[test]
+fn attributes_of_an_interface_are_no_members() {
+    let body = r##"typedef struct _NODE {
+    unsigned long count;
+    [size_is(count)] unsigned char *bytes;
+} NODE;
+int run(void) { return start(1); }
+"##;
+    both("interface.c", body, &[r#""name":"run""#, r#"["start",5"#]);
+}
