@@ -488,6 +488,11 @@ path = "tests/facts_macro_shapes.rs"
 required-features = ["deep", "parser"]
 
 [[test]]
+name = "facts_matlab"
+path = "tests/facts_matlab.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
 name = "facts_matlab_call_args"
 path = "tests/facts_matlab_call_args.rs"
 required-features = ["deep", "parser"]
