@@ -136,6 +136,9 @@ const KT_CONTROL: [&str; 9] = ["if", "else", "for", "while", "do", "when", "try"
 const JAVA_CONTROL: [&str; 9] = ["if", "else", "for", "while", "do", "switch", "try", "catch", "finally"];
 /// Python's own control words: `when`, `select` and `do` are names there.
 const PY_CONTROL: [&str; 10] = ["if", "elif", "else", "for", "while", "try", "except", "finally", "with", "match"];
+/// The control words of the C family. `match`, `with`, `select` and `loop` are
+/// names there: read as a header, `match(...)` lost its symbol and its body.
+const C_CONTROL: [&str; 10] = ["if", "else", "for", "foreach", "while", "do", "switch", "try", "catch", "finally"];
 /// A word that continues the branch just closed instead of following it.
 const ARMS: [&str; 11] =
     ["else", "elif", "elsif", "elseif", "catch", "except", "finally", "rescue", "ensure", "when", "case"];
@@ -4050,6 +4053,9 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "PY" {
             return PY_CONTROL.contains(&word);
+        }
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC") {
+            return C_CONTROL.contains(&word);
         }
         CONTROL.contains(&word) || (self.lang.tag == "CS" && word == "lock")
     }
