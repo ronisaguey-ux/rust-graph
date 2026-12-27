@@ -1637,7 +1637,12 @@ fn shell_heredoc_open(line: &str) -> Option<(String, bool)> {
     let code = shell_code_mask(line);
     let mut i = 0usize;
     while i + 1 < bytes.len() {
-        if code[i] && bytes[i] == b'<' && bytes[i + 1] == b'<' && bytes.get(i + 2) != Some(&b'<') {
+        // `done <<<"$list"`: past all three signs, or the last two open a body.
+        if code[i] && bytes[i..].starts_with(b"<<<") {
+            i += 3;
+            continue;
+        }
+        if code[i] && bytes[i] == b'<' && bytes[i + 1] == b'<' {
             let mut j = i + 2;
             if bytes.get(j) == Some(&b'-') {
                 j += 1;
