@@ -252,3 +252,220 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.value(expr, &mut atoms);
         merged(atoms)
     }
+
+    /// Reads an expression for its value: what it names, in order. What it does
+    /// on the way there is written first.
+    fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        match &expr.node {
+            Node::Constant | Node::Unit => {}
+            Node::Name(name) => atoms.push(atom(name)),
+            Node::Field(base, _) => self.value(base, atoms),
+            Node::Index(base, index) => {
+                self.value(base, atoms);
+                self.value(index, atoms);
+            }
+            Node::Method(..) | Node::New(_) => self.call(expr, &[], atoms),
+            Node::Apply(head, args) => self.call(head, args, atoms),
+            Node::Group(items) => items.iter().for_each(|item| self.value(item, atoms)),
+            Node::Assign(target, value) => self.changed(target, value, expr.line),
+            Node::Block(items) => {
+                let Some((last, before)) = items.split_last() else { return };
+                self.lines(before, Place::Local);
+                match last.node {
+                    Node::Let(_) | Node::Module(_) | Node::Open(..) => self.line(last, Place::Local),
+                    _ => self.value(last, atoms),
+                }
+            }
+            Node::Fun(..) | Node::Function(_) => self.applied(expr, Vec::new(), atoms),
+            Node::If(test, then, other) => {
+                let value = self.merge(test);
+                self.effect(&value, test.line);
+                self.sink.event("[\"b\"]");
+                self.value(then, atoms);
+                if let Some(other) = other {
+                    self.sink.event("[\"e\"]");
+                    self.sink.event("[\"f\"]");
+                    self.value(other, atoms);
+                }
+                self.sink.event("[\"j\"]");
+            }
+            Node::Match(value, arms) => {
+                let line = value.line;
+                let value = self.merge(value);
+                self.choose(&value, arms, line, atoms);
+            }
+            Node::Try(body, arms) => {
+                self.sink.event("[\"b\"]");
+                self.value(body, atoms);
+                for arm in arms {
+                    self.sink.event("[\"e\"]");
+                    self.arm(arm, "0", atoms);
+                }
+                self.sink.event("[\"j\"]");
+            }
+            Node::While(test, body) => {
+                let value = self.merge(test);
+                self.effect(&value, test.line);
+                self.sink.event("[\"b\"]");
+                self.line(body, Place::Local);
+                self.sink.event("[\"j\"]");
+            }
+            Node::For(name, over, body) => {
+                self.sink.event("[\"b\"]");
+                let value = self.merge(over);
+                self.bind(&name.names, &value, expr.line);
+                self.line(body, Place::Local);
+                self.sink.event("[\"j\"]");
+            }
+            Node::Object(..) => {
+                self.sink.contain_in(format!("<anonymous>@{}", expr.line), String::new(), Vec::new(), expr.line);
+                self.made(expr);
+                self.sink.close(expr.end);
+            }
+            _ => self.line(expr, Place::Local),
+        }
+    }
+
+    /// `a.x <- value`
+    fn changed(&mut self, target: &Expr, value: &Expr, line: u32) {
+        if !matches!(target.node, Node::Name(_)) {
+            // `(f x).size <- 1`, `a.(f x) <- 1`
+            let mut atoms = Vec::new();
+            match &target.node {
+                Node::Index(_, index) => self.value(index, &mut atoms),
+                _ => self.value(target, &mut atoms),
+            }
+            self.effect(&merged(atoms), line);
+        }
+        let value = self.merge(value);
+        match target.path() {
+            Some(path) => self.assign(&[path.to_string()], &value, line, u8::from(!matches!(target.node, Node::Name(_)))),
+            None => self.effect(&value, line),
+        }
+    }
+
+    fn choose(&mut self, value: &str, arms: &[Arm], line: u32, atoms: &mut Vec<String>) {
+        if !arms.iter().any(|arm| !arm.pattern.names.is_empty()) {
+            self.effect(value, line);
+        }
+        for (at, arm) in arms.iter().enumerate() {
+            self.sink.event(if at == 0 { "[\"b\"]" } else { "[\"e\"]" });
+            self.arm(arm, value, atoms);
+        }
+        if !arms.is_empty() {
+            self.sink.event("[\"j\"]");
+        }
+    }
+
+    fn arm(&mut self, arm: &Arm, value: &str, atoms: &mut Vec<String>) {
+        self.bind(&arm.pattern.names, value, arm.pattern.line);
+        if let Some(test) = &arm.test {
+            let value = self.merge(test);
+            self.effect(&value, test.line);
+        }
+        self.value(&arm.value, atoms);
+    }
+
+    /// `f x y`
+    fn call(&mut self, head: &Expr, args: &[Arg], atoms: &mut Vec<String>) {
+        let (path, receiver) = match &head.node {
+            Node::Name(name) | Node::New(name) => match name.rsplit_once('.') {
+                Some((before, _)) => (name.clone(), atom(before)),
+                None => (name.clone(), "0".to_string()),
+            },
+            Node::Method(base, method) => match base.path() {
+                Some(of) if self.own.iter().any(|own| own.as_deref() == Some(of)) => (format!("self.{method}"), atom("self")),
+                Some(of) => (format!("{of}.{method}"), atom(of)),
+                None => (format!(".{method}"), self.merge(base)),
+            },
+            Node::Field(base, field) => (format!(".{field}"), self.merge(base)),
+            Node::Fun(..) | Node::Function(_) => {
+                let values = args.iter().filter(|arg| !matches!(arg.value.node, Node::Unit)).map(|arg| self.merge(&arg.value)).collect();
+                return self.applied(head, values, atoms);
+            }
+            _ => {
+                self.value(head, atoms);
+                return args.iter().for_each(|arg| self.value(&arg.value, atoms));
+            }
+        };
+        // A call comes before those in what it is given.
+        let index = self.sink.call(path, head.line);
+        let mut given = Vec::new();
+        for arg in args.iter().filter(|arg| !matches!(arg.value.node, Node::Unit)) {
+            let value = self.merge(&arg.value);
+            given.push(match &arg.name {
+                Some(name) => format!("[\"k\",{},{value}]", quoted(name)),
+                None => value,
+            });
+        }
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", given.join(",")));
+    }
+
+    /// A function without a name that is given `values`: its body stands here.
+    fn applied(&mut self, function: &Expr, values: Vec<String>, atoms: &mut Vec<String>) {
+        let mut values = values.into_iter();
+        match &function.node {
+            Node::Fun(params, body) => {
+                for param in params.iter().filter(|param| !param.unit) {
+                    let value = values.next().unwrap_or_else(|| "0".to_string());
+                    if let Some(default) = &param.default {
+                        let value = self.merge(default);
+                        self.effect(&value, param.line);
+                    }
+                    self.bind(&param.names, &value, param.line);
+                }
+                self.value(body, atoms);
+            }
+            Node::Function(arms) => {
+                let value = values.next().unwrap_or_else(|| "0".to_string());
+                self.choose(&value, arms, function.line, atoms);
+            }
+            _ => {}
+        }
+        atoms.extend(values.filter(|value| value != "0"));
+    }
+}
+
+impl Binding {
+    /// `f x = ...`, `f = fun x -> ...`
+    fn takes(&self) -> bool {
+        let function = self.value.as_ref().is_some_and(|value| matches!(value.node, Node::Fun(..) | Node::Function(_)));
+        self.name.is_some() && (!self.params.is_empty() || function)
+    }
+}
+
+impl Pattern {
+    /// The name that a parameter goes by: its label, or the variable it is.
+    fn named(&self) -> String {
+        let own = self.names.first().filter(|_| self.whole);
+        self.label.as_ref().or(own).cloned().unwrap_or_else(|| "_".to_string())
+    }
+}
+
+/// What a line of a module or a class type adds to it from elsewhere.
+fn included(item: &Expr, out: &mut Vec<String>) {
+    match &item.node {
+        Node::Open(path, true) => out.push(path.clone()),
+        Node::Structure(items) => items.iter().for_each(|item| included(item, out)),
+        Node::Inherit(base) => ancestors(base, out),
+        _ => {}
+    }
+}
+
+/// The classes that a class builds on.
+fn ancestors(body: &Expr, out: &mut Vec<String>) {
+    match &body.node {
+        Node::Name(name) => out.push(name.clone()),
+        Node::Apply(head, _) => ancestors(head, out),
+        Node::Fun(_, body) => ancestors(body, out),
+        Node::Block(items) => items.last().into_iter().for_each(|item| ancestors(item, out)),
+        Node::Object(_, items) => {
+            for item in items {
+                if let Node::Inherit(base) = &item.node {
+                    ancestors(base, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
