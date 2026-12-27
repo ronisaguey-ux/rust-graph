@@ -117,7 +117,8 @@ impl<'a> Walker<'a> {
             let lno = (idx + 1) as u32;
             let tr = raw_line.trim();
             if let Some(rest) = tr.strip_prefix("#include ") {
-                let h = rest.trim().trim_matches(|c| c == '<' || c == '>' || c == '"');
+                // What follows the closing mark is a comment, not the path.
+                let h = rest.trim().trim_start_matches(['<', '"']).split(['>', '"']).next().unwrap_or_default();
                 if !h.is_empty() {
                     let alias = h.rsplit('/').next().unwrap_or(h).to_string();
                     let exists = self.facts.imports.iter().any(|im| im.module == h);
