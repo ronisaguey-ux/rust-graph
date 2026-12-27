@@ -20,6 +20,7 @@ pub mod nim;
 pub mod nim_scan;
 pub mod nim_tokens;
 pub mod ocaml;
+pub mod ocaml_tokens;
 
 #[cfg(test)]
 mod tests;

@@ -271,3 +271,162 @@ fn comment_end(src: &[u8], start: usize) -> usize {
     }
     src.len()
 }
+
+/// Past the `]` that closes the `[` at `start`, or the end of the file.
+fn payload_end(src: &[u8], start: usize) -> usize {
+    let (mut end, mut depth) = (start, 0usize);
+    while end < src.len() {
+        match src[end] {
+            b'[' => {
+                depth += 1;
+                end += 1;
+            }
+            b']' => {
+                depth -= 1;
+                end += 1;
+                if depth == 0 {
+                    return end;
+                }
+            }
+            b'(' if at(src, end + 1) == b'*' => end = comment_end(src, end),
+            _ => end = inner_end(src, end),
+        }
+    }
+    src.len()
+}
+
+/// Past the text, the character or the one byte at `start`.
+fn inner_end(src: &[u8], start: usize) -> usize {
+    match src[start] {
+        b'"' => text_end(src, start).unwrap_or(src.len()),
+        b'\'' => match character(src, start) {
+            (Class::Char, end) => end,
+            _ => start + 1,
+        },
+        b'{' => quoted_end(src, start).unwrap_or(start + 1),
+        _ => start + 1,
+    }
+}
+
+/// `'x'`, `'\n'`, `'\''`, or `'a`.
+fn character(src: &[u8], start: usize) -> (Class, usize) {
+    let next = at(src, start + 1);
+    if next == b'\\' && raw(src, start + 1) == start + 1 {
+        // The character after the backslash may be the quote itself.
+        let end = run(src, (start + 3).min(src.len()), |byte| !matches!(byte, b'\'' | b'\n' | b'\r'));
+        return if at(src, end) == b'\'' { (Class::Char, end + 1) } else { (Class::Broken, end) };
+    }
+    let width = match next {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    };
+    if next != b'\'' && at(src, start + 1 + width) == b'\'' {
+        return (Class::Char, start + 2 + width);
+    }
+    (Class::TypeVar, run(src, raw(src, start + 1), is_word))
+}
+
+/// Decimal, `0x`, `0o` or `0b`, `_` between the digits, a fraction that may be
+/// empty (`1.`), an exponent, and one letter after it (`3L`).
+fn number_end(src: &[u8], start: usize) -> usize {
+    let radix = src[start] == b'0' && matches!(at(src, start + 1), b'x' | b'X' | b'o' | b'O' | b'b' | b'B');
+    let hex = radix && matches!(src[start + 1], b'x' | b'X');
+    let digit = move |byte: u8| byte == b'_' || if hex { byte.is_ascii_hexdigit() } else { byte.is_ascii_digit() };
+    let mut end = run(src, if radix { start + 2 } else { start }, digit);
+    if at(src, end) == b'.' && at(src, end + 1) != b'.' && (!radix || hex) {
+        end = run(src, end + 1, digit);
+    }
+    if if hex { matches!(at(src, end), b'p' | b'P') } else { !radix && matches!(at(src, end), b'e' | b'E') } {
+        let sign = usize::from(matches!(at(src, end + 1), b'+' | b'-'));
+        if at(src, end + 1 + sign).is_ascii_digit() {
+            end = run(src, end + 1 + sign, |byte| byte.is_ascii_digit() || byte == b'_');
+        }
+    }
+    if at(src, end).is_ascii_alphabetic() && !is_word(at(src, end + 1)) {
+        end += 1;
+    }
+    end
+}
+
+/// Where the word starts that `\#` at `start` makes a name: `\#let`.
+fn raw(src: &[u8], start: usize) -> usize {
+    let named = at(src, start) == b'\\' && at(src, start + 1) == b'#' && starts_word(at(src, start + 2));
+    start + if named { 2 } else { 0 }
+}
+
+/// A name takes every `'` after its first byte.
+fn name_end(src: &[u8], start: usize) -> usize {
+    run(src, start, |byte| is_word(byte) || byte == b'\'')
+}
+
+/// A name or a keyword, which `let` and `and` may go on with an operator.
+fn word(src: &[u8], start: usize) -> (Class, usize) {
+    let end = name_end(src, start);
+    let text = &src[start..end];
+    if !is_keyword(text) {
+        return (Class::Name, end);
+    }
+    if matches!(text, b"let" | b"and") && matches!(at(src, end), b'$' | b'&' | b'*' | b'+' | b'-' | b'/' | b'<' | b'=' | b'>' | b'@' | b'^' | b'|') {
+        return (Class::Keyword, run(src, end, is_operator));
+    }
+    (Class::Keyword, end)
+}
+
+/// `~name:`, `?name:`, the sign alone before a name or a bracket, or an operator.
+fn mark(src: &[u8], start: usize) -> (Class, usize) {
+    let name = raw(src, start + 1);
+    let next = at(src, name);
+    if (starts_word(next) && !is_capital(next, at(src, name + 1))) || name != start + 1 {
+        let end = name_end(src, name);
+        if at(src, end) == b':' {
+            return (if src[start] == b'~' { Class::Label } else { Class::OptLabel }, end + 1);
+        }
+        return (Class::Mark, start + 1);
+    }
+    let end = run(src, start, is_operator);
+    (if end == start + 1 { Class::Mark } else { Class::Prefix }, end)
+}
+
+/// `#`, the operators that start with it, or a line that only tools read:
+/// `#!/usr/bin/env ocaml`, `# 12 "file.ml"`.
+fn hash(src: &[u8], start: usize) -> (Class, usize) {
+    let first = start == 0 || src[start - 1] == b'\n';
+    let next = at(src, run(src, start + 1, |byte| matches!(byte, b' ' | b'\t')));
+    if first && (next.is_ascii_digit() || (start == 0 && next == b'!')) {
+        return (Class::Comment, run(src, start, |byte| byte != b'\n'));
+    }
+    let end = run(src, start + 1, |byte| byte == b'#' || is_operator(byte));
+    (if end == start + 1 { Class::Hash } else { Class::Operator }, end)
+}
+
+/// A word that no name can be.
+pub fn is_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"and" | b"as" | b"assert" | b"asr" | b"begin" | b"class" | b"constraint" | b"do" | b"done" | b"downto" | b"else"
+            | b"end" | b"exception" | b"external" | b"false" | b"for" | b"fun" | b"function" | b"functor" | b"if" | b"in"
+            | b"include" | b"inherit" | b"initializer" | b"land" | b"lazy" | b"let" | b"lor" | b"lsl" | b"lsr" | b"lxor"
+            | b"match" | b"method" | b"mod" | b"module" | b"mutable" | b"new" | b"nonrec" | b"object" | b"of" | b"open"
+            | b"or" | b"private" | b"rec" | b"sig" | b"struct" | b"then" | b"to" | b"true" | b"try" | b"type" | b"val"
+            | b"virtual" | b"when" | b"while" | b"with"
+    )
+}
+
+/// The keywords that stand between two values.
+pub fn is_word_operator(word: &[u8]) -> bool {
+    matches!(word, b"asr" | b"land" | b"lor" | b"lsl" | b"lsr" | b"lxor" | b"mod" | b"or")
+}
+
+/// The keywords that take an extension name with no blank between: `let%lwt`.
+fn extends(word: &[u8]) -> bool {
+    word.starts_with(b"let")
+        || word.starts_with(b"and")
+        || matches!(
+            word,
+            b"assert" | b"begin" | b"class" | b"exception" | b"external" | b"for" | b"fun" | b"function" | b"if" | b"include"
+                | b"lazy" | b"match" | b"method" | b"module" | b"new" | b"object" | b"open" | b"sig" | b"struct" | b"try"
+                | b"type" | b"val" | b"while"
+        )
+}
