@@ -54,6 +54,8 @@ pub(crate) mod groovy_tokens;
 pub(crate) mod lua_scan;
 #[path = "../crates/deep-grammars/src/batch_d/lua_tokens.rs"]
 pub(crate) mod lua_tokens;
+#[path = "../crates/deep-grammars/src/batch_d/zig_scan.rs"]
+pub(crate) mod zig_scan;
 #[path = "../crates/deep-grammars/src/batch_d/solidity_scan.rs"]
 pub(crate) mod solidity_scan;
 #[path = "../crates/deep-grammars/src/batch_d/solidity_tokens.rs"]
