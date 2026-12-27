@@ -141,11 +141,18 @@ NS_ASSUME_NONNULL_END
     let cst = deep_integration::parse_file(source.as_bytes(), Lang::ObjC).expect("a deep parse");
     assert_eq!(cst.errors, 0, "expected 0 parse errors on modern ObjC constructs");
     let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::ObjC);
-    assert!(deep.symbols.iter().any(|s| s.name == "NS_ERROR_ENUM"), "missing NS_ERROR_ENUM symbol");
+    let named: Vec<&str> = deep.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+    // The macro declares `MyError`. It is no function of its own.
+    assert!(named.contains(&"MyError") && !named.contains(&"NS_ERROR_ENUM"), "{named:?}");
     let module = &deep.symbols[0];
     assert!(module.events.contains("\"Darwin.POSIX.netdb\""), "missing @import path: {}", module.events);
-    assert!(module.events.contains("[\"n\",\"NO\"]"), "missing NO literal: {}", module.events);
-    assert!(module.events.contains("[\"n\",\"YES\"]"), "missing YES literal: {}", module.events);
-    assert!(module.events.contains("[\"a\",20,[\"vals\"],"), "missing subscript assignment: {}", module.events);
-    assert!(module.events.contains("[\"n\",\"CGRect\"]"), "missing compound literal type: {}", module.events);
+    let run = deep.symbols.iter().find(|symbol| symbol.name == "run").expect("the method");
+    for (event, what) in [
+        ("[\"n\",\"NO\"]", "the NO literal"),
+        ("[\"n\",\"YES\"]", "the YES literal"),
+        ("[\"a\",20,[\"vals\"],", "the subscript assignment"),
+        ("[\"n\",\"CGPointZero\"]", "the value of a compound literal"),
+    ] {
+        assert!(run.events.contains(event), "missing {what}: {}", run.events);
+    }
 }
