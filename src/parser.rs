@@ -265,6 +265,8 @@ pub struct Parser<'a> {
     conditional_type_open: bool,
     /// The statement after such a `}` writes no fact: it is the type's tail.
     suppress_event: bool,
+    /// The statement ends with its line and not with a `;`, so it is a macro.
+    unclosed: bool,
     /// The frame a `typedef struct { … } Name;` body opened, as the stack depth
     /// that frame has. The `}` closes the body and the name after it is the
     /// declarator the C++ grammar files inside the declaration on the header's
@@ -299,6 +301,7 @@ pub fn parse(src: &[u8], lang: &'static Language) -> Facts {
         and_defines: false,
         conditional_type_open: false,
         suppress_event: false,
+        unclosed: false,
         typedef_block: None,
         line_starts,
     };
@@ -890,6 +893,7 @@ impl<'a> Parser<'a> {
                     self.brackets.clear();
                     self.stmt.clear();
                 } else {
+                    self.unclosed = true;
                     self.end_statement();
                 }
                 return;
@@ -4430,6 +4434,7 @@ impl<'a> Parser<'a> {
 
     fn end_statement(&mut self) {
         let _probe = crate::expr::prof::on().then(|| crate::expr::prof::Probe::enter(2));
+        let unclosed = std::mem::take(&mut self.unclosed);
         // A statement that opens with `.` is the tail of a chain whose head was
         // a block that just closed: `let line = if c { a } else { b }` then
         // `.max(1.0);`. The CST writes that chain inside the enclosing value, so
@@ -4537,7 +4542,9 @@ impl<'a> Parser<'a> {
             self.stmt.clear();
             return;
         }
-        let constructions = self.cpp_constructions(&self.stmt);
+        // `OPTIONAL` and `LONG(limit)` on two lines are two macros. Only what a
+        // `;` ends declares `limit`.
+        let constructions = if unclosed { Vec::new() } else { self.cpp_constructions(&self.stmt) };
         if !constructions.is_empty() {
             self.brackets.clear();
             self.stmt.clear();
