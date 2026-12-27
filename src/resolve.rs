@@ -10,6 +10,7 @@ use std::rc::Rc;
 use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PUBLIC};
 use crate::index::{family, hash, Holders, Index, Row};
 use crate::lexer::perl_scan;
+use crate::parser::zig_record::THIS_FILE;
 
 const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
@@ -17,6 +18,8 @@ const MAX_RECEIVERS: usize = 4;
 const MAX_SHARED: usize = 8;
 /// The contracts that one contract of Solidity may inherit from.
 const MAX_LINEAGE: usize = 128;
+/// Names of one type that stand for each other.
+const MAX_ALIASES: usize = 8;
 const MAX_DEAD_ENDS: usize = 1 << 16;
 /// The files whose module lookups are kept at a time.
 const MAX_LOOKUPS: usize = 1 << 10;
@@ -1430,6 +1433,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     fn typed_method(&mut self, file: u32, facts: &Facts, var: &str, name: &str) -> Option<(Row, &'static str)> {
+        let class = self.type_of(file, facts, var)?;
+        self.method_of_class(file, facts, &class, name)
+    }
+
+    /// The class that the facts of `file` give the variable `var`.
+    fn type_of(&mut self, file: u32, facts: &Facts, var: &str) -> Option<String> {
         if !self
             .var_types
             .as_ref()
@@ -1441,8 +1450,43 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             self.var_types = Some((file, facts.vars.len(), map));
         }
-        let class = self.var_types.as_ref()?.2.get(var)?.clone();
-        self.method_of_class(file, facts, &class, name)
+        self.var_types.as_ref()?.2.get(var).cloned()
+    }
+
+    /// What `a.b.name` calls in Zig, where `a` has a known type: the function
+    /// `name` of the type of its field `b`. A file is a type, whose functions
+    /// are those at its top level.
+    fn zig(&mut self, path: &[&str], file: u32, class: &str, facts: &Facts) -> Option<Row> {
+        let (name, path) = path.split_last()?;
+        let (first, fields) = path.split_first()?;
+        let mut of = match (*first, class) {
+            ("self", "") => THIS_FILE.to_string(),
+            ("self", class) => class.to_string(),
+            (var, _) => self.type_of(file, facts, var)?,
+        };
+        for field in fields.iter().map(Some).chain([None]) {
+            // `const Node = Ast.Node;`
+            for _ in 0..MAX_ALIASES {
+                let Some(other) = self.type_of(file, facts, &of).filter(|other| *other != of) else { break };
+                of = other;
+            }
+            let Some(field) = field else { break };
+            let own = of == THIS_FILE || self.index.class_in(file, hash(&of));
+            let held = if own { self.type_of(file, facts, &format!("self.{field}")) } else { None };
+            of = held.unwrap_or_else(|| format!("{of}.{field}"));
+        }
+        if of == THIS_FILE {
+            return self.index.top_level(file, hash(name)).filter(|row| row.kind == KIND_FUNCTION);
+        }
+        self.ensure_imports(file, facts);
+        let mut parts: Vec<&str> = of.split('.').collect();
+        let imported = self.import_index.as_ref().and_then(|(_, _, by_head, _)| by_head.get(parts[0])).and_then(|found| found.first().copied());
+        if let Some(at) = imported {
+            parts.push(name);
+            return self.through(&facts.imports[at], &parts[1..], file, 0).map(|(row, _)| row);
+        }
+        let last = parts.last()?;
+        self.index.class_in(file, hash(last)).then(|| self.method(file, last, name, 0)).flatten()
     }
 
     /// The one member named `name` whose owner is a type declared in `file`.
@@ -2192,6 +2236,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if parts[0] == "super" && facts.tag == "SOL" {
             let found = parts.get(1).filter(|_| parts.len() == 2).and_then(|name| self.overridden(file, class, name));
             return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Extracted, "super", false));
+        }
+        if facts.tag == "ZIG" && parts.len() > 1 {
+            let own = parts[0] == "self";
+            if let Some(row) = self.zig(&parts, file, class, facts) {
+                let (tag, strategy) = if own && parts.len() == 2 { (Tag::Extracted, "same-class") } else { (Tag::Inferred, "typed-variable") };
+                return bound(row, tag, strategy, false);
+            }
+            if own {
+                return Outcome::Unknown;
+            }
         }
         if parts[0] == "self" && facts.tag != "NIM" {
             if parts.len() == 2 && !class.is_empty() {
