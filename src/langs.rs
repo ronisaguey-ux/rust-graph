@@ -800,9 +800,13 @@ fn word_then(text: &str, word: &str, ok: impl Fn(&str) -> bool) -> bool {
 }
 
 fn is_objc(text: &str) -> bool {
-    ["#import", "@interface", "@implementation", "@protocol", "@end", "- (", "+ ("]
-        .iter()
-        .any(|marker| line_starts(text, marker))
+    is_objc_header(text) || ["- (", "+ ("].iter().any(|marker| line_starts(text, marker))
+}
+
+/// A line of a C header may start with `+ (` where an expression goes on, and
+/// a header declares its methods between `@interface` or `@protocol` and `@end`.
+fn is_objc_header(text: &str) -> bool {
+    ["#import", "@interface", "@implementation", "@protocol", "@end"].iter().any(|marker| line_starts(text, marker))
 }
 
 fn is_cpp(text: &str) -> bool {
@@ -810,6 +814,7 @@ fn is_cpp(text: &str) -> bool {
         || text.contains("template <")
         || text.contains("template<")
         || word_then(text, "namespace", |rest| !rest.is_empty())
+        || word_then(text, "using", |rest| rest.contains("::"))
         || word_then(text, "class", |rest| rest.contains('{') || rest.contains(':'))
         || ["public:", "private:", "protected:"].iter().any(|word| line_starts(text, word))
 }
@@ -870,7 +875,7 @@ pub fn by_content(suffix: &str, head: &[u8]) -> Option<&'static Language> {
     match suffix {
         "h" => {
             let text = text();
-            if is_objc(&text) {
+            if is_objc_header(&text) {
                 row("OBJC")
             } else if is_cpp(&text) {
                 row("CPP")
