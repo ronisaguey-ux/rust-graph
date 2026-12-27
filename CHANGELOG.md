@@ -20,6 +20,15 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **MATLAB and Octave are read as a language.** Both readers cut a file into the
+  same tokens and build one tree, with the classes, methods, commands and blocks
+  that were guessed from single lines before. Of the 1,641 files of the MATLAB
+  corpus 109 fell back to the lexer, now 2 shell scripts do. The graph no longer
+  has calls of comment words, of `elseif` or of a variable that is indexed, so it
+  holds a third fewer calls. A class is found from other files, and so are the
+  methods of its objects.
+- **An `.m` file is told apart by its first words.** An expression that goes on
+  with `+ (` in the next line made a MATLAB file an Objective-C one.
 - **C macros that take part in the code are read.** A macro may name a type or a
   struct, be a member or a statement without its `;`, take a type as an argument
   or only annotate its neighbour. Of the 3,414 files of the PHP tree, 161
