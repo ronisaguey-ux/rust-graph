@@ -292,3 +292,241 @@ fn is_comparison(operator: &str) -> bool {
 fn is_concatenation(operator: &str) -> bool {
     operator.starts_with(['@', '^'])
 }
+
+/// The value of the pieces of a chain, which are the whole of it.
+pub(crate) fn chain(parts: Vec<Part>, line: u32) -> Expr {
+    let end = parts.last().map_or(line, |part| part.end);
+    let line = parts.first().map_or(line, |part| part.line);
+    let assigns = |part: &Part| matches!(&part.piece, Piece::Operator(name) if name == ":=" || name == "<-");
+    if let Some(at) = parts.iter().position(assigns) {
+        let mut left = parts;
+        let right = left.split_off(at + 1);
+        left.pop();
+        let (left, right) = (side(left, line), chain(right, line));
+        return Expr::new(Node::Assign(Box::new(left), Box::new(right)), line, end);
+    }
+    side(parts, line)
+}
+
+/// A field of a record: `x = value`, `x`.
+pub(crate) fn field(mut parts: Vec<Part>, line: u32) -> Expr {
+    if let Some(at) = parts.iter().position(|part| matches!(&part.piece, Piece::Operator(name) if name == "=")) {
+        parts.drain(..=at);
+    }
+    chain(parts, line)
+}
+
+/// A chain that assigns nothing.
+fn side(parts: Vec<Part>, line: u32) -> Expr {
+    let (items, _) = split(parts, |name| name == ",");
+    group(items.into_iter().map(|item| split(item, is_test).0).map(|tests| group(tests.into_iter().map(|test| compared(test, line)).collect(), line)).collect(), line)
+}
+
+/// Values side by side. One alone is that value.
+pub(crate) fn group(mut items: Vec<Expr>, line: u32) -> Expr {
+    if items.len() == 1 {
+        return items.remove(0);
+    }
+    let (first, end) = (items.first().map_or(line, |item| item.line), items.last().map_or(line, |item| item.end));
+    Expr::new(Node::Group(items), first, end)
+}
+
+fn compared(parts: Vec<Part>, line: u32) -> Expr {
+    let (items, operators) = split(parts, is_comparison);
+    combine(items.into_iter().map(|item| concatenated(item, line)).collect(), operators, line)
+}
+
+/// `f @@ g @@ x` starts at its end.
+fn concatenated(parts: Vec<Part>, line: u32) -> Expr {
+    let (items, operators) = split(parts, is_concatenation);
+    let mut items: Vec<Expr> = items.into_iter().map(|item| calculated(item, line)).collect();
+    if operators.iter().all(|by| way(&by.0) == Way::Plain) {
+        return group(items, line);
+    }
+    let mut last = items.pop().unwrap_or_else(|| Expr::nothing(line, line));
+    for (item, by) in items.into_iter().rev().zip(operators.into_iter().rev()) {
+        last = joined(item, by, last);
+    }
+    last
+}
+
+fn calculated(parts: Vec<Part>, line: u32) -> Expr {
+    let (items, operators) = split(parts, |_| true);
+    combine(items.into_iter().map(|item| applied(item, line)).collect(), operators, line)
+}
+
+fn combine(items: Vec<Expr>, operators: Vec<(String, u32)>, line: u32) -> Expr {
+    if operators.iter().all(|by| way(&by.0) == Way::Plain) {
+        return group(items, line);
+    }
+    let mut items = items.into_iter();
+    let first = items.next().unwrap_or_else(|| Expr::nothing(line, line));
+    items.zip(operators).fold(first, |left, (right, by)| joined(left, by, right))
+}
+
+fn joined(left: Expr, (operator, line): (String, u32), right: Expr) -> Expr {
+    match way(&operator) {
+        Way::Right => handed(right, left),
+        Way::Left => handed(left, right),
+        Way::Plain => group(vec![left, right], line),
+        Way::Called => {
+            let (first, end) = (left.line, right.end);
+            let args = [left, right].map(|value| Arg { name: None, value }).into();
+            Expr::new(Node::Apply(Box::new(Expr::new(Node::Name(operator), line, line)), args), first, end)
+        }
+    }
+}
+
+/// `f x`, where `f` may already have been given something.
+fn handed(function: Expr, value: Expr) -> Expr {
+    given(function, vec![Arg { name: None, value }])
+}
+
+fn given(function: Expr, args: Vec<Arg>) -> Expr {
+    let (line, end) = (function.line, function.end.max(args.last().map_or(0, |arg| arg.value.end)));
+    match function.node {
+        _ if args.is_empty() => function,
+        // A constructor keeps what it is given.
+        Node::Constant => group(args.into_iter().map(|arg| arg.value).collect(), line),
+        Node::Apply(head, mut before) => {
+            before.extend(args);
+            Expr::new(Node::Apply(head, before), line, end)
+        }
+        _ => Expr::new(Node::Apply(Box::new(function), args), line, end),
+    }
+}
+
+/// The parts between the operators that `splits` holds for, and those with their
+/// lines. A sign with nothing before it (`-1`) splits nothing.
+fn split(parts: Vec<Part>, splits: impl Fn(&str) -> bool) -> (Vec<Vec<Part>>, Vec<(String, u32)>) {
+    let (mut out, mut operators, mut last) = (Vec::new(), Vec::new(), Vec::new());
+    for part in parts {
+        match part.piece {
+            Piece::Operator(name) if splits(&name) => {
+                if !last.is_empty() {
+                    out.push(std::mem::take(&mut last));
+                    operators.push((name, part.line));
+                }
+            }
+            _ => last.push(part),
+        }
+    }
+    if last.is_empty() {
+        operators.pop();
+    } else {
+        out.push(last);
+    }
+    (out, operators)
+}
+
+/// `f x ~y:z`
+fn applied(parts: Vec<Part>, line: u32) -> Expr {
+    let mut parts = parts.into_iter().peekable();
+    let mut args: Vec<Arg> = Vec::new();
+    while let Some(part) = parts.next() {
+        let (piece, name) = match part.piece {
+            Piece::Label(name) => match parts.next() {
+                Some(next) => (next, Some(name)),
+                None => break,
+            },
+            Piece::Mark => match parts.next() {
+                Some(Part { piece: Piece::Word(name), line, end }) => {
+                    args.push(Arg { name: Some(name.clone()), value: Expr::new(Node::Name(name), line, end) });
+                    continue;
+                }
+                Some(next) => (next, None),
+                None => break,
+            },
+            Piece::Sign => continue,
+            _ => (part, None),
+        };
+        if let Some(value) = simple(piece, &mut parts) {
+            args.push(Arg { name, value });
+        }
+    }
+    if args.is_empty() {
+        return Expr::nothing(line, line);
+    }
+    let head = args.remove(0).value;
+    given(head, args)
+}
+
+/// A value with the fields, the methods and the brackets after it.
+fn simple(first: Part, parts: &mut std::iter::Peekable<std::vec::IntoIter<Part>>) -> Option<Expr> {
+    let (line, mut end) = (first.line, first.end);
+    let mut node = match first.piece {
+        Piece::Word(name) => Node::Name(name),
+        Piece::Upper(name) => return Some(path(name, line, end, parts)),
+        Piece::Value(value) => return Some(after(value, parts)),
+        Piece::New => {
+            let mut name = String::new();
+            while let Some(part) = parts.next_if(|part| matches!(part.piece, Piece::Word(_) | Piece::Upper(_) | Piece::Dot)) {
+                end = part.end;
+                match part.piece {
+                    Piece::Upper(module) => name.push_str(&module),
+                    Piece::Dot => name.push('.'),
+                    Piece::Word(class) => {
+                        name.push_str(&class);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Node::New(name)
+        }
+        // A prefix operator holds what follows.
+        Piece::Sign => {
+            let next = parts.next()?;
+            return simple(next, parts);
+        }
+        _ => return None,
+    };
+    if matches!(&node, Node::New(name) if name.is_empty()) {
+        node = Node::Constant;
+    }
+    Some(after(Expr::new(node, line, end), parts))
+}
+
+/// `M.x`, `M.N.(...)`, `M.Some`
+fn path(first: String, line: u32, mut end: u32, parts: &mut std::iter::Peekable<std::vec::IntoIter<Part>>) -> Expr {
+    let mut name = first;
+    while parts.next_if(|part| matches!(part.piece, Piece::Dot)).is_some() {
+        let Some(next) = parts.next() else { break };
+        end = next.end;
+        match next.piece {
+            Piece::Upper(module) => {
+                name.push('.');
+                name.push_str(&module);
+            }
+            Piece::Word(word) => {
+                name.push('.');
+                name.push_str(&word);
+                return after(Expr::new(Node::Name(name), line, end), parts);
+            }
+            // `M.(f x)`: what stands in the brackets.
+            Piece::Value(value) => return after(value, parts),
+            _ => break,
+        }
+    }
+    Expr::nothing(line, end)
+}
+
+/// The value with what follows it: `.size`, `.(i)`, `#run`.
+fn after(mut value: Expr, parts: &mut std::iter::Peekable<std::vec::IntoIter<Part>>) -> Expr {
+    while let Some(by) = parts.next_if(|part| matches!(part.piece, Piece::Dot | Piece::Hash)) {
+        let Some(next) = parts.next() else { break };
+        let (line, end) = (value.line, next.end);
+        let node = match (by.piece, next.piece) {
+            (Piece::Dot, Piece::Word(field)) => match value.node {
+                Node::Name(name) => Node::Name(format!("{name}.{field}")),
+                _ => Node::Field(Box::new(value), field),
+            },
+            (Piece::Dot, Piece::Value(index)) => Node::Index(Box::new(value), Box::new(index)),
+            (Piece::Hash, Piece::Word(method)) => Node::Method(Box::new(value), method),
+            // `x.M.size` names the field `size`.
+            _ => continue,
+        };
+        value = Expr::new(node, line, end);
+    }
+    value
+}
