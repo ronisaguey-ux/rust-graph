@@ -2322,12 +2322,22 @@ impl<'a> Walker<'a> {
             }
         }
         // `ALIGNED(8) node_t first;`, `int *sizes[] COUNTED(n);`
+        let mut parts = Vec::new();
         for child in self.children(body) {
-            let line = self.line(child);
-            if self.kind(child) != "user_struct_declaration" || macro_members.contains(&child) || pointer_lines.contains(&line) {
+            match self.kind(child) {
+                "{" | "}" => continue,
+                "user_struct_declaration" => parts = self.children(child),
+                _ => parts.push(child),
+            }
+            if !matches!(self.kind(child), ";" | "user_struct_declaration") {
                 continue;
             }
-            let Some(value) = self.c_macro_member(child, line) else { continue };
+            let member = std::mem::take(&mut parts);
+            let line = self.line(member[0]);
+            if macro_members.contains(&child) || pointer_lines.contains(&line) {
+                continue;
+            }
+            let Some(value) = self.c_macro_member(&member, line) else { continue };
             self.lexer_event(b'x', line, &[], &value, false);
             pointer_lines.push(line);
         }
@@ -2450,19 +2460,19 @@ impl<'a> Walker<'a> {
     }
 
     /// The value of a member that a macro with arguments is a part of.
-    fn c_macro_member(&mut self, id: u32, line: u32) -> Option<String> {
+    fn c_macro_member(&mut self, member: &[u32], line: u32) -> Option<String> {
         let mut parts = Vec::new();
         let mut called = false;
-        for child in self.children(id) {
+        for &child in member {
             let arguments = match self.kind(child) {
                 "user_type_name" | "trailing_macro" => self.child_of_kind(child, "arguments"),
                 _ => None,
             };
             if let Some(arguments) = arguments {
                 let name = self.first_identifier(child).unwrap_or_default();
-                let words = self.c_words_of(arguments);
                 let index = self.push_call(name, line);
-                parts.push(format!("[\"c\",{index},0,[{}]]", self.c_param_form(&words)));
+                let args = self.arguments(arguments);
+                parts.push(format!("[\"c\",{index},0,{args}]"));
                 called = true;
             } else {
                 parts.extend(self.c_words_of(child).iter().map(|word| self.c_param_form(std::slice::from_ref(word))));

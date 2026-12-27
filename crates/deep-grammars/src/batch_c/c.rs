@@ -365,7 +365,7 @@ rust_graph_deep::grammar! { C {
     /// attribute under another name, which may take arguments of its own.
     trailing_macro: IDENT [arguments],
     _member_direct: IDENT array_suffix* | parenthesized_declarator _declarator_suffix*,
-    _struct_declarator: _declarator attribute* [":" _expression@assign],
+    _struct_declarator: _declarator attribute* [trailing_macro] [":" _expression@assign],
 
     enum_specifier: "enum" [IDENT] [enum_body],
     /// A macro of enumerators brings its own commas: `COLORS(ENTRY)`.
@@ -1011,6 +1011,7 @@ mod kinds {
             ("char *join(const char *fmt, ...) MUST_CHECK PRINTF_LIKE(1, 2);", "trailing_macro", "MUST_CHECK"),
             ("void log(const char *fmt, ...) PRINTF_LIKE(1, 2);", "trailing_macro", "PRINTF_LIKE(1, 2)"),
             ("status_t start(int n) MUST_CHECK;", "trailing_macro", "MUST_CHECK"),
+            ("struct s { int *sizes[] COUNTED(n); };", "trailing_macro", "COUNTED(n)"),
             ("handle_t open(unsigned int (STDCALL *run)(void *), void *arg);", "calling_convention", "STDCALL"),
             ("int x[] = { ENTRY(1, AES, 128, , ) };", "arguments", "(1, AES, 128, , )"),
             ("void f(void) { if(__builtin_available(macOS 10.9, *)) g(); }", "platform_version", "macOS 10.9, *"),
