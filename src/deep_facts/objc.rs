@@ -489,135 +489,304 @@ impl<'a> Walker<'a> {
         let words: Vec<String> = self.children(id).into_iter().filter(|&part| self.kind(part) != "compound_statement").flat_map(|part| self.objc_type_words(part)).collect();
         if !words.is_empty() {
             let (line, value) = (self.line(id), self.c_param_form(&words));
-                "block_return_type" => {
-                    for w in self.c_words_of(child) {
-                        if w == "void" {
-                            parts.push("0".to_string());
-                        } else {
-                            let mut f = String::from("[\"n\",");
-                            push_string(&mut f, &w);
-                            f.push(']');
-                            parts.push(f);
-                        }
-                    }
-                }
-                "block_parameters" => {
-                    let pparts = self.c_objc_decl_parts(child);
-                    if has_ret {
-                        let idx = self.push_call(".call".to_string(), line);
-                        parts.push(format!("[\"c\",{idx},0,[{}]]", pparts.join(",")));
-                    } else {
-                        parts.extend(pparts);
-                    }
-                }
-                "compound_statement" => self.c_block_body_forms(child, &mut parts),
-                _ => {}
-            }
-        }
-        match parts.len() {
-            0 => "0".to_string(),
-            1 => parts.pop().unwrap(),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
+            self.lexer_event(b'x', line, &[], &value, false);
         }
     }
 
-    fn c_block_body_forms(&mut self, id: u32, out: &mut Vec<String>) {
-        let kind = self.kind(id);
-        if let Some(kw) = match kind {
-            "break_statement" => Some("break"),
-            "continue_statement" => Some("continue"),
-            "while_statement" => Some("while"),
-            "switch_statement" => Some("switch"),
-            "case_statement" => Some("case"),
-            "autoreleasepool_statement" => Some("autoreleasepool"),
-            "try_statement" => Some("try"),
-            "catch_clause" => Some("catch"),
-            "finally_clause" => Some("finally"),
-            "synchronized_statement" => Some("synchronized"),
-            "throw_statement" => Some("throw"),
-            _ => None,
-        } {
-            out.push(format!("[\"n\",\"{kw}\"]"));
-            if matches!(kind, "break_statement" | "continue_statement") {
-                return;
-            }
-            for child in self.children(id) {
-                if !self.is_layout(child) {
-                    self.c_block_body_forms(child, out);
-                }
-            }
-            return;
+    /// The words of a type or a declaration, a scoped name as one path.
+    fn objc_type_words(&self, id: u32) -> Vec<String> {
+        if self.kind(id) == "plain_type_name" && self.child_of_kind(id, "::").is_some() {
+            return vec![self.c_words_of(id).join(".")];
         }
+        let children = self.children(id);
+        if children.is_empty() { self.c_words_of(id) } else { children.into_iter().flat_map(|child| self.objc_type_words(child)).collect() }
+    }
+
+    fn objc_name(&self, name: &str) -> String {
+        self.c_param_form(&[name.to_string()])
+    }
+
+    /// `f(…)`, for a macro whose name and arguments are children of `id`.
+    fn objc_named_call(&mut self, id: u32) -> String {
+        let name = self.child_of_kind(id, "identifier").map(|name| self.text_string(name)).unwrap_or_default();
+        let index = self.push_call(name, self.line(id));
+        let arguments = self.child_of_kind(id, "arguments").map_or_else(|| "[]".to_string(), |list| self.arguments(list));
+        format!("[\"c\",{index},0,{arguments}]")
+    }
+
+    /// What a macro takes that is no expression, and the C++ an Objective-C++
+    /// file holds.
+    pub(crate) fn objc_macro_form(&mut self, id: u32) -> Option<String> {
+        let kind = self.kind(id);
+        let children = self.children(id);
+        let mut parts = Vec::new();
         match kind {
-            "compound_statement" | "if_statement" | "do_statement" | "for_statement"
-            | "classic_for_statement" | "for_in_statement" | "switch_body" | "default_statement"
-            | "labeled_statement" | "expression_statement" | "return_statement"
-            | "parenthesized_expression" | "synchronized_arguments" => {
-                for child in self.children(id) {
-                    if !self.is_layout(child) {
-                        self.c_block_body_forms(child, out);
-                    }
+            "macro_operator" => {}
+            "macro_text" => self.objc_text_values(&children, &mut parts),
+            "string_macro" | "macro_condition" => return Some(self.objc_named_call(id)),
+            // `@"a" NAME "b"`: a name between the pieces is read.
+            "string" => {
+                if !children.iter().any(|&child| matches!(self.kind(child), "identifier" | "string_macro" | "@macro")) {
+                    return None;
+                }
+                for child in children {
+                    parts.push(match self.kind(child) {
+                        "@macro" => self.objc_name(self.text_string(child).trim_start_matches('@')),
+                        "string_literal" => "0".to_string(),
+                        _ => self.form(child),
+                    });
                 }
             }
-            "for_header" | "for_in_header" => {
-                for child in self.children(id) {
-                    if matches!(self.kind(child), "declaration_specifiers" | "plain_type_name" | "type_name" | "direct_declarator") {
-                        out.extend(self.c_objc_decl_parts(child));
-                    } else if !self.is_layout(child) {
-                        self.c_block_body_forms(child, out);
-                    }
+            // `CASE(SEL, run)`: a type is a name there, `void` is none.
+            "declaration_specifiers" => {
+                if self.c_has_kind(id, "typeof_specifier") {
+                    return Some(mixed(self.c_objc_decl_parts(id)));
+                }
+                let words: Vec<String> = self.objc_type_words(id).into_iter().filter(|word| word != "void" && word != "const").collect();
+                parts.extend(words.iter().map(|word| self.objc_name(word)));
+            }
+            // `va_arg(args, NSString *)`
+            "macro_type_argument" => parts.extend(self.objc_type_words(id).iter().map(|word| self.objc_name(word))),
+            // `M(id each = [list next])`
+            "argument_declaration" => {
+                let value = children.iter().position(|&child| self.kind(child) == "=").map_or(children.len(), |at| at + 1);
+                for &child in &children[..value.saturating_sub(1)] {
+                    parts.extend(self.objc_type_words(child).iter().map(|word| self.objc_name(word)));
+                }
+                if let Some(&value) = children.get(value) {
+                    parts.push(self.form(value));
                 }
             }
-            "assignment_expression" => {
-                for child in self.children(id) {
-                    if !self.is_layout(child) {
-                        let f = self.form(child);
-                        if f != "0" {
-                            out.push(f);
+            // `new Foo<int>(x)`, `make<int>(x)`: the names, and the call.
+            "new_expression" | "template_call" => {
+                let mut words: Vec<String> = Vec::new();
+                if let Some(place) = self.child_of_kind(id, "new_placement") {
+                    for value in self.children(place) {
+                        if !matches!(self.kind(value), "(" | ")" | ",") {
+                            parts.push(self.form(value));
                         }
                     }
                 }
-            }
-            "declaration_statement" => {
-                let mut inits = Vec::new();
-                self.c_initializers(id, None, &mut inits);
-                for (name, node, _) in inits {
-                    let mut nf = String::from("[\"n\",");
-                    push_string(&mut nf, &name);
-                    nf.push(']');
-                    out.push(nf);
-                    out.push(self.form(node));
+                for &child in children.iter().filter(|&&child| !matches!(self.kind(child), "arguments" | "new_placement")) {
+                    words.extend(self.objc_type_words(child));
                 }
-                let mut decl_is_void = false;
-                for child in self.children(id) {
-                    if self.kind(child) == "declaration_specifiers" && self.text_string(child).trim() == "void" {
-                        decl_is_void = true;
-                    }
-                    if self.kind(child) == "direct_declarator"
-                        && self.child_of_kind(child, "block_direct_declarator").is_some()
-                        && self.child_of_kind(child, "parameter_list").is_some()
-                    {
-                        self.c_objc_block_declarator_parts(child, decl_is_void, out);
-                    } else if !matches!(self.kind(child), "compound_statement" | "initializer_list" | "block_literal" | "message" | "call_expression") {
-                        out.extend(self.c_objc_decl_parts(child));
+                let words: Vec<String> = words.into_iter().filter(|word| word != "new").collect();
+                parts.extend(words.iter().map(|word| self.objc_name(word)));
+                let index = self.push_call(words.first().cloned().unwrap_or_default(), self.line(id));
+                let arguments = self.child_of_kind(id, "arguments").map_or_else(|| "[]".to_string(), |list| self.arguments(list));
+                parts.push(format!("[\"c\",{index},0,{arguments}]"));
+            }
+            "delete_expression" => {
+                if let Some(&value) = children.last() {
+                    parts.push(self.form(value));
+                }
+            }
+            "lambda_expression" => {
+                for child in children {
+                    match self.kind(child) {
+                        "compound_statement" => parts.push(self.objc_statement_form(child)),
+                        _ => parts.extend(self.objc_type_words(child).iter().map(|word| self.objc_name(word))),
                     }
                 }
             }
-            "macro_call_statement" | "macro_block_statement" => {
-                if let Some(node) = self.child_of_kind(id, "identifier") {
-                    let name = self.text_string(node);
-                    let line = self.line(id);
-                    if let Some(list) = self.child_of_kind(id, "arguments") {
-                        let idx = self.push_call(name, line);
-                        let args = self.arguments(list);
-                        out.push(format!("[\"c\",{idx},0,{args}]"));
+            // `f:BLOCK { … }`
+            "macro_block" => {
+                for child in children {
+                    parts.push(if self.kind(child) == "compound_statement" { self.objc_statement_form(child) } else { self.form(child) });
+                }
+            }
+            // `M(__bridge T, x)`, `M(compare:options:)`, `CGRect{…}`, `f(y) "tail"`
+            _ => {
+                for child in children {
+                    if self.kind(child) == "bridge_qualifier" {
+                        parts.push(self.objc_name(&self.text_string(child)));
+                    } else if !self.is_layout(child) {
+                        parts.push(self.form(child));
+                    }
+                }
+            }
+        }
+        Some(mixed(parts))
+    }
+
+    /// `SHADER(varying vec2 at; void main() { … })`: the names and the calls
+    /// in a text of another language.
+    fn objc_text_values(&mut self, items: &[u32], parts: &mut Vec<String>) {
+        let mut at = 0;
+        while at < items.len() {
+            let item = items[at];
+            at += 1;
+            match self.kind(item) {
+                kind if matches!(kind, "identifier" | "self" | "super") || is_type_word(kind) && items.get(at).is_some_and(|&next| self.kind(next) == "macro_text_parens") => {
+                    let mut path = self.text_string(item);
+                    while at + 1 < items.len() && matches!(self.kind(items[at]), "." | "->") && self.kind(items[at + 1]) == "identifier" {
+                        path = format!("{path}.{}", self.text_string(items[at + 1]));
+                        at += 2;
+                    }
+                    if items.get(at).is_some_and(|&next| self.kind(next) == "macro_text_parens") {
+                        let index = self.push_call(path, self.line(item));
+                        let arguments = self.objc_text_arguments(items[at]);
+                        parts.push(format!("[\"c\",{index},0,[{arguments}]]"));
+                        at = self.objc_text_members(items, at + 1);
                     } else {
-                        let mut nf = String::from("[\"n\",");
-                        push_string(&mut nf, &name);
-                        nf.push(']');
-                        out.push(nf);
+                        parts.push(self.objc_name(&path));
                     }
                 }
+                "macro_text_parens" | "macro_text_brackets" | "macro_text_braces" => {
+                    let mut inner = Vec::new();
+                    let inside = self.children(item);
+                    self.objc_text_values(&inside, &mut inner);
+                    // `(0.5)` is a value as well, `()` is none.
+                    if !inner.is_empty() || inside.len() > 2 {
+                        parts.push(mixed(inner));
+                    }
+                    at = self.objc_text_members(items, at);
+                }
+                kind if is_type_word(kind) || matches!(kind, "nil" | "YES" | "NO") => parts.push(self.objc_name(&self.text_string(item))),
+                _ => {}
+            }
+        }
+    }
+
+    /// The arguments of a call in a text: each is one value.
+    fn objc_text_arguments(&mut self, group: u32) -> String {
+        let items = self.children(group);
+        let inner = items.get(1..items.len().saturating_sub(1)).unwrap_or_default();
+        if inner.is_empty() {
+            return String::new();
+        }
+        let mut arguments = Vec::new();
+        for item in inner.split(|&item| self.kind(item) == ",").map(<[u32]>::to_vec).collect::<Vec<_>>() {
+            let mut parts = Vec::new();
+            self.objc_text_values(&item, &mut parts);
+            arguments.push(mixed(parts));
+        }
+        arguments.join(",")
+    }
+
+    /// `texture(a, b).rgb`: a member of a value that has no name is not read.
+    fn objc_text_members(&self, items: &[u32], mut at: usize) -> usize {
+        while at + 1 < items.len() && self.kind(items[at]) == "." && self.kind(items[at + 1]) == "identifier" {
+            at += 2;
+        }
+        at
+    }
+
+    /// `LOCK(a = b; run(c);)`: the values of the statements a macro takes. They
+    /// belong to the call, so the walk does not read the statements again.
+    pub(crate) fn objc_statement_form(&mut self, id: u32) -> String {
+        let mut parts = Vec::new();
+        self.objc_statement_values(id, &mut parts);
+        mixed(parts)
+    }
+
+    fn objc_statement_values(&mut self, id: u32, parts: &mut Vec<String>) {
+        self.read.insert(id);
+        if self.kind(id) == "macro_call_statement" {
+            parts.push(self.objc_named_call(id));
+            return;
+        }
+        let mut declared = None;
+        for child in self.children(id) {
+            match self.kind(child) {
+                kind if is_statement(kind) => self.objc_statement_values(child, parts),
+                "direct_declarator" | "declaration_specifiers" | "plain_type_name" | "catch_parameter" => {
+                    if let Some(name) = self.objc_declared(child) {
+                        let name = self.text_string(name);
+                        self.note_local(&name);
+                        declared = Some(name);
+                    }
+                    parts.extend(self.objc_type_words(child).iter().map(|word| self.objc_name(word)));
+                }
+                _ if self.is_layout(child) => {}
+                _ => {
+                    if let Some((name, value)) = self.objc_assigned(child) {
+                        self.objc_bind(name, value);
+                    } else if let Some(name) = declared.take() {
+                        self.objc_bind(name, child);
+                    }
+                    parts.push(self.form(child));
+                }
+            }
+        }
+    }
+
+    /// `x = [Lock new]` binds nothing, `x = Lock()` and `x = new Lock()` bind
+    /// a `Lock`; a member is bound to whatever is called.
+    fn objc_bind(&mut self, name: String, value: u32) {
+        let class = self.constructed(value).or_else(|| {
+            let called = (name.contains('.') && self.kind(value) == "call_expression").then(|| self.decl_path(value))?;
+            called.rsplit('.').next().filter(|last| !last.is_empty()).map(str::to_string)
+        });
+        if let Some(class) = class {
+            self.facts.vars.push((name, class));
+        }
+    }
+
+    /// Whether the names `id` holds are no references, or were noted here.
+    pub(crate) fn objc_scope_refs(&mut self, id: u32) -> bool {
+        match self.kind(id) {
+            "macro_text" | "selector_text" | "string" | "macro_type_argument" | "lambda_expression" | "cast_type" | "user_cast_head" => true,
+            "argument_declaration" => {
+                for child in self.children(id) {
+                    if self.kind(child) == "direct_declarator" {
+                        if let Some(name) = self.objc_declared(child) {
+                            self.note_local(&self.text_string(name));
+                        }
+                    }
+                }
+                if let Some(&value) = self.children(id).last() {
+                    self.note_value_refs(value);
+                }
+                true
+            }
+            "type_initializer" => {
+                if let Some(&list) = self.children(id).last() {
+                    self.note_value_refs(list);
+                }
+                true
+            }
+            "designated_field" => {
+                if let Some(&value) = self.children(id).last() {
+                    self.note_value_refs(value);
+                }
+                true
+            }
+            kind => is_statement(kind),
+        }
+    }
+
+    /// `a = b, c = go();`: the values after the comma belong to the first
+    /// target as well, and each assignment among them has its own.
+    pub(crate) fn objc_comma_statement(&mut self, id: u32) {
+        let mut items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+        if items.is_empty() {
+            return;
+        }
+        let first = items.remove(0);
+        let line = self.line(first);
+        let target = self.objc_assigned(first);
+        let mut values = vec![match &target {
+            Some((name, value)) => {
+                self.note_local(name);
+                self.note_value_refs(*value);
+                self.form(*value)
+            }
+            None => self.form(first),
+        }];
+        let mut rows = Vec::new();
+        for item in items {
+            match self.objc_assigned(item) {
+                Some((name, value)) => {
+                    self.note_local(&name);
+                    self.note_value_refs(value);
+                    let value = self.form(value);
+                    values.push(format!("[\"m\",[{},{value}]]", self.objc_name(&name)));
+                    rows.push((self.line(item), name, value));
+                }
+                None => values.push(self.form(item)),
+            }
+        }
                 if let Some(body) = self.child_of_kind(id, "compound_statement") {
                     self.c_block_body_forms(body, out);
                 }
