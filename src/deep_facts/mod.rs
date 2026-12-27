@@ -876,6 +876,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_solidity();
     } else if lang == Lang::Lua {
         walker.run_lua();
+    } else if lang == Lang::Matlab {
+        walker.run_matlab();
     } else if lang == Lang::Haskell {
         walker.run_haskell();
     } else if lang == Lang::Elm {
@@ -990,9 +992,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Ocaml {
         walker.augment_ocaml();
         walker.augment_ocaml_r49();
-    }
-    if lang == Lang::Matlab {
-        walker.augment_matlab();
     }
     if lang == Lang::ObjC {
         walker.augment_objc_full();
