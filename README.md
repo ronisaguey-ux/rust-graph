@@ -181,13 +181,19 @@ JavaScript 1 vs 0, TypeScript 3 vs 5 (11 for arborium), Rust 0 across all, C 52
 vs 266, Bash 36 vs 18–20, 8.4 MB Python 0 vs 1, tiny Python 0 across all, broken
 Python 300 across all.
 
-Peak memory while parsing (includes the source files every tool holds, MB):
-Python **46.5** vs 52.5 / 58.8 / 52.5 / 54.6; JavaScript **12.6** vs 14.2 / 18.5 /
-14.2 / 16.5; TypeScript **10.3** vs 13.9 / 17.6 / 13.9 / 16.3; Rust **6.6** vs
-12.5 / 16.8 / 13.5 / 16.1; C **18.6** vs 23.8 / 29.6 / 23.8 / 25.7; Bash **5.1**
-vs 9.8 / 14.2 / 9.8 / 12.2; 8.4 MB Python **91.4** vs 243 / 288 / 243 / 244.5;
-2,000 tiny Python **2.7** vs 3.8 / 7.6 / 3.7 / 6.0; broken Python **5.9** vs 9.9 /
-14.5 / 9.6 / 12.1 (order: rust-graph, tree-sitter, mesquite, arborium, pack).
+Peak memory while parsing, MB (includes the source files every tool holds):
+
+| Corpus | **rust-graph** | tree-sitter | mesquite | arborium | language-pack |
+|:--|--:|--:|--:|--:|--:|
+| Python | **46.5** | 52.5 | 58.8 | 52.5 | 54.6 |
+| JavaScript | **12.6** | 14.2 | 18.5 | 14.2 | 16.5 |
+| TypeScript | **10.3** | 13.9 | 17.6 | 13.9 | 16.3 |
+| Rust | **6.6** | 12.5 | 16.8 | 13.5 | 16.1 |
+| C | **18.6** | 23.8 | 29.6 | 23.8 | 25.7 |
+| Bash | **5.1** | 9.8 | 14.2 | 9.8 | 12.2 |
+| One 8.4 MB Python file | **91.4** | 243.0 | 288.0 | 243.0 | 244.5 |
+| 2,000 tiny Python files | **2.7** | 3.8 | 7.6 | 3.7 | 6.0 |
+| Broken Python (error recovery) | **5.9** | 9.9 | 14.5 | 9.6 | 12.1 |
 
 ### From a source tree to a code graph
 
