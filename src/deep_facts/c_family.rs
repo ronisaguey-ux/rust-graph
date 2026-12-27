@@ -102,17 +102,15 @@ impl<'a> Walker<'a> {
                     return false;
                 }
             }
-            // `typedef NS_ENUM(NSUInteger, Foo) { ... };` / `typedef NS_ERROR_ENUM(...) { ... };`:
-            // the one-pass reader opens a function symbol named after the enum macro.
+            // `typedef NS_ENUM(NSInteger, Side) { … };`: the macro declares the
+            // type its last argument names.
             "macro_enum_declaration" => {
-                if let Some(node) = self.child_of_kind(id, "identifier") {
+                let named = self.child_of_kind(id, "arguments").and_then(|list| self.children(list).into_iter().rfind(|&child| self.kind(child) == "identifier"));
+                if let Some(node) = named {
                     let name = self.text_string(node);
                     let line = self.line(id);
-                    if !name.is_empty()
-                        && !self.facts.symbols.iter().any(|s| s.kind == KIND_FUNCTION && s.name == name && s.line == line)
-                    {
-                        self.add_symbol(name, String::new(), KIND_FUNCTION, line, Vec::new());
-                    }
+                    let index = self.add_symbol(name, String::new(), KIND_CLASS, line, Vec::new());
+                    self.facts.symbols[index].end_line = self.end_line(id);
                 }
             }
             // `__attribute__((__may_alias__))`, `__attribute__((visibility("hidden")))`:
@@ -123,55 +121,11 @@ impl<'a> Walker<'a> {
                 let line = self.line(id);
                 self.push_call("__attribute__".to_string(), line);
             }
-            // `@interface A : NSObject`: the header line is a statement to the
-            // lexer and nothing wrote it, so every Objective-C interface lost
-            // its first line.
-            "objc_interface" | "objc_protocol" => {
-                let line = self.line(id);
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(line_txt) = self.line_text(line) {
-                    if let Some(at_pos) = line_txt.find('@') {
-                        for w in line_txt[..at_pos]
-                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .filter(|w| !w.is_empty() && w.as_bytes()[0].is_ascii_alphabetic() || w.starts_with('_'))
-                        {
-                            let mut form = String::from("[\"n\",");
-                            push_string(&mut form, w);
-                            form.push(']');
-                            parts.push(form);
-                        }
-                    }
-                }
-                let kw = if self.kind(id) == "objc_interface" { "interface" } else { "protocol" };
-                let mut form = String::from("[\"n\",");
-                push_string(&mut form, kw);
-                form.push(']');
-                parts.push(form);
-                for child in self.children(id) {
-                    if matches!(
-                        self.kind(child),
-                        "ivar_block"
-                            | "objc_method_declaration"
-                            | "objc_property_declaration"
-                            | "declaration_statement"
-                            | "macro_call_statement"
-                            | "bare_macro_item"
-                            | "macro_enum_declaration"
-                            | "optional_marker"
-                            | "required_marker"
-                    ) {
-                        continue;
-                    }
-                    for name in self.c_words_of(child) {
-                        let mut form = String::from("[\"n\",");
-                        push_string(&mut form, &name);
-                        form.push(']');
-                        parts.push(form);
-                    }
-                }
-                let value = format!("[\"m\",[{}]]", parts.join(","));
-                self.lexer_event(b'x', line, &[], &value, false);
-                return false;
+            "at_macro_block" | "at_macro_item" | "at_macro_definition" | "constructor_declaration" | "using_declaration"
+            | "cpp_try_statement" | "cpp_catch_clause"
+                if self.language.name == "objc" =>
+            {
+                self.objc_macro_statement(id);
             }
             // `@import Darwin.POSIX.netdb;`: a dotted module import.
             "objc_import" => {
@@ -209,8 +163,10 @@ impl<'a> Walker<'a> {
             // name to the one-pass reader and the declaration follows it on the
             // same line, so the line is one merge. If it carries an initializer
             // (`= ...`), emit the assignment event too.
-            "export_macro_declaration" => {
-                let line = self.line(id);
+            "export_macro_declaration" | "macro_qualified_declaration" => {
+                // `SENTRY_EXTERN` may stand on a line of its own.
+                let named = self.children(id).into_iter().find(|&child| !matches!(self.kind(child), "identifier" | "macro_attribute_arguments"));
+                let line = self.line(named.unwrap_or(id));
                 let mut inits = Vec::new();
                 self.c_initializers(id, Some(line), &mut inits);
                 if !inits.is_empty() {
@@ -223,37 +179,6 @@ impl<'a> Walker<'a> {
                         self.lexer_event(b'x', line, &[], &value, false);
                     }
                 }
-            }
-            // `@protocol DDLogger;`: a forward declaration names the protocol in
-            // one line, and the lexer files it as a merge of the word and the
-            // name - no arm read the node, so the line was lost.
-            "objc_forward_declaration" => {
-                let line = self.line(id);
-                let mut parts: Vec<String> = Vec::new();
-                let mut form = String::from("[\"n\",");
-                push_string(&mut form, "protocol");
-                form.push(']');
-                parts.push(form);
-                for name in self.c_words_of(id) {
-                    let mut form = String::from("[\"n\",");
-                    push_string(&mut form, &name);
-                    form.push(']');
-                    parts.push(form);
-                }
-                let value = format!("[\"m\",[{}]]", parts.join(","));
-                self.lexer_event(b'x', line, &[], &value, false);
-            }
-            "objc_class_declaration" => {
-                let line = self.line(id);
-                let mut parts: Vec<String> = vec!["[\"n\",\"class\"]".to_string()];
-                for name in self.c_words_of(id) {
-                    let mut form = String::from("[\"n\",");
-                    push_string(&mut form, &name);
-                    form.push(']');
-                    parts.push(form);
-                }
-                let value = format!("[\"m\",[{}]]", parts.join(","));
-                self.lexer_event(b'x', line, &[], &value, false);
             }
             // `ShaderDesignerWindowController *windowController;` in an ivar
             // block is a declaration statement to the lexer.
@@ -280,21 +205,8 @@ impl<'a> Walker<'a> {
                     out.push(']');
                     out
                 };
-                if self.text_string(id).contains('=') && names.len() >= 2 {
-                    let pairs: Vec<(String, String)> = names
-                        .chunks(2)
-                        .map(|pair| (pair[0].clone(), pair.get(1).cloned().unwrap_or_default()))
-                        .collect();
-                    let value = if pairs.len() == 1 {
-                        form(&pairs[0].1)
-                    } else {
-                        let mut parts = vec![form(&pairs[0].1)];
-                        for (key, value) in &pairs[1..] {
-                            parts.push(format!("[\"m\",[{},{}]]", form(key), form(value)));
-                        }
-                        format!("[\"t\",[{}]]", parts.join(","))
-                    };
-                    self.lexer_event(b'a', line, &[names[0].clone()], &value, false);
+                if self.text_string(id).contains('=') {
+                    self.objc_synthesized_pairs(id);
                 } else if !names.is_empty() {
                     let head = format!("[\"m\",[{},{}]]", form("synthesize"), form(&names[0]));
                     let value = if names.len() == 1 {
@@ -343,8 +255,8 @@ impl<'a> Walker<'a> {
             // `@protocol(NSObject)`: the same directive shape, read as a call of
             // `protocol` by the lexer.
             "protocol_expression" => {
-                let line = self.line(id);
-                self.push_call("protocol".to_string(), line);
+                self.objc_protocol_form(id);
+                return true;
             }
             // `@property (nonatomic, strong) UILabel *label;`: the lexer reads
             // `property` as a call of that name, and the node was never read -
@@ -368,177 +280,14 @@ impl<'a> Walker<'a> {
                     self.event(&format!("[\"x\",{line},[\"m\",[{}]]]", parts.join(",")));
                 }
             }
-            "objc_property_declaration" => {
-                let line = self.line(id);
-                let index = self.push_call("property".to_string(), line);
-                let name_form = |text: &str| {
-                    let mut form = String::from("[\"n\",");
-                    push_string(&mut form, text);
-                    form.push(']');
-                    form
-                };
-                let mut attributes: Vec<String> = Vec::new();
-                let mut rest_parts: Vec<String> = Vec::new();
-                let kids = self.children(id);
-                let mut prop_is_void = false;
-                let mut i = 0;
-                while i < kids.len() {
-                    let child = kids[i];
-                    if self.kind(child) == "property_attributes" {
-                        let raw = self.text_string(child);
-                        // Strip inline `/* ... */` comments inside `@property (...)`
-                        let mut stripped = String::with_capacity(raw.len());
-                        let rb = raw.as_bytes();
-                        let mut p = 0;
-                        while p < rb.len() {
-                            if p + 1 < rb.len() && rb[p] == b'/' && rb[p + 1] == b'*' {
-                                p += 2;
-                                while p + 1 < rb.len() && !(rb[p] == b'*' && rb[p + 1] == b'/') {
-                                    p += 1;
-                                }
-                                p = (p + 2).min(rb.len());
-                                continue;
-                            }
-                            stripped.push(rb[p] as char);
-                            p += 1;
-                        }
-                        let inside = stripped.trim().trim_start_matches('(').trim_end_matches(')').to_string();
-                        for item in inside.split(',') {
-                            let item = item.trim();
-                            if item.is_empty() {
-                                continue;
-                            }
-                            match item.find('=') {
-                                Some(at) => {
-                                    let value = item[at + 1..].trim();
-                                    let value = value.strip_suffix(':').unwrap_or(value);
-                                    let mut form = String::from("[\"k\",");
-                                    push_string(&mut form, item[..at].trim());
-                                    form.push_str(",[\"n\",");
-                                    push_string(&mut form, value);
-                                    form.push_str("]]");
-                                    attributes.push(form);
-                                }
-                                None => {
-                                    let mut form = String::from("[\"n\",");
-                                    push_string(&mut form, item);
-                                    form.push(']');
-                                    attributes.push(form);
-                                }
-                            }
-                        }
-                    } else if self.kind(child) == "plain_type_name"
-                        && i + 1 < kids.len()
-                        && self.kind(kids[i + 1]) == "type_macro_arguments"
-                    {
-                        let mname = self.text_string(child);
-                        let midx = self.push_call(mname, line);
-                        let margs = self.c_objc_decl_parts(kids[i + 1]);
-                        rest_parts.push(format!("[\"c\",{midx},0,[{}]]", margs.join(",")));
-                        i += 2;
-                        continue;
-                    } else if self.kind(child) == "declaration_specifiers" && self.text_string(child).trim() == "void" {
-                        prop_is_void = true;
-                        rest_parts.push("0".to_string());
-                    } else if self.kind(child) == "direct_declarator"
-                        && self.child_of_kind(child, "block_direct_declarator").is_some()
-                        && self.child_of_kind(child, "parameter_list").is_some()
-                    {
-                        self.c_objc_block_declarator_parts(child, prop_is_void, &mut rest_parts);
-                    } else if self.kind(child) != "@property" && self.kind(child) != ";" {
-                        rest_parts.extend(self.c_objc_decl_parts(child));
-                    }
-                    i += 1;
-                }
-                let mut parts = if attributes.is_empty() {
-                    vec![name_form("property")]
-                } else {
-                    vec![format!("[\"c\",{index},0,[{}]]", attributes.join(","))]
-                };
-                parts.extend(rest_parts);
-                let value = format!("[\"m\",[{}]]", parts.join(","));
-                self.lexer_event(b'x', line, &[], &value, false);
-            }
-            "objc_method_declaration" => {
-                let line = self.line(id);
-                let parts = self.c_objc_decl_parts(id);
-                if !parts.is_empty() {
-                    let value = format!("[\"m\",[{}]]", parts.join(","));
-                    self.lexer_event(b'x', line, &[], &value, false);
-                }
-            }
-            "objc_method_definition" => {
-                // `+ (Class)foo; { return ...; }`: when a method definition has
-                // an optional `;` before `{`, the one-pass lexer closes its
-                // header as an `x` event on the signature line before reading `{`.
-                if self.children(id).iter().any(|&c| self.kind(c) == ";") {
-                    let line = self.line(id);
-                    let mut parts = Vec::new();
-                    for child in self.children(id) {
-                        if self.kind(child) == ";" || self.kind(child) == "compound_statement" {
-                            break;
-                        }
-                        parts.extend(self.c_objc_decl_parts(child));
-                    }
-                    if !parts.is_empty() {
-                        let value = format!("[\"m\",[{}]]", parts.join(","));
-                        self.lexer_event(b'x', line, &[], &value, false);
-                    }
-                }
+            // `- (id)initWithName:(NSString *)name { … }`: a method is a
+            // function named by the first part of its selector.
+            "objc_interface" | "objc_protocol" => {
+                self.objc_head_macros(id);
                 return false;
             }
-            // `@implementation YYKVStorage`: the header line is a statement to
-            // the lexer, and nothing read the node, so every implementation -
-            // the first line of every .m file - lost its line.
-            "objc_implementation" => {
-                let line = self.line(id);
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(line_txt) = self.line_text(line) {
-                    if let Some(at_pos) = line_txt.find('@') {
-                        for w in line_txt[..at_pos]
-                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .filter(|w| !w.is_empty() && (w.as_bytes()[0].is_ascii_alphabetic() || w.starts_with('_')))
-                        {
-                            let mut form = String::from("[\"n\",");
-                            push_string(&mut form, w);
-                            form.push(']');
-                            parts.push(form);
-                        }
-                    }
-                }
-                let mut form = String::from("[\"n\",");
-                push_string(&mut form, "implementation");
-                form.push(']');
-                parts.push(form);
-                for child in self.children(id) {
-                    if matches!(
-                        self.kind(child),
-                        "ivar_block"
-                            | "objc_method_definition"
-                            | "function_definition"
-                            | "user_function"
-                            | "static_user_function"
-                            | "export_macro_function"
-                            | "objc_synthesize"
-                            | "objc_dynamic"
-                            | "declaration_statement"
-                            | "macro_call_statement"
-                            | "bare_macro_item"
-                            | "macro_enum_declaration"
-                    ) {
-                        continue;
-                    }
-                    for name in self.c_words_of(child) {
-                        let mut form = String::from("[\"n\",");
-                        push_string(&mut form, &name);
-                        form.push(']');
-                        parts.push(form);
-                    }
-                }
-                let value = format!("[\"m\",[{}]]", parts.join(","));
-                self.lexer_event(b'x', line, &[], &value, false);
-                return false;
-            }
+            "objc_method_definition" => self.objc_method(id),
+            "cpp_constructor" => self.objc_constructor(id),
             // `[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(200, 100)]`:
             // a call written as a message argument was never recorded - the
             // message node is not a call to this reader, so nothing descended
@@ -819,6 +568,9 @@ impl<'a> Walker<'a> {
             // dropping the statement as layout.
             "declaration_statement" | "declaration" => {
                 self.c_macro_named_table(id);
+                if self.language.name == "objc" && self.objc_declaration(id) {
+                    return true;
+                }
                 // `typedef enum { A = 0, B } T;`: the C grammar flattens the
                 // enumerators into the body itself, so the shared `enum_body`
                 // arm (which reads `enum_member` nodes) writes nothing for a C
@@ -1405,6 +1157,7 @@ impl<'a> Walker<'a> {
             self.kind(id),
             "cast_expression"
                 | "user_cast_expression"
+                | "receiver_cast"
                 | "compound_literal_expression"
                 | "compound_literal"
                 | "named_cast"
@@ -1423,6 +1176,11 @@ impl<'a> Walker<'a> {
             .copied()
             .rev()
             .find(|&child| !self.is_layout(child) && child != ty)?;
+        // `(void (*)(id, SEL))send`, `(typeof(x))y`: a type that holds other
+        // types has no name of its own.
+        if self.language.name == "objc" && (self.c_has_kind(ty, "function_pointer_head") || self.c_has_kind(ty, "typeof_specifier")) {
+            return Some(self.form(operand));
+        }
         let words = self.c_words_of(ty);
         if words.is_empty() && !matches!(self.kind(id), "compound_literal" | "compound_literal_expression") {
             return None;
@@ -1444,15 +1202,16 @@ impl<'a> Walker<'a> {
         let operand_form = self.form(operand);
         // `(void *) (uintptr_t) x`: after a pointer the lexer reads the next
         // type as the arguments of a call.
+        let applies = self.language.name != "objc" && self.c_has_kind(ty, "pointer");
         let inner = self.children(operand).into_iter().find(|&child| matches!(self.kind(child), "cast_type" | "user_cast_head"));
-        if let Some(inner) = inner.filter(|_| self.c_has_kind(ty, "pointer")) {
+        if let Some(inner) = inner.filter(|_| applies) {
             let words = self.c_words_of(inner);
             let index = self.push_call(".call".to_string(), self.line(inner));
             return Some(format!("[\"m\",[{ty_form},[\"c\",{index},0,[{}]],{operand_form}]]", self.c_param_form(&words)));
         }
         // `(char *)(p + 1)`: after a pointer the lexer reads the group as the
-        // arguments of a call, in Objective-C after every type.
-        if self.kind(operand) == "parenthesized_expression" && (self.language.name == "objc" || self.c_has_kind(ty, "pointer")) {
+        // arguments of a call.
+        if self.kind(operand) == "parenthesized_expression" && applies {
             let line = self.line(id);
             let idx = self.push_call(".call".to_string(), line);
             return Some(format!("[\"c\",{idx},{ty_form},[{operand_form}]]"));
@@ -1949,7 +1708,11 @@ impl<'a> Walker<'a> {
         // is the owner, and without it `this->x` in the body could not find
         // the field.
         let mut owner = if self.frame().container { self.frame().class.clone() } else { String::new() };
-        if owner.is_empty() {
+        let mut name = name;
+        if let Some((class, method)) = declarator.filter(|_| self.language.name == "objc").and_then(|node| self.objc_scoped_function(node)) {
+            self.push_call(format!("{class}.{method}"), line);
+            (owner, name) = (class, method);
+        } else if owner.is_empty() {
             if let Some(scoped) = scoped {
                 if let Some(path) = self.c_path(scoped) {
                     owner = path.rsplit('.').nth(1).unwrap_or("").to_string();
@@ -1998,6 +1761,9 @@ impl<'a> Walker<'a> {
             }
         }
         self.stack.push(Frame { node: id, symbol: index, class: owner, receiver: String::new(), container: false, defines: Some(index) });
+        if self.language.name == "objc" {
+            self.objc_parameter_declarations(id);
+        }
     }
 
     /// The parameter types of a C-family parameter list, joined by commas: the
@@ -2182,6 +1948,9 @@ impl<'a> Walker<'a> {
         // `int x;`, `Foo* p;`, `static const int N = 3;`. A method
         // declaration has a parameter list and is not a field.
         let owner = self.frame().class.clone();
+        if self.language.name == "objc" {
+            self.objc_member_values(body);
+        }
         if !owner.is_empty() {
             for child in self.children(body) {
                 // A method declaration has a parameter list; a function
@@ -2346,6 +2115,12 @@ impl<'a> Walker<'a> {
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
             if apart.contains(&node) {
+                continue;
+            }
+            // What a function in a record holds is its own.
+            if self.language.name == "objc"
+                && matches!(self.kind(node), "function_definition" | "user_function" | "static_user_function" | "cpp_constructor" | "template_member" | "access_label")
+            {
                 continue;
             }
             // `BIT(persist);` in a struct body: a member the lexer reads as a
@@ -2716,11 +2491,12 @@ impl<'a> Walker<'a> {
                 .filter(|&child| !self.is_layout(child) && self.kind(child) != "=")
                 .collect();
             let suffix = *kids.iter().find(|&&child| self.kind(child) == "array_suffix")?;
-            let index = self
-                .children(suffix)
-                .into_iter()
-                .find(|&child| !self.is_layout(child))?;
-            let mut out = format!("[\"t\",[{}]]", self.form(index));
+            // `[0 ... (N - 1)] = x` has an index at both ends.
+            let mut ends = self.children(suffix);
+            ends.retain(|&child| !self.is_layout(child) && self.kind(child) != "...");
+            let ends: Vec<String> = ends.into_iter().map(|child| self.form(child)).collect();
+            let index = if ends.len() > 1 { super::objc::mixed(ends) } else { ends.into_iter().next()? };
+            let mut out = format!("[\"t\",[{index}]]");
             let Some(&value) = kids.iter().find(|&&child| child != suffix) else { return Some(out) };
             let form = self.form(value);
             if form == "0" && !self.c_writes_a_constant(value) {
@@ -2906,26 +2682,15 @@ impl<'a> Walker<'a> {
     /// guard pairs. Read as an anonymous value it wrote no call at all, so
     /// every message line was a row nothing could pair.
     pub(crate) fn c_message_form(&mut self, id: u32) -> Option<String> {
-        let kids: Vec<u32> = self
-            .children(id)
-            .into_iter()
-            .filter(|&child| {
-                !self.is_layout(child)
-                    || matches!(self.kind(child), "nil" | "YES" | "NO" | "self" | "super")
-                    || (self.colon_follows(child)
-                        && self.text_string(child).bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
-            })
-            .collect();
+        let kids: Vec<u32> = self.children(id).into_iter().filter(|&child| !matches!(self.kind(child), "[" | "]")).collect();
         let (&receiver, selector_parts) = kids.split_first()?;
         // `[[Greeter alloc] initWithName:@"world"]`: a receiver that is itself
         // a message is a call of its own, so it is read as a value. A plain
         // name or member path is written as the name, which is what the
         // one-pass reader puts in the receiver slot.
-        let receiver_value = if matches!(self.kind(receiver), "message" | "call_expression") {
+        let receiver_value = if matches!(self.kind(receiver), "message" | "call_expression") || self.language.name == "objc" && self.kind(receiver) == "subscript_expression" {
             self.form(receiver)
-        } else if self.children(receiver).iter().any(|&c| self.kind(c) == "type_name")
-            || self.text_string(receiver).contains('<')
-        {
+        } else if self.kind(receiver) == "generic_receiver" {
             let parts = self.c_objc_decl_parts(receiver);
             if parts.len() > 1 {
                 format!("[\"m\",[{}]]", parts.join(","))
@@ -2934,7 +2699,7 @@ impl<'a> Walker<'a> {
             }
         } else {
             match self.c_receiver_path(receiver) {
-                Some(path) if !path.is_empty() => {
+                Some(path) if !path.is_empty() && !path.starts_with('.') => {
                     let mut form = String::from("[\"n\",");
                     push_string(&mut form, &path);
                     form.push(']');
@@ -2945,7 +2710,27 @@ impl<'a> Walker<'a> {
         };
         let mut selector = String::new();
         let mut args: Vec<String> = Vec::new();
+        // `a:x, y b:z`: a value follows each colon and comma, and any other
+        // word names the next part of the selector.
+        let mut value_next = false;
         for &kid in selector_parts {
+            match self.kind(kid) {
+                ":" => {
+                    selector.push(':');
+                    value_next = true;
+                }
+                "," => value_next = true,
+                _ if value_next => {
+                    let value = self.form(kid);
+                    args.push(value);
+                    value_next = false;
+                }
+                // `[x f:@"%@" VERSION]`: the preprocessor joins the pieces.
+                "trailing_macro" => {
+                    let last = args.pop();
+                    args.push(super::objc::mixed(last.into_iter().chain([self.c_param_form(&self.c_words_of(kid))]).collect()));
+                }
+                _ => selector.push_str(&self.text_string(kid)),
             // A name with a `:` after it is a keyword part of the selector
             // (`insertObject:`); every other node is an argument of the part
             // before it.
