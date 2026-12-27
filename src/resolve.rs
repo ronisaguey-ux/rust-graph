@@ -34,15 +34,27 @@ mod form {
         Null,
         Bool,
         Num(u32),
-        Str(String),
+        /// The tags are one character, so of a string only that is kept: `None`
+        /// is any other one.
+        Str(Option<char>),
         List(Vec<Value>),
     }
 
+    /// The values of a list, given as the text between its brackets.
     pub fn parse(text: &str) -> Option<Value> {
         let mut reader = Reader { bytes: text.as_bytes(), pos: 0 };
-        let value = reader.value()?;
+        let mut items = Vec::new();
         reader.space();
-        (reader.pos == reader.bytes.len()).then_some(value)
+        while reader.pos < reader.bytes.len() || !items.is_empty() {
+            items.push(reader.value()?);
+            reader.space();
+            match reader.bytes.get(reader.pos) {
+                None => break,
+                Some(b',') => reader.pos += 1,
+                Some(_) => return None,
+            }
+        }
+        Some(Value::List(items))
     }
 
     struct Reader<'a> {
@@ -115,38 +127,40 @@ mod form {
             }
         }
 
-        fn string(&mut self) -> Option<String> {
+        fn string(&mut self) -> Option<Option<char>> {
             self.pos += 1;
-            let mut out = String::new();
+            let (mut only, mut length) = (None, 0usize);
             loop {
                 let byte = *self.bytes.get(self.pos)?;
                 self.pos += 1;
-                match byte {
-                    b'"' => return Some(out),
+                let read = match byte {
+                    b'"' => return Some(only.filter(|_| length == 1)),
                     b'\\' => {
                         let escape = *self.bytes.get(self.pos)?;
                         self.pos += 1;
                         match escape {
-                            b'"' => out.push('"'),
-                            b'\\' => out.push('\\'),
-                            b'/' => out.push('/'),
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
+                            b'"' => '"',
+                            b'\\' => '\\',
+                            b'/' => '/',
+                            b'n' => '\n',
+                            b'r' => '\r',
+                            b't' => '\t',
                             b'u' => {
                                 let hex = self.bytes.get(self.pos..self.pos + 4)?;
                                 self.pos += 4;
                                 let code = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-                                out.push(char::from_u32(code)?);
+                                char::from_u32(code)?
                             }
                             _ => return None,
                         }
                     }
                     byte if byte < 0x20 => return None,
                     // Only the ASCII forms are read (a tag, a call index); a
-                    // multi-byte name is copied byte by byte and never compared.
-                    byte => out.push(char::from(byte)),
-                }
+                    // multi-byte name is taken byte by byte and never compared.
+                    byte => char::from(byte),
+                };
+                only = Some(read);
+                length += 1;
             }
         }
     }
@@ -156,14 +170,14 @@ mod form {
 /// on, when the walk recorded one: `A().run` holds `0` at the index of `.run`,
 /// and `None` everywhere the receiver is not a call.
 ///
-/// The stored field is the inside of the array — the pipeline writes the
-/// brackets around it — so it is wrapped before it is read.
+/// The stored field is the inside of the array: the pipeline writes the
+/// brackets around it.
 pub fn receiver_calls(events: &str) -> Vec<Option<u32>> {
     let mut out: Vec<Option<u32>> = Vec::new();
     if events.is_empty() {
         return out;
     }
-    if let Some(value) = form::parse(&format!("[{events}]")) {
+    if let Some(value) = form::parse(events) {
         collect_receivers(&value, &mut out);
     }
     out
@@ -171,11 +185,11 @@ pub fn receiver_calls(events: &str) -> Vec<Option<u32>> {
 
 fn collect_receivers(value: &form::Value, out: &mut Vec<Option<u32>>) {
     let form::Value::List(items) = value else { return };
-    if matches!(items.first(), Some(form::Value::Str(tag)) if tag == "c") {
+    if matches!(items.first(), Some(form::Value::Str(Some('c')))) {
         if let Some(form::Value::Num(index)) = items.get(1) {
             let receiver = match items.get(2) {
                 Some(form::Value::List(inner)) => match (inner.first(), inner.get(1)) {
-                    (Some(form::Value::Str(tag)), Some(form::Value::Num(call))) if tag == "c" => Some(*call),
+                    (Some(form::Value::Str(Some('c'))), Some(form::Value::Num(call))) => Some(*call),
                     _ => None,
                 },
                 _ => None,
@@ -208,26 +222,26 @@ fn returns_of(events: &str) -> Vec<Option<u32>> {
     if events.is_empty() {
         return out;
     }
-    let Some(form::Value::List(items)) = form::parse(&format!("[{events}]")) else {
+    let Some(form::Value::List(items)) = form::parse(events) else {
         return out;
     };
     for item in &items {
         let form::Value::List(parts) = item else { continue };
-        if !matches!(parts.first(), Some(form::Value::Str(tag)) if tag == "r") {
+        if !matches!(parts.first(), Some(form::Value::Str(Some('r')))) {
             continue;
         }
         let Some(form::Value::Num(line)) = parts.get(1) else { continue };
         // A macro event re-emits the tokens it expands (`["m", ...]`); it is
         // not a `return` of its own.
-        if matches!(parts.get(2), Some(form::Value::List(inner)) if matches!(inner.first(), Some(form::Value::Str(tag)) if tag == "m")) {
+        if matches!(parts.get(2), Some(form::Value::List(inner)) if matches!(inner.first(), Some(form::Value::Str(Some('m'))))) {
             continue;
         }
         let value = match parts.get(2) {
             Some(form::Value::List(inner)) => match (inner.first(), inner.get(1)) {
                 // A mirror of the line's tokens repeats the same return; it is
                 // not a second value that leaves the class open.
-                (Some(form::Value::Str(tag)), _) if tag == "m" => continue,
-                (Some(form::Value::Str(tag)), Some(form::Value::Num(call))) if tag == "c" => Some(*call),
+                (Some(form::Value::Str(Some('m'))), _) => continue,
+                (Some(form::Value::Str(Some('c'))), Some(form::Value::Num(call))) => Some(*call),
                 _ => None,
             },
             _ => None,
@@ -2437,5 +2451,18 @@ mod tests {
             }
         }
         assert!(source.asked <= 200, "the imports of 200 files were read {} times", source.asked);
+    }
+
+    #[test]
+    fn events_are_read_for_the_calls_they_hold() {
+        // `A().run()`, as a statement and as what is returned.
+        let events = r#"["e",3,["c",1,["c",0]]], ["r",4,["c",1,["c",0]]]"#;
+        assert_eq!(receiver_calls(events), [None, Some(0)]);
+        assert_eq!(returns_of(events), [Some(1)]);
+        assert_eq!(receiver_calls(r#"["\u0063",1,["c",0]]"#), [None, Some(0)], "an escaped tag");
+        assert_eq!(receiver_calls(r#"["cc",1,["c",0]],["",2],["ç",3]"#), [None], "other strings are no tags");
+        for broken in ["", " ", "1,", "1]", r#"["c",1"#, r#"["c",1]]"#, r#"["c",1.5]"#, r#"["c",-1]"#, r#"["c",1,"a"#, "[,]"] {
+            assert!(receiver_calls(broken).is_empty(), "{broken}");
+        }
     }
 }
