@@ -218,74 +218,174 @@ impl Walker<'_> {
     // ---- patterns ----
 
     fn ocaml_pattern(&self, id: u32, depth: u32) -> Pattern {
-        for idx in 0..n_lines {
-            let raw = lines[idx];
-            if !source_lines[idx].is_ascii() {
-                let tr = raw.trim();
-                if let Some(rest) = tr.strip_prefix("let ") {
-                    if let Some((lhs, _)) = rest.split_once('=') {
-                        let nm = lhs.trim().split_whitespace().next().unwrap_or("");
-                        let ln32 = (idx + 1) as u32;
-                        let val = collect_oc_val(&lines, idx, idx + 1, false);
-                        let target_si = self.facts.symbols.iter().position(|s| s.name == nm && (s.line as i32 - ln32 as i32).abs() <= 1).unwrap_or(top_si);
-                        extra_sym.push((target_si, format!(r#"["r",{ln32},{val},0]"#)));
-                    }
-                }
-            }
-        }
+        pattern(self.ocaml_bits(id, depth), self.line(id))
+    }
 
-        for (idx, &raw) in lines.iter().enumerate() {
-            let tr = raw.trim();
-            let rest_opt = tr.strip_prefix("module ").or_else(|| tr.strip_prefix("let module "));
-            if let Some(rest) = rest_opt {
-                if let Some((lhs, rhs)) = rest.split_once('=') {
-                    let name = lhs.trim();
-                    // `module Vars =` may leave its functor to the next line.
-                    let rtr = Some(rhs.trim())
-                        .filter(|rhs| !rhs.is_empty())
-                        .unwrap_or_else(|| lines[idx + 1..].iter().map(|line| line.trim()).find(|line| !line.is_empty()).unwrap_or(""));
-                    if !name.is_empty()
-                        && name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-                        && rtr.contains('(')
-                    {
-                        if let Some((before_p, _)) = rtr.split_once('(') {
-                            let fpath = before_p.trim();
-                            let ty = fpath.rsplit('.').next().unwrap_or(fpath).trim();
-                            if !ty.is_empty()
-                                && ty.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-                            {
-                                self.facts.vars.push((name.to_string(), ty.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    fn ocaml_bits(&self, id: u32, depth: u32) -> Vec<Bit> {
+        let bit = |part: u32| {
+            let mould = match self.kind(part) {
+                "identifier" => Mould::Word(self.text_string(part)),
+                "operator_name" => Mould::Word(self.ocaml_operator_name(part)),
+                "value_name" => Mould::Upper,
+                "." => Mould::Dot,
+                "#" => Mould::Hash,
+                "~" | "?" => Mould::Mark,
+                "label" | "optional_label" => Mould::Label(label_name(self.text(part))),
+                "as" => Mould::As,
+                "," | "|" | ".." | "::" | "-" | "-." | "+" | "+." | "lazy" | "exception" => Mould::Joint,
+                "pattern_group" => Mould::Inner(self.ocaml_group(part, depth + 1)),
+                "pattern_list" | "pattern_array" | "pattern_record" => Mould::Inner(self.ocaml_parts(part, depth + 1)),
+                _ => Mould::Constant,
+            };
+            Bit { mould, line: self.line(part) }
+        };
+        self.children(id).into_iter().map(bit).collect()
+    }
 
-        if !extra_top.is_empty() {
-            let mut hit_any = false;
-            for sym in &mut self.facts.symbols {
-                if sym.name.is_empty() {
-                    hit_any = true;
-                    for ev in &extra_top {
-                        if !sym.events.is_empty() { sym.events.push(','); }
-                        sym.events.push_str(ev);
-                    }
-                }
-            }
-            if !hit_any {
-                let sym = &mut self.facts.symbols[top_si];
-                for ev in &extra_top {
-                    if !sym.events.is_empty() { sym.events.push(','); }
-                    sym.events.push_str(ev);
-                }
+    /// `[a; b]`, `{ size = x; next }`
+    fn ocaml_parts(&self, id: u32, depth: u32) -> Pattern {
+        let mut out = Pattern::default();
+        if depth < MAX_DEPTH {
+            for part in self.children(id).into_iter().filter(|part| self.kind(*part) == "pattern_item") {
+                // `{ size = x }` binds `x`.
+                let inner = self.children(part).into_iter().rev().find(|part| self.kind(*part) == "pattern");
+                out.bind(inner.map_or_else(Vec::new, |inner| self.ocaml_pattern(inner, depth).names));
             }
         }
-        for (si, ev) in extra_sym {
-            if let Some(sym) = self.facts.symbols.get_mut(si) {
-                if !sym.events.is_empty() { sym.events.push(','); }
-                sym.events.push_str(&ev);
+        out
+    }
+
+    /// `(x : t)`, `(x = value)`, `(type a)`, `(module M : S)`, `()`
+    fn ocaml_group(&self, id: u32, depth: u32) -> Pattern {
+        let (parts, line) = (self.children(id), self.line(id));
+        if depth >= MAX_DEPTH {
+            return Pattern::default();
+        }
+        match parts.get(1).map(|part| self.kind(*part)) {
+            Some("pattern") => {
+                let made = self.ocaml_pattern(parts[1], depth);
+                Pattern { default: self.ocaml_value(&parts, depth).map(Box::new), ..made }
+            }
+            // A type takes no value.
+            Some("type" | ")") => Pattern { unit: true, line, ..Pattern::default() },
+            _ => Pattern { line, ..Pattern::default() },
+        }
+    }
+
+    // ---- values ----
+
+    /// `a; let x = b in c`, or a value up to a `;`.
+    fn ocaml_sequence(&self, id: u32, depth: u32) -> Expr {
+        let line = self.line(id);
+        if depth >= MAX_DEPTH {
+            return Expr::nothing(line, line);
+        }
+        let (mut out, mut parts) = (Vec::new(), Vec::new());
+        for part in self.children(id) {
+            match self.kind(part) {
+                ";" if parts.is_empty() => {}
+                ";" => out.push(chain(std::mem::take(&mut parts), line)),
+                "local_binding" => out.push(self.ocaml_bound(part, depth + 1)),
+                _ => parts.push(self.ocaml_part(part, depth + 1)),
             }
         }
+        if !parts.is_empty() {
+            out.push(chain(parts, line));
+        }
+        block(out, line)
+    }
+
+    fn ocaml_part(&self, id: u32, depth: u32) -> Part {
+        let line = self.line(id);
+        let piece = match self.kind(id) {
+            "identifier" => Piece::Word(self.text_string(id)),
+            "operator_name" => Piece::Word(self.ocaml_operator_name(id)),
+            "value_name" => Piece::Upper(self.text_string(id)),
+            "." => Piece::Dot,
+            "#" => Piece::Hash,
+            "power_operator" if self.text(id).starts_with(b"#") => Piece::Hash,
+            "~" | "?" => Piece::Mark,
+            "label" | "optional_label" => Piece::Label(label_name(self.text(id))),
+            "!" | "prefix_operator" | "lazy" | "assert" => Piece::Sign,
+            "new" => Piece::New,
+            "let_expression" => Piece::Value(self.ocaml_sequence(id, depth)),
+            "_" | "true" | "false" | "type_variable" | "polymorphic_variant" | "number" | "string" | "char" | "bad_literal" => {
+                Piece::Value(Expr::nothing(line, line))
+            }
+            _ if self.children(id).is_empty() => Piece::Operator(self.text_string(id)),
+            _ => Piece::Value(self.ocaml_node(id, depth)),
+        };
+        Part { piece, line, end: self.end_line(id) }
+    }
+
+    /// A value that stands in brackets or starts with a keyword.
+    fn ocaml_node(&self, id: u32, depth: u32) -> Expr {
+        let (parts, line, end) = (self.children(id), self.line(id), self.end_line(id));
+        let read = |part: u32| Box::new(self.ocaml_sequence(part, depth));
+        let mut values = parts.iter().copied().filter(|part| matches!(self.kind(*part), "sequence" | "expression")).map(read);
+        let mut value = || values.next().unwrap_or_else(|| Box::new(Expr::nothing(line, line)));
+        let node = match self.kind(id) {
+            "parenthesized" | "begin_block" if parts.len() <= 2 => Node::Unit,
+            "parenthesized" => match self.ocaml_find(&parts, "first_class_module") {
+                Some(module) => {
+                    let shape = self.ocaml_find(&self.children(module), "module_expression").map(|shape| self.ocaml_shape(shape, depth));
+                    return packed(shape.unwrap_or_default(), line, end);
+                }
+                None => return *value(),
+            },
+            "begin_block" => return *value(),
+            "list" | "array" => return list(*value()),
+            // The code of `[%name code]`. A type and a pattern say nothing.
+            "extension" => match parts.get(2).map(|part| self.kind(*part)) {
+                Some(":" | "?") => Node::Constant,
+                _ => return block(self.ocaml_items(id, depth), line),
+            },
+            "record" => {
+                let fields = parts.into_iter().filter(|part| self.kind(*part) == "record_item");
+                return group(fields.map(|part| self.ocaml_field(part, depth)).collect(), line);
+            }
+            "class_object" => return self.ocaml_object(id, depth),
+            "if_expression" => {
+                let (test, then) = (value(), value());
+                Node::If(test, then, values.next())
+            }
+            "match_expression" => Node::Match(value(), self.ocaml_arms(&parts, depth)),
+            "try_expression" => Node::Try(value(), self.ocaml_arms(&parts, depth)),
+            "function_expression" => Node::Function(self.ocaml_arms(&parts, depth)),
+            "fun_expression" => {
+                let bits = self.ocaml_find(&parts, "pattern").map_or_else(Vec::new, |bits| self.ocaml_bits(bits, depth));
+                Node::Fun(params(bits), value())
+            }
+            "while_expression" => Node::While(value(), value()),
+            "for_expression" => {
+                let name = self.ocaml_find(&parts, "pattern").map_or_else(Pattern::default, |name| self.ocaml_pattern(name, depth));
+                let over = group(vec![*value(), *value()], line);
+                Node::For(name, Box::new(over), value())
+            }
+            _ => Node::Constant,
+        };
+        Expr::new(node, line, end)
+    }
+
+    /// `x = value`, `x : t :> u = value`, `x`
+    fn ocaml_field(&self, id: u32, depth: u32) -> Expr {
+        let mut parts = self.children(id);
+        if let Some(value) = self.ocaml_find(&parts, "expression") {
+            return self.ocaml_sequence(value, depth);
+        }
+        parts.retain(|part| !matches!(self.kind(*part), ":" | ":>" | "type_expression"));
+        field(parts.into_iter().map(|part| self.ocaml_part(part, depth)).collect(), self.line(id))
+    }
+
+    fn ocaml_arms(&self, parts: &[u32], depth: u32) -> Vec<Arm> {
+        let arms = parts.iter().filter(|part| self.kind(**part) == "match_arm");
+        let arm = |arm: &u32| {
+            let parts = self.children(*arm);
+            let arrow = parts.iter().position(|part| self.kind(*part) == "->").unwrap_or(parts.len());
+            let pattern = self.ocaml_find(&parts, "pattern").map_or_else(Pattern::default, |pattern| self.ocaml_pattern(pattern, depth));
+            let value = self.ocaml_value(&parts[arrow..], depth).unwrap_or_else(|| Expr::nothing(self.line(*arm), self.line(*arm)));
+            Arm { pattern, test: self.ocaml_value(&parts[..arrow], depth), value }
+        };
+        arms.map(arm).collect()
     }
 }
