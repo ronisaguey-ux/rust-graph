@@ -20,6 +20,14 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **OCaml is read as a language.** Both readers cut a file into the same tokens
+  and build one tree in which operators bind, functors apply and labels name
+  their argument. None of the 355 files of the OCaml corpus falls back to the
+  lexer, 4 did before; of some 9,160 files outside it 21 do instead of 755, all
+  of them samples of syntax errors or of rare syntax. The graph no longer has
+  calls of constructors and types or the same call twice under a shorter name. An
+  audited build of the corpus takes 0.17 s instead of 0.74 s, and the graph of
+  opam is 7 MB instead of 180 MB. The code in `[%name ...]` is read as well.
 - **MATLAB and Octave are read as a language.** Both readers cut a file into the
   same tokens and build one tree, with the classes, methods, commands and blocks
   that were guessed from single lines before. Of the 1,641 files of the MATLAB
