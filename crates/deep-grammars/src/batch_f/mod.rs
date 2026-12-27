@@ -25,6 +25,7 @@ pub mod elm;
 pub mod elm_scan;
 pub mod elm_tokens;
 pub mod matlab;
+pub mod matlab_scan;
 pub mod dart;
 pub mod fortran;
 pub mod fortran_lines;

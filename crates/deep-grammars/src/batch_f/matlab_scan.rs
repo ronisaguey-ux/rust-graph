@@ -198,3 +198,280 @@ fn comment_end(src: &[u8], start: usize) -> usize {
     }
     end
 }
+
+/// What stands in a bracket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// `[a b]`, `{a b}`
+    Elements,
+    /// `@(a, b)`
+    Parameters,
+    /// `(a, b)`, `x{a, b}`
+    Values,
+}
+
+struct Scanner<'a> {
+    src: &'a [u8],
+    at: usize,
+    found: Scan,
+    /// The brackets that are open.
+    open: Vec<(usize, Holds)>,
+    /// A value stands before what comes next.
+    value: bool,
+    /// The lines declare fields: `name size type = value`.
+    fields: bool,
+}
+
+/// Cuts all of `src`.
+pub fn scan(src: &[u8]) -> Scan {
+    let found = Scan { code: Vec::new(), gaps: Vec::new(), mates: Vec::new() };
+    let mut scanner = Scanner { src, at: 0, found, open: Vec::new(), value: false, fields: false };
+    if src.starts_with(b"\xef\xbb\xbf") {
+        scanner.gap(Sort::Blank, 3);
+    }
+    while scanner.at < src.len() {
+        scanner.next();
+    }
+    scanner.found
+}
+
+impl<'a> Scanner<'a> {
+    fn gap(&mut self, sort: Sort, end: usize) {
+        self.found.gaps.push(Raw { sort, start: self.at, end });
+        self.at = end;
+    }
+
+    fn push(&mut self, sort: Sort, end: usize) {
+        self.found.mates.push(self.found.code.len());
+        self.found.code.push(Raw { sort, start: self.at, end });
+        self.at = end;
+    }
+
+    /// The text of the token that is `back` before the next one.
+    fn before(&self, back: usize) -> &'a [u8] {
+        let index = self.found.code.len().checked_sub(back);
+        index.map_or(b"", |index| self.text(index))
+    }
+
+    fn text(&self, index: usize) -> &'a [u8] {
+        self.found.code.get(index).map_or(b"", |token| &self.src[token.start..token.end])
+    }
+
+    fn last(&self) -> Option<Sort> {
+        self.found.code.last().map(|token| token.sort)
+    }
+
+    /// The innermost bracket holds elements.
+    fn is_matrix(&self) -> bool {
+        self.open.last().is_some_and(|(_, holds)| *holds == Holds::Elements)
+    }
+
+    fn next(&mut self) {
+        let (src, start) = (self.src, self.at);
+        match (src[start], at(src, start + 1)) {
+            (b'\n', _) if self.open.is_empty() || self.value && self.is_matrix() => {
+                self.push(Sort::Newline, past(src, start, |byte| is_blank(byte) || byte == b'\n'));
+                self.value = false;
+            }
+            (b'\n', _) => self.gap(Sort::Blank, start + 1),
+            (byte, _) if is_blank(byte) => self.gap(Sort::Blank, past(src, start, is_blank)),
+            (b'%' | b'#', _) => self.gap(Sort::Comment, comment_end(src, start)),
+            (b'.', b'.') if at(src, start + 2) == b'.' => self.gap(Sort::Comment, (line_end(src, start) + 1).min(src.len())),
+            // Old Octave goes on in the next line after a `\`.
+            (b'\\', _) if matches!(at(src, past(src, start + 1, is_blank)), b'\n' | b'%' | b'#') => {
+                self.gap(Sort::Comment, (line_end(src, start) + 1).min(src.len()));
+            }
+            _ => {
+                self.separate();
+                self.code();
+            }
+        }
+    }
+
+    /// Turns the blank before the next token into what separates two elements,
+    /// if it does.
+    fn separate(&mut self) {
+        let apart = self.found.gaps.last().is_some_and(|gap| gap.end == self.at);
+        let (byte, after) = (self.src[self.at], at(self.src, self.at + 1));
+        let begins = match byte {
+            b'\'' | b'"' | b'(' | b'[' | b'{' | b'@' | b'?' => true,
+            b'.' => after.is_ascii_digit(),
+            b'+' | b'-' => !is_blank(after) && !matches!(after, b'=' | b'\n'),
+            b'!' | b'~' => after != b'=',
+            _ => in_word(byte),
+        };
+        if !(apart && begins && self.value && self.is_matrix()) {
+            return;
+        }
+        if let Some(Raw { start, end, .. }) = self.found.gaps.pop() {
+            self.found.mates.push(self.found.code.len());
+            self.found.code.push(Raw { sort: Sort::Space, start, end });
+            self.value = false;
+        }
+    }
+
+    fn code(&mut self) {
+        let (src, start) = (self.src, self.at);
+        match (src[start], at(src, start + 1)) {
+            (b'\'', _) if self.value => self.push(Sort::Operator, start + 1),
+            (b'\'' | b'"', _) => {
+                match quoted(src, start) {
+                    Some(end) => self.push(Sort::Text, end),
+                    None => self.push(Sort::Broken, line_end(src, start)),
+                }
+                self.value = true;
+            }
+            (byte, after) if byte.is_ascii_digit() || byte == b'.' && after.is_ascii_digit() => {
+                self.push(Sort::Number, number_end(src, start));
+                self.value = true;
+            }
+            (byte, _) if starts_word(byte) => self.word(),
+            (byte, _) if byte.is_ascii_punctuation() && !matches!(byte, b'$' | b'`') => self.operator(),
+            _ => self.push(Sort::Other, start + 1),
+        }
+    }
+}
+
+impl Scanner<'_> {
+    fn word(&mut self) {
+        let (src, start) = (self.src, self.at);
+        let end = past(src, start, in_word);
+        let word = &src[start..end];
+        // A class may have a function `end`, which is called for `a(end)`.
+        let named = word == b"end" && (self.before(1) == b"function" || self.open.is_empty() && self.before(1) == b"=");
+        if self.last() == Some(Sort::Operator) && self.before(1) == b"." || named || !is_reserved(word) {
+            if self.open.is_empty() && self.begins() {
+                self.declare(word, end);
+                if let Some((from, to)) = self.argument(end) {
+                    self.push(Sort::Word, end);
+                    self.gap(Sort::Blank, from);
+                    self.push(Sort::Argument, to);
+                    self.value = false;
+                    return;
+                }
+            }
+            self.push(Sort::Word, end);
+            self.value = true;
+            return;
+        }
+        // No bracket holds a statement, so one that is open was never closed. An
+        // `end` alone on its line is no index either.
+        let line = src[..start].iter().rposition(|byte| *byte == b'\n').map_or(0, |newline| newline + 1);
+        let alone = past(src, line, is_blank) == start && matches!(at(src, past(src, end, is_blank)), b'\n' | b';' | 0);
+        if word != b"end" || alone {
+            self.open.clear();
+        }
+        let last = !self.open.is_empty();
+        self.fields &= last || !is_end(word);
+        self.push(if last { Sort::Last } else { Sort::Keyword }, end);
+        self.value = last;
+    }
+
+    /// A statement begins with the next token.
+    fn begins(&self) -> bool {
+        let Some(last) = self.found.code.last() else { return true };
+        let index = self.found.code.len() - 1;
+        match (last.sort, self.text(index)) {
+            (Sort::Newline, _) | (Sort::Operator, b";" | b",") => true,
+            (Sort::Keyword, word) => matches!(word, b"do" | b"else" | b"otherwise" | b"try" | b"unwind_protect" | b"unwind_protect_cleanup"),
+            // `if (a) hold on, end`
+            (Sort::Operator, b")") => {
+                let head = self.found.mates[index].checked_sub(1);
+                head.is_some_and(|head| self.found.code[head].sort == Sort::Keyword && !matches!(self.text(head), b"case" | b"until"))
+            }
+            _ => false,
+        }
+    }
+
+    /// `properties` and `arguments` alone on a line begin a list of fields.
+    fn declare(&mut self, word: &[u8], end: usize) {
+        let next = at(self.src, past(self.src, end, is_blank));
+        let heads = matches!(word, b"properties" | b"arguments") && matches!(next, b'\n' | b'(' | b'%' | b'#');
+        let within: &[u8] = if word == b"properties" { b"classdef" } else { b"function" };
+        self.fields |= heads && self.found.code.iter().rev().any(|token| &self.src[token.start..token.end] == within);
+    }
+
+    /// Where the argument of `hold on` stands, if a word that ends at `end` is
+    /// called like this. A word, a number or a closed text after a word and a
+    /// blank can be nothing else.
+    fn argument(&self, end: usize) -> Option<(usize, usize)> {
+        let (src, from) = (self.src, past(self.src, end, is_blank));
+        let after = at(src, from + 1);
+        let follows = match at(src, from) {
+            byte if starts_word(byte) => !is_reserved(&src[from..past(src, from, in_word)]),
+            byte if byte.is_ascii_digit() => true,
+            b'\'' | b'"' => quoted(src, from).is_some(),
+            b'-' => after.is_ascii_alphabetic(),
+            b'~' => after == b'/',
+            // `cd .`, `cd ..`, `cd ./a`, `cd ../a`, but not `a ./= b`
+            b'.' => {
+                let next = at(src, from + 1 + usize::from(after == b'.'));
+                matches!(next, b'\n' | b';' | 0) || next == b'/' && at(src, from + 2) != b'='
+            }
+            _ => false,
+        };
+        if self.fields || from == end || !follows {
+            return None;
+        }
+        let (mut to, mut next, mut depth) = (from, from, 0usize);
+        while next < src.len() {
+            // `variable x(m, n)`
+            match src[next] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            match src[next] {
+                b'\n' => break,
+                b';' | b',' if depth == 0 => break,
+                b'%' | b'#' if is_blank(src[next - 1]) => break,
+                b'\'' | b'"' => next = quoted(src, next).unwrap_or(next + 1),
+                _ => next += 1,
+            }
+            if !is_blank(src[next - 1]) {
+                to = next;
+            }
+        }
+        Some((from, to))
+    }
+
+    fn operator(&mut self) {
+        let (src, start) = (self.src, self.at);
+        let index = self.found.code.len();
+        let length = OPERATORS.iter().find(|op| src[start..].starts_with(op)).map_or(1, |op| op.len());
+        let follows = at(src, past(src, start + length, is_blank));
+        let value = match &src[start..start + length] {
+            opener @ (b"(" | b"[" | b"{") => {
+                let holds = match opener {
+                    b"(" if self.before(1) == b"@" => Holds::Parameters,
+                    b"[" => Holds::Elements,
+                    b"{" if !self.value => Holds::Elements,
+                    _ => Holds::Values,
+                };
+                self.open.push((index, holds));
+                false
+            }
+            closer @ (b")" | b"]" | b"}") => {
+                let opener: &[u8] = match closer {
+                    b")" => b"(",
+                    b"]" => b"[",
+                    _ => b"{",
+                };
+                let found = self.open.iter().rposition(|(open, _)| self.text(*open) == opener);
+                self.push(Sort::Operator, start + 1);
+                let Some(found) = found else { return };
+                let (open, holds) = self.open[found];
+                self.open.truncate(found);
+                (self.found.mates[index], self.found.mates[open]) = (open, index);
+                self.value = holds != Holds::Parameters;
+                return;
+            }
+            b".'" => true,
+            // `a++` alone, and `a ++ b`
+            b"++" | b"--" => self.value && !(in_word(follows) || matches!(follows, b'(' | b'[' | b'{' | b'.' | b'\'' | b'"' | b'@')),
+            _ => false,
+        };
+        self.push(Sort::Operator, start + length);
+        self.value = value;
+    }
+}
