@@ -1160,6 +1160,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
                 continue;
             }
+            if self.index.families[file as usize] == family("M") {
+                let Outcome::Bound(found) = self.global(file, &base, true) else { continue };
+                if let Some(row) = self.method(found.row.file, &base, name, depth + 1) {
+                    return Some(row);
+                }
+                continue;
+            }
             let imports = self.source.imports_of(file);
             for import in imports.iter().filter(|import| import.alias == base) {
                 if self.index.families[file as usize] == family("LUA") {
@@ -1471,6 +1478,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.class_in(file, hash(class)) {
             return self.method(file, class, name, 0).map(|row| (row, "typed-variable"));
         }
+        // The classes of MATLAB are visible in every file.
+        if facts.tag == "M" {
+            let Outcome::Bound(found) = self.global(file, class, true) else { return None };
+            return self.method(found.row.file, class, name, 0).map(|row| (row, "typed-variable"));
+        }
         // `Child.prototype = Object.create(Parent.prototype)`: the prototype
         // assignment states the base the class syntax would, so a member only
         // declared on the parent is found the same way.
@@ -1765,19 +1777,20 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     /// The tie-breaks for languages whose names are visible without an import.
-    fn global(&self, file: u32, name: &str) -> Outcome {
+    /// A class is one of them only where `classes` are visible that way too.
+    fn global(&self, file: u32, name: &str, classes: bool) -> Outcome {
         let family = self.index.families[file as usize];
         let rows: Vec<Row> = self
             .index
             .named(hash(name))
             .into_iter()
-            .filter(|row| self.index.families[row.file as usize] == family && row.kind != KIND_CLASS)
+            .filter(|row| self.index.families[row.file as usize] == family && (row.kind != KIND_CLASS || classes))
             .collect();
         let dir = parent(&self.index.paths[file as usize]);
         let near: Vec<&Row> = rows.iter().filter(|row| parent(&self.index.paths[row.file as usize]) == dir).collect();
         match (near.as_slice(), rows.as_slice()) {
-            ([one], _) => Outcome::Bound(Bound { row: **one, tag: Tag::Inferred, strategy: "same-directory", constructor: false }),
-            (_, [one]) => Outcome::Bound(Bound { row: *one, tag: Tag::Inferred, strategy: "unique-name", constructor: false }),
+            ([one], _) => Outcome::Bound(Bound { row: **one, tag: Tag::Inferred, strategy: "same-directory", constructor: one.kind == KIND_CLASS }),
+            (_, [one]) => Outcome::Bound(Bound { row: *one, tag: Tag::Inferred, strategy: "unique-name", constructor: one.kind == KIND_CLASS }),
             (_, []) => Outcome::Unknown,
             _ => Outcome::Ambiguous,
         }
@@ -2372,7 +2385,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         if parts.len() == 1 && scope.globals {
-            return self.global(file, parts[0]);
+            return self.global(file, parts[0], facts.tag == "M");
         }
         if facts.tag == "SOL" {
             if let Some((owner, name)) = self.nameable(file, parts[0]).filter(|(owner, _)| *owner != file) {
