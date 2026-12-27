@@ -191,77 +191,93 @@ rust-graph is not a parser runtime that hands you a CST and a query language. It
 
 ## Benchmarks
 
-Measured 2026-12-26 on the Acer box: Linux x86-64, AMD Ryzen 5 7520U (8 logical CPUs), rustc 1.97.1. **rust-graph** is the in-tree release binary built from this branch with `--features deep,parser` (profile `release`, opt-level 3, fat LTO, codegen-units 1, static musl target); it parses and resolves files across worker threads (one per logical CPU by default) with a per-thread size-class allocator. It is invoked as `rust-graph build <root> --no-cache --stdout` with stdout on /dev/null. It runs the whole pipeline for every file: directory walk, language detection, lexing or CST parse, fact extraction, cross-file resolution and JSON serialisation. The four tree-sitter-family harnesses each parse the same file manifest in-process after loading the bytes into memory, three timed passes after a warm-up, reporting the median. That is a parser-only job (plus each library own extraction where it has one); it is **not** an end-to-end code-graph builder. The MB/s columns compare how fast each library does the work it actually ships, and rust-graph pays for walk, facts, resolution and output inside its number. Run the caveat with the table: higher is better, and rust-graph is not given credit for the work the others do not do.
-rust-graph skips files larger than its default 2 MiB limit and reports them as `too_large`; the single 8.4 MB file in the large scenario was measured with `--max-file-bytes 67108864` so it is actually parsed.
+Measured 2026-12-26 on one laptop: Linux x86-64, AMD Ryzen 5 7520U (4 cores, 8 threads), rustc 1.97.1. There are two comparisons because there are two questions. The first asks how fast each project parses, which all five do. The second asks how fast a source tree becomes a code graph, which only rust-graph does.
 
-### All 10 scenarios at a glance — end-to-end throughput in MB/s (higher is better)
+### Parsing only: MB/s on one thread (higher is better)
 
-| # | Scenario | Files | Size | rust-graph | tree-sitter | mesquite | arborium | language-pack |
-|:--:|:--|--:|--:|:--:|:--:|:--:|:--:|:--:|
-| 1 | Python corpus | 2,512 | 38.2 MB | 8.1 | 9.7 | 12.2 | 9.3 | 9.7 |
-| 2 | JavaScript corpus | 1,102 | 8.7 MB | 4.0 | 12.1 | 15.9 | 11.5 | 12.2 |
-| 3 | TypeScript corpus | 1,099 | 6.0 MB | 2.8 | 9.9 | 13.2 | 9.4 | 9.8 |
-| 4 | Rust corpus | 91 | 1.7 MB | 7.5 | 10.9 | 14.7 | 10.1 | 10.2 |
-| 5 | C corpus | 1,842 | 11.4 MB | 21.5 | 3.9 | 0.7 | 3.8 | 5.7 |
-| 6 | Bash corpus | 166 | 988.4 KB | 20.6 | 6.2 | 14.9 | 6.3 | 11.5 |
-| 7 | Polyglot (6 languages mixed) | 6,812 | 66.9 MB | 6.0 | 7.8 | 3.2 | 7.7 | 8.9 |
-| 8 | One large Python file | 1 | 8.4 MB | 0.2 | 9.5 | 11.6 | 9.1 | 9.6 |
-| 9 | 2,000 tiny Python files | 2,000 | 65.8 KB | 1.1 | 6.1 | 7.1 | 5.8 | 6.0 |
-| 10 | Error recovery (broken Python) | 300 | 2.1 MB | 9.6 | 8.6 | 10.6 | 8.4 | 9.0 |
+| Corpus | Files | Size | **rust-graph** | tree-sitter | mesquite | arborium | language-pack | vs fastest rival |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| Python | 2,512 | 38.2 MB | **57.8** | 9.3 | 11.9 | 9.2 | 9.5 | 4.9× |
+| JavaScript | 1,102 | 8.7 MB | **82.9** | 11.8 | 16.3 | 11.4 | 11.8 | 5.1× |
+| TypeScript | 1,099 | 6.0 MB | **69.9** | 9.4 | 13.0 | 9.1 | 9.6 | 5.4× |
+| Rust | 91 | 1.7 MB | **95.7** | 10.6 | 14.2 | 9.8 | 10.3 | 6.7× |
+| C | 1,842 | 11.4 MB | **77.6** | 3.9 | 0.67 | 3.9 | 5.5 | 14.2× |
+| Bash | 166 | 988.4 KB | **108.4** | 6.2 | 15.3 | 6.1 | 11.1 | 7.1× |
+| One 8.4 MB Python file | 1 | 8.4 MB | **58.3** | 9.3 | 11.5 | 9.0 | 9.4 | 5.1× |
+| 2,000 tiny Python files | 2,000 | 65.8 KB | **34.2** | 5.9 | 7.3 | 5.8 | 6.0 | 4.7× |
+| Broken Python (error recovery) | 300 | 2.1 MB | **58.7** | 8.3 | 10.4 | 8.2 | 8.7 | 5.6× |
 
-### Per-language detail
+How it was run, the same for all five:
 
-| Language | Files | Size | rust-graph | tree-sitter | mesquite | arborium | language-pack |
-|:--|--:|--:|:--:|:--:|:--:|:--:|:--:|
-| Python | 2,512 | 38.2 MB | 8.1 | 9.7 | 12.2 | 9.3 | 9.7 |
-| JavaScript | 1,102 | 8.7 MB | 4.0 | 12.1 | 15.9 | 11.5 | 12.2 |
-| TypeScript | 1,099 | 6.0 MB | 2.8 | 9.9 | 13.2 | 9.4 | 9.8 |
-| Rust | 91 | 1.7 MB | 7.5 | 10.9 | 14.7 | 10.1 | 10.2 |
-| C | 1,842 | 11.4 MB | 21.5 | 3.9 | 0.7 | 3.8 | 5.7 |
-| Bash | 166 | 1.0 MB | 20.6 | 6.2 | 14.9 | 6.3 | 11.5 |
+- the same list of files, read into memory before the clock starts, on one thread pinned to one core;
+- one untimed pass over the corpus, then timed passes; MB/s is all bytes over the sum of all timed parses, not the best run;
+- three processes per tool with the order rotated, and the table shows the median;
+- every tool built with opt-level 3, fat LTO and one codegen unit.
 
-### Polyglot corpus detail
+rust-graph here is `rust-graph-deep-scan bench LIST --rounds N`: source bytes in, complete syntax tree out. No fact extraction is in the number.
 
-| Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
-|:--|:--:|:--:|:--:|:--:|:--:|
-| Throughput (MB/s) | 6.0 | 7.8 | 3.2 | 7.7 | 8.9 |
-| Files per second | 616 | 795 | 323 | 783 | 910 |
-| Peak RSS (MB) | 259.5 | 85.5 | 88.5 | 86.7 | 88.6 |
+What the table does not say: the trees are not identical. rust-graph has its own grammars, built for extracting facts, while the other four share the tree-sitter grammars and node types. Each tool uses its own API as intended, so rust-graph reuses one workspace between files. The tools also disagree on which files contain errors, and on Bash rust-graph flags more:
 
-### Large single file (8.4 MB Python)
+| Files flagged with a syntax error | rust-graph | tree-sitter | mesquite | arborium | language-pack |
+|:--|--:|--:|--:|--:|--:|
+| Python (2,512 files) | 2 | 3 | 3 | 3 | 3 |
+| JavaScript (1,102 files) | 1 | 0 | 0 | 0 | 0 |
+| TypeScript (1,099 files) | 3 | 5 | 5 | 11 | 5 |
+| Rust (91 files) | 0 | 0 | 0 | 0 | 0 |
+| C (1,842 files) | 52 | 266 | 266 | 266 | 266 |
+| Bash (166 files) | 36 | 19 | 19 | 20 | 18 |
+| One 8.4 MB Python file (1 file) | 0 | 1 | 1 | 1 | 1 |
+| 2,000 tiny Python files (2,000 files) | 0 | 0 | 0 | 0 | 0 |
+| Broken Python (error recovery) (300 files) | 300 | 300 | 300 | 300 | 300 |
 
-| Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
-|:--|:--:|:--:|:--:|:--:|:--:|
-| Per-file latency | 38,015 ms | 891 ms | 727 ms | 926 ms | 876 ms |
-| Throughput (MB/s) | 0.22 | 9.47 | 11.59 | 9.14 | 9.62 |
-| Peak RSS (MB) | 180.5 | 243.1 | 287.4 | 243.2 | 244.0 |
+Memory includes the source files, which every tool holds in memory:
 
-### Error recovery — truncated and broken Python files
+| Peak memory while parsing, MB | **rust-graph** | tree-sitter | mesquite | arborium | language-pack |
+|:--|--:|--:|--:|--:|--:|
+| Python | **46.5** | 52.5 | 58.8 | 52.5 | 54.6 |
+| JavaScript | **12.6** | 14.2 | 18.5 | 14.2 | 16.5 |
+| TypeScript | **10.3** | 13.9 | 17.6 | 13.9 | 16.3 |
+| Rust | **6.6** | 12.5 | 16.8 | 13.5 | 16.1 |
+| C | **18.6** | 23.8 | 29.6 | 23.8 | 25.7 |
+| Bash | **5.1** | 9.8 | 14.2 | 9.8 | 12.2 |
+| One 8.4 MB Python file | **91.4** | 243.0 | 288.0 | 243.0 | 244.5 |
+| 2,000 tiny Python files | **2.7** | 3.8 | 7.6 | 3.7 | 6.0 |
+| Broken Python (error recovery) | **5.9** | 9.9 | 14.5 | 9.6 | 12.1 |
 
-| Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
-|:--|:--:|:--:|:--:|:--:|:--:|
-| Throughput (MB/s) | 9.6 | 8.6 | 10.6 | 8.4 | 9.0 |
-| Files per second | 1,373 | 1,223 | 1,510 | 1,199 | 1,290 |
-| Files flagged with errors | n/a | 300 | 300 | 300 | 300 |
+### From a source tree to a code graph
 
-### Many tiny files (2,000 Python files ~40 bytes each)
+| Tree | Files | Size | rust-graph, 8 threads | rust-graph, 1 thread | Wall time | Peak memory | tree-sitter | mesquite | arborium | language-pack |
+|:--|--:|--:|--:|--:|--:|--:|:--:|:--:|:--:|:--:|
+| Python | 2,510 | 38.2 MB | **7.7 MB/s** | 3.1 MB/s | 4.96 s | 163 MB | n/a | n/a | n/a | n/a |
+| JavaScript | 1,102 | 8.7 MB | **3.8 MB/s** | 1.7 MB/s | 2.31 s | 149 MB | n/a | n/a | n/a | n/a |
+| TypeScript | 1,099 | 6.0 MB | **2.7 MB/s** | 1.4 MB/s | 2.24 s | 168 MB | n/a | n/a | n/a | n/a |
+| Rust | 91 | 1.7 MB | **7.4 MB/s** | 2.6 MB/s | 228 ms | 34 MB | n/a | n/a | n/a | n/a |
+| C | 1,842 | 11.4 MB | **20.9 MB/s** | 10.8 MB/s | 543 ms | 65 MB | n/a | n/a | n/a | n/a |
+| Bash | 166 | 988.4 KB | **19.5 MB/s** | 12.2 MB/s | 51 ms | 10 MB | n/a | n/a | n/a | n/a |
+| All six mixed | 6,810 | 66.9 MB | **5.8 MB/s** | 2.7 MB/s | 11.56 s | 259 MB | n/a | n/a | n/a | n/a |
+| One 8.4 MB Python file | 1 | 8.4 MB | **2.2 MB/s** | 2.3 MB/s | 3.84 s | 188 MB | n/a | n/a | n/a | n/a |
+| 2,000 tiny Python files | 2,000 | 65.8 KB | **1.1 MB/s** | 0.86 MB/s | 59 ms | 15 MB | n/a | n/a | n/a | n/a |
+| Broken Python (error recovery) | 300 | 2.1 MB | **9.0 MB/s** | 4.3 MB/s | 233 ms | 26 MB | n/a | n/a | n/a | n/a |
 
-| Metric | rust-graph | tree-sitter | mesquite | arborium | language-pack |
-|:--|:--:|:--:|:--:|:--:|:--:|
-| Files per second | 34,513 | 185,951 | 214,704 | 175,113 | 183,285 |
-| Throughput (MB/s) | 1.14 | 6.12 | 7.06 | 5.76 | 6.03 |
+**n/a**: the other four are parser libraries. None of them ships the rest of the job (file walk, language detection, symbol and call facts, cross-file resolution, a graph written as JSON), so there is nothing to time. tree-sitter-language-pack does detect languages and outline single files, but it does not link files.
 
-### Cold start — process launch plus one tiny Python file (median ms, lower is better)
+These runs are `rust-graph build TREE --no-cache --stdout`, median of five. They include everything from walking the directory to writing the JSON. Do not compare them with the parsing table: this is several times more work per byte. `auto` read C and Bash with the lexer, and Python, JavaScript, TypeScript and Rust with the CST parser. It went back to the lexer for 2 of the 91 Rust files and for 185 of the 300 broken Python files. The 8.4 MB file needs `--max-file-bytes 67108864`, because the default limit is 2 MiB. The Python tree has two files fewer than above: the walk skips directories named `venv`.
 
-| rust-graph | tree-sitter | mesquite | arborium | language-pack |
-|:--:|:--:|:--:|:--:|:--:|
-| 2.1 | 1.33 | 2.91 | 1.71 | 9.03 |
+### What comes out
 
-### Peak memory on the polyglot run (MB, VmHWM, lower is better)
+| Tree | Symbols | Edges | of which calls | across files | Rebuild, nothing changed |
+|:--|--:|--:|--:|--:|--:|
+| Python | 101,565 | 210,588 | 177,242 | 56,048 | 1.88 s (cold 5.03 s) |
+| JavaScript | 19,782 | 49,963 | 38,183 | 16,775 | 1.48 s (cold 2.33 s) |
+| TypeScript | 30,185 | 81,342 | 62,094 | 993 | 1.37 s (cold 2.33 s) |
+| Rust | 4,246 | 7,095 | 7,000 | 395 | 87 ms (cold 238 ms) |
+| C | 9,963 | 43,828 | 43,828 | 29,820 | 331 ms (cold 569 ms) |
+| Bash | 668 | 1,204 | 1,182 | 0 | 24 ms (cold 57 ms) |
+| All six mixed | 166,409 | 394,131 | 329,640 | 104,156 | 5.90 s (cold 11.77 s) |
 
-| rust-graph | tree-sitter | mesquite | arborium | language-pack |
-|:--:|:--:|:--:|:--:|:--:|
-| 259.5 | 85.5 | 88.5 | 86.7 | 88.6 |
+- **Same tree, same graph.** Every tree above was built with 8, 3 and 1 threads and gave the same bytes each time, apart from the `micros` timing on each source row.
+- **Rebuilds skip parsing.** Files whose SHA-256 is unchanged come from `facts.pack`; resolution always runs over the whole tree.
+- **43 languages, no dependencies, one static binary.** Nothing to download, and no C compiler.
 
 ## Where the work stands
 
