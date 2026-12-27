@@ -9741,8 +9741,8 @@ fn dotted_piece(text: &str) -> bool {
                 // value is an assignment of its own, and the one-pass lexer
                 // reads that binder into the value. Transpiled CommonJS does
                 // this on nearly every module, and the CST wrote the inner
-                // value alone.
-                if self.is_js() {
+                // value alone. `mark = found->mark = at + 2` in C is the same.
+                if self.is_js() || matches!(self.facts.tag.as_str(), "C" | "CPP" | "OBJC") {
                     let binder = self.form(children[0]);
                     if binder != "0" {
                         return format!("[\"m\",[{binder},{value}]]");
