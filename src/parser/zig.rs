@@ -393,3 +393,396 @@ impl<'a> Reader<'a> {
                 self.bump();
                 let value = self.expression();
                 items.push(Expr::pair(declared(name, None, line), value));
+            } else if self.starts() && !(self.peek(0) == b"*" && matches!(self.peek(1), b"]" | b":")) {
+                items.push(self.expression());
+            } else {
+                self.bump();
+            }
+        }
+        self.accept(close);
+        items
+    }
+
+    fn expression(&mut self) -> Expr {
+        self.deeper(|reader| {
+            let first = reader.operand(true);
+            reader.chain(first, true)
+        })
+    }
+
+    /// The type of a name or of what a function results in: it ends before a
+    /// `=` and before a `{`.
+    fn typed(&mut self) -> Expr {
+        self.deeper(|reader| {
+            let first = reader.operand(false);
+            reader.chain(first, false)
+        })
+    }
+
+    /// `left` and the operators that follow it.
+    fn chain(&mut self, mut left: Expr, makes: bool) -> Expr {
+        loop {
+            match self.peek(0) {
+                b"orelse" => {
+                    self.bump();
+                    let right = self.deeper(|reader| reader.operand(makes));
+                    left = fallback(left, right);
+                }
+                b"catch" => {
+                    self.bump();
+                    let line = self.here();
+                    let binds = self.failed(line);
+                    let right = self.deeper(|reader| reader.operand(makes));
+                    left = fallback(left, within(binds, right));
+                }
+                b".." | b"..." => {
+                    self.bump();
+                    if self.starts() {
+                        let right = self.deeper(|reader| reader.operand(makes));
+                        left = Expr::infix(left, right);
+                    }
+                }
+                op if is_infix(op) || op == b"!" => {
+                    self.bump();
+                    let right = self.deeper(|reader| reader.operand(makes));
+                    left = Expr::infix(left, right);
+                }
+                _ => return left,
+            }
+        }
+    }
+
+    /// `|a, *b|`
+    fn names(&mut self) -> Names<'a> {
+        let mut names = Vec::new();
+        if self.accept(b"|") {
+            while self.sort().is_some() && !self.accept(b"|") {
+                if self.is_name(0) {
+                    names.push((self.peek(0), self.here()));
+                }
+                self.bump();
+            }
+        }
+        names
+    }
+
+    /// The error that `|a|` names.
+    fn failed(&mut self, line: u32) -> Option<Expr> {
+        let names = self.names();
+        (!names.is_empty()).then(|| captured(&names, vec![Expr::nothing(line, line)], line))
+    }
+
+    /// `(test)`, and what `|a|` after it stands for.
+    fn head(&mut self) -> (Vec<Expr>, Names<'a>) {
+        let items = self.list(b"(", b")");
+        (items, self.names())
+    }
+
+    /// What an `if` or a loop does: a statement or a value.
+    fn body(&mut self) -> Expr {
+        match self.peek(0) {
+            b"defer" | b"errdefer" => self.deeper(Self::statement),
+            _ => self.deeper(Self::stated),
+        }
+    }
+
+    /// `if (a) |b| c else if (d) e else f`. A chain may have any length.
+    fn chosen(&mut self, line: u32, makes: bool) -> Expr {
+        let mut arms = Vec::new();
+        while self.accept(b"if") {
+            let at = self.line;
+            let (test, names) = self.head();
+            let test = Expr::list(test, false, at, self.line);
+            let test = if names.is_empty() { test } else { captured(&names, vec![test], at) };
+            arms.push((Some(test), if makes { self.body() } else { self.typed() }));
+            if self.peek(0) != b"else" || self.peek(1) != b"if" {
+                if makes {
+                    arms.extend(self.other().map(|other| (None, other)));
+                } else if self.accept(b"else") {
+                    self.names();
+                    arms.push((None, self.typed()));
+                }
+                break;
+            }
+            self.bump();
+        }
+        choice(arms, line, self.line)
+    }
+
+    /// `else |a| b`
+    fn other(&mut self) -> Option<Expr> {
+        self.accept(b"else").then(|| {
+            let line = self.line;
+            let binds = self.failed(line);
+            within(binds, self.body())
+        })
+    }
+
+    /// A value with the signs before it, and the calls, the subscripts and the
+    /// members behind it. `makes` is false where `T {` starts a body.
+    fn operand(&mut self, makes: bool) -> Expr {
+        let line = self.here();
+        match self.peek(0) {
+            b"*" | b"**" => {
+                self.bump();
+                self.pointed();
+                self.prefixed(line, makes)
+            }
+            b"&" | b"?" | b"!" | b"-" | b"-%" | b"~" | b"try" | b"comptime" | b"nosuspend" | b"resume" | b"suspend" => {
+                self.bump();
+                self.prefixed(line, makes)
+            }
+            b"async" | b"await" if waits(self.peek(0), &self.src[self.toks[self.at].end..]) => {
+                self.bump();
+                self.prefixed(line, makes)
+            }
+            b"[" => {
+                let sizes = self.list(b"[", b"]");
+                self.pointed();
+                let of = if self.starts() { self.deeper(|reader| reader.operand(false)) } else { Expr::nothing(line, line) };
+                let found = array(of, sizes, line, self.line);
+                self.behind(found, makes)
+            }
+            b"if" if !makes => self.chosen(line, false),
+            _ => {
+                let first = self.atom(line);
+                self.behind(first, makes)
+            }
+        }
+    }
+
+    /// `const align(a)` behind the `*` or the `]` of a pointer.
+    fn pointed(&mut self) {
+        while matches!(self.peek(0), b"const" | b"volatile" | b"allowzero" | b"align" | b"addrspace") {
+            if matches!(self.peek(0), b"align" | b"addrspace") {
+                self.clauses();
+            } else {
+                self.bump();
+            }
+        }
+    }
+
+    fn prefixed(&mut self, line: u32, makes: bool) -> Expr {
+        let inner = self.deeper(|reader| reader.operand(makes));
+        Expr { line, ..inner }
+    }
+
+    /// `left(a)`, `left[a]`, `left{ a }`, `left.a`
+    fn behind(&mut self, mut left: Expr, makes: bool) -> Expr {
+        loop {
+            left = match self.peek(0) {
+                b"(" => {
+                    let path = self.toks.get(self.at + 1).filter(|token| token.sort == Sort::Text);
+                    let path = path.and_then(|token| quoted(&self.src[token.start..token.end]));
+                    let args = self.list(b"(", b")");
+                    call(left, args, path, self.line)
+                }
+                b"[" => {
+                    let line = left.line;
+                    let inner = self.list(b"[", b"]");
+                    Expr::new(Node::Index(Box::new(left), inner), line, self.line)
+                }
+                b"{" if makes => {
+                    let items = self.list(b"{", b"}");
+                    made(left, items, self.line)
+                }
+                b".*" | b".?" => {
+                    self.bump();
+                    left
+                }
+                b"." if self.toks.get(self.at + 1).is_some_and(|token| token.sort == Sort::Word) => {
+                    self.bump();
+                    let at = self.here();
+                    Expr::member(left, name_of(self.bump()), at)
+                }
+                _ => return left,
+            }
+        }
+    }
+
+    fn atom(&mut self, line: u32) -> Expr {
+        let node = match self.peek(0) {
+            b"(" => {
+                let items = self.list(b"(", b")");
+                return Expr::list(items, false, line, self.line);
+            }
+            b"{" => return self.block(false),
+            b"." => {
+                self.bump();
+                match self.peek(0) {
+                    b"{" => Node::Merge(self.list(b"{", b"}")),
+                    _ => {
+                        let at = self.here();
+                        return literal(name_of(self.bump()), at);
+                    }
+                }
+            }
+            b"@" => {
+                self.bump();
+                let name = self.bump();
+                Node::Name(format!("@{}", String::from_utf8_lossy(name)))
+            }
+            b"packed" | b"extern" | b"struct" | b"union" | b"opaque" | b"enum" => return self.contained(line),
+            b"if" => return self.chosen(line, true),
+            b"inline" | b"while" | b"for" => return self.turns(line),
+            b"switch" => return self.switched(line),
+            b"return" => {
+                self.bump();
+                Node::Return(self.starts().then(|| Box::new(self.expression())))
+            }
+            b"break" | b"continue" => {
+                self.bump();
+                if self.accept(b":") {
+                    self.bump();
+                }
+                if self.starts() {
+                    return handed(self.expression());
+                }
+                Node::Constant
+            }
+            b"error" => {
+                self.bump();
+                if self.accept(b".") {
+                    self.bump();
+                } else {
+                    self.list(b"{", b"}");
+                }
+                Node::Constant
+            }
+            b"fn" => {
+                self.bump();
+                self.params();
+                self.clauses();
+                if self.starts() {
+                    self.typed();
+                }
+                Node::Constant
+            }
+            b"asm" => return self.assembly(line),
+            b"anyframe" => {
+                self.bump();
+                if self.accept(b"->") {
+                    self.typed();
+                }
+                Node::Constant
+            }
+            // `blk: { ... }`
+            _ if self.is_name(0) && self.peek(1) == b":" && matches!(self.peek(2), b"{" | b"inline" | b"while" | b"for" | b"switch") => {
+                self.bump();
+                self.bump();
+                let line = self.here();
+                return self.deeper(|reader| reader.atom(line));
+            }
+            _ if self.is_name(0) => name(self.bump()),
+            _ => {
+                self.bump();
+                Node::Constant
+            }
+        };
+        Expr::new(node, line, self.line)
+    }
+
+    /// `struct { ... }`, `union(enum) { ... }`
+    fn contained(&mut self, line: u32) -> Expr {
+        let _ = self.accept(b"packed") || self.accept(b"extern");
+        self.bump();
+        let given = self.list(b"(", b")");
+        if self.peek(0) != b"{" {
+            return aside(given, line);
+        }
+        self.bump();
+        let body = self.items(true);
+        self.accept(b"}");
+        contained(given, body, line, self.line)
+    }
+
+    /// `while (a) |b| : (c) d else e`, `for (a, 0..) |b, c| d else e`
+    fn turns(&mut self, line: u32) -> Expr {
+        self.accept(b"inline");
+        let walks = self.peek(0) == b"for";
+        if !walks && self.peek(0) != b"while" {
+            return Expr::nothing(line, line);
+        }
+        self.bump();
+        let (items, names) = self.head();
+        let mut found = if walks {
+            let first = if names.is_empty() { aside(items, line) } else { captured(&names, items, line) };
+            Loop { first: Some(first), test: Expr::nothing(line, line), step: Vec::new(), body: Expr::nothing(line, line), other: None }
+        } else {
+            let test = Expr::list(items, false, line, self.line);
+            let test = if names.is_empty() { test } else { captured(&names, vec![test], line) };
+            Loop { first: None, test, step: Vec::new(), body: Expr::nothing(line, line), other: None }
+        };
+        if self.accept(b":") {
+            self.accept(b"(");
+            while self.sort().is_some() && !matches!(self.peek(0), b")" | b"}") {
+                found.step.push(self.body());
+                self.accept(b",");
+            }
+            self.accept(b")");
+        }
+        found.body = self.body();
+        found.other = self.other();
+        found.build(line, self.line)
+    }
+
+    /// `switch (a) { b, c...d => |e| f, else => g }`
+    fn switched(&mut self, line: u32) -> Expr {
+        self.bump();
+        let of = self.list(b"(", b")");
+        let of = Expr::list(of, false, line, self.line);
+        let mut arms = Vec::new();
+        if self.accept(b"{") {
+            while self.sort().is_some() && self.peek(0) != b"}" {
+                let (at, line) = (self.at, self.here());
+                self.accept(b"inline");
+                let mut values = Vec::new();
+                while self.sort().is_some() && !matches!(self.peek(0), b"=>" | b"}" | b";") {
+                    if self.starts() {
+                        values.push(self.expression());
+                    } else {
+                        self.bump();
+                    }
+                }
+                if self.accept(b"=>") {
+                    let names = self.names();
+                    let body = self.body();
+                    arms.push(Arm { values, names, body, line });
+                }
+                self.accept(b",");
+                if self.at == at {
+                    self.bump();
+                }
+            }
+            self.accept(b"}");
+        }
+        switched(of, arms, line, self.line)
+    }
+
+    /// `asm volatile ("..." : [a] "=r" (b), : [c] "r" (d) : "memory")`: what
+    /// stands in the inner brackets is read, but for the type of a result.
+    fn assembly(&mut self, line: u32) -> Expr {
+        self.bump();
+        self.accept(b"volatile");
+        let (mut items, mut open) = (Vec::new(), 0);
+        while self.sort().is_some() {
+            if open > 0 && self.peek(0) == b"(" {
+                let result = self.peek(1) == b"->";
+                let inner = self.list(b"(", b")");
+                items.extend(inner.into_iter().filter(|_| !result));
+                continue;
+            }
+            match self.bump() {
+                b"(" => open += 1,
+                b")" => break,
+                _ => {}
+            }
+        }
+        Expr::new(Node::Merge(items), line, self.line)
+    }
+}
+
+/// The name in `@"name"`.
+fn name_of(word: &[u8]) -> &[u8] {
+    word.strip_prefix(b"@\"").and_then(|word| word.strip_suffix(b"\"")).unwrap_or(word)
+}
