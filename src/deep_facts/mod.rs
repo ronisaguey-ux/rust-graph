@@ -37,6 +37,7 @@ mod c_family;
 mod awk;
 mod bash;
 mod c;
+mod c_items;
 mod clojure;
 mod cobol;
 mod cpp;
@@ -2874,11 +2875,14 @@ impl<'a> Walker<'a> {
         // C, C++: the declared name lives inside a declarator, so the node
         // cannot be read off a `Def` table. `enter_c` only claims the nodes it
         // actually reads, and the generic walk keeps everything else.
-        if self.language.name == "cpp" && self.enter_cpp(id) {
-            return;
-        }
-        if self.is_c() && self.enter_c(id) {
-            return;
+        if self.is_c() {
+            let read = self.language.name == "cpp" && self.enter_cpp(id) || self.enter_c(id);
+            if self.language.name != "objc" {
+                self.c_macro_item(id);
+            }
+            if read {
+                return;
+            }
         }
         if self.language.name == "csharp" && self.csharp_enter(id) {
             return;
