@@ -99,6 +99,10 @@ pub(crate) mod haskell_tokens;
 pub(crate) mod elm_scan;
 #[path = "../crates/deep-grammars/src/batch_f/elm_tokens.rs"]
 pub(crate) mod elm_tokens;
+#[path = "../crates/deep-grammars/src/batch_f/matlab_scan.rs"]
+pub(crate) mod matlab_scan;
+#[path = "../crates/deep-grammars/src/batch_f/matlab_tokens.rs"]
+pub(crate) mod matlab_tokens;
 
 /// The Erlang cutter, one for both readers.
 #[path = "../crates/deep-grammars/src/batch_d/erlang_tokens.rs"]
@@ -1783,11 +1787,6 @@ impl<'a> Lexer<'a> {
         }
         if self.lang.quotes.contains(&byte) || (self.lang.tag == "EX" && byte == b'\'') {
             return self.string(start, line, col, false);
-        }
-        if self.lang.tag == "M" && byte == b'\'' && !self.after_value {
-            self.pos += 1;
-            self.scan_interpolated(b"'", Interp::None, false, false, 1);
-            return self.token(Kind::Str, start, line, col);
         }
         if byte == b'\'' {
             // A char literal may hold a longer escape than `\n`: `\x0c` is four

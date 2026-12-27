@@ -77,6 +77,12 @@ mod lua;
 pub(crate) mod lua_record;
 #[path = "parser/lua_tree.rs"]
 pub(crate) mod lua_tree;
+#[path = "parser/matlab.rs"]
+mod matlab;
+#[path = "parser/matlab_record.rs"]
+pub(crate) mod matlab_record;
+#[path = "parser/matlab_tree.rs"]
+pub(crate) mod matlab_tree;
 #[path = "parser/perl.rs"]
 pub(crate) mod perl;
 #[path = "parser/perl_record.rs"]
@@ -517,6 +523,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "LUA" {
             self.run_lua();
+            return self.facts;
+        }
+        if self.lang.tag == "M" {
+            self.run_matlab();
             return self.facts;
         }
         if self.lang.tag == "GROOVY" {
@@ -5128,9 +5138,6 @@ impl<'a> Parser<'a> {
             return;
         }
         if let Some(head) = self.function_head(stmt, true) {
-            if self.lang.tag == "M" && self.top().kind == FrameKind::Function {
-                self.pop_frame();
-            }
             let inline_body = stmt
                 .windows(2)
                 .position(|pair| self.raw(&pair[0]) == b"do" && self.is_op(&pair[1], b":"))
@@ -6861,12 +6868,6 @@ impl<'a> Parser<'a> {
                     head.owner = last.clone();
                 }
                 at = close + 1;
-            }
-        }
-        // MATLAB: `function [a, b] = f(c)`.
-        if self.lang.tag == "M" {
-            if let Some(equal) = toks.iter().position(|token| self.is_op(token, b"=")) {
-                at = equal + 1;
             }
         }
         // `public inline fun <reified R> Iterable<*>.filterIsInstance()`: the
