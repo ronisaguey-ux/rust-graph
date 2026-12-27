@@ -720,3 +720,289 @@ impl<'s> Reader<'s> {
         made
     }
 
+    // ---- values ----
+
+    /// `a; b`, `let x = a in b`: up to what no line goes on with.
+    fn sequence(&mut self) -> Expr {
+        let line = self.here();
+        if self.depth >= MAX_DEPTH {
+            self.bump();
+            return Expr::nothing(line, line);
+        }
+        self.depth += 1;
+        let mut out = Vec::new();
+        loop {
+            if self.word() == b"let" {
+                let (item, goes_on) = self.local();
+                out.push(item);
+                if goes_on {
+                    continue;
+                }
+            } else if self.starts() {
+                out.push(self.expression());
+            }
+            if !self.accept(Class::Semicolon) {
+                break;
+            }
+        }
+        self.depth -= 1;
+        block(out, line)
+    }
+
+    /// True if a value can start with the next token.
+    fn starts(&self) -> bool {
+        match self.class() {
+            Some(Class::Keyword) => matches!(
+                self.word(),
+                b"let" | b"if" | b"match" | b"try" | b"fun" | b"function" | b"while" | b"for" | b"begin" | b"object" | b"new" | b"lazy"
+                    | b"assert" | b"true" | b"false"
+            ),
+            Some(Class::Close(_) | Class::Semicolon | Class::Stop | Class::Colon | Class::Coerce | Class::Arrow | Class::Bar) | None => false,
+            _ => true,
+        }
+    }
+
+    /// `let ... in`, and whether an `in` came after it.
+    fn local(&mut self) -> (Expr, bool) {
+        let line = self.here();
+        self.bump();
+        let made = match self.word() {
+            b"open" => Some(self.opened()),
+            b"module" => self.module(line),
+            b"exception" | b"type" | b"external" | b"class" => self.item(),
+            _ => {
+                self.accept_word(b"rec");
+                let mut list = Vec::new();
+                let mut start = line;
+                loop {
+                    let bits = self.bits();
+                    self.annotation();
+                    let value = self.accept_operator(b"=").then(|| self.sequence());
+                    list.push(binding(bits, value, start, self.line));
+                    start = self.here();
+                    if !self.accept_word(b"and") {
+                        break;
+                    }
+                }
+                Some(Expr::new(Node::Let(list), line, self.line))
+            }
+        };
+        (made.unwrap_or_else(|| Expr::nothing(line, self.line)), self.accept_word(b"in"))
+    }
+
+    /// A value up to a `;`.
+    fn expression(&mut self) -> Expr {
+        let line = self.here();
+        let parts = self.parts();
+        chain(parts, line)
+    }
+
+    fn parts(&mut self) -> Vec<Part> {
+        let mut out: Vec<Part> = Vec::new();
+        // The last piece is a value: another one needs an operator before it.
+        let mut value = false;
+        while let Some(class) = self.class() {
+            let line = self.here();
+            if let Some(name) = self.operator_name() {
+                out.push(Part { piece: Piece::Word(name), line, end: self.line });
+                value = true;
+                continue;
+            }
+            let piece = match class {
+                Class::Name => Piece::Word(self.string()),
+                Class::Upper => Piece::Upper(self.string()),
+                Class::Dot => Piece::Dot,
+                Class::Hash => Piece::Hash,
+                Class::Mark => Piece::Mark,
+                Class::Label | Class::OptLabel => Piece::Label(label_name(self.text())),
+                Class::Prefix => Piece::Sign,
+                Class::Comma => Piece::Operator(",".into()),
+                Class::Operator if self.text().starts_with(b"#") => Piece::Hash,
+                Class::Operator => Piece::Operator(self.string()),
+                Class::Any | Class::Tag | Class::Number | Class::Text | Class::Char | Class::Broken | Class::TypeVar => {
+                    Piece::Value(Expr::nothing(line, line))
+                }
+                Class::Keyword => match self.word() {
+                    word if is_word_operator(word) => Piece::Operator(self.string()),
+                    b"true" | b"false" => Piece::Value(Expr::nothing(line, line)),
+                    b"lazy" | b"assert" if !value => Piece::Sign,
+                    b"new" if !value => Piece::New,
+                    b"begin" | b"object" => {
+                        let made = self.held(line);
+                        out.push(Part { piece: Piece::Value(made), line, end: self.line });
+                        value = true;
+                        continue;
+                    }
+                    _ if value || !self.starts() => break,
+                    _ => {
+                        let made = self.held(line);
+                        out.push(Part { piece: Piece::Value(made), line, end: self.line });
+                        break;
+                    }
+                },
+                Class::Open(bracket) => {
+                    self.bump();
+                    let made = self.brackets(bracket, line);
+                    out.push(Part { piece: Piece::Value(made), line, end: self.line });
+                    value = true;
+                    continue;
+                }
+                _ => break,
+            };
+            value = !matches!(piece, Piece::Operator(_) | Piece::Sign);
+            self.bump();
+            out.push(Part { piece, line, end: self.line });
+        }
+        out
+    }
+
+    /// What stands in brackets, past the bracket that opens them.
+    fn brackets(&mut self, bracket: Bracket, line: u32) -> Expr {
+        if self.depth >= MAX_DEPTH {
+            self.close(bracket);
+            return Expr::nothing(line, line);
+        }
+        self.depth += 1;
+        let made = match bracket {
+            Bracket::Group if self.class() == Some(Class::Close(bracket)) => Expr::new(Node::Unit, line, self.here()),
+            Bracket::Group if self.word() == b"module" => {
+                self.bump();
+                let shape = self.shape();
+                packed(shape, line, self.line)
+            }
+            Bracket::Group => {
+                let value = self.sequence();
+                self.annotation();
+                value
+            }
+            Bracket::Record => {
+                let mut out = Vec::new();
+                loop {
+                    let start = self.here();
+                    let parts = self.parts();
+                    self.annotation();
+                    let value = if self.is_operator(b"=") {
+                        self.bump();
+                        self.expression()
+                    } else {
+                        field(parts, start)
+                    };
+                    out.push(value);
+                    // `{ r with x = 1 }`
+                    if !self.accept_word(b"with") && !self.accept(Class::Semicolon) {
+                        break;
+                    }
+                }
+                group(out, line)
+            }
+            _ if self.accept(Class::Extension) => self.payload(line),
+            _ => list(self.sequence()),
+        };
+        self.close(bracket);
+        self.depth -= 1;
+        made
+    }
+
+    /// The code of `[%name code]`. A type and a pattern say nothing.
+    fn payload(&mut self, line: u32) -> Expr {
+        let mut items = Vec::new();
+        if self.class() != Some(Class::Colon) && self.text() != b"?" {
+            self.items(&mut items);
+        }
+        block(items, line)
+    }
+
+    /// The value that starts with a keyword.
+    fn held(&mut self, line: u32) -> Expr {
+        if self.depth >= MAX_DEPTH {
+            self.bump();
+            return Expr::nothing(line, line);
+        }
+        self.depth += 1;
+        let word = self.word();
+        if word != b"let" {
+            self.bump();
+        }
+        let node = match word {
+            b"let" => {
+                let made = self.sequence();
+                self.depth -= 1;
+                return made;
+            }
+            b"begin" if self.accept_word(b"end") => Node::Unit,
+            b"begin" => {
+                let made = self.sequence();
+                self.accept_word(b"end");
+                self.depth -= 1;
+                return made;
+            }
+            b"if" => {
+                let test = self.sequence();
+                self.accept_word(b"then");
+                let then = self.expression();
+                let other = self.accept_word(b"else").then(|| Box::new(self.expression()));
+                Node::If(Box::new(test), Box::new(then), other)
+            }
+            b"match" | b"try" => {
+                let value = Box::new(self.sequence());
+                self.accept_word(b"with");
+                let arms = self.arms();
+                if word == b"match" { Node::Match(value, arms) } else { Node::Try(value, arms) }
+            }
+            b"function" => Node::Function(self.arms()),
+            b"fun" => {
+                let bits = self.bits();
+                if self.accept(Class::Colon) {
+                    while self.class() != Some(Class::Arrow) && self.type_piece() {}
+                }
+                self.accept(Class::Arrow);
+                Node::Fun(params(bits), Box::new(self.sequence()))
+            }
+            b"while" => {
+                let test = Box::new(self.sequence());
+                self.accept_word(b"do");
+                let body = Box::new(self.sequence());
+                self.accept_word(b"done");
+                Node::While(test, body)
+            }
+            b"for" => {
+                let name = self.pattern();
+                self.accept_operator(b"=");
+                let from = self.sequence();
+                if self.word() == b"to" || self.word() == b"downto" {
+                    self.bump();
+                }
+                let to = self.sequence();
+                self.accept_word(b"do");
+                let body = Box::new(self.sequence());
+                self.accept_word(b"done");
+                Node::For(name, Box::new(group(vec![from, to], line)), body)
+            }
+            b"object" => {
+                let (own, items) = self.object();
+                Node::Object(own, items)
+            }
+            _ => Node::Constant,
+        };
+        self.depth -= 1;
+        Expr::new(node, line, self.line)
+    }
+
+    /// `| A x when test -> value | B -> value`
+    fn arms(&mut self) -> Vec<Arm> {
+        let mut out = Vec::new();
+        self.accept(Class::Bar);
+        loop {
+            let pattern = self.pattern();
+            let test = self.accept_word(b"when").then(|| self.sequence());
+            if !self.accept(Class::Arrow) {
+                break;
+            }
+            out.push(Arm { pattern, test, value: self.sequence() });
+            if !self.accept(Class::Bar) {
+                break;
+            }
+        }
+        out
+    }
+}
