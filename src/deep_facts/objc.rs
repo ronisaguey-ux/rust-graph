@@ -787,12 +787,128 @@ impl<'a> Walker<'a> {
                 None => values.push(self.form(item)),
             }
         }
-                if let Some(body) = self.child_of_kind(id, "compound_statement") {
-                    self.c_block_body_forms(body, out);
-                }
-            }
-            _ => out.push(self.form(id)),
+        let value = format!("[\"t\",[{}]]", values.join(","));
+        match target {
+            Some((name, _)) => self.lexer_event(b'a', line, &[name], &value, false),
+            None => self.lexer_event(b'x', line, &[], &value, false),
         }
+        for (line, name, value) in rows {
+            self.lexer_event(b'a', line, &[name], &value, false);
+        }
+    }
+
+    /// `self.a = b;`, `a[i] = b;`: one target and its value. Whether the
+    /// statement is one.
+    pub(crate) fn objc_assignment(&mut self, id: u32) -> bool {
+        let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+        let &[item] = items.as_slice() else { return false };
+        let Some((name, value)) = self.objc_assigned(item) else { return false };
+        let target = self.children(item)[0];
+        if self.kind(target) == "identifier" || self.kind(value) == "assignment_expression" {
+            return false;
+        }
+        self.read.insert(item);
+        self.form(target);
+        let bound = self.facts.vars.len();
+        let element = self.kind(target) == "subscript_expression";
+        self.assignment_parts(vec![name.clone()], value, self.line(item), element);
+        if self.facts.vars.len() == bound {
+            self.objc_bind(name, value);
+        }
+        true
+    }
+
+    /// The target and the value of `a = b`, `a.b = c`.
+    fn objc_assigned(&self, id: u32) -> Option<(String, u32)> {
+        let children = self.children(id);
+        let [target, equals, value] = children.as_slice() else { return None };
+        if self.kind(id) != "assignment_expression" || self.kind(*equals) != "=" {
+            return None;
+        }
+        self.c_receiver_path(*target).filter(|path| !path.is_empty() && !path.starts_with('.')).map(|path| (path, *value))
+    }
+
+    /// `@onExit { … }`, `MutexLocker lock(mutex);`, `try { … } catch (…) { … }`
+    pub(crate) fn objc_macro_statement(&mut self, id: u32) {
+        let line = self.line(id);
+        match self.kind(id) {
+            "cpp_try_statement" => self.event("[\"b\"]"),
+            "cpp_catch_clause" => {
+                self.objc_catch(id);
+                self.event("[\"e\"]");
+            }
+            "constructor_declaration" => {
+                let children = self.children(id);
+                let (Some(&class), Some(name)) = (children.first(), self.child_of_kind(id, "identifier")) else { return };
+                let index = self.push_call(self.objc_type_words(class).join("."), line);
+                let arguments = self.child_of_kind(id, "arguments").map_or_else(|| "[]".to_string(), |list| self.arguments(list));
+                let (at, name) = (self.line(name), self.text_string(name));
+                // `FAIL` and, on the next line, `f(x);`: a macro, then a call.
+                if at > line {
+                    let called = self.push_call(name, at);
+                    self.lexer_event(b'x', line, &[], &format!("[\"c\",{called},0,{arguments}]"), false);
+                    return;
+                }
+                self.note_local(&name);
+                self.lexer_event(b'a', line, &[name], &format!("[\"c\",{index},0,{arguments}]"), false);
+            }
+            "using_declaration" => {}
+            _ => {
+                let value = self.c_at_macro_form(id);
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
+        }
+    }
+
+    fn objc_value_event(&mut self, id: u32) {
+        let value = self.form(id);
+        if value != "0" {
+            let line = self.line(id);
+            self.lexer_event(b'x', line, &[], &value, false);
+        }
+    }
+
+    /// `@available(iOS 13.0, *)`: a call with the names of the platforms.
+    pub(crate) fn objc_available_form(&mut self, id: u32) -> String {
+        let index = self.push_call("available".to_string(), self.line(id));
+        let entries = self.child_of_kind(id, "availability_arguments").map(|list| self.children(list)).unwrap_or_default();
+        let names: Vec<String> = entries
+            .into_iter()
+            .filter(|&entry| self.kind(entry) == "identifier")
+            .map(|entry| self.c_param_form(&[self.text_string(entry)]))
+            .collect();
+        format!("[\"c\",{index},0,[{}]]", names.join(","))
+    }
+
+    /// `[a b].c.d`, `[a b][i]`: what is read of a value that has no name.
+    /// `None` when the base has one, which makes the whole a path.
+    pub(crate) fn objc_access_form(&mut self, id: u32) -> Option<String> {
+        let (mut base, mut members, mut index) = (id, Vec::new(), None);
+        loop {
+            let parts = self.children(base);
+            match self.kind(base) {
+                "field_expression" => members.push(self.text_string(*parts.last()?)),
+                "subscript_expression" => index = parts.get(1).copied(),
+                _ => break,
+            }
+            base = *parts.first()?;
+        }
+        if self.c_receiver_path(base).is_some_and(|path| !path.is_empty()) {
+            return None;
+        }
+        let mut items = vec![self.form(base)];
+        // Only an index of the value itself is read, one of a member is not.
+        if let Some(index) = index {
+            let inner: Vec<u32> = self.children(index).into_iter().filter(|&part| !matches!(self.kind(part), "[" | "]")).collect();
+            for part in inner {
+                items.push(self.form(part));
+            }
+        }
+        if !members.is_empty() {
+            members.reverse();
+            items.push(self.c_param_form(&[members.join(".")]));
+        }
+        Some(mixed(items))
     }
 
     /// `@selector(foo:bar:)`: call of `selector` with the selector pieces as names.
@@ -813,23 +929,33 @@ impl<'a> Walker<'a> {
         format!("[\"c\",{idx},0,[{}]]", parts.join(","))
     }
 
-    /// `(CGFloat)(x / 4)`: preserve a parenthesised type cast name in the receiver slot.
-    pub(crate) fn c_objc_paren_call_form(&mut self, id: u32) -> Option<String> {
-        let kids: Vec<u32> = self.children(id).into_iter().filter(|&c| !self.is_layout(c)).collect();
-        if kids.len() != 2 || self.kind(kids[0]) != "parenthesized_expression" || self.kind(kids[1]) != "arguments" {
-            return None;
+    /// `@protocol(NSCopying)`: a call of `protocol` with the name in it.
+    pub(crate) fn objc_protocol_form(&mut self, id: u32) -> String {
+        let index = self.push_call("protocol".to_string(), self.line(id));
+        let name = self.child_of_kind(id, "protocol_arguments").and_then(|group| self.child_of_kind(group, "identifier"));
+        let name = name.map(|name| self.c_param_form(&[self.text_string(name)])).unwrap_or_default();
+        format!("[\"c\",{index},0,[{name}]]")
+    }
+
+    /// `@synthesize window = _window, view, size = _size;`: a binding for each
+    /// name with a value. The names in front of one that have none are bound
+    /// with it.
+    pub(crate) fn objc_synthesized_pairs(&mut self, id: u32) {
+        let parts = self.children(id);
+        let mut targets: Vec<(u32, String)> = Vec::new();
+        for (at, &part) in parts.iter().enumerate() {
+            match self.kind(part) {
+                "=" => {
+                    let Some(&value) = parts.get(at + 1) else { return };
+                    let line = targets.last().map_or(self.line(id), |target| target.0);
+                    let names: Vec<String> = std::mem::take(&mut targets).into_iter().map(|target| target.1).collect();
+                    let value = self.c_param_form(&[self.text_string(value)]);
+                    self.lexer_event(b'a', line, &names, &value, false);
+                }
+                "identifier" if at == 0 || self.kind(parts[at - 1]) != "=" => targets.push((self.line(part), self.text_string(part))),
+                _ => {}
+            }
         }
-        let words = self.c_words_of(kids[0]);
-        if words.len() != 1 {
-            return None;
-        }
-        let line = self.line(id);
-        let idx = self.push_call(".call".to_string(), line);
-        let mut recv = String::from("[\"n\",");
-        push_string(&mut recv, &words[0]);
-        recv.push(']');
-        let args = self.arguments(kids[1]);
-        Some(format!("[\"c\",{idx},{recv},{args}]"))
     }
 
     /// `@B19200` or `@weakify(self)`: bare `@word` is a name, `@word(args)` is a call.
