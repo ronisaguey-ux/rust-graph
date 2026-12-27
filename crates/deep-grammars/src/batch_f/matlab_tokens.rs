@@ -444,3 +444,106 @@ impl<'a> Cutter<'a> {
         self.last = class;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{cut, Class};
+
+    /// The tokens of `src` that `wanted` picks.
+    fn only(src: &str, wanted: impl Fn(Class) -> bool) -> Vec<&str> {
+        cut(src.as_bytes()).into_iter().filter(|token| wanted(token.class)).map(|token| &src[token.start..token.end]).collect()
+    }
+
+    /// The class of each token of `src` that is no blank.
+    fn classes(src: &str) -> String {
+        let shown = cut(src.as_bytes()).into_iter().filter(|token| !matches!(token.class, Class::Blank | Class::Comment));
+        shown.map(|token| format!("{:?}", token.class)).collect::<Vec<String>>().join(" ")
+    }
+
+    #[test]
+    fn the_tokens_cover_the_file() {
+        let src = "classdef a < b % c\n properties (Access ... d\n = private) % e\n f (1,:) % g\n end\nend\n# h";
+        let all = cut(src.as_bytes());
+        assert_eq!((all[0].start, all[all.len() - 1].end), (0, src.len()));
+        assert!(all.windows(2).all(|pair| pair[0].end == pair[1].start));
+    }
+
+    #[test]
+    fn a_function_names_what_it_takes_and_returns() {
+        let src = "function [a, varargout] = get.b (c = d (1), ~, varargin)\n  e = c;\nend\nfunction f\nend\nfunction g = h\nend";
+        assert_eq!(only(src, |class| class == Class::Declared), ["a", "varargout", "c", "varargin", "g"]);
+        assert_eq!(only(src, |class| class == Class::Routine), ["get.b", "f", "h"]);
+        assert_eq!(only(src, |class| class == Class::Name), ["d", "e", "c"]);
+    }
+
+    #[test]
+    fn a_function_without_an_end_goes_on_to_the_next() {
+        let open = "function a\n if b\n end\nfunction c\n for d = 1\n endfor\n";
+        assert_eq!(only(open, |class| class == Class::Header), ["function", "function"]);
+        assert_eq!(only(open, |class| class == Class::Other), [""; 0]);
+        let closed = "function a\n if b\n end\nend\nfunction c\nendfunction";
+        assert_eq!(only(closed, |class| class == Class::Header), [""; 0]);
+        assert_eq!(only("function a\nend\nend", |class| class == Class::Other), ["end"]);
+    }
+
+    #[test]
+    fn an_equals_sign_names_an_argument_or_assigns() {
+        assert_eq!(only("a (b, c = 1, d == 2); e = 3; f(g).h += 4;", |class| class == Class::Key), ["c"]);
+        assert_eq!(only("a (b, c = 1); e = 3; f(g).h += 4;", |class| class == Class::Assign), ["=", "+="]);
+    }
+
+    #[test]
+    fn a_bracket_after_a_value_belongs_to_it() {
+        assert_eq!(classes("a (1)(:)'").split(' ').filter(|class| *class == "Open(Call)").count(), 2);
+        assert_eq!(classes("a.(b){1}"), "Name Open(Field) Name Close(Field) Open(Element) Constant Close(Element)");
+        assert_eq!(classes("[a (1)]"), "Open(Matrix) Name Space Open(Group) Constant Close(Group) Close(Matrix)");
+        assert_eq!(classes("[~, a] = b;"), "Open(Matrix) Constant Comma Name Close(Matrix) Assign Name Semicolon");
+    }
+
+    #[test]
+    fn a_class_declares_its_members() {
+        let src = "classdef (Sealed) A < b.C & D\n properties (Access = private)\n  e = 1\n  f (1,1) double {mustBe(f, 2)} = 2 % g\n end\n \
+                   methods (Static)\n  h (this, i)\n  function j\n   methods (1);\n  end\n end\n enumeration\n  k (1), l\n end\nend";
+        assert_eq!(only(src, |class| class == Class::Attribute), ["(Sealed)", "(Access = private)", "(1,1) double {mustBe(f, 2)}", "(Static)"]);
+        assert_eq!(only(src, |class| class == Class::Members), ["properties", "methods", "enumeration"]);
+        assert_eq!(only(src, |class| matches!(class, Class::Type | Class::Base)), ["A", "b.C", "D"]);
+        assert_eq!(only(src, |class| class == Class::Signature), ["h (this, i)", "k (1), l"]);
+        assert_eq!(only(src, |class| class == Class::Declared), ["e", "f"]);
+        let values = "classdef A\n properties\n  b = @(c, d) c * d;\n end\nend";
+        assert_eq!(only(values, |class| matches!(class, Class::Declared | Class::Attribute)), ["b", "c", "d"]);
+        assert_eq!(only("properties = 1; methods (2); events", |class| class == Class::Name), ["properties", "methods", "events"]);
+    }
+
+    #[test]
+    fn arguments_may_be_declared_in_a_block() {
+        let src = "function a (b, c)\n arguments\n  b (1,:) {mustBeText}\n  c.d string = \"e\"\n end\n arguments = b;\nend";
+        assert_eq!(only(src, |class| class == Class::Attribute), ["(1,:) {mustBeText}", "string"]);
+        assert_eq!(only(src, |class| class == Class::Declared), ["b", "c", "b", "c.d"]);
+        assert_eq!(only(src, |class| class == Class::Members), ["arguments"]);
+    }
+
+    #[test]
+    fn an_at_sign_names_a_function() {
+        assert_eq!(classes("a = @b.c; d (@(e, ~) e + 1);").matches("Handle").count(), 1);
+        assert_eq!(only("d (@(e, ~) e + 1)", |class| class == Class::Declared), ["e"]);
+        assert_eq!(only("a@b.c (d)", |class| class == Class::Inherited), ["a@b.c"]);
+    }
+
+    #[test]
+    fn a_function_may_be_called_end() {
+        let src = "function r = end (a)\n r = a(end);\nend\nfunction end\nend";
+        assert_eq!(only(src, |class| class == Class::Routine), ["end", "end"]);
+        assert_eq!(only(src, |class| class == Class::Constant), ["end"]);
+    }
+
+    #[test]
+    fn an_operator_may_follow_or_stand_before_a_value() {
+        assert_eq!(classes("a++ < b; c ++ d; e ./= f; ++g;"), "Name Postfix Infix(Compare) Name Semicolon Name Infix(Plus) Name Semicolon Name Assign Name Semicolon Prefix Name Semicolon");
+    }
+
+    #[test]
+    fn a_word_that_closes_nothing_is_other() {
+        assert_eq!(only("if a\n endwhile\n end\n end\n else", |class| class == Class::Other), ["endwhile", "end", "else"]);
+        assert_eq!(only("do\n a++;\nuntil a > 3\nglobal b c = 1, d", |class| class == Class::Other), [""; 0]);
+    }
+}
