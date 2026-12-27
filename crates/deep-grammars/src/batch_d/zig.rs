@@ -1,7 +1,7 @@
 //! Zig: functions, `const`/`var` declarations, `struct`/`enum`/`union`/`opaque`
 //! types, `comptime`/`asm`/`test` blocks, payload captures, and expressions.
 
-use super::lex;
+use super::zig_scan::{in_word, next, waits, Sort};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::Kind;
 
@@ -116,6 +116,11 @@ rust_graph_deep::grammar! { ZIG {
         KW_TRY = "try",
         KW_CATCH = "catch",
         KW_COMPTIME = "comptime",
+        KW_NOSUSPEND = "nosuspend",
+        KW_SUSPEND = "suspend",
+        KW_RESUME = "resume",
+        KW_ASYNC = "async",
+        KW_AWAIT = "await",
         KW_TEST = "test",
         KW_USINGNAMESPACE = "usingnamespace",
         KW_ASM = "asm",
@@ -162,9 +167,9 @@ rust_graph_deep::grammar! { ZIG {
 
     container_declaration: ["packed" | "extern"] ("struct" | "union" | "opaque") [paren_expression] container_body | "enum" [paren_expression] [container_body],
     container_body: "{" _container_item* "}",
-    field_declaration: FIELD_NAME _expression [align_clause] ["=" _expression] [","],
+    field_declaration: FIELD_NAME _type_expr [align_clause] ["=" _expression] [","],
     var_declaration: ("const" | "var") _var_binding [align_clause] [addrspace_clause] [linksection_clause] ("," [("const" | "var")] _var_binding)* ["=" _expression] [";"],
-    _var_binding: (FIELD_NAME | LABEL_NAME) _expression | IDENT,
+    _var_binding: (FIELD_NAME | LABEL_NAME) _type_expr | _value_chain,
     test_declaration: "test" [STRING | IDENT ("." IDENT)*] block,
     usingnamespace_declaration: "usingnamespace" _expression [";"],
 
@@ -205,7 +210,7 @@ rust_graph_deep::grammar! { ZIG {
         left "+" | "-" | "++" | "+%" | "-%" | "+|" | "-|" => arithmetic,
         left "*" | "/" | "%" | "**" | "*%" | "*|" => arithmetic,
         left "!" => error_union,
-        prefix "!" | "-" | "-%" | "~" | "?" | "try" | "comptime" | "&" | ptr_prefix | double_ptr_prefix | capture => unary,
+        prefix "!" | "-" | "-%" | "~" | "?" | "try" | "comptime" | "nosuspend" | "suspend" | "resume" | "async" | "await" | "&" | ptr_prefix | double_ptr_prefix | capture => unary,
         postfix range_tail => range_expression,
         postfix call_arguments => call,
         postfix index_arguments => index,
@@ -227,7 +232,7 @@ rust_graph_deep::grammar! { ZIG {
 
     range_tail: ".." [_expression] | "..." _expression,
 
-    _type_expr: precedence _primary {
+    _type_expr: precedence _type_atom {
         left "||" => error_merge,
         left "!" => error_union,
         prefix "!" | "?" | "comptime" | "&" | ptr_prefix | double_ptr_prefix => unary,
@@ -252,10 +257,14 @@ rust_graph_deep::grammar! { ZIG {
 
     _primary: _block_expr | _value_primary,
 
-    _block_expr:
-        container_declaration
-        | if_statement
-        | switch_statement
+    /// A type may stand before a body, which is no part of it.
+    _type_atom: type_choice | _other_block | _value_primary,
+    type_choice: "if" paren_expression [capture] _type_expr ["else" [capture] _type_expr],
+
+    _block_expr: if_statement | _other_block,
+
+    _other_block:
+        switch_statement
         | while_statement
         | for_statement
         | labeled_statement
@@ -277,6 +286,7 @@ rust_graph_deep::grammar! { ZIG {
         | "anytype"
         | "anyframe" ["->" _type_expr]
         | paren_expression
+        | container_declaration
         | array_literal
         | struct_literal
         | enum_literal
@@ -295,8 +305,15 @@ rust_graph_deep::grammar! { ZIG {
     paren_expression: "(" [(argument %? ",")] ")",
     array_literal: bracket_array [type_suffix],
     bracket_array: "[" [array_items] "]",
-    type_suffix: [_ptr_qual*] _type_prefix,
-    _type_prefix: ("?" | "!" | ptr_prefix | double_ptr_prefix) _type_prefix | _primary,
+    type_suffix: [_ptr_qual*] _element_type,
+    _element_type: precedence _primary {
+        prefix "?" | "!" | ptr_prefix | double_ptr_prefix => unary,
+        postfix call_arguments => call,
+        postfix index_arguments => index,
+        postfix ".*" => deref,
+        postfix ".?" => unwrap,
+        postfix "." _member_ident => member,
+    },
     array_items: MANY_STAR [":" _expression] | ":" _expression | FIELD_NAME _expression | _expression [( ":" _expression)* ] [";" _expression],
     struct_literal: "." struct_body,
     /// `.name`: an enum member, a switch case label, a default value.
@@ -307,140 +324,95 @@ rust_graph_deep::grammar! { ZIG {
 
 pub fn lex_zig(c: &mut Cursor) -> Kind {
     use crate::deep::syntax::{COMMENT, UNKNOWN, WHITESPACE};
-    let byte = c.peek();
-    match byte {
-        b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' => {
-            c.eat_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c'));
-            WHITESPACE
-        }
-        b'/' if c.peek_at(1) == b'/' => { lex::line_comment(c); COMMENT }
-        b'\\' if c.peek_at(1) == b'\\' => {
-            loop {
-                lex::line_comment(c);
-                let rest = c.rest();
-                let mut i = 0;
-                while i < rest.len() && matches!(rest[i], b' ' | b'\t' | b'\r' | b'\n') {
-                    i += 1;
-                }
-                if i + 1 < rest.len() && rest[i] == b'\\' && rest[i + 1] == b'\\' {
-                    c.bump_n(i);
-                } else {
-                    break;
-                }
-            }
-            STRING
-        }
-        b'"' => if lex::quoted(c, b'"') { STRING } else { BAD_STRING },
-        b'\'' => {
-            let closed = {
-                c.bump();
-                c.quoted(b'\'', true)
+    let src = c.rest();
+    let (sort, end) = next(src, 0);
+    let text = &src[..end];
+    c.bump_n(end);
+    match sort {
+        Sort::Blank => WHITESPACE,
+        Sort::Comment => COMMENT,
+        Sort::Number => NUMBER,
+        Sort::Text if text[0] == b'\'' => CHAR,
+        Sort::Text => STRING,
+        Sort::Broken => BAD_STRING,
+        Sort::Word => {
+            let kind = match keyword(text) {
+                KW_ASYNC | KW_AWAIT if !waits(text, c.rest()) => IDENT,
+                kind => kind,
             };
-            if closed { CHAR } else { BAD_STRING }
-        }
-        b'0'..=b'9' => {
-            let is_hex = byte == b'0' && matches!(c.peek_at(1), b'x' | b'X');
-            lex::number(c);
-            if is_hex && c.peek() == b'.' && c.peek_at(1).is_ascii_hexdigit() {
-                c.bump();
-                c.eat_while(|b| b.is_ascii_hexdigit() || b == b'_');
-                if matches!(c.peek(), b'p' | b'P') {
-                    c.bump();
-                    if matches!(c.peek(), b'+' | b'-') { c.bump(); }
-                    c.eat_while(|b| b.is_ascii_digit() || b == b'_');
-                }
+            // `[a.len: 0]` names no field.
+            if kind != IDENT || c.peek() != b':' || c.previous() == DOT {
+                return kind;
             }
-            NUMBER
-        }
-        b'@' if c.peek_at(1) == b'"' => {
             c.bump();
-            if lex::quoted(c, b'"') {
-                if c.peek() == b':' && c.peek_at(1) != b':' {
-                    c.bump();
-                    if is_label_follower(c.rest()) { LABEL_NAME } else { FIELD_NAME }
-                } else {
-                    IDENT
-                }
-            } else {
-                BAD_STRING
-            }
+            if is_label_follower(c.rest()) { LABEL_NAME } else { FIELD_NAME }
         }
-        b'@' => { c.bump(); AT }
-        b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-            let start = c.rest();
-            let length = c.eat_while(lex::is_word_byte);
-            let kind = keyword(&start[..length]);
-            if kind == IDENT && c.peek() == b':' && c.peek_at(1) != b':' {
-                c.bump();
-                if is_label_follower(c.rest()) {
-                    return LABEL_NAME;
-                }
-                return FIELD_NAME;
-            }
-            kind
-        }
-        b'(' => { c.bump(); LPAREN }
-        b')' => { c.bump(); RPAREN }
-        b'[' => { c.bump(); LBRACKET }
-        b']' => { c.bump(); RBRACKET }
-        b'{' => { c.bump(); LBRACE }
-        b'}' => { c.bump(); RBRACE }
-        b',' => { c.bump(); COMMA }
-        b';' => { c.bump(); SEMI }
-        b':' => { c.bump(); COLON }
-        b'.' if c.peek_at(1) == b'.' && c.peek_at(2) == b'.' => { c.bump_n(3); ELLIPSIS }
-        b'.' if c.peek_at(1) == b'.' => { c.bump_n(2); DOT2 }
-        b'.' if c.peek_at(1) == b'*' => { c.bump_n(2); DOT_STAR }
-        b'.' if c.peek_at(1) == b'?' => { c.bump_n(2); DOT_QUEST }
-        b'.' => { c.bump(); DOT }
-        b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
-        b'=' if c.peek_at(1) == b'>' => { c.bump_n(2); FAT_ARROW }
-        b'=' => { c.bump(); ASSIGN }
-        b'!' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
-        b'!' => { c.bump(); BANG }
-        b'<' if c.peek_at(1) == b'<' && c.peek_at(2) == b'|' && c.peek_at(3) == b'=' => { c.bump_n(4); WRAP_EQ }
-        b'<' if c.peek_at(1) == b'<' && c.peek_at(2) == b'|' => { c.bump_n(3); LSHIFT_PIPE }
-        b'<' if c.peek_at(1) == b'<' && c.peek_at(2) == b'=' => { c.bump_n(3); LSHIFT_EQ }
-        b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
-        b'<' if c.peek_at(1) == b'<' => { c.bump_n(2); LSHIFT }
-        b'<' => { c.bump(); LT }
-        b'>' if c.peek_at(1) == b'>' && c.peek_at(2) == b'=' => { c.bump_n(3); RSHIFT_EQ }
-        b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
-        b'>' if c.peek_at(1) == b'>' => { c.bump_n(2); RSHIFT }
-        b'>' => { c.bump(); GT }
-        b'+' if matches!(c.peek_at(1), b'%' | b'|') && c.peek_at(2) == b'=' => { c.bump_n(3); WRAP_EQ }
-        b'+' if c.peek_at(1) == b'%' => { c.bump_n(2); PLUS_PCT }
-        b'+' if c.peek_at(1) == b'|' => { c.bump_n(2); PLUS_PIPE }
-        b'+' if c.peek_at(1) == b'+' => { c.bump_n(2); PLUS2 }
-        b'+' if c.peek_at(1) == b'=' => { c.bump_n(2); PLUS_EQ }
-        b'+' => { c.bump(); PLUS }
-        b'-' if matches!(c.peek_at(1), b'%' | b'|') && c.peek_at(2) == b'=' => { c.bump_n(3); WRAP_EQ }
-        b'-' if c.peek_at(1) == b'%' => { c.bump_n(2); MINUS_PCT }
-        b'-' if c.peek_at(1) == b'|' => { c.bump_n(2); MINUS_PIPE }
-        b'-' if c.peek_at(1) == b'>' => { c.bump_n(2); ARROW }
-        b'-' if c.peek_at(1) == b'=' => { c.bump_n(2); MINUS_EQ }
-        b'-' => { c.bump(); MINUS }
-        b'*' if matches!(c.peek_at(1), b'%' | b'|') && c.peek_at(2) == b'=' => { c.bump_n(3); WRAP_EQ }
-        b'*' if c.peek_at(1) == b'%' => { c.bump_n(2); STAR_PCT }
-        b'*' if c.peek_at(1) == b'|' => { c.bump_n(2); STAR_PIPE }
-        b'*' if c.peek_at(1) == b'*' => { c.bump_n(2); STAR2 }
-        b'*' if c.peek_at(1) == b'=' => { c.bump_n(2); STAR_EQ }
-        b'*' if matches!(c.peek_at(1), b']' | b':') => { c.bump(); MANY_STAR }
-        b'*' => { c.bump(); STAR }
-        b'/' if c.peek_at(1) == b'=' => { c.bump_n(2); SLASH_EQ }
-        b'/' => { c.bump(); SLASH }
-        b'%' if c.peek_at(1) == b'=' => { c.bump_n(2); PERCENT_EQ }
-        b'%' => { c.bump(); PERCENT }
-        b'&' if c.peek_at(1) == b'=' => { c.bump_n(2); AMP_EQ }
-        b'&' => { c.bump(); AMP }
-        b'|' if c.peek_at(1) == b'|' => { c.bump_n(2); PIPE2 }
-        b'|' if c.peek_at(1) == b'=' => { c.bump_n(2); PIPE_EQ }
-        b'|' => { c.bump(); PIPE }
-        b'^' if c.peek_at(1) == b'=' => { c.bump_n(2); CARET_EQ }
-        b'^' => { c.bump(); CARET }
-        b'~' => { c.bump(); TILDE }
-        b'?' => { c.bump(); QUESTION }
-        _ => UNKNOWN,
+        Sort::Sign if text == b"*" && matches!(c.peek(), b']' | b':') => MANY_STAR,
+        Sort::Sign => sign(text),
+        Sort::Other => UNKNOWN,
+    }
+}
+
+fn sign(text: &[u8]) -> Kind {
+    match text {
+        b"@" => AT,
+        b"(" => LPAREN,
+        b")" => RPAREN,
+        b"[" => LBRACKET,
+        b"]" => RBRACKET,
+        b"{" => LBRACE,
+        b"}" => RBRACE,
+        b"," => COMMA,
+        b";" => SEMI,
+        b":" => COLON,
+        b"." => DOT,
+        b".." => DOT2,
+        b"..." => ELLIPSIS,
+        b".*" => DOT_STAR,
+        b".?" => DOT_QUEST,
+        b"=" => ASSIGN,
+        b"==" => EQ,
+        b"=>" => FAT_ARROW,
+        b"!" => BANG,
+        b"!=" => NE,
+        b"<" => LT,
+        b"<=" => LE,
+        b"<<" => LSHIFT,
+        b"<<=" => LSHIFT_EQ,
+        b"<<|" => LSHIFT_PIPE,
+        b">" => GT,
+        b">=" => GE,
+        b">>" => RSHIFT,
+        b">>=" => RSHIFT_EQ,
+        b"+" => PLUS,
+        b"+%" => PLUS_PCT,
+        b"+|" => PLUS_PIPE,
+        b"++" => PLUS2,
+        b"+=" => PLUS_EQ,
+        b"-" => MINUS,
+        b"-%" => MINUS_PCT,
+        b"-|" => MINUS_PIPE,
+        b"->" => ARROW,
+        b"-=" => MINUS_EQ,
+        b"*" => STAR,
+        b"*%" => STAR_PCT,
+        b"*|" => STAR_PIPE,
+        b"**" => STAR2,
+        b"*=" => STAR_EQ,
+        b"/" => SLASH,
+        b"/=" => SLASH_EQ,
+        b"%" => PERCENT,
+        b"%=" => PERCENT_EQ,
+        b"&" => AMP,
+        b"&=" => AMP_EQ,
+        b"|" => PIPE,
+        b"||" => PIPE2,
+        b"|=" => PIPE_EQ,
+        b"^" => CARET,
+        b"^=" => CARET_EQ,
+        b"~" => TILDE,
+        b"?" => QUESTION,
+        _ => WRAP_EQ,
     }
 }
 
@@ -454,7 +426,7 @@ fn is_label_follower(rest: &[u8]) -> bool {
         return true;
     }
     for kw in [b"while".as_slice(), b"for", b"switch", b"inline"] {
-        if tail.starts_with(kw) && !tail.get(kw.len()).is_some_and(|&b| lex::is_word_byte(b)) {
+        if tail.starts_with(kw) && !tail.get(kw.len()).is_some_and(|&b| in_word(b)) {
             return true;
         }
     }
@@ -498,6 +470,11 @@ fn keyword(text: &[u8]) -> Kind {
         b"try" => KW_TRY,
         b"catch" => KW_CATCH,
         b"comptime" => KW_COMPTIME,
+        b"nosuspend" => KW_NOSUSPEND,
+        b"suspend" => KW_SUSPEND,
+        b"resume" => KW_RESUME,
+        b"async" => KW_ASYNC,
+        b"await" => KW_AWAIT,
         b"test" => KW_TEST,
         b"usingnamespace" => KW_USINGNAMESPACE,
         b"asm" => KW_ASM,
