@@ -708,6 +708,7 @@ pub const LANGUAGES: &[Language] = &[
         classes: &[],
         imports: Imports::Path,
         import_words: &["open"],
+        member_calls: true,
         ..BASE
     },
     Language {
