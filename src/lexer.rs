@@ -93,6 +93,10 @@ pub(crate) mod haskell_scan;
 #[path = "../crates/deep-grammars/src/batch_e/haskell_tokens.rs"]
 pub(crate) mod haskell_tokens;
 
+/// The OCaml cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_e/ocaml_tokens.rs"]
+pub(crate) mod ocaml_tokens;
+
 /// The Elm cutter, one for both readers. It reads what Elm shares with Haskell
 /// with the cutter above.
 #[path = "../crates/deep-grammars/src/batch_f/elm_scan.rs"]

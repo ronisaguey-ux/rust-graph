@@ -3,7 +3,7 @@
 //! events on the function it sits in. The only state is the open-block stack.
 
 use std::collections::VecDeque;
-use crate::expr::{lexeme, Emit, ML_NOISE};
+use crate::expr::{lexeme, Emit};
 use crate::facts::{Facts, Import, Symbol, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
 use crate::json::push_string;
 use crate::langs::{Blocks, Imports, Language};
@@ -83,6 +83,12 @@ mod matlab;
 pub(crate) mod matlab_record;
 #[path = "parser/matlab_tree.rs"]
 pub(crate) mod matlab_tree;
+#[path = "parser/ocaml.rs"]
+mod ocaml;
+#[path = "parser/ocaml_record.rs"]
+pub(crate) mod ocaml_record;
+#[path = "parser/ocaml_tree.rs"]
+pub(crate) mod ocaml_tree;
 #[path = "parser/perl.rs"]
 pub(crate) mod perl;
 #[path = "parser/perl_record.rs"]
@@ -263,7 +269,7 @@ pub struct Parser<'a> {
     /// comma ends a declaration too, because the CST writes one event per
     /// declarator even when the list is broken over lines.
     declaring: bool,
-    /// Whether an OCaml `and` at the margin continues a `let`, not a `type`.
+    /// Whether an F# `and` at the margin continues a `let`, not a `type`.
     and_defines: bool,
     /// The `{` that just opened was a conditional type's object type
     /// (`typeof X extends { … } ? T : U`), so the `}` closes a type, and the
@@ -527,6 +533,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "M" {
             self.run_matlab();
+            return self.facts;
+        }
+        if self.lang.tag == "ML" {
+            self.run_ocaml();
             return self.facts;
         }
         if self.lang.tag == "GROOVY" {
@@ -862,22 +872,6 @@ impl<'a> Parser<'a> {
                 self.stmt.clear();
                 return;
             }
-        }
-        // `bprintf b "%s"` newline `progname arg`: every OCaml item opens with a
-        // keyword, so an atom after an atom is one more argument, and a `=` or
-        // a `:` goes on with the head above it.
-        if self.lang.tag == "ML" && self.stmt.last().is_some_and(|last| self.ml_atom_end(last)) {
-            let next = self.peek_word(0);
-            if self.ml_atom_start(&next) || self.is_op(&next, b"=") || self.is_op(&next, b":") {
-                return;
-            }
-        }
-        // An OCaml `external` runs to the string that names its primitive, and
-        // an annotated binding (`let rec f :`) to the `=` after its type.
-        if (self.ml_external(&self.stmt) || self.ml_annotated(&self.stmt))
-            && !self.stmt.iter().any(|token| self.is_op(token, b"="))
-        {
-            return;
         }
         // `JSON_NAMESPACE_BEGIN` on its own line expands to whole declarations,
         // or to a specifier of the one below. It names nothing in either case.
@@ -5429,44 +5423,6 @@ impl<'a> Parser<'a> {
         self.simple_statement(stmt);
     }
 
-    /// Whether an OCaml atom can end with `token`.
-    fn ml_atom_end(&self, token: &Token) -> bool {
-        match token.kind {
-            Kind::Ident => !ML_NOISE.contains(&self.text(token).as_str()),
-            Kind::Str | Kind::Num => true,
-            Kind::Op => matches!(self.raw(token), b")" | b"]" | b"}"),
-            _ => false,
-        }
-    }
-
-    /// Whether an OCaml argument can start with `token`. `[@attr]` and `[%ext]`
-    /// share their bracket with a list.
-    fn ml_atom_start(&self, token: &Token) -> bool {
-        match token.kind {
-            Kind::Ident => !ML_NOISE.contains(&self.text(token).as_str()),
-            Kind::Str | Kind::Num => true,
-            Kind::Op if self.raw(token) == b"[" => !matches!(self.src.get(token.end as usize), Some(b'@' | b'%')),
-            Kind::Op => matches!(self.raw(token), b"(" | b"{" | b"~" | b"?" | b"!" | b"`"),
-            _ => false,
-        }
-    }
-
-    /// Whether `stmt` opens an OCaml value binding that states its type.
-    fn ml_annotated(&self, stmt: &[Token]) -> bool {
-        self.lang.tag == "ML"
-            && stmt.iter().any(|token| self.is_op(token, b":"))
-            && self.word_at(stmt, 0).is_some_and(|word| word == "let" || word == "and")
-            && self
-                .word_at(stmt, 1)
-                .is_some_and(|word| word == "rec" || (!ML_NOISE.contains(&word.as_str()) && !word.starts_with(|ch: char| ch.is_uppercase())))
-    }
-
-    /// `external f : int -> int = "c_name"` declares a primitive. Its `=` binds
-    /// no value and its type calls nothing.
-    fn ml_external(&self, stmt: &[Token]) -> bool {
-        self.lang.tag == "ML" && stmt.first().is_some_and(|token| self.raw(token) == b"external")
-    }
-
     fn column_statement(&mut self, stmt: &[Token]) {
         // A SQL body is free to sit in column one; only DDL ends a routine.
         let sql_body = self.lang.tag == "SQL" && !self.word_at(stmt, 0).is_some_and(|word| SQL_DDL.contains(&word.as_str()));
@@ -5475,7 +5431,7 @@ impl<'a> Parser<'a> {
             while self.frames.len() > 1 {
                 self.pop_frame();
             }
-            if self.ml_external(stmt) || self.import_of(stmt) {
+            if self.import_of(stmt) {
                 return;
             }
             if let Some(word) = self.word_at(stmt, 0).filter(|word| word != "and") {
@@ -5489,9 +5445,9 @@ impl<'a> Parser<'a> {
                 }
                 return;
             }
-            // `column_head` reads every OCaml and F# definition; what is left is a
+            // `column_head` reads every F# definition; what is left is a
             // pattern or an item, whose nested `let` is not the name of it.
-            if !matches!(self.lang.tag, "ML" | "FS") && self.function_head(stmt, true).is_some() {
+            if self.lang.tag != "FS" && self.function_head(stmt, true).is_some() {
                 let mut head = self.function_head(stmt, true).unwrap_or_default();
                 let body = head.body.take().unwrap_or(stmt.len());
                 self.push_function(head, 0, None);
@@ -5501,9 +5457,7 @@ impl<'a> Parser<'a> {
                 return;
             }
         }
-        if !self.ml_external(stmt) {
-            self.simple_statement(stmt);
-        }
+        self.simple_statement(stmt);
     }
 
     fn column_head(&self, stmt: &[Token]) -> Option<Head> {
@@ -5537,41 +5491,15 @@ impl<'a> Parser<'a> {
                 return None;
             }
             index = 1;
-            // `let[@inline] f x =`: an attribute stands before the name.
-            while self.lang.tag == "ML" && stmt.get(index).is_some_and(|token| self.is_op(token, b"[")) {
-                index += stmt[index..].iter().position(|token| self.is_op(token, b"]"))? + 1;
-            }
             while self.word_at(stmt, index).is_some_and(|word| MODIFIERS.contains(&word.as_str())) {
                 index += 1;
             }
         }
         let name = self.word_at(stmt, index)?;
-        // `let open M in e`, `let module M = N in e` define no value.
-        if self.lang.tag == "ML" && ML_NOISE.contains(&name.as_str()) {
-            return None;
-        }
         if COLUMN_SKIP.contains(&name.as_str()) || stmt.get(index + 1).is_some_and(|token| self.is_op(token, b"::")) {
             return None;
         }
-        let equal = if self.lang.tag == "ML" {
-            // The `=` of `?(limit = 3)` is a default's. A head that runs on to
-            // the next line (`let rec f :`) has a name and no body yet.
-            let mut depth = 0i32;
-            let equal = stmt.iter().position(|token| {
-                match self.raw(token) {
-                    b"(" | b"[" | b"{" => depth += 1,
-                    b")" | b"]" | b"}" => depth -= 1,
-                    _ => {}
-                }
-                depth == 0 && self.is_op(token, b"=")
-            });
-            match equal {
-                Some(equal) => equal,
-                None => return Some(Head { name, ..Head::default() }),
-            }
-        } else {
-            stmt.iter().position(|token| self.is_op(token, b"="))?
-        };
+        let equal = stmt.iter().position(|token| self.is_op(token, b"="))?;
         let params = stmt[index + 1..equal].iter().filter(|t| t.kind == Kind::Ident).map(|t| self.text(t)).collect();
         Some(Head { name, params, body: Some(equal + 1), ..Head::default() })
     }
@@ -6283,15 +6211,11 @@ impl<'a> Parser<'a> {
     }
 
     fn top_level_assign(&self, toks: &[Token]) -> Option<usize> {
-        let mut binds = false;
         let mut sql_set = false;
         let mut depth = 0;
         let mut angle = 0i32;
         let mut found = None;
         for (index, token) in toks.iter().enumerate() {
-            if self.lang.tag == "ML" && token.kind == Kind::Ident && depth == 0 {
-                binds |= matches!(self.raw(token), b"let" | b"and" | b"module" | b"type" | b"method" | b"val" | b"class");
-            }
             if self.lang.tag == "SQL" && token.kind == Kind::Ident && depth == 0 {
                 let word = self.text(token);
                 if word == "set" {
@@ -6319,14 +6243,6 @@ impl<'a> Parser<'a> {
             }
             // `@d := null`: only `=` assigns in a Python statement.
             if self.lang.tag == "PY" && self.raw(token) == b":=" {
-                continue;
-            }
-            // OCaml's `=` compares unless a keyword binds with it, and only
-            // `:=` and `<-` assign: `>>=` is a function like any operator.
-            if self.lang.tag == "ML"
-                && self.raw(token).ends_with(b"=")
-                && !(self.raw(token) == b":=" || (self.raw(token) == b"=" && binds))
-            {
                 continue;
             }
             // SQL's `=` is a comparison operator in queries (`SELECT`, `WHERE`,
@@ -8633,13 +8549,7 @@ impl<'a> Parser<'a> {
             if self.target_is_subscript(targets) {
                 return;
             }
-            // OCaml capitalises its constructors, and `let r = Cons (a, b)` binds
-            // no instance of a class. A functor's result, `module M = Make (Key)`,
-            // is one, and only a module's name is capitalised.
-            let target = self
-                .target_path(targets)
-                .filter(|target| self.lang.tag != "ML" || target.starts_with(|ch: char| ch.is_uppercase()));
-            if let Some(target) = target {
+            if let Some(target) = self.target_path(targets) {
                 // A C# declarator names one identifier; a dotted target is a
                 // member being assigned, not a variable being declared.
                 // `sock.LingerState = new LingerOption(…)` bound `sock.LingerState`
@@ -9477,7 +9387,6 @@ impl<'a> Parser<'a> {
         // names the CST never writes — and in TypeScript the type's own words
         // (`any`) became the statement's target list.
         let trimmed: Vec<Token>;
-        let bare: Vec<Token>;
         /// The declarator list of a C declaration, when the statement is one.
         let c_split: Vec<Token>;
         // A C declaration's comma-separated declarators are separate bindings:
@@ -9488,26 +9397,6 @@ impl<'a> Parser<'a> {
         // constant whose type sits on the line above lost its line.
         let mut line = line;
         let mut targets = targets;
-        if self.lang.tag == "ML" {
-            // `e >>= fun n -> r.f <- n` assigns what follows the arrow, on the
-            // arrow's far side; the arrow of `let f : t -> u =` is its type's.
-            let binds = self
-                .word_at(targets, 0)
-                .is_some_and(|word| matches!(word.as_str(), "let" | "and" | "module" | "type" | "method" | "val" | "class"));
-            let start = targets.iter().rposition(|token| {
-                self.is_op(token, b"->") || (token.kind == Kind::Ident && matches!(self.raw(token), b"then" | b"else" | b"in" | b"do"))
-            });
-            if let Some(start) = start.filter(|start| !binds && start + 1 < targets.len()) {
-                targets = &targets[start + 1..];
-                line = targets[0].line;
-            }
-            // `type[@warning "-37"] t =`: an attribute is no part of the name.
-            if let Some(open) = targets.windows(2).position(|pair| self.is_op(&pair[0], b"[") && self.raw(&pair[1]).starts_with(b"@")) {
-                let close = targets[open..].iter().position(|token| self.is_op(token, b"]")).map_or(targets.len(), |at| open + at + 1);
-                bare = targets[..open].iter().chain(&targets[close..]).cloned().collect();
-                targets = &bare;
-            }
-        }
         // `std::array<int, 4> bytes = …`, `Table<T>::first = …`: the arguments of
         // a template are types, and the comma between them parts no targets.
         let named: Vec<Token>;
