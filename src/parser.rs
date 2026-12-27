@@ -6565,7 +6565,12 @@ impl<'a> Parser<'a> {
         // belonged to a symbol the CST never writes — every event inside it
         // landed on the module and had to be paired against the whole file
         // (121 events on 68 musl files).
+        // `struct TAG(node) {`: a macro directly after the word makes the name
+        // of the struct. A function has its return type there.
+        let tagged = toks.get(at + 1).is_some_and(|token| self.is_op(token, b"("))
+            && self.matching_close(toks, at + 1).is_some_and(|close| toks.get(close + 1).is_none_or(|token| self.is_op(token, b"{")));
         if (matches!(self.lang.tag, "C" | "OBJC") || self.lang.tag == "CPP" && keyword == "enum")
+            && !tagged
             && toks.get(at + 1..).is_some_and(|rest| rest.iter().any(|token| self.is_op(token, b"(")))
         {
             return None;
@@ -7537,6 +7542,14 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "CS"
             && name_at > 0
             && self.word_at(toks, name_at - 1).as_deref() == Some("new")
+        {
+            return None;
+        }
+        // `typedef struct TAG(node) {`: the word before the name makes it the
+        // name of a type. A function returning a struct has two names there.
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC")
+            && name_at > 0
+            && matches!(self.word_at(toks, name_at - 1).as_deref(), Some("struct" | "union" | "enum"))
         {
             return None;
         }
