@@ -172,6 +172,9 @@ impl Cutter {
         }
         if !self.within {
             self.open.clear();
+            if let Some(end) = section_mark(src, start) {
+                return (Class::Comment, end);
+            }
         }
         let opens_form = !std::mem::replace(&mut self.within, true);
         if first == b'-' && opens_form {
@@ -363,7 +366,8 @@ impl Cutter {
         })
     }
 
-    /// `~b"a"`, `~S(a)`: a capital letter takes every byte as it is.
+    /// `~b"a"`, `~S(a)`: a capital letter takes every byte as it is. A `~s`
+    /// before no text stands for a value that a template is filled with.
     fn sigil(&mut self, src: &[u8], start: usize) -> (Class, usize) {
         let open = run(src, start + 1, |byte| byte.is_ascii_alphabetic());
         let verbatim = byte(src, start + 1).is_ascii_uppercase();
@@ -372,6 +376,7 @@ impl Cutter {
             b'"' | b'\'' | b'(' | b'[' | b'{' | b'<' | b'/' | b'|' | b'`' | b'#' => {
                 self.quoted(src, open, !verbatim, Class::Text)
             }
+            _ if open > start + 1 => (Class::Constant, open),
             _ => (Class::Other, start + 1),
         }
     }
@@ -451,6 +456,18 @@ fn significant(src: &[u8], mut at: usize) -> usize {
         }
         at = run(src, at, |byte| byte != b'\n');
     }
+}
+
+/// Where a line between two forms ends that no form begins with: the `<<name`
+/// or `name>>` around a section of a template. A form that is a binary goes on
+/// behind its `>>`, at least with its stop.
+fn section_mark(src: &[u8], start: usize) -> Option<usize> {
+    let end = run(src, start, |byte| byte != b'\n');
+    let line = src[start..end].trim_ascii_end();
+    let name = |at: usize| run(line, at, is_word);
+    let opens = line.starts_with(b"<<") && is_name(line, 2) && (name(2) == line.len() || line.ends_with(b">>"));
+    let closes = is_name(line, 0) && &line[name(0)..] == b">>";
+    (opens || closes).then_some(end)
 }
 
 /// What the `fun` before `next` starts.
@@ -585,6 +602,14 @@ mod tests {
         assert_eq!(cut(r#"$', $\s, $\x{41}, $\", 16#ff, 1.5e-3, 1_000"#, value).len(), 7);
         assert_eq!(cut("\"a\\\"b\" ~s(c) ~S\"d\\\" \"\"\"\n \"e\"\n \"\"\"", value).len(), 4);
         assert_eq!(cut("-define(a, \"b).\nf() -> c.", |class| class == Class::Atom), ["a", "f", "c"]);
+    }
+
+    #[test]
+    fn a_template_marks_its_sections_between_the_forms() {
+        let mark = |class| class == Class::Comment;
+        assert_eq!(cut("<<Head\n-module(a).\nHead>>\n<<Rest f/1 >>\nf(X) -> X.\n", mark), ["<<Head", "Head>>", "<<Rest f/1 >>"]);
+        assert_eq!(cut("f() ->\n<<A>>.\ng() -> <<\nB>>.\n<<1>>.", mark), [""; 0]);
+        assert_eq!(cut("-vsn(~s).", |class| class == Class::Constant), ["~s"]);
     }
 
     #[test]

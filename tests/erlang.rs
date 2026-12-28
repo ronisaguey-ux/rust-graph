@@ -189,6 +189,12 @@ g(M) when M#{b := 7} =/= q; M =/= p -> [$'|h(M)].
 }
 
 #[test]
+fn a_template_of_a_module_is_read_between_its_marks() {
+    let body = "<<Head\n-module(probe).\n-vsn(~s).\nHead>>\n<<Rest f/1 >>\nf(X) ->\n    g(X).\n";
+    holds(&record("template.erl", body), &[r#""name":"f""#, r#"["g",7"#]);
+}
+
+#[test]
 fn a_call_reaches_the_module_and_the_header_it_names() {
     let dir = std::env::temp_dir().join(format!("rg-erlang-{}-modules", std::process::id()));
     std::fs::create_dir_all(dir.join("include")).expect("a temporary directory");
