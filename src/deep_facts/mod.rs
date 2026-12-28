@@ -450,14 +450,6 @@ const TCL_CALLS: &[&str] = &["call_command"];
 
 const R_CALLS: &[&str] = &["call"];
 
-const PS1_DEFS: &[Def] = &[
-    Def { kind: "class_definition", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "enum_definition", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "function_definition", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const PS1_CALLS: &[&str] = &["command_expression"];
-
-
 const AWK_DEFS: &[Def] = &[
     Def { kind: "function_definition", name: &["identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
 ];
@@ -474,9 +466,6 @@ const SH_DEFS: &[Def] = &[
     Def { kind: "paren_function", name: &["function_name", "word", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: false },
 ];
 const SH_CALLS: &[&str] = &["simple_command"];
-
-
-const PS1_IMPORTS: &[&str] = &["using_statement"];
 
 fn kinds(lang: Lang) -> Kinds {
     match lang {
@@ -546,7 +535,7 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: &[], calls: R_CALLS, imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::PowerShell => {
-            Kinds { definitions: PS1_DEFS, calls: PS1_CALLS, imports: PS1_IMPORTS, soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Zig => {
             Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
@@ -856,6 +845,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_d();
     } else if lang == Lang::Groovy {
         walker.run_groovy();
+    } else if lang == Lang::PowerShell {
+        walker.run_powershell();
     } else if lang == Lang::Dart {
         walker.run_dart();
     } else if lang == Lang::Swift {
@@ -887,10 +878,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Awk {
         walker.augment_awk();
         walker.augment_awk_r50();
-    }
-    if lang == Lang::PowerShell {
-        walker.augment_powershell();
-        walker.augment_powershell_r47();
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r34();
@@ -4786,21 +4773,7 @@ impl<'a> Walker<'a> {
             "call_command" if self.facts.tag == "TCL" => {
                 self.tcl_call_command(id);
             }
-            "command_expression" if self.facts.tag == "PS1" => {
-                let children = self.children(id);
-                if let Some(&first) = children.first() {
-                    let name = self.text_string(first).to_ascii_lowercase();
-                    if !name.is_empty() && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
-                        let line = self.line(id);
-                        self.push_call(name, line);
-                    }
-                }
-            }
-            "param_declaration" if self.facts.tag == "PS1" => {
-                let line = self.line(id);
-                self.push_call("param".to_string(), line);
-            }
-            _ if matches!(self.facts.tag.as_str(), "R" | "PHP" | "PS1" | "FS" | "AWK" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "PHP" | "FS" | "AWK" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {
