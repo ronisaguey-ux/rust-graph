@@ -200,342 +200,88 @@ rust_graph_deep::grammar! { POWERSHELL {
     /// `a` and `a = b`
     named_value: expression [ASSIGN expression],
     given_block: GIVEN_OPEN _lines GIVEN_CLOSE,
-    finally_clause: "finally" block,
-    return_statement: "return" [pipeline],
-    throw_statement: "throw" [pipeline],
-    break_statement: "break" [_name],
-    continue_statement: "continue" [_name],
-
-    paren_expression: "(" _nl pipeline _nl ")",
-
-    pipeline: _expression ("," _nl _expression)* ("|" _nl _expression)* redirection*,
-    /// A bare command name with at least one argument is an expression here:
-    /// `$x = Get-Item -Path "."` is an assignment whose right side is this node.
-    command_expression: _command_name _command_argument+,
-    _command_name: IDENT | "string" | "int" | "bool" | "object" | "module" | "namespace" | "assembly" | "default" | "trap" | "until" | "extends",
-    _command_argument: &(_param_token) parameter_argument | _expression | redirection,
-    _param_token:
-        PARAM | "-not" | "-bnot" | "-match" | "-notmatch" | "-in" | "-notin"
-        | "-contains" | "-notcontains" | "-like" | "-notlike" | "-replace"
-        | "-split" | "-join" | "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge"
-        | "-and" | "-or" | "-xor" | "-is" | "-isnot" | "-as" | "-f"
-        | "-band" | "-bor" | "-bxor" | "-shl" | "-shr",
-    parameter_argument: _param_token [COLON _expression],
-    /// `> $null`, `>> log`, `2>&1`: a stream redirect, which is an argument to
-    /// the command it follows.
-    redirection: REDIRECT [AMP] _expression | APPEND _expression,
-    /// `& $exe -args` runs a path held in a variable or an expression.
-    amp_call: AMP _command_argument+,
-    /// `? { ... }` (`Where-Object`) and `% { ... }` (`ForEach-Object`) aliases.
-    alias_command: (QUESTION | PERCENT) _command_argument+,
-
-    _expression: precedence _primary {
-        right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "??=" => assignment,
-        postfix QUESTION _expression ":" _expression => ternary_expression,
-        left "??" => null_coalesce_expression,
-        left "-or" => logical_or,
-        left "-and" => logical_and,
-        left "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge" | "-like" | "-notlike" | "-match" | "-notmatch" | "-contains" | "-notcontains" | "-in" | "-notin" | "-replace" | "-is" | "-isnot" | "-as" => comparison,
-        left "-xor" | "-band" | "-bor" | "-bxor" | "-shl" | "-shr" => bitwise,
-        left "-split" | "-join" => comparison,
-        left "-f" => format,
-        left ".." => range_expression,
-        left "+" | "-" => additive,
-        left "*" | "/" | "%" => multiplicative,
-        prefix "!" | "-not" | "-bnot" | "-" | "+" | "," => unary,
-        postfix "++" | "--" => update,
-        prefix "++" | "--" => update,
-        postfix argument_list => call,
-        postfix script_block => call,
-        postfix "." _member_name => member_access,
-        postfix "?." _member_name => member_access,
-        postfix index_expression => index,
-        postfix NULL_INDEX index_expression => index,
-        postfix static_access => static_member,
-    },
-
-    argument_list: "(" _nl [_argument ("," _nl _argument)*] _nl ")",
-    /// `$x.Name`, `$x."test-results"`, `$x.$prop`, `$x.($k)`: a member is a name,
-    /// a quoted key, a computed name or a parenthesized one.
-    _member_name: _soft_name | string_literal | VARIABLE | parenthesized_expression,
-    _argument: pipeline,
-    index_expression: "[" _nl [pipeline] _nl "]",
-    static_access: "::" _member_name,
 
     _primary:
-        type_expression
-        | amp_call
-        | alias_command
-        | if_statement
-        | foreach_statement
-        | switch_statement
-        | &(IDENT _param_token) command_expression
-        | &(IDENT STRING_OPEN) command_expression
-        | &(IDENT STRING) command_expression
-        | &(IDENT LITERAL_STRING) command_expression
-        | &(IDENT NUMBER) command_expression
-        | &(IDENT VARIABLE) command_expression
-        | &(IDENT IDENT) command_expression
-        | &(IDENT SPLAT) command_expression
-        | &(IDENT AT) command_expression
-        | &(IDENT SUBEXP_OPEN) command_expression
-        | &(IDENT "$true") command_expression
-        | &(IDENT "$false") command_expression
-        | &(IDENT "$null") command_expression
-        | &(IDENT DOT) command_expression
-        | &(IDENT RANGE) command_expression
-        | &(IDENT TYPE_NAME) command_expression
-        | &(IDENT REDIRECT) command_expression
-        | &(IDENT APPEND) command_expression
-        | &(IDENT SLASH) command_expression
-        | &(IDENT BANG) command_expression
-        | _command_name
-        | VARIABLE
+        VARIABLE
         | NUMBER
-        | "$true"
-        | "$false"
-        | "$null"
-        | string_literal
-        | splat_argument
+        | STRING
+        | SPLAT
+        | IDENT
+        | expandable_string
+        | parenthesized_expression
+        | subexpression
         | array_literal
         | hashtable_literal
-        | subexpression
-        | static_type_member
-        | parenthesized_expression
-        | path_dot
-        | root_path
         | script_block,
 
-    /// `[int]$x`, `[ordered]@{}`, `[xml](Get-Content $p)` and a bare
-    /// `[type]` or `[Parameter(Mandatory = $false)]`: a type name in front of
-    /// the value it converts, or alone where an attribute is a statement.
-    type_expression: type_annotation [_primary],
-    _name: IDENT | "string" | "int" | "bool" | "object",
-    _soft_name:
-        IDENT | "string" | "int" | "bool" | "object"
-        | "function" | "filter" | "class" | "enum" | "extends" | "using" | "param"
-        | "return" | "throw" | "break" | "continue" | "if" | "elseif" | "else"
-        | "foreach" | "for" | "while" | "do" | "until" | "in" | "switch" | "default"
-        | "try" | "catch" | "finally" | "trap" | "begin" | "process" | "end" | "clean"
-        | "namespace" | "module" | "assembly",
-    /// `.` / `..` on its own is a relative path, and `. path` sources one.
-    path_dot: ("." | "..") _command_argument*,
-    /// `/` on its own is the root path, and `/bin/ls ...` starts an absolute path.
-    root_path: SLASH _command_argument*,
-    parenthesized_expression: "(" _nl pipeline _nl ")",
-    script_block: "{" (_statement_end | _line_item)* "}",
-    array_literal: AT array_body,
-    array_body: LPAREN (_statement_end | _array_element)* RPAREN,
-    _array_element: pipeline [","],
-    hashtable_literal: AT hashtable_body,
-    hashtable_body: LBRACE (_statement_end | hashtable_entry)* RBRACE,
-    hashtable_entry: hashtable_key [ASSIGN pipeline],
-    hashtable_key: _soft_name | NUMBER | string_literal | parenthesized_expression,
-
-    /// `$($item.Name)` in code and in a string: the inside is ordinary code.
-    subexpression: SUBEXP_OPEN (_statement_end | _line_item)* SUBEXP_CLOSE,
-    splat_argument: SPLAT,
-
-    string_literal: LITERAL_STRING | STRING | expanding_string,
-    expanding_string: STRING_OPEN (_string_part)* (STRING_CLOSE | STRING_BAD),
-    _string_part: STRING_TEXT | VARIABLE | subexpression,
+    expandable_string: QUOTE_OPEN _glued* QUOTE_CLOSE,
+    _glued: PIECE | REFERENCE | splice | nested_string,
+    nested_string: INNER_OPEN _glued* INNER_CLOSE,
+    splice: SPLICE_OPEN _lines SPLICE_CLOSE,
+    parenthesized_expression: LPAREN _lines RPAREN,
+    subexpression: CODE_OPEN _lines CODE_CLOSE,
+    array_literal: LIST_OPEN _lines LIST_CLOSE,
+    hashtable_literal: TABLE_OPEN (table_entry | END)* TABLE_CLOSE,
+    table_entry: expression ASSIGN _statement,
 } }
 
-/// What one open frame is: a string's mode state, or a `$( ... )` whose `)`
-/// closes it at its own bracket depth.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
-    String,
-    Subexpression,
-}
-
-struct Frame {
-    kind: FrameKind,
-    /// Openers minus closers inside a subexpression.
-    depth: u32,
-}
-
 thread_local! {
-    static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
-}
-
-fn with_frames<T>(action: impl FnOnce(&mut Vec<Frame>) -> T) -> T {
-    FRAMES.with(|frames| action(&mut frames.borrow_mut()))
-}
-
-fn push_frame(kind: FrameKind) {
-    with_frames(|frames| frames.push(Frame { kind, depth: 0 }));
-}
-
-fn pop_frame() {
-    with_frames(|frames| {
-        frames.pop();
-    });
-}
-
-fn top_kind() -> Option<FrameKind> {
-    with_frames(|frames| frames.last().map(|frame| frame.kind))
-}
-
-fn adjust_depth(change: i32) {
-    with_frames(|frames| {
-        if let Some(frame) = frames.last_mut() {
-            if frame.kind == FrameKind::Subexpression {
-                frame.depth = if change < 0 { frame.depth.saturating_sub(1) } else { frame.depth + 1 };
-            }
-        }
-    });
+    /// The tokens of the file being lexed, and how many have been handed out. A
+    /// file is lexed in one pass from its first byte, where it is cut anew.
+    static TOKENS: RefCell<(Vec<Token>, usize)> = const { RefCell::new((Vec::new(), 0)) };
 }
 
 pub fn lex_powershell(c: &mut Cursor) -> Kind {
-    use super::super::batch_d::lex;
-    if c.pos() == 0 {
-        with_frames(|frames| frames.clear());
-    }
-    let byte = c.peek();
-    match byte {
-        b' ' | b'\t' | b'\x0c' => {
-            c.eat_while(|byte| matches!(byte, b' ' | b'\t' | b'\x0c'));
-            WHITESPACE
+    let token = TOKENS.with(|tokens| {
+        let (tokens, at) = &mut *tokens.borrow_mut();
+        if c.pos() == 0 {
+            (*tokens, *at) = (cut(c.source()), 0);
         }
-        b'\r' => {
-            let continues = continues_line(c.previous());
-            c.bump();
-            c.eat(b'\n');
-            if continues { WHITESPACE } else { NEWLINE }
-        }
-        b'\n' => {
-            let continues = continues_line(c.previous());
-            c.bump();
-            if continues { WHITESPACE } else { NEWLINE }
-        }
-        b'`' if matches!(c.peek_at(1), b'\n' | b'\r') => {
-            c.bump();
-            c.eat(b'\r');
-            c.eat(b'\n');
-            WHITESPACE
-        }
-        b'#' => {
-            lex::line_comment(c);
-            COMMENT
-        }
-        b'<' if c.peek_at(1) == b'#' => {
-            lex::block_comment(c, b"<#", b"#>", false);
-            COMMENT
-        }
-        b'\'' => single_quoted(c),
-        b'"' => expanding_string(c),
-        b'@' if matches!(c.peek_at(1), b'"' | b'\'') && here_string_opener(c) => here_string(c),
-        // `@(`, `@{`: the sigil is its own token and the delimiter after it is
-        // the ordinary one, so the delimiter pass pairs it like any other.
-        b'@' if matches!(c.peek_at(1), b'(' | b'{') => {
-            c.bump();
-            AT
-        }
-        b'@' if is_word_start(c.peek_at(1)) => {
-            c.bump();
-            c.eat_while(is_name_byte);
-            SPLAT
-        }
-        b'$' => variable(c),
-        b'(' => {
-            c.bump();
-            adjust_depth(1);
-            LPAREN
-        }
-        b')' => {
-            if top_kind() == Some(FrameKind::Subexpression) && frame_depth() == 0 {
-                c.bump();
-                pop_frame();
-                SUBEXP_CLOSE
-            } else {
-                c.bump();
-                adjust_depth(-1);
-                RPAREN
-            }
-        }
-        b'1'..=b'6' if c.peek_at(1) == b'>' && matches!(c.behind(1), 0 | b' ' | b'\t' | b'\n' | b'\r' | b';' | b'(' | b'{') => {
-            c.bump();
-            if c.peek_at(1) == b'>' {
-                c.bump_n(2);
-                APPEND
-            } else {
-                c.bump();
-                REDIRECT
-            }
-        }
-        b'0'..=b'9' => {
-            lex::number(c);
-            NUMBER
-        }
-        b'a'..=b'z' | b'A'..=b'Z' | b'_' | 0x80..=0xff => word(c),
-        b'[' => {
-            // `[Severity]::Low`: a bracketed type immediately followed by `::`
-            // is one token, so a declaration's `[` stays distinct from it.
-            if type_before_static(c) {
-                while !c.at_end() && c.peek() != b']' && c.peek() != b'\n' {
-                    c.bump_char();
-                }
-                c.eat(b']');
-                return TYPE_NAME;
-            }
-            c.bump();
-            LBRACKET
-        }
-        b']' => {
-            c.bump();
-            RBRACKET
-        }
-        b'{' => {
-            c.bump();
-            LBRACE
-        }
-        b'}' => {
-            c.bump();
-            RBRACE
-        }
-        b',' => {
-            c.bump();
-            COMMA
-        }
-        b';' => {
-            c.bump();
-            SEMI
-        }
-        b'.' if c.peek_at(1) == b'.' => {
-            c.bump_n(2);
-            RANGE
-        }
-        b'.' => {
-            c.bump();
-            DOT
-        }
-        b'|' if c.peek_at(1) == b'|' => {
-            c.bump_n(2);
-            OR
-        }
-        b'|' => {
-            c.bump();
-            PIPE
-        }
-        b'&' if c.peek_at(1) == b'&' => {
-            c.bump_n(2);
-            AND
-        }
-        b'&' => {
-            c.bump();
-            AMP
-        }
-        // A backslash outside a string is a path separator; PowerShell never
-        // uses it as an operator, so it reads as space between the words of
-        // `C:\Program Files` or `$root\src`. Git-style escapes live in strings.
-        b'\\' => {
-            c.bump();
-            WHITESPACE
-        }
-        b'~' if matches!(c.peek_at(1), b'\\' | b'/') => {
-            c.bump();
-            WHITESPACE
+        *at += 1;
+        tokens.get(*at - 1).copied()
+    });
+    let Some(Token { class, start, end }) = token else { return UNKNOWN };
+    let text = &c.source()[start..end];
+    c.bump_n(end - start);
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Comment => COMMENT,
+        Class::End => END,
+        Class::Keyword => keyword(text),
+        Class::Label => LABEL,
+        Class::Command => PROGRAM,
+        Class::Word => WORD,
+        Class::Name => IDENT,
+        Class::Modifier => MODIFIER,
+        Class::Parameter => PARAMETER,
+        Class::Number => NUMBER,
+        Class::Text => STRING,
+        Class::Broken => BAD_STRING,
+        Class::Quote => QUOTE_OPEN,
+        Class::QuoteIn => INNER_OPEN,
+        Class::UnquoteIn => INNER_CLOSE,
+        Class::Unquote => QUOTE_CLOSE,
+        Class::Piece => PIECE,
+        Class::Reference => REFERENCE,
+        Class::Variable => VARIABLE,
+        Class::Splat => SPLAT,
+        Class::Type => TYPE,
+        Class::Prefix => PREFIX,
+        Class::Operator => OPERATOR,
+        Class::Step => STEP,
+        Class::Assign => ASSIGN,
+        Class::Comma => COMMA,
+        Class::Separator => SEPARATOR,
+        Class::Pipe => PIPE,
+        Class::Chain => CHAIN,
+        Class::Invoke => INVOKE,
+        Class::Dot => DOT,
+        Class::Colon => COLON,
+        Class::Redirect => REDIRECT,
+        Class::Rejoin => REJOIN,
+        Class::Open(bracket) => pair(bracket).0,
+        Class::Close(bracket) => pair(bracket).1,
+        Class::Unknown => UNKNOWN,
         }
         b'>' if c.peek_at(1) == b'>' => {
             c.bump_n(2);
