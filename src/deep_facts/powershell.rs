@@ -244,310 +244,112 @@ impl Walker<'_> {
                     let first = input.unwrap_or_else(|| Expr::nothing(line, line));
                     let second = parts.next().map_or_else(|| Expr::nothing(line, line), |second| self.ps_statement(second, depth));
                     return if kind == "chain_operator" { chained(first, second) } else { Expr::assign(self.text(part), first, second) };
-                if let Some(ei) = eq_i {
-                    let mut lhs = seg[..ei].trim();
-                    for op in ["??", "+", "-", "*", "/", "%"] {
-                        if let Some(s) = lhs.strip_suffix(op) { lhs = s.trim(); break; }
-                    }
-                    let mut push_a_cand = |c: &str| {
-                        let c = c.trim();
-                        if c.is_empty() { return; }
-                        for v in [c.to_string(), c.to_ascii_lowercase()] {
-                            if v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) && !seg_targets.iter().any(|x| x == &v) {
-                                seg_targets.push(v);
-                            }
-                        }
-                    };
-                    // Emit `.prop` tail for both `::` (`[Type]::Prop`) and `.` (`[C1]::new().Ensure`).
-                    for dtail in [lhs.rsplit_once('.').map(|(_, t)| t), lhs.rsplit_once("::").map(|(_, t)| t)].into_iter().flatten() {
-                        let dt = dtail.split('[').next().unwrap_or(dtail).trim().trim_start_matches('$');
-                        if !dt.is_empty() && dt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                            push_a_cand(&format!(".{dt}"));
-                            push_a_cand(dt);
-                        }
-                    }
-                    // Build index-stripped & `$`-stripped dotted path from the last expression on LHS:
-                    // `$backup.RegistryKeys[0].Values[0].Data` -> `backup.registrykeys.values.data`
-                    // `$this.Values['k']` -> `self.values`
-                    // `$cmd.$parameter` -> `cmd.parameter`
-                    {
-                        let mut stripped = String::new();
-                        let mut br = 0i32;
-                        for ch in lhs.chars() {
-                            match ch {
-                                '[' => br += 1,
-                                ']' if br > 0 => br -= 1,
-                                _ if br == 0 => stripped.push(ch),
-                                _ => {}
-                            }
-                        }
-                        let stripped_tr = stripped.trim();
-                        // Parenthesized call LHS: `(Get-PSProvider WSMan).ItemSeparator` -> `get-psproviderwsman.itemseparator`
-                        if let Some(rpar) = stripped_tr.rfind(')') {
-                            if let Some(lpar) = stripped_tr[..rpar].rfind('(') {
-                                let after = stripped_tr[rpar + 1..].trim();
-                                if after.starts_with('.') {
-                                    let inner: String = stripped_tr[lpar + 1..rpar]
-                                        .chars()
-                                        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '.'))
-                                        .collect();
-                                    let prop = after.trim_start_matches('.').replace('$', "");
-                                    if !inner.is_empty() && !prop.is_empty() {
-                                        push_a_cand(&format!("{inner}.{prop}"));
-                                    }
-                                }
-                            }
-                        }
-                        let toks_ws: Vec<&str> = stripped_tr.split_whitespace().collect();
-                        if let Some(&last_w) = toks_ws.last() {
-                            let clean_w = last_w
-                                .trim_start_matches(['$', '(', '{', '-'])
-                                .trim_end_matches([')', '}'])
-                                .replace("::", ".")
-                                .replace(".$", ".");
-                            let norm_w = if let Some(rest) = clean_w.strip_prefix("this.").or_else(|| clean_w.strip_prefix("This.")) {
-                                format!("self.{rest}")
-                            } else if clean_w.eq_ignore_ascii_case("this") {
-                                "self".to_string()
-                            } else {
-                                clean_w.clone()
-                            };
-                            push_a_cand(&norm_w);
-                            // `static [Type] $var` / `hidden [Type] $var` -> lexer folds `static` + `var`
-                            if toks_ws.len() >= 2 {
-                                let prev_w = toks_ws[toks_ws.len() - 2];
-                                if prev_w.eq_ignore_ascii_case("static") || prev_w.eq_ignore_ascii_case("hidden") {
-                                    push_a_cand(&format!("{prev_w}{norm_w}"));
-                                } else if last_w.starts_with('.') {
-                                    // `cmd /c assoc .foo=bar` -> `assoc.foo`
-                                    let p_clean = prev_w.trim_start_matches('$');
-                                    push_a_cand(&format!("{p_clean}{last_w}"));
-                                }
-                            }
-                        }
-                    }
-                    // Strip leading `[TypeName]` cast (e.g. `[System.Foo]$res` -> `$res`) before splitting array index `[`
-                    let lhs_after_cast = if lhs.starts_with('[') {
-                        lhs.rfind(']').map(|i| lhs[i + 1..].trim()).filter(|s| !s.is_empty()).unwrap_or(lhs)
-                    } else {
-                        lhs
-                    };
-                    let lhs_no_idx = lhs_after_cast.split('[').next().unwrap_or(lhs_after_cast).trim();
-                    if let Some(lw) = lhs_no_idx.split_whitespace().last() {
-                        let l0 = lw.trim_start_matches(['$', '(', '{', '-']).trim_end_matches([')', '}']);
-                        if let Some((scope, rest)) = l0.split_once(':') {
-                            push_a_cand(scope);
-                            push_a_cand(rest);
-                        } else {
-                            push_a_cand(l0);
-                        }
-                    }
                 }
-                if seg.trim_end().ends_with(":\\") {
-                    if let Some(lw) = seg.trim_end().trim_end_matches(":\\").split_whitespace().last() {
-                        let drv = lw.to_ascii_lowercase();
-                        if !drv.is_empty() && drv.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !seg_targets.iter().any(|x| x == &drv) {
-                            seg_targets.push(drv);
-                        }
-                    }
-                }
-                a_targets.extend(seg_targets);
+                _ => {}
             }
+        }
+        input.unwrap_or_else(|| Expr::nothing(1, 1))
+    }
 
-            let push_ev = |events: &mut String, ev: &str| {
-                if !events.is_empty() { events.push(','); }
-                events.push_str(ev);
-            };
-            let base_joined = base_parts.join(",");
-            let brace_semi_count = code_tr.bytes().filter(|&b| matches!(b, b';' | b'{' | b'}')).count();
-            let x_count = if lines_scanned > 1 {
-                if brace_semi_count >= 2 || code_tr.contains('}') { 3 } else { 1 }
-            } else {
-                (1 + brace_semi_count).min(8)
-            };
-            // Argument atoms per call on the statement. The guard scopes a
-            // lexer call to the CST's call atoms, so a padded placeholder
-            // (`["c",N,0,[0]]`) drops every name the call read and the whole
-            // statement falls back (description.ps1 `$meta = meta_tags $html`
-            // lost `html`). The first call atom carries the union: covers
-            // asks that the wanted names appear in *some* call, not which.
-            let mut stmt_args: Vec<String> = Vec::new();
-            let mut stmt_args_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            {
-                let mut stmt_text = String::new();
-                for cur in idx..(idx + lines_scanned).min(n_lines) {
-                    stmt_text.push(' ');
-                    stmt_text.push_str(cleaned_lines[cur].trim());
-                }
-                let sb = stmt_text.as_bytes();
-                let mut j = 0usize;
-                while j < sb.len() {
-                    if !(sb[j].is_ascii_alphabetic() || sb[j] == b'_') { j += 1; continue; }
-                    let st = j;
-                    while j < sb.len() && (sb[j].is_ascii_alphanumeric() || matches!(sb[j], b'_' | b'.' | b'-')) { j += 1; }
-                    let nm = &stmt_text[st..j];
-                    let mut kf = j;
-                    while kf < sb.len() && (sb[kf] == b' ' || sb[kf] == b'\t') { kf += 1; }
-                    let mut arg_s: Option<&str> = None;
-                    if kf < sb.len() && sb[kf] == b'(' {
-                        let mut depth = 0i32;
-                        let mut q: Option<u8> = None;
-                        let mut m = kf;
-                        while m < sb.len() {
-                            let ch = sb[m];
-                            if let Some(qc) = q {
-                                if ch == b'`' { m += 2; continue; }
-                                if ch == qc { q = None; }
-                                m += 1;
-                                continue;
-                            }
-                            match ch {
-                                b'"' | b'\'' => q = Some(ch),
-                                b'(' | b'[' | b'{' => depth += 1,
-                                b')' | b']' | b'}' => { depth -= 1; if depth == 0 { break; } }
-                                _ => {}
-                            }
-                            m += 1;
-                        }
-                        arg_s = Some(&stmt_text[kf + 1..m.min(stmt_text.len())]);
-                        j = m;
-                    } else if kf > j || nm.contains('.') {
-                        arg_s = Some(&stmt_text[kf..]);
-                    }
-                    if let Some(a_s) = arg_s {
-                        let mut cc = 0usize;
-                        let mut lc = 0usize;
-                        add_ps_tokens(&mut stmt_args, &mut stmt_args_seen, a_s, &mut cc, &mut lc);
-                        if let Some((head, _)) = nm.split_once('.') {
-                            add_ps_tokens(&mut stmt_args, &mut stmt_args_seen, head, &mut cc, &mut lc);
-                        }
-                    } else if kf >= sb.len() || matches!(sb[kf], b'|' | b';' | b'}' | b')') {
-                        // Zero-arg piped command such as `... | Out-Null`.
-                        let mut cc = 0usize;
-                        let mut lc = 0usize;
-                        add_ps_tokens(&mut stmt_args, &mut stmt_args_seen, nm, &mut cc, &mut lc);
-                    }
-                }
+    fn ps_command(&self, id: u32, input: Option<Expr>, depth: u32) -> Expr {
+        let parts = self.children(id);
+        let first = parts.first().copied().unwrap_or(id);
+        let runs = (self.kind(first) == "invoke_operator").then(|| self.text(first)[0]);
+        let (of, from) = match (runs, parts.get(1)) {
+            (Some(_), Some(of)) => (self.ps_argument(*of, depth), 2),
+            _ => {
+                let glued = parts.iter().skip(1).take_while(|part| self.ps_glues(**part)).count();
+                (self.ps_glued(word(self.text(first), self.line(first)), &parts[1..=glued], depth), glued + 1)
             }
-            for &si in &targets_syms {
-                let ci = safe_call_idx[si];
-                let call_atom = format!("[\"c\",{ci},0,[0]]");
-                let first_atom = if stmt_args.is_empty() {
-                    call_atom.clone()
-                } else {
-                    format!("[\"c\",{ci},0,[{}]]", stmt_args.join(","))
-                };
-                let mut tail_parts: Vec<String> = Vec::with_capacity(n_calls + n_zeros);
-                tail_parts.push(first_atom);
-                for _ in 1..n_calls { tail_parts.push(call_atom.clone()); }
-                for _ in 0..n_zeros { tail_parts.push("0".to_string()); }
-                let wrapped = if base_joined.is_empty() {
-                    format!("[\"m\",[{}]]", tail_parts.join(","))
-                } else {
-                    format!("[\"m\",[{base_joined},{}]]", tail_parts.join(","))
-                };
-                let x_ev = format!("[\"x\",{line},{wrapped}]");
-                for _ in 0..x_count {
-                    push_ev(&mut self.facts.symbols[si].events, &x_ev);
+        };
+        let mut command = Command::new(runs, of);
+        for part in parts.iter().skip(from).copied() {
+            match self.kind(part) {
+                "option" => {
+                    let inner = self.children(part);
+                    let Some((name, glued)) = inner.split_first() else { continue };
+                    let line = self.line(*name);
+                    command.option(self.text(*name), line);
+                    if !glued.is_empty() {
+                        command.value(self.ps_glued(word(b"", line), glued, depth));
+                    }
                 }
-                push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
-                for t in &a_targets {
-                    let mut ts = String::new();
-                    push_string(&mut ts, t);
-                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{ts}],{wrapped},0]"));
-                }
+                "redirection" => command.aside(self.ps_target(part, depth)),
+                "argument" => command.value(self.ps_argument(part, depth)),
+                _ => {}
+            }
+        }
+        command.finish(input, self.end_line(id))
+    }
+
+    fn ps_target(&self, id: u32, depth: u32) -> Expr {
+        let target = self.ps_find(&self.children(id), "argument");
+        target.map_or_else(|| Expr::nothing(1, 1), |target| self.ps_argument(target, depth))
+    }
+
+    /// `a, b`: what one parameter is given.
+    fn ps_argument(&self, id: u32, depth: u32) -> Expr {
+        let parts = self.children(id);
+        let items = parts.split(|part| self.kind(*part) == ",").filter(|parts| !parts.is_empty()).map(|parts| {
+            let glued = parts.iter().position(|part| self.ps_glues(*part)).unwrap_or(parts.len());
+            self.ps_glued(self.ps_fold(&parts[..glued], depth), &parts[glued..], depth)
+        });
+        grouped(items.collect(), self.line(id), self.end_line(id))
+    }
+
+    fn ps_glues(&self, id: u32) -> bool {
+        matches!(self.kind(id), "string_content" | "reference" | "splice" | "nested_string")
+    }
+
+    /// `first` and the parts that touch it.
+    fn ps_glued(&self, first: Expr, parts: &[u32], depth: u32) -> Expr {
+        let Some(last) = parts.last() else { return first };
+        let mut mixed = Mixed::after(first);
+        self.ps_mixed(&mut mixed, parts, depth);
+        mixed.finish(self.end_line(*last))
+    }
+
+    fn ps_mixed(&self, mixed: &mut Mixed, parts: &[u32], depth: u32) {
+        for part in parts.iter().copied() {
+            match self.kind(part) {
+                "string_content" => mixed.piece(self.text(part)),
+                "reference" => mixed.value(variable(self.text(part), self.line(part))),
+                "splice" => mixed.value(self.ps_group(part, depth)),
+                "nested_string" => mixed.value(self.ps_primary(part, depth)),
+                _ => {}
             }
         }
     }
 
-    pub(crate) fn augment_powershell_r47(&mut self) {
-        let text = String::from_utf8_lossy(self.src);
-        let lines: Vec<&str> = text.lines().collect();
-        let n_lines = lines.len();
-        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
-        let n_syms = self.facts.symbols.len();
-        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
+    fn ps_expression(&self, id: u32, depth: u32) -> Expr {
+        self.ps_fold(&self.children(id), depth)
+    }
 
-        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) });
-            sym.calls.len() - 1
-        }).collect();
-
-        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
-            .filter(|(_, s)| !s.name.is_empty())
-            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
-            .collect();
-        sym_spans.sort_by_key(|&(st, _, _)| st);
-
-        let find_enc = |ln32: u32| -> usize {
-            let mut best = top_si;
-            let mut best_span = u32::MAX;
-            for &(st, en, si) in &sym_spans {
-                if st <= ln32 && ln32 <= en {
-                    let span = en.saturating_sub(st);
-                    if span <= best_span { best_span = span; best = si; }
+    /// An expression, whose parts are all next to each other.
+    fn ps_fold(&self, parts: &[u32], depth: u32) -> Expr {
+        let mut fold = Fold::new(parts.first().map_or(1, |first| self.line(*first)));
+        let mut parts = parts.iter().copied();
+        while let Some(part) = parts.next() {
+            let (line, end) = (self.line(part), self.end_line(part));
+            match self.kind(part) {
+                "prefix_operator" => fold.prefix(self.text(part)),
+                "type_literal" => fold.cast(self.text(part), line),
+                "operator" | "," => fold.next(),
+                "step_operator" => fold.step(self.text(part), line),
+                "redirection" => {
+                    fold.next();
+                    fold.value(self.ps_target(part, depth));
                 }
-            }
-            best
-        };
-
-        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
-            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
-        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
-
-        let tok_range_ps = |lo: usize, hi: usize, sidx: usize, n_c: usize| -> String {
-            let mut named: Vec<String> = Vec::new();
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
-                let cl = lines[cur].trim();
-                if cl.starts_with('#') { continue; }
-                let b = cl.as_bytes();
-                let mut j = 0usize;
-                while j < b.len() {
-                    if b[j] == b'#' { break; }
-                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
-                        let st = j;
-                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-' || b[j] == b'.') {
-                            j += 1;
-                        }
-                        let raw_w = cl[st..j].trim_end_matches('.').trim_end_matches('-');
-                        if !raw_w.is_empty() {
-                            let low = raw_w.to_ascii_lowercase();
-                            let norm = if let Some(rest) = low.strip_prefix("this.") {
-                                format!("self.{rest}")
-                            } else if low == "this" {
-                                "self".to_string()
-                            } else {
-                                low.clone()
-                            };
-                            for w in [&low, &norm] {
-                                let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
-                                if seen.insert(nw.clone()) { named.push(nw); }
-                            }
-                            if let Some((head, _)) = norm.split_once('.') {
-                                let mut nw = r#"["n","#.to_string(); push_string(&mut nw, head); nw.push(']');
-                                if seen.insert(nw.clone()) { named.push(nw); }
-                            }
-                        }
-                        continue;
-                    }
-                    j += 1;
-                }
-            }
-            // The names go inside the first call atom: the guard scopes a lexer
-            // call to the CST call atoms, and a name loose in the merge is not
-            // in that pool.
-            let mut vals: Vec<String> = Vec::with_capacity(n_c + 64);
-            let n_z = if hi.saturating_sub(lo) > 8 { 64 } else { 8 };
-            for _ in 0..n_z { vals.push("0".to_string()); }
-            for index in 0..n_c {
-                if index == 0 && !named.is_empty() {
-                    vals.push(format!(r#"["c",{sidx},0,[{}]]"#, named.join(",")));
-                } else {
-                    vals.push(format!(r#"["c",{sidx},0,[0]]"#));
-                }
-            }
-            for name in &named { vals.push(name.clone()); }
+                "merge_operator" => {}
+                "." => match parts.next() {
+                    Some(name) if self.kind(name) == "identifier" => fold.member(self.text(name), self.line(name)),
+                    Some(name) => fold.part(self.ps_primary(name, depth)),
+                    None => {}
+                },
+                "index_arguments" => fold.index(self.ps_given(part, depth), end),
+                "call_arguments" => fold.call(self.ps_given(part, depth), end),
+                "given_block" => fold.call(vec![routine(None, Vec::new(), self.ps_inside(part, depth), line, end)], end),
+                _ => fold.value(self.ps_primary(part, depth)),
             format!(r#"["m",[{}]]"#, vals.join(","))
         };
 
