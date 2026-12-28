@@ -147,7 +147,7 @@ needs network and a cache, and its outline stays single-file.
 
 ## Benchmarks
 
-Measured 2026-12-26 on one laptop: Linux x86-64, AMD Ryzen 5 7520U (4 cores,
+Measured 2026-12-28 on one laptop: Linux x86-64, AMD Ryzen 5 7520U (4 cores,
 8 threads), rustc 1.97.1. Two questions, two tables. The first asks how fast each
 project parses, which all five do. The second asks how fast a source tree becomes
 a code graph, which only rust-graph does.
@@ -156,15 +156,15 @@ a code graph, which only rust-graph does.
 
 | Corpus | Files | Size | **rust-graph** | tree-sitter | mesquite | arborium | language-pack | vs fastest rival |
 |:--|--:|--:|--:|--:|--:|--:|--:|--:|
-| Python | 2,512 | 38.2 MB | **57.8** | 9.3 | 11.9 | 9.2 | 9.5 | 4.9× |
-| JavaScript | 1,102 | 8.7 MB | **82.9** | 11.8 | 16.3 | 11.4 | 11.8 | 5.1× |
-| TypeScript | 1,099 | 6.0 MB | **69.9** | 9.4 | 13.0 | 9.1 | 9.6 | 5.4× |
-| Rust | 91 | 1.7 MB | **95.7** | 10.6 | 14.2 | 9.8 | 10.3 | 6.7× |
-| C | 1,842 | 11.4 MB | **77.6** | 3.9 | 0.67 | 3.9 | 5.5 | 14.2× |
-| Bash | 166 | 988.4 KB | **108.4** | 6.2 | 15.3 | 6.1 | 11.1 | 7.1× |
-| One 8.4 MB Python file | 1 | 8.4 MB | **58.3** | 9.3 | 11.5 | 9.0 | 9.4 | 5.1× |
-| 2,000 tiny Python files | 2,000 | 65.8 KB | **34.2** | 5.9 | 7.3 | 5.8 | 6.0 | 4.7× |
-| Broken Python (error recovery) | 300 | 2.1 MB | **58.7** | 8.3 | 10.4 | 8.2 | 8.7 | 5.6× |
+| Python | 2,512 | 38.2 MB | **57.3** | 9.4 | 11.9 | 9.1 | 9.4 | 4.8× |
+| JavaScript | 1,102 | 8.7 MB | **82.6** | 11.8 | 16.2 | 11.4 | 11.8 | 5.1× |
+| TypeScript | 1,099 | 6.0 MB | **69.3** | 9.5 | 12.9 | 9.1 | 9.6 | 5.4× |
+| Rust | 91 | 1.7 MB | **95.8** | 10.6 | 14.3 | 9.7 | 10.1 | 6.7× |
+| C | 1,842 | 11.4 MB | **35.3** | 3.9 | 0.67 | 3.9 | 5.5 | 6.5× |
+| Bash | 166 | 988.4 KB | **106.2** | 6.2 | 15.2 | 6.1 | 11.0 | 7.0× |
+| One 8.4 MB Python file | 1 | 8.4 MB | **57.8** | 9.2 | 11.5 | 9.0 | 9.4 | 5.0× |
+| 2,000 tiny Python files | 2,000 | 65.8 KB | **34.1** | 6.0 | 7.2 | 5.8 | 5.9 | 4.8× |
+| Broken Python (error recovery) | 300 | 2.1 MB | **58.6** | 8.3 | 10.3 | 8.2 | 8.7 | 5.7× |
 
 Same files, read into memory before the clock, one pinned core; one untimed pass,
 then timed passes; MB/s is all bytes over the sum of timed parses (not the best
@@ -177,7 +177,7 @@ tree out, no fact extraction in the number.
 for extracting facts, while the other four share tree-sitter grammars and node
 types. Each tool uses its own API as intended, so rust-graph reuses one workspace
 between files. Tools disagree on which files contain errors: Python 2 vs 3,
-JavaScript 1 vs 0, TypeScript 3 vs 5 (11 for arborium), Rust 0 across all, C 52
+JavaScript 1 vs 0, TypeScript 3 vs 5 (11 for arborium), Rust 0 across all, C 26
 vs 266, Bash 36 vs 18–20, 8.4 MB Python 0 vs 1, tiny Python 0 across all, broken
 Python 300 across all.
 
@@ -185,30 +185,30 @@ Peak memory while parsing, MB (includes the source files every tool holds):
 
 | Corpus | **rust-graph** | tree-sitter | mesquite | arborium | language-pack |
 |:--|--:|--:|--:|--:|--:|
-| Python | **46.5** | 52.5 | 58.8 | 52.5 | 54.6 |
-| JavaScript | **12.6** | 14.2 | 18.5 | 14.2 | 16.5 |
-| TypeScript | **10.3** | 13.9 | 17.6 | 13.9 | 16.3 |
-| Rust | **6.6** | 12.5 | 16.8 | 13.5 | 16.1 |
-| C | **18.6** | 23.8 | 29.6 | 23.8 | 25.7 |
-| Bash | **5.1** | 9.8 | 14.2 | 9.8 | 12.2 |
-| One 8.4 MB Python file | **91.4** | 243.0 | 288.0 | 243.0 | 244.5 |
-| 2,000 tiny Python files | **2.7** | 3.8 | 7.6 | 3.7 | 6.0 |
-| Broken Python (error recovery) | **5.9** | 9.9 | 14.5 | 9.6 | 12.1 |
+| Python | **46.7** | 52.6 | 58.9 | 52.6 | 54.8 |
+| JavaScript | **12.8** | 14.4 | 18.3 | 14.2 | 16.4 |
+| TypeScript | **10.5** | 13.9 | 17.6 | 13.9 | 16.2 |
+| Rust | **6.5** | 12.7 | 16.9 | 13.5 | 16.0 |
+| C | **23.8** | 24.1 | 29.7 | 23.9 | 26.1 |
+| Bash | **5.2** | 9.8 | 14.2 | 9.8 | 12.2 |
+| One 8.4 MB Python file | **91.7** | 243.2 | 288.0 | 243.1 | 244.3 |
+| 2,000 tiny Python files | **2.9** | 3.8 | 7.5 | 3.9 | 6.1 |
+| Broken Python (error recovery) | **6.1** | 9.8 | 14.5 | 10.0 | 11.9 |
 
 ### From a source tree to a code graph
 
 | Tree | Files | Size | rust-graph, 8 threads | rust-graph, 1 thread | Wall time | Peak memory | tree-sitter | mesquite | arborium | language-pack |
 |:--|--:|--:|--:|--:|--:|--:|:--:|:--:|:--:|:--:|
-| Python | 2,510 | 38.2 MB | **12.7 MB/s** | 3.2 MB/s | 3.01 s | 122 MB | n/a | n/a | n/a | n/a |
-| JavaScript | 1,102 | 8.7 MB | **6.7 MB/s** | 1.8 MB/s | 1.30 s | 131 MB | n/a | n/a | n/a | n/a |
-| TypeScript | 1,099 | 6.0 MB | **5.8 MB/s** | 1.6 MB/s | 1.03 s | 152 MB | n/a | n/a | n/a | n/a |
-| Rust | 91 | 1.7 MB | **9.6 MB/s** | 2.7 MB/s | 176 ms | 34 MB | n/a | n/a | n/a | n/a |
-| C | 1,842 | 11.4 MB | **37.0 MB/s** | 11.2 MB/s | 307 ms | 68 MB | n/a | n/a | n/a | n/a |
-| Bash | 166 | 988.4 KB | **25.3 MB/s** | 12.8 MB/s | 39 ms | 10 MB | n/a | n/a | n/a | n/a |
-| All six mixed | 6,810 | 66.9 MB | **11.0 MB/s** | 2.9 MB/s | 6.11 s | 227 MB | n/a | n/a | n/a | n/a |
-| One 8.4 MB Python file | 1 | 8.4 MB | **2.4 MB/s** | 2.4 MB/s | 3.58 s | 188 MB | n/a | n/a | n/a | n/a |
-| 2,000 tiny Python files | 2,000 | 65.8 KB | **1.3 MB/s** | 0.88 MB/s | 52 ms | 15 MB | n/a | n/a | n/a | n/a |
-| Broken Python (error recovery) | 300 | 2.1 MB | **14.9 MB/s** | 4.4 MB/s | 141 ms | 25 MB | n/a | n/a | n/a | n/a |
+| Python | 2,510 | 38.2 MB | **13.6 MB/s** | 3.3 MB/s | 2.81 s | 123 MB | n/a | n/a | n/a | n/a |
+| JavaScript | 1,102 | 8.7 MB | **6.8 MB/s** | 1.8 MB/s | 1.29 s | 128 MB | n/a | n/a | n/a | n/a |
+| TypeScript | 1,099 | 6.0 MB | **6.0 MB/s** | 1.6 MB/s | 989 ms | 152 MB | n/a | n/a | n/a | n/a |
+| Rust | 91 | 1.7 MB | **10.3 MB/s** | 2.8 MB/s | 164 ms | 36 MB | n/a | n/a | n/a | n/a |
+| C | 1,842 | 11.4 MB | **36.7 MB/s** | 10.9 MB/s | 310 ms | 68 MB | n/a | n/a | n/a | n/a |
+| Bash | 166 | 988.4 KB | **26.8 MB/s** | 12.7 MB/s | 37 ms | 11 MB | n/a | n/a | n/a | n/a |
+| All six mixed | 6,810 | 66.9 MB | **11.5 MB/s** | 3.0 MB/s | 5.83 s | 222 MB | n/a | n/a | n/a | n/a |
+| One 8.4 MB Python file | 1 | 8.4 MB | **2.3 MB/s** | 2.3 MB/s | 3.66 s | 187 MB | n/a | n/a | n/a | n/a |
+| 2,000 tiny Python files | 2,000 | 65.8 KB | **1.3 MB/s** | 0.89 MB/s | 51 ms | 15 MB | n/a | n/a | n/a | n/a |
+| Broken Python (error recovery) | 300 | 2.1 MB | **15.2 MB/s** | 4.5 MB/s | 138 ms | 25 MB | n/a | n/a | n/a | n/a |
 
 **n/a**: the other four are parser libraries and do not ship the rest of the job
 (file walk, language detection, symbol and call facts, cross-file resolution, a
@@ -227,17 +227,17 @@ because the walk skips directories named `venv`.
 
 | Tree | Symbols | Edges | of which calls | across files | Rebuild, nothing changed |
 |:--|--:|--:|--:|--:|--:|
-| Python | 101,565 | 210,588 | 177,242 | 56,048 | 0.91 s (cold 3.17 s) |
-| JavaScript | 19,782 | 49,963 | 38,183 | 16,775 | 0.71 s (cold 1.49 s) |
-| TypeScript | 30,185 | 81,342 | 62,094 | 993 | 0.59 s (cold 1.25 s) |
-| Rust | 4,246 | 7,095 | 7,000 | 395 | 59 ms (cold 189 ms) |
-| C | 9,963 | 43,828 | 43,828 | 29,820 | 173 ms (cold 343 ms) |
-| Bash | 668 | 1,204 | 1,182 | 0 | 18 ms (cold 42 ms) |
-| All six mixed | 166,409 | 394,131 | 329,640 | 104,156 | 2.54 s (cold 6.75 s) |
+| Python | 101,565 | 210,588 | 177,242 | 56,048 | 854 ms (cold 2.92 s) |
+| JavaScript | 19,782 | 49,963 | 38,183 | 16,775 | 681 ms (cold 1.46 s) |
+| TypeScript | 30,185 | 81,342 | 62,094 | 993 | 549 ms (cold 1.12 s) |
+| Rust | 4,246 | 7,095 | 7,000 | 395 | 51 ms (cold 175 ms) |
+| C | 9,954 | 43,592 | 43,592 | 29,595 | 182 ms (cold 323 ms) |
+| Bash | 668 | 994 | 972 | 0 | 17 ms (cold 39 ms) |
+| All six mixed | 166,400 | 393,685 | 329,194 | 103,931 | 2.41 s (cold 6.04 s) |
 
 Every tree built with 8, 3 and 1 threads gave the same bytes apart from
 `micros`. Rebuilds skip parsing for unchanged SHA-256 files; resolution still
-runs over the whole tree. Median of nine rebuilds and of three cold builds.
+runs over the whole tree. Median of three rebuilds, with one cold build.
 
 ## Where the work stands
 
