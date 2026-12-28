@@ -18,7 +18,7 @@ separately.
 | COBOL | `.cbl` `.cob` `.cpy` | 3,576 | 11 | 4 |
 | Crystal | `.cr` | 899 | 1 | 1 |
 | D | `.d` | 441 | 2 | 2 |
-| Dart | `.dart` | 4,830 | 3 | 3 |
+| Dart | `.dart` | 4,830 | 0 | 0 |
 | Elixir | `.eex` `.ex` `.exs` `.heex` | 698 | 3 | 0 |
 | Elm | `.elm` | 239 | 0 | 0 |
 | Erlang | `.erl` `.hrl` | 4,335 | 47 | 3 |
@@ -30,7 +30,7 @@ separately.
 | Java | `.java` | 4,753 | 21 | 5 |
 | JavaScript | `.cjs` `.js` `.jsx` `.mjs` | 1,105 | 0 | 0 |
 | Julia | `.jl` | 238 | 1 | 1 |
-| Kotlin | `.kt` `.kts` | 8,780 | 44 | 26 |
+| Kotlin | `.kt` `.kts` | 8,780 | 23 | 2 |
 | Lua | `.lua` | 669 | 3 | 0 |
 | MATLAB | `.m` (by content) | 1,641 | 2 | 2 |
 | Nim | `.nim` | 379 | 0 | 0 |
