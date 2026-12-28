@@ -388,3 +388,169 @@ impl<'s, S: Sink> Writer<'s, S> {
             let (target, value) = match &param.node {
                 Node::Assign(target, value, _) => (&**target, Some(value)),
                 _ => (param, None),
+            };
+            let Node::Declared(of, name) = &target.node else {
+                self.statement(param);
+                continue;
+            };
+            self.typed(name, of.as_deref().and_then(Expr::path));
+            if let Some(value) = value {
+                let value = self.merge(value);
+                if value != "0" {
+                    self.bind(std::slice::from_ref(name), &value, param.line, true);
+                }
+            }
+        }
+    }
+
+    /// A block, where it is written.
+    fn closure(&mut self, routine: &Routine, line: u32, atoms: &mut Vec<String>) {
+        self.worked(routine, &[], "0", line, atoms);
+    }
+
+    /// A block that runs where it is written, with `value` in `names`.
+    fn worked(&mut self, routine: &Routine, names: &[String], value: &str, line: u32, atoms: &mut Vec<String>) {
+        let alone = is_value(&routine.body);
+        if !alone {
+            self.sink.event("[\"b\"]");
+        }
+        if !names.is_empty() {
+            self.bind(names, value, line, false);
+        }
+        let handed = self.handed.replace(Vec::new());
+        let ends = self.ends.replace(Vec::new());
+        self.params(&routine.params);
+        self.run(routine);
+        atoms.extend(std::mem::replace(&mut self.handed, handed).unwrap_or_default());
+        atoms.extend(std::mem::replace(&mut self.ends, ends).unwrap_or_default());
+        if !alone {
+            self.sink.event("[\"j\"]");
+        }
+    }
+
+    /// `callee(args)`
+    fn called(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
+        let (path, receiver, line) = match (&callee.node, callee.path()) {
+            (Node::Member(base, name, line), path) => {
+                let receiver = match (&base.node, base.path()) {
+                    (Node::Instance(..), Some(path)) => atom(&path),
+                    _ => self.merge(base),
+                };
+                (path.unwrap_or_else(|| format!(".{name}")), receiver, *line)
+            }
+            (_, Some(path)) => (path, "0".to_string(), callee.line),
+            // `& { param($a) ... } b`
+            (Node::Routine(routine), _) => {
+                let values: Vec<String> = args.iter().map(|arg| self.merge(arg)).collect();
+                let given = merged(values.into_iter().filter(|value| value != "0").collect());
+                let names = params_of(routine);
+                if names.is_empty() {
+                    self.effect(&given, callee.line);
+                }
+                return self.worked(routine, &names, &given, callee.line, atoms);
+            }
+            _ => {
+                self.value(callee, atoms);
+                args.iter().for_each(|arg| self.value(arg, atoms));
+                return;
+            }
+        };
+        let index = self.sink.call(path, line);
+        let values = self.arguments(args, origin(callee));
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+    }
+
+    /// What a command is given. The blocks among it run last, on the rest.
+    fn arguments(&mut self, args: &[Expr], origin: Option<String>) -> Vec<String> {
+        let given = |arg: &'_ Expr| match &arg.node {
+            Node::Pair(_, value) => matches!(value.node, Node::Routine(_)),
+            node => matches!(node, Node::Routine(_)),
+        };
+        let mut values: Vec<String> = args.iter().map(|arg| if given(arg) { String::new() } else { self.merge(arg) }).collect();
+        let find = |wanted: &dyn Fn(&Expr) -> bool| args.iter().position(|arg| matches!(&arg.node, Node::Pair(key, _) if wanted(key)));
+        let input = find(&|key| matches!(key.node, Node::Constant));
+        let list = find(&|key| is_text(key, "argumentlist")).or(input);
+        let topic = [TOPIC.to_string()];
+        let mut from = origin.map_or_else(|| "0".to_string(), |origin| atom(&origin));
+        for (at, arg) in args.iter().enumerate().filter(|(_, arg)| given(arg)) {
+            let block = match &arg.node {
+                Node::Pair(_, value) => &value.node,
+                node => node,
+            };
+            let Node::Routine(block) = block else { continue };
+            let names = params_of(block);
+            if let Some(list) = list.filter(|_| !names.is_empty()) {
+                values[list] = self.share(&names, std::mem::take(&mut values[list]), arg.line);
+            }
+            if let Some(input) = input {
+                if reads(block) && values[input].contains("[\"c\"") {
+                    values[input] = self.share(&topic, std::mem::take(&mut values[input]), arg.line);
+                }
+                from = values[input].clone();
+            }
+            let mut atoms = Vec::new();
+            let topic = &topic[..usize::from(reads(block) && from != atom(TOPIC))];
+            self.worked(block, topic, &from, arg.line, &mut atoms);
+            values[at] = merged(atoms);
+        }
+        let named = args.iter().zip(values).map(|(arg, value)| match &arg.node {
+            Node::Pair(key, _) => match &key.node {
+                Node::Text(name) => format!("[\"k\",{},{value}]", quoted(name)),
+                _ => value,
+            },
+            _ => value,
+        });
+        named.collect()
+    }
+
+    fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {
+        if let Some((name, routine)) = defined(target, value).filter(|_| !reads) {
+            return self.define(name, routine, expr);
+        }
+        let made = made(value);
+        let value = self.merge(value);
+        let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
+        self.targets(target, &mut names, &mut calls, &mut weak);
+        self.effect(&merged(calls), expr.line);
+        let of = match &target.node {
+            Node::Declared(Some(of), _) => of.path(),
+            _ => made.filter(|_| !weak),
+        };
+        if let [name] = names.as_slice() {
+            self.typed(name, of);
+        }
+        self.bind(&names, &value, expr.line, weak);
+    }
+
+    /// The names an assignment stores into, and the calls made to get there. It
+    /// is weak when what the name held before is still in it.
+    fn targets(&mut self, target: &Expr, names: &mut Vec<String>, calls: &mut Vec<String>, weak: &mut bool) {
+        match (&target.node, place(target)) {
+            (Node::Declared(_, name), _) => names.push(name.clone()),
+            (_, Some((path, part))) => {
+                *weak |= part;
+                names.push(path);
+                self.picked(target, calls);
+            }
+            (Node::Merge(items), _) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
+            // `$a = $b = c`
+            (Node::Assign(inner, value, reads), _) => {
+                self.assign(target, inner, value, *reads);
+                self.targets(inner, names, calls, weak);
+            }
+            _ => self.calls_in(target, calls),
+        }
+    }
+
+    /// The calls in the indexes of `a[b()].c[d()]`.
+    fn picked(&mut self, base: &Expr, calls: &mut Vec<String>) {
+        match &base.node {
+            Node::Member(base, ..) => self.picked(base, calls),
+            Node::Index(base, inner) => {
+                self.picked(base, calls);
+                inner.iter().for_each(|inner| self.calls_in(inner, calls));
+            }
+            _ => {}
+        }
+    }
+}
