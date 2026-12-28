@@ -9771,7 +9771,7 @@ fn dotted_piece(text: &str) -> bool {
                     format!("{base}.{name}")
                 }
             }
-            "index" if matches!(self.facts.tag.as_str(), "PAS" | "AWK") => {
+            "index" if self.facts.tag == "PAS" => {
                 self.children(id).first().map(|&child| self.path_of(child)).unwrap_or_default()
             }
             // `std::chrono::steady_clock::now()`: a C++ qualified name is its

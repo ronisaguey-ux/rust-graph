@@ -450,11 +450,6 @@ const TCL_CALLS: &[&str] = &["call_command"];
 
 const R_CALLS: &[&str] = &["call"];
 
-const AWK_DEFS: &[Def] = &[
-    Def { kind: "function_definition", name: &["identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const AWK_CALLS: &[&str] = &["call", "indirect_call"];
-
 const PAS_DEFS: &[Def] = &[
     Def { kind: "routine_declaration", name: &["identifier"], params: Some("parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
 ];
@@ -541,7 +536,7 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Awk => {
-            Kinds { definitions: AWK_DEFS, calls: AWK_CALLS, imports: &[], soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Pascal => {
             Kinds { definitions: PAS_DEFS, calls: PAS_CALLS, imports: PAS_IMPORTS, soft: &[], family: Family::Plain }
@@ -857,6 +852,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_cobol();
     } else if lang == Lang::Solidity {
         walker.run_solidity();
+    } else if lang == Lang::Awk {
+        walker.run_awk();
     } else if lang == Lang::Zig {
         walker.run_zig();
     } else if lang == Lang::Lua {
@@ -874,10 +871,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     }
     if lang == Lang::Tcl {
         walker.augment_tcl();
-    }
-    if lang == Lang::Awk {
-        walker.augment_awk();
-        walker.augment_awk_r50();
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r34();
@@ -3237,28 +3230,6 @@ impl<'a> Walker<'a> {
             "expression_statement" if self.language.name == "objc" && self.child_of_kind(id, ",").is_some() => self.objc_comma_statement(id),
             "expression_statement" if self.language.name == "objc" && self.objc_assignment(id) => {}
             "expression_statement" => self.expression_statement(id),
-            "begin_block" | "beginfile_block" if self.facts.tag == "AWK" => {
-                let word = if kind == "beginfile_block" { "BEGINFILE" } else { "BEGIN" };
-                self.lexer_event(b'x', self.line(id), &[], &format!("[\"n\",\"{word}\"]"), false);
-            }
-            "end_block" | "endfile_block" if self.facts.tag == "AWK" => {
-                let word = if kind == "endfile_block" { "ENDFILE" } else { "END" };
-                self.lexer_event(b'x', self.line(id), &[], &format!("[\"n\",\"{word}\"]"), false);
-            }
-            "print_statement" if self.facts.tag == "AWK" => {
-                self.awk_print_statement(id);
-            }
-            "delete_statement" if self.facts.tag == "AWK" => {
-                self.decl_statement(id);
-            }
-            "pattern_rule" if self.facts.tag == "AWK" => {
-                if let Some(first) = self.children(id).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "block") {
-                    let val = self.form(first);
-                    if !val.is_empty() && val != "0" {
-                        self.lexer_event(b'x', self.line(first), &[], &val, false);
-                    }
-                }
-            }
             "unit_header" | "program_header" if self.facts.tag == "PAS" => {
                 let line = self.line(id);
                 let kw = if kind == "unit_header" { "unit" } else { "program" };
@@ -4773,7 +4744,7 @@ impl<'a> Walker<'a> {
             "call_command" if self.facts.tag == "TCL" => {
                 self.tcl_call_command(id);
             }
-            _ if matches!(self.facts.tag.as_str(), "R" | "PHP" | "FS" | "AWK" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "PHP" | "FS" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {
@@ -5479,9 +5450,6 @@ impl<'a> Walker<'a> {
         }
         if self.is_kotlin() {
             return self.kotlin_form(id);
-        }
-        if self.facts.tag == "AWK" {
-            return self.awk_form(id);
         }
         None
     }
