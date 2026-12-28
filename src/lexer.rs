@@ -817,7 +817,7 @@ impl<'a> Lexer<'a> {
                                     }
                                 }
                                 let body = &self.src[body_start..body_end];
-                                if body.iter().any(|&b| matches!(b, b'#' | b'\'' | b'"' | b'\\')) {
+                                if Self::shell_param_is_text(body) {
                                     Self::collect_shell_param_vars(self.src, body_start, body_end, &mut parts);
                                 } else {
                                     parts.push((body_start as u32, body_end as u32));
@@ -892,6 +892,23 @@ impl<'a> Lexer<'a> {
             }
         }
         None
+    }
+
+    /// Whether a Shell `${...}` body holds text and not only names: quotes and
+    /// patterns, or the words of a default or message, `1:?Missing argument`,
+    /// of which the first is no command.
+    fn shell_param_is_text(body: &[u8]) -> bool {
+        if body.iter().any(|&b| matches!(b, b'#' | b'\'' | b'"' | b'\\')) {
+            return true;
+        }
+        let name = body.iter().take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_').count();
+        let rest = &body[name..];
+        let words = rest.strip_prefix(b":").unwrap_or(rest);
+        name > 0
+            && matches!(words.first(), Some(b'-' | b'?' | b'=' | b'+'))
+            && words.contains(&b' ')
+            && !words.contains(&b'`')
+            && !words.windows(2).any(|pair| pair == b"$(")
     }
 
     /// Variable identifier spans referenced inside a Shell `${...}` slice
@@ -1542,7 +1559,7 @@ impl<'a> Lexer<'a> {
                 let body_start = start + 2;
                 if let Some(body_end) = Self::shell_param_end(self.src, body_start, false) {
                     let body = &self.src[body_start..body_end];
-                    if body.iter().any(|&b| matches!(b, b'#' | b'\'' | b'"' | b'\\')) {
+                    if Self::shell_param_is_text(body) {
                         self.pos = body_end + 1;
                         let mut parts = Vec::new();
                         Self::collect_shell_param_vars(self.src, body_start, body_end, &mut parts);
@@ -2077,6 +2094,19 @@ mod tests {
         let v_parts = v_str.interp.unwrap();
         assert_eq!(v_parts.len(), 1);
         assert_eq!(&body[v_parts[0].0 as usize..v_parts[0].1 as usize], b"VERSION");
+    }
+
+    #[test]
+    fn the_words_of_a_shell_default_are_text() {
+        let names = |src: &str| -> Vec<String> {
+            let mut lexer = Lexer::new(src.as_bytes(), by_content("sh", src.as_bytes()).unwrap());
+            let parts = lexer.next().interp.unwrap_or_default();
+            parts.iter().map(|part| src[part.0 as usize..part.1 as usize].to_string()).collect()
+        };
+        assert_eq!(names("\"${1:?Missing argument: PidFile}\""), [""; 0]);
+        assert_eq!(names("\"${dir:-no such $name}\""), ["dir", "name"]);
+        assert_eq!(names("\"${dir:-$(find it)}\""), ["dir:-$(find it)"]);
+        assert_eq!(names("\"${dir:-other}\""), ["dir:-other"]);
     }
 
     #[test]
