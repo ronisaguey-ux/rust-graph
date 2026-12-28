@@ -53,7 +53,7 @@ separately.
 | TypeScript | `.cts` `.mts` `.ts` `.tsx` | 1,101 | 0 | 0 |
 | Visual Basic | `.bas` `.cls` `.vb` `.vbs` | 13,702 | 135 | 81 |
 | Zig | `.zig` | 15,005 | 114 | 184 |
-| AWK | `.awk` | 810 | 300 | 135 |
+| AWK | `.awk` | 810 | 11 | 2 |
 
 Adding a language is one table row in `src/langs.rs` — extensions, tag, keyword
 sets, comment style, definition patterns. No grammar to generate, no build step.

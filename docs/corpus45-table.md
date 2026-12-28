@@ -1,6 +1,6 @@
 # corpus45 sweep — 2026-12-25 (43 languages)
 
-A non-LTO release binary built from this branch, full sweep on 2026-12-25; JavaScript row re-swept 2026-12-26 with the final release binary, MATLAB, OCaml, Objective-C, Zig, Dart and PowerShell rows 2026-12-27;
+A non-LTO release binary built from this branch, full sweep on 2026-12-25; JavaScript row re-swept 2026-12-26 with the final release binary, MATLAB, OCaml, Objective-C, Zig, Dart and PowerShell rows 2026-12-27, Awk row 2026-12-28;
 run per corpus directory with `RG_AUDIT=1 RG_LOSSES=1 rust-graph build <dir> --no-cache`.
 
 ```
@@ -47,7 +47,7 @@ tcl	927	906	21	21	1
 typescript	1101	1101	0	0	0
 vb-only	13702	13567	135	135	81
 zig	15005	14890	115	114	184
-awk	810	510	300	300	135
+awk	810	799	11	11	2
 ```
 
 Columns: language, files parsed, deep-chosen files, lexer-chosen files, files with a fallback, loss rows.
