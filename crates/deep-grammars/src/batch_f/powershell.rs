@@ -282,382 +282,54 @@ pub fn lex_powershell(c: &mut Cursor) -> Kind {
         Class::Open(bracket) => pair(bracket).0,
         Class::Close(bracket) => pair(bracket).1,
         Class::Unknown => UNKNOWN,
-        }
-        b'>' if c.peek_at(1) == b'>' => {
-            c.bump_n(2);
-            APPEND
-        }
-        b'>' => {
-            c.bump();
-            REDIRECT
-        }
-        b'+' if c.peek_at(1) == b'=' => {
-            c.bump_n(2);
-            PLUS_ASSIGN
-        }
-        b'+' if c.peek_at(1) == b'+' => {
-            c.bump_n(2);
-            INCR
-        }
-        b'+' => {
-            c.bump();
-            PLUS
-        }
-        b'-' if c.peek_at(1) == b'=' => {
-            c.bump_n(2);
-            MINUS_ASSIGN
-        }
-        b'-' if c.peek_at(1) == b'-' => {
-            c.bump_n(2);
-            DECR
-        }
-        b'-' => dash_word(c),
-        b'=' => {
-            c.bump();
-            ASSIGN
-        }
-        b'*' if c.peek_at(1) == b'>' => {
-            c.bump();
-            if c.peek_at(1) == b'>' {
-                c.bump_n(2);
-                APPEND
-            } else {
-                c.bump();
-                REDIRECT
-            }
-        }
-        b'*' if c.peek_at(1) == b'=' => {
-            c.bump_n(2);
-            STAR_ASSIGN
-        }
-        b'*' | b'?' if wildcard(c) => wildcard_word(c),
-        b'*' => {
-            c.bump();
-            STAR
-        }
-        b'?' if c.peek_at(1) == b'?' && c.peek_at(2) == b'=' => {
-            c.bump_n(3);
-            NULL_COALESCE_ASSIGN
-        }
-        b'?' if c.peek_at(1) == b'?' => {
-            c.bump_n(2);
-            NULL_COALESCE
-        }
-        b'?' if c.peek_at(1) == b'.' => {
-            c.bump_n(2);
-            NULL_DOT
-        }
-        b'?' if c.peek_at(1) == b'[' => {
-            c.bump();
-            NULL_INDEX
-        }
-        b'?' => {
-            c.bump();
-            QUESTION
-        }
-        b'/' if c.peek_at(1) == b'=' => {
-            c.bump_n(2);
-            SLASH_ASSIGN
-        }
-        b'/' => {
-            c.bump();
-            SLASH
-        }
-        b'%' if c.peek_at(1) == b'=' => {
-            c.bump_n(2);
-            PERCENT_ASSIGN
-        }
-        b'%' => {
-            c.bump();
-            PERCENT
-        }
-        b'!' => {
-            c.bump();
-            BANG
-        }
-        b':' if c.peek_at(1) == b':' => {
-            c.bump_n(2);
-            DOUBLE_COLON
-        }
-        // A colon is `-Param:Value` right after a parameter, or the `:` of a
-        // ternary expression when separated by whitespace; `TESTDRIVE:$x` and
-        // `C:\dir` are provider paths where the colon acts as whitespace.
-        b':' if is_param_kind(c.previous()) || matches!(c.behind(1), b' ' | b'\t' | b'\n' | b'\r') => {
-            c.bump();
-            COLON
-        }
-        b':' => {
-            c.bump();
-            WHITESPACE
-        }
-        _ => UNKNOWN,
     }
 }
 
-fn frame_depth() -> u32 {
-    with_frames(|frames| frames.last().map_or(0, |frame| frame.depth))
-}
-
-/// Whether a line break after `previous` continues the statement: PowerShell
-/// ends a line only where the expression is complete, so a break after an
-/// operator, a pipe or a comma is inside the statement.
-fn continues_line(previous: Kind) -> bool {
-    matches!(
-        previous,
-        PIPE | COMMA | DOT | NULL_DOT | RANGE | AMP | REDIRECT | APPEND
-            | ASSIGN | PLUS_ASSIGN | MINUS_ASSIGN | STAR_ASSIGN | SLASH_ASSIGN | PERCENT_ASSIGN
-            | NULL_COALESCE_ASSIGN | NULL_COALESCE | QUESTION
-            | PLUS | MINUS | STAR | SLASH | PERCENT
-            | EQ | NE | LT | GT | LE | GE | LIKE | NOTLIKE | MATCH_OP | NOTMATCH
-            | CONTAINS | NOTCONTAINS | IN | NOTIN | AND | OR | XOR | NOT | BNOT
-            | BAND | BOR | BXOR | SHL | SHR | REPLACE | SPLIT_OP | JOIN_OP
-            | IS_OP | ISNOT_OP | AS_OP
-    )
-}
-
-fn is_param_kind(kind: Kind) -> bool {
-    matches!(
-        kind,
-        PARAM | NOT | BNOT | MATCH_OP | NOTMATCH | IN | NOTIN | CONTAINS | NOTCONTAINS
-            | LIKE | NOTLIKE | REPLACE | SPLIT_OP | JOIN_OP | EQ | NE | LT | GT | LE | GE
-            | AND | OR | XOR | IS_OP | ISNOT_OP | AS_OP | FMT | BAND | BOR | BXOR | SHL | SHR
-    )
-}
-
-fn here_string_opener(c: &Cursor) -> bool {
-    let mut at = 2;
-    while matches!(c.peek_at(at), b' ' | b'\t') {
-        at += 1;
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Paren => (LPAREN, RPAREN),
+        Bracket::Code => (CODE_OPEN, CODE_CLOSE),
+        Bracket::Splice => (SPLICE_OPEN, SPLICE_CLOSE),
+        Bracket::List => (LIST_OPEN, LIST_CLOSE),
+        Bracket::Block => (LBRACE, RBRACE),
+        Bracket::Given => (GIVEN_OPEN, GIVEN_CLOSE),
+        Bracket::Switch => (SWITCH_OPEN, SWITCH_CLOSE),
+        Bracket::Table => (TABLE_OPEN, TABLE_CLOSE),
+        Bracket::Index => (INDEX_OPEN, INDEX_CLOSE),
+        Bracket::Call => (CALL_OPEN, CALL_CLOSE),
+        Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
+        Bracket::Mark => (MARK_OPEN, MARK_CLOSE),
+        Bracket::Each => (EACH_OPEN, EACH_CLOSE),
     }
-    matches!(c.peek_at(at), b'\n' | b'\r')
-}
-
-fn is_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
-}
-
-fn is_word_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
-}
-
-/// `*.ps1` and `?.txt` are bare arguments, not operators: a wildcard after a
-/// parameter (`-Filter *.cs`) or a command name starts a word.
-fn wildcard(c: &Cursor) -> bool {
-    let next = c.peek_at(1);
-    let end_of_word = matches!(next, 0 | b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b')' | b'}' | b',');
-    if c.peek() == b'*' && end_of_word {
-        // Bare `*` after a command/parameter (`-Name *`, `Get-Item *`) or a
-        // trailing glob attached directly to a word/variable (`$pkg*`, `abc.*`).
-        if matches!(c.previous(), PARAM | IDENT)
-            || (matches!(c.previous(), VARIABLE | IDENT) && !matches!(c.behind(1), 0 | b' ' | b'\t'))
-        {
-            return true;
-        }
-    }
-    let word_shaped = matches!(next, b'.' | b'*' | b'?') || is_name_byte(next);
-    word_shaped && matches!(c.previous(), PARAM | IDENT | LITERAL_STRING | STRING | VARIABLE | COMMA | LPAREN)
-}
-
-fn wildcard_word(c: &mut Cursor) -> Kind {
-    while !c.at_end() {
-        match c.peek() {
-            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b')' | b'}' | b',' => break,
-            _ => c.bump_char(),
-        }
-    }
-    IDENT
-}
-
-/// Whether the `[` at the cursor opens a type name that is immediately followed
-/// by `::` — `[Severity]::Low` — rather than a declaration's annotation.
-fn type_before_static(c: &Cursor) -> bool {
-    let mut at = 1;
-    while at < 128 {
-        match c.peek_at(at) {
-            b']' => return c.peek_at(at + 1) == b':' && c.peek_at(at + 2) == b':',
-            b'\n' | b'\r' | b' ' | b'\t' | b'(' | b'[' | 0 => return false,
-            _ => at += 1,
-        }
-    }
-    false
-}
-
-/// `-eq`, `-and`, or a parameter `-Path`. The operator table is checked first,
-/// so an operator name is never a parameter.
-fn dash_word(c: &mut Cursor) -> Kind {
-    let start = c.rest();
-    c.bump();
-    // `-1` is a negative number, not a parameter: the unary minus rule takes it.
-    if c.peek().is_ascii_digit() {
-        return MINUS;
-    }
-    let length = 1 + c.eat_while(|byte| byte.is_ascii_alphanumeric());
-    let text = &start[..length];
-    // PowerShell is case-insensitive: `-EQ` and `-Replace` are operators.
-    let mut lower = [0u8; 16];
-    if text.len() <= lower.len() {
-        for (slot, byte) in lower.iter_mut().zip(text.iter()) {
-            *slot = byte.to_ascii_lowercase();
-        }
-        let lower = &lower[..text.len()];
-        if let Some(kind) = operator(lower) {
-            return kind;
-        }
-        // `-ceq`, `-ieq`, `-creplace`: an explicit case prefix on an operator.
-        if lower.len() > 2 && matches!(lower[1], b'c' | b'i') {
-            if let Some(kind) = operator(&lower[2..]) {
-                return kind;
-            }
-        }
-        return PARAM;
-    }
-    match text {
-        b"-eq" => EQ,
-        b"-ne" => NE,
-        b"-lt" => LT,
-        b"-gt" => GT,
-        b"-le" => LE,
-        b"-ge" => GE,
-        b"-like" => LIKE,
-        b"-notlike" => NOTLIKE,
-        b"-match" => MATCH_OP,
-        b"-notmatch" => NOTMATCH,
-        b"-contains" => CONTAINS,
-        b"-in" => IN,
-        b"-and" => AND,
-        b"-or" => OR,
-        b"-not" => NOT,
-        b"-bnot" => BNOT,
-        b"-replace" => REPLACE,
-        b"-split" => SPLIT_OP,
-        b"-join" => JOIN_OP,
-        b"-is" => IS_OP,
-        b"-isnot" => ISNOT_OP,
-        b"-as" => AS_OP,
-        b"-" => MINUS,
-        _ => PARAM,
-    }
-}
-
-/// The operator row of [`dash_word`], matched on already-lowered text.
-fn operator(text: &[u8]) -> Option<Kind> {
-    Some(match text {
-        b"-eq" => EQ,
-        b"-ne" => NE,
-        b"-lt" => LT,
-        b"-gt" => GT,
-        b"-le" => LE,
-        b"-ge" => GE,
-        b"-like" => LIKE,
-        b"-notlike" => NOTLIKE,
-        b"-match" => MATCH_OP,
-        b"-notmatch" => NOTMATCH,
-        b"-contains" => CONTAINS,
-        b"-notcontains" => NOTCONTAINS,
-        b"-in" => IN,
-        b"-notin" => NOTIN,
-        b"-and" => AND,
-        b"-or" => OR,
-        b"-xor" => XOR,
-        b"-band" => BAND,
-        b"-bor" => BOR,
-        b"-bxor" => BXOR,
-        b"-shl" => SHL,
-        b"-shr" => SHR,
-        b"-not" => NOT,
-        b"-bnot" => BNOT,
-        b"-replace" => REPLACE,
-        b"-split" => SPLIT_OP,
-        b"-join" => JOIN_OP,
-        b"-f" => FMT,
-        b"-is" => IS_OP,
-        b"-isnot" => ISNOT_OP,
-        b"-as" => AS_OP,
-        b"-" => MINUS,
-        _ => return None,
-    })
-}
-
-fn word(c: &mut Cursor) -> Kind {
-    let begin = c.pos();
-    let rest = c.rest();
-    c.eat_while(is_name_byte);
-    // A cmdlet name keeps its dash: `Get-Item`, `Write-Output`.
-    while c.peek() == b'-' && c.peek_at(1).is_ascii_alphabetic() {
-        c.bump();
-        c.eat_while(is_name_byte);
-    }
-    // A provider drive like `function:\prompt` or `alias:\ls` uses `:` right
-    // after the drive name: that is a path segment, never a keyword.
-    if c.peek() == b':' && c.peek_at(1) != b':' {
-        if is_word_start(c.peek_at(1)) {
-            c.bump();
-            c.eat_while(is_name_byte);
-            while c.peek() == b'-' && c.peek_at(1).is_ascii_alphabetic() {
-                c.bump();
-                c.eat_while(is_name_byte);
-            }
-        }
-        return IDENT;
-    }
-    let length = c.pos() - begin;
-    let text = &rest[..length];
-    // `hidden [int]$x` and `static [string]$y`: a class modifier is a token of
-    // its own, so the member cannot be read as `hidden[int]`.
-    if matches!(text, b"hidden" | b"static") {
-        let mut at = 0;
-        while matches!(c.peek_at(at), b' ' | b'\t') {
-            at += 1;
-        }
-        if c.peek_at(at) == b'[' {
-            return CLASS_MODIFIER;
-        }
-    }
-    // `[switch]$x`: inside brackets the type name is a name, not the keyword.
-    if text == b"switch" && c.peek() == b']' {
-        return IDENT;
-    }
-    keyword(text)
 }
 
 fn keyword(text: &[u8]) -> Kind {
-    // PowerShell is case-insensitive: `If`, `Param` and `Function` are keywords
-    // as much as `if`, `param` and `function`.
-    let mut lower = [0u8; 16];
-    let length = text.len().min(lower.len());
-    for (slot, byte) in lower.iter_mut().zip(text.iter()) {
-        *slot = byte.to_ascii_lowercase();
-    }
-    let text = if text.len() <= lower.len() { &lower[..length] } else { text };
-    match text {
-        b"function" => KW_FUNCTION,
-        b"filter" => KW_FILTER,
-        b"class" => KW_CLASS,
-        b"enum" => KW_ENUM,
-        b"extends" => KW_EXTENDS,
-        b"using" => KW_USING,
-        b"param" => KW_PARAM,
-        b"return" => KW_RETURN,
-        b"throw" => KW_THROW,
-        b"break" => KW_BREAK,
-        b"continue" => KW_CONTINUE,
+    match &text.to_ascii_lowercase()[..] {
         b"if" => KW_IF,
         b"elseif" => KW_ELSEIF,
         b"else" => KW_ELSE,
-        b"foreach" => KW_FOREACH,
-        b"for" => KW_FOR,
         b"while" => KW_WHILE,
-        b"do" => KW_DO,
         b"until" => KW_UNTIL,
+        b"do" => KW_DO,
+        b"for" => KW_FOR,
+        b"foreach" => KW_FOREACH,
         b"in" => KW_IN,
         b"switch" => KW_SWITCH,
-        b"default" => KW_DEFAULT,
         b"try" => KW_TRY,
         b"catch" => KW_CATCH,
         b"finally" => KW_FINALLY,
         b"trap" => KW_TRAP,
-        b"begin" => KW_BEGIN,
-        b"process" => KW_PROCESS,
+        b"class" => KW_CLASS,
+        b"enum" => KW_ENUM,
+        b"param" => KW_PARAM,
+        b"begin" | b"process" | b"end" | b"clean" | b"dynamicparam" => KW_SECTION,
+        b"data" => KW_DATA,
+        b"using" => KW_USING,
+        b"return" => KW_RETURN,
+        b"throw" => KW_THROW,
+        b"exit" => KW_EXIT,
+        b"break" | b"continue" => KW_LEAVE,
+        _ => KW_FUNCTION,
         b"end" => KW_END,
         b"clean" => KW_CLEAN,
         b"namespace" => KW_NAMESPACE,
