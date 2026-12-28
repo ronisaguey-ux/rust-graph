@@ -1,0 +1,11 @@
+src/**
+test/**
+tsconfig.json
+out/test/**
+test-fixture/**
+.gitignore
+*.vsix
+node_modules/@types/**
+node_modules/typescript/**
+node_modules/@vscode/**
+node_modules/vscode-languageclient/node_modules/**
