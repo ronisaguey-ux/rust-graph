@@ -20,6 +20,16 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **Erlang:** a template of a module is read between its section marks. 1 file of the
+  Erlang corpus falls back instead of 42, and that one is wrong on purpose. 29 of the
+  42 were ASN.1 named `.py`, which is no longer read as Python and leaves the file
+  count. See `docs/erlang-remaining-classes.md`.
+- **C, C++ and Objective-C:** a directive behind a comment is a directive, a `for` over
+  a braced `if` keeps its header, the last class of a file may lack its `;`, and a `.c`
+  file with `@"text"` is Objective-C.
+- **Shell:** a backtick ends the target of a redirect, which could hide the commands of
+  many later lines, the word of a `case` may be pieces, and the words of a default such
+  as `${1:?Missing argument}` are no commands.
 - **Kotlin:** a setter's `field = value` keeps its name, a stray token in a lambda no
   longer ends it, a chain of infix calls behind a lambda is part of its statement, and
   `kotlin { … }` in a script writes its statements once. 20 of the `.kt` and `.kts`
