@@ -388,3 +388,393 @@ impl<'a> Cutter<'a> {
             }
         }
     }
+
+    /// True for the word that a type before it declares.
+    fn is_declarable(&mut self, index: usize) -> bool {
+        let pattern = self.top().pattern;
+        match self.text(index) {
+            b"this" | b"super" => self.top().holds_params() && self.text(index + 1) == b".",
+            b"as" => self.top().bracket == Bracket::Members && self.text(self.arguments(index + 1)) == b"(",
+            b"when" => !pattern,
+            _ => self.is_name(index) && !self.suspends(index),
+        }
+    }
+
+    /// True when a value may start at `index`.
+    fn starts_value(&self, index: usize) -> bool {
+        let word = self.text(index);
+        match self.sort(index) {
+            Sort::Word => !matches!(word, b"as" | b"is" | b"in"),
+            Sort::Number | Sort::Text | Sort::Quote => true,
+            Sort::Operator => matches!(word, b"(" | b"[" | b"{" | b"!" | b"-" | b"~") || word == b"<" && self.generics[index].is_some(),
+            _ => false,
+        }
+    }
+
+    /// What the token at `index` is, and how many it takes together.
+    fn class(&mut self, index: usize) -> (Class, usize) {
+        if let Some((_, class)) = self.top().name.take_if(|(name, _)| *name == index) {
+            return self.named(index, class);
+        }
+        let paired = self.mates[index] != index;
+        let class = match self.sort(index) {
+            Sort::Word if self.last == Class::Dot => Class::Name,
+            Sort::Word => return self.word(index),
+            Sort::Operator => return self.operator(index),
+            Sort::Number => Class::Constant,
+            Sort::Text => Class::Text,
+            Sort::Quote if paired => Class::Quote,
+            Sort::Unquote if paired => Class::Unquote,
+            Sort::Piece => Class::Piece,
+            Sort::Reference => Class::Reference,
+            Sort::Code if paired => {
+                self.frames.push(Frame::new(Bracket::Code, index));
+                return (Class::Open(Bracket::Code), 1);
+            }
+            Sort::CodeEnd => self.close(index),
+            Sort::Other => Class::Other,
+            _ => Class::Broken,
+        };
+        self.top().start = false;
+        (class, 1)
+    }
+
+    /// The name that a declaration has been waiting for.
+    fn named(&mut self, index: usize, class: Class) -> (Class, usize) {
+        let dotted = self.text(index + 1) == b".";
+        let pattern = self.top().pattern;
+        match class {
+            // `get a`, `set a`
+            Class::Modifier => {
+                self.top().name = Some((index + 1, Class::Routine));
+                (class, 1)
+            }
+            Class::Routine => {
+                let length = self.operator_end(index).map_or(if dotted { 3 } else { 1 }, |end| end - index);
+                self.top().mode = Mode::Signature;
+                (class, length)
+            }
+            // `this.a`
+            Class::Declared if dotted && is_reserved(self.text(index)) => (class, 3),
+            Class::Declared if pattern && self.last != Class::Type && self.text(index) == b"_" => (Class::Constant, 1),
+            _ => (class, 1),
+        }
+    }
+
+    /// The index after `operator ==`, which declares one.
+    fn operator_end(&self, index: usize) -> Option<usize> {
+        if self.text(index) != b"operator" || self.text(index + 1) == b"=" {
+            return None;
+        }
+        let mut end = index + 1;
+        while end < index + 5 && self.sort(end) == Sort::Operator && self.text(end) != b"(" {
+            end += 1;
+        }
+        (end > index + 1 && self.text(end) == b"(").then_some(end)
+    }
+
+    /// `a: b` in a call, a record or a pattern.
+    fn is_key(&mut self, index: usize) -> bool {
+        self.text(index + 1) == b":"
+            && matches!(self.last, Class::Open(_) | Class::Comma)
+            && matches!(self.top().bracket, Bracket::Call | Bracket::Given | Bracket::Group | Bracket::Fields)
+    }
+
+    fn word(&mut self, index: usize) -> (Class, usize) {
+        let (word, after, operand) = (self.text(index), self.text(index + 1), self.operand);
+        if self.top().turn == Some(index) {
+            return (Class::Colon, 1);
+        }
+        if self.is_key(index) {
+            self.top().start = false;
+            return (Class::Key, 1);
+        }
+        if matches!(word, b"else" | b"catch" | b"finally") {
+            if !self.top().holds_statements() {
+                return (Class::Keyword, 1);
+            }
+            self.top().begin();
+        }
+        if self.top().start {
+            if let Some(found) = self.opening(index) {
+                return found;
+            }
+        }
+        if let Some(found) = self.trailer(index) {
+            return found;
+        }
+        let collects = matches!(self.top().bracket, Bracket::List | Bracket::Table);
+        let pattern = self.top().pattern;
+        let class = match word {
+            b"is" | b"as" if operand => {
+                let of = index + 1 + usize::from(after == b"!");
+                return (Class::Postfix, self.type_end(of).map_or(1, |end| end - index));
+            }
+            b"case" if operand => {
+                let top = self.top();
+                (top.start, top.pattern, top.lone) = (true, true, false);
+                Class::Infix(Level::Match)
+            }
+            b"when" if operand && pattern => {
+                self.top().pattern = false;
+                Class::Infix(Level::Match)
+            }
+            b"if" | b"for" if collects && after == b"(" => {
+                self.head = Some(Bracket::Head);
+                Class::Keyword
+            }
+            b"await" if collects && after == b"for" => {
+                self.head = Some(Bracket::Head);
+                return (Class::Keyword, 2);
+            }
+            b"switch" if after == b"(" => {
+                (self.head, self.cases) = (Some(Bracket::Head), Some(self.past(index + 1)));
+                Class::Select
+            }
+            b"throw" => Class::Keyword,
+            b"const" | b"new" | b"assert" => Class::Prefix,
+            b"await" if self.starts_value(index + 1) => Class::Prefix,
+            b"_" if pattern => Class::Constant,
+            b"this" | b"super" | b"true" | b"false" => Class::Name,
+            _ if self.is_name(index) => Class::Name,
+            _ => Class::Constant,
+        };
+        (class, 1)
+    }
+
+    /// The words after the parameters of a function or in the header of a type.
+    fn trailer(&mut self, index: usize) -> Option<(Class, usize)> {
+        let word = self.text(index);
+        let mode = self.top().mode;
+        match mode {
+            _ if (self.closure || mode == Mode::Signature) && self.suspends(index) => {
+                Some((Class::Modifier, 1 + usize::from(self.text(index + 1) == b"*")))
+            }
+            Mode::Signature if word == b"native" => Some((Class::Modifier, 1 + usize::from(self.sort(index + 1) == Sort::Text))),
+            Mode::Header if matches!(word, b"extends" | b"implements" | b"with" | b"on") => Some((Class::Keyword, 1)),
+            Mode::Header => self.type_end(index).map(|end| (Class::Type, end - index)),
+            _ => None,
+        }
+    }
+
+    /// The word a statement, a parameter or a pattern begins with.
+    fn opening(&mut self, index: usize) -> Option<(Class, usize)> {
+        let word = self.text(index);
+        if self.top().holds_statements() {
+            if self.top().values && self.is_name(index) {
+                self.top().start = false;
+                return Some((Class::Item, 1));
+            }
+            if let Some(found) = self.statement(index) {
+                return Some(found);
+            }
+        }
+        if self.top().pattern {
+            if matches!(word, b"var" | b"final") {
+                self.top().lone = true;
+                return Some((Class::Prefix, 1));
+            }
+        } else if self.modifies(index) {
+            let destructures = matches!(word, b"var" | b"final") && self.destructures(index + 1);
+            let top = self.top();
+            (top.storage, top.pattern, top.lone) = (true, destructures, top.lone || destructures);
+            return Some((Class::Modifier, 1));
+        }
+        let storage = self.top().storage;
+        if let Some((name, class)) = self.declared(index, storage) {
+            let top = self.top();
+            (top.start, top.declares) = (false, class == Class::Declared && !top.pattern);
+            if name == index {
+                return Some(self.named(index, class));
+            }
+            top.name = Some((name, class));
+            return Some((Class::Type, name - index));
+        }
+        self.top().start = false;
+        None
+    }
+
+    /// True for the words before a declaration, which are names elsewhere.
+    fn modifies(&mut self, index: usize) -> bool {
+        let next = index + 1;
+        let after = self.text(next);
+        match self.text(index) {
+            b"var" | b"final" => true,
+            b"const" => {
+                let takes = self.top().holds_params() || self.top().bracket == Bracket::Members;
+                takes || self.declared(next, true).is_some()
+            }
+            b"mixin" => after == b"class",
+            b"static" | b"abstract" | b"external" | b"late" | b"covariant" | b"required" | b"factory" | b"sealed" | b"base" | b"interface"
+            | b"augment" => match after {
+                b"class" | b"const" | b"final" | b"var" | b"void" | b"enum" | b"this" | b"super" => true,
+                b"(" => self.is_name(self.past(next)),
+                b"as" => false,
+                _ => self.is_name(next),
+            },
+            _ => false,
+        }
+    }
+
+    /// True for the pattern of `var (a, b) = c` and `final A(:b) = c`.
+    fn destructures(&self, index: usize) -> bool {
+        let open = match self.text(index) {
+            b"(" | b"[" | b"{" => index,
+            b"<" => self.arguments(index),
+            _ => self.type_end(index).filter(|end| self.text(*end) == b"(").unwrap_or(usize::MAX),
+        };
+        let end = self.past(open);
+        end > open && matches!(self.text(end), b"=" | b"in")
+    }
+
+    /// The name that is declared at `index` or after the type there.
+    fn declared(&mut self, index: usize, storage: bool) -> Option<(usize, Class)> {
+        let top = self.top();
+        let (statement, members, takes) = (top.holds_statements(), top.bracket == Bracket::Members, top.holds_params());
+        let (lone, pattern, turn) = (top.lone, top.pattern, top.turn);
+        if matches!(self.text(index), b"await" | b"yield") && !members {
+            return None;
+        }
+        let end = self.type_end(index);
+        if statement {
+            for at in std::iter::once(index).chain(end) {
+                let third = self.text(at + 2);
+                let named = self.is_name(at + 1);
+                let read = named && self.text(at) == b"get" && (matches!(third, b"=>" | b"{" | b";" | b"native") || self.suspends(at + 2));
+                if read || named && self.text(at) == b"set" && third == b"(" {
+                    return Some((at, Class::Modifier));
+                }
+                if self.operator_end(at).is_some() {
+                    return Some((at, Class::Routine));
+                }
+            }
+        }
+        // The index after the parameters of the function `name`.
+        let runs = |cutter: &Self, name: usize| {
+            let open = cutter.arguments(name + 1);
+            Some(cutter.past(open)).filter(|end| cutter.text(open) == b"(" && *end > open)
+        };
+        // The body of a constructor whose parameters follow the name of the type.
+        if members && self.text(index) == b"this" && matches!(self.text(index + 1), b"{" | b":") {
+            return Some((index, Class::Routine));
+        }
+        if members && self.is_name(index) {
+            let dotted = self.text(index + 1) == b"." && (self.is_name(index + 2) || self.text(index + 2) == b"new");
+            if runs(self, index + if dotted { 2 } else { 0 }).is_some() && end != Some(self.past(index + 1)) {
+                return Some((index, Class::Routine));
+            }
+        }
+        if let Some(name) = end.filter(|end| self.is_declarable(*end)) {
+            return match self.text(name + 1) {
+                _ if statement && runs(self, name).is_some() => Some((name, Class::Routine)),
+                b":" if statement && !pattern => None,
+                _ => Some((name, Class::Declared)),
+            };
+        }
+        if !self.is_declarable(index) {
+            return None;
+        }
+        let after = self.text(index + 1);
+        if let Some(end) = runs(self, index).filter(|_| statement) {
+            // `const A();` in a block makes an `A`.
+            let storage = storage && (members || self.text(index - 1) != b"const");
+            let body = matches!(self.text(end), b"{" | b"=>") || self.suspends(end) || storage && self.text(end) == b";";
+            return body.then_some((index, Class::Routine));
+        }
+        // `const a.B();` declares nothing.
+        let bare = match after {
+            b"." => matches!(self.text(index), b"this" | b"super"),
+            b"(" | b"<" => !pattern,
+            _ => true,
+        };
+        ((storage || lone) && bare || turn == Some(index + 1) || takes && lone).then_some((index, Class::Declared))
+    }
+
+    fn statement(&mut self, index: usize) -> Option<(Class, usize)> {
+        let (word, after, third) = (self.text(index), self.text(index + 1), self.text(index + 2));
+        let (mut mode, mut start, mut class, mut count) = (Mode::Plain, false, Class::Keyword, 1);
+        let outer = self.frames.len() == 1;
+        let rest = || (index..self.code.len()).find(|at| self.text(*at) == b";").unwrap_or(self.code.len()) - index;
+        let next = self.sort(index + 1);
+        match word {
+            b"import" | b"export" | b"part" if outer && (next == Sort::Text || matches!(after, b"of" | b"augment")) => {
+                (class, count) = (Class::Directive, rest());
+            }
+            b"library" if outer && (next == Sort::Word || after == b";") => (class, count) = (Class::Directive, rest()),
+            b"typedef" if next == Sort::Word || after == b"(" => (class, count) = (Class::Modifier, rest()),
+            b"class" => mode = Mode::Header,
+            b"enum" => (mode, self.enumerates) = (Mode::Header, true),
+            b"mixin" if self.is_name(index + 1) && matches!(third, b"{" | b"on" | b"implements" | b"<") => mode = Mode::Header,
+            b"extension" if self.is_name(index + 1) || after == b"<" => {
+                mode = Mode::Header;
+                if after == b"type" && (self.is_name(index + 2) && third != b"on" || third == b"const") {
+                    count = if third == b"const" { 3 } else { 2 };
+                }
+            }
+            b"if" | b"while" | b"for" | b"switch" | b"catch" if after == b"(" => self.head = Some(Bracket::Head),
+            b"await" if after == b"for" => (count, self.head) = (2, Some(Bracket::Head)),
+            b"else" | b"finally" | b"try" | b"do" => start = true,
+            b"on" => {
+                let end = self.type_end(index + 1).filter(|end| matches!(self.text(*end), b"catch" | b"{"))?;
+                (start, count) = (true, end - index);
+            }
+            b"case" => (mode, start) = (Mode::Case, true),
+            b"default" if after == b":" => mode = Mode::Case,
+            b"return" => {}
+            b"yield" if after == b"*" => count = 2,
+            b"yield" if self.starts_value(index + 1) => {}
+            b"break" | b"continue" => {
+                class = Class::Constant;
+                count += usize::from(self.is_name(index + 1));
+            }
+            _ if after == b":" && self.is_name(index) => return Some((Class::Label, 2)),
+            _ => return None,
+        }
+        let name = index + count;
+        // `extension on A` has no name.
+        let unnamed = word == b"extension" && self.text(name) == b"on" && self.text(name + 1) != b"on";
+        let named = mode == Mode::Header && self.is_name(name) && !unnamed;
+        let top = self.top();
+        (top.start, top.mode, top.name) = (start, mode, named.then_some((name, Class::Declared)));
+        top.pattern = word == b"case";
+        Some((class, count))
+    }
+
+    fn operator(&mut self, index: usize) -> (Class, usize) {
+        let (op, after, operand) = (self.text(index), self.text(index + 1), self.operand);
+        let (mode, pattern, choices) = (self.top().mode, self.top().pattern, self.top().choices);
+        if op == b"@" && self.sort(index + 1) == Sort::Word {
+            return self.annotation(index);
+        }
+        // `(int, int) a`
+        if op == b"(" && self.top().start && self.head.is_none() {
+            let found = self.opening(index);
+            self.top().start |= found.is_none();
+            if let Some(found) = found {
+                return found;
+            }
+        }
+        let begins = std::mem::replace(&mut self.top().start, false);
+        let class = match op {
+            b"<" if self.generics[index].is_some() => match self.typed(index, mode) {
+                Some(found) => return found,
+                None => Class::Infix(Level::Compare),
+            },
+            // `int a(int b)` among parameters
+            b"(" if self.last == Class::Declared && self.top().holds_params() => {
+                let end = self.past(index).max(index + 1);
+                return (Class::Postfix, end + usize::from(self.text(end) == b"?") - index);
+            }
+            b"(" | b"[" | b"{" => self.open(index, begins),
+            b")" | b"]" | b"}" => self.close(index),
+            b"," => Class::Comma,
+            b";" if after == b"else" => Class::Blank,
+            b";" => Class::End,
+            b":" if choices > 0 => Class::Otherwise,
+            b":" if mode == Mode::Signature => {
+                self.top().mode = Mode::Initial;
+                Class::Colon
+            }
+            b":" if pattern && !operand && self.last != Class::Key => Class::Prefix,
+            b":" if mode == Mode::Case => Class::Colon,
+            b":" if self.top().holds_params() => Class::Assign,
