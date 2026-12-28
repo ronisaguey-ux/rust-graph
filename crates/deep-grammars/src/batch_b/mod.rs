@@ -12,6 +12,8 @@
 //! languages' files in the shared `fixtures/malformed/` folder.
 
 pub mod php;
+pub mod php_scan;
+pub mod php_tokens;
 pub mod ruby;
 pub mod ruby_scan;
 pub mod ruby_tokens;

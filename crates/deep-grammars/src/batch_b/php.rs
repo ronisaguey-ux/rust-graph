@@ -1,292 +1,148 @@
-//! PHP through `grammar!`: one of Field 6's four languages (Ruby, PHP, Swift,
-//! Scala).
+//! PHP: types, functions, statements and expressions, and the markup around
+//! them.
 //!
-//! PHP is brace- and semicolon-delimited, so no layout rule is needed. A file
-//! is not one language, though: it is PHP runs joined by inline HTML, so the
-//! step lexer has a mode stack and the file *starts* in the HTML mode.
+//! `php_tokens` decides what each token is where it stands: what a `{` opens,
+//! whether a `:` ends a case or names a type, and which words are names. The
+//! lexer-side reader cuts with the same file, and the grammar is left with no
+//! choice that takes more than a few tokens.
 //!
-//! ```text
-//! HTML --`<?php`/`<?=`--> PHP --`?>`--> HTML
-//!                           |  `"`      pushes DQUOTE   (text and fields)
-//!                           |  `{$`     pushes FIELD    (ordinary code again)
-//!                           |  `<<<X`   pushes HEREDOC  (heredoc text)
-//! ```
+//! Shapes worth knowing:
 //!
-//! What the DSL covers here:
-//!
-//! - **The open tag, the close tag and inline HTML are statements.** `<?php`
-//!   and `<?=` are tokens that switch the lexer to code, `?>` is a token that
-//!   switches it back to HTML, and the bytes between two PHP runs are one
-//!   `inline_html` token. `?>` also ends a statement, so `echo $x ?>` needs no
-//!   `;` — that is PHP's own rule, not a recovery.
-//! - **Variables are one token.** `$name` is `VARIABLE`, which is what makes
-//!   `$x = 1`, `$this->y` and `$a[$i]` ordinary expression forms.
-//! - **A member and a static member are postfix rows.** `$this->name(...)`,
-//!   `Foo::bar`, `Foo::CONST` and `$obj?->name` are `member_access`,
-//!   `scoped_property_access` and `nullsafe_member_access`, taken after their
-//!   operands. A word after `->`, `?->` or `::` is a name even when it is a
-//!   keyword (`$this->namespace`, `$a->list()`, `Foo::class`): the step lexer
-//!   reads the previous significant token, which is what makes that possible
-//!   without a contextual-keyword mode.
-//! - **An interpolated string is a tree, not a token.** `"a{$o->m()}b"` is a
-//!   `double_quoted_string` over its quote, its text runs and one
-//!   `interpolation` per field; a call written in a field is an ordinary
-//!   `function_call_expression`, and `?>` inside the string closes nothing.
-//!   A heredoc (not a nowdoc) is a `heredoc_string` shaped the same way; a
-//!   nowdoc is one `string` token, because nothing inside it is code.
-//! - **`{$...}` and `${...}` are the same node.** Both push the field mode, so
-//!   the braces keep their own spans and the code between them is parsed. The
-//!   simple `"$a"`, `"$a->b"` and `"$a[0]"` forms are an `interpolated_variable`
-//!   part instead: they name a variable, they do not run an expression.
-//! - **Alternative syntax is a body, not a second grammar.** `if (...): ...
-//!   endif;` is `if_statement` with a `":" _statement* ["endif" _end]` body,
-//!   and the same shape is used by `while`, `for`, `foreach`, `switch` and
-//!   `declare`. That is why a keyword such as `endif` only has to end the
-//!   statement loop: it can never start a statement.
-//!
-//! What the DSL cannot express, and how it is handled here instead:
-//!
-//! - **A quoted string, a heredoc and a field are lexer states.** `modes` and
-//!   `switch` are the runtime's own mechanism; the `{` of a field pushes the
-//!   field frame and the `}` at that field's own bracket depth pops it, so
-//!   `"{$a["k"]}"` closes at the right brace. A string that cannot close ends
-//!   its frame on one bad token, and the mode stack is never left holding a
-//!   frame the step function abandoned.
-//! - **Attributes are siblings of what they decorate.** One decision sees at
-//!   most three tokens, and `#[A] final public static function` puts the
-//!   declaration keyword past that window. The attribute group is therefore a
-//!   statement/member of its own, with its own span, instead of a child of the
-//!   declaration it decorates. Nothing is lost from the bytes.
-//! - **A cast is one token.** `(int)`, `(string)`, `(array)` and friends are
-//!   lexed as a single `CAST` token when the bytes spell exactly one, so
-//!   `(int) $x` cannot be confused with a parenthesized constant named `int`.
-//! - **No negative lookahead.** A choice is decided by the next one to three
-//!   tokens, so a construct that starts like an expression is entered through
-//!   a leading predicate (`&(...)`): `function name(` is a declaration,
-//!   `function (` is an anonymous function.
-//! - **One kind per rule**, so `member_access` and `nullsafe_member_access` are
-//!   two rules rather than one labelled alternative.
-//!
-//! Not modelled, and named rather than silently dropped: an intersection type
-//! (`A&B`; union types `A|B` and nullable `?A` are), property hooks (PHP 8.4;
-//! its asymmetric `private(set)` visibility is modelled),
-//! `__halt_compiler`, and short open tags (`<?`); `<?xml` at the top of a file
-//! is inline HTML, which is what makes ignoring `<?` the safe choice. An `&`
-//! after a parameter's type is a reference, which is the reading that matters:
-//! `array &$options` is everywhere, `Countable&Traversable $x` is not.
-//!
-//! Measured, with `PHP_CORPUS=<dir> cargo test -p deep-grammars -- --ignored
-//! --nocapture`: 5048 of 5053 files of WordPress, Guzzle, Laravel, Symfony
-//! Console, PHPUnit, Composer, phpseclib and Doctrine parse with no error
-//! node; the five that remain are the intersection types above. The same
-//! WordPress and Guzzle files were 436 of 1553 before this grammar handled
-//! `?>`, the interpolation and the older declaration forms.
+//! - **A string with code in it is a `gstring`**: pieces, references and
+//!   `interpolation`s. Any other string is one token.
+//! - **What names nothing that runs is one token**: a type, `instanceof A`, a
+//!   label, `use A\b`, `global $a`, the captures of a closure.
+//! - **An assignment is a step behind its target**, as `->a` is: `!$a = b()` and
+//!   `$a && $b = c()` store what is called.
+//! - **What stands before a statement is a sibling of it**: modifiers, labels,
+//!   attributes and the `case` of a `switch`.
+//! - **A block between `:` and `endif` is a `colon_block`.**
+//! - **The items of a bracket are flat**: elements and separators are siblings.
 
 use std::cell::RefCell;
 
+use super::php_scan::Level;
+use super::php_tokens::{cut, Bracket, Class, Token};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
 rust_graph_deep::grammar! { PHP {
     name = "php";
-    lex = lex_html;
-
-    /// The mode stack of a file: HTML text, PHP code, the text of a
-    /// double-quoted string or heredoc, and the code of an interpolation.
-    modes {
-        HTML = lex_html,
-        PHP = lex_php,
-        DQUOTE = lex_dquote,
-        HEREDOC = lex_heredoc,
-        FIELD = lex_field,
-    }
-    switch OPEN_TAG => PHP;
-    switch ECHO_TAG => PHP;
-    switch CLOSE_TAG => HTML;
-    switch DQUOTE_START => push DQUOTE;
-    switch DQUOTE_END => pop DQUOTE;
-    /// A string that cannot close takes its own frame and every field opened
-    /// inside it, so the mode stack cannot hold a frame the lexer has left.
-    switch DQUOTE_BAD => pop DQUOTE;
-    switch INTERPOLATION_OPEN => push FIELD;
-    switch INTERPOLATION_CLOSE => pop;
-    switch HEREDOC_START => push HEREDOC;
-    switch HEREDOC_END => pop HEREDOC;
-    switch HEREDOC_BAD => pop HEREDOC;
+    lex = lex_php;
 
     tokens {
-        /// `<?php`: the tag itself switches the lexer to code.
-        OPEN_TAG = "<?php",
-        /// `<?=`: the short echo tag, an `echo` with its `<?php`.
-        ECHO_TAG = "<?=",
-        /// `?>`: ends the PHP run and the statement it ends.
-        CLOSE_TAG = "?>",
-        /// Everything between two PHP runs.
-        INLINE_HTML = "inline_html",
-        /// `#[`: an attribute group is a bracket pair.
-        ATTRIBUTE_START = "#[",
+        LPAREN = "(" open groups,
+        RPAREN = ")" close groups,
+        CALL_OPEN = "call_open" open calls,
+        CALL_CLOSE = "call_close" close calls,
+        LBRACKET = "[" open lists,
+        RBRACKET = "]" close lists,
+        INDEX_OPEN = "index_open" open indexes,
+        INDEX_CLOSE = "index_close" close indexes,
+        PARAMS_OPEN = "params_open" open params,
+        PARAMS_CLOSE = "params_close" close params,
+        HEAD_OPEN = "head_open" open heads,
+        HEAD_CLOSE = "head_close" close heads,
+        LBRACE = "{" open blocks,
+        RBRACE = "}" close blocks,
+        MEMBERS_OPEN = "members_open" open members,
+        MEMBERS_CLOSE = "members_close" close members,
+        ARMS_OPEN = "arms_open" open arms,
+        ARMS_CLOSE = "arms_close" close arms,
+        HOOKS_OPEN = "hooks_open" open hooks,
+        HOOKS_CLOSE = "hooks_close" close hooks,
+        ATTRIBUTE_OPEN = "#[" open attributes,
+        ATTRIBUTE_CLOSE = "attribute_close" close attributes,
+        CODE_OPEN = "code_open" open codes,
+        CODE_CLOSE = "code_close" close codes,
+        QUOTE_OPEN = "quote_open" open quotes,
+        QUOTE_CLOSE = "quote_close" close quotes,
 
-        LPAREN = "(" open parens,
-        RPAREN = ")" close parens,
-        LBRACKET = "[" open brackets,
-        RBRACKET = "]" close brackets,
-        LBRACE = "{" open braces,
-        RBRACE = "}" close braces,
-        IDENT = "name",
-        VARIABLE = "variable_name",
-        NUMBER = "integer",
-        FLOAT = "float",
-        /// A single-quoted, backtick or nowdoc string: nothing inside is code.
-        STRING = "string",
-        /// A string literal with no end.
-        BAD_LITERAL = "bad_literal" bad,
-        /// The opening quote of a double-quoted string.
-        DQUOTE_START = "string_start",
-        /// The bytes between the fields of a double-quoted string.
-        DQUOTE_TEXT = "string_content",
-        /// The closing quote of a double-quoted string.
-        DQUOTE_END = "string_end",
-        /// A double-quoted string that cannot close.
-        DQUOTE_BAD = "bad_string" bad,
-        /// The `<<<X` line that opens a heredoc.
-        HEREDOC_START = "heredoc_start",
-        /// The terminator line of a heredoc, marker included.
-        HEREDOC_END = "heredoc_end",
-        /// A heredoc with no terminator line.
-        HEREDOC_BAD = "bad_heredoc" bad,
-        /// The `{` of `{$...}` or the `$`-brace of `${...}`: code again until
-        /// the brace that matches it.
-        INTERPOLATION_OPEN = "interpolation_open" open field,
-        /// The `}` that closes an interpolation at its own depth.
-        INTERPOLATION_CLOSE = "interpolation_close" close field,
-        /// `(int)`, `(string)`, `(array)`: a cast is one token.
-        CAST = "cast",
-
-        KW_ABSTRACT = "abstract",
-        KW_AND = "and",
-        KW_ARRAY = "array",
-        KW_AS = "as",
-        KW_BREAK = "break",
-        KW_CASE = "case",
-        KW_CATCH = "catch",
-        KW_CLASS = "class",
-        KW_CLONE = "clone",
-        KW_CONST = "const",
-        KW_CONTINUE = "continue",
-        KW_DECLARE = "declare",
-        KW_DEFAULT = "default",
-        KW_DO = "do",
-        KW_ECHO = "echo",
-        KW_ELSE = "else",
-        KW_ELSEIF = "elseif",
-        KW_EMPTY = "empty",
-        KW_ENDDECLARE = "enddeclare",
-        KW_ENDFOR = "endfor",
-        KW_ENDFOREACH = "endforeach",
-        KW_ENDIF = "endif",
-        KW_ENDSWITCH = "endswitch",
-        KW_ENDWHILE = "endwhile",
-        KW_ENUM = "enum",
-        KW_EXTENDS = "extends",
-        KW_FALSE = "false",
-        KW_FINAL = "final",
-        KW_FINALLY = "finally",
-        KW_FN = "fn",
-        KW_FOR = "for",
-        KW_FOREACH = "foreach",
-        KW_FROM = "from",
-        KW_FUNCTION = "function",
-        KW_GLOBAL = "global",
-        KW_GOTO = "goto",
-        KW_IF = "if",
-        KW_IMPLEMENTS = "implements",
-        KW_INCLUDE = "include",
-        KW_INCLUDE_ONCE = "include_once",
-        KW_INSTANCEOF = "instanceof",
-        KW_INSTEADOF = "insteadof",
-        KW_INTERFACE = "interface",
-        KW_ISSET = "isset",
-        KW_LIST = "list",
-        KW_MATCH = "match",
-        KW_NAMESPACE = "namespace",
-        KW_NEW = "new",
-        KW_NULL = "null",
-        KW_OR = "or",
-        KW_PARENT = "parent",
-        KW_PRINT = "print",
-        KW_PRIVATE = "private",
-        KW_PROTECTED = "protected",
-        KW_PUBLIC = "public",
-        KW_READONLY = "readonly",
-        KW_REQUIRE = "require",
-        KW_REQUIRE_ONCE = "require_once",
-        KW_RETURN = "return",
-        KW_SELF = "self",
-        KW_STATIC = "static",
-        KW_SWITCH = "switch",
-        KW_THROW = "throw",
-        KW_TRAIT = "trait",
-        KW_TRUE = "true",
-        KW_TRY = "try",
-        KW_UNSET = "unset",
-        KW_USE = "use",
-        KW_VAR = "var",
-        KW_WHILE = "while",
-        KW_XOR = "xor",
-        KW_YIELD = "yield",
-
-        SEMI = ";",
+        TAG = "<?php",
+        MARKUP = "inline_html",
         COMMA = ",",
+        /// `;` and `?>`
+        LINE_END = "line_end",
         COLON = ":",
-        DOT = ".",
-        ELLIPSIS = "...",
-        ARROW = "->",
-        NULLSAFE = "?->",
-        COLONCOLON = "::",
-        FATARROW = "=>",
-        BACKSLASH = "\\",
-        QUESTION = "?",
-        AT = "@",
-        ASSIGN = "=",
-        PLUS_EQ = "+=",
-        MINUS_EQ = "-=",
-        STAR_EQ = "*=",
-        SLASH_EQ = "/=",
-        DOT_EQ = ".=",
-        PERCENT_EQ = "%=",
-        STARSTAR_EQ = "**=",
-        AMP_EQ = "&=",
-        PIPE_EQ = "|=",
-        CARET_EQ = "^=",
-        SHL_EQ = "<<=",
-        SHR_EQ = ">>=",
-        NULLISH_EQ = "??=",
-        PLUS = "+",
-        MINUS = "-",
-        STAR = "*",
-        STARSTAR = "**",
-        SLASH = "/",
-        PERCENT = "%",
-        PIPE = "|",
-        AMP = "&",
-        CARET = "^",
-        TILDE = "~",
-        BANG = "!",
-        LT = "<",
-        GT = ">",
-        LE = "<=",
-        GE = ">=",
-        SPACESHIP = "<=>",
-        EQ = "==",
-        IDENTICAL = "===",
-        NE = "!=",
-        ANGLE_NE = "<>",
-        NOT_IDENTICAL = "!==",
-        ANDAND = "&&",
-        OROR = "||",
-        NULLISH = "??",
-        SHL = "<<",
-        SHR = ">>",
+        CHOICE = "?",
+        OTHERWISE = "otherwise_colon",
+        ARROW = "=>",
+        ASSIGN = "assignment_operator",
+        LATE = "word_operator",
+        NULL = "??",
+        EITHER = "||",
+        BOTH = "&&",
+        OR = "|",
+        XOR = "^",
+        AND = "&",
+        EQUAL = "equality_operator",
+        COMPARE = "comparison_operator",
+        CONCAT = "string_operator",
+        SHIFT = "shift_operator",
+        PLUS = "additive_operator",
+        TIMES = "multiplicative_operator",
+        PREFIX = "prefix_operator",
+        POSTFIX = "postfix_operator",
+        DOT = "->",
+
+        VARIABLE = "variable_name",
+        IDENT = "name",
+        KEY = "argument_name",
+        CONSTANT = "constant",
+        STRING = "string",
+        BAD_STRING = "bad_string" bad,
+        PIECE = "string_content",
+        REFERENCE = "reference",
+        MODIFIER = "modifier",
+        LABEL = "label",
+        TYPE = "type",
+        DECLARED = "declared_name",
+        ROUTINE = "function_name",
+        ITEM = "case_name",
+        DIRECTIVE = "directive_text",
+        NAMESPACE = "namespace_name",
+        IMPORT = "use_clause",
+        TRAITS = "trait_names",
+
+        KW_CLASS = "class",
+        KW_INTERFACE = "interface",
+        KW_TRAIT = "trait",
+        KW_ENUM = "enum",
+        /// Also `implements`.
+        KW_EXTENDS = "extends",
+        KW_FUNCTION = "function",
+        KW_FN = "fn",
+        KW_CONST = "const",
+        KW_STATIC = "static",
+        KW_IF = "if",
+        KW_ELSEIF = "elseif",
+        KW_ELSE = "else",
+        KW_ENDIF = "endif",
+        KW_FOR = "for",
+        KW_ENDFOR = "endfor",
+        KW_FOREACH = "foreach",
+        KW_ENDFOREACH = "endforeach",
+        KW_AS = "as",
+        KW_WHILE = "while",
+        KW_ENDWHILE = "endwhile",
+        KW_DO = "do",
+        KW_SWITCH = "switch",
+        KW_ENDSWITCH = "endswitch",
+        KW_CASE = "case",
+        KW_DEFAULT = "default",
+        KW_MATCH = "match",
+        KW_TRY = "try",
+        KW_CATCH = "catch",
+        KW_FINALLY = "finally",
+        /// Also `<?=`.
+        KW_ECHO = "echo",
+        KW_RETURN = "return",
+        KW_YIELD = "yield",
+        KW_THROW = "throw",
+        KW_NEW = "new",
+        KW_UNSET = "unset",
+        /// Also `require` and the `_once` of both.
+        KW_INCLUDE = "include",
         INCREMENT = "++",
         DECREMENT = "--",
     }
