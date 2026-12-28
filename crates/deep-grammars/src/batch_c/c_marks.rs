@@ -797,6 +797,14 @@ impl Shaper {
         // `struct node make(int id) {` is a function.
         let mut head = at;
         let called = self.before(at, 1) == RPAREN && self.before(self.mates[at - 1], 1) == IDENT;
+        // `struct TAG(node) {`
+        if called {
+            match self.before(self.mates[at - 1], 2) {
+                KW_STRUCT | KW_UNION => return Area::Members,
+                KW_ENUM => return Area::Values,
+                _ => {}
+            }
+        }
         for _ in 0..if called { 0 } else { 5 } {
             match self.before(head, 1) {
                 KW_STRUCT | KW_UNION => return Area::Members,

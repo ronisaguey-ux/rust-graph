@@ -1124,6 +1124,7 @@ mod kinds {
             ("struct EXPORTED node { int id; };", "struct_or_union_specifier", "struct EXPORTED node { int id; }"),
             ("int f(node *n UNUSED FAST) { return 1; }", "trailing_macro", "UNUSED"),
             ("struct TAG(node) { int a; };", "arguments", "(node)"),
+            ("struct TAG(node) { TAG(item) * item; };", "user_type_name", "TAG(item)"),
             ("enum color { COLORS(ENTRY) LAST };", "arguments", "(ENTRY)"),
             ("void f(void) { x = (word)(unsigned char)in[3]; }", "user_cast_expression", "(word)(unsigned char)in[3]"),
             ("int f(int a) {\n#if A\n  if (a &&\n#else\n  if (!a &&\n#endif\n      ready) return 1;\n}\n", "return_statement", "return 1;"),
