@@ -167,234 +167,208 @@ rust_graph_deep::grammar! { DART {
         | return_statement
         | yield_statement
         | expression_statement,
-        // After the expression reading, so `a ? b : c;` stays a conditional:
-        // only then is `T? name` a declaration and not a ternary.
-        | &(_head_token "?" IDENT) nullable_local_declaration
-        | ";",
 
-    _head_token: IDENT | "void" | "dynamic" | "int" | "double" | "num" | "bool",
-    nullable_local_declaration: _type IDENT ["=" _expression] ("," IDENT ["=" _expression])* ";",
-    getter_declaration: _type "get" IDENT (block | "=>" _expression ";" | ";"),
-    block: "{" _statement* "}",
-    if_statement: "if" paren_expression _statement ["else" _statement],
-    await_for_statement: "await" for_statement,
-    for_statement: "for" for_header _statement,
-    for_header: "(" for_body ")",
-    for_body:
-        &(IDENT "in") for_in
-        | &("var" IDENT "in") for_in
-        | &("final" IDENT "in") for_in
-        | &("late" IDENT "in") for_in
-        | for_c_style,
-    for_in: [("var" | "final" | "const" | "late")] _name "in" _expression,
-    for_c_style: [for_init] ";" [_expression] ";" [_expression_list],
-    /// The declaration forms are tried as a whole: `x ? y : z` opens like a
-    /// nullable type `x?` but is not a declaration, and the trial sees the
-    /// closing `;`.
-    for_init: &(variable_head) variable_head | &(local_declaration) local_declaration | _expression,
-    local_declaration: _type IDENT ["=" _expression] ("," IDENT ["=" _expression])* ";",
-    while_statement: "while" paren_expression _statement,
-    do_statement: "do" _statement "while" paren_expression ";",
-    switch_statement: "switch" paren_expression switch_body,
-    switch_body: "{" switch_clause* "}",
-    switch_clause: ("case" _expression | "default") ":" _statement*,
-    try_statement: "try" block catch_clause* [finally_clause],
-    catch_clause: "on" _type [catch_parameters] block | "catch" exception_parameter block,
-    catch_parameters: "catch" exception_parameter,
-    exception_parameter: "(" IDENT ["," IDENT] ")",
-    finally_clause: "finally" block,
-    return_statement: "return" [_expression] ";",
-    break_statement: "break" ";",
-    continue_statement: "continue" ";",
-    throw_statement: "throw" _expression ";",
-    expression_statement: _expression ";",
+    import_directive: "import",
+    part_directive: "part",
+    library_directive: "library",
+    class_declaration: "class" _typed,
+    mixin_declaration: "mixin" _typed,
+    enum_declaration: "enum" _typed,
+    extension_declaration: "extension" _typed,
+    _typed: [DECLARED] _header* [class_body],
+    _header: MODIFIER | parameters | bases,
+    bases: "extends" (TYPE | ",")*,
+    enum_constant: ITEM _named* [call_arguments],
+    _named: POSTFIX | DOT IDENT,
+    function_declaration: [_returned] ROUTINE MODIFIER* [parameters] MODIFIER* [initializers] [block | _value],
+    _returned: TYPE [MODIFIER],
+    initializers: COLON _listed,
+    _value: ARROW [_expression],
+    variable_declaration: _listed,
 
-    _expression_list: _expression ("," _expression)*,
+    if_statement: "if" [head] [_body] [else_clause],
+    else_clause: "else" [_body],
+    while_statement: "while" [head] [_body],
+    do_statement: "do" [_body] ["while" [head]],
+    for_statement: "for" [head] [_body],
+    switch_statement: "switch" [head] [block],
+    case_label: "case" [_expression] [":"],
+    default_label: "default" [":"],
+    try_statement: "try" [block] catch_clause* [finally_clause],
+    catch_clause: _caught [block],
+    _caught: "on" ["catch" [head]] | "catch" [head],
+    finally_clause: "finally" [block],
+    return_statement: "return" [_expression],
+    yield_statement: "yield" [_expression],
+    expression_statement: _listed,
+    _listed: _expression ("," [_expression])*,
+
+    head: HEAD_OPEN (_declarations | "line_end" | ":")* HEAD_CLOSE,
+    parameters: PARAMS_OPEN _taken* PARAMS_CLOSE,
+    optional_parameters: NAMED_OPEN _taken* NAMED_CLOSE,
+    _taken: _declarations | optional_parameters,
+    _declarations: _expression | MODIFIER | annotation | ",",
 
     _expression: precedence _primary {
-        right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "??=" => assignment,
-        cond: right "?" _expression ":" => conditional,
-        left "??" => logical_or,
-        left "||" => logical_or,
-        left "&&" => logical_and,
-        left "==" | "!=" => equality,
-        left "<" | ">" | "<=" | ">=" => relational,
-        left "is" ["!"] _type => is_expression,
-        left "as" _type => as_expression,
-        left "|" => bitwise_or,
-        left "^" => bitwise_xor,
-        left "&" => bitwise_and,
-        left "<<" | GT_JOINED ">" => shift,
-        left "+" | "-" => additive,
-        left "*" | "/" | "%" | "~/" => multiplicative,
-        prefix "!" | "-" | "~" => unary,
-        prefix "await" | "new" => await_expression,
-        postfix "++" | "--" => update,
-        prefix "++" | "--" => update,
-        // AlwaysStoppedAnimation<Color?>(x) and Future<void>.value(): type
-        // arguments then a call or a member. The trials tell them from
-        // a < b > c, which is a comparison.
-        postfix &(generic_member) generic_member => member,
-        postfix &(generic_call) generic_call => call,
-        postfix argument_list => call,
-        postfix "." _member_name => member_access,
-        postfix ".." _member_name => member_access,
-        postfix "?." _member_name => null_aware_member,
-        postfix index_expression => index,
-        postfix "!" => null_assertion,
+        left MATCH => binary,
+        left PAIR_COLON => pair,
+        value: right ASSIGN => assignment,
+        postfix section => cascade_expression,
+        choice: postfix CHOICE _expression OTHERWISE _expression@choice => conditional,
+        right NULL => binary,
+        left EITHER => binary,
+        left BOTH => binary,
+        left EQUAL => binary,
+        left COMPARE => binary,
+        left OR => binary,
+        left XOR => binary,
+        left AND => binary,
+        left SHIFT => binary,
+        left PLUS => binary,
+        left TIMES => binary,
+        prefix PREFIX => unary,
+        postfix POSTFIX => update,
+        postfix DOT IDENT => member,
+        postfix call_arguments => call,
+        postfix index_arguments => index,
+        postfix field_patterns => object_pattern,
     },
 
-    argument_list: "(" [_argument %? ","] ")",
-    generic_call: "<" _type ("," _type)* ">" argument_list,
-    generic_member: "<" _type ("," _type)* ">" "." _member_name,
-    index_expression: "[" _expression "]",
-    _argument: &(IDENT ":") named_argument | _expression,
-    named_argument: _name ":" _expression,
-    _name: IDENT,
-    _member_name: IDENT | "of" | "on" | "get" | "set" | "show" | "hide" | "part" | "library" | "export" | "import" | "factory" | "external" | "late" | "required" | "async" | "mixin" | "extension" | "typedef" | "operator" | "covariant" | "abstract" | "interface",
+    /// `..a.b(c)[d] = e`
+    section: _implied _step* [ASSIGN [_expression@choice]],
+    _implied: IMPLIED | CASCADE,
+    _step: call_arguments | index_arguments | POSTFIX | DOT IDENT,
+
+    call_arguments: CALL_OPEN _items CALL_CLOSE,
+    index_arguments: INDEX_OPEN _items INDEX_CLOSE,
+    field_patterns: FIELDS_OPEN _items FIELDS_CLOSE,
+    parenthesized_expression: "(" _declarations* ")",
+    list: "[" _items "]",
+    table: TABLE_OPEN _items TABLE_CLOSE,
+    _items: (_element | annotation | ",")*,
+    _element: _expression | collection_if | collection_for,
+    collection_if: "if" [head] [_element] ["else" [_element]],
+    collection_for: "for" [head] [_element],
+
+    function_expression: parameters MODIFIER* [closure | _short],
+    closure: CLOSURE_OPEN _lines CLOSURE_CLOSE,
+    _short: ARROW [_expression@value],
+    throw_expression: "throw" [_expression@value],
+    switch_expression: "select" [head] [cases],
+    cases: CASES_OPEN (switch_case | ",")* CASES_CLOSE,
+    switch_case: _expression [_value],
+
+    declaration: TYPE DECLARED,
+    strings: _string+,
+    _string: STRING | gstring,
+    gstring: QUOTE_OPEN (PIECE | REFERENCE | interpolation)* QUOTE_CLOSE,
+    interpolation: CODE_OPEN _lines CODE_CLOSE,
 
     _primary:
         IDENT
-        | "Function"
-        | NUMBER
-        | string_literal
-        | "true"
-        | "false"
-        | "null"
-        | "this"
-        | "super"
+        | KEY
+        | CONSTANT
+        | DECLARED
+        | strings
+        | &(TYPE DECLARED) declaration
+        | function_expression
+        | throw_expression
+        | switch_expression
         | parenthesized_expression
-        | list_literal
-        | typed_literal
-        | dot_shorthand
-        | const_object_expression,
-
-    string_literal: (STRING | BAD_STRING)+,
-    parenthesized_expression: paren_group [closure_tail],
-    paren_group: "(" [_paren_item %? ","] ")",
-    _paren_item:
-        &(IDENT IDENT) typed_parameter
-        | &("int" IDENT) typed_parameter
-        | &("double" IDENT) typed_parameter
-        | &("num" IDENT) typed_parameter
-        | &("bool" IDENT) typed_parameter
-        | &("dynamic" IDENT) typed_parameter
-        | &("void" IDENT) typed_parameter
-        | _expression,
-    closure_tail: [method_effect] (block | "=>" _expression),
-    paren_expression: "(" _expression ")",
-    list_literal: "[" [_list_item %? ","] "]",
-    _list_item: ("..." | "...?") _expression | _expression,
-    /// <Widget>[...], <String, int>{...}: a collection literal with its
-    /// element type.
-    typed_literal: "<" _type ("," _type)* ">" (list_literal | map_expression),
-    /// A map literal where the grammar knows one is meant: after a type.
-    map_expression: "{" [(map_entry %? ",")] "}",
-    map_entry: ("..." | "...?") _expression | _expression [":" _expression],
-    /// .expand, .cover: Dart 3's shorthand for a known enum member.
-    dot_shorthand: "." IDENT,
-    const_object_expression: "const" (list_literal | typed_literal | IDENT ("." _member_name)* [type_arguments] argument_list),
+        | list
+        | table,
 } }
 
-/// One token at the cursor.
+thread_local! {
+    /// The tokens of the file being lexed, and how many have been handed out. A
+    /// file is lexed in one pass from its first byte, where it is cut anew.
+    static TOKENS: RefCell<(Vec<Token>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+}
+
 pub fn lex_dart(c: &mut Cursor) -> Kind {
-    let byte = c.peek();
-    match byte {
-        b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' => {
-            c.eat_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c'));
-            WHITESPACE
+    let token = TOKENS.with(|tokens| {
+        let (tokens, at) = &mut *tokens.borrow_mut();
+        if c.pos() == 0 {
+            (*tokens, *at) = (cut(c.source()), 0);
         }
-        b'/' if c.peek_at(1) == b'/' => {
-            c.eat_while(|byte| byte != b'\n' && byte != b'\r');
-            COMMENT
-        }
-        b'/' if c.peek_at(1) == b'*' => {
-            if super::super::batch_d::lex::block_comment(c, b"/*", b"*/", true) {
-                COMMENT
-            } else {
-                COMMENT
-            }
-        }
-        b'\'' | b'"' => string(c),
-        b'r' | b'R' if matches!(c.peek_at(1), b'\'' | b'"') => {
-            c.bump();
-            string(c)
-        }
-        b'0'..=b'9' => { number(c); NUMBER }
-        b'.' if c.peek_at(1).is_ascii_digit() => { number(c); NUMBER }
-        b'.' if c.peek_at(1) == b'.' && c.peek_at(2) == b'.' && c.peek_at(3) == b'?' => { c.bump_n(4); SPREAD_QM }
-        b'.' if c.peek_at(1) == b'.' && c.peek_at(2) == b'.' => { c.bump_n(3); SPREAD }
-        b'.' if c.peek_at(1) == b'.' => { c.bump_n(2); DOTDOT }
-        b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => word(c),
-        b'(' => { c.bump(); LPAREN }
-        b')' => { c.bump(); RPAREN }
-        b'[' => { c.bump(); LBRACKET }
-        b']' => { c.bump(); RBRACKET }
-        b'{' => { c.bump(); LBRACE }
-        b'}' => { c.bump(); RBRACE }
-        b',' => { c.bump(); COMMA }
-        b';' => { c.bump(); SEMI }
-        b':' => { c.bump(); COLON }
-        b'.' => { c.bump(); DOT }
-        b'?' if c.peek_at(1) == b'.' => { c.bump_n(2); QUESTION_DOT }
-        b'?' if c.peek_at(1) == b'?' && c.peek_at(2) == b'=' => { c.bump_n(3); QQ_ASSIGN }
-        b'?' if c.peek_at(1) == b'?' => { c.bump_n(2); QQ }
-        b'?' => { c.bump(); QUESTION }
-        b'=' if c.peek_at(1) == b'>' => { c.bump_n(2); ARROW }
-        b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
-        b'=' => { c.bump(); ASSIGN }
-        b'!' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
-        b'!' => { c.bump(); BANG }
-        b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
-        b'<' if c.peek_at(1) == b'<' => { c.bump_n(2); SHL }
-        b'<' => { c.bump(); LT }
-        b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
-        // A '>' right before another '>' is one half of a joined pair: the
-        // first closes a type argument list, the second closes the next one
-        // (or finishes a shift). Consuming both would lose the outer close.
-        b'>' if c.peek_at(1) == b'>' => { c.bump(); GT_JOINED }
-        b'>' => { c.bump(); GT }
-        b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); AND }
-        b'&' => { c.bump(); AMP }
-        b'|' if c.peek_at(1) == b'|' => { c.bump_n(2); OR }
-        b'|' => { c.bump(); PIPE }
-        b'^' => { c.bump(); CARET }
-        b'~' if c.peek_at(1) == b'/' => { c.bump_n(2); TILDE_SLASH }
-        b'~' => { c.bump(); TILDE }
-        b'+' if c.peek_at(1) == b'+' => { c.bump_n(2); INCR }
-        b'+' if c.peek_at(1) == b'=' => { c.bump_n(2); PLUS_ASSIGN }
-        b'+' => { c.bump(); PLUS }
-        b'-' if c.peek_at(1) == b'-' => { c.bump_n(2); DECR }
-        b'-' if c.peek_at(1) == b'=' => { c.bump_n(2); MINUS_ASSIGN }
-        b'-' => { c.bump(); MINUS }
-        b'*' if c.peek_at(1) == b'=' => { c.bump_n(2); STAR_ASSIGN }
-        b'*' => { c.bump(); STAR }
-        b'/' if c.peek_at(1) == b'=' => { c.bump_n(2); SLASH_ASSIGN }
-        b'/' => { c.bump(); SLASH }
-        b'%' if c.peek_at(1) == b'=' => { c.bump_n(2); PERCENT_ASSIGN }
-        b'%' => { c.bump(); PERCENT }
-        b'@' => { c.bump(); AT }
-        _ => UNKNOWN,
+        *at += 1;
+        tokens.get(*at - 1).copied()
+    });
+    let Some(Token { class, start, end }) = token else { return UNKNOWN };
+    let text = &c.source()[start..end];
+    c.bump_n(end - start);
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Comment => COMMENT,
+        Class::End => LINE_END,
+        Class::Name => IDENT,
+        Class::Key => KEY,
+        Class::Constant => CONSTANT,
+        Class::Text => STRING,
+        Class::Broken => BAD_STRING,
+        Class::Quote => QUOTE_OPEN,
+        Class::Unquote => QUOTE_CLOSE,
+        Class::Piece => PIECE,
+        Class::Reference => REFERENCE,
+        Class::Keyword | Class::Directive => keyword(text),
+        Class::Select => KW_SELECT,
+        Class::Modifier => MODIFIER,
+        Class::Label => LABEL,
+        Class::Annotation => MARK,
+        Class::Type => TYPE,
+        Class::Declared => DECLARED,
+        Class::Routine => ROUTINE,
+        Class::Item => ITEM,
+        Class::Open(bracket) => pair(bracket).0,
+        Class::Close(bracket) => pair(bracket).1,
+        Class::Comma => COMMA,
+        Class::Colon => COLON,
+        Class::Pair => PAIR_COLON,
+        Class::Choice => CHOICE,
+        Class::Otherwise => OTHERWISE,
+        Class::Arrow => ARROW,
+        Class::Assign => ASSIGN,
+        Class::Infix(level) => infix(level),
+        Class::Prefix => PREFIX,
+        Class::Postfix => POSTFIX,
+        Class::Dot => DOT,
+        Class::Implied => IMPLIED,
+        Class::Cascade => CASCADE,
+        Class::Other => UNKNOWN,
     }
 }
 
-/// The prefix `async*`/`sync*` cannot be a word because `*` is an operator, so
-/// the two are recognised here rather than in `word`.
-fn word(c: &mut Cursor) -> Kind {
-    let start = c.rest();
-    let length = c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$');
-    let text = &start[..length];
-    if text == b"async" && c.peek() == b'*' {
-        c.bump();
-        return KW_ASYNC_STAR;
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Group => (LPAREN, RPAREN),
+        Bracket::Call => (CALL_OPEN, CALL_CLOSE),
+        Bracket::Given => (GIVEN_OPEN, GIVEN_CLOSE),
+        Bracket::Fields => (FIELDS_OPEN, FIELDS_CLOSE),
+        Bracket::List => (LBRACKET, RBRACKET),
+        Bracket::Table => (TABLE_OPEN, TABLE_CLOSE),
+        Bracket::Index => (INDEX_OPEN, INDEX_CLOSE),
+        Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
+        Bracket::Named => (NAMED_OPEN, NAMED_CLOSE),
+        Bracket::Head => (HEAD_OPEN, HEAD_CLOSE),
+        Bracket::Block => (LBRACE, RBRACE),
+        Bracket::Closure => (CLOSURE_OPEN, CLOSURE_CLOSE),
+        Bracket::Members => (MEMBERS_OPEN, MEMBERS_CLOSE),
+        Bracket::Cases => (CASES_OPEN, CASES_CLOSE),
+        Bracket::Code => (CODE_OPEN, CODE_CLOSE),
     }
-    if text == b"sync" && c.peek() == b'*' {
-        c.bump();
-        return KW_SYNC_STAR;
-    }
-    keyword(text)
 }
 
+fn infix(level: Level) -> Kind {
+    match level {
+        Level::Match => MATCH,
+        Level::Null => NULL,
+        Level::Either => EITHER,
+        Level::Both => BOTH,
+        Level::Equal => EQUAL,
+        Level::Compare => COMPARE,
+        Level::Or => OR,
+        Level::Xor => XOR,
+        Level::And => AND,
 fn keyword(text: &[u8]) -> Kind {
     match text {
         b"import" => KW_IMPORT,
