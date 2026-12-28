@@ -251,11 +251,12 @@ rust_graph_deep::grammar! { SHELL {
     brace_group: "{" _body "}",
     subshell: "(" _body ")",
 
-    _and_or: _pipeline (("&&" | "||") _terminator* _pipeline)*,
+    _and_or: _pipeline (("&&" | "||") [heredocs] _terminator* _pipeline)*,
     _pipeline: ["!"] _pipeline_head _pipe_next* _redirects?,
     _pipeline_head: simple_command | _compound,
-    /// A `|` at the end of a line continues onto the next one.
-    _pipe_next: "|" _terminator* _pipeline_head,
+    /// A `|` at the end of a line continues onto the next one, or behind the
+    /// bodies: `cat <<EOF |`.
+    _pipe_next: "|" [heredocs] _terminator* _pipeline_head,
     /// `while ...; done < <(cmd)`: a compound command's redirections come after
     /// the keyword that ends it.
     _redirects: REDIRECT+,

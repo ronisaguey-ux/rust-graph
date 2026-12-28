@@ -84,3 +84,20 @@ fn a_backslash_does_not_keep_a_single_quote_open() {
         }
     }
 }
+
+/// `cat <<'EOF' |`: the pipe goes on behind the body.
+#[test]
+fn a_pipe_goes_on_behind_a_heredoc() {
+    for (name, joint) in [("pipe", "|"), ("and", "&&")] {
+        let body = format!("#!/bin/sh\nshow() {{ echo x; }}\ncat <<'EOF' {joint}\nshow text\nEOF\nshow 1\nshow 2\n");
+        let audited = build(name, &body, None);
+        assert!(audited.contains(r#""fallbacks":0"#), "{audited}");
+        assert!(audited.contains(r#""recoveries":0"#), "{audited}");
+        let graph = build(name, &body, Some("--deep"));
+        for line in [6, 7] {
+            let call = format!(r#""callee":"a.sh:show","line":{line}"#);
+            assert!(graph.contains(&call), "line {line} is hidden:\n{graph}");
+        }
+        assert!(!graph.contains(r#""callee":"a.sh:show","line":4"#), "the body is called:\n{graph}");
+    }
+}
