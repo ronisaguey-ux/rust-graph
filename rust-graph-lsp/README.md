@@ -88,6 +88,14 @@ memory are reported and currently miss their targets. The index keeps owned
 string allocation and hashing. A compact/interned representation is the next
 optimisation; it is not done yet.
 
+Editor integration helpers:
+- `workspace/executeCommand`: `rustGraph.serverRebuild` triggers a full
+  rebuild through the watcher; `rustGraph.serverStatus` returns the current
+  status payload.
+- `rustGraph/status` notification: `{ state, version, root, files, symbols,
+  edges, lastBuildMs, error }`, pushed on start, ready, rebuild success and
+  rebuild failure. Used by `rust-graph-vscode` for its status bar.
+
 ## Honest caveats
 
 - Incremental reparse in live mode is per-file and calls a single-file parse
