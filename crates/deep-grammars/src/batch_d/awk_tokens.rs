@@ -388,3 +388,80 @@ mod tests {
 
     /// The tokens of `src` whose class is one of `wanted`.
     fn only(src: &str, wanted: &[Class]) -> Vec<String> {
+        let found = cut(src.as_bytes()).into_iter().filter(|token| wanted.contains(&token.class));
+        found.map(|token| src[token.start..token.end].to_string()).collect()
+    }
+
+    /// The brackets that `src` opens.
+    fn opened(src: &str) -> String {
+        let found = cut(src.as_bytes()).into_iter().filter_map(|token| match token.class {
+            Class::Open(bracket) => Some(format!("{bracket:?}")),
+            _ => None,
+        });
+        found.collect::<Vec<String>>().join(" ")
+    }
+
+    #[test]
+    fn the_tokens_cover_the_file() {
+        let src = "@include \"a\"\nfunction f(a) { print a > \"b\" # c\n} ( [ { \"d\ne & \\";
+        let tokens = cut(src.as_bytes());
+        assert_eq!(tokens.first().map(|token| token.start), Some(0));
+        assert_eq!(tokens.last().map(|token| token.end), Some(src.len()));
+        assert!(tokens.windows(2).all(|pair| pair[0].end == pair[1].start));
+    }
+
+    #[test]
+    fn a_line_end_closes_what_stands_before_it() {
+        let ends = |src: &str| only(src, &[Class::End]).len();
+        assert_eq!(ends("{ a = 1\n\n b\n }"), 2);
+        assert_eq!(ends("{ a = 1 +\n 2,\n 3 ||\n 4 }"), 0);
+        assert_eq!(ends("{\n if (a)\n b\n else\n c\n }"), 2);
+        assert_eq!(ends("{ do\n a\n while (b)\n }"), 1);
+        assert_eq!(ends("{ else return\n getline\n next\n }\n"), 3);
+        assert_eq!(ends("BEGIN\n{ }\nfunction f(a)\n{ f(a,\n b\n ) }"), 0);
+        assert_eq!(ends("/a/\n{ b }"), 1);
+    }
+
+    #[test]
+    fn a_name_calls_the_bracket_after_it() {
+        assert_eq!(opened("{ f(a); g (a); length (a); a[1] (b); \"a\" (b); (a)(b) }"), "Block Call Group Call Index Group Group Group Group");
+        assert_eq!(opened("function g (a) { g (a) }"), "Params Block Call");
+        assert_eq!(opened("{ @f (a); @a[b](c); a[b](c) }"), "Block Call Index Call Index Group");
+        assert_eq!(only("{ length; length > 1; length(a) }", &[Class::Bare]), ["length", "length"]);
+    }
+
+    #[test]
+    fn a_print_is_given_the_bracket_that_is_all_of_it() {
+        assert_eq!(opened("{ print(a, b) > c; print (a)(b); print (a) b; printf(a) | b\n print(a) }"), "Block Call Group Group Group Call Call");
+        assert_eq!(only("{ print a > b; a > b; print a[b > c], (b > c) >> d; print | e }", &[Class::Redirect]), [">", ">>", "|"]);
+    }
+
+    #[test]
+    fn getline_reads_from_one_thing() {
+        assert_eq!(only("{ getline a < b < c; getline a[1] < b; a | getline b < c }", &[Class::Input]), ["<", "<"]);
+        assert_eq!(only("{ print a | getline; a |& getline b; print a | b }", &[Class::Pipe]), ["|", "|&"]);
+    }
+
+    #[test]
+    fn a_for_walks_or_counts() {
+        assert_eq!(opened("{ for (a in b) c; for (a = 1; (a in b); a++) c; for (;;) d }"), "Block Each Head Group Head");
+        assert_eq!(only("{ for (a in b) if (c in d) e }", &[Class::Within]), ["in"]);
+    }
+
+    #[test]
+    fn the_cases_of_a_switch_are_words_only_there() {
+        let src = "{ switch (a) { case /b/: c ? d : e; default: f } default = case; switch = 1 }";
+        assert_eq!(only(src, &[Class::Keyword]), ["switch", "case", "default"]);
+        assert_eq!(only(src, &[Class::Colon]), [":", ":"]);
+        assert_eq!(only(src, &[Class::Otherwise]), [":"]);
+        assert_eq!(cut(b"BEGINFILE { }")[0].class, Class::Keyword);
+        assert_eq!(cut(b"BEGINFILE = 1")[0].class, Class::Name);
+    }
+
+    #[test]
+    fn names_are_declared_in_a_function() {
+        let src = "func a::f(b, c) { print b }";
+        assert_eq!(only(src, &[Class::Routine, Class::Declared]), ["a::f", "b", "c"]);
+        assert!(cut(src.as_bytes()).iter().any(|token| token.class == Class::Close(Bracket::Params)));
+    }
+}
