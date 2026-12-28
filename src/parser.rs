@@ -7851,7 +7851,9 @@ impl<'a> Parser<'a> {
         // continuing the statement above it belongs to that statement. The CST
         // folds it in and writes no event, so reading it as a statement of its
         // own invented one `x` per continuation (24 rows of the kotlin dump).
+        // What it calls is still read (`}.also(f(x))`, `} ?: g()`).
         if self.lang.tag == "KT" && self.kotlin_continues(stmt) {
+            self.values(stmt);
             return;
         }
         // `} builder {`, `} to listOf(1)`, `} override base.translator applyIf {`:

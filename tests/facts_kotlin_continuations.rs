@@ -93,3 +93,19 @@ fn kotlin_continuation_line_states_nothing_of_its_own() {
     }
     assert!(failures.is_empty(), "kotlin continuation lines disagree:\n{}", failures.join("\n"));
 }
+
+/// What a continuation calls is a fact though the line states no value: behind
+/// the brace of a lambda the operator opens a statement of its own to the
+/// one-pass reader, and dropping that statement dropped its calls.
+#[test]
+fn kotlin_continuation_behind_a_lambda_keeps_its_calls() {
+    let source = "fun f(x: X) {\n    x.run {\n        one()\n    } ?: two(3)\n    x.run {\n        four()\n    }.also(five(6))\n}\n";
+    let language = langs::by_content("kt", source.as_bytes()).expect("a Kotlin row");
+    let lexer = parser::parse(source.as_bytes(), language);
+    let calls: Vec<(&str, u32)> = lexer.symbols.iter().flat_map(|symbol| &symbol.calls).map(|call| (call.path.as_str(), call.line)).collect();
+    for want in [("two", 4), ("five", 7)] {
+        assert!(calls.contains(&want), "the lexer lost {want:?}: {calls:?}");
+    }
+    let (lexer, _) = both(source);
+    assert!(!lexer.contains("[\"x\",4,") && !lexer.contains("[\"x\",7,"), "a continuation states nothing: {lexer}");
+}
