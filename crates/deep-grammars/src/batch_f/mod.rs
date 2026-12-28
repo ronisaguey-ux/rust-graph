@@ -38,6 +38,8 @@ pub mod groovy_scan;
 pub mod groovy_tokens;
 pub mod pascal;
 pub mod powershell;
+pub mod powershell_scan;
+pub mod powershell_tokens;
 pub mod visual_basic;
 pub mod visual_basic_scan;
 pub mod visual_basic_tokens;

@@ -1,37 +1,24 @@
-//! PowerShell: a script of pipelines, functions, classes and control flow.
+//! PowerShell: statements, pipelines, commands, expressions and classes.
 //!
-//! PowerShell is line-oriented: a statement ends at a newline or `;`. The lexer
-//! emits `NEWLINE` and the grammar consumes it as `_statement_end`. `#` starts a
-//! line comment and `<# ... #>` a block comment; a backtick continues a line.
+//! `powershell_tokens` decides what each token is where it stands: whether a
+//! word is a command, a parameter or an operator and what a bracket opens. The
+//! lexer-side reader cuts with the same file, and the grammar is left with no
+//! choice that takes more than one token.
 //!
-//! # Modes
+//! Shapes worth knowing:
 //!
-//! A double-quoted string is not opaque: `"$name"` and `"$(Get-Date)"` expand,
-//! so the opening quote is a `string_open` token that enters `STRING`, the text
-//! between expansions is `string_text`, and `$( )` inside it is a subexpression
-//! node. A subexpression is code again: `$( ... )` pushes `CODE` (the PowerShell
-//! lexer itself) and the `)` at its own bracket depth closes it, so
-//! `$($item.Name)` is a `subexpression` holding a `member_access`.
-//!
-//! Also modelled: `@(...)` array literals, `@{ ... }` hashtables, `@args`
-//! splatting, attributes with arguments (`[Parameter(Mandatory = $false)]`),
-//! scope-qualified names (`global:deactivate`), and here-strings, whose closing
-//! `"@` must sit at the start of a line.
-//!
-//! What is missing, named here rather than accepted silently:
-//!
-//! - **A command and its arguments are two shapes.** `Get-Item -Path $p` is a
-//!   `command_expression` (a bare name, then parameters and arguments), while
-//!   `$p.Length` is an expression. The two are told apart by a predicate on what
-//!   follows the name, so an invocation whose only argument is a script block
-//!   (`Where-Object { ... }`) gets its own rule and is tried before the pipeline.
-//! - **`-eq`, `-and` and friends are distinct tokens**, matched by the lexer, so
-//!   an unknown dash-word is a parameter, not an operator.
-//! - **`$x = 1` is an assignment expression**, because the same `=` is the
-//!   operator in `$x = 1` and inside a `for` header.
+//! - **An expression is flat**: its values, operators, members, indexes and
+//!   casts are siblings. No operator binds tighter than another here.
+//! - **`$a = b` is a `pipeline`** whose last child is the statement `b`, since
+//!   anything may stand there: `$a = if (b) { c }`.
+//! - **A word with code in it is an `argument` with parts**: pieces, references
+//!   and `subexpression`s, as in an `expandable_string`.
+//! - **An attribute is a sibling of the statement** it stands before.
+//! - **A class and an enum have the same `member`s**.
 
 use std::cell::RefCell;
 
+use super::powershell_tokens::{cut, Bracket, Class, Token};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
@@ -39,249 +26,180 @@ rust_graph_deep::grammar! { POWERSHELL {
     name = "powershell";
     lex = lex_powershell;
 
-    modes {
-        CODE = lex_powershell,
-        STRING = lex_string_text,
-    }
-    switch STRING_OPEN => push STRING;
-    switch STRING_CLOSE => pop;
-    switch STRING_BAD => pop;
-    switch SUBEXP_OPEN => push CODE;
-    switch SUBEXP_CLOSE => pop;
-
     tokens {
-        NEWLINE = "newline",
-        SEMI = ";",
-        LPAREN = "(" open parens,
-        RPAREN = ")" close parens,
-        LBRACKET = "[" open brackets,
-        RBRACKET = "]" close brackets,
-        LBRACE = "{" open braces,
-        RBRACE = "}" close braces,
-        COMMA = ",",
-        DOT = ".",
-        COLON = ":",
-        AMP = "&",
-        REDIRECT = ">",
-        APPEND = ">>",
-        RANGE = "..",
-        DOUBLE_COLON = "::",
-        PIPE = "|",
-        ASSIGN = "=",
-        PLUS_ASSIGN = "+=",
-        MINUS_ASSIGN = "-=",
-        STAR_ASSIGN = "*=",
-        SLASH_ASSIGN = "/=",
-        PERCENT_ASSIGN = "%=",
-        NULL_COALESCE_ASSIGN = "??=",
-        NULL_COALESCE = "??",
-        NULL_DOT = "?.",
-        NULL_INDEX = "null_index",
-        QUESTION = "?",
-        PLUS = "+",
-        MINUS = "-",
-        STAR = "*",
-        SLASH = "/",
-        PERCENT = "%",
-        BANG = "!",
-        INCR = "++",
-        DECR = "--",
-        EQ = "-eq",
-        NE = "-ne",
-        LT = "-lt",
-        GT = "-gt",
-        LE = "-le",
-        GE = "-ge",
-        LIKE = "-like",
-        NOTLIKE = "-notlike",
-        MATCH_OP = "-match",
-        NOTMATCH = "-notmatch",
-        CONTAINS = "-contains",
-        IN = "-in",
-        AND = "-and",
-        OR = "-or",
-        NOT = "-not",
-        BNOT = "-bnot",
-        REPLACE = "-replace",
-        SPLIT_OP = "-split",
-        JOIN_OP = "-join",
-        FMT = "-f",
-        IS_OP = "-is",
-        ISNOT_OP = "-isnot",
-        AS_OP = "-as",
-        NOTCONTAINS = "-notcontains",
-        NOTIN = "-notin",
-        XOR = "-xor",
-        BAND = "-band",
-        BOR = "-bor",
-        BXOR = "-bxor",
-        SHL = "-shl",
-        SHR = "-shr",
-        IDENT = "identifier",
-        PARAM = "parameter",
-        VARIABLE = "variable",
-        NUMBER = "number",
-        STRING = "string_literal",
-        /// A single-quoted string: no expansion, so one token.
-        LITERAL_STRING = "literal_string",
-        BAD_STRING = "bad_string" bad,
-        /// The `"` that opens an expanding string: the switch pushes `STRING`.
-        STRING_OPEN = "string_open",
-        STRING_CLOSE = "string_close",
-        /// The text of a string between its expansions.
-        STRING_TEXT = "string_text",
-        /// `[Severity]` in `[Severity]::Low`: one token, so the `[` of a type
-        /// annotation stays distinguishable from the `[` of a declaration.
-        TYPE_NAME = "type_name",
-        /// `hidden` or `static` before a member: a token, so a class member
-        /// cannot be read as an index expression.
-        CLASS_MODIFIER = "class_modifier",
-        /// A string that cannot close: the mode pops on it.
-        STRING_BAD = "bad_expanding_string" bad,
-        /// `$(`: the switch pushes `CODE` so the inside is a subtree.
-        SUBEXP_OPEN = "$(",
-        /// The `)` that closes a subexpression at its own bracket depth.
-        SUBEXP_CLOSE = "subexp_close",
-        /// `@` in front of `(` or `{`: the literal sigil is its own token so the
-        /// delimiter after it is the ordinary `(`/`{`, paired as usual.
-        AT = "@",
-        /// `@args`: splatting.
-        SPLAT = "splat",
+        LPAREN = "(" open groups,
+        RPAREN = ")" close groups,
+        CODE_OPEN = "$(" open codes,
+        CODE_CLOSE = "code_close" close codes,
+        SPLICE_OPEN = "splice_open" open splices,
+        SPLICE_CLOSE = "splice_close" close splices,
+        LIST_OPEN = "@(" open lists,
+        LIST_CLOSE = "list_close" close lists,
+        LBRACE = "{" open blocks,
+        RBRACE = "}" close blocks,
+        GIVEN_OPEN = "given_open" open givens,
+        GIVEN_CLOSE = "given_close" close givens,
+        SWITCH_OPEN = "switch_open" open switches,
+        SWITCH_CLOSE = "switch_close" close switches,
+        TABLE_OPEN = "@{" open tables,
+        TABLE_CLOSE = "table_close" close tables,
+        INDEX_OPEN = "[" open indexes,
+        INDEX_CLOSE = "]" close indexes,
+        CALL_OPEN = "call_open" open calls,
+        CALL_CLOSE = "call_close" close calls,
+        PARAMS_OPEN = "params_open" open params,
+        PARAMS_CLOSE = "params_close" close params,
+        MARK_OPEN = "mark_open" open marks,
+        MARK_CLOSE = "mark_close" close marks,
+        EACH_OPEN = "each_open" open heads,
+        EACH_CLOSE = "each_close" close heads,
+        QUOTE_OPEN = "quote_open" open quotes,
+        QUOTE_CLOSE = "quote_close" close quotes,
+        INNER_OPEN = "inner_open" open inners,
+        INNER_CLOSE = "inner_close" close inners,
 
-        KW_FUNCTION = "function",
-        KW_FILTER = "filter",
-        KW_CLASS = "class",
-        KW_ENUM = "enum",
-        KW_EXTENDS = "extends",
-        KW_USING = "using",
-        KW_PARAM = "param",
-        KW_RETURN = "return",
-        KW_THROW = "throw",
-        KW_BREAK = "break",
-        KW_CONTINUE = "continue",
+        END = "statement_end",
+        COMMA = ",",
+        SEPARATOR = "separator",
+        COLON = ":",
+        DOT = ".",
+        ASSIGN = "assignment_operator",
+        OPERATOR = "operator",
+        PREFIX = "prefix_operator",
+        STEP = "step_operator",
+        PIPE = "|",
+        CHAIN = "chain_operator",
+        INVOKE = "invoke_operator",
+        REDIRECT = "redirect_operator",
+        REJOIN = "merge_operator",
+
+        PROGRAM = "command_name",
+        WORD = "word",
+        IDENT = "identifier",
+        MODIFIER = "modifier",
+        PARAMETER = "parameter",
+        LABEL = "label",
+        NUMBER = "number",
+        STRING = "string",
+        BAD_STRING = "bad_string" bad,
+        PIECE = "string_content",
+        REFERENCE = "reference",
+        VARIABLE = "variable",
+        SPLAT = "splat",
+        TYPE = "type_literal",
+
         KW_IF = "if",
         KW_ELSEIF = "elseif",
         KW_ELSE = "else",
-        KW_FOREACH = "foreach",
-        KW_FOR = "for",
         KW_WHILE = "while",
-        KW_DO = "do",
         KW_UNTIL = "until",
+        KW_DO = "do",
+        KW_FOR = "for",
+        KW_FOREACH = "foreach",
         KW_IN = "in",
         KW_SWITCH = "switch",
-        KW_DEFAULT = "default",
         KW_TRY = "try",
         KW_CATCH = "catch",
         KW_FINALLY = "finally",
         KW_TRAP = "trap",
-        KW_BEGIN = "begin",
-        KW_PROCESS = "process",
-        KW_END = "end",
-        KW_CLEAN = "clean",
-        KW_TRUE = "$true",
-        KW_FALSE = "$false",
-        KW_NULL = "$null",
-        KW_NAMESPACE = "namespace",
-        KW_MODULE = "module",
-        KW_ASSEMBLY = "assembly",
-        KW_STRING_TYPE = "string",
-        KW_INT_TYPE = "int",
-        KW_BOOL_TYPE = "bool",
-        KW_OBJECT_TYPE = "object",
+        /// Also `filter`, `workflow` and `configuration`.
+        KW_FUNCTION = "function",
+        KW_CLASS = "class",
+        KW_ENUM = "enum",
+        KW_PARAM = "param",
+        /// `begin`, `process`, `end`, `clean` and `dynamicparam`.
+        KW_SECTION = "section",
+        KW_DATA = "data",
+        KW_USING = "using",
+        KW_RETURN = "return",
+        KW_THROW = "throw",
+        KW_EXIT = "exit",
+        /// `break` and `continue`
+        KW_LEAVE = "leave",
     }
 
-    script: (_statement_end | _line_item)*,
+    script: _lines,
+    _lines: (_statement | END | LABEL | attribute)*,
+    script_block: LBRACE _lines RBRACE,
 
-    _statement_end: NEWLINE | ";",
-    /// A statement and its terminator, which a closing brace may stand in for
-    /// when the block is written on one line: `{ Write-Host "x" }`.
-    _line_item: _statement_kind [_statement_end],
-
-    _statement_kind:
-        function_definition
+    _statement:
+        param_declaration
+        | function_definition
         | class_definition
         | enum_definition
         | using_statement
-        | param_declaration
-        | process_block
-        | for_statement
+        | if_statement
         | while_statement
         | do_statement
+        | for_statement
+        | foreach_statement
+        | switch_statement
         | try_statement
+        | trap_statement
+        | named_block
+        | data_statement
         | return_statement
         | throw_statement
-        | break_statement
-        | continue_statement
+        | exit_statement
+        | leave_statement
         | pipeline,
 
-    /// `function global:deactivate ([switch]$x) { }`, `function curl.exe { }`:
-    /// the name may be scope-qualified or dotted, and the parameter list may
-    /// sit before the body.
-    function_definition: ("function" | "filter") _function_name [parameter_list] block,
-    _function_name: _name ("." _name)*,
-    class_definition: "class" _name ["extends" _type_name] class_body,
-    class_body: _nl class_body_inner,
-    class_body_inner: "{" (_statement_end | class_member | _line_item)* "}",
-    /// A class member that opens with a modifier (`hidden [int]$x`): the plain
-    /// `[int]$x` and `[void] M() { }` forms are statements, which the class body
-    /// already accepts, so only the modifier-led form needs its own rule.
-    class_member: CLASS_MODIFIER type_annotation class_member_tail,
-    class_member_tail: _name parameter_list block | VARIABLE ["=" _expression],
-    enum_definition: "enum" _name enum_body,
-    enum_body: _nl enum_body_inner,
-    enum_body_inner: "{" (_statement_end | _line_item)* "}",
-    using_statement: "using" ("namespace" | "module" | "assembly") _name,
+    attribute: MARK_OPEN IDENT [call_arguments] MARK_CLOSE,
+    param_declaration: KW_PARAM parameters,
+    parameters: PARAMS_OPEN (parameter_declaration | attribute | TYPE | SEPARATOR)* PARAMS_CLOSE,
+    /// Its type is a sibling, as are its attributes.
+    parameter_declaration: VARIABLE [ASSIGN expression],
+    function_definition: KW_FUNCTION IDENT [parameters] script_block,
 
-    /// PowerShell allows line breaks inside a parameter list.
-    parameter_list: "(" _nl [parameter ("," _nl parameter)*] _nl ")",
-    _nl: NEWLINE*,
-    parameter: (type_annotation _nl)* VARIABLE ["=" _expression],
-    param_declaration: "param" _nl parameter_list,
-    /// `process { }`, `begin { }`, `end { }`, `clean { }`: the named sections of a function.
-    process_block: ("process" | "begin" | "end" | "clean") block,
+    class_definition: KW_CLASS _titled,
+    enum_definition: KW_ENUM _titled,
+    _titled: IDENT [COLON IDENT (SEPARATOR IDENT)*] class_body,
+    class_body: LBRACE (member | attribute | END)* RBRACE,
+    member: _typed+ [_held] | _held,
+    _typed: MODIFIER | TYPE,
+    _held: VARIABLE [ASSIGN _statement] | IDENT [ASSIGN _statement | parameters [COLON IDENT call_arguments] script_block],
 
-    /// `[string]`, `[System.IO.Path]`, and an attribute such as
-    /// `[Parameter(Mandatory = $false)]`, which is a type reference with an
-    /// argument list.
-    type_annotation: "[" _type_reference "]",
-    _type_reference: _type_name type_suffix* [attribute_suffix],
-    /// `[string[]]` and `[List[test]]`: the array and generic arguments of a
-    /// type name, which the corpus writes as often as plain names.
-    type_suffix: "[" [_type_argument ("," _type_argument)*] "]",
-    _type_argument: _type_reference,
-    attribute_suffix: "(" _attribute_arguments ")",
-    /// `[int]$x`, `[Severity]::Low`, `[string]::Empty`: a type name used as an
-    /// expression, optionally with a static member or a cast operand.
-    static_type_member: TYPE_NAME DOUBLE_COLON _member_name,
-    _type_name: _soft_name ("." _soft_name)*,
-    _attribute_arguments: (_attribute_argument % ","),
-    _attribute_argument: &(_name "=") named_argument | _expression,
-    named_argument: _name "=" _expression,
+    using_statement: KW_USING argument+,
+    if_statement: KW_IF _test elseif_clause* [else_clause],
+    elseif_clause: KW_ELSEIF _test,
+    else_clause: KW_ELSE script_block,
+    _test: parenthesized_expression script_block,
+    while_statement: KW_WHILE _test,
+    do_statement: KW_DO script_block [(KW_WHILE | KW_UNTIL) parenthesized_expression],
+    for_statement: KW_FOR _test,
+    foreach_statement: KW_FOREACH (PARAMETER | argument)* foreach_head script_block,
+    foreach_head: EACH_OPEN expression KW_IN _statement EACH_CLOSE,
+    switch_statement: KW_SWITCH (PARAMETER | argument)* switch_body,
+    switch_body: SWITCH_OPEN (switch_clause | END)* SWITCH_CLOSE,
+    switch_clause: argument script_block,
+    try_statement: KW_TRY script_block catch_clause* [finally_clause],
+    catch_clause: KW_CATCH (TYPE | COMMA)* script_block,
+    finally_clause: KW_FINALLY script_block,
+    trap_statement: KW_TRAP TYPE* script_block,
+    named_block: KW_SECTION script_block,
+    data_statement: KW_DATA (WORD | PARAMETER | COMMA)* script_block,
+    return_statement: KW_RETURN [_statement],
+    throw_statement: KW_THROW [_statement],
+    exit_statement: KW_EXIT [_statement],
+    leave_statement: KW_LEAVE [argument],
 
-    /// A block may open on the line after its header: PowerShell's own corpus
-    /// writes `if (...)` and `function foo` with the brace on the next line.
-    block: _nl block_body,
-    block_body: "{" (_statement_end | _line_item)* "}",
+    pipeline: _part (PIPE _part)* [(CHAIN | ASSIGN) _statement],
+    _part: command | expression,
+    command: (INVOKE argument | PROGRAM _glued*) (argument | option | redirection | REJOIN)*,
+    option: PARAMETER _glued*,
+    redirection: REDIRECT argument,
+    argument: _word (COMMA _word)*,
+    _word: (WORD | _primary _step*) _glued*,
 
-    if_statement: "if" paren_expression block _nl (elseif_clause)* [else_clause],
-    elseif_clause: "elseif" paren_expression block _nl,
-    else_clause: "else" block,
-    foreach_statement: "foreach" (&(foreach_header) foreach_header block | _command_argument+),
-    foreach_header: "(" _nl VARIABLE "in" _nl pipeline _nl ")",
-    for_statement: "for" for_header block,
-    for_header: "(" _nl [_for_init] ";" _nl [_expression] ";" _nl [_expression] _nl ")",
-    _for_init: pipeline,
-    while_statement: "while" paren_expression block,
-    do_statement: "do" block _nl ("while" | "until") paren_expression,
-    switch_statement: "switch" _switch_flags paren_expression switch_body,
-    _switch_flags: _param_token*,
-    switch_body: _nl switch_body_inner,
-    switch_body_inner: "{" (_statement_end | switch_clause)* "}",
-    switch_clause: switch_label block,
-    switch_label: "default" | string_literal | NUMBER | VARIABLE | parenthesized_expression | script_block | static_type_member | _name,
-    try_statement: "try" block _nl (catch_clause)* [finally_clause],
-    catch_clause: "catch" [catch_type ("," _nl catch_type)*] block _nl,
-    catch_type: "[" _type_reference "]",
+    expression: _operand ((OPERATOR | COMMA) _operand)* (redirection | REJOIN)*,
+    _operand: PREFIX _operand | TYPE [_operand | _step+ [STEP]] | (WORD | _primary) _step* [STEP],
+    _step: DOT _name | index_arguments | call_arguments | given_block,
+    _name: IDENT | VARIABLE | STRING | expandable_string | parenthesized_expression | subexpression | script_block,
+    index_arguments: INDEX_OPEN (expression | SEPARATOR)* INDEX_CLOSE,
+    call_arguments: CALL_OPEN (named_value | SEPARATOR)* CALL_CLOSE,
+    /// `a` and `a = b`
+    named_value: expression [ASSIGN expression],
+    given_block: GIVEN_OPEN _lines GIVEN_CLOSE,
     finally_clause: "finally" block,
     return_statement: "return" [pipeline],
     throw_statement: "throw" [pipeline],
