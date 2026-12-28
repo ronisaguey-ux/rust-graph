@@ -1580,6 +1580,11 @@ impl<'a> Lexer<'a> {
             }
             return self.token(Kind::Directive, start, line, col);
         }
+        // `sed s/\"//g`: a quote behind a backslash opens no string.
+        if self.lang.tag == "SH" && byte == b'\\' && self.lang.quotes.contains(&self.peek(1)) {
+            self.pos += 2;
+            return self.token(Kind::Op, start, line, col);
+        }
         if self.lang.tag == "SH" && byte == b'$' {
             if matches!(self.peek(1), b'#' | b'?' | b'!' | b'$' | b'*' | b'@' | b'-') {
                 self.pos += 2;
