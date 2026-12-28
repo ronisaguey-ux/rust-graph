@@ -2892,6 +2892,16 @@ impl Emit<'_> {
                 return;
             }
         }
+        // Shell has no call syntax with parentheses: a word directly in front
+        // of `(` is a function definition or a case arm pattern. The CST
+        // records no call for either, and reading one made the lexer invent a
+        // callee out of the pattern fragment.
+        if self.lang.tag == "SH" && self.op_byte(0) == b'(' {
+            out.push_str("[\"n\",");
+            push_string(out, &head);
+            out.push(']');
+            return;
+        }
         self.chain(out, String::new(), head, line);
         if self.lang.command_calls || self.lang.apply_calls {
             self.juxtaposed(out, close, line, ident_start);
@@ -3172,6 +3182,73 @@ impl Emit<'_> {
         false
     }
 
+    /// Whether the word at token index `idx` starts a shell command: only the
+    /// first word of a simple command (or the word after an assignment prefix,
+    /// a keyword that opens one, or a list operator) is a call. The words after
+    /// it are arguments, even when one is followed by a value: `chmod +r "$f"`
+    /// calls `chmod`, not `r`.
+    fn sh_command_word(&self, idx: usize) -> bool {
+        let mut i = idx;
+        loop {
+            if i == 0 {
+                return true;
+            }
+            let prev = &self.toks[i - 1];
+            let cur = &self.toks[i];
+            let raw = &self.src[prev.start as usize..prev.end as usize];
+            let keyword = matches!(
+                raw,
+                b"then" | b"do" | b"else" | b"elif" | b"if" | b"while" | b"until" | b"!" | b"time" | b"coproc" | b"function"
+            );
+            // A line break before the word starts a new command unless the line
+            // ended with a backslash (a continued argument) or the previous
+            // token is a list operator that expects a command on the next line.
+            let gap = &self.src[prev.end as usize..cur.start as usize];
+            if let Some(newline) = gap.iter().rposition(|&b| b == b'\n') {
+                let continued = gap[..newline].iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b'\\');
+                let operator = prev.kind == Kind::Op && matches!(raw, b"|" | b"||" | b"&&" | b"&" | b"|&");
+                return operator || !continued;
+            }
+            let assignment_before = |p: usize| -> bool {
+                p >= 2
+                    && self.toks[p - 1].kind == Kind::Op
+                    && &self.src[self.toks[p - 1].start as usize..self.toks[p - 1].end as usize] == b"="
+                    && self.toks[p - 2].kind == Kind::Ident
+            };
+            match prev.kind {
+                Kind::Newline | Kind::Eof => return true,
+                Kind::Op => {
+                    if matches!(raw, b";" | b"&" | b"|" | b"||" | b"&&" | b"|&" | b"(" | b"{" | b"\x60") {
+                        return true;
+                    }
+                    if raw == b"=" && i >= 3 && self.toks[i - 3].kind == Kind::Ident {
+                        i -= 3;
+                        continue;
+                    }
+                    return false;
+                }
+                Kind::Ident => {
+                    if keyword {
+                        return true;
+                    }
+                    if assignment_before(i) {
+                        i -= 3;
+                        continue;
+                    }
+                    return false;
+                }
+                Kind::Str | Kind::Num => {
+                    if assignment_before(i) {
+                        i -= 3;
+                        continue;
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// `system "ls"` and `f x y`: the name just emitted was a call after all.
     fn juxtaposed(&mut self, out: &mut String, close: u8, line: u32, ident_start: usize) {
         if self.depth >= MAX_EMIT_DEPTH {
@@ -3241,6 +3318,22 @@ impl Emit<'_> {
             &NOISE
         };
         if next.kind == Kind::Ident && self.word(0).is_some_and(|word| noise_list.contains(&word.as_str())) {
+            return;
+        }
+        let shell_word = self.toks.get(self.pos - 1).map(|t| &self.src[t.start as usize..t.end as usize]);
+        // A zsh completion helper (compdef _foo bar) names a function the CST
+        // reads as a call; underscore words keep that promotion, except a case
+        // pattern (user:_foo_(a|b)_*), which is followed by the arm's open paren.
+        let shell_helper = self.lang.tag == "SH"
+            && shell_word.is_some_and(|word| word.starts_with(b"_"))
+            && self.src.get(self.toks[self.pos - 1].end as usize) != Some(&b'(');
+        if self.lang.tag == "SH" && !self.sh_command_word(self.pos - 1) && !shell_helper {
+            // A shell argument is not a callee. Drop the name the caller wrote
+            // for it so the value does not claim the CST never carried it; the
+            // word's tokens stay for the surrounding expression.
+            if let Some(open) = out.rfind("[\"n\",") {
+                out.truncate(open);
+            }
             return;
         }
         let Some(open) = out.rfind("[\"n\",") else { return };
