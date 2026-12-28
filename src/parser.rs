@@ -59,6 +59,12 @@ mod solidity;
 pub(crate) mod solidity_record;
 #[path = "parser/solidity_tree.rs"]
 pub(crate) mod solidity_tree;
+#[path = "parser/awk.rs"]
+mod awk;
+#[path = "parser/awk_record.rs"]
+pub(crate) mod awk_record;
+#[path = "parser/awk_tree.rs"]
+pub(crate) mod awk_tree;
 #[path = "parser/elm.rs"]
 mod elm;
 #[path = "parser/elm_tree.rs"]
@@ -575,6 +581,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "PS1" {
             self.run_powershell();
+            return self.facts;
+        }
+        if self.lang.tag == "AWK" {
+            self.run_awk();
             return self.facts;
         }
         if self.lang.tag == "PL" {
@@ -2526,9 +2536,6 @@ impl<'a> Parser<'a> {
     }
 
     fn is_block(&mut self) -> bool {
-        if self.lang.tag == "AWK" {
-            return true;
-        }
         if self.classify_brace_context() != BraceContext::Block {
             return false;
         }
