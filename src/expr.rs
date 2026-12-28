@@ -3777,9 +3777,9 @@ impl Emit<'_> {
                 }
                 continue;
             }
-            // A Kotlin, Go or PowerShell argument list starts on the line its
+            // A Kotlin or Go argument list starts on the line its
             // callee ends on: a parenthesis below it opens the next statement.
-            if matches!(self.lang.tag, "KT" | "GO" | "PS1")
+            if matches!(self.lang.tag, "KT" | "GO")
                 && self.op_byte(0) == b'('
                 && self.pos > 0
                 && self.toks[self.pos - 1].line < self.toks[self.pos].line
