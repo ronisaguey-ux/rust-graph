@@ -130,7 +130,7 @@ impl Language {
         self
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn info(&self, kind: Kind) -> KindInfo {
         if kind < FIRST_LANGUAGE_KIND {
             RESERVED[kind as usize]
@@ -139,17 +139,18 @@ impl Language {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn class(&self, kind: Kind) -> Class {
         self.info(kind).class
     }
 
+    #[inline(always)]
     pub fn name(&self, kind: Kind) -> &'static str {
         self.info(kind).name
     }
 
     /// Trivia and preprocessor branch lines: present in the tokens, invisible to the grammar.
-    #[inline]
+    #[inline(always)]
     pub fn is_trivia(&self, kind: Kind) -> bool {
         matches!(self.class(kind), Class::Trivia | Class::BranchIf | Class::BranchElse | Class::BranchEnd)
     }

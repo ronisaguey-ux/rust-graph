@@ -624,20 +624,21 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let last = stem_path.rsplit('/').next()?;
         let last = last.split('.').next().unwrap_or(last);
         let mut hits = self.index.candidates(last).iter().copied().filter(|candidate| {
-            self.index.families[*candidate as usize] == family && {
-                let path = self.index.paths[*candidate as usize].as_str();
-                EXTENSIONS.iter().any(|ext| {
-                    let direct = format!("{stem_path}{ext}");
-                    path == direct
-                        || (!ext.is_empty()
-                            && path.strip_prefix(stem_path).is_some_and(|rest| {
-                                rest.strip_prefix('/').is_some_and(|name| {
-                                    name == "init.lua"
-                                        || name.strip_suffix(ext).is_some_and(|stem| matches!(stem, "__init__" | "index" | "mod" | "package"))
-                                })
-                            }))
-                })
+            if self.index.families[*candidate as usize] != family {
+                return false;
             }
+            let path = self.index.paths[*candidate as usize].as_str();
+            let Some(rest) = path.strip_prefix(stem_path) else {
+                return false;
+            };
+            EXTENSIONS.iter().any(|ext| {
+                rest == *ext
+                    || (!ext.is_empty()
+                        && rest.strip_prefix('/').is_some_and(|name| {
+                            name == "init.lua"
+                                || name.strip_suffix(ext).is_some_and(|stem| matches!(stem, "__init__" | "index" | "mod" | "package"))
+                        }))
+            })
         });
         hits.next()
     }
