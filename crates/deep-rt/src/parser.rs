@@ -180,6 +180,13 @@ impl<'a> Parser<'a> {
         parsed
     }
 
+    /// Whether a predicate is being tried: the input is read to answer it, and
+    /// no error is recovered.
+    #[inline]
+    pub fn in_trial(&self) -> bool {
+        self.trial_errors != NONE
+    }
+
     /// Wraps tokens in one `ERROR` until a token in `stop` or the end of the group.
     /// Always takes at least one token, so a loop calling it makes progress.
     /// Balanced groups inside are taken whole, so a `stop` token inside one does

@@ -16,6 +16,10 @@
 //! - the body of the root and of every group runs to the end: `x*` wraps what
 //!   cannot start an `x` in an `ERROR` up to the next `x`, and `x % sep` makes an
 //!   `ERROR` of a stray separator or of anything up to the next separator;
+//! - a rule that is all a group holds does the same: `{ [body] }` with
+//!   `body: x+` keeps the `x` behind a stray token exactly as `{ x* }` does. A
+//!   repetition that is only the tail of something, such as the arguments of the
+//!   last call in the group, ends at the first token that is no item;
 //! - an alternative that matches nothing takes one token as an `ERROR`.
 //!
 //! A precedence table becomes `parse_<rule>_at(p, min)`, a Pratt loop: prefix
@@ -25,6 +29,7 @@
 //! at `level`. `rule@label` enters the loop at that row's level.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::check::{is_hidden, rule_constant, Checked, Guard, Set, Shape, KINDS};
@@ -54,10 +59,35 @@ struct Emitter<'c> {
     sites: RefCell<Vec<usize>>,
     /// Predicate functions, written after the rules.
     extra: RefCell<String>,
+    /// What the repetitions repeat that are all a group holds, by address in
+    /// the grammar.
+    filling: HashSet<*const Node>,
+}
+
+/// Adds to `out` what `node`, all that a group holds, repeats; `seen` are the
+/// rules already followed.
+fn filling(checked: &Checked, node: &Node, seen: &mut HashSet<usize>, out: &mut HashSet<*const Node>) {
+    match &node.expr {
+        Expr::Star(inner) | Expr::Plus(inner) => {
+            out.insert(std::ptr::from_ref(&**inner));
+        }
+        Expr::Opt(inner) => filling(checked, inner, seen, out),
+        Expr::Choice(items) => items.iter().for_each(|item| filling(checked, item, seen, out)),
+        Expr::Rule(rule) if matches!(checked.shapes[*rule], Shape::Node | Shape::Hidden) && seen.insert(*rule) => {
+            filling(checked, &checked.grammar.rules[*rule].body, seen, out);
+        }
+        _ => {}
+    }
 }
 
 impl<'c> Emitter<'c> {
     fn new(checked: &'c Checked, trusted: Vec<usize>) -> Self {
+        let (mut seen, mut repeated) = (HashSet::new(), HashSet::new());
+        for shape in &checked.shapes {
+            if let Shape::Group(Some(inner)) = shape {
+                filling(checked, inner, &mut seen, &mut repeated);
+            }
+        }
         Emitter {
             checked,
             rule: Cell::new(0),
@@ -65,6 +95,7 @@ impl<'c> Emitter<'c> {
             trusted,
             sites: RefCell::new(vec![usize::MAX; checked.grammar.rules.len()]),
             extra: RefCell::new(String::new()),
+            filling: repeated,
         }
     }
 
@@ -264,6 +295,17 @@ impl<'c> Emitter<'c> {
                     self.guarded(inner, &checked.separated_after(separator, &empty), guard_len(&guard))?,
                 )
             }
+            // The option is all the group holds: what cannot start it is an error
+            // in front of it, not the end of the group.
+            Expr::Opt(inner) if !checked.nullable(inner) => {
+                let first = Guard::Set(checked.first(inner));
+                format!(
+                    "if !p.at_end() && !({0}) {{ p.error_until({1}); }} if {0} {{ {2} }}",
+                    self.cond(&first, 0),
+                    self.list(&checked.first(inner)),
+                    self.guarded(inner, &empty, 1)?,
+                )
+            }
             _ => self.required(node, &empty)?,
         })
     }
@@ -328,7 +370,18 @@ impl<'c> Emitter<'c> {
     fn repeat(&self, inner: &Node, after: &Set) -> Out {
         let checked = self.checked;
         let guard = self.entry(inner, &checked.repeat_after(inner, after));
-        Ok(format!("while {} {{ {} }}", self.cond(&guard, 0), self.guarded(inner, &checked.repeat_after(inner, after), guard_len(&guard))?))
+        let entered = self.cond(&guard, 0);
+        let item = self.guarded(inner, &checked.repeat_after(inner, after), guard_len(&guard))?;
+        if !after.is_empty() || !self.filling.contains(&std::ptr::from_ref(inner)) {
+            return Ok(format!("while {entered} {{ {item} }}"));
+        }
+        // The list is all the group holds: what is no item is an error up to the
+        // next one, not the end of the list. A trial stops here instead, as
+        // the caller of a predicate may go on with something else.
+        Ok(format!(
+            "loop {{ if {entered} {{ {item} }} else if p.at_end() || p.in_trial() {{ break; }} else {{ p.error_until({}); }} }}",
+            self.list(&checked.first(inner)),
+        ))
     }
 
     /// Parses `node`, which must be here; see the module comment for recovery.
@@ -664,6 +717,20 @@ mod tests {
         let out = emitted("top: pair*, pair: A B x, x: C,");
         assert!(out.contains("pub fn parse_pair(p: &mut rt::parser::Parser) { let marker = p.open(); p.bump();p.bump();if p.at(C) { parse_x(p); } else if p.at_end() || p.at(A) { p.missing(); } else { p.error_until(&[A]); } p.close(marker, PAIR); }"), "{out}");
         assert!(out.contains("if p.at(A) && p.nth(1) == B { parse_pair(p); }"), "{out}");
+    }
+
+    #[test]
+    fn a_repetition_that_fills_a_group_recovers_in_its_own_rule() {
+        // `( [body] )` and `( b* )` keep the same items behind a stray token.
+        let out = emitted("top: list*, list: \"(\" [body] \")\", body: B+,");
+        let recovering = "loop { if p.at(B) { p.bump(); } else if p.at_end() || p.in_trial() { break; } else { p.error_until(&[B]); } }";
+        assert!(out.contains(recovering), "{out}");
+        assert!(out.contains("if !p.at_end() && !(p.at(B)) { p.error_until(&[B]); } if p.at(B) { parse_body(p); }"), "{out}");
+        // The list is the tail of something else, or something may follow it.
+        for grammar in ["top: list*, list: \"(\" [body] \")\", body: A B+,", "top: list*, list: \"(\" body C \")\", body: B+,"] {
+            let ended = emitted(grammar);
+            assert!(ended.contains("while p.at(B) { p.bump(); }") && !ended.contains("in_trial"), "{ended}");
+        }
     }
 
     #[test]
