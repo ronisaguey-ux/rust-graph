@@ -50,6 +50,10 @@ pub(crate) mod nim_tokens;
 pub(crate) mod groovy_scan;
 #[path = "../crates/deep-grammars/src/batch_f/groovy_tokens.rs"]
 pub(crate) mod groovy_tokens;
+#[path = "../crates/deep-grammars/src/batch_f/dart_scan.rs"]
+pub(crate) mod dart_scan;
+#[path = "../crates/deep-grammars/src/batch_f/dart_tokens.rs"]
+pub(crate) mod dart_tokens;
 #[path = "../crates/deep-grammars/src/batch_d/lua_scan.rs"]
 pub(crate) mod lua_scan;
 #[path = "../crates/deep-grammars/src/batch_d/lua_tokens.rs"]
