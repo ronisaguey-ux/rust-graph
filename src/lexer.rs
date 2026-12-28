@@ -1360,7 +1360,7 @@ impl<'a> Lexer<'a> {
             parts
         };
         if self.lang.tag == "CS"
-            && close == b"\""
+            && quote == b'"'
             && matches!(self.src.get(self.pos..self.pos + 2), Some(b"u8" | b"U8"))
             && !self.src.get(self.pos + 2).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
         {
