@@ -388,3 +388,393 @@ impl Cutter<'_> {
                 if !goes_on && !self.value() {
                     let word = self.scan.word(self.at);
                     let end = (self.at..word).find(|at| self.scan.byte(*at) == b'=').unwrap_or(word);
+                    if end > self.at {
+                        self.push(Class::Name, end);
+                    }
+                    self.mode = Mode::After;
+                }
+            }
+            Mode::Member => self.in_class(),
+        }
+    }
+
+    fn newline(&mut self) {
+        let next = self.scan.next(self.at + 1);
+        let word = lower(&self.scan.src[next..self.scan.name(next)]);
+        let joined = match self.body() {
+            Body::Each | Body::For | Body::Values | Body::Mark => true,
+            Body::Switch => !self.fresh,
+            Body::Class => matches!(self.last, Class::Type | Class::Modifier),
+            Body::Items | Body::Table => false,
+        };
+        let joined = joined
+            || self.head.is_some()
+            || matches!(
+                self.last,
+                Class::Operator | Class::Prefix | Class::Assign | Class::Comma | Class::Pipe | Class::Chain | Class::Invoke | Class::Dot
+                    | Class::Close(Bracket::Mark)
+            )
+            || self.scan.byte(next) == b'|'
+            || self.scan.starts(next, b"&&")
+            || self.last == Class::Close(Bracket::Block) && matches!(&word[..], b"else" | b"elseif" | b"catch" | b"finally")
+            || self.looped && matches!(&word[..], b"while" | b"until");
+        if joined {
+            return self.gap(Class::Blank, self.at + 1);
+        }
+        self.push(Class::End, self.at + 1);
+        self.start();
+    }
+
+    /// The keyword at this place, and what stands after it.
+    fn keyword(&mut self) -> bool {
+        let end = self.scan.name(self.at);
+        let word = lower(&self.scan.src[self.at..end]);
+        if matches!(self.scan.byte(end), b'-' | b'.' | b'\\' | b'/' | b':' | b'=') {
+            return false;
+        }
+        let next = self.scan.next(end);
+        let follows = self.scan.byte(next);
+        let named = self.scan.name(self.scan.blank(end)) > self.scan.blank(end);
+        let (mode, head) = match &word[..] {
+            b"while" | b"until" if self.looped && follows == b'(' => (Mode::Argument, Some(Head::Until)),
+            b"if" | b"elseif" | b"while" if follows == b'(' => (Mode::Argument, Some(Head::Plain)),
+            b"for" if follows == b'(' => (Mode::Argument, Some(Head::For)),
+            b"foreach" if matches!(follows, b'(' | b'-') => (Mode::Argument, Some(Head::Each)),
+            b"switch" if matches!(follows, b'(' | b'-') => (Mode::Argument, Some(Head::Switch)),
+            b"param" if follows == b'(' => (Mode::Argument, Some(Head::Param)),
+            b"do" if follows == b'{' => (Mode::Argument, Some(Head::Do)),
+            b"else" | b"try" | b"finally" | b"begin" | b"process" | b"end" | b"clean" | b"dynamicparam" if follows == b'{' => {
+                (Mode::Argument, Some(Head::Plain))
+            }
+            b"catch" | b"trap" if matches!(follows, b'{' | b'[') => (Mode::Argument, Some(Head::Catch)),
+            b"data" if follows == b'{' || named && matches!(self.scan.byte(self.scan.next(self.scan.name(next))), b'{' | b'-') => {
+                (Mode::Argument, Some(Head::Plain))
+            }
+            b"function" | b"filter" | b"workflow" | b"configuration" if named => (Mode::Naming, Some(Head::Routine)),
+            b"class" | b"enum" if named => (Mode::Argument, Some(Head::Class)),
+            b"using" if named => (Mode::Argument, None),
+            b"return" | b"throw" | b"exit" => (Mode::Begin, None),
+            b"break" | b"continue" => (Mode::Argument, None),
+            _ => return false,
+        };
+        self.push(Class::Keyword, end);
+        (self.mode, self.head) = (mode, head);
+        true
+    }
+
+    /// The start of a statement or of a part of a pipeline.
+    fn begin(&mut self) {
+        let (byte, second) = (self.byte(0), self.byte(1));
+        let runs = byte == b'.' && (second.is_ascii_whitespace() || matches!(second, b'$' | b'(' | b'{') || self.scan.quote(self.at + 1).is_some());
+        if runs || byte == b'&' && second != b'&' {
+            self.push(Class::Invoke, self.at + 1);
+            self.mode = Mode::Argument;
+            return;
+        }
+        if byte == b':' && self.scan.name(self.at + 1) > self.at + 1 {
+            let end = self.scan.name(self.at + 1);
+            return self.push(Class::Label, end);
+        }
+        if self.mode == Mode::Begin && self.keyword() || self.value() || self.control() {
+            return;
+        }
+        let end = self.scan.word(self.at);
+        let sign = self.scan.blank(end);
+        if end > self.at && sign > end && self.scan.byte(sign) == b'=' && self.scan.byte(sign + 1) != b'=' {
+            self.push(Class::Name, end);
+            self.mode = Mode::After;
+        } else if end > self.at {
+            self.push(Class::Command, end);
+            self.mode = Mode::Argument;
+        }
+    }
+
+    /// A value has to stand here. A word is none, but it is read as one.
+    fn wanted(&mut self) {
+        if self.value() || self.control() {
+            return;
+        }
+        let (class, end) = match self.body() {
+            Body::Mark => (Class::Name, self.scan.type_name(self.at)),
+            _ => (Class::Word, self.scan.name(self.at)),
+        };
+        if end > self.at {
+            self.valued(class, end);
+        }
+    }
+
+    /// A value that is no word.
+    fn value(&mut self) -> bool {
+        let at = self.at;
+        let words = self.mode == Mode::Argument;
+        match (self.byte(0), self.byte(1)) {
+            (b'$', b'(') => self.open_value(Bracket::Code, 2, Body::Items),
+            (b'$', _) => match self.scan.variable(at) {
+                Some(end) => self.valued(Class::Variable, end),
+                None => return false,
+            },
+            (b'@', b'(') => self.open_value(Bracket::List, 2, Body::Items),
+            (b'@', b'{') => self.open_value(Bracket::Table, 2, Body::Table),
+            (b'@', _) => {
+                let end = self.scan.name(at + 1);
+                match self.scan.here(at) {
+                    Some(text) => self.text(text, Class::Quote),
+                    None if end > at + 1 => self.valued(Class::Splat, end),
+                    None => return false,
+                }
+            }
+            (b'(', _) => self.open_value(Bracket::Paren, 1, Body::Items),
+            (b'{', _) => self.open_value(Bracket::Block, 1, Body::Items),
+            (b'[', _) if !words => match self.scan.square(at) {
+                Square::Type(end) => self.valued(Class::Type, end),
+                Square::Mark(_) => self.open(Bracket::Mark, 1, Body::Mark, Next::Start),
+                Square::Other => return false,
+            },
+            _ if self.scan.quote(at).is_some() => match self.scan.string(at) {
+                Some(text) => self.text(text, Class::Quote),
+                None => {
+                    let line = self.scan.src[at..].iter().position(|byte| *byte == b'\n');
+                    self.valued(Class::Broken, line.map_or(self.scan.src.len(), |line| at + line));
+                }
+            },
+            _ => {
+                if let Some(end) = self.scan.number(at).filter(|end| !words || self.scan.word(at) == *end) {
+                    self.valued(Class::Number, end);
+                    return true;
+                }
+                return !words && self.prefix();
+            }
+        }
+        true
+    }
+
+    /// An operator before a value.
+    fn prefix(&mut self) -> bool {
+        let dash = self.scan.dash(self.at);
+        let name = self.scan.name(self.at + dash);
+        let length = match (self.byte(0), self.byte(1)) {
+            (b'+', b'+') | (b'-', b'-') => 2,
+            (b'+' | b'!' | b',', _) => 1,
+            _ if dash > 0 && is_prefix(&self.scan.src[self.at + dash..name]) => name - self.at,
+            _ if dash > 0 => dash,
+            _ => return false,
+        };
+        self.push(Class::Prefix, self.at + length);
+        self.mode = Mode::Value;
+        true
+    }
+
+    /// What ends a part of a pipeline: `|`, `&&`, `&`, `2>&1`.
+    fn control(&mut self) -> bool {
+        let (byte, second) = (self.byte(0), self.byte(1));
+        match (byte, second) {
+            (b'|', b'|') | (b'&', b'&') => {
+                self.push(Class::Chain, self.at + 2);
+                self.mode = Mode::Begin;
+            }
+            (b'|', _) => {
+                self.push(Class::Pipe, self.at + 1);
+                self.mode = Mode::Piped;
+            }
+            (b'&', _) => {
+                self.push(Class::End, self.at + 1);
+                self.start();
+            }
+            _ => {
+                let stream = usize::from(matches!(byte, b'1'..=b'6' | b'*'));
+                if self.byte(stream) != b'>' {
+                    return false;
+                }
+                let length = stream + 1 + usize::from(self.byte(stream + 1) == b'>');
+                if self.byte(length) == b'&' && matches!(self.byte(length + 1), b'1' | b'2') {
+                    let mode = self.mode;
+                    self.push(Class::Rejoin, self.at + length + 2);
+                    self.mode = mode;
+                } else {
+                    self.push(Class::Redirect, self.at + length);
+                    self.mode = Mode::Argument;
+                }
+            }
+        }
+        true
+    }
+
+    /// The `.` before the name of a member.
+    fn dot(&mut self) -> bool {
+        let length = match (self.byte(0), self.byte(1)) {
+            (b':', b':') | (b'?', b'.') => 2,
+            (b'.', _) => 1,
+            _ => return false,
+        };
+        let next = if self.mode == Mode::Argument { self.at + length } else { self.scan.next(self.at + length) };
+        let named = self.scan.name(next) > next || matches!(self.scan.byte(next), b'$' | b'(' | b'{') || self.scan.quote(next).is_some();
+        if named {
+            self.back = self.mode;
+            self.push(Class::Dot, self.at + length);
+            self.mode = Mode::Named;
+        }
+        named
+    }
+
+    /// The name after a `.`: `$a.b`, `$a.$b`, `$a.'b c'`, `$a.(b)`, `$a.{b}`.
+    fn named(&mut self) {
+        self.mode = self.back;
+        let name = self.scan.name(self.at);
+        if name > self.at {
+            self.push(Class::Name, name);
+        } else if !self.value() {
+            return;
+        }
+        self.member = !matches!(self.last, Class::Open(_));
+    }
+
+    /// What may follow a value. False if a value stands here instead, as after a
+    /// type: `[int] $a`.
+    fn after(&mut self) -> bool {
+        let typed = self.last == Class::Type;
+        let (byte, second) = (self.byte(0), self.byte(1));
+        let dash = self.scan.dash(self.at);
+        let (class, length) = match (byte, second) {
+            (b'.', b'.') => (Class::Operator, 2),
+            (b'?', b'?') if self.byte(2) == b'=' => (Class::Assign, 3),
+            (b'?', b'?') => (Class::Operator, 2),
+            (b'?', b'[') if self.touching => {
+                self.open(Bracket::Index, 2, Body::Values, Next::After);
+                return true;
+            }
+            (b'.', _) | (b':', b':') | (b'?', b'.') if self.touching && self.dot() => return true,
+            (b'?' | b':', _) => (Class::Operator, 1),
+            (b'=', _) => (Class::Assign, 1),
+            (b'+' | b'-' | b'*' | b'/' | b'%', b'=') => (Class::Assign, 2),
+            (b'+', b'+') | (b'-', b'-') if !typed => {
+                self.push(Class::Step, self.at + 2);
+                return true;
+            }
+            (b'*' | b'1'..=b'6', b'>') => return self.control(),
+            (b'*' | b'/' | b'%', _) => (Class::Operator, 1),
+            (b',', _) if matches!(self.body(), Body::Values | Body::Mark) => (Class::Separator, 1),
+            (b',', _) => (Class::Comma, 1),
+            (b'[', _) if !typed => {
+                self.open(Bracket::Index, 1, Body::Values, Next::After);
+                return true;
+            }
+            (b'(', _) if self.touching && self.is_called() => {
+                self.open(Bracket::Call, 1, Body::Values, Next::After);
+                return true;
+            }
+            (b'(', _) if self.last == Class::Name && self.body() == Body::Mark => {
+                self.open(Bracket::Call, 1, Body::Mark, Next::After);
+                return true;
+            }
+            (b'{', _) if self.touching && self.member => {
+                self.open(Bracket::Given, 1, Body::Items, Next::After);
+                return true;
+            }
+            (b'i' | b'I', b'n' | b'N') if self.body() == Body::Each && self.scan.name(self.at) == self.at + 2 => {
+                self.push(Class::Keyword, self.at + 2);
+                self.mode = Mode::Begin;
+                return true;
+            }
+            _ if dash > 0 => {
+                let name = self.scan.name(self.at + dash);
+                match is_operator(&self.scan.src[self.at + dash..name]) {
+                    true => (Class::Operator, name - self.at),
+                    false if typed => return false,
+                    false => (Class::Operator, dash),
+                }
+            }
+            (b'+', _) if !typed => (Class::Operator, 1),
+            _ => return self.control(),
+        };
+        self.push(class, self.at + length);
+        self.mode = match (class, self.body()) {
+            (Class::Assign, Body::Items | Body::For | Body::Table | Body::Class) => Mode::Begin,
+            _ => Mode::Value,
+        };
+        true
+    }
+
+    /// True when a `(` here holds the arguments of what stands before it.
+    fn is_called(&self) -> bool {
+        self.member || self.last == Class::Close(Bracket::Index)
+    }
+
+    /// True when what stands here is a part of the word before it.
+    fn is_glue(&self) -> bool {
+        self.touching
+            && self.mode == Mode::Argument
+            && match self.last {
+                Class::Parameter => self.scan.byte(self.at - 1) != b':',
+                Class::Command | Class::Word | Class::Piece | Class::Reference | Class::Variable | Class::Text | Class::Unquote | Class::UnquoteIn => true,
+                Class::Name => self.head.is_none(),
+                Class::Close(bracket) => matches!(bracket, Bracket::Splice | Bracket::Code | Bracket::Index | Bracket::Call),
+                _ => false,
+            }
+    }
+
+    /// True when a member of the value before it may stand here.
+    fn is_chain(&self) -> bool {
+        self.touching
+            && !self.glued
+            && match self.last {
+                Class::Variable | Class::Text | Class::Unquote => true,
+                Class::Name => self.head.is_none(),
+                Class::Close(bracket) => !matches!(bracket, Bracket::Splice | Bracket::Block | Bracket::Switch | Bracket::Params | Bracket::Each),
+                _ => false,
+            }
+    }
+
+    /// A word after a command or a keyword.
+    fn argument(&mut self) {
+        let (at, byte) = (self.at, self.byte(0));
+        if self.is_chain() {
+            let index = match (byte, self.byte(1)) {
+                (b'[', _) => 1,
+                (b'?', b'[') => 2,
+                _ => 0,
+            };
+            if index > 0 {
+                return self.open(Bracket::Index, index, Body::Values, Next::Argument);
+            }
+            if byte == b'(' && self.is_called() {
+                return self.open(Bracket::Call, 1, Body::Values, Next::Argument);
+            }
+            if self.dot() {
+                return;
+            }
+        }
+        if let Some(head) = self.head {
+            if self.headed(head) {
+                return;
+            }
+        }
+        if byte == b',' {
+            return self.push(Class::Comma, at + 1);
+        }
+        if byte == b'{' && self.body() == Body::Switch && self.head.is_none() && !self.fresh {
+            return self.open(Bracket::Block, 1, Body::Items, Next::Start);
+        }
+        if self.is_glue() {
+            return self.glue();
+        }
+        if self.control() || self.value() {
+            return;
+        }
+        let dash = self.scan.dash(at);
+        let letter = self.scan.byte(at + dash);
+        if dash > 0 && (letter.is_ascii_alphabetic() || matches!(letter, b'_' | b'?')) {
+            let mut end = at + dash;
+            while end < self.scan.src.len() && self.scan.word(end) > end && !matches!(self.scan.byte(end), b'.' | b'[' | b':') && self.scan.quote(end).is_none() {
+                end = self.scan.letter(end);
+            }
+            return self.push(Class::Parameter, end + usize::from(self.scan.byte(end) == b':'));
+        }
+        if self.scan.starts(at, b"--%") {
+            let line = self.scan.src[at..].iter().position(|byte| *byte == b'\n');
+            return self.push(Class::Word, line.map_or(self.scan.src.len(), |line| at + line));
+        }
+        let end = self.scan.word(at);
+        if end > at {
+            self.push(Class::Word, end);
+        }
+    }
