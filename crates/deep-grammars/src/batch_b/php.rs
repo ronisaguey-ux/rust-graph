@@ -298,325 +298,101 @@ rust_graph_deep::grammar! { PHP {
         | new_expression
         | parenthesized_expression
         | list,
-    isset_arguments: "(" (_expression % ",") ")",
-    empty_expression: "empty" empty_arguments,
-    empty_arguments: "(" _expression ")",
-    list_expression: "list" list_arguments,
-    list_arguments: "(" ([_expression] ("," [_expression])*) ")",
-
-    // ---- types ----
-
-    _type: ["?"] _type_atom ("|" _type_atom)*,
-    _type_atom: _type_name | parenthesized_type,
-    /// `(A&B)|C`: a DNF type.
-    parenthesized_type: "(" _type ")",
-    _type_name: [BACKSLASH] _type_word (BACKSLASH _word)*,
-    _type_word: IDENT | "array" | "self" | "parent" | "static" | "null" | "false" | "true",
-    _word: IDENT,
 } }
 
 thread_local! {
-    /// The marker of every heredoc the `HEREDOC` mode is inside, innermost last:
-    /// a heredoc opened inside an interpolated string restores the outer one.
-    static HEREDOC_MARKERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    /// One frame per open interpolation: the brackets opened inside it. The
-    /// frame is pushed when the lexer emits `INTERPOLATION_OPEN` and popped on
-    /// the `}` that matches it, so `"{$a["k"]}"` closes at the right brace.
-    static FIELDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-    /// What the simple form of an interpolation (`"$a->b"`, `"$a[0]"`) may
-    /// continue with, one frame per open string or heredoc. Without it the
-    /// `->b` and `[0]` would be text: they are code only right after `$a`.
-    static TAILS: RefCell<Vec<Tail>> = const { RefCell::new(Vec::new()) };
+    /// The tokens of the file being lexed, and how many have been handed out. A
+    /// file is lexed in one pass from its first byte, where it is cut anew.
+    static TOKENS: RefCell<(Vec<Token>, usize)> = const { RefCell::new((Vec::new(), 0)) };
 }
 
-/// How a string's text may continue after the token just emitted.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tail {
-    /// Ordinary text.
-    None,
-    /// Right after a `$name`: a `->` or a `[` continues the interpolation.
-    AfterVariable,
-    /// Right after that `->`: a member name follows.
-    AfterArrow,
-    /// Inside `$name[`: a key and then the `]`.
-    InIndex,
-}
-
-fn tail_push() {
-    TAILS.with(|tails| tails.borrow_mut().push(Tail::None));
-}
-
-fn tail_pop() {
-    TAILS.with(|tails| {
-        tails.borrow_mut().pop();
-    });
-}
-
-fn tail() -> Tail {
-    TAILS.with(|tails| tails.borrow().last().copied().unwrap_or(Tail::None))
-}
-
-fn set_tail(tail: Tail) {
-    TAILS.with(|tails| {
-        if let Some(frame) = tails.borrow_mut().last_mut() {
-            *frame = tail;
-        }
-    });
-}
-
-/// The HTML mode, mode 0: the file starts here. Bytes are `inline_html` up to
-/// the tag that opens code. Only `<?php` and `<?=` open it: short tags would
-/// turn `<?xml` in a template into a PHP run.
-pub fn lex_html(c: &mut Cursor) -> Kind {
-    if c.pos() == 0 && c.starts_with(b"\xef\xbb\xbf") {
-        c.bump_n(3);
-        return WHITESPACE;
-    }
-    if c.starts_with(b"<?php") {
-        c.bump_n(5);
-        return OPEN_TAG;
-    }
-    if c.starts_with(b"<?=") {
-        c.bump_n(3);
-        return ECHO_TAG;
-    }
-    let start = c.pos();
-    while !c.at_end() {
-        if c.peek() == b'<' && (c.starts_with(b"<?php") || c.starts_with(b"<?=")) {
-            break;
-        }
-        c.bump();
-    }
-    if c.pos() == start {
-        // A lone `<` that opens no tag: consume it so the step always advances.
-        c.bump();
-    }
-    INLINE_HTML
-}
-
-/// One token of PHP code: mode 0's other half, and the `PHP` mode itself.
 pub fn lex_php(c: &mut Cursor) -> Kind {
-    match c.peek() {
-        b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
-            c.eat_while(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c));
-            WHITESPACE
+    let token = TOKENS.with(|tokens| {
+        let (tokens, at) = &mut *tokens.borrow_mut();
+        if c.pos() == 0 {
+            (*tokens, *at) = (cut(c.source()), 0);
         }
-        b'<' if c.starts_with(b"<?php") => {
-            c.bump_n(5);
-            OPEN_TAG
-        }
-        b'<' if c.starts_with(b"<<<") => heredoc(c),
-        b'?' if c.peek_at(1) == b'>' => {
-            c.bump_n(2);
-            CLOSE_TAG
-        }
-        b'/' if c.peek_at(1) == b'/' => {
-            line_comment(c);
-            COMMENT
-        }
-        b'#' if c.peek_at(1) == b'[' => {
-            c.bump_n(2);
-            ATTRIBUTE_START
-        }
-        b'#' => {
-            line_comment(c);
-            COMMENT
-        }
-        b'/' if c.peek_at(1) == b'*' => {
-            block_comment(c);
-            COMMENT
-        }
-        b'\'' | b'`' => string(c),
-        b'"' => {
-            c.bump();
-            tail_push();
-            DQUOTE_START
-        }
-        b'$' if is_word_start(c.peek_at(1)) => {
-            c.bump();
-            c.eat_while(is_word_byte);
-            VARIABLE
-        }
-        // `$$name` is one variable-variable token.
-        b'$' if c.peek_at(1) == b'$' && is_word_start(c.peek_at(2)) => {
-            c.bump_n(2);
-            c.eat_while(is_word_byte);
-            VARIABLE
-        }
-        b'0'..=b'9' => number(c),
-        b'.' if c.peek_at(1).is_ascii_digit() => number(c),
-        byte if is_word_start(byte) => word(c),
-        _ => operator(c),
+        *at += 1;
+        tokens.get(*at - 1).copied()
+    });
+    let Some(Token { class, start, end }) = token else { return UNKNOWN };
+    let text = &c.source()[start..end];
+    c.bump_n(end - start);
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Comment => COMMENT,
+        Class::Tag => TAG,
+        Class::Markup => MARKUP,
+        Class::End => LINE_END,
+        Class::Variable => VARIABLE,
+        Class::Name => IDENT,
+        Class::Key => KEY,
+        Class::Constant => CONSTANT,
+        Class::Text => STRING,
+        Class::Broken => BAD_STRING,
+        Class::Quote => QUOTE_OPEN,
+        Class::Unquote => QUOTE_CLOSE,
+        Class::Piece => PIECE,
+        Class::Reference => REFERENCE,
+        Class::Keyword => keyword(text),
+        Class::Namespace => NAMESPACE,
+        Class::Import => IMPORT,
+        Class::Directive => DIRECTIVE,
+        Class::Modifier => MODIFIER,
+        Class::Label => LABEL,
+        Class::Type => TYPE,
+        Class::Declared => DECLARED,
+        Class::Routine => ROUTINE,
+        Class::Item => ITEM,
+        Class::Traits => TRAITS,
+        Class::Open(bracket) => pair(bracket).0,
+        Class::Close(bracket) => pair(bracket).1,
+        Class::Comma => COMMA,
+        Class::Colon => COLON,
+        Class::Choice => CHOICE,
+        Class::Otherwise => OTHERWISE,
+        Class::Arrow => ARROW,
+        Class::Assign => ASSIGN,
+        Class::Infix(level) => infix(level),
+        Class::Prefix => PREFIX,
+        Class::Postfix => POSTFIX,
+        Class::Dot => DOT,
+        Class::Other => UNKNOWN,
     }
 }
 
-/// The `DQUOTE` mode: the text of a double-quoted string, its closing quote, or
-/// a `{$`/`${` that opens an interpolation. A lone `$` and a `{` not followed
-/// by one are text, which is what PHP itself decided.
-pub fn lex_dquote(c: &mut Cursor) -> Kind {
-    if c.at_end() {
-        tail_pop();
-        return DQUOTE_BAD;
-    }
-    if let Some(kind) = tail_step(c) {
-        return kind;
-    }
-    match c.peek() {
-        b'"' => {
-            c.bump();
-            tail_pop();
-            return DQUOTE_END;
-        }
-        b'\\' => {
-            c.bump_n(2);
-            return DQUOTE_TEXT;
-        }
-        b'{' if c.peek_at(1) == b'$' => {
-            // `{$name}`: the `$` belongs to the variable, so only the brace is
-            // the field's opener and the code inside starts at the `$`.
-            c.bump();
-            open_field();
-            return INTERPOLATION_OPEN;
-        }
-        b'$' if c.peek_at(1) == b'{' => {
-            // `${name}`: the `$` is the interpolation's own.
-            c.bump_n(2);
-            open_field();
-            return INTERPOLATION_OPEN;
-        }
-        b'$' if is_word_start(c.peek_at(1)) => {
-            c.bump();
-            c.eat_while(is_word_byte);
-            set_tail(Tail::AfterVariable);
-            return VARIABLE;
-        }
-        _ => {}
-    }
-    set_tail(Tail::None);
-    // Text up to the next quote, escape or interpolation.
-    loop {
-        if c.at_end() {
-            return DQUOTE_TEXT;
-        }
-        match c.peek() {
-            b'"' => return DQUOTE_TEXT,
-            b'\\' => return DQUOTE_TEXT,
-            b'{' if c.peek_at(1) == b'$' => return DQUOTE_TEXT,
-            b'$' if c.peek_at(1) == b'{' || is_word_start(c.peek_at(1)) => return DQUOTE_TEXT,
-            _ => c.bump(),
-        }
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Group => (LPAREN, RPAREN),
+        Bracket::Call => (CALL_OPEN, CALL_CLOSE),
+        Bracket::List => (LBRACKET, RBRACKET),
+        Bracket::Index => (INDEX_OPEN, INDEX_CLOSE),
+        Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
+        Bracket::Head => (HEAD_OPEN, HEAD_CLOSE),
+        Bracket::Block => (LBRACE, RBRACE),
+        Bracket::Members => (MEMBERS_OPEN, MEMBERS_CLOSE),
+        Bracket::Arms => (ARMS_OPEN, ARMS_CLOSE),
+        Bracket::Hooks => (HOOKS_OPEN, HOOKS_CLOSE),
+        Bracket::Attribute => (ATTRIBUTE_OPEN, ATTRIBUTE_CLOSE),
+        Bracket::Code => (CODE_OPEN, CODE_CLOSE),
     }
 }
 
-/// The tokens that continue a simple interpolation: `->name`, and `[key]` with
-/// its one key token. Nothing else in a string's text is code.
-fn tail_step(c: &mut Cursor) -> Option<Kind> {
-    match tail() {
-        Tail::AfterVariable => {
-            if c.starts_with(b"->") {
-                c.bump_n(2);
-                set_tail(Tail::AfterArrow);
-                return Some(ARROW);
-            }
-            if c.peek() == b'[' {
-                c.bump();
-                set_tail(Tail::InIndex);
-                return Some(LBRACKET);
-            }
-            set_tail(Tail::None);
-        }
-        Tail::AfterArrow => {
-            if is_word_start(c.peek()) {
-                c.eat_while(is_word_byte);
-                set_tail(Tail::None);
-                return Some(IDENT);
-            }
-            set_tail(Tail::None);
-        }
-        Tail::InIndex => match c.peek() {
-            b']' => {
-                c.bump();
-                set_tail(Tail::None);
-                return Some(RBRACKET);
-            }
-            b'$' if is_word_start(c.peek_at(1)) => {
-                c.bump();
-                c.eat_while(is_word_byte);
-                return Some(VARIABLE);
-            }
-            b'0'..=b'9' => return Some(number(c)),
-            b'-' if c.peek_at(1).is_ascii_digit() => return Some(number(c)),
-            byte if is_word_start(byte) => {
-                c.eat_while(is_word_byte);
-                return Some(IDENT);
-            }
-            _ => set_tail(Tail::None),
-        },
-        Tail::None => {}
-    }
-    None
-}
-
-/// The `FIELD` mode: ordinary code, with one token that only exists inside an
-/// interpolation. At the field's own depth a `}` closes it; deeper, it is a
-/// block's or an array's brace and `lex_php` takes it.
-pub fn lex_field(c: &mut Cursor) -> Kind {
-    let Some(depth) = FIELDS.with(|fields| fields.borrow().last().copied()) else {
-        // No field is open and the frame disagrees with the mode stack: lexing
-        // code cannot lose a token, and the parser still gets a tree.
-        return lex_php(c);
-    };
-    if depth == 0 && c.peek() == b'}' {
-        c.bump();
-        close_field();
-        return INTERPOLATION_CLOSE;
-    }
-    let kind = lex_php(c);
-    match kind {
-        LPAREN | LBRACKET | LBRACE | ATTRIBUTE_START => with_field(|depth| *depth += 1),
-        RPAREN | RBRACKET | RBRACE => with_field(|depth| *depth = depth.saturating_sub(1)),
-        _ => {}
-    }
-    kind
-}
-
-/// The `HEREDOC` mode: the body of a heredoc up to its terminator line, one
-/// interpolation, or one `$name`.
-pub fn lex_heredoc(c: &mut Cursor) -> Kind {
-    let Some(marker) = HEREDOC_MARKERS.with(|markers| markers.borrow().last().cloned()) else {
-        return lex_php(c);
-    };
-    if c.at_end() {
-        HEREDOC_MARKERS.with(|markers| {
-            markers.borrow_mut().pop();
-        });
-        return HEREDOC_BAD;
-    }
-    if heredoc_terminator(c, &marker) {
-        c.bump_n(terminator_width(c, &marker));
-        HEREDOC_MARKERS.with(|markers| {
-            markers.borrow_mut().pop();
-        });
-        return HEREDOC_END;
-    }
-    match c.peek() {
-        b'{' if c.peek_at(1) == b'$' => {
-            // `{$name}`: the `$` belongs to the variable, so only the brace is
-            // the field's opener and the code inside starts at the `$`.
-            c.bump();
-            open_field();
-            return INTERPOLATION_OPEN;
-        }
-        b'$' if c.peek_at(1) == b'{' => {
-            // `${name}`: the `$` is the interpolation's own.
-            c.bump_n(2);
-            open_field();
-            return INTERPOLATION_OPEN;
-        }
-        b'$' if is_word_start(c.peek_at(1)) => {
-            c.bump();
-            c.eat_while(is_word_byte);
-            return VARIABLE;
+fn infix(level: Level) -> Kind {
+    match level {
+        Level::Late => LATE,
+        Level::Null => NULL,
+        Level::Either => EITHER,
+        Level::Both => BOTH,
+        Level::Or => OR,
+        Level::Xor => XOR,
+        Level::And => AND,
+        Level::Equal => EQUAL,
+        Level::Compare => COMPARE,
+        Level::Concat => CONCAT,
+        Level::Shift => SHIFT,
+        Level::Plus => PLUS,
+        Level::Times => TIMES,
         }
         _ => {}
     }
