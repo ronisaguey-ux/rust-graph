@@ -388,3 +388,265 @@ impl<'a> Reader<'a> {
         let name = self.bump();
         if is_name && self.opens(Bracket::Params) {
             let items = self.parameters();
+            let base = self.accept(Class::Colon).then(|| {
+                let word = self.bump();
+                (word, self.given(Bracket::Call))
+            });
+            let body = self.inside(Bracket::Block);
+            return Some(method(name, items, base, body, line, self.line));
+        }
+        let value = self.accept(Class::Assign).then(|| self.statement());
+        if is_name { value } else { Some(declared(of, name, value, line)) }
+    }
+
+    /// `a | b && c`, `a = b`
+    fn pipeline(&mut self) -> Expr {
+        let mut input = None;
+        let first = loop {
+            let part = match self.class() {
+                Some(Class::Command | Class::Invoke) => self.command(input.take()),
+                _ => piped(input.take(), self.expression()),
+            };
+            if !self.accept(Class::Pipe) {
+                break part;
+            }
+            input = Some(part);
+        };
+        match self.class() {
+            Some(Class::Chain) => {
+                self.bump();
+                chained(first, self.statement())
+            }
+            Some(Class::Assign) => {
+                let op = self.bump();
+                Expr::assign(op, first, self.statement())
+            }
+            _ => first,
+        }
+    }
+
+    fn command(&mut self, input: Option<Expr>) -> Expr {
+        let runs = (self.class() == Some(Class::Invoke)).then(|| self.bump()[0]);
+        let of = match runs {
+            Some(_) => self.argument(),
+            None => {
+                let (line, name) = (self.here(), self.bump());
+                self.glued(word(name, line))
+            }
+        };
+        let mut command = Command::new(runs, of);
+        loop {
+            match self.class() {
+                Some(Class::Parameter) => {
+                    let (line, name) = (self.here(), self.bump());
+                    command.option(name, line);
+                    if self.glues() {
+                        let value = self.glued(word(b"", line));
+                        command.value(value);
+                    }
+                }
+                Some(Class::Redirect) => {
+                    self.bump();
+                    let target = self.argument();
+                    command.aside(target);
+                }
+                Some(Class::Rejoin) => {
+                    self.bump();
+                }
+                _ if self.words() => {
+                    let value = self.argument();
+                    command.value(value);
+                }
+                _ => break,
+            }
+        }
+        command.finish(input, self.line)
+    }
+
+    /// True when a word may start with the next token.
+    fn words(&self) -> bool {
+        match self.class() {
+            Some(Class::Open(bracket)) => {
+                matches!(bracket, Bracket::Paren | Bracket::Code | Bracket::List | Bracket::Table | Bracket::Block)
+            }
+            Some(class) => matches!(
+                class,
+                Class::Word | Class::Name | Class::Variable | Class::Number | Class::Text | Class::Broken | Class::Splat | Class::Quote
+            ),
+            None => false,
+        }
+    }
+
+    /// `a, b`: what one parameter is given.
+    fn argument(&mut self) -> Expr {
+        let (line, mut items) = (self.here(), Vec::new());
+        loop {
+            if self.words() {
+                let mut fold = Fold::new(self.here());
+                let value = self.primary();
+                fold.value(value);
+                while self.step(&mut fold) {}
+                let value = fold.finish(self.line);
+                items.push(self.glued(value));
+            }
+            if !self.accept(Class::Comma) {
+                break;
+            }
+        }
+        grouped(items, line, self.line)
+    }
+
+    /// True when the next token is a part of the word before it.
+    fn glues(&self) -> bool {
+        matches!(self.class(), Some(Class::Piece | Class::Reference | Class::QuoteIn | Class::Open(Bracket::Splice)))
+    }
+
+    /// `first` and what touches it.
+    fn glued(&mut self, first: Expr) -> Expr {
+        if !self.glues() {
+            return first;
+        }
+        let mut mixed = Mixed::after(first);
+        self.mixed(&mut mixed);
+        mixed.finish(self.line)
+    }
+
+    /// The parts of a string or a word.
+    fn mixed(&mut self, mixed: &mut Mixed) {
+        while self.glues() {
+            let line = self.here();
+            match self.class() {
+                Some(Class::Piece) => mixed.piece(self.bump()),
+                Some(Class::Reference) => mixed.value(variable(self.bump(), line)),
+                Some(Class::QuoteIn) => mixed.value(self.string(Class::UnquoteIn)),
+                _ => mixed.value(self.group(Bracket::Splice)),
+            }
+        }
+    }
+
+    /// A string with code in it, from its opening quote on.
+    fn string(&mut self, close: Class) -> Expr {
+        let mut mixed = Mixed::new(self.here());
+        self.bump();
+        self.mixed(&mut mixed);
+        self.accept(close);
+        mixed.finish(self.line)
+    }
+
+    fn expression(&mut self) -> Expr {
+        let mut fold = Fold::new(self.here());
+        // Two values with nothing between them are two statements.
+        let mut held = false;
+        loop {
+            let line = self.here();
+            match self.class() {
+                Some(Class::Prefix) if !held => fold.prefix(self.bump()),
+                Some(Class::Type) if !held => fold.cast(self.bump(), line),
+                Some(Class::Operator | Class::Comma) => {
+                    self.bump();
+                    fold.next();
+                    held = false;
+                }
+                Some(Class::Step) => fold.step(self.bump(), line),
+                Some(Class::Redirect) => {
+                    self.bump();
+                    fold.next();
+                    let target = self.argument();
+                    fold.value(target);
+                }
+                Some(Class::Rejoin) => {
+                    self.bump();
+                }
+                _ if self.step(&mut fold) => {}
+                _ if self.words() && !held => {
+                    let value = self.primary();
+                    fold.value(value);
+                    held = true;
+                }
+                _ => break,
+            }
+        }
+        fold.finish(self.line)
+    }
+
+    /// A member, an index or the arguments after a value.
+    fn step(&mut self, fold: &mut Fold) -> bool {
+        match self.class() {
+            Some(Class::Dot) => {
+                self.bump();
+                let line = self.here();
+                if self.class() == Some(Class::Name) {
+                    fold.member(self.bump(), line);
+                } else if self.words() {
+                    let name = self.primary();
+                    fold.part(name);
+                }
+            }
+            Some(Class::Open(Bracket::Index)) => {
+                let items = self.given(Bracket::Index);
+                fold.index(items, self.line);
+            }
+            Some(Class::Open(Bracket::Call)) => {
+                let items = self.given(Bracket::Call);
+                fold.call(items, self.line);
+            }
+            Some(Class::Open(Bracket::Given)) => {
+                let line = self.here();
+                let items = self.inside(Bracket::Given);
+                fold.call(vec![routine(None, Vec::new(), items, line, self.line)], self.line);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn primary(&mut self) -> Expr {
+        let line = self.here();
+        if self.depth >= MAX_DEPTH {
+            self.bump();
+            return Expr::nothing(line, line);
+        }
+        self.depth += 1;
+        let found = match self.class() {
+            Some(Class::Variable | Class::Splat) => variable(self.bump(), line),
+            Some(Class::Word | Class::Name) => word(self.bump(), line),
+            Some(Class::Text) => {
+                let quoted = self.bump();
+                text(quoted, line, self.line)
+            }
+            Some(Class::Quote) => self.string(Class::Unquote),
+            Some(Class::Open(Bracket::Block)) => {
+                let items = self.inside(Bracket::Block);
+                routine(None, Vec::new(), items, line, self.line)
+            }
+            Some(Class::Open(Bracket::Table)) => self.table(),
+            Some(Class::Open(bracket)) => self.group(bracket),
+            _ => {
+                self.bump();
+                Expr::nothing(line, self.line)
+            }
+        };
+        self.depth -= 1;
+        found
+    }
+
+    /// `@{ a = b }`
+    fn table(&mut self) -> Expr {
+        let (line, mut entries) = (self.here(), Vec::new());
+        self.accept(Class::Open(Bracket::Table));
+        while !matches!(self.class(), None | Some(Class::Close(_))) {
+            let at = self.at;
+            if !self.accept(Class::End) {
+                let key = self.expression();
+                if self.accept(Class::Assign) {
+                    entries.push(Expr::pair(key, self.statement()));
+                }
+            }
+            if self.at == at {
+                self.bump();
+            }
+        }
+        self.accept(Class::Close(Bracket::Table));
+        Expr::new(Node::Merge(entries), line, self.line)
+    }
+}
