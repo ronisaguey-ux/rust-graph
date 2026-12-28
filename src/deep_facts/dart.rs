@@ -193,312 +193,116 @@ impl Walker<'_> {
             arms.push((None, self.dart_body(other, depth)));
         }
         Node::Branch(arms)
-
-        // A23: `external ` declarations
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_dart_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("external ") {
-                let ids = extract_dart_idents(tr);
-                if !ids.is_empty() {
-                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
-                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A24: `@pragma(` / `@Deprecated(`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let tr = raw_line.trim();
-            if tr.starts_with("@pragma(") || tr.starts_with("@Deprecated(") {
-                let ids = extract_dart_idents(tr);
-                if !ids.is_empty() {
-                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
-                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A25: `setState(`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_dart_comment(raw_line);
-            let tr = clean.trim();
-            if tr.starts_with("setState(") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let ids = extract_dart_idents(tr);
-                if !ids.is_empty() {
-                    let ps: Vec<String> = ids.iter().map(|i| format!("[\"n\",\"{i}\"]")).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-        // DART_R38_NEXT
     }
 
-    /// A named argument whose value is a boolean literal:
-    /// `matchTextDirection: true`. The one-pass lexer reads the literal as the
-    /// name `true`, while the CST's argument form wrote the constant 0
-    /// (icons.dart: every IconData constant). The raw event is rewritten, not
-    /// re-emitted: the argument's own targets and line stay as the CST wrote
-    /// them, only the value gains its name.
-    pub(crate) fn dart_bool_named_args(&mut self) {
-        let text = String::from_utf8_lossy(self.src);
-        let lines_v: Vec<&str> = text.lines().collect();
-        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
-        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
-            syms.iter()
-                .enumerate()
-                .skip(1)
-                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
-                .max_by_key(|(_, s)| s.line)
-                .map(|(i, _)| i)
-                .unwrap_or(0)
+    /// What a function does: a block, or the value after `=>`.
+    fn dart_code(&self, parts: &[u32], block: &str, depth: u32) -> Option<Code> {
+        let Some(arrow) = parts.iter().position(|part| self.kind(*part) == "=>") else {
+            return self.dart_inside(parts, block, depth).map(Code::Block);
         };
-        let mut per_sym: std::collections::HashMap<usize, Vec<(String, &'static str)>> =
-            std::collections::HashMap::new();
-        let mut seen: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            if raw_line.trim_start().starts_with("//") { continue; }
-            let mut keys: Vec<(String, &'static str)> = Vec::new();
-            for word in ["true", "false"] {
-                let mut rest = *raw_line;
-                while let Some(p) = rest.find(&format!(": {word}")) {
-                    let head = &rest[..p];
-                    let key_rev: String = head.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                    let key: String = key_rev.chars().rev().collect();
-                    if !key.is_empty() && !key.as_bytes()[0].is_ascii_digit() {
-                        keys.push((key, word));
-                    }
-                    rest = &rest[p + 2 + word.len()..];
-                }
-            }
-            if keys.is_empty() { continue; }
-            let owner = find_owner(&self.facts.symbols, lno);
-            // The statement's event can sit on the enclosing symbol or on the
-            // file's own, and which one is not the point: the argument is the
-            // same fact either way.
-            let mut at = vec![top_si, owner];
-            at.dedup();
-            for si in at {
-                let list = per_sym.entry(si).or_default();
-                for (key, word) in &keys {
-                    if seen.insert((si, key.clone())) {
-                        list.push((key.clone(), *word));
-                    }
-                }
-            }
-        }
-        for (si, keys) in per_sym {
-            let mut events = std::mem::take(&mut self.facts.symbols[si].events);
-            for (key, word) in keys {
-                // The raw payload spells a named argument as
-                // `["k","name",value]`; the shaped form is built later. Every
-                // event on the line carries the argument (the call and the
-                // merge around it), so replace them all - patching only the
-                // first left the call the guard pairs with still at 0.
-                let pat = format!(r#"["k","{key}",0]"#);
-                if events.contains(&pat) {
-                    let rep = format!(r#"["k","{key}",["n","{word}"]]"#);
-                    events = events.replace(&pat, &rep);
-                }
-            }
-            self.facts.symbols[si].events = events;
-        }
+        let other = self.text(parts[arrow]) == b"=";
+        self.dart_last(&parts[arrow + 1..], depth).map(|value| if other { Code::Other(value) } else { Code::Value(value) })
     }
-}
 
-/// The raw argument list of one Dart call, from the source text between its
-/// parentheses.
-///
-/// The event payload is written in the record's own form: a name is
-/// ["n","name"], a merge ["m",[...]], a named argument ["k","name",value] and a
-/// constant 0. The one-pass lexer writes every argument as the merge of what it
-/// read ('int start' merges 'int' and 'start', 'null' is its name) and keeps a
-/// named argument's key as a k element. The CST walk knows the call but not its
-/// arguments, so it wrote the placeholder [0]; the comparison scopes a lexer
-/// call to the calls of a CST merge, and a call with no names in it loses every
-/// name its arguments carried.
-fn dart_argument_list(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut items: Vec<String> = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0i32;
-    let mut quote: u8 = 0;
-    let mut at = 0usize;
-    while at < bytes.len() {
-        let b = bytes[at];
-        if quote != 0 {
-            if b == b'\\' { at += 2; continue; }
-            if b == quote { quote = 0; }
-            at += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = b,
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b',' if depth == 0 => {
-                let item = text[start..at].trim();
-                if !item.is_empty() { items.push(dart_argument_shape(item)); }
-                start = at + 1;
+    fn dart_operand(&self, id: u32, depth: u32) -> Expr {
+        let (line, end) = (self.line(id), self.end_line(id));
+        let parts = self.children(id);
+        let items = || self.dart_items(&parts, depth);
+        let inside = |kind: &str| self.dart_inside(&parts, kind, depth);
+        let word = |kind: &str| self.dart_find(&parts, kind).map(|word| self.text(word));
+        let first = parts.first().map_or(&b""[..], |first| self.text(*first));
+        let node = match self.kind(id) {
+            "identifier" => name(self.text(id)),
+            "key" | "declared_name" => return declared(self.text(id), line),
+            "unary" => return items().pop().map_or_else(|| Expr::nothing(line, end), |inner| inner.marked(first, line, end)),
+            "declaration" => {
+                let name = parts.last().map_or(id, |name| *name);
+                return typed(first, self.text(name), line, self.line(name));
             }
-            _ => {}
-        }
-        at += 1;
-    }
-    let tail = text[start..].trim();
-    if !tail.is_empty() { items.push(dart_argument_shape(tail)); }
-    items.join(",")
-}
-
-/// One argument: a named argument keeps its key (a k element),
-/// everything else is the merge of the atoms it writes.
-fn dart_argument_shape(item: &str) -> String {
-    let bytes = item.as_bytes();
-    let mut at = 0usize;
-    while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'$')) { at += 1; }
-    if at > 0 && at < bytes.len() && bytes[at] == b':' && (at + 1 >= bytes.len() || bytes[at + 1] != b':') {
-        let mut out = r#"["m",[["k","#.to_string();
-        push_string(&mut out, &item[..at]);
-        out.push(',');
-        out.push_str(&dart_value_shape(&item[at + 1..]));
-        out.push_str(r#"],["n","#);
-        push_string(&mut out, &item[..at]);
-        out.push_str("]]]");
-        return out;
-    }
-    dart_value_shape(item)
-}
-
-/// Extract `$ident` and `${expr}` interpolations from a non-raw Dart string body.
-fn dart_extract_string_interps(body: &str, out: &mut Vec<String>) {
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' { i += 2; continue; }
-        if bytes[i] == b'$' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'{' {
-                let st = i + 2;
-                let mut depth = 1i32;
-                let mut q: u8 = 0;
-                let mut j = st;
-                while j < bytes.len() && depth > 0 {
-                    let b = bytes[j];
-                    if q != 0 {
-                        if b == b'\\' { j += 2; continue; }
-                        if b == q { q = 0; }
-                    } else {
-                        match b {
-                            b'\'' | b'"' => q = b,
-                            b'{' => depth += 1,
-                            b'}' => depth -= 1,
-                            _ => {}
-                        }
-                    }
-                    j += 1;
-                }
-                let en = if depth == 0 { j - 1 } else { j };
-                if st < en {
-                    let shaped = dart_value_shape(&body[st..en]);
-                    if shaped != "0" { out.push(shaped); }
-                }
-                i = j;
-                continue;
+            "function_declaration" => {
+                let (of, name) = (word("type").unwrap_or_default(), word("function_name").unwrap_or_default());
+                let params = inside("parameters").unwrap_or_default();
+                return routine(of, name, params, inside("initializers").unwrap_or_default(), self.dart_code(&parts, "block", depth), line, end);
             }
-            if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
-                let st = i + 1;
-                let mut j = st + 1;
-                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') { j += 1; }
-                let mut n = r#"["n","#.to_string();
-                push_string(&mut n, &body[st..j]);
-                n.push(']');
-                out.push(n);
-                i = j;
-                continue;
+            "enum_constant" => return item(first, word("identifier"), inside("call_arguments"), line, end),
+            "function_expression" => {
+                let params = inside("parameters").unwrap_or_default();
+                return closure(params, self.dart_code(&parts, "closure", depth), line, end);
             }
-        }
-        i += 1;
+            "strings" => Node::Merge(self.dart_pieces(&parts, depth)),
+            "switch_statement" => return switched(self.dart_test(&parts, depth), inside("block").unwrap_or_default(), line, end),
+            "switch_expression" => {
+                let cases = self.dart_find(&parts, "cases").map_or_else(Vec::new, |cases| self.children(cases));
+                return switched(self.dart_test(&parts, depth), self.dart_cases(&cases, depth), line, end);
+            }
+            "throw_expression" => return thrown(self.dart_last(&parts, depth), line, end),
+            "parenthesized_expression" => return Expr::list(items(), false, line, end),
+            "expression_statement" | "variable_declaration" => return Expr::list(items(), true, line, end),
+            "list" | "table" | "yield_statement" => Node::Merge(items()),
+            "collection_if" => self.dart_chosen(&parts, depth),
+            "collection_for" => {
+                let (walks, head) = self.dart_head(&parts, depth);
+                collected(walks, head, self.dart_body(&parts, depth), line)
+            }
+            "annotation" => return annotation(first, inside("given_arguments"), line, end),
+            "import_directive" | "part_directive" | "library_directive" => directive(self.text(id)),
+            "class_declaration" | "mixin_declaration" | "enum_declaration" | "extension_declaration" => {
+                let bases = parts.iter().filter(|part| self.kind(**part) == "bases").flat_map(|bases| self.children(*bases));
+                let bases = bases.filter(|base| self.kind(*base) == "type").map(|base| kind(self.text(base), self.line(base)));
+                header(word("declared_name"), inside("parameters"), bases.collect(), inside("class_body").unwrap_or_default(), line)
+            }
+            "block" => Node::Body(items()),
+            "if_statement" => self.dart_branches(id, depth),
+            "while_statement" => Node::While(Box::new(self.dart_test(&parts, depth)), Box::new(self.dart_body(&parts, depth))),
+            "do_statement" => {
+                let test = self.dart_find(&parts, "head").map(|_| self.dart_test(&parts, depth));
+                Expr::repeated(self.dart_body(&parts, depth), test, line)
+            }
+            "for_statement" => {
+                let (walks, head) = self.dart_head(&parts, depth);
+                looped(walks, head, self.dart_body(&parts, depth), line)
+            }
+            "case_label" | "default_label" => return label(self.dart_last(&parts, depth), line, end),
+            "try_statement" => self.dart_attempt(&parts, depth),
+            "return_statement" => Node::Return(self.dart_last(&parts, depth).map(Box::new)),
+            _ => Node::Constant,
+        };
+        Expr::new(node, line, end)
     }
-}
 
-/// Whether `code` contains a top-level `return` keyword outside strings (including
-/// inline `if (cond) return val;`).
-fn dart_line_has_return(code: &str) -> bool {
-    let b = code.as_bytes();
-    let mut q: u8 = 0;
-    let mut i = 0usize;
-    while i < b.len() {
-        if q != 0 {
-            if b[i] == b'\\' { i += 2; continue; }
-            if b[i] == q { q = 0; }
-            i += 1;
-            continue;
+    /// `{ a => b, c when d => e }`, as the labels and the statements of a
+    /// `switch`.
+    fn dart_cases(&self, cases: &[u32], depth: u32) -> Vec<Expr> {
+        let mut items = Vec::new();
+        for case in cases.iter().copied().filter(|case| self.kind(*case) == "switch_case") {
+            let parts = self.children(case);
+            let Some(test) = parts.first().copied() else { continue };
+            items.push(label(Some(self.dart_nested(test, depth)), self.line(test), self.end_line(test)));
+            items.extend(self.dart_last(&parts[1..], depth));
         }
-        if b[i] == b'\'' || b[i] == b'"' { q = b[i]; i += 1; continue; }
-        if b[i..].starts_with(b"return") {
-            let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'$' | b'.'));
-            let next_ok = i + 6 == b.len() || !(b[i + 6].is_ascii_alphanumeric() || matches!(b[i + 6], b'_' | b'$'));
-            if prev_ok && next_ok { return true; }
-        }
-        i += 1;
+        items
     }
-    false
-}
 
-/// Resolve the receiver for a member call preceded by `.` or `?.`:
-/// handles `obj[idx].m()`, `(expr).m()`, and multi-line `obj\n .m()`.
-fn dart_inline_receiver(prefix: &str) -> Option<String> {
-    let trimmed = prefix.trim_end();
-    let before_dot = trimmed.strip_suffix("?.").or_else(|| trimmed.strip_suffix('.'))?.trim_end();
-    let is_id = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
-    let tail_ident = |s: &str| -> Option<String> {
-        let base = dart_assignment_base(s.trim_end().trim_end_matches('!'));
-        let b = base.as_bytes();
-        let mut i = b.len();
-        while i > 0 && is_id(b[i - 1]) { i -= 1; }
-        let nm = base[i..].trim_matches('.');
-        if !nm.is_empty() && (nm.as_bytes()[0].is_ascii_alphabetic() || matches!(nm.as_bytes()[0], b'_' | b'$')) {
-            let norm = nm.replace("this.", "self.");
-            Some(if norm == "this" { "self".to_string() } else { norm })
-        } else {
-            None
-        }
-    };
-    if before_dot.ends_with(']') {
-        return tail_ident(before_dot);
-    }
-    if before_dot.ends_with(')') {
-        let bb = before_dot.as_bytes();
-        let mut d = 0i32;
-        let mut open = None;
-        for k in (0..bb.len()).rev() {
-            match bb[k] {
-                b')' => d += 1,
-                b'(' => { d -= 1; if d == 0 { open = Some(k); break; } }
+    /// The code in strings that stand side by side.
+    fn dart_pieces(&self, strings: &[u32], depth: u32) -> Vec<Expr> {
+        let mut found = Vec::new();
+        for part in strings.iter().flat_map(|string| self.children(*string)) {
+            let (line, end) = (self.line(part), self.end_line(part));
+            match self.kind(part) {
+                "reference" => found.push(reference(self.text(part), line)),
+                "interpolation" => found.push(interpolated(self.dart_items(&self.children(part), depth), line, end)),
                 _ => {}
             }
         }
-        if let Some(op) = open {
-            if let Some(nm) = tail_ident(&before_dot[..op]) {
-                return Some(nm);
-            }
-            let inner = before_dot[op + 1..before_dot.len() - 1].trim();
-            let ib = inner.as_bytes();
-            let mut k = 0usize;
-            while k < ib.len() && is_id(ib[k]) { k += 1; }
-            let nm = inner[..k].trim_matches('.');
-            if !nm.is_empty() && (nm.as_bytes()[0].is_ascii_alphabetic() || matches!(nm.as_bytes()[0], b'_' | b'$')) {
-                return Some(nm.replace("this.", "self."));
-            }
-        }
+        found
     }
-    None
-}
 
+    fn dart_attempt(&self, parts: &[u32], depth: u32) -> Node {
+        let mut found = Try { body: self.dart_block(parts, depth), handlers: Vec::new(), last: None };
+        for part in parts.iter().copied() {
+            let inner = self.children(part);
+            match self.kind(part) {
+                "catch_clause" => {
 fn dart_chain_receiver(per_line_code: &[String], ln: usize, st: usize) -> Option<String> {
     let code = per_line_code.get(ln)?.as_str();
     let prefix = code[..st].trim_end();
