@@ -635,3 +635,10 @@ fn a_commented_source_is_ignored() {
     assert!(!json.contains("\"target\":\"env.sh\""), "a commented source created an import");
     assert!(!json.contains("\"callee\":\"env.sh:KEY\""), "a commented source resolved a variable");
 }
+
+#[test]
+fn a_redirect_in_backticks_hides_no_later_command() {
+    let body = "first() { a=\"`run 2>/dev/null`\"; }\nb=`run | sed 's/x(y)//'`\nfirst\n";
+    let json = Tree::new("backtick", &[("main.sh", body)]).json();
+    assert!(edge(&json, "main.sh:<module>", "main.sh:first", 3), "the call of line 3 is lost:\n{json}");
+}

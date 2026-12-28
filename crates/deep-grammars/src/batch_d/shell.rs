@@ -221,8 +221,8 @@ rust_graph_deep::grammar! { SHELL {
     /// `case WORD in PAT) ... ;; esac`. The `)` after a pattern closes nothing:
     /// it is an ordinary terminal, which is what a close token may be outside a
     /// group rule. A leading `(` is allowed (`case $x in (a|b) ...`), and the
-    /// final clause may omit its `;;`.
-    case_clause: "case" _word "in" _terminator* case_item* "esac",
+    /// final clause may omit its `;;`. The word may be pieces: `case :"$x" in`.
+    case_clause: "case" _word+ "in" _terminator* case_item* "esac",
     case_item: plain_case_item | parenthesized_case_item,
     plain_case_item: _case_pattern ")" case_tail [DBL_SEMI] _terminator*,
     parenthesized_case_item: parenthesized_pattern case_tail [DBL_SEMI] _terminator*,
@@ -793,8 +793,10 @@ fn redirect_target(c: &mut Cursor) {
         c.eat_while(|byte| byte.is_ascii_digit() || byte == b'-');
         return;
     }
+    // In `` `run 2>/dev/null` `` the backtick closes the command.
+    let within = top_kind() == Some(FrameKind::Backtick);
     c.eat_while(|byte| {
-        !matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>')
+        !matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>') && !(within && byte == b'`')
     });
 }
 
@@ -1564,6 +1566,24 @@ mod tests {
     /// Arithmetic was not a word piece there, so the `((` opened an arithmetic
     /// command and the pattern's own `)` closed the wrong thing; the whole case
     /// clause became an error. Inside a pattern `$(( ))` is just a word.
+    #[test]
+    fn a_backtick_ends_the_target_of_a_redirect_in_its_command() {
+        let src: &[u8] = b"k () { a=\"`run 2>/dev/null`\"; }\nb=`run | sed 's/a(b)//'`\nstop\n";
+        let workspace = parse(src);
+        assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
+        assert_eq!(top(&workspace), vec!["paren_function", "simple_command", "simple_command"]);
+        assert_eq!(find(&workspace, "backtick_substitution").len(), 2);
+    }
+
+    #[test]
+    fn the_word_of_a_case_may_be_pieces() {
+        for src in ["case :\"${1:?}\" in\n:start) run a ;;\n*) exit 1 ;;\nesac\n", "case \"$a\"-$b in x-y) run ;; esac\n", "case in in in) run ;; esac\n"] {
+            let workspace = parse(src.as_bytes());
+            assert_eq!(top(&workspace), vec!["case_clause"], "{}", workspace.tree.sexp(&SHELL, true));
+            assert_eq!(errors(&workspace), 0, "{}", workspace.tree.sexp(&SHELL, true));
+        }
+    }
+
     #[test]
     fn an_arithmetic_expansion_is_a_case_pattern() {
         let src: &[u8] = b"case \"$cword\" in\n$((__git_cmd_idx+1))) echo one ;;\n*) echo two ;;\nesac\n";
