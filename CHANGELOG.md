@@ -20,6 +20,16 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **Awk is read as a language.** Both readers cut a file into the same tokens and
+  build one tree, so the passes that wrote the names of a line again are gone. 13 of
+  the 748 Awk files of the corpus fell back with those passes, and 150 without them;
+  9 do now, and gawk rejects each of the 9. Either reader finds 922 functions and
+  2,782 edges, where the line reader found 620 and 2,548, and `--deep` wrote 8,348
+  edges. `@include`, `@load` and `@namespace` are followed, and a call of `split` or
+  `gsub` no longer leads to a function of that name in some other file. See
+  `docs/awk-remaining-classes.md`.
+- **C and shell:** `enum { A, B } e = A;` keeps its value, `'\'` closes in a shell
+  script, and a heredoc may stand before the `|` that goes on behind it.
 - **PowerShell is read as a language.** Both readers cut a file into the same tokens
   and build one tree, so a pass that wrote every name of a line, and calls that the
   source does not hold, is gone. No PowerShell file of the corpus fell back with
