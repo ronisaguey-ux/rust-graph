@@ -388,3 +388,273 @@ impl<'a> Reader<'a> {
                 Node::Branch(arms)
             }
             b"while" => {
+                let test = self.test();
+                Node::While(Box::new(test), Box::new(self.body()))
+            }
+            b"do" => {
+                let body = self.body();
+                let test = self.accept_word(b"while").then(|| self.test());
+                Expr::repeated(body, test, line)
+            }
+            b"switch" => {
+                let of = self.test();
+                let items = self.block(Bracket::Block).unwrap_or_default();
+                return switched(of, items, line, self.line);
+            }
+            b"try" => {
+                let mut found = Try { body: self.braced(), handlers: Vec::new(), last: None };
+                loop {
+                    let of = (self.class() == Some(Class::Keyword) && self.catches()).then(|| self.bump());
+                    let catches = self.accept_word(b"catch");
+                    if of.is_none() && !catches {
+                        break;
+                    }
+                    let names = if catches { self.items(Bracket::Head) } else { Vec::new() };
+                    found.handlers.push(handler(of, names, self.braced()));
+                }
+                found.last = self.accept_word(b"finally").then(|| self.braced());
+                Node::Try(Box::new(found))
+            }
+            b"return" => Node::Return(self.starts().then(|| Box::new(self.expression(ANY)))),
+            b"class" | b"mixin" | b"enum" => self.header(line),
+            _ if word.starts_with(b"extension") => self.header(line),
+            _ if word.starts_with(b"yield") => Node::Merge(if self.starts() { vec![self.expression(ANY)] } else { Vec::new() }),
+            _ => {
+                let (walks, head) = self.parts(Bracket::Head);
+                looped(walks, head, self.body(), line)
+            }
+        };
+        self.expr(node, line)
+    }
+
+    /// `Name<T> extends Base { ... }`
+    fn header(&mut self, line: u32) -> Node {
+        let name = (self.class() == Some(Class::Declared)).then(|| self.bump());
+        let (mut params, mut bases) = (None, Vec::new());
+        loop {
+            match self.class() {
+                Some(Class::Open(Bracket::Params)) => params = Some(self.items(Bracket::Params)),
+                Some(Class::Type) => {
+                    let at = self.here();
+                    bases.push(kind(self.bump(), at));
+                }
+                Some(Class::Modifier | Class::Comma) => {
+                    self.bump();
+                }
+                Some(Class::Keyword) if matches!(self.text(), b"extends" | b"implements" | b"with" | b"on" | b"=") => {
+                    self.bump();
+                }
+                _ => break,
+            }
+        }
+        let body = self.block(Bracket::Members).unwrap_or_default();
+        header(name, params, bases, body, line)
+    }
+
+    fn expression(&mut self, least: u8) -> Expr {
+        let line = self.here();
+        if self.depth >= MAX_DEPTH {
+            self.bump();
+            return Expr::nothing(line, line);
+        }
+        self.depth += 1;
+        let mut left = self.operand();
+        while let Some(class) = self.class() {
+            left = match class {
+                Class::Infix(Level::Match) if least == ANY => {
+                    let op = self.bump();
+                    let right = self.expression(ANY + 1);
+                    matched(op, left, right)
+                }
+                Class::Pair if PAIR >= least => {
+                    self.bump();
+                    let right = self.expression(PAIR + 1);
+                    Expr::pair(left, right)
+                }
+                Class::Assign if VALUE >= least => {
+                    let op = self.bump();
+                    let right = self.expression(VALUE);
+                    assign(op, left, right)
+                }
+                Class::Implied | Class::Cascade if CASCADE >= least => self.section(left),
+                Class::Choice if CHOICE >= least => {
+                    self.bump();
+                    let chosen = self.expression(ANY);
+                    self.accept(Class::Otherwise);
+                    let other = self.expression(CHOICE);
+                    Expr::choice(left, chosen, other)
+                }
+                Class::Infix(level) if level != Level::Match && power(level) >= least => {
+                    self.bump();
+                    let right = self.expression(power(level) + u8::from(level != Level::Null));
+                    Expr::infix(left, right)
+                }
+                Class::Postfix => {
+                    let op = self.bump();
+                    left.marked(op, line, self.line)
+                }
+                Class::Dot => {
+                    self.bump();
+                    let at = self.here();
+                    if self.class() == Some(Class::Name) { member(left, self.bump(), at) } else { left }
+                }
+                Class::Open(Bracket::Call) => {
+                    let args = self.items(Bracket::Call);
+                    call(left, args, self.line)
+                }
+                Class::Open(Bracket::Index) => {
+                    let inner = self.items(Bracket::Index);
+                    self.expr(Node::Index(Box::new(left), inner), line)
+                }
+                // `A(b: var c)` in a pattern
+                Class::Open(Bracket::Fields) => {
+                    let items = self.items(Bracket::Fields);
+                    self.expr(Node::Merge(items), line)
+                }
+                _ => break,
+            };
+        }
+        self.depth -= 1;
+        left
+    }
+
+    /// `..a.b(c)[d] = e`
+    fn section(&mut self, base: Expr) -> Expr {
+        let mut steps = Vec::new();
+        let at = self.here();
+        if let Some(word) = self.bump().rsplit(|byte| *byte == b'.').next().filter(|word| !word.is_empty()) {
+            steps.push(Step::Member(word.trim_ascii().to_vec(), at));
+        }
+        loop {
+            match self.class() {
+                Some(Class::Dot) => {
+                    self.bump();
+                    let at = self.here();
+                    if self.class() == Some(Class::Name) {
+                        steps.push(Step::Member(self.bump().to_vec(), at));
+                    }
+                }
+                Some(Class::Open(Bracket::Call)) => {
+                    let args = self.items(Bracket::Call);
+                    steps.push(Step::Call(args, self.line));
+                }
+                Some(Class::Open(Bracket::Index)) => {
+                    let inner = self.items(Bracket::Index);
+                    steps.push(Step::Index(inner, self.line));
+                }
+                Some(Class::Postfix) => {
+                    self.bump();
+                }
+                _ => break,
+            }
+        }
+        let value = (self.class() == Some(Class::Assign)).then(|| {
+            let op = self.bump();
+            (op, self.expression(CHOICE))
+        });
+        cascade(base, steps, value, self.line)
+    }
+
+    /// The strings that stand side by side.
+    fn strings(&mut self) -> Node {
+        let mut parts = Vec::new();
+        loop {
+            match self.class() {
+                Some(Class::Text) => {
+                    self.bump();
+                }
+                Some(Class::Quote) => {
+                    self.bump();
+                    while !self.accept(Class::Unquote) && self.class().is_some() {
+                        let line = self.here();
+                        match self.class() {
+                            Some(Class::Reference) => parts.push(reference(self.bump(), line)),
+                            Some(Class::Open(Bracket::Code)) => {
+                                let items = self.block(Bracket::Code).unwrap_or_default();
+                                parts.push(interpolated(items, line, self.line));
+                            }
+                            _ => {
+                                self.bump();
+                            }
+                        }
+                    }
+                }
+                _ => return Node::Merge(parts),
+            }
+        }
+    }
+
+    fn operand(&mut self) -> Expr {
+        let line = self.here();
+        if !self.starts() {
+            return Expr::nothing(line, line);
+        }
+        let node = match self.class() {
+            Some(Class::Name) => name(self.bump()),
+            Some(Class::Key | Class::Declared) => return declared(self.bump(), line),
+            Some(Class::Text | Class::Quote) => self.strings(),
+            Some(Class::Prefix) => {
+                let op = self.bump();
+                return self.expression(PREFIX).marked(op, line, self.line);
+            }
+            Some(Class::Type) => {
+                let of = self.bump();
+                if self.class() == Some(Class::Declared) {
+                    let at = self.here();
+                    return typed(of, self.bump(), line, at);
+                }
+                Node::Constant
+            }
+            Some(Class::Open(Bracket::Params)) => {
+                let params = self.items(Bracket::Params);
+                while self.accept(Class::Modifier) {}
+                let code = self.code(Bracket::Closure, VALUE);
+                return closure(params, code, line, self.line);
+            }
+            Some(Class::Open(Bracket::Group)) => {
+                let items = self.items(Bracket::Group);
+                return Expr::list(items, false, line, self.line);
+            }
+            Some(Class::Open(bracket)) => Node::Merge(self.items(bracket)),
+            Some(Class::Select) => {
+                self.bump();
+                let of = self.test();
+                let items = self.cases();
+                return switched(of, items, line, self.line);
+            }
+            Some(Class::Keyword) => {
+                self.bump();
+                let value = self.starts().then(|| self.expression(VALUE));
+                return thrown(value, line, self.line);
+            }
+            _ => {
+                self.bump();
+                Node::Constant
+            }
+        };
+        self.expr(node, line)
+    }
+
+    /// `{ a => b, c when d => e }`, as the labels and the statements of a
+    /// `switch`.
+    fn cases(&mut self) -> Vec<Expr> {
+        let mut items = Vec::new();
+        if !self.accept(Class::Open(Bracket::Cases)) {
+            return items;
+        }
+        while !matches!(self.class(), None | Some(Class::Close(_))) {
+            if !self.starts() {
+                self.at += 1;
+                continue;
+            }
+            let line = self.here();
+            let test = self.expression(ANY);
+            items.push(label(Some(test), line, self.line));
+            if self.accept(Class::Arrow) && self.starts() {
+                items.push(self.expression(ANY));
+            }
+        }
+        self.accept(Class::Close(Bracket::Cases));
+        items
+    }
+}
