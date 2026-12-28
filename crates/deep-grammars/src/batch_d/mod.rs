@@ -14,6 +14,8 @@ pub mod solidity_tokens;
 pub mod sql;
 pub mod tcl;
 pub mod awk;
+pub mod awk_scan;
+pub mod awk_tokens;
 pub mod clojure;
 pub mod css;
 pub mod elixir;

@@ -1,83 +1,77 @@
-//! AWK: rules (`pattern { action }`), `BEGIN`/`END`/`BEGINFILE`/`ENDFILE`,
-//! functions, gawk directives/namespaces/indirect calls/switch, and full
-//! expression grammar including string concatenation by juxtaposition.
+//! Awk: rules, functions, statements, expressions, and what gawk adds:
+//! directives, qualified names, calls through a name, `switch`, `|&`.
 //!
-//! Statements end at a newline or `;` outside `(` and `[`, except after tokens
-//! that continue an expression or header (`,` `{` `?` `:` `&&` `||` operators
-//! `do` `else` `::` `@` or `\` line continuation). Inside `(` and `[`, a
-//! newline is whitespace.
+//! `awk_tokens` decides what each token is where it stands: whether a line end
+//! closes a statement, a `(` calls the name before it, a `>` compares or names
+//! a file, a `/` divides or begins a pattern. The lexer-side reader cuts with
+//! the same file, and the grammar is left with no choice that takes more than
+//! one token.
+//!
+//! Shapes worth knowing:
+//!
+//! - **A directive is one token** with its text: `@include "a"`.
+//! - **Values that stand side by side** are a `concatenation`.
+//! - **What stands left of an assignment is only the last operand**: `a && b = c`
+//!   assigns to `b`, as it does in Awk.
+//! - **The labels of a `switch`** are among its statements.
+//! - **The items of a bracket are flat**: elements and separators are siblings.
 
-use super::lex;
+use std::cell::RefCell;
+
+use super::awk_scan::Level;
+use super::awk_tokens::{cut, Bracket, Class, Token};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
 rust_graph_deep::grammar! { AWK {
     name = "awk";
-    lex = lex_statements;
-
-    modes {
-        BLOCK = lex_statements,
-        GROUP = lex_group,
-    }
-    switch LPAREN => push GROUP;
-    switch LBRACKET => push GROUP;
-    switch LBRACE => push BLOCK;
-    switch RPAREN => pop;
-    switch RBRACKET => pop;
-    switch RBRACE => pop;
+    lex = lex_awk;
 
     tokens {
-        NEWLINE = "newline",
-        LPAREN = "(" open parens,
-        RPAREN = ")" close parens,
-        LBRACE = "{" open braces,
-        RBRACE = "}" close braces,
-        LBRACKET = "[" open brackets,
-        RBRACKET = "]" close brackets,
+        LPAREN = "(" open groups,
+        RPAREN = ")" close groups,
+        CALL_OPEN = "call_open" open calls,
+        CALL_CLOSE = "call_close" close calls,
+        PARAMS_OPEN = "params_open" open params,
+        PARAMS_CLOSE = "params_close" close params,
+        HEAD_OPEN = "head_open" open heads,
+        HEAD_CLOSE = "head_close" close heads,
+        EACH_OPEN = "each_open" open eachs,
+        EACH_CLOSE = "each_close" close eachs,
+        LBRACKET = "[" open indexes,
+        RBRACKET = "]" close indexes,
+        LBRACE = "{" open blocks,
+        RBRACE = "}" close blocks,
+
         COMMA = ",",
-        SEMI = ";",
-        ASSIGN = "=",
-        EQ = "==",
-        NE = "!=",
-        LE = "<=",
-        GE = ">=",
-        LT = "<",
-        GT = ">",
-        PLUS = "+",
-        MINUS = "-",
-        STAR = "*",
-        POW = "**",
-        SLASH = "/",
-        PERCENT = "%",
-        CARET = "^",
-        BANG = "!",
-        AND = "&&",
-        OR = "||",
-        MATCH = "~",
-        NOT_MATCH = "!~",
-        INCR = "++",
-        DECR = "--",
-        PLUS_ASSIGN = "+=",
-        MINUS_ASSIGN = "-=",
-        STAR_ASSIGN = "*=",
-        POW_ASSIGN = "**=",
-        SLASH_ASSIGN = "/=",
-        PERCENT_ASSIGN = "%=",
-        CARET_ASSIGN = "^=",
-        PIPE = "|",
-        PIPE_AMP = "|&",
-        QUESTION = "?",
+        END = "statement_end",
+        WITHIN = "in",
         COLON = ":",
-        DOUBLE_COLON = "::",
-        DOLLAR = "$",
-        AT = "@",
-        APPEND = ">>",
-        NAME = "identifier",
-        NUMBER = "number",
-        STRING = "string",
-        REGEX = "regex",
-        TYPED_REGEX = "typed_regex",
+        CHOICE = "?",
+        OTHERWISE = "otherwise_colon",
+        ASSIGN = "assignment_operator",
+        EITHER = "||",
+        BOTH = "&&",
+        IN = "membership_operator",
+        MATCH = "~",
+        COMPARE = "comparison_operator",
+        PIPE = "|",
+        INPUT = "<",
+        REDIRECT = "redirection_operator",
+        PLUS = "additive_operator",
+        TIMES = "multiplicative_operator",
+        POWER = "^",
+        PREFIX = "prefix_operator",
+        FIELD = "$",
+        POSTFIX = "postfix_operator",
+
+        IDENT = "identifier",
+        BARE = "bare_call",
+        DECLARED = "declared_name",
+        ROUTINE = "routine_name",
+        CONSTANT = "constant",
         BAD_STRING = "bad_string" bad,
+        DIRECTIVE = "directive",
 
         KW_BEGIN = "BEGIN",
         KW_END = "END",
@@ -87,191 +81,153 @@ rust_graph_deep::grammar! { AWK {
         KW_IF = "if",
         KW_ELSE = "else",
         KW_WHILE = "while",
-        KW_FOR = "for",
         KW_DO = "do",
+        KW_FOR = "for",
         KW_SWITCH = "switch",
         KW_CASE = "case",
         KW_DEFAULT = "default",
-        KW_BREAK = "break",
-        KW_CONTINUE = "continue",
-        KW_NEXT = "next",
-        KW_NEXTFILE = "nextfile",
+        KW_PRINT = "print",
+        KW_GETLINE = "getline",
+        KW_DELETE = "delete",
         KW_EXIT = "exit",
         KW_RETURN = "return",
-        KW_DELETE = "delete",
-        KW_IN = "in",
-        KW_PRINT = "print",
-        KW_PRINTF = "printf",
-        KW_GETLINE = "getline",
-        KW_AT_INCLUDE = "@include",
-        KW_AT_LOAD = "@load",
-        KW_AT_NAMESPACE = "@namespace",
     }
 
-    program: (_stmt_end | _item)*,
-    _stmt_end: NEWLINE | ";",
-    _nl: NEWLINE*,
+    source_file: (_item | END)*,
+    _item: DIRECTIVE | function_definition | begin_block | end_block | beginfile_block | endfile_block | _clause | pattern_rule,
 
-    _item:
-        directive
-        | function_definition
-        | begin_block
-        | end_block
-        | beginfile_block
-        | endfile_block
-        | bare_block
-        | pattern_rule,
+    function_definition: "function" [ROUTINE] [parameters] [block],
+    parameters: PARAMS_OPEN (DECLARED | ",")* PARAMS_CLOSE,
+    begin_block: "BEGIN" [block],
+    end_block: "END" [block],
+    beginfile_block: "BEGINFILE" [block],
+    endfile_block: "ENDFILE" [block],
+    /// `a, b { ... }`: from where `a` holds to where `b` does.
+    pattern_rule: _list [block],
 
-    directive: ("@include" | "@load" | "@namespace") STRING,
-    function_definition: "function" _qualified_name parameters _nl block,
-    _qualified_name: NAME ("::" NAME)*,
-    parameters: "(" [parameter ("," parameter)*] ")",
-    parameter: NAME,
-    begin_block: "BEGIN" _nl block,
-    end_block: "END" _nl block,
-    beginfile_block: "BEGINFILE" _nl block,
-    endfile_block: "ENDFILE" _nl block,
+    block: LBRACE (_statement | END)* RBRACE,
+    /// What a clause holds: `if (a) b;`, `else { ... }`.
+    _body: _statement [END] | END,
 
-    pattern_rule: _expression ["," _expression] [block],
-    bare_block: block,
-    block: "{" (_stmt_end | _statement_kind)* "}",
-
-    _statement: _statement_kind [";"] | ";",
-    _statement_kind:
+    _statement: _clause | expression_statement,
+    _clause:
         block
         | if_statement
         | while_statement
         | do_statement
         | for_statement
         | switch_statement
+        | case_label
         | print_statement
-        | return_statement
-        | next_statement
-        | exit_statement
-        | break_statement
-        | continue_statement
         | delete_statement
-        | expression_statement,
+        | exit_statement
+        | return_statement,
 
-    if_statement: "if" paren_expression _nl _statement [else_clause],
-    else_clause: "else" _nl _statement,
-    while_statement: "while" paren_expression _nl _statement,
-    do_statement: "do" _nl _statement _stmt_end* "while" paren_expression,
-    for_statement: "for" for_header _nl _statement,
-    for_header: "(" _for_body ")",
-    _for_body: [_simple_statement] [";" [_expression] ";" [_simple_statement]],
-    _simple_statement: print_statement | delete_statement | expression_statement,
-
-    switch_statement: "switch" paren_expression _nl switch_body,
-    switch_body: "{" (_stmt_end | switch_case | switch_default)* "}",
-    switch_case: "case" _expression ":" (_stmt_end | _statement_kind)*,
-    switch_default: "default" ":" (_stmt_end | _statement_kind)*,
-
-    print_statement: ("print" | "printf") [_print_arguments] [redirection],
-    _print_arguments: _expression ("," _expression)*,
-    redirection: (">" | ">>" | "|" | "|&") _expression,
-
-    return_statement: "return" [_expression],
-    next_statement: "next" | "nextfile",
+    if_statement: "if" [head] [_body] [else_clause],
+    else_clause: "else" [_body],
+    while_statement: "while" [head] [_body],
+    do_statement: "do" [_body] ["while" [head]],
+    for_statement: "for" [head | each_head] [_body],
+    switch_statement: "switch" [head] [block],
+    case_label: _case [COLON],
+    _case: "case" [_expression] | "default",
+    print_statement: "print" [_given] redirection*,
+    _given: call_arguments | _list,
+    redirection: REDIRECT [_expression],
+    delete_statement: "delete" [_list],
     exit_statement: "exit" [_expression],
-    break_statement: "break",
-    continue_statement: "continue",
-    delete_statement: "delete" _expression,
+    return_statement: "return" [_expression],
+    expression_statement: _list [block],
+    _list: _expression ("," [_expression])*,
 
-    expression_statement: _expression,
-    paren_expression: "(" [_expression ("," _expression)*] ")",
+    head: HEAD_OPEN (_statement | END)* HEAD_CLOSE,
+    each_head: EACH_OPEN (_expression | "," | WITHIN)* EACH_CLOSE,
 
     _expression: precedence _primary {
-        assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "**=" => assignment,
-        cond: postfix "?" _expression ":" _expression@assign => ternary,
-        left "||" => logical_expression,
-        left "&&" => logical_expression,
-        left "in" => membership,
-        left "~" | "!~" => match_expression,
-        left "==" | "!=" | "<" | ">" | "<=" | ">=" => comparison,
-        pipe_in: postfix &(("|" | "|&") "getline") ("|" | "|&") getline_expression => pipe_getline,
-        concat: postfix &(_concat_start) _expression@add => concatenation,
-        add: left "+" | "-" => arithmetic,
-        mul: left "*" | "/" | "%" => arithmetic,
-        unary: prefix "!" | "-" | "+" => unary,
-        pow: right "^" | "**" => arithmetic,
-        pre_inc: prefix "++" | "--" => increment,
-        post_inc: postfix "++" | "--" => increment,
-        field: prefix "$" => field,
-        index: postfix array_reference => index,
+        choice: postfix CHOICE _expression OTHERWISE _expression@choice => conditional,
+        left EITHER => binary,
+        left BOTH => binary,
+        left IN => binary,
+        left MATCH => binary,
+        left COMPARE => binary,
+        postfix PIPE getline_expression => pipe_getline,
+        concat: postfix &(_begins) _expression@add => concatenation,
+        add: left PLUS => binary,
+        left TIMES => binary,
+        right POWER => binary,
+        prefix PREFIX => unary,
+        postfix POSTFIX => update,
+        postfix ASSIGN _expression@choice => assignment,
+        field: prefix FIELD => field_expression,
+        postfix call_arguments => call,
+        postfix index_arguments => index,
     },
 
-    _concat_start:
-        NAME | NUMBER | STRING | REGEX | TYPED_REGEX | paren_expression | DOLLAR | BANG | AT | KW_GETLINE,
+    _begins: IDENT | BARE | CONSTANT | BAD_STRING | parenthesized_expression | PREFIX | FIELD | KW_GETLINE,
 
-    getline_expression: "getline" [_getline_target] ["<" _expression@concat],
-    _getline_target:
-        _qualified_name array_reference*
-        | "$" _field_operand,
-    _field_operand:
-        _qualified_name array_reference*
-        | NUMBER
-        | paren_expression
-        | "$" _field_operand,
+    getline_expression: "getline" [_target] [INPUT _expression@add],
+    _target: &(IDENT) _expression@field | &(FIELD) _expression@field,
 
-    indirect_call: "@" _indirect_callee call_arguments,
-    _indirect_callee: _qualified_name array_reference* | paren_expression,
-
-    call: _qualified_name call_arguments,
-    call_arguments: "(" [(_expression %? ",")] ")",
-    array_reference: "[" [_expression ("," _expression)*] "]",
+    call_arguments: CALL_OPEN _items CALL_CLOSE,
+    index_arguments: "[" _items "]",
+    parenthesized_expression: "(" _items ")",
+    _items: (_expression | ",")*,
 
     _primary:
-        &(_qualified_name call_arguments) call
-        | indirect_call
+        IDENT
+        | BARE
+        | CONSTANT
         | getline_expression
-        | _qualified_name
-        | NUMBER
-        | STRING
-        | REGEX
-        | TYPED_REGEX
-        | paren_expression,
+        | parenthesized_expression,
 } }
 
-/// Outside `(` and `[`, where a newline may end a statement.
-pub fn lex_statements(c: &mut Cursor) -> Kind {
-    let kind = lex_token(c);
-    if kind == NEWLINE && (continues_after(c.previous()) || else_follows(c.source(), c.pos())) {
-        return WHITESPACE;
-    }
-    kind
+thread_local! {
+    /// The tokens of the file being lexed, and how many have been handed out. A
+    /// file is lexed in one pass from its first byte, where it is cut anew.
+    static TOKENS: RefCell<(Vec<Token>, usize)> = const { RefCell::new((Vec::new(), 0)) };
 }
 
-/// True when the next significant token after whitespace/comments/newlines is `else`.
-fn else_follows(src: &[u8], mut at: usize) -> bool {
-    loop {
-        while at < src.len() && matches!(src[at], b' ' | b'\t' | b'\r' | b'\n' | b'\x0c') {
-            at += 1;
+pub fn lex_awk(c: &mut Cursor) -> Kind {
+    let token = TOKENS.with(|tokens| {
+        let (tokens, at) = &mut *tokens.borrow_mut();
+        if c.pos() == 0 {
+            (*tokens, *at) = (cut(c.source()), 0);
         }
-        if at < src.len() && src[at] == b'#' {
-            while at < src.len() && src[at] != b'\n' {
-                at += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    if !src[at..].starts_with(b"else") {
-        return false;
-    }
-    let next = src.get(at + 4).copied().unwrap_or(0);
-    !lex::is_word_byte(next)
-}
-
-/// Inside `(` and `[`, where newlines never terminate a statement.
-pub fn lex_group(c: &mut Cursor) -> Kind {
-    let kind = lex_token(c);
-    if kind == NEWLINE { WHITESPACE } else { kind }
-}
-
-/// True when a newline after `previous` does not end a statement.
-fn continues_after(previous: Kind) -> bool {
-    matches!(
+        *at += 1;
+        tokens.get(*at - 1).copied()
+    });
+    let Some(Token { class, start, end }) = token else { return UNKNOWN };
+    let text = &c.source()[start..end];
+    c.bump_n(end - start);
+    match class {
+        Class::Blank => WHITESPACE,
+        Class::Comment => COMMENT,
+        Class::Directive => DIRECTIVE,
+        Class::Name => IDENT,
+        Class::Bare => BARE,
+        Class::Constant => CONSTANT,
+        Class::Broken => BAD_STRING,
+        Class::Keyword => keyword(text),
+        Class::Getline => KW_GETLINE,
+        Class::Declared => DECLARED,
+        Class::Routine => ROUTINE,
+        Class::Open(bracket) => pair(bracket).0,
+        Class::Close(bracket) => pair(bracket).1,
+        Class::Comma => COMMA,
+        Class::End => END,
+        Class::Within => WITHIN,
+        Class::Colon => COLON,
+        Class::Choice => CHOICE,
+        Class::Otherwise => OTHERWISE,
+        Class::Assign => ASSIGN,
+        Class::Infix(level) => infix(level),
+        Class::Pipe => PIPE,
+        Class::Input => INPUT,
+        Class::Redirect => REDIRECT,
+        Class::Prefix => PREFIX,
+        Class::Field => FIELD,
+        Class::Postfix => POSTFIX,
+        Class::Other => UNKNOWN,
         previous,
         UNKNOWN | NEWLINE | SEMI | COMMA | LBRACE | LPAREN | LBRACKET | QUESTION | COLON | DOUBLE_COLON
             | AND | OR | ASSIGN | PLUS_ASSIGN | MINUS_ASSIGN | STAR_ASSIGN | POW_ASSIGN | SLASH_ASSIGN
