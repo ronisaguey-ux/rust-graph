@@ -420,20 +420,6 @@ const RS_SOFT: &[&str] = &["union", "default", "raw", "auto", "safe", "macro_rul
 
 // -- Wave 1 language tables (Haskell, Ruby, PHP, Crystal, F#, Tcl, R, PowerShell) --
 
-const PHP_DEFS: &[Def] = &[
-    Def { kind: "class_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "interface_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "trait_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "enum_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "method_declaration", name: &["name"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-    Def { kind: "function_declaration", name: &["name"], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-    // A closure body is its own symbol to the one-pass lexer: named after the
-    // variable it is assigned to, anonymous where it is an argument.
-    Def { kind: "anonymous_function", name: &[], params: Some("formal_parameters"), params_nth: 0, name_last: false, receiver: false, container: false },
-];
-const PHP_CALLS: &[&str] = &["function_call_expression", "new_expression"];
-const PHP_IMPORTS: &[&str] = &["use_declaration", "trait_use_declaration", "include_expression"];
-
 const FS_DEFS: &[Def] = &[
     Def { kind: "module_declaration", name: &["qualified_name", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "namespace_declaration", name: &["qualified_name", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -512,7 +498,7 @@ fn kinds(lang: Lang) -> Kinds {
             Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Php => {
-            Kinds { definitions: PHP_DEFS, calls: PHP_CALLS, imports: PHP_IMPORTS, soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Lua => {
             Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
@@ -852,6 +838,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_cobol();
     } else if lang == Lang::Solidity {
         walker.run_solidity();
+    } else if lang == Lang::Php {
+        walker.run_php();
     } else if lang == Lang::Awk {
         walker.run_awk();
     } else if lang == Lang::Zig {
@@ -882,20 +870,11 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.augment_go_r37();
         if lang == Lang::Go { walker.augment_go_r46(); }
     }
-    if lang == Lang::Php {
-        walker.augment_php_r38();
-    }
     if lang == Lang::Shell {
         walker.augment_bash_r39();
     }
     if lang == Lang::Clojure {
         walker.augment_clojure_r40();
-    }
-    if lang == Lang::Php {
-        walker.augment_php_host();
-        walker.augment_php_r44();
-        walker.augment_php_r51();
-        walker.augment_php_r2();
     }
     if lang == Lang::C {
         walker.augment_c();
@@ -1259,9 +1238,6 @@ impl<'a> Walker<'a> {
     pub(crate) fn is_layout(&self, id: u32) -> bool {
         let node = self.node(id);
         if node.first_child != NONE {
-            return false;
-        }
-        if self.facts.tag == "PHP" && self.kind(id) == "variable_name" {
             return false;
         }
         if self.language.name == "objc"
@@ -1658,7 +1634,7 @@ impl<'a> Walker<'a> {
             }
             "navigation_expression" | "scoped_identifier" | "scoped_type_identifier"
             | "qualified_identifier" | "path" | "member_expression" | "field_expression"
-            | "field_access" | "member_access" | "member_access_expression" | "attribute" => {
+            | "field_access" | "member_access" | "attribute" => {
                 // A scoped path (U::N) is read from its text: path_of names only
                 // the leaf, which loses the owner the resolver needs.
                 let path = if matches!(self.kind(id), "scoped_identifier" | "scoped_type_identifier" | "qualified_identifier") {
@@ -2869,136 +2845,6 @@ impl<'a> Walker<'a> {
             // Objective-C declare this way on nearly every line, so nothing
             // read the node and every such call was lost.
             "declaration_statement" => self.decl_statement(id),
-            "class_member" if self.facts.tag == "PHP" => {
-                let ch = self.children(id);
-                if let Some(md) = ch.iter().copied().find(|&c| self.kind(c) == "member_declaration") {
-                    if let Some(pd) = self.child_of_kind(md, "property_declaration") {
-                        let pchildren = self.children(pd);
-                        let has_eq = pchildren.iter().any(|&c| self.kind(c) == "=");
-                        let has_q = pchildren.iter().any(|&c| self.kind(c) == "?");
-                        if !has_eq || has_q {
-                            let line = self.line(id);
-                            let mut parts = Vec::new();
-                            for &c in &ch {
-                                if self.kind(c) == "modifiers" {
-                                    parts.extend(self.php_modifier_values(c));
-                                }
-                            }
-                            for &c in &pchildren {
-                                let ck = self.kind(c);
-                                if matches!(ck, ";" | "," | "=" | "?" | "|") {
-                                    continue;
-                                }
-                                if matches!(ck, "variable" | "variable_name") {
-                                    let nm = self.text_string(c).trim_start_matches('$').to_string();
-                                    if !nm.is_empty() {
-                                        let mut n = String::from("[\"n\",");
-                                        push_string(&mut n, &nm);
-                                        n.push(']');
-                                        parts.push(n);
-                                    }
-                                } else if matches!(ck, "true" | "false" | "null") {
-                                    parts.push(format!("[\"n\",\"{ck}\"]"));
-                                } else if !self.is_layout(c) {
-                                    let f = self.form(c);
-                                    if !f.is_empty() && f != "0" {
-                                        parts.push(f);
-                                    } else {
-                                        let t = self.text_string(c);
-                                        if !t.is_empty() && t.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
-                                            let mut n = String::from("[\"n\",");
-                                            push_string(&mut n, &t);
-                                            n.push(']');
-                                            parts.push(n);
-                                        }
-                                    }
-                                } else {
-                                    let t = self.text_string(c);
-                                    if matches!(t.as_str(), "int" | "string" | "bool" | "float" | "array" | "object" | "mixed" | "callable" | "iterable" | "self" | "parent" | "static" | "void" | "never" | "null" | "true" | "false") {
-                                        let mut n = String::from("[\"n\",");
-                                        push_string(&mut n, &t);
-                                        n.push(']');
-                                        parts.push(n);
-                                    }
-                                }
-                            }
-                            if !parts.is_empty() {
-                                let val = if parts.len() == 1 {
-                                    parts.remove(0)
-                                } else {
-                                    format!("[\"m\",[{}]]", parts.join(","))
-                                };
-                                self.lexer_event(b'x', line, &[], &val, false);
-                                self.consumed.push(pd);
-                            }
-                        }
-                    }
-                }
-            }
-            "property_declaration" | "const_declaration" if self.facts.tag == "PHP" => {
-                if self.consumed.contains(&id) {
-                    return;
-                }
-                let children = self.children(id);
-                let line = self.line(id);
-                if let Some(eq) = children.iter().position(|&c| self.kind(c) == "=") {
-                    let target = children[..eq]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|&c| matches!(self.kind(c), "variable" | "variable_name" | "name" | "identifier"))
-                        .map(|c| self.text_string(c).trim_start_matches('$').to_string())
-                        .filter(|s| !s.is_empty());
-                    if let Some(name) = target {
-                        let rhs = children[eq + 1..].iter().copied().find(|&c| !self.is_layout(c));
-                        let val = rhs
-                            .map(|c| {
-                                let k = self.kind(c);
-                                if matches!(k, "true" | "false" | "null") {
-                                    format!("[\"n\",\"{k}\"]")
-                                } else {
-                                    let f = self.form(c);
-                                    if f.is_empty() { "0".to_string() } else { f }
-                                }
-                            })
-                            .unwrap_or_else(|| "0".to_string());
-                        self.lexer_event(b'a', line, &[name], &val, false);
-                    } else {
-                        self.decl_statement(id);
-                    }
-                } else {
-                    self.decl_statement(id);
-                }
-            }
-            "echo_statement" if self.facts.tag == "PHP" => {
-                let line = self.line(id);
-                let mut parts = vec!["[\"n\",\"echo\"]".to_string()];
-                for c in self.children(id) {
-                    let ck = self.kind(c);
-                    if matches!(ck, "echo" | ";" | "," | "?>" | "<?=" ) {
-                        continue;
-                    }
-                    if self.is_layout(c) && !matches!(ck, "string" | "encapsed_string" | "integer" | "float") {
-                        continue;
-                    }
-                    // `echo $a = f(), "x"`: an assignment in echo's arguments is
-                    // still a binding, and the shared reader never reached it.
-                    if matches!(ck, "assignment" | "assignment_expression") {
-                        self.assignment(c, false);
-                    }
-                    let f = self.form(c);
-                    parts.push(if f.is_empty() { "0".to_string() } else { f });
-                }
-                let val = if parts.len() == 1 {
-                    parts.remove(0)
-                } else {
-                    format!("[\"m\",[{}]]", parts.join(","))
-                };
-                self.lexer_event(b'x', line, &[], &val, false);
-            }
-            "trait_adaptation" if self.facts.tag == "PHP" => {
-                self.decl_statement(id);
-            }
             "property_declaration" => {
                 self.kt_property(id);
             }
@@ -4718,33 +4564,10 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            // `unset($a['k']);` is a statement the lexer reads as the call
-            // `unset`, so it is the line's event; `form` records the call.
-            "unset_statement" if self.facts.tag == "PHP" => {
-                let value = self.form(id);
-                let line = self.line(id);
-                self.lexer_event(b'x', line, &[], &value, false);
-            }
-            "closure_use" | "isset_expression" | "empty_expression" | "array_expression" if self.facts.tag == "PHP" => {
-                let cname = match kind {
-                    "closure_use" => "use",
-                    "isset_expression" => "isset",
-                    "empty_expression" => "empty",
-                    "array_expression" => "array",
-                    _ => "",
-                };
-                if !cname.is_empty() {
-                    let line = self.line(id);
-                    self.push_call(cname.to_string(), line);
-                }
-            }
-            "namespace_declaration" if self.facts.tag == "PHP" => {
-                self.decl_statement(id);
-            }
             "call_command" if self.facts.tag == "TCL" => {
                 self.tcl_call_command(id);
             }
-            _ if matches!(self.facts.tag.as_str(), "R" | "PHP" | "FS" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "FS" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {
@@ -5444,9 +5267,6 @@ impl<'a> Walker<'a> {
         }
         if self.language.name == "scala" {
             return self.scala_form(id);
-        }
-        if self.facts.tag == "PHP" {
-            return self.php_form(id);
         }
         if self.is_kotlin() {
             return self.kotlin_form(id);
