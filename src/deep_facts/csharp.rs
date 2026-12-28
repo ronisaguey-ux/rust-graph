@@ -36,6 +36,11 @@ impl<'a> Walker<'a> {
                 let items: Vec<String> = items.into_iter().map(|item| self.form(item)).collect();
                 if items.is_empty() { "0".to_string() } else { format!("[\"t\",[{}]]", items.join(",")) }
             }
+            // `string[] names = { "*" };`: a list, also of one value.
+            "array_initializer" => {
+                let items: Vec<String> = self.csharp_operands(id).into_iter().map(|item| self.form(item)).collect();
+                if items.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", items.join(",")) }
+            }
             // The body of a block lambda is statements, which the walk files.
             "block" => "0".to_string(),
             "lambda_expression" | "typed_lambda_expression" => {

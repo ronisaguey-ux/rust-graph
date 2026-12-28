@@ -469,7 +469,7 @@ rust_graph_deep::grammar! { CSHARP {
     constructor_initializer: ":" ("base" | "this") arguments,
     destructor_declaration: [attributes] [modifiers] "~" _name empty_arguments (block | "=>" _expression ";" | ";"),
     property_declaration: [attributes] [modifiers] _type _member_name property_body [property_tail],
-    property_tail: "=" _declared_value ";" | ";",
+    property_tail: "=" (_declared_value | array_initializer) ";" | ";",
     property_body: "{" accessor_declaration* "}",
     // `public int P { get => 1; set => _p = value; }`: an expression-bodied
     // accessor is written with `=>` and no block, and the grammar only knew the
@@ -1560,9 +1560,23 @@ fn ends_guard(c: &Cursor) -> bool {
     false
 }
 
-/// The first byte after `ahead` that is not white space, or 0.
+/// The first byte after `ahead` that is not white space or a comment, or 0.
 fn next_byte(c: &Cursor, ahead: usize) -> u8 {
-    c.rest().iter().skip(ahead).copied().find(|byte| !byte.is_ascii_whitespace()).unwrap_or(0)
+    code_after(c, ahead).first().copied().unwrap_or(0)
+}
+
+/// The source after `ahead`, from the first byte that is code.
+fn code_after<'s>(c: &Cursor<'s>, ahead: usize) -> &'s [u8] {
+    let mut rest = c.rest().get(ahead..).unwrap_or(&[]).trim_ascii_start();
+    loop {
+        let close: &[u8] = match rest {
+            [b'/', b'/', ..] => b"\n",
+            [b'/', b'*', ..] => b"*/",
+            _ => return rest,
+        };
+        let end = rest[2..].windows(close.len()).position(|bytes| bytes == close);
+        rest = end.map_or(&[][..], |end| &rest[2 + end + close.len()..]).trim_ascii_start();
+    }
 }
 
 /// The kind of a lone `?`: a conditional's test is followed by an operand, a
@@ -1573,7 +1587,7 @@ fn question(c: &Cursor) -> Kind {
         return if matches!(next_byte(c, 2), b']' | b',') { NULLABLE } else { QUESTION_INDEX };
     }
     match next {
-        b'.' if !matches!(c.rest().iter().skip(1).skip_while(|byte| byte.is_ascii_whitespace()).nth(1), Some(b'0'..=b'9' | b'.')) => NULLABLE,
+        b'.' if !matches!(code_after(c, 1).get(1), Some(b'0'..=b'9' | b'.')) => NULLABLE,
         b')' | b',' | b';' | b']' | b'}' | b'>' | b'=' | b'|' | b':' | b'?' => NULLABLE,
         _ if names_declared(c) => NULLABLE,
         b'&' if c.starts_with(b"? &&") || c.starts_with(b"?&&") => NULLABLE,
@@ -1593,7 +1607,7 @@ fn names_declared(c: &Cursor) -> bool {
 fn greater(c: &Cursor) -> Kind {
     match next_byte(c, 1) {
         b')' | b',' | b';' | b']' | b'}' | b':' => GT_END,
-        b'.' if !c.rest().iter().skip(1).skip_while(|byte| byte.is_ascii_whitespace()).nth(1).is_some_and(u8::is_ascii_digit) => GT_END,
+        b'.' if !code_after(c, 1).get(1).is_some_and(u8::is_ascii_digit) => GT_END,
         _ => GT,
     }
 }
@@ -1938,6 +1952,16 @@ mod tests {
         assert!(fixtures::clean(&CSHARP, "class C { string s = $\"\"\"a {x} b\"\"\"; }"));
         // ... and the plain raw string is unchanged.
         assert!(fixtures::clean(&CSHARP, "class C { string s = \"\"\"a {x} b\"\"\"; }"));
+    }
+
+    #[test]
+    fn csharp_lists_and_commented_accesses_parse() {
+        assert!(fixtures::clean(&CSHARP, "class C { string[] L { get; set; } = { \"*\" }; int[][] M { get; } = { {1}, {2, 3} }; }"));
+        // A comment between `?` and `.` does not make a conditional of it.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var d = a.First()? // why\n .Case.Get(); } }"));
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var d = a.First()? /* why */ .Case.Get(); } }"));
+        // ... and a conditional stays one.
+        assert!(fixtures::clean(&CSHARP, "class C { void M() { var d = a ? // why\n .5 : b; } }"));
     }
 
     #[test]
