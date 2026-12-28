@@ -22,6 +22,7 @@ static POOL: alloc::Pool = alloc::Pool::new();
 
 const USAGE: &str = "usage: rust-graph build <root> [--out DIR] [--stdout] [--cache DIR] [--no-cache]
                         [--max-files N] [--max-file-bytes N]
+       rust-graph parse-file <path> [--stdin]
        rust-graph languages
        rust-graph --version";
 
@@ -53,10 +54,39 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
     Ok(options)
 }
 
+fn parse_file(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut args = args;
+    let mut path = None;
+    let mut stdin = false;
+    while let Some(arg) = args.next() {
+        if arg == "--stdin" {
+            stdin = true;
+        } else if arg.starts_with("--") {
+            return Err(format!("unknown option {arg}"));
+        } else if path.is_none() {
+            path = Some(arg);
+        } else {
+            return Err(format!("unexpected argument {arg}"));
+        }
+    }
+    let path = path.ok_or("parse-file needs a path")?;
+    let bytes = if stdin {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes).map_err(|error| error.to_string())?;
+        bytes
+    } else {
+        std::fs::read(&path).map_err(|error| error.to_string())?
+    };
+    let json = pipeline::parse_file_json(&path, &bytes)?;
+    println!("{json}");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
         Some("build") => options(args).and_then(|options| pipeline::build(&options).map_err(|error| error.to_string())),
+        Some("parse-file") => parse_file(args),
         Some("languages") => {
             for (suffix, tag, name) in langs::all_suffixes() {
                 println!(".{suffix}\t{tag}\t{name}");
