@@ -6799,54 +6799,6 @@ fn dotted_piece(text: &str) -> bool {
             push_string(&mut out, &name);
             out.push(']');
             return out;
-                    let f = if matches!(vk, "true" | "false" | "null") {
-                        format!("[\"n\",\"{vk}\"]")
-                    } else {
-                        self.form(value)
-                    };
-                    items.push(if f.is_empty() { "0".to_string() } else { f });
-                }
-                self.delim_depth -= 1;
-            }
-            let index = self.push_call("array".to_string(), self.line(id));
-            return format!("[\"c\",{index},0,[{}]]", items.join(","));
-        }
-        if self.facts.tag == "PHP" && kind == "array_literal" {
-            let mut items = Vec::new();
-            for c in self.children(id) {
-                let ck = self.kind(c);
-                if matches!(ck, "[" | "]" | ",") {
-                    continue;
-                }
-                if self.is_layout(c) && !matches!(ck, "string" | "encapsed_string" | "integer" | "float" | "true" | "false" | "null") {
-                    continue;
-                }
-                if ck == "pair_element" {
-                    for pc in self.children(c) {
-                        let pck = self.kind(pc);
-                        if pck == "=>" || (self.is_layout(pc) && !matches!(pck, "string" | "encapsed_string" | "integer" | "float" | "true" | "false" | "null")) {
-                            continue;
-                        }
-                        let f = if matches!(pck, "true" | "false" | "null") {
-                            format!("[\"n\",\"{pck}\"]")
-                        } else {
-                            self.form(pc)
-                        };
-                        items.push(if f.is_empty() { "0".to_string() } else { f });
-                    }
-                } else {
-                    let f = if matches!(ck, "true" | "false" | "null") {
-                        format!("[\"n\",\"{ck}\"]")
-                    } else {
-                        self.form(c)
-                    };
-                    items.push(if f.is_empty() { "0".to_string() } else { f });
-                }
-            }
-            if items.is_empty() {
-                return "0".to_string();
-            }
-            return format!("[\"t\",[{}]]", items.join(","));
         }
         if self.facts.tag == "PAS" && kind == "identifier" {
             let nm = self.text_string(id).to_ascii_lowercase();
@@ -6966,8 +6918,8 @@ fn dotted_piece(text: &str) -> bool {
         }
         if matches!(
             kind,
-            "member" | "safe_member" | "scope" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression"
-        ) && matches!(self.facts.tag.as_str(), "PHP" | "R") {
+            "member" | "safe_member" | "scope"
+        ) && self.facts.tag == "R" {
             let p = self.path_of(id);
             if !p.is_empty() && !p.starts_with('.') {
                 let mut out = String::from("[\"n\",");
@@ -7127,7 +7079,7 @@ fn dotted_piece(text: &str) -> bool {
             // `field_expression` is Rust's spelling of the same path; without
             // this arm `self.skipped_groups == 0` read both sides as the
             // constant and the name left the record.
-            "attribute" | "member_expression" | "member_access_expression" | "nullsafe_member_access_expression" | "member_access" | "null_aware_member" | "subscript" | "subscript_expression" | "element_access" | "field_expression" | "meta_property"
+            "attribute" | "member_expression" | "member_access" | "null_aware_member" | "subscript" | "subscript_expression" | "element_access" | "field_expression" | "meta_property"
             // `Ordering::Acquire` in an argument list is a path, not a constant.
             | "scoped_identifier" | "scoped_type_identifier" | "qualified_expression"
             // Kotlin's `user.title` in a `"${user.title}"` hole.
@@ -8474,139 +8426,6 @@ fn dotted_piece(text: &str) -> bool {
         self.call_form_link(id).0
     }
 
-    /// A PHP call through a namespaced name, the way the one-pass lexer reads
-    /// it: a `\` separates words, so every segment before the last is a name
-    /// of its own and only the last is called. `\strlen($s)` is
-    /// `c(strlen;[n:s])`, `new \Foo\Bar($s)` is `m:[n:Foo,c(Bar;[n:s])]` and
-    /// `\Foo\Bar::make($s)` is `m:[n:Foo,c(Bar.make;n:Bar;[n:s])]`. The
-    /// grammar keeps the separators as children of the call, and the generic
-    /// arm took the leading `\` for the callee, so the call had no name.
-    /// `None` when no segment is separated by `\`.
-    fn php_qualified_call(&mut self, id: u32) -> Option<String> {
-        let children = self.children(id);
-        let args = children.iter().copied().find(|&c| self.kind(c) == "arguments")?;
-        let scoped = children.iter().copied().find(|&c| self.kind(c) == "scoped_property_access_expression");
-        let head = scoped.map(|s| self.children(s)).unwrap_or_else(|| children.clone());
-        if !head.iter().any(|&c| self.kind(c) == "\\") {
-            return None;
-        }
-        let mut words = Vec::new();
-        let mut member = None;
-        let mut after_scope = false;
-        for &c in &head {
-            match self.kind(c) {
-                "::" => after_scope = true,
-                "name" if after_scope => member = Some(self.text_string(c)),
-                "name" => words.push(self.text_string(c)),
-                "\\" | "new" | "arguments" => {}
-                _ if self.is_layout(c) => {}
-                // Anything else (`static::`, a variable class) is not a
-                // namespaced name; the generic arm reads it.
-                _ => return None,
-            }
-        }
-        let last = words.pop()?;
-        if scoped.is_some() && member.is_none() {
-            return None;
-        }
-        let line = self.line(id);
-        let arguments = self.arguments(args);
-        let call = match member {
-            Some(member) => {
-                let index = self.push_call(format!("{last}.{member}"), line);
-                let mut callee = String::from("[\"n\",");
-                push_string(&mut callee, &last);
-                callee.push(']');
-                format!("[\"c\",{index},{callee},{arguments}]")
-            }
-            None => {
-                let index = self.push_call(last, line);
-                format!("[\"c\",{index},0,{arguments}]")
-            }
-        };
-        if words.is_empty() {
-            return Some(call);
-        }
-        let mut parts = Vec::new();
-        for word in &words {
-            let mut out = String::from("[\"n\",");
-            push_string(&mut out, word);
-            out.push(']');
-            parts.push(out);
-        }
-        parts.push(call);
-        Some(format!("[\"m\",[{}]]", parts.join(",")))
-    }
-
-    /// A PHP double-quoted string the way the one-pass lexer's string reader
-    /// sees it: every `$name` in the text is a name, braces or not
-    /// (`"{$o->m($x)}"` is `o` and `x`), and a `${expr}` field is its
-    /// expression. One part is the value, several are a merge, none is `0`.
-    /// `None` when `id` holds no double-quoted string, so a single-quoted
-    /// literal keeps the default reading.
-    fn php_interpolated_form(&mut self, id: u32) -> Option<String> {
-        let strings: Vec<u32> = if self.kind(id) == "double_quoted_string" {
-            vec![id]
-        } else {
-            self.children(id).into_iter().filter(|&c| self.kind(c) == "double_quoted_string").collect()
-        };
-        if strings.is_empty() {
-            return None;
-        }
-        let mut parts = Vec::new();
-        for string in strings {
-            for part in self.children(string) {
-                match self.kind(part) {
-                    "interpolation" if self.text_string(part).starts_with("${") => {
-                        let inner = self
-                            .children(part)
-                            .into_iter()
-                            .find(|&c| !self.is_layout(c) && !matches!(self.text_string(c).as_str(), "${" | "}"));
-                        if let Some(inner) = inner {
-                            let formed = self.form(inner);
-                            if !formed.is_empty() && formed != "0" {
-                                parts.push(formed);
-                            }
-                        }
-                    }
-                    "interpolation" | "interpolated_variable" => {
-                        let text = self.text_string(part);
-                        let bytes = text.as_bytes();
-                        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-                        let mut at = 0;
-                        while at < bytes.len() {
-                            if bytes[at] != b'$' || !bytes.get(at + 1).is_some_and(|&b| ident(b)) {
-                                at += 1;
-                                continue;
-                            }
-                            let start = at + 1;
-                            at = start;
-                            while at < bytes.len() && ident(bytes[at]) {
-                                at += 1;
-                            }
-                            // `"$1"` lexes as a number, the constant the
-                            // reader drops; `"$this->p"` names the receiver
-                            // the lexer spells `self`.
-                            if !bytes[start].is_ascii_digit() {
-                                let name = &text[start..at];
-                                let mut out = String::from("[\"n\",");
-                                push_string(&mut out, if name == "this" { "self" } else { name });
-                                out.push(']');
-                                parts.push(out);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Some(match parts.len() {
-            0 => "0".to_string(),
-            1 => parts.remove(0),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        })
-    }
-
     /// A call's form, and — when the callee is a name — the index it was
     /// recorded under together with the receiver it is called on, so the call
     /// above it can name its receiver without guessing: `A().run` links `.run`
@@ -8665,15 +8484,6 @@ fn dotted_piece(text: &str) -> bool {
             let arguments = list.map_or_else(|| "[]".to_string(), |list| self.arguments(list));
             return (format!("[\"c\",{index},{inner},{arguments}]"), Some((index as u32, inner)));
         }
-        // `($run)($x)`, `(static::$run)($x)`: what the brackets hold is called,
-        // and nothing names the call.
-        if self.facts.tag == "PHP" && self.kind(callee) == "parenthesized_expression" {
-            let value = self.form(callee);
-            let list = children.iter().copied().find(|&child| self.kind(child) == "arguments");
-            let index = self.push_call(".call".to_string(), self.line(list.unwrap_or(id)));
-            let arguments = list.map_or_else(|| "[]".to_string(), |list| self.arguments(list));
-            return (format!("[\"c\",{index},{value},{arguments}]"), Some((index as u32, value)));
-        }
         // `f().g()`: the receiver is a call, and it is a fact of its own. The
         // call's own index and receiver go in the slot above it, so the record
         // says which call produced the receiver: `A().run` records `A`, `.run`
@@ -8684,7 +8494,7 @@ fn dotted_piece(text: &str) -> bool {
         // Scala's `select` is `object.name`: `s"...$x".format(y)` has the
         // interpolated string as its receiver, and that receiver is a value.
         let scala_select = self.language.name == "scala" && self.kind(callee) == "select";
-        if scala_select || matches!(self.kind(callee), "attribute" | "member_expression" | "member_access_expression" | "nullsafe_member_access_expression" | "member_access" | "null_aware_member" | "conditional_member_access" | "navigation_expression" | "member" | "safe_member" | "scope" | "scoped_property_access_expression") {
+        if scala_select || matches!(self.kind(callee), "attribute" | "member_expression" | "member_access" | "null_aware_member" | "conditional_member_access" | "navigation_expression" | "member" | "safe_member" | "scope") {
             if let Some(&object) = self.children(callee).first() {
                 if self.named_call(object) {
                     // `new URL(x).toString()`, `A().b()`, `A().b().c()`: a
@@ -8833,10 +8643,10 @@ fn dotted_piece(text: &str) -> bool {
             // `new ExampleTest.ClassA(0)`: C# parses a qualified constructor
             // type as `qualified_type`. Without splitting it here, `call_target`
             // kept the dotted path and dropped the owner from the receiver slot.
-            "attribute" | "member_expression" | "member_access_expression" | "nullsafe_member_access_expression" | "member_access" | "null_aware_member"
+            "attribute" | "member_expression" | "member_access" | "null_aware_member"
             | "conditional_member_access" | "navigation_expression"
             | "field_expression" | "select" | "qualified_type"
-            | "member" | "safe_member" | "scope" | "scoped_property_access_expression" => {
+            | "member" | "safe_member" | "scope" => {
                 let children = self.children(callee);
                 let name = self.member_name(callee);
                 let object = children.first().copied();
@@ -9075,14 +8885,6 @@ fn dotted_piece(text: &str) -> bool {
             )
     }
 
-    /// Whether a PHP `assignment_expression` is `$name = value`: a bare
-    /// variable, then a plain `=`. That is the only argument the one-pass
-    /// reader files as a keyword argument; `$a[0] = v` and `$a .= v` it merges.
-    fn php_plain_variable_assignment(&self, id: u32) -> bool {
-        let parts: Vec<u32> = self.children(id).into_iter().filter(|&part| self.kind(part) != "comment").collect();
-        parts.len() == 3 && self.kind(parts[0]) == "variable_name" && self.kind(parts[1]) == "="
-    }
-
     /// The names an expression reads as values: an argument, a right-hand
     /// side, a container element or a substitution hole names a function
     /// without calling it. A callee is already a call, an object key or a
@@ -9191,7 +8993,7 @@ fn dotted_piece(text: &str) -> bool {
             // A member is a reference of its own (a dotted path), not a bare
             // name: `obj.method` without parens is not a call to `method`.
             "member_expression" | "attribute" | "field_expression" | "member_access"
-            | "member_access_expression" | "navigation_expression" => {}
+            | "navigation_expression" => {}
             _ if self.kinds.definitions.iter().any(|def| def.kind == kind) => {}
             _ => {
                 for child in self.children(id) {
@@ -9259,12 +9061,6 @@ fn dotted_piece(text: &str) -> bool {
                 // (`k(route):c(0;[n:delegates])`); read as a plain merge it
                 // disagreed at every such call.
                 || (kind == "assignment_expression" && self.language_keyword_argument(child))
-                // PHP's `generateMPH($map, $fast = false)`: the one-pass reader
-                // drops the `$` and files `fast =` as the keyword form, and the
-                // tree formed the assignment as its value alone, so the name
-                // `fast` left the record (php-src ucgendat.php). Only a plain
-                // `=` to a bare variable reads that way to the lexer.
-                || (self.facts.tag == "PHP" && kind == "assignment_expression" && self.php_plain_variable_assignment(child))
             {
                 // `@deprecated("old", since = "2")`: a named argument is the
                 // lexer's keyword form, not the assignment's merge.
@@ -9332,8 +9128,6 @@ fn dotted_piece(text: &str) -> bool {
                 let text = self.text_string(id);
                 if text == "this" || text == "$this" {
                     "self".to_string()
-                } else if self.facts.tag == "PHP" && text.starts_with('$') && text.len() > 1 {
-                    text[1..].to_string()
                 } else if self.facts.tag == "PAS" {
                     text.to_ascii_lowercase()
                 } else {
@@ -9346,7 +9140,7 @@ fn dotted_piece(text: &str) -> bool {
             // `_reader?.Close()` - the null-conditional member access names the
             // same path as a plain one.
             "attribute" | "member_expression" | "member_access" | "null_aware_member" | "conditional_member_access"
-            | "member" | "safe_member" | "scope" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression"
+            | "member" | "safe_member" | "scope"
             // Scala spells `x.y` as `select`; without it a dotted call callee
             // path was empty, so every `a.b(c)` call lost its name.
             | "select"
@@ -9368,15 +9162,6 @@ fn dotted_piece(text: &str) -> bool {
                 let mut name = self.member_name(id);
                 if self.facts.tag == "PAS" {
                     name.make_ascii_lowercase();
-                }
-                // `Extract_Phar::$temp` and `$obj->$name`: the member is a
-                // variable, and the one-pass reader names it without its `$`
-                // (`n:Extract_Phar.temp`), as `path_of` names a bare variable.
-                // Kept, the path matched nothing (php-src phar shortarc.php).
-                if self.facts.tag == "PHP" && name.len() > 1 {
-                    if let Some(bare) = name.strip_prefix('$') {
-                        name = bare.to_string();
-                    }
                 }
                 let base = children.first().map(|&child| self.path_of(child)).unwrap_or_default();
                 if base.is_empty() {
