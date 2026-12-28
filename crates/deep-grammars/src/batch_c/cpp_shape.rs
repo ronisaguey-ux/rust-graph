@@ -493,6 +493,8 @@ impl<'a> Shaper<'a> {
             LBRACKET => types.built_in,
             SEMI => types.specified || !block,
             COLON | COMMA => types.built_in,
+            // The last class of a file may lack its `;`.
+            EOF => types.built_in && self.kind(at - 1) == RBRACE,
             // `Stream *(*open)(int)`
             _ if self.kind(name) == LPAREN && name > at && self.code.points(name) => true,
             _ => self.kind(name) == LPAREN && types.specified && name > at || self.kind(name) == LBRACKET && types.built_in && name > at,
@@ -535,6 +537,7 @@ impl<'a> Shaper<'a> {
                 Some(_) if name == types.end && end == name + 1 && self.constructed(end, place) => CONSTRUCTS,
                 // The type has a mark of its own.
                 Some(_) => EOF,
+                None if self.kind(types.end) == EOF => UNENDED,
                 None => DECLARES,
             },
         };

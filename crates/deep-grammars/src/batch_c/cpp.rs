@@ -208,6 +208,8 @@ rust_graph_deep::grammar! { CPP {
         /// A declaration, by what it begins with; one that begins with the name
         /// of a type begins with `PLAIN` or `SCOPED`.
         DECLARES = "marks declaration",
+        /// The last class of a file, without its `;`.
+        UNENDED = "marks unended declaration",
         SPECIFIED = "marks specified declaration",
         CONSTRUCTS = "marks construction",
         /// The name of a type, without and with `::`, and any other name with `::`.
@@ -358,6 +360,7 @@ rust_graph_deep::grammar! { CPP {
         | PLAIN plain_type_name _type_qualifier* (_init_declarator % ",") ";"
         | CONSTRUCTS constructor_declaration
         | SPECIFIED specified_user_declaration
+        | UNENDED declaration_specifiers
         | DECLARES declaration_specifiers (_init_declarator % ",") ";",
     /// `static PyObject *f(void);`, `extern PyTypeObject x;`.
     specified_user_declaration: declaration_specifiers _user_type (_init_declarator % ",") ";",
