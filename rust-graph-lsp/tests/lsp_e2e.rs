@@ -477,3 +477,54 @@ fn lsp_live_mode_patches_index_on_did_change() {
     client.close();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_status_notifications_and_execute_command() {
+    let (dir, graph) = fixture("status");
+    let mut client = Client::start(&dir, &graph, &["--rebuild-on-save"]);
+    let init = client.initialize(&dir);
+    let commands = init["capabilities"]["executeCommandProvider"]["commands"]
+        .as_array()
+        .expect("executeCommandProvider commands");
+    assert!(commands.iter().any(|c| c == "rustGraph.serverRebuild"));
+    assert!(commands.iter().any(|c| c == "rustGraph.serverStatus"));
+
+    // Status notification is pushed after ready.
+    let mut status = None;
+    for _ in 0..4 {
+        if let Some(msg) = client.recv(Duration::from_secs(5)) {
+            if msg.get("method") == Some(&json!("rustGraph/status")) {
+                status = Some(msg["params"].clone());
+                break;
+            }
+        }
+    }
+    let status = status.expect("rustGraph/status notification");
+    assert_eq!(status["state"], json!("ready"));
+    assert_eq!(status["files"], json!(2));
+    assert_eq!(status["symbols"], json!(4));
+    assert_eq!(status["edges"], json!(2));
+    assert!(status["lastBuildMs"].is_u64());
+
+    let queried = client.request(
+        "workspace/executeCommand",
+        json!({"command": "rustGraph.serverStatus", "arguments": []}),
+    );
+    assert_eq!(queried["state"], json!("ready"));
+    assert_eq!(queried["symbols"], json!(4));
+
+    let rebuilt = client.request(
+        "workspace/executeCommand",
+        json!({"command": "rustGraph.serverRebuild", "arguments": []}),
+    );
+    assert_eq!(rebuilt["triggered"], json!(true));
+
+    let err = client.request_err(
+        "workspace/executeCommand",
+        json!({"command": "rustGraph.nope", "arguments": []}),
+    );
+    assert!(err.is_some(), "unknown command must return an error");
+
+    client.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
