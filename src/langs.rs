@@ -807,7 +807,22 @@ fn has_objc_text(text: &str) -> bool {
 /// A line of a C header may start with `+ (` where an expression goes on, and
 /// a header declares its methods between `@interface` or `@protocol` and `@end`.
 fn is_objc_header(text: &str) -> bool {
-    ["#import", "@import", "@interface", "@implementation", "@protocol", "@end"].iter().any(|marker| line_starts(text, marker))
+    // `@endcode` and `@endif` end a part of a comment.
+    ["#import", "@import", "@interface", "@implementation", "@protocol"].iter().any(|marker| line_starts(text, marker))
+        || text.lines().any(|line| {
+            let rest = line.trim_start().strip_prefix("@end");
+            rest.is_some_and(|rest| !rest.starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_'))
+        })
+}
+
+/// `@"text"` outside of comments and strings: C has no such value.
+fn has_objc_value(text: &str) -> bool {
+    text.contains("@\"")
+        && text.lines().any(|line| {
+            let line = line.trim_start();
+            let code = &line[..line.find('"').unwrap_or(0)];
+            code.ends_with('@') && !line.starts_with(['#', '*']) && !["//", "/*", "'"].iter().any(|other| code.contains(other))
+        })
 }
 
 /// A header of enums and constants shows its language by what it takes from
@@ -864,6 +879,29 @@ fn is_cpp_line(code: &str) -> bool {
             let after = rest.trim_start_matches(|c: char| "+-*/%^&|~!=<>[]".contains(c));
             code[..at].ends_with([' ', '&', '*']) && after.len() < rest.len() && after.trim_start().starts_with('(')
         })
+}
+
+/// A module of ASN.1 has the suffix of its compiler's choice, and its first
+/// words are `Name DEFINITIONS` or `Name { object identifier } DEFINITIONS`.
+fn is_asn1(head: &[u8]) -> bool {
+    let head = head.trim_ascii_start();
+    if !head.first().is_some_and(|first| first.is_ascii_uppercase() || *first == b'-') {
+        return false;
+    }
+    let text = String::from_utf8_lossy(head);
+    let mut rest = &*text;
+    while rest.starts_with("--") {
+        rest = rest.split_once('\n').map_or("", |pair| pair.1).trim_start();
+    }
+    let named = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+    if named.len() == rest.len() || !rest.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return false;
+    }
+    let mut head = named.trim_start();
+    if head.starts_with('{') {
+        head = head.split_once('}').map_or("", |pair| pair.1).trim_start();
+    }
+    head.strip_prefix("DEFINITIONS").is_some_and(|after| after.starts_with(|c: char| c.is_ascii_whitespace() || c == ':'))
 }
 
 fn is_matlab(text: &str) -> bool {
@@ -949,6 +987,9 @@ pub fn by_content(suffix: &str, head: &[u8]) -> Option<&'static Language> {
                 row("PL")
             }
         }
+        // Objective-C reads the C beside it too.
+        "c" if has_objc_value(&text()) => row("OBJC"),
+        "py" if is_asn1(head) => None,
         "ts" => {
             if is_transport_stream(head) || is_qt_translation(&text()) {
                 None
@@ -991,6 +1032,13 @@ mod tests {
         assert_eq!(tag("pl", "parent(tom, bob).\n"), None);
         assert_eq!(tag("ts", "export const y = 1;\n"), Some("TS"));
         assert_eq!(tag("ts", "<!DOCTYPE TS>\n<TS version=\"2.1\">\n"), None);
+        assert_eq!(tag("h", "/**\n  @code\n  @endcode\n*/\nclass V : public W {\n};\n"), Some("CPP"));
+        assert_eq!(tag("c", "int f(void) { return run(@\"a\"); }\n"), Some("OBJC"));
+        assert_ne!(tag("c", "// @\"a\"\n * @\"b\"\nchar a = '@', *b = \"@\";\n"), Some("OBJC"));
+        for spec in ["A-B DEFINITIONS ::=\nBEGIN\nEND\n", "-- a\n\nAb {iso (1) b(2)} DEFINITIONS\nIMPLICIT TAGS ::=\n"] {
+            assert_eq!(tag("py", spec), None);
+        }
+        assert_ne!(tag("py", "DEFINITIONS = 1\n"), None);
     }
 
     #[test]
