@@ -143,24 +143,36 @@ rust_graph_deep::grammar! { PHP {
         KW_UNSET = "unset",
         /// Also `require` and the `_once` of both.
         KW_INCLUDE = "include",
-        INCREMENT = "++",
-        DECREMENT = "--",
     }
 
-    program: _statement*,
+    program: _lines,
+    _lines: (_statement | _before | "line_end" | "," | TAG | MARKUP)*,
+    block: LBRACE _lines RBRACE,
+    class_body: MEMBERS_OPEN _lines MEMBERS_CLOSE,
+    colon_block: COLON _lines,
+    /// What a clause holds: `if (a) b;`, `else { ... }`, `else: ...`.
+    _body: _before+ [_bodied] | _bodied,
+    _bodied: _statement | colon_block | "line_end",
+
+    /// What stands before a statement and is none.
+    _before: MODIFIER | LABEL | attributes | case_label | default_label,
+    attributes: ATTRIBUTE_OPEN _items ATTRIBUTE_CLOSE,
 
     _statement:
-        attribute_group
-        // A declaration is entered through the tokens that make it one: the
-        // keyword alone is not enough, because `function (` is an expression.
-        | &([top_modifiers] "class") class_declaration
-        | &([top_modifiers] "interface") interface_declaration
-        | &([top_modifiers] "trait") trait_declaration
-        | &([top_modifiers] "enum") enum_declaration
-        | &("function" ["&"] IDENT) function_declaration
-        | &("const" IDENT "=") const_declaration
+        block
         | namespace_declaration
         | use_declaration
+        | trait_use
+        | directive_statement
+        | class_declaration
+        | interface_declaration
+        | trait_declaration
+        | enum_declaration
+        | &(KW_CASE ITEM) enum_case
+        | &(KW_FUNCTION ROUTINE | KW_FUNCTION MODIFIER ROUTINE) function_declaration
+        | const_declaration
+        | &(DECLARED | TYPE DECLARED) property_declaration
+        | static_statement
         | if_statement
         | while_statement
         | do_statement
@@ -169,271 +181,123 @@ rust_graph_deep::grammar! { PHP {
         | switch_statement
         | try_statement
         | return_statement
-        | break_statement
-        | continue_statement
         | echo_statement
-        | global_statement
-        | &("static" VARIABLE) static_statement
         | unset_statement
-        | declare_statement
-        | goto_statement
-        | &(IDENT ":") labeled_statement
-        | block
-        | OPEN_TAG
-        | CLOSE_TAG
-        | INLINE_HTML
-        | ";"
         | expression_statement,
 
-    /// A statement ends at `;` or at `?>`, which PHP counts as a `;`.
-    _end: ";" | CLOSE_TAG,
+    namespace_declaration: NAMESPACE [block],
+    use_declaration: IMPORT,
+    trait_use: TRAITS,
+    directive_statement: DIRECTIVE [COLON],
 
-    // ---- declarations ----
+    class_declaration: "class" _typed,
+    interface_declaration: "interface" _typed,
+    trait_declaration: "trait" _typed,
+    enum_declaration: "enum" _typed,
+    _typed: [DECLARED] (MODIFIER | bases)* [class_body],
+    bases: "extends" (TYPE | ",")*,
+    enum_case: "case" ITEM [ASSIGN [_expression]],
+    function_declaration: "function" [MODIFIER] ROUTINE [parameters] MODIFIER* [block],
+    const_declaration: "const" [TYPE] [_listed],
+    property_declaration: _listed [hooks],
+    hooks: HOOKS_OPEN (hook | MODIFIER | attributes | "line_end")* HOOKS_CLOSE,
+    hook: ROUTINE [parameters] [block | _value],
+    _value: ARROW [_expression@value],
 
-    namespace_declaration: "namespace" [_qualified_name] (";" | namespace_block),
-    namespace_block: "{" _statement* "}",
-    use_declaration: "use" [("function" | "const")] (_use_name % ",") ";",
-    /// `Foo\Bar`, and `Foo\{Bar, Baz as Qux}`: the group is a tail of the same
-    /// name, so the two forms share every token up to the brace the group needs.
-    _use_name: [BACKSLASH] _name use_segment* ["as" _name],
-    /// `\Bar`, or `\{Bar, Baz}`: the token after the backslash decides.
-    use_segment: BACKSLASH (_name | use_group),
-    use_group: "{" (_use_item %? ",") "}",
-    _use_item: _qualified_name ["as" _name],
+    static_statement: "static" [_listed] "line_end",
+    if_statement: "if" [head] [_body] elseif_clause* [else_clause] ["endif"],
+    elseif_clause: "elseif" [head] [_body],
+    else_clause: "else" [_body],
+    while_statement: "while" [head] [_body] ["endwhile"],
+    do_statement: "do" [_body] ["while" [head]],
+    for_statement: "for" [head] [_body] ["endfor"],
+    foreach_statement: "foreach" [head] [_body] ["endforeach"],
+    switch_statement: "switch" [head] [block | colon_block] ["endswitch"],
+    case_label: "case" [_expression] [":"],
+    default_label: "default" [":"],
+    try_statement: "try" [block] catch_clause* [finally_clause],
+    catch_clause: "catch" [head] [block],
+    finally_clause: "finally" [block],
+    return_statement: "return" attributes* [_expression] "line_end",
+    echo_statement: "echo" [_listed] "line_end",
+    unset_statement: "unset" [call_arguments],
+    expression_statement: _listed "line_end",
+    _listed: _expression ("," [_expression])*,
 
-    /// An attribute group is a statement or a member of its own; see the module
-    /// comment for why it is not a child of the declaration it decorates.
-    attribute_group: "#[" (_attribute %? ",") "]",
-    _attribute: _qualified_name [arguments],
-
-    modifiers: _modifier+,
-    _modifier: ("public" | "protected" | "private") [set_visibility] | "static" | "abstract" | "final" | "readonly" | "var",
-    /// `public private(set) string $name;`: the visibility of a property's
-    /// writes (PHP 8.4), written after the visibility it narrows.
-    set_visibility: "(" IDENT ")",
-    /// What a top-level declaration may have: never `static`, which at the top
-    /// level starts a `static::` expression instead.
-    top_modifiers: ("abstract" | "final" | "readonly")+,
-
-    class_declaration: [top_modifiers] "class" _name ["extends" _qualified_name] ["implements" _interface_list] class_body,
-    interface_declaration: [top_modifiers] "interface" _name ["extends" _interface_list] class_body,
-    trait_declaration: [top_modifiers] "trait" _name class_body,
-    enum_declaration: [top_modifiers] "enum" _name [":" _type] ["implements" _interface_list] enum_body,
-    enum_body: "{" enum_member* "}",
-    enum_member: ";" | attribute_group | [modifiers] (enum_case | member_declaration),
-    enum_case: "case" _name ["=" _expression] ";",
-    class_body: "{" class_member* "}",
-    /// Attributes and modifiers come first, the declaration keyword decides.
-    class_member: ";" | attribute_group | [modifiers] member_declaration,
-    member_declaration:
-        method_declaration
-        | const_declaration
-        | trait_use_declaration
-        // `public $x { get => 1; }`: a hooked property, entered only when the
-        // brace after the variable really opens a hook list.
-        | &([_type] VARIABLE hook_list) hooked_property
-        | property_declaration,
-
-    method_declaration: "function" ["&"] _name formal_parameters [":" _type] (block | ";"),
-    function_declaration: "function" ["&"] _name formal_parameters [":" _type] (block | ";"),
-    formal_parameters: "(" (formal_parameter %? ",") ")",
-    formal_parameter: attribute_group* [modifiers] [_type] ["&"] ["..."] VARIABLE ["=" _expression],
-    property_declaration: [_type] _property_item ("," _property_item)* ";",
-    hooked_property: [_type] VARIABLE hook_list,
-    _property_item: VARIABLE ["=" _expression],
-    /// PHP 8.4 property hooks: `public $x { get => 1; set { … } }`, with the
-    /// abstract `get;` form and a `set (T $value)` parameter list. The hook
-    /// name is an IDENT (`get`/`set` are not reserved words), so a shape the
-    /// language never writes still parses and nothing is guessed from text.
-    hook_list: "{" hook+ "}",
-    hook: [modifiers] IDENT hook_tail,
-    hook_tail: ";" | "=>" _expression ";" | [hook_parameters] block,
-    /// `set (string $value) { … }`: a hook's parameter list, a rule of its own
-    /// because a delimiter may only open and close a whole rule.
-    hook_parameters: "(" (formal_parameter %? ",") ")",
-    /// `const int KEY = 1;`: a class constant may carry a type (PHP 8.3). The
-    /// name and its `=` are what tell the bare form from the typed one.
-    const_declaration: "const" (&(_name "=") _const_item | _type _const_item) ("," _const_item)* ";",
-    _const_item: _name "=" _expression,
-    trait_use_declaration: "use" _qualified_name ("," _qualified_name)* [trait_adaptations],
-    trait_adaptations: "{" trait_adaptation* "}",
-    /// `A::foo insteadof B;` and `A::foo as protected bar;`
-    trait_adaptation: trait_reference trait_adaptation_tail ";",
-    trait_adaptation_tail: "insteadof" _qualified_name ("," _qualified_name)* | "as" [modifiers] [_name],
-    trait_reference: _qualified_name ["::" _name],
-    _interface_list: _qualified_name ("," _qualified_name)*,
-
-    // ---- statements ----
-
-    block: "{" _statement* "}",
-    expression_statement: _expression _end,
-    /// The body of a control structure: a block, an alternative-syntax run, or
-    /// one statement (`if ($x) return;`).
-    _body: ":" _statement* | _statement,
-    if_statement: "if" parenthesized_expression _body elseif_clause* [else_clause] ["endif" _end],
-    elseif_clause: "elseif" parenthesized_expression _body,
-    else_clause: "else" _body,
-    while_statement: "while" parenthesized_expression _body ["endwhile" _end],
-    do_statement: "do" _statement "while" parenthesized_expression _end,
-    for_statement: "for" for_header _body ["endfor" _end],
-    for_header: "(" [_expression_list] ";" [_expression_list] ";" [_expression_list] ")",
-    _expression_list: _expression ("," _expression)*,
-    foreach_statement: "foreach" foreach_header _body ["endforeach" _end],
-    foreach_header: "(" _expression "as" _foreach_target ")",
-    _foreach_target: &(_expression "=>") key_value_target | _expression,
-    key_value_target: _expression "=>" _expression,
-    switch_statement: "switch" parenthesized_expression (switch_body | switch_alternative),
-    switch_body: "{" (case_clause | default_clause)* "}",
-    switch_alternative: ":" (case_clause | default_clause)* ["endswitch" _end],
-    case_clause: "case" _expression (":" | ";") _statement*,
-    default_clause: "default" (":" | ";") _statement*,
-    try_statement: "try" block catch_clause* [finally_clause],
-    catch_clause: "catch" catch_header block,
-    catch_header: "(" _catch_types [VARIABLE] ")",
-    _catch_types: _qualified_name ("|" _qualified_name)*,
-    finally_clause: "finally" block,
-    return_statement: "return" [_expression] _end,
-    break_statement: "break" [NUMBER] _end,
-    continue_statement: "continue" [NUMBER] _end,
-    echo_statement: ("echo" | ECHO_TAG) _expression ("," _expression)* _end,
-    global_statement: "global" (VARIABLE % ",") _end,
-    /// `static $cache = [];` inside a function.
-    static_statement: "static" static_item ("," static_item)* _end,
-    static_item: VARIABLE ["=" _expression],
-    unset_statement: "unset" unset_arguments _end,
-    unset_arguments: "(" (_expression %? ",") ")",
-    declare_statement: "declare" declare_arguments (";" | ":" _statement* ["enddeclare" _end] | block),
-    declare_arguments: "(" (declare_item %? ",") ")",
-    declare_item: _name "=" _expression,
-    goto_statement: "goto" _name _end,
-    labeled_statement: _name ":",
-    /// `$x ?: require $y`: the include family is an expression in PHP.
-    include_expression: ("require" | "require_once" | "include" | "include_once") _expression,
-    parenthesized_expression: "(" _expression ")",
-
-    // ---- expressions ----
+    head: HEAD_OPEN (&(TYPE HEAD_CLOSE) TYPE | _expression | "line_end" | "as" | ",")* HEAD_CLOSE,
+    parameters: PARAMS_OPEN (_expression | MODIFIER | attributes | hooks | ",")* PARAMS_CLOSE,
 
     _expression: precedence _primary {
-        assign: right "=" | "+=" | "-=" | "*=" | "/=" | ".=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "??=" => assignment_expression,
-        word_or: left "or" => binary_expression,
-        word_xor: left "xor" => binary_expression,
-        word_and: left "and" => binary_expression,
-        cond: postfix "?" _expression ":" _expression@assign => conditional_expression,
-        short_cond: postfix "?" ":" _expression@assign => conditional_expression,
-        nullish: left "??" => binary_expression,
-        or: left "||" => binary_expression,
-        and: left "&&" => binary_expression,
-        bor: left "|" => binary_expression,
-        xor: left "^" => binary_expression,
-        band: left "&" => binary_expression,
-        eq: left "==" | "!=" | "===" | "!==" | "<>" | "<=>" => binary_expression,
-        cmp: left "<" | ">" | "<=" | ">=" => binary_expression,
-        instance: left "instanceof" => instance_of_expression,
-        shift: left "<<" | ">>" => binary_expression,
-        add: left "+" | "-" | "." => binary_expression,
-        mul: left "*" | "/" | "%" => binary_expression,
-        exp: right "**" => binary_expression,
-        cast: prefix CAST => cast_expression,
-        clone: prefix "clone" => clone_expression,
-        print: prefix "print" => print_expression,
-        throw: prefix "throw" => throw_expression,
-        unary: prefix "!" | "~" | "-" | "+" | "@" => unary_expression,
-        reference: prefix "&" => reference_expression,
-        update: prefix "++" | "--" => update_expression,
-        postfix "++" | "--" => update_expression,
-        call: postfix arguments => function_call_expression,
-        index: postfix subscript => subscript_expression,
-        member: postfix "->" (_member_name | VARIABLE | dynamic_member) => member_access_expression,
-        nullsafe: postfix "?->" (_member_name | VARIABLE | dynamic_member) => nullsafe_member_access_expression,
-        scope: postfix "::" (_member_name | VARIABLE) => scoped_property_access_expression,
+        left ARROW => pair,
+        left LATE => binary,
+        value: postfix CHOICE _expression OTHERWISE _expression@value => conditional,
+        right NULL => binary,
+        left EITHER => binary,
+        left BOTH => binary,
+        left OR => binary,
+        left XOR => binary,
+        left AND => binary,
+        left EQUAL => binary,
+        left COMPARE => binary,
+        left CONCAT => binary,
+        left SHIFT => binary,
+        left PLUS => binary,
+        left TIMES => binary,
+        prefix PREFIX => unary,
+        postfix ASSIGN attributes* _expression@value => assignment,
+        postfix POSTFIX => update,
+        postfix DOT _key => member,
+        postfix call_arguments => call,
+        postfix index_arguments => index,
     },
+
+    /// `a`, `$a` and `{$a}` behind a `->` or a `::`.
+    _key: IDENT | VARIABLE | parenthesized_expression | variable_key,
+    /// `A::$$b`
+    variable_key: PREFIX _key,
+
+    call_arguments: CALL_OPEN _items CALL_CLOSE,
+    index_arguments: INDEX_OPEN _items INDEX_CLOSE,
+    parenthesized_expression: "(" _items ")",
+    list: "[" _items "]",
+    _items: (argument | _expression | attributes | ",")*,
+    argument: KEY [_expression],
+
+    function_expression: "function" [MODIFIER] [parameters] MODIFIER* [block],
+    arrow_function: "fn" [MODIFIER] [parameters] MODIFIER* [_value],
+    match_expression: "match" [head] [arms],
+    arms: ARMS_OPEN (match_arm | ",")* ARMS_CLOSE,
+    match_arm: _condition ("," [_condition])* [_value],
+    _condition: _expression@value | "default",
+    throw_expression: "throw" [_expression@value],
+    include_expression: "include" [_expression@value],
+    yield_expression: "yield" [_expression@value] [_value],
+    new_expression: "new" (MODIFIER | attributes)* [anonymous_class | _made],
+    anonymous_class: "class" [call_arguments] bases* [class_body],
+    _made: (IDENT | VARIABLE | parenthesized_expression) _step* [call_arguments],
+    _step: DOT _key | index_arguments,
+
+    declaration: TYPE MODIFIER* [DECLARED],
+    gstring: QUOTE_OPEN (PIECE | REFERENCE | interpolation)* QUOTE_CLOSE,
+    interpolation: CODE_OPEN _items CODE_CLOSE,
 
     _primary:
         VARIABLE
-        | NUMBER
-        | FLOAT
-        | string_literal
-        | "true"
-        | "false"
-        | "null"
-        | "self"
-        | "parent"
-        | static_arrow_function
-        | static_anonymous_function
-        | "static"
-        | parenthesized_expression
-        | array_literal
-        | array_expression
-        | new_expression
-        | isset_expression
-        | empty_expression
-        | list_expression
-        | match_expression
-        | include_expression
-        | anonymous_function
+        | IDENT
+        | CONSTANT
+        | DECLARED
+        | STRING
+        | gstring
+        | declaration
+        | function_expression
         | arrow_function
+        | match_expression
+        | throw_expression
+        | include_expression
         | yield_expression
-        | _qualified_name
-        | BACKSLASH _literal_name,
-
-    /// A double-quoted string or a heredoc is a tree; a nowdoc, a single-quoted
-    /// string and a backtick string are one token.
-    string_literal: (STRING | BAD_LITERAL | double_quoted_string | heredoc_string)+,
-    double_quoted_string: DQUOTE_START _string_part* (DQUOTE_END | DQUOTE_BAD),
-    heredoc_string: HEREDOC_START _string_part* (HEREDOC_END | HEREDOC_BAD),
-    _string_part: string_content | interpolation | interpolated_variable,
-    string_content: DQUOTE_TEXT,
-    /// `{$obj->m()}` or `${name}`: the braces keep their own spans and the code
-    /// between them is ordinary grammar.
-    interpolation: INTERPOLATION_OPEN _expression INTERPOLATION_CLOSE,
-    /// `"$a"`, `"$a->b"`, `"$a[0]"`: a variable named in a string, not code.
-    interpolated_variable: VARIABLE [simple_member | simple_subscript],
-    simple_member: "->" _member_name,
-    simple_subscript: "[" _simple_key "]",
-    _simple_key: IDENT | NUMBER | VARIABLE,
-
-    _qualified_name: [BACKSLASH] _name (BACKSLASH _name)*,
-    _name: IDENT,
-    _literal_name: "true" | "false" | "null",
-    /// After `->`, `?->` and `::` every word is a member name.
-    _member_name: IDENT | "class",
-    /// `$data->{$column}`: a computed member name.
-    dynamic_member: "{" _expression "}",
-
-    new_expression: "new" _new_class [arguments],
-    _new_class: "self" | "parent" | "static" | VARIABLE | _qualified_name | anonymous_class,
-    anonymous_class: "class" [arguments] ["extends" _qualified_name] ["implements" _interface_list] class_body,
-    anonymous_function: "function" ["&"] formal_parameters ["use" closure_use] [":" _type] block,
-    closure_use: "(" (closure_use_item %? ",") ")",
-    closure_use_item: ["&"] VARIABLE,
-    arrow_function: "fn" ["&"] formal_parameters [":" _type] "=>" _expression,
-    /// `static fn () => ...` and `static function () {}`: the modifier is the
-    /// same token a `static::` call starts with, so each is its own rule.
-    static_arrow_function: "static" arrow_function,
-    static_anonymous_function: "static" anonymous_function,
-    match_expression: "match" parenthesized_expression match_body,
-    match_body: "{" [match_arms] "}",
-    match_arms: _arm %? ",",
-    _arm: match_arm | default_arm,
-    match_arm: _expression ("," _expression)* "=>" _expression,
-    default_arm: "default" "=>" _expression,
-    yield_expression: "yield" [yield_body],
-    yield_body: "from" _expression | _expression ["=>" _expression],
-
-    arguments: "(" (_argument %? ",") ")",
-    _argument: &(_name ":") named_argument | spread_element | _expression,
-    named_argument: _name ":" _expression,
-    /// `f(...$xs)` and, with no operand, the first-class callable `f(...)`.
-    spread_element: "..." [_expression],
-    subscript: "[" [_expression] "]",
-
-    array_literal: "[" ([_array_element] ("," [_array_element])*) "]",
-    array_expression: "array" array_arguments,
-    array_arguments: "(" (_array_element %? ",") ")",
-    _array_element: &(_expression "=>") pair_element | spread_element | _expression,
-    pair_element: _expression "=>" _expression,
-
-    isset_expression: "isset" isset_arguments,
+        | new_expression
+        | parenthesized_expression
+        | list,
     isset_arguments: "(" (_expression % ",") ")",
     empty_expression: "empty" empty_arguments,
     empty_arguments: "(" _expression ")",
