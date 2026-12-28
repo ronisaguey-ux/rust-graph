@@ -1,323 +1,105 @@
-//! Language-specific walk extensions, split out of mod.rs.
+//! PowerShell off the CST: the tree `src/parser/powershell.rs` builds from
+//! tokens.
+//!
+//! What the tree means is in `src/parser/powershell_record.rs`, for both
+//! readers.
 
 use super::*;
+use crate::parser::d_tree::{Expr, Node};
+use crate::parser::fortran::MAX_DEPTH;
+use crate::parser::powershell_record::Writer;
+use crate::parser::powershell_tree::{
+    attribute, chained, class, data, declared, grouped, left, method, params, piped, routine, switched, text, tried, using, variable, walked, word,
+    Command, Fold, Mixed,
+};
 
-
-impl<'a> Walker<'a> {
-    pub(crate) fn augment_powershell(&mut self) {
-        let raw_text = String::from_utf8_lossy(self.src);
-        let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
-        let raw_lines: Vec<&str> = text.lines().collect();
-        let mut cleaned_lines: Vec<String> = Vec::new();
-        let mut code_lines: Vec<String> = Vec::new();
-        let mut in_block_comment = false;
-        let mut in_here: Option<char> = None;
-        for raw_line in text.lines() {
-            let mut clean = String::with_capacity(raw_line.len());
-            let mut code = String::with_capacity(raw_line.len());
-            let chars: Vec<char> = raw_line.chars().collect();
-            let mut q: Option<char> = None;
-            let mut i = 0;
-            if let Some(hq) = in_here {
-                if chars.len() >= 2 && chars[0] == hq && chars[1] == '@' {
-                    in_here = None;
-                    i = 2;
-                } else {
-                    cleaned_lines.push(raw_line.to_string());
-                    code_lines.push(String::new());
-                    continue;
-                }
-            }
-            while i < chars.len() {
-                if in_block_comment {
-                    if chars[i] == '#' && i + 1 < chars.len() && chars[i + 1] == '>' {
-                        in_block_comment = false;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                let ch = chars[i];
-                if let Some(qc) = q {
-                    clean.push(ch);
-                    if ch == '`' && qc == '"' && i + 1 < chars.len() {
-                        i += 1;
-                        clean.push(chars[i]);
-                        code.push(' ');
-                    } else if ch == qc {
-                        q = None;
-                        code.push(qc);
-                    } else {
-                        code.push(' ');
-                    }
-                } else {
-                    if ch == '<' && i + 1 < chars.len() && chars[i + 1] == '#' {
-                        in_block_comment = true;
-                        i += 2;
-                        continue;
-                    }
-                    if ch == '#' {
-                        break;
-                    }
-                    if ch == '@' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\'') {
-                        let tail = &chars[i + 2..];
-                        if tail.iter().all(|c| matches!(*c, ' ' | '\t' | '\r')) {
-                            in_here = Some(chars[i + 1]);
-                            clean.push(ch);
-                            clean.push(chars[i + 1]);
-                            code.push(ch);
-                            code.push(chars[i + 1]);
-                            break;
-                        }
-                    }
-                    if ch == '"' || ch == '\'' {
-                        q = Some(ch);
-                        code.push(ch);
-                    } else {
-                        code.push(ch);
-                    }
-                    clean.push(ch);
-                }
-                i += 1;
-            }
-            cleaned_lines.push(clean);
-            code_lines.push(code);
+impl Walker<'_> {
+    pub(crate) fn run_powershell(&mut self) {
+        let line = self.line_starts.len() as u32;
+        if !self.nodes.is_empty() {
+            let items = self.ps_lines(&self.children(self.stack[0].node), 0);
+            Writer::write(self, &Expr::body(items, 1, line));
         }
+        self.facts.lines = line;
+        self.facts.symbols[0].end_line = line;
+    }
 
-        let n_lines = cleaned_lines.len();
-        let is_pipe_kw = |w: &str| -> bool {
-            let wl = w.to_ascii_lowercase();
-            matches!(wl.as_str(), "if" | "for" | "foreach" | "while" | "switch" | "catch")
-        };
+    fn ps_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
+        parts.iter().find(|part| self.kind(**part) == kind).copied()
+    }
 
-        // Pass 1: Add missing `function` / `filter` / `class` / `enum` / inline
-        // class method symbols (case-insensitive, allowing dots/hyphens like
-        // `test-1` or `curl.exe`).
-        for idx in 0..n_lines {
-            let line = (idx + 1) as u32;
-            let code_tr = code_lines[idx].trim();
-            let lower = code_tr.to_ascii_lowercase();
-            let (rest, sym_kind) = if lower.starts_with("function ") {
-                (Some(&code_tr[9..]), 1u8)
-            } else if lower.starts_with("filter ") {
-                (Some(&code_tr[7..]), 1u8)
-            } else if lower.starts_with("class ") {
-                (Some(&code_tr[6..]), 2u8)
-            } else if lower.starts_with("enum ") {
-                (Some(&code_tr[5..]), 2u8)
+    /// True for the brackets, the ends and the words around the statements.
+    fn ps_is_mark(&self, id: u32) -> bool {
+        self.children(id).is_empty() && self.kind(id) != "leave_statement"
+    }
+
+    /// The statements among `parts`.
+    fn ps_lines(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
+        let mut items = Vec::new();
+        for part in parts.iter().copied().filter(|part| !self.ps_is_mark(*part)) {
+            if self.kind(part) == "attribute" {
+                items.extend(self.ps_attribute(part, depth));
             } else {
-                (None, 1u8)
-            };
-            if let Some(r) = rest {
-                let raw_nm: String = r
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | ':' | '.'))
-                    .collect();
-                let nm = raw_nm.rsplit(':').next().unwrap_or(&raw_nm);
-                if !nm.is_empty() && nm.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
-                    let mut cands = vec![nm.to_string(), nm.to_ascii_lowercase()];
-                    if let Some(dot_tail) = nm.rsplit('.').next() {
-                        if !dot_tail.is_empty()
-                            && dot_tail != nm
-                            && dot_tail.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                        {
-                            cands.push(dot_tail.to_string());
-                            cands.push(dot_tail.to_ascii_lowercase());
-                        }
-                    }
-                    // Compute the brace-balanced end line of the function/class block
-                    // so Pass 2b's `enclosing_syms` covers statements inside its body.
-                    let mut end_ln = line;
-                    {
-                        let mut bdepth = 0i32;
-                        let mut saw_open = false;
-                        for cur in idx..n_lines {
-                            for &b in code_lines[cur].as_bytes() {
-                                if b == b'{' {
-                                    bdepth += 1;
-                                    saw_open = true;
-                                } else if b == b'}' {
-                                    bdepth -= 1;
-                                }
-                            }
-                            if saw_open && bdepth <= 0 {
-                                end_ln = (cur + 1) as u32;
-                                break;
-                            }
-                            if !saw_open && cur > idx + 3 {
-                                break;
-                            }
-                        }
-                    }
-                    for cand in cands {
-                        if let Some(existing) = self.facts.symbols.iter_mut().find(|s| s.line == line && s.name == cand && s.kind == sym_kind) {
-                            if existing.end_line < end_ln {
-                                existing.end_line = end_ln;
-                            }
-                        } else {
-                            self.add_symbol(cand, String::new(), sym_kind, line, Vec::new());
-                            if let Some(last) = self.facts.symbols.last_mut() {
-                                last.end_line = end_ln;
-                            }
-                        }
-                    }
-                }
-                // Inline single-line class method: `class A { [string] foo() { ... } }`
-                if sym_kind == 2 {
-                    if let Some(brace_at) = code_tr.find('{') {
-                        let body = &code_tr[brace_at + 1..];
-                        let bb = body.as_bytes();
-                        let mut k = 0;
-                        while k < bb.len() {
-                            if bb[k] == b'(' && k > 0 {
-                                let mut end = k;
-                                while end > 0 && matches!(bb[end - 1], b' ' | b'\t') { end -= 1; }
-                                let mut st = end;
-                                while st > 0 && (bb[st - 1].is_ascii_alphanumeric() || bb[st - 1] == b'_') { st -= 1; }
-                                if st < end {
-                                    let mname = &body[st..end];
-                                    if mname.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
-                                        for cand in [mname.to_string(), mname.to_ascii_lowercase()] {
-                                            if !self.facts.symbols.iter().any(|s| s.line == line && s.name == cand && s.kind == 1) {
-                                                self.add_symbol(cand, String::new(), 1, line, Vec::new());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                }
+                items.push(self.ps_statement(part, depth));
             }
         }
+        items
+    }
 
-        let mut sym_meta: Vec<(usize, u32, u32, u8)> = self
-            .facts
-            .symbols
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(i, s)| (i, s.line, s.end_line.max(s.line), s.kind))
-            .collect();
-        sym_meta.sort_by_key(|&(_, sl, _, _)| sl);
+    fn ps_inside(&self, id: u32, depth: u32) -> Vec<Expr> {
+        self.ps_lines(&self.children(id), depth)
+    }
 
-        let enclosing_syms = |line: u32| -> Vec<usize> {
-            let mut out: Vec<usize> = vec![0];
-            let mut fns: Vec<usize> = Vec::new();
-            // A function encloses a line only inside its span: the nested
-            // functions that start earlier but end before the line used to be
-            // taken for its enclosing ones, and the row went to them.
-            for &(si, sl, el, sk) in &sym_meta {
-                if sl <= line && line <= el && sk == 1 {
-                    fns.push(si);
-                }
-            }
-            for &si in fns.iter().rev().take(2) {
-                if !out.contains(&si) { out.push(si); }
-            }
-            out
-        };
+    /// The block among `parts`.
+    fn ps_block(&self, parts: &[u32], depth: u32) -> Expr {
+        match self.ps_find(parts, "script_block") {
+            Some(block) => Expr::body(self.ps_inside(block, depth), self.line(block), self.end_line(block)),
+            None => Expr::nothing(1, 1),
+        }
+    }
 
-        // Pass 2a: Calls (paren calls, cmdlets like `Write-Host`, flags like `-Parent $x`, `[Type]::Method(`)
-        for idx in 0..n_lines {
-            let line = (idx + 1) as u32;
-            let code_tr = code_lines[idx].trim();
-            let raw_tr = raw_lines[idx].trim();
-            if code_tr.is_empty() && !(raw_tr.starts_with('#') && (raw_tr.contains('"') || raw_tr.contains('\''))) { continue; }
-            let lower_tr = code_tr.to_ascii_lowercase();
-            if lower_tr.starts_with("function ") || (lower_tr.starts_with("filter ") && code_tr.contains('{')) { continue; }
-            let targets_syms = enclosing_syms(line);
-            let trimmed_2a = cleaned_lines[idx].trim();
-            let mut line_calls: Vec<String> = Vec::new();
-            let mut add_call = |c: &str, allow_digit_start: bool| {
-                let c_keep_dash = c.trim_start_matches(['.', '-']).trim_end_matches('.');
-                let c1 = c_keep_dash.trim_end_matches('-');
-                if c1.is_empty() || is_pipe_kw(c1) { return; }
-                let ok_start = c1.bytes().next().is_some_and(|ch| {
-                    ch.is_ascii_alphabetic() || ch == b'_' || (allow_digit_start && ch.is_ascii_digit())
-                });
-                if !ok_start { return; }
-                let low = c1.to_ascii_lowercase();
-                let mut cands = vec![c1.to_string(), low.clone()];
-                if c_keep_dash != c1 {
-                    cands.push(c_keep_dash.to_string());
-                    cands.push(c_keep_dash.to_ascii_lowercase());
+    fn ps_group(&self, id: u32, depth: u32) -> Expr {
+        grouped(self.ps_inside(id, depth), self.line(id), self.end_line(id))
+    }
+
+    /// What an `if` or a loop tests.
+    fn ps_test(&self, parts: &[u32], depth: u32) -> Expr {
+        let test = self.ps_find(parts, "parenthesized_expression");
+        test.map_or_else(|| Expr::nothing(1, 1), |test| self.ps_group(test, depth))
+    }
+
+    fn ps_attribute(&self, id: u32, depth: u32) -> Option<Expr> {
+        let args = self.ps_find(&self.children(id), "call_arguments").map(|args| self.ps_given(args, depth));
+        attribute(args.unwrap_or_default(), self.line(id), self.end_line(id))
+    }
+
+    /// The values between commas in a bracket.
+    fn ps_given(&self, id: u32, depth: u32) -> Vec<Expr> {
+        let mut items = Vec::new();
+        for part in self.children(id) {
+            match self.kind(part) {
+                "expression" => items.push(self.ps_expression(part, depth)),
+                "named_value" => {
+                    let inner = self.children(part);
+                    items.extend(inner.iter().rfind(|part| self.kind(**part) == "expression").map(|value| self.ps_expression(*value, depth)));
                 }
-                if low == "this" {
-                    cands.push("self".to_string());
-                }
-                for cand in cands {
-                    if !line_calls.iter().any(|x| x == &cand) {
-                        line_calls.push(cand);
-                    }
-                }
-                if let Some(tail) = c1.rsplit('.').next() {
-                    if !tail.is_empty() && tail != c1 && !is_pipe_kw(tail)
-                        && tail.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
-                    {
-                        for cand in [tail.to_string(), tail.to_ascii_lowercase()] {
-                            if !line_calls.iter().any(|x| x == &cand) {
-                                line_calls.push(cand);
-                            }
-                        }
-                    }
-                }
-            };
-            let mut scan_ps_calls = |src_s: &str| {
-                let norm = src_s.replace("::", ".");
-                let nb = norm.as_bytes();
-                let mut pi = 0;
-                while pi < nb.len() {
-                    let from_sigil = pi > 0 && nb[pi - 1] == b'$' && nb[pi].is_ascii_digit();
-                    if nb[pi].is_ascii_alphabetic() || nb[pi] == b'_' || from_sigil {
-                        let st = pi;
-                        while pi < nb.len() && (nb[pi].is_ascii_alphanumeric() || matches!(nb[pi], b'_' | b'.' | b'-')) {
-                            pi += 1;
-                        }
-                        let tok = &norm[st..pi];
-                        let mut nxt = pi;
-                        while nxt < nb.len() && (nb[nxt] == b' ' || nb[nxt] == b'\t') { nxt += 1; }
-                        let is_paren = nxt < nb.len()
-                            && (nb[nxt] == b'('
-                                || (nxt == pi && matches!(nb[nxt], b'"' | b'\'' | b'@' | b'$' | b'[')));
-                        let is_cmd = !is_paren
-                            && nxt > pi
-                            && nxt < nb.len()
-                            && (nb[nxt].is_ascii_alphanumeric()
-                                || matches!(nb[nxt], b'$' | b'"' | b'\'' | b'-' | b'{' | b'(' | b'[' | b'@' | b'.' | b'/' | b'\\' | b'_' | b'='));
-                        if is_paren || is_cmd {
-                            add_call(tok, from_sigil);
-                        }
-                    } else {
-                        pi += 1;
-                    }
-                }
-            };
-            scan_ps_calls(code_tr);
-            if trimmed_2a.contains('"') || trimmed_2a.contains('\'') {
-                scan_ps_calls(trimmed_2a);
-            } else if code_tr.is_empty() && raw_tr.starts_with('#') {
-                scan_ps_calls(raw_tr);
-            }
-            for c in &line_calls {
-                for &si in &targets_syms {
-                    if !self.facts.symbols[si].calls.iter().any(|x| x.line == line && x.path == *c) {
-                        self.facts.symbols[si].calls.push(Call { path: c.clone(), line });
-                    }
-                }
+                _ => {}
             }
         }
+        items
+    }
 
-        // Guaranteed line-0 safe call index per symbol
-        let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
-        for sym in &mut self.facts.symbols {
-            let pos = sym.calls.len();
-            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
-            safe_call_idx.push(pos);
+    /// The statement after a keyword.
+    fn ps_rest(&self, parts: &[u32], depth: u32) -> Option<Expr> {
+        parts.iter().skip(1).find(|part| !self.ps_is_mark(**part)).map(|part| self.ps_statement(*part, depth))
+    }
+
+    fn ps_statement(&self, id: u32, depth: u32) -> Expr {
+        let (line, end) = (self.line(id), self.end_line(id));
+        if depth >= MAX_DEPTH {
+            return Expr::nothing(line, line);
         }
+        let depth = depth + 1;
 
         let ps_delta = |s: &str| -> i32 {
             let mut d = 0i32;
