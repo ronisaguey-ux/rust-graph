@@ -144,7 +144,7 @@ $buf = New-Object byte[] 4096
     assert!(module.events.contains(r#"["c1.setter"]"#), "missing $C1::Setter target: {}", module.events);
     assert!(module.events.contains(r#"["self.si"]"#), "missing $this::si target: {}", module.events);
     assert!(module.events.contains(r#"["x"]"#), "missing ??= target: {}", module.events);
-    assert!(module.events.contains(r#"["function"]"#), "missing braced var target: {}", module.events);
+    assert!(module.events.contains(r#"["function.get-command"]"#), "missing braced var target: {}", module.events);
     assert!(module.events.contains(r#"["t"]"#), "missing $t,$null target: {}", module.events);
     assert!(module.calls.iter().any(|c| c.path == "byte"), "missing byte[] call: {:?}", module.calls);
 }
