@@ -20,6 +20,11 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **Kotlin:** a setter's `field = value` keeps its name, a stray token in a lambda no
+  longer ends it, a chain of infix calls behind a lambda is part of its statement, and
+  `kotlin { … }` in a script writes its statements once. 20 of the `.kt` and `.kts`
+  files of the corpus fall back instead of 39, and none of the 20 is valid Kotlin. See
+  `docs/kotlin-remaining-classes.md`.
 - **PHP is read as a language.** Both readers cut a file into the same tokens and
   build one tree, so the passes that wrote the names of a line again are gone. No PHP
   file of the corpus falls back; without those passes 41 of the 1,575 did. Either
