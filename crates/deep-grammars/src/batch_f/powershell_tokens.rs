@@ -778,3 +778,138 @@ impl Cutter<'_> {
             self.push(Class::Word, end);
         }
     }
+
+    /// What touches the word before it.
+    fn glue(&mut self) {
+        let at = self.at;
+        if self.byte(0) == b'$' && self.byte(1) == b'(' {
+            return self.open(Bracket::Splice, 2, Body::Items, Next::Argument);
+        }
+        if let Some(end) = self.scan.variable(at) {
+            return self.push(Class::Reference, end);
+        }
+        if let Some(text) = self.scan.string(at).filter(|text| text.code) {
+            return self.text(text, Class::QuoteIn);
+        }
+        let end = self.scan.word(at);
+        if end > at {
+            self.push(Class::Piece, end);
+        } else if !self.control() {
+            self.value();
+        }
+    }
+
+    /// What only stands between a keyword and its block.
+    fn headed(&mut self, head: Head) -> bool {
+        let at = self.at;
+        match self.byte(0) {
+            b'{' => {
+                let (bracket, body) = match head {
+                    Head::Switch => (Bracket::Switch, Body::Switch),
+                    Head::Class => (Bracket::Block, Body::Class),
+                    _ => (Bracket::Block, Body::Items),
+                };
+                self.open(bracket, 1, body, Next::Start);
+            }
+            b'(' => match head {
+                Head::Based => {
+                    self.head = Some(Head::Routine);
+                    self.open(Bracket::Call, 1, Body::Values, Next::Argument);
+                }
+                Head::Routine => self.open(Bracket::Params, 1, Body::Values, Next::Argument),
+                Head::Param => self.open(Bracket::Params, 1, Body::Values, Next::Start),
+                Head::Each => self.open(Bracket::Each, 1, Body::Each, Next::Argument),
+                Head::For => self.open(Bracket::Paren, 1, Body::For, Next::Argument),
+                Head::Until => self.open(Bracket::Paren, 1, Body::Items, Next::After),
+                _ => return false,
+            },
+            b':' if head == Head::Class => self.push(Class::Colon, at + 1),
+            b':' if head == Head::Routine => {
+                self.push(Class::Colon, at + 1);
+                self.head = Some(Head::Based);
+            }
+            b',' if head == Head::Class => self.push(Class::Separator, at + 1),
+            b'[' if head == Head::Catch => match self.scan.square(at) {
+                Square::Type(end) => self.push(Class::Type, end),
+                _ => return false,
+            },
+            _ if matches!(head, Head::Class | Head::Based) => {
+                let end = self.scan.type_name(at);
+                if end == at {
+                    return false;
+                }
+                self.push(Class::Name, end);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A member of a class, or a name of an enum.
+    fn in_class(&mut self) {
+        let end = self.scan.name(self.at);
+        if end == self.at || self.scan.byte(self.at).is_ascii_digit() {
+            let typed = self.byte(0) == b'[';
+            if !self.value() {
+                self.after();
+            } else if typed && self.last == Class::Type {
+                self.mode = Mode::Member;
+            }
+            return;
+        }
+        let word = lower(&self.scan.src[self.at..end]);
+        if matches!(&word[..], b"static" | b"hidden") {
+            return self.push(Class::Modifier, end);
+        }
+        self.push(Class::Name, end);
+        (self.mode, self.head) = match self.scan.byte(self.scan.next(end)) {
+            b'(' => (Mode::Argument, Some(Head::Routine)),
+            _ => (Mode::After, None),
+        };
+    }
+
+    /// A string. The code in it is cut as code.
+    fn text(&mut self, text: Quoted, quote: Class) {
+        let mode = self.mode;
+        if !text.code {
+            return self.valued(Class::Text, text.end);
+        }
+        self.push(quote, text.start);
+        let mut next = text.start;
+        while next < text.close {
+            let code = self.scan.starts(next, b"$(");
+            let end = match self.scan.byte(next) {
+                b'`' => {
+                    next = self.scan.letter(next + 1).min(text.close);
+                    continue;
+                }
+                b'$' if code => self.scan.code(next, self.depth).filter(|_| self.depth < MAX_NESTED),
+                b'$' => self.scan.variable(next),
+                _ => None,
+            };
+            let Some(end) = end.filter(|end| *end <= text.close) else {
+                next = self.scan.letter(next).min(text.close);
+                continue;
+            };
+            self.piece(next);
+            if code {
+                self.push(Class::Open(Bracket::Splice), next + 2);
+                cut_from(&self.scan.src[..end - 1], next + 2, self.depth + 1, &mut self.out);
+                self.at = end - 1;
+                self.push(Class::Close(Bracket::Splice), end);
+            } else {
+                self.push(Class::Reference, end);
+            }
+            next = end;
+        }
+        self.piece(text.close);
+        self.push(if quote == Class::Quote { Class::Unquote } else { Class::UnquoteIn }, text.end);
+        self.mode = if mode == Mode::Argument { mode } else { Mode::After };
+    }
+
+    fn piece(&mut self, end: usize) {
+        if end > self.at {
+            self.push(Class::Piece, end);
+        }
+    }
+}
