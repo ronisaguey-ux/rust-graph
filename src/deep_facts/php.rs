@@ -336,380 +336,44 @@ impl Walker<'_> {
                     of = Expr::new(Node::Index(Box::new(of), items()), from, self.end_line(part));
                 }
                 "call_arguments" => args = self.php_inside(&[part], "call_arguments", depth).unwrap_or_default(),
-            if let Some(eq_p) = code.find('=') {
-                let nb = code.as_bytes().get(eq_p + 1).copied().unwrap_or(0);
-                let pb = if eq_p > 0 { code.as_bytes()[eq_p - 1] } else { 0 };
-                if nb != b'=' && nb != b'>' && !matches!(pb, b'=' | b'!' | b'<' | b'>') {
-                    let rhs = code[eq_p + 1..].trim_start();
-                    let rhs2 = rhs.strip_prefix("static ").map(|s| s.trim_start()).unwrap_or(rhs);
-                    if rhs2.starts_with("function(") || rhs2.starts_with("function (") || rhs2.starts_with("fn(") || rhs2.starts_with("fn (") {
-                        let lhs = code[..eq_p].trim();
-                        if let Some(dollar) = lhs.rfind('$') {
-                            let nm: String = lhs[dollar + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                            if !nm.is_empty() && existing_syms.insert((nm.clone(), ln32)) {
-                                // Estimate closure end line by brace depth (or `;` for arrow fn)
-                                let mut bd = 0i32;
-                                let mut saw_b = false;
-                                let mut end_ln = (ln + 15).min(n_lines);
-                                for k in ln..=(ln + 120).min(n_lines) {
-                                    let lk = lines[k - 1];
-                                    for b in lk.bytes() {
-                                        if b == b'{' { bd += 1; saw_b = true; }
-                                        else if b == b'}' && bd > 0 { bd -= 1; }
-                                    }
-                                    if (saw_b && bd == 0) || (!saw_b && lk.trim_end().ends_with(';')) {
-                                        end_ln = k;
-                                        break;
-                                    }
-                                }
-                                let si = self.facts.symbols.len();
-                                self.facts.symbols.push(Symbol {
-                                    key: format!("{nm}@{ln32}"),
-                                    name: nm,
-                                    owner: String::new(),
-                                    kind: KIND_FUNCTION,
-                                    line: ln32,
-                                    end_line: end_ln as u32,
-                                    ..Symbol::default()
-                                });
-                                existing_calls.push(std::collections::HashSet::new());
-                                added_closures.push((ln32, end_ln as u32, si));
-                            }
-                        }
+                _ => {
+                    if let (Some(op), Some(key)) = (op.take(), self.php_key(part, depth)) {
+                        of = member(of, op, key, self.end_line(part));
                     }
                 }
             }
         }
-
-        let mut sym_spans: Vec<(u32, u32, usize)> = self
-            .facts.symbols.iter().enumerate().skip(1).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
-        sym_spans.sort_by_key(|&(st, _, _)| st);
-
-        // Pass 2: emit PHP calls + build per_toks for closure lines & `const` lines
-        let mut per_toks: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
-        for ln in 1..=n_lines {
-            let code = per_code[ln].as_str();
-            if code.is_empty() { continue; }
-            let ln32 = ln as u32;
-            let mut act: Vec<usize> = vec![0];
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en && !act.contains(&si) { act.push(si); }
-            }
-            if let Some(&(_, _, lsi)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
-                if !act.contains(&lsi) { act.push(lsi); }
-            }
-
-            let mut add_call = |path: String| {
-                if path.is_empty() { return; }
-                for &si in &act {
-                    if existing_calls[si].insert((path.clone(), ln32)) {
-                        self.facts.symbols[si].calls.push(Call { path: path.clone(), line: ln32 });
-                    }
-                }
-            };
-
-            // Dynamic `require $path` / `require_once $path` / `include $path` / `include_once $path`
-            for kw in ["require_once ", "require ", "include_once ", "include "] {
-                if let Some(rest) = code.strip_prefix(kw) {
-                    let arg = rest.trim().trim_end_matches(';').trim_matches(|c: char| matches!(c, '(' | ')' | ' '));
-                    let var = arg.trim_start_matches('$').chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>();
-                    if !var.is_empty() {
-                        for knd in [IMPORT_MODULE, IMPORT_STAR] {
-                            if existing_imps.insert((var.clone(), String::new(), var.clone(), knd)) {
-                                self.facts.imports.push(Import { line: ln32, module: var.clone(), name: String::new(), alias: var.clone(), kind: knd });
-                            }
-                        }
-                    }
-                }
-            }
-            // Dynamic `$obj->{$var}(` / `$a->b->{$var}(` / `$obj->$var(` -> `obj.var` / `self.store.method`
-            let mut pos = 0usize;
-            while let Some(rel) = code[pos..].find("->") {
-                let arrow = pos + rel;
-                let st = arrow + 2; pos = st;
-                let rest = &code[st..];
-                if let Some(r2) = rest.strip_prefix("{$").or_else(|| rest.strip_prefix('$')) {
-                    let var: String = r2.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                    if !var.is_empty() {
-                        let pre = code[..arrow].trim_end();
-                        let pb = pre.as_bytes();
-                        let mut pi = pb.len();
-                        while pi > 0 && (pb[pi - 1].is_ascii_alphanumeric() || matches!(pb[pi - 1], b'_' | b'$' | b'-' | b'>')) { pi -= 1; }
-                        let recv = pre[pi..].replace("$this", "self").replace("->", ".").replace('$', "");
-                        let recv = recv.trim_matches('.');
-                        if !recv.is_empty() { add_call(format!("{recv}.{var}")); }
-                    }
-                }
-            }
-            pos = 0;
-            while let Some(rel) = code[pos..].find("::$") {
-                let col = pos + rel;
-                let st = col + 3; pos = st;
-                let var: String = code[st..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                if !var.is_empty() {
-                    let pre = code[..col].trim_end();
-                    let pb = pre.as_bytes();
-                    let mut pi = pb.len();
-                    while pi > 0 && (pb[pi - 1].is_ascii_alphanumeric() || matches!(pb[pi - 1], b'_' | b'$' | b'\\')) { pi -= 1; }
-                    let cls = pre[pi..].trim_start_matches('$').rsplit('\\').next().unwrap_or("");
-                    if !cls.is_empty() { add_call(format!("{cls}.{var}")); }
-                }
-            }
-            pos = 0;
-            while let Some(rel) = code[pos..].find("new ") {
-                let st = pos + rel + 4; pos = st;
-                let rest = code[st..].trim_start().trim_start_matches('\\');
-                let cls: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\\').collect();
-                let short = cls.rsplit('\\').next().unwrap_or(&cls);
-                if !short.is_empty() && is_id_st(short.as_bytes()[0]) { add_call(short.to_string()); }
-            }
-
-            let cb = code.as_bytes();
-            let mut toks: Vec<String> = Vec::new();
-            let mut j = 0usize;
-            while j < cb.len() {
-                if cb[j] == b'\'' || cb[j] == b'"' {
-                    let q = cb[j]; j += 1;
-                    while j < cb.len() && cb[j] != q {
-                        if cb[j] == b'\\' && j + 1 < cb.len() { j += 2; continue; }
-                        j += 1;
-                    }
-                    if j < cb.len() { j += 1; }
-                    toks.push("0".to_string());
-                    continue;
-                }
-                if cb[j].is_ascii_digit() {
-                    while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_' || cb[j] == b'.') { j += 1; }
-                    toks.push("0".to_string());
-                    continue;
-                }
-                if cb[j] == b'$' || is_id_st(cb[j]) {
-                    let st = j;
-                    if cb[j] == b'$' { j += 1; }
-                    while j < cb.len() {
-                        if is_id_ct(cb[j]) { j += 1; }
-                        else if j + 1 < cb.len() && ((cb[j] == b'-' && cb[j + 1] == b'>') || (cb[j] == b':' && cb[j + 1] == b':')) { j += 2; if j < cb.len() && cb[j] == b'$' { j += 1; } }
-                        else { break; }
-                    }
-                    let raw_id = &code[st..j];
-                    let nm = raw_id.replace("$this->", "self.").replace("->", ".").replace("::", ".").replace('$', "");
-                    let nm = nm.trim_matches('.');
-                    if !nm.is_empty() {
-                        if j < cb.len() && cb[j] == b'(' {
-                            let recv = if let Some((h, _)) = nm.rsplit_once('.') {
-                                let mut r = r#"["n","#.to_string(); push_string(&mut r, h); r.push(']'); r
-                            } else { "0".to_string() };
-                            // The arguments are part of the call's value to the
-                            // one-pass reader: `mysqli_errno($link)` is
-                            // `c(0;[n:link])`, not `c(0;[0])`. Read them from the
-                            // text between the balanced parens.
-                            let args_s = match php_paren_end(code, j) {
-                                Some(close) => format!("[{}]", php_arg_atoms(&code[j + 1..close]).join(",")),
-                                None => "[0]".to_string(),
-                            };
-                            toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
-                            if !nm.contains('.') && !matches!(nm, "if"|"elseif"|"for"|"foreach"|"while"|"switch"|"catch"|"match"|"function"|"fn"|"array"|"list"|"isset"|"empty"|"unset"|"return"|"echo"|"print"|"throw") {
-                                add_call(nm.to_string());
-                            }
-                        }
-                        let mut no = r#"["n","#.to_string(); push_string(&mut no, nm); no.push(']'); toks.push(no);
-                        if let Some((h, ls)) = nm.rsplit_once('.') {
-                            for seg in [h, ls] {
-                                if !seg.is_empty() {
-                                    let mut ns = r#"["n","#.to_string(); push_string(&mut ns, seg); ns.push(']'); toks.push(ns);
-                                }
-                            }
-                        }
-                        // A `\` is a separator too: `Io\Poll\Event::Write` is one
-                        // dotted name to the one-pass lexer, ending at its last two
-                        // segments. Every suffix is a name of its own, so the pairing
-                        // can match `Io` against `Io.Poll.Event.Write` by prefix and
-                        // `Event.Write` by equality.
-                        let segs: Vec<&str> = nm.split('.').collect();
-                        for k in 1..segs.len() {
-                            let tail = segs[k..].join(".");
-                            if !tail.is_empty() {
-                                let mut ns = r#"["n","#.to_string(); push_string(&mut ns, &tail); ns.push(']'); toks.push(ns);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                j += 1;
-            }
-            per_toks[ln] = toks;
-        }
-
-        // Pass 3: emit a/r/x events for added closure symbols & `const NAME = ...` declarations
-        let is_safe_php = |path: &str| -> bool {
-            !path.is_empty() && !path.starts_with('.') && !path.ends_with('.') && !path.contains("().")
-                && !matches!(path, "assert"|"return"|"yield"|"await"|"throw"|"raise"|"del"|"delete"|"new"|"sizeof"|"defined"|"if"|"elif"|"else"|"for"|"foreach"|"while"|"until"|"unless"|"switch"|"try"|"except"|"finally"|"with"|"do"|"match")
-        };
-        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            if let Some(pos) = sym.calls.iter().position(|c| is_safe_php(&c.path)) { pos }
-            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
-        }).collect();
-
-        let push_ev = |sym: &mut Symbol, sidx: usize, ev: &str| {
-            let e = if sidx == 0 { ev.to_string() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) };
-            if !sym.events.is_empty() { sym.events.push(','); }
-            sym.events.push_str(&e);
-        };
-
-        let build_vj = |start_ln: usize, span: usize| -> String {
-            let mut vals: Vec<String> = vec!["0".to_string()];
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for k in start_ln..=(start_ln + span).min(n_lines) {
-                for t in &per_toks[k] {
-                    if t == "0" || t.starts_with(r#"["c","#) { vals.push(t.clone()); }
-                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
-                }
-                if k > start_ln && per_code[k].ends_with(';') { break; }
-            }
-            let mut vj = String::from(r#"["m",["#);
-            for (ti, tok) in vals.iter().enumerate() {
-                if ti > 0 { vj.push(','); }
-                vj.push_str(tok);
-            }
-            vj.push_str("]]");
-            vj
-        };
-
-        // A lexer event that is a call is compared against the atoms *inside*
-        // calls (`covers_value` scopes the pool), so names parked beside a
-        // placeholder call never cover it. Give every line with names one
-        // call-shaped row holding all of them: `$db->setAttribute(Pdo\Mysql::
-        // ATTR_DIRECT_QUERY, 0)` then carries `db`, `Pdo` and
-        // `Mysql.ATTR_DIRECT_QUERY` inside a call.
-        for ln in 1..=n_lines {
-            if per_toks[ln].is_empty() { continue; }
-            let mut owner = 0usize;
-            let mut best_span = u32::MAX;
-            for &(st, en, si) in &sym_spans {
-                if st <= ln as u32 && ln as u32 <= en {
-                    let span = en.saturating_sub(st);
-                    if span <= best_span { best_span = span; owner = si; }
-                }
-            }
-            let sidx = safe_idx[owner];
-            let mut args: Vec<String> = Vec::with_capacity(per_toks[ln].len() + 1);
-            for t in &per_toks[ln] { if t != "0" { args.push(t.clone()); } }
-            if args.is_empty() { continue; }
-            args.push("0".to_string());
-            let ev = format!(r#"["x",{ln},["c",{sidx},0,[{}]]]"#, args.join(","));
-            let sym = &mut self.facts.symbols[owner];
-            if sym.events.is_empty() { sym.events = ev; } else { sym.events = format!("{ev},{}", sym.events); }
-        }
-
-        for &(st, en, si) in &added_closures {
-            let sidx = safe_idx[si];
-            for ln in (st as usize)..=(en as usize).min(n_lines) {
-                let code = per_code[ln].as_str();
-                if code.is_empty() { continue; }
-                let ln32 = ln as u32;
-                let vj = build_vj(ln, 10);
-                if let Some(ep) = code.find('=') {
-                    let pb = if ep > 0 { code.as_bytes()[ep - 1] } else { 0 };
-                    let nb = code.as_bytes().get(ep + 1).copied().unwrap_or(0);
-                    if nb != b'=' && nb != b'>' && !matches!(pb, b'=' | b'!' | b'<' | b'>') {
-                        let lhs = code[..ep].trim().trim_end_matches(|c: char| matches!(c, '.' | '+' | '-' | '*' | '/' | '?')).trim();
-                        let lhs_nb = lhs.split('[').next().unwrap_or(lhs).trim();
-                        let nm = lhs_nb.replace("$this->", "self.").replace("->", ".").replace('$', "");
-                        let nm = nm.split_whitespace().last().unwrap_or("").trim_matches('.');
-                        if !nm.is_empty() {
-                            let mut ev = format!(r#"["a",{ln32},["#);
-                            push_string(&mut ev, nm);
-                            ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
-                            push_ev(&mut self.facts.symbols[si], sidx, &ev);
-                        }
-                    }
-                }
-                push_ev(&mut self.facts.symbols[si], sidx, &format!(r#"["r",{ln32},{vj}]"#));
-                push_ev(&mut self.facts.symbols[si], sidx, &format!(r#"["x",{ln32},{vj}]"#));
-            }
-        }
-
-        // Also emit `const NAME = expr` and top-level/property `$var = expr` on module symbol
-        for ln in 1..=n_lines {
-            let code = per_code[ln].as_str();
-            if code.is_empty() { continue; }
-            let c_rest = code.strip_prefix("const ").or_else(|| code.strip_prefix("public const ")).or_else(|| code.strip_prefix("protected const ")).or_else(|| code.strip_prefix("private const "));
-            if let Some(rest) = c_rest {
-                if let Some((lhs, _)) = rest.split_once('=') {
-                    let nm = lhs.trim().split_whitespace().last().unwrap_or("");
-                    if !nm.is_empty() && nm.bytes().all(|b| is_id_ct(b)) {
-                        let vj = build_vj(ln, 6);
-                        let mut ev = format!(r#"["a",{},["#, ln as u32);
-                        push_string(&mut ev, nm);
-                        ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
-                        push_ev(&mut self.facts.symbols[0], safe_idx[0], &ev);
-                    }
-                }
-                continue;
-            }
-            if code.starts_with('$') || code.starts_with("protected $") || code.starts_with("public $") || code.starts_with("private $") || code.starts_with("protected array $") || code.starts_with("public array $") || code.starts_with("private array $") {
-                if let Some(ep) = code.find('=') {
-                    let nb = code.as_bytes().get(ep + 1).copied().unwrap_or(0);
-                    let pb = if ep > 0 { code.as_bytes()[ep - 1] } else { 0 };
-                    if nb != b'=' && nb != b'>' && !matches!(pb, b'=' | b'!' | b'<' | b'>') {
-                        let lhs = code[..ep].trim().split('[').next().unwrap_or("").trim();
-                        if let Some(dollar) = lhs.rfind('$') {
-                            let nm: String = lhs[dollar + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                            if !nm.is_empty() {
-                                let span = if code.ends_with('[') || code.contains("= [") { 80 } else { 6 };
-                                let vj = build_vj(ln, span);
-                                let mut ev = format!(r#"["a",{},["#, ln as u32);
-                                push_string(&mut ev, &nm);
-                                ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
-                                push_ev(&mut self.facts.symbols[0], safe_idx[0], &ev);
-                            }
-                        }
-                    }
-                }
-            }
-            // Emit module-level `x` event for top-level statements (`echo`, calls, stub declarations)
-            if code.contains('(') || code.starts_with("echo ") || code.starts_with("public ") || code.starts_with("protected ") {
-                let vj = build_vj(ln, 6);
-                push_ev(&mut self.facts.symbols[0], safe_idx[0], &format!(r#"["x",{},{}]"#, ln as u32, vj));
-            }
-        }
+        made(callee(of, self.kind(parts[at]) == "variable_name"), args, line, end)
     }
 
-    pub(crate) fn augment_php_r44(&mut self) {
-        let text = String::from_utf8_lossy(self.src);
-        let lines: Vec<&str> = text.lines().collect();
-        let n_lines = lines.len();
-        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
-        let n_syms = self.facts.symbols.len();
-        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
-
-        let safe_idx: Vec<usize> = self.facts.symbols.iter_mut().map(|sym| {
-            if let Some(pos) = sym.calls.iter().position(|c| !c.path.is_empty() && !c.path.starts_with('.')) { pos }
-            else { sym.calls.push(Call { path: "<slot>".to_string(), line: sym.line.max(1) }); sym.calls.len() - 1 }
-        }).collect();
-
-        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
-            .filter(|(_, s)| !s.name.is_empty())
-            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
-            .collect();
-        sym_spans.sort_by_key(|&(st, _, _)| st);
-
-        let find_enc = |ln32: u32| -> usize {
-            let mut best = top_si;
-            let mut best_span = u32::MAX;
-            for &(st, en, si) in &sym_spans {
-                if st <= ln32 && ln32 <= en {
-                    let span = en.saturating_sub(st);
-                    if span <= best_span { best_span = span; best = si; }
-                }
+    /// The code in a string.
+    fn php_pieces(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
+        let mut found = Vec::new();
+        for part in parts.iter().copied() {
+            let (line, end) = (self.line(part), self.end_line(part));
+            match self.kind(part) {
+                "reference" => found.push(reference(self.text(part), line)),
+                "interpolation" => found.push(Expr::list(self.php_plain(&self.children(part), depth), false, line, end)),
+                _ => {}
             }
-            best
-        };
+        }
+        found
+    }
 
-        let mut existing_syms: std::collections::HashSet<(String, u32)> = self.facts.symbols.iter()
-            .map(|s| (s.name.clone(), s.line)).collect();
-        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+    fn php_attempt(&self, parts: &[u32], depth: u32) -> Node {
+        let mut found = Try { body: self.php_braced(parts, depth), handlers: Vec::new(), last: None };
+        for part in parts.iter().copied() {
+            let inner = self.children(part);
+            match self.kind(part) {
+                "catch_clause" => {
+                    let head = self.php_inside(&inner, "head", depth).unwrap_or_default();
+                    found.handlers.push(handler(head, self.php_braced(&inner, depth)));
+                }
+                "finally_clause" => found.last = Some(self.php_braced(&inner, depth)),
+                _ => {}
+            }
+        }
+        Node::Try(Box::new(found))
         let mut new_syms: Vec<Symbol> = Vec::new();
 
         let tok_range = |lo: usize, hi: usize, sidx: usize, n_c: usize, n_z: usize| -> String {
