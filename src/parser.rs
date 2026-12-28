@@ -276,10 +276,6 @@ pub struct Parser<'a> {
     facts: Facts,
     /// A branch whose block just closed; the next word decides if it goes on.
     closed_branch: bool,
-    /// The line of the block that just closed, so a bare `name { … }` opening
-    /// a block on that same line continues the expression above it
-    /// (`} builder {`).
-    closed_line: u32,
     /// The next `{` belongs to an arm of the open branch.
     rearmed: bool,
     /// The statement being read is a bodyless declaration: nothing followed it
@@ -332,7 +328,6 @@ pub fn parse(src: &[u8], lang: &'static Language) -> Facts {
         frames: Vec::with_capacity(8),
         facts: Facts { tag: lang.tag.to_string(), ..Facts::default() },
         closed_branch: false,
-        closed_line: 0,
         rearmed: false,
         bodyless: false,
         pending: None,
@@ -3454,14 +3449,6 @@ impl<'a> Parser<'a> {
     }
 
     fn open_block(&mut self) {
-        // A bare name opening a block right after a lambda block closed is the
-        // infix call that continues the expression above it (`} builder {` in
-        // `fn("x") { … } builder { … }`): the CST folds it in and writes
-        // nothing, while the one-pass reader filed `x n:builder` — 20 files of
-        // the kotlin dump.
-        let closed_line = std::mem::take(&mut self.closed_line);
-        let after_lambda = closed_line != 0
-            && self.stmt.first().is_some_and(|token| token.line == closed_line);
         let mut stmt = std::mem::take(&mut self.stmt);
         // `Pat if guard => {`: an arm header is a pattern and a guard, and the
         // guard is an expression whose calls are facts. The header opens the
@@ -3752,14 +3739,10 @@ impl<'a> Parser<'a> {
         } else {
             let typedef_block = matches!(self.lang.tag, "C" | "CPP" | "OBJC")
                 && self.head_word(&stmt).as_deref() == Some("typedef");
-            let infix_tail = self.lang.tag == "KT"
-                && after_lambda
-                && stmt.len() == 1
-                && stmt[0].kind == Kind::Ident;
             // `macro name {`: a definition header names no value; the
             // rules are read as a type body (see `decl_macro_head`).
             let decl_macro = self.lang.tag == "RS" && self.decl_macro_head(&stmt);
-            if !infix_tail && !decl_macro {
+            if !decl_macro {
                 self.statement(&stmt);
             }
             let symbol = self.top().symbol;
@@ -4381,7 +4364,6 @@ impl<'a> Parser<'a> {
         if self.frames.len() <= 1 {
             return;
         }
-        self.closed_line = self.last_line;
         if self.top().kind == FrameKind::Control {
             self.closed_branch = true;
             return;
@@ -7872,6 +7854,15 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "KT" && self.kotlin_continues(stmt) {
             return;
         }
+        // `} builder {`, `} to listOf(1)`, `} override base.translator applyIf {`:
+        // the infix call goes on with the value its lambda closed, whose event
+        // stands on the line it began. Read as a statement, the rest of the
+        // chain called its first name a value the CST never writes. What the
+        // operands call is still read.
+        if self.lang.tag == "KT" && self.kotlin_infix_tail(stmt) {
+            self.values(&stmt[1..]);
+            return;
+        }
         // `A,` / `B;` / `}`: an enum's entry list arriving as one statement,
         // because the `;` that closes it ends the statement the entry lines
         // began. No Kotlin statement is a bare comma-separated list of names,
@@ -8325,6 +8316,17 @@ impl<'a> Parser<'a> {
         stmt.first().is_some_and(|token| {
             token.kind == Kind::Op && matches!(self.raw(token), b"?" | b"?." | b"&&" | b"||" | b"." | b"<")
         })
+    }
+
+    /// `} to b`, `} builder {`: a name right behind the brace of a lambda, with
+    /// its operand. Two statements on one line need a `;`, so the name is an
+    /// infix function.
+    fn kotlin_infix_tail(&self, stmt: &[Token]) -> bool {
+        let [name, rest @ ..] = stmt else { return false };
+        let before = self.src[..name.start as usize].iter().rposition(|byte| !matches!(byte, b' ' | b'\t'));
+        name.kind == Kind::Ident
+            && before.is_some_and(|at| self.src[at] == b'}')
+            && rest.first().is_none_or(|operand| operand.kind != Kind::Op || (self.is_op(operand, b"(") && operand.start > name.end))
     }
 
     /// `task ->`, `(a, b), _ ->`, `Kind.A, is B ->`: what the arrow of a lambda
