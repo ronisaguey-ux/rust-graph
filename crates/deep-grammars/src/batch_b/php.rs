@@ -443,66 +443,8 @@ fn keyword(text: &[u8]) -> Kind {
     }
 }
 
-        (b'=', b'=', _) => (EQ, 2),
-        (b'!', b'=', _) => (NE, 2),
-        (b'<', b'>', _) => (ANGLE_NE, 2),
-        (b'<', b'=', _) => (LE, 2),
-        (b'>', b'=', _) => (GE, 2),
-        (b'&', b'&', _) => (ANDAND, 2),
-        (b'|', b'|', _) => (OROR, 2),
-        (b'?', b'?', _) => (NULLISH, 2),
-        (b'+', b'+', _) => (INCREMENT, 2),
-        (b'-', b'-', _) => (DECREMENT, 2),
-        (b'+', b'=', _) => (PLUS_EQ, 2),
-        (b'-', b'=', _) => (MINUS_EQ, 2),
-        (b'*', b'=', _) => (STAR_EQ, 2),
-        (b'/', b'=', _) => (SLASH_EQ, 2),
-        (b'.', b'=', _) => (DOT_EQ, 2),
-        (b'%', b'=', _) => (PERCENT_EQ, 2),
-        (b'&', b'=', _) => (AMP_EQ, 2),
-        (b'|', b'=', _) => (PIPE_EQ, 2),
-        (b'^', b'=', _) => (CARET_EQ, 2),
-        (b'(', ..) => match cast(c) {
-            Some(kind) => (kind, 0),
-            None => (LPAREN, 1),
-        },
-        (b')', ..) => (RPAREN, 1),
-        (b'[', ..) => (LBRACKET, 1),
-        (b']', ..) => (RBRACKET, 1),
-        (b'{', ..) => (LBRACE, 1),
-        (b'}', ..) => (RBRACE, 1),
-        (b';', ..) => (SEMI, 1),
-        (b',', ..) => (COMMA, 1),
-        (b':', ..) => (COLON, 1),
-        (b'.', ..) => (DOT, 1),
-        (b'\\', ..) => (BACKSLASH, 1),
-        (b'?', ..) => (QUESTION, 1),
-        (b'@', ..) => (AT, 1),
-        (b'=', ..) => (ASSIGN, 1),
-        (b'+', ..) => (PLUS, 1),
-        (b'-', ..) => (MINUS, 1),
-        (b'*', ..) => (STAR, 1),
-        (b'/', ..) => (SLASH, 1),
-        (b'%', ..) => (PERCENT, 1),
-        (b'|', ..) => (PIPE, 1),
-        (b'&', ..) => (AMP, 1),
-        (b'^', ..) => (CARET, 1),
-        (b'~', ..) => (TILDE, 1),
-        (b'!', ..) => (BANG, 1),
-        (b'<', ..) => (LT, 1),
-        (b'>', ..) => (GT, 1),
-        _ => {
-            c.bump_char();
-            return UNKNOWN;
-        }
-    };
-    c.bump_n(width);
-    kind
-}
-
 #[cfg(test)]
-mod real_world {
-    use std::collections::BTreeMap;
+mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -511,220 +453,138 @@ mod real_world {
     use crate::deep::tree::{HAS_ERROR, TOKEN};
     use crate::deep::{Budget, Workspace};
 
-    fn php_files(root: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(root) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                php_files(&path, out);
-            } else if path.extension().is_some_and(|ext| ext == "php") {
-                out.push(path);
-            }
-        }
-    }
-
-    fn errors_of(src: &[u8]) -> Vec<(usize, usize)> {
-        let mut workspace = Workspace::default();
-        let Ok(outcome) = workspace.parse(src, &PHP, &Budget::default()) else { return Vec::new() };
-        assert!(outcome.complete(), "the parse did not finish");
-        let nodes = &workspace.tree.nodes;
-        (0..nodes.len())
-            .filter(|&index| nodes[index].kind == ERROR || nodes[index].flags & HAS_ERROR != 0 && nodes[index].flags & TOKEN != 0)
-            .map(|index| (nodes[index].start as usize, nodes[index].end as usize))
-            .collect()
-    }
-
-    /// `(clean files, total files, one sample per bucket, buckets by the first
-    /// word of a failing file's first error)`.
-    fn census(root: &Path) -> (usize, usize, Vec<String>, Vec<(usize, String, String)>) {
-        let mut files = Vec::new();
-        php_files(root, &mut files);
-        files.sort();
-        let mut clean = 0usize;
-        let mut samples = Vec::new();
-        let mut histogram: BTreeMap<String, (usize, String)> = BTreeMap::new();
-        for path in &files {
-            let Ok(src) = fs::read(path) else { continue };
-            let text = String::from_utf8_lossy(&src);
-            let errors = errors_of(&src);
-            if errors.is_empty() {
-                clean += 1;
-                continue;
-            }
-            let (start, end) = errors[0];
-            let snippet: String = text.get(start..end).unwrap_or("").chars().take(70).collect();
-            let key = snippet.split_whitespace().next().unwrap_or("<empty>").to_string();
-            let entry = histogram.entry(key).or_insert((0, format!("{}: {:?}", path.display(), snippet)));
-            entry.0 += 1;
-            if samples.len() < 30 {
-                samples.push(format!("{}: {:?}", path.display(), snippet));
-            }
-        }
-        let mut rows: Vec<(usize, String, String)> = histogram.into_iter().map(|(key, (count, sample))| (count, key, sample)).collect();
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        (clean, files.len(), samples, rows)
-    }
-
-    /// The real-world measure: how many files of a PHP corpus parse with no
-    /// error node, and what the first error of each remaining file is.
-    ///
-    /// `PHP_CORPUS=<dir> cargo test -p deep-grammars -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn census_of_a_real_php_corpus() {
-        let root = std::env::var("PHP_CORPUS").unwrap_or_else(|_| "/tmp/opencode/php-corpus".to_string());
-        let (clean, total, _samples, rows) = census(Path::new(&root));
-        println!("php corpus {root}: {clean}/{total} files parse with no error node");
-        for (count, key, sample) in rows.iter().take(25) {
-            println!("{count:5}  {key:28} first: {:?}", sample.replace('\n', "\\n"));
-        }
-        assert!(total > 0, "{root}: no PHP files");
-    }
-
-    /// One file, its error nodes and the path that leads to each, with the line
-    /// each starts on: `PHP_TRACE=<file> cargo test ... --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn trace_one_file() {
-        let Ok(path) = std::env::var("PHP_TRACE") else { return };
-        let src = fs::read(&path).unwrap();
-        let text = String::from_utf8_lossy(&src).into_owned();
-        let mut workspace = Workspace::default();
-        workspace.parse(&src, &PHP, &Budget::default()).unwrap();
-        let nodes = &workspace.tree.nodes;
-        let mut parent = vec![0usize; nodes.len()];
-        let mut open: Vec<usize> = vec![0];
-        for index in 1..nodes.len() {
-            while open.len() > 1 && nodes[*open.last().unwrap()].subtree_end as usize <= index {
-                open.pop();
-            }
-            parent[index] = *open.last().unwrap();
-            open.push(index);
-        }
-        let line_of = |at: usize| text[..at.min(text.len())].bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let mut shown = 0;
-        for (index, node) in nodes.iter().enumerate() {
-            if !(node.kind == ERROR || node.flags & HAS_ERROR != 0 && node.flags & TOKEN != 0) {
-                continue;
-            }
-            let mut ancestors = Vec::new();
-            let mut at = index;
-            while at != 0 {
-                at = parent[at];
-                ancestors.push(PHP.name(nodes[at].kind));
-            }
-            ancestors.reverse();
-            println!(
-                "line {}: {:?} in [{}]",
-                line_of(node.start as usize),
-                text.get(node.start as usize..node.end as usize).unwrap_or("").chars().take(120).collect::<String>(),
-                ancestors.join(" > ")
-            );
-            shown += 1;
-            if shown == 25 {
-                break;
-            }
-        }
-        println!("{shown} error nodes in {} nodes", nodes.len());
-    }
-
-    #[test]
-    fn the_census_reads_an_empty_directory_as_zero() {
-        assert_eq!(census(Path::new("/nonexistent/php")).1, 0);
-    }
-}
-
-#[cfg(test)]
-mod fixtures {
-    use std::fs;
-    use std::path::PathBuf;
-
-    use super::PHP;
-    use crate::deep::syntax::ERROR;
-    use crate::deep::tree::{HAS_ERROR, TOKEN};
-    use crate::deep::{Budget, Workspace};
-
     fn read(name: &str) -> String {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-        let root = if root.is_dir() {
-            root
-        } else {
-            // Compiled by `rust-graph` through `#[path]` too; see `batch_a`.
-            std::path::Path::new(file!()).parent().map(|dir| dir.join("../../fixtures")).unwrap_or(root)
-        };
-        let path = root.join(name);
+        // Compiled by `rust-graph` through `#[path]` too; see `batch_a`.
+        let near = || Path::new(file!()).parent().map_or_else(PathBuf::new, |dir| dir.join("../../fixtures"));
+        let path = if root.is_dir() { root } else { near() }.join(name);
         fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"))
     }
 
-    /// The text of every node of `kind`, in tree order.
+    /// The nodes and tokens of a file: the kind, the text, and whether it is
+    /// damaged.
+    fn nodes(src: &str) -> Vec<(&'static str, &str, bool)> {
+        let mut workspace = Workspace::default();
+        let outcome = workspace.parse(src.as_bytes(), &PHP, &Budget::default()).unwrap();
+        assert!(outcome.complete(), "the parse did not finish on {src:?}");
+        let damaged = |kind, flags| kind == ERROR || flags & HAS_ERROR != 0 && flags & TOKEN != 0;
+        let nodes = workspace.tree.nodes.iter();
+        nodes.map(|node| (PHP.name(node.kind), &src[node.start as usize..node.end as usize], damaged(node.kind, node.flags))).collect()
+    }
+
     fn spans<'s>(src: &'s str, kind: &str) -> Vec<&'s str> {
-        let mut workspace = Workspace::default();
-        workspace.parse(src.as_bytes(), &PHP, &Budget::default()).unwrap();
-        let nodes = &workspace.tree.nodes;
-        (0..nodes.len())
-            .filter(|&index| nodes[index].flags & TOKEN == 0 && PHP.name(nodes[index].kind) == kind)
-            .map(|index| &src[nodes[index].start as usize..nodes[index].end as usize])
-            .collect()
+        nodes(src).into_iter().filter(|node| node.0 == kind).map(|node| node.1).collect()
     }
 
-    /// The text of every token of `kind`, in lexer order: the leaves a rule
-    /// keeps for themselves, such as a heredoc's terminator or inline HTML.
-    fn tokens<'s>(src: &'s str, kind: &str) -> Vec<&'s str> {
-        let mut workspace = Workspace::default();
-        workspace.parse(src.as_bytes(), &PHP, &Budget::default()).unwrap();
-        let nodes = &workspace.tree.nodes;
-        (0..nodes.len())
-            .filter(|&index| nodes[index].flags & TOKEN != 0 && PHP.name(nodes[index].kind) == kind)
-            .map(|index| &src[nodes[index].start as usize..nodes[index].end as usize])
-            .collect()
+    fn errors(src: &str) -> Vec<&str> {
+        nodes(src).into_iter().filter(|node| node.2).map(|node| node.1).collect()
     }
 
-    /// Every error node and bad-token leaf, as its text.
-    fn errors(src: &str) -> Vec<String> {
+    /// The tree of a file that has an error, to show.
+    fn damage(code: &str) -> Option<String> {
+        let src = format!("<?php\n{code}");
         let mut workspace = Workspace::default();
         workspace.parse(src.as_bytes(), &PHP, &Budget::default()).unwrap();
-        let nodes = &workspace.tree.nodes;
-        (0..nodes.len())
-            .filter(|&index| nodes[index].kind == ERROR || nodes[index].flags & HAS_ERROR != 0 && nodes[index].flags & TOKEN != 0)
-            .map(|index| src[nodes[index].start as usize..nodes[index].end as usize].to_string())
-            .collect()
+        (!errors(&src).is_empty()).then(|| format!("{code}\n{:?}\n{}\n", errors(&src), workspace.tree.sexp(&PHP, true)))
     }
 
-    /// An interpolated string is a tree: the literal, its text and one
-    /// `interpolation` per field, with a call inside a field parsed as a call
-    /// and the escaped `$` left as text.
     #[test]
-    fn interpolation_is_a_tree_not_a_token() {
+    fn code_in_a_string_is_a_tree() {
         let src = read("php_interpolation.php");
-        assert_eq!(errors(&src), Vec::<String>::new(), "a valid file has no error node");
-        assert_eq!(
-            spans(&src, "interpolation"),
-            ["{$obj->m()}", "{$row['k']}", "{$price}", "${name}"],
-            "one node per field, braces included"
-        );
-        assert_eq!(spans(&src, "function_call_expression"), ["$obj->m()"], "a call in a field is a call");
-        assert_eq!(spans(&src, "member_access_expression"), ["$obj->m"], "the receiver of that call is a member");
-        assert_eq!(
-            spans(&src, "interpolated_variable"),
-            ["$name", "$obj->label", "$row[0]"],
-            "the simple forms name a variable and do not run code"
-        );
-        assert!(
-            spans(&src, "double_quoted_string").contains(&"\"call: {$obj->m()}\""),
-            "the whole literal is one string node"
-        );
-        assert!(!spans(&src, "string_content").iter().any(|text| text.contains("{$")), "the braces are not text");
+        assert_eq!(errors(&src), Vec::<&str>::new());
+        assert_eq!(spans(&src, "interpolation"), ["{$obj->m()}", "{$row['k']}", "{$price}", "${name}"]);
+        assert_eq!(spans(&src, "call"), ["$obj->m()"]);
+        assert_eq!(spans(&src, "reference"), ["$name", "$obj->label", "$row[0]"]);
+        assert!(spans(&src, "gstring").contains(&"\"call: {$obj->m()}\""));
     }
 
-    /// A heredoc body is parts; a nowdoc is one token, because nothing in it is
-    /// code. The terminator keeps its own span.
     #[test]
     fn a_heredoc_is_a_tree_and_a_nowdoc_is_one_token() {
         let src = read("php_heredoc.php");
-        assert_eq!(errors(&src), Vec::<String>::new(), "a valid file has no error node");
-        assert_eq!(
-            spans(&src, "heredoc_string"),
-            [
+        assert_eq!(errors(&src), Vec::<&str>::new());
+        assert_eq!(spans(&src, "interpolation"), ["{$id}", "{$user->name()}", "{$value}"]);
+        assert_eq!(spans(&src, "call"), ["$user->name()"]);
+        let nowdoc = spans(&src, "string");
+        assert_eq!(nowdoc.len(), 1, "{nowdoc:?}");
+        assert!(nowdoc[0].starts_with("<<<'TXT'") && nowdoc[0].ends_with("TXT"), "{nowdoc:?}");
+    }
+
+    #[test]
+    fn the_modern_syntax_fixture_keeps_its_constructs() {
+        let src = read("php_modern_syntax.php");
+        assert_eq!(errors(&src), Vec::<&str>::new());
+        assert_eq!(spans(&src, "attributes"), ["#[Attribute(Attribute::TARGET_CLASS)]"]);
+        assert_eq!(spans(&src, "use_declaration").len(), 2);
+        assert_eq!(spans(&src, "trait_use").len(), 1);
+        assert_eq!(spans(&src, "match_arm"), ["1, 2 => \"low\"", "default => \"high\""]);
+        assert_eq!(spans(&src, "arrow_function"), ["fn(string $value): string => trim($value)"]);
+        assert_eq!(spans(&src, "function_expression").len(), 1);
+        assert_eq!(spans(&src, "inline_html"), ["\n<p class=\"note\">", "</p>\n"]);
+    }
+
+    /// What decides between two readings stands several tokens away.
+    #[test]
+    fn valid_code_has_no_error() {
+        let code = [
+            "class A extends B implements C, \\D\\E { public ?int $a = 1, $b; const X = 1, Y = 2; const int Z = 3; use T, U; }",
+            "class A { public private(set) string $n { get => $this->n; set(string $v) { $this->n = $v; } } public int $m { &get { return $this->q; } } }",
+            "abstract class A { abstract public function &f(int|string $a, (A&B)|null $b = null, ?C &...$c): ?static; }",
+            "class A { public function __construct(private readonly B $b = new B(), #[C(1)] protected int $d { get => 1; }) {} }",
+            "class A { public function list() { return $this->class->new->match(self::class); } const CLASS_NAME = A::class; }",
+            "enum A: string implements B { case C = 'c'; case D = 'd'; const E = self::C; public function f() {} }",
+            "trait T { abstract static function a(); } interface I extends J, K { public static function b(): void; }",
+            "if ($a): b(); elseif ($c): d(); else: e(); endif; foreach ($a as $k => [$v, $w]): f(); endforeach; while (1): g(); endwhile;",
+            "for ($i = 0, $j = 1; $i < 3; $i++, $j--) h(); for (;;): i(); endfor; do { j(); } while (k());",
+            "switch ($a) { case 1: case B::C: l(); break; case $a ? 1 : 2: default: m(); } switch ($a): case 1; n(); endswitch;",
+            "$f = static fn(int $a): int => $a + 1; $g = function &($a) use (&$b, $c): ?D { return $a; }; $h = static function () {};",
+            "$a = match (true) { $b > 1, $b < 0 => c(), default => throw new D('x') };",
+            "$a ??= $b?->c?->d()['e'] ?? $f ?: ($g ? $h : $i); $a = !$b = c(); $x && $y = z(); $a = $b ? $c : ($d ? 1 : 2);",
+            "[$a, 'b' => $b, [$c, , $d]] = f(); list($a, , $b) = g(); [, $z] = h();",
+            "$o->{$a . 'b'}($c); $o->$m(...$args); A::$$b; A::{$m}(); $$a = 1; ${'a' . $b} = 2; $f = strlen(...); $f = $o->m(...);",
+            "new A; new A(1); new $b($c); new $this->d['e'](1); new static::$f; new (g())(2); (new A)->h(); new static; $x = new self($y);",
+            "$o = new class($a) extends B implements C { use T; public $d = 1; function e() {} }; $o = new #[D] readonly class {};",
+            "$x = $a instanceof A && !$b instanceof $c; $x = $a instanceof static; $x = (int) $a + (string) $b; $x = @$a['b']; $x = -$a ** 2;",
+            "try { a(); } catch (A | \\B\\C $e) { b(); } catch (D) { c(); } finally { d(); }",
+            "namespace A { use B\\{C, D as E}; use function F\\g; function h() { static $i = 0, $j; global $k, $l; goto end; end: return; } }",
+            "function g() { $x = yield; yield $a; yield $k => $v; $y = yield from h(); return yield $z; }",
+            "$x = require __DIR__ . '/a.php'; include_once 'b.php'; $y = (require 'c.php')['d'] ?? null; $a and $b or die('x'); exit;",
+            "f(name: $a, default: 1, array: [1], class: 'x'); #[A(b: 1), C] function d() {} $e = #[F] fn() => 1; print 'x'; echo 'a', 'b';",
+            "$s = \"a $b[0] $c->d {$e['f']->g(1)} ${h}\"; $t = `ls $a`; $u = b'x'; isset($a, $b['c']) and f(); unset($d, $e->f);",
+            "$y = $x |> trim(...) |> strlen(...); $z = clone $a; $z = clone($a, ['b' => 1]); $w = $a <=> $b; $v = $a & $b | ~$c ^ $d << 2;",
+            "declare(strict_types=1); declare(ticks=1) { a(); } CLASS B {} IF ($a) { ECHO TRUE; } ELSE IF ($b) RETURN NULL;",
+            "if ($a) { ?> <b> <?php } else { ?><i><?= $c, $d ?></i><?php } f() ?>\n<p>",
+            "f($a = 1, $b .= 'x', fn($c) => $c, function () { return; }); $a['b'][] = &$c; $d = &e(); foreach (f() as &$g) {} $a{0} = 1;",
+            "enum(1); readonly(2); $match = match($a); function enum() {} function match_() {} class Enum {} const A = 1, B = [A];",
+        ];
+        let damaged: Vec<String> = code.into_iter().filter_map(damage).collect();
+        assert!(damaged.is_empty(), "{}", damaged.join("\n"));
+    }
+
+    /// Every prefix of every fixture, and every fixture without one byte, still
+    /// has the root of the language.
+    #[test]
+    fn a_damaged_file_still_yields_a_tree() {
+        for name in ["php_interpolation.php", "php_heredoc.php", "php_modern_syntax.php"] {
+            let src = read(name);
+            for at in 0..src.len() {
+                assert_eq!(nodes(&src[..at])[0].0, "program", "{name}: {at}");
+                let without = format!("{}{}", &src[..at], &src[at + 1..]);
+                assert_eq!(nodes(&without)[0].0, "program", "{name}: without {at}");
+            }
+        }
+    }
+
+    /// `<?` opens code as `<?php` does, but no line of XML.
+    #[test]
+    fn a_short_tag_opens_code() {
+        let calls = |src: &str| nodes(src).iter().filter(|node| node.0 == "call_arguments").count();
+        for (src, count) in [("<?\nf($a);\n?>", 1), ("<b><? f() ?></b><?$a = g();", 2), ("<?xml version=\"1.0\"?> f() <?php g();", 1)] {
+            assert_eq!((errors(src).len(), calls(src)), (0, count), "{src}");
+        }
+    }
+
+    #[test]
+    fn what_never_closes_is_an_error() {
                 "<<<SQL\nSELECT * FROM t WHERE id = {$id}\nSQL",
                 "<<<EOT\nhello {$user->name()}\nEOT",
                 "<<<IND\n  body {$value}\n  IND",
