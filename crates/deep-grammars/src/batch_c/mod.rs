@@ -79,7 +79,7 @@ pub(crate) fn trivia(c: &mut Cursor) -> Option<Kind> {
     }
 }
 
-/// Whether only spaces and tabs stand between the cursor and its line start.
+/// Whether only blanks and comments stand between the cursor and its line start.
 pub(crate) fn at_line_start(c: &Cursor) -> bool {
     let mut back = 1;
     loop {
@@ -88,6 +88,14 @@ pub(crate) fn at_line_start(c: &Cursor) -> bool {
             b'\n' | 0 => return true,
             b' ' | b'\t' => back += 1,
             b'\r' => return true,
+            // `/* old */ #define A 1`
+            b'/' if c.behind(back + 1) == b'*' => {
+                let before = &c.source()[..c.pos() - back - 1];
+                match before.windows(2).rposition(|pair| pair == b"/*") {
+                    Some(open) => back = c.pos() - open + 1,
+                    None => return false,
+                }
+            }
             _ => return false,
         }
     }
@@ -381,6 +389,17 @@ mod tests {
             ["int", "identifier", "=", "identifier", ";"]
         );
         assert_eq!(directives(&super::cpp::CPP, "#if 1\n#endif\nint x;\n"), 2);
+        // A comment before a directive is a blank; code before it is not.
+        assert_eq!(directives(&super::c::C, "/* a */ #define A 1\n/* b\n */ /* c */ #define B 2\n"), 2);
+        assert_eq!(directives(&super::c::C, "int a; /* a */ #define A 1\n"), 0);
+    }
+
+    /// The last class of a file may lack its `;`, and no other may.
+    #[test]
+    fn the_last_class_of_a_file_needs_no_semicolon() {
+        let class = "class node : public base\n{\n public:\n   void run(int kind, int options = -1);\n   void stop();\n}\n";
+        assert_eq!(parse(&super::cpp::CPP, class.as_bytes()).errors, 0);
+        assert_eq!(parse(&super::cpp::CPP, format!("{class};\nint a;\n").as_bytes()).errors, 0);
     }
 
     /// Hard problem 2: a `>` directly before another is a token of its own. Two
