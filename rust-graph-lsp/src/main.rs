@@ -82,7 +82,7 @@ fn find_graph_bin() -> PathBuf {
     PathBuf::from("rust-graph")
 }
 
-fn build_index(root: &Path, bin: &Path) -> Result<Index, String> {
+fn build_index(root: &Path, bin: &Path) -> Result<(Index, u64), String> {
     let started = Instant::now();
     let output = Command::new(bin)
         .arg("build")
@@ -97,15 +97,47 @@ fn build_index(root: &Path, bin: &Path) -> Result<Index, String> {
     }
     let stdout = String::from_utf8(output.stdout).map_err(|e| format!("graph output is not utf-8: {e}"))?;
     let index = watcher::parse_build_output(&stdout, root)?;
+    let duration_ms = started.elapsed().as_millis() as u64;
     log(&format!(
-        "built graph for {} in {} ms ({} symbols, {} edges, {} files)",
+        "built graph for {} in {duration_ms} ms ({} symbols, {} edges, {} files)",
         root.display(),
-        started.elapsed().as_millis(),
         index.symbols_by_id.len(),
         index.edges_by_caller.values().map(|v| v.len()).sum::<usize>(),
         index.files_by_path.len()
     ));
-    Ok(index)
+    Ok((index, duration_ms))
+}
+
+fn status_payload(
+    state: &str,
+    root: &Path,
+    index: &Index,
+    last_build_ms: Option<u64>,
+    last_error: Option<&str>,
+) -> Value {
+    json!({
+        "state": state,
+        "version": env!("CARGO_PKG_VERSION"),
+        "root": root.display().to_string(),
+        "files": index.files_by_path.len(),
+        "symbols": index.symbols_by_id.len(),
+        "edges": index.edges_by_caller.values().map(|v| v.len()).sum::<usize>(),
+        "lastBuildMs": last_build_ms,
+        "error": last_error,
+    })
+}
+
+fn send_status(
+    connection: &Connection,
+    state: &str,
+    root: &Path,
+    index: &Index,
+    last_build_ms: Option<u64>,
+    last_error: Option<&str>,
+) {
+    let payload = status_payload(state, root, index, last_build_ms, last_error);
+    let notif = Notification::new("rustGraph/status".to_string(), payload);
+    send(connection, Message::Notification(notif));
 }
 
 fn initial_root(params: &Value, cli_root: Option<PathBuf>) -> PathBuf {
@@ -334,16 +366,23 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
 
     let bin = find_graph_bin();
     let load_started = Instant::now();
+    let mut last_build_ms: Option<u64> = None;
     let (mut index, mut load_error) = match &options.graph {
         Some(graph) => {
             let graph_path = if graph.is_absolute() { graph.clone() } else { root.join(graph) };
             match Index::from_graph_file(&graph_path, &root) {
-                Ok(index) => (index, None),
+                Ok(index) => {
+                    last_build_ms = Some(load_started.elapsed().as_millis() as u64);
+                    (index, None)
+                }
                 Err(err) => (Index::empty(&root), Some(format!("--graph {}: {err}", graph_path.display()))),
             }
         }
         None => match build_index(&root, &bin) {
-            Ok(index) => (index, None),
+            Ok((index, duration_ms)) => {
+                last_build_ms = Some(duration_ms);
+                (index, None)
+            }
             Err(err) => (Index::empty(&root), Some(err)),
         },
     };
@@ -357,9 +396,11 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
             index.files_by_path.len()
         ));
     }
+    let mut last_error: Option<String> = None;
     if let Some(err) = load_error.take() {
         log(&format!("initial index load failed: {err}"));
         log_to_client(&connection, format!("rust-graph: initial index load failed: {err}"));
+        last_error = Some(err);
     }
 
     let mut capabilities = json!({
@@ -370,6 +411,7 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
         "workspaceSymbolProvider": true,
         "callHierarchyProvider": true,
         "hoverProvider": true,
+        "executeCommandProvider": { "commands": ["rustGraph.serverRebuild", "rustGraph.serverStatus"] },
     });
     if settings.rename {
         capabilities["renameProvider"] = json!({ "prepareProvider": true });
@@ -398,6 +440,15 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
     } else {
         None
     };
+    let initial_state = if last_error.is_some() { "error" } else { "ready" };
+    send_status(
+        &connection,
+        initial_state,
+        &root,
+        &index,
+        last_build_ms,
+        last_error.as_deref(),
+    );
 
     let mut documents: HashMap<String, String> = HashMap::new();
     let mut shutdown_requested = false;
@@ -406,6 +457,49 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
             Ok(Message::Request(req)) => {
                 if connection.handle_shutdown(&req).map_err(|e| format!("shutdown: {e}"))? {
                     shutdown_requested = true;
+                    continue;
+                }
+                if req.method == "workspace/executeCommand" {
+                    let command = req
+                        .params
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let outcome = match command {
+                        "rustGraph.serverStatus" => Ok(status_payload(
+                            if last_error.is_some() { "error" } else { "ready" },
+                            &root,
+                            &index,
+                            last_build_ms,
+                            last_error.as_deref(),
+                        )),
+                        "rustGraph.serverRebuild" => {
+                            if watcher.is_none() {
+                                watcher = Some(Watcher::start(
+                                    root.clone(),
+                                    Some(bin.clone()),
+                                    Index::empty(&root),
+                                    Duration::from_millis(250),
+                                ));
+                            }
+                            if let Some(w) = watcher.as_ref() {
+                                w.trigger();
+                            }
+                            Ok(json!({"triggered": true}))
+                        }
+                        other => Err(format!("unknown command: {other}")),
+                    };
+                    match outcome {
+                        Ok(value) => send(&connection, Message::Response(Response::new_ok(req.id, value))),
+                        Err(err) => send(
+                            &connection,
+                            Message::Response(Response::new_err(
+                                req.id,
+                                ErrorCode::InvalidParams as i32,
+                                err,
+                            )),
+                        ),
+                    }
                     continue;
                 }
                 let result = handle_request(&index, &root, &settings, &req);
@@ -426,6 +520,17 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
                     break;
                 }
                 match notif.method.as_str() {
+                    "initialized" => {
+                        let state = if last_error.is_some() { "error" } else { "ready" };
+                        send_status(
+                            &connection,
+                            state,
+                            &root,
+                            &index,
+                            last_build_ms,
+                            last_error.as_deref(),
+                        );
+                    }
                     "textDocument/didOpen" => {
                         if let Some(td) = notif.params.get("textDocument") {
                             let text = td.get("text").and_then(Value::as_str).unwrap_or("");
@@ -532,16 +637,28 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
                         let symbols = fresh.symbols_by_id.len();
                         let files = fresh.files_by_path.len();
                         index = fresh;
+                        last_build_ms = Some(duration_ms);
+                        last_error = None;
                         log(&format!(
                             "rebuild on save: {duration_ms} ms ({} symbols, {} files)",
                             symbols, files
                         ));
                         log_to_client(&connection, format!("rust-graph: rebuilt graph in {duration_ms} ms ({symbols} symbols)"));
                         publish_all(&connection, &index, &root, &mut last_errors);
+                        send_status(&connection, "ready", &root, &index, last_build_ms, None);
                     }
                     WatchResult::Failed { error } => {
                         log(&format!("rebuild failed, keeping previous index: {error}"));
                         log_to_client(&connection, format!("rust-graph: rebuild failed, keeping previous index: {error}"));
+                        last_error = Some(error);
+                        send_status(
+                            &connection,
+                            "error",
+                            &root,
+                            &index,
+                            last_build_ms,
+                            last_error.as_deref(),
+                        );
                     }
                 }
             }
