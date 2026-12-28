@@ -957,7 +957,9 @@ impl Shaper {
         let ends = matches!(self.kind(name), COMMA | RPAREN);
         let pointed = (next..name).any(|at| self.kind(at) == STAR);
         if next > at + 1 {
-            let parameter = first && !assigned && matches!(area, Area::File | Area::Members);
+            // `FIELDS(field(int, a) field(int, b))`: calls in a row name nothing.
+            let calls = kind == IDENT && self.kind(name + 1) == LPAREN;
+            let parameter = first && !assigned && !calls && matches!(area, Area::File | Area::Members);
             let typed = if is_specifier(self.before(at, 1)) || parameter {
                 self.kind(name) == IDENT || pointed && ends
             } else {
