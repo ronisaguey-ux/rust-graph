@@ -35,6 +35,12 @@ mod dart;
 pub(crate) mod dart_record;
 #[path = "parser/dart_tree.rs"]
 pub(crate) mod dart_tree;
+#[path = "parser/php.rs"]
+mod php;
+#[path = "parser/php_record.rs"]
+pub(crate) mod php_record;
+#[path = "parser/php_tree.rs"]
+pub(crate) mod php_tree;
 #[path = "parser/powershell.rs"]
 mod powershell;
 #[path = "parser/powershell_record.rs"]
@@ -581,6 +587,10 @@ impl<'a> Parser<'a> {
         }
         if self.lang.tag == "PS1" {
             self.run_powershell();
+            return self.facts;
+        }
+        if self.lang.tag == "PHP" {
+            self.run_php();
             return self.facts;
         }
         if self.lang.tag == "AWK" {
@@ -3190,30 +3200,6 @@ impl<'a> Parser<'a> {
             }
         }
         let Some(mut cursor) = open else { return false };
-        // `f(function ($u) use ($c) {`: a PHP closure's `use (…)` list sits
-        // between its parameters and its body, so the group before the brace
-        // is the captures and the word before it is `use`. Read from there,
-        // no `function` was found, the body folded into the call's value and
-        // the CST's closure symbol had nothing to pair with (laravel
-        // BuildsQueries.php). The parameter list is the group before `use`.
-        if self.lang.tag == "PHP"
-            && cursor >= 2
-            && self.word_at(&self.stmt, cursor - 1).as_deref() == Some("use")
-            && self.is_op(&self.stmt[cursor - 2], b")")
-        {
-            let mut depth = 0usize;
-            for index in (0..cursor - 1).rev() {
-                if self.is_op(&self.stmt[index], b")") {
-                    depth += 1;
-                } else if self.is_op(&self.stmt[index], b"(") {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        cursor = index;
-                        break;
-                    }
-                }
-            }
-        }
         if cursor > 0 && self.is_op(&self.stmt[cursor - 1], b">") {
             let mut angle = 0usize;
             for index in (0..cursor).rev() {
@@ -7609,10 +7595,6 @@ impl<'a> Parser<'a> {
                         && !self.names_nothing(name.as_str())
                         && !(matches!(self.lang.tag, "C" | "CPP" | "OBJC")
                             && matches!(name.as_str(), "__attribute__" | "__attribute" | "__declspec"))
-                        && !(self.lang.tag == "PHP"
-                            && name == "use"
-                            && at > 0
-                            && self.is_op(&toks[at - 1], b")"))
                 }) || (js_class && self.is_op(&toks[at], b"]"))
             })
         })?;

@@ -2680,21 +2680,12 @@ impl Emit<'_> {
                 // type keyword, and a parenthesised element type after it is
                 // not a call to `chan`.
                 || (self.lang.tag == "GO" && word == "chan")
-                // `yield from $gen;`: `from` is the yield's keyword, not a callee.
-                // Read as one, the lexer filed a call the CST (a yield_expression)
-                // never writes, and the file fell back
-                // (laravel Collections/LazyCollection.php:502).
                 || (self.lang.tag == "PAS"
                     && matches!(
                         word.as_str(),
                         "xor" | "mod" | "div" | "shl" | "shr" | "case" | "class" | "procedure"
                             | "function" | "begin" | "until" | "while" | "with" | "repeat"
                     ))
-                || (self.lang.tag == "PHP"
-                    && word == "from"
-                    && self.pos > 0
-                    && self.toks[self.pos - 1].kind == Kind::Ident
-                    && lexeme(self.src, &self.toks[self.pos - 1], self.lang) == "yield")
         };
         if noise && !go_word {
             self.pos += 1;
