@@ -388,3 +388,150 @@ impl<'a> Cutter<'a> {
             b"abstract" | b"final" | b"readonly" if next != b"(" => (Class::Modifier, 1),
             // `static fn`
             b"static" if function => {
+                self.top().body = Some(Bracket::Block).filter(|_| next == b"function");
+                (Class::Keyword, 2)
+            }
+            b"static" if begins && self.sort(index + 1) == Sort::Variable => (Class::Keyword, 1),
+            b"function" => {
+                self.top().body = Some(Bracket::Block);
+                (Class::Keyword, 1)
+            }
+            b"fn" if matches!(next, b"(" | b"&") => (Class::Keyword, 1),
+            // The type of a constant, and what a `catch` takes.
+            _ if self.last == Class::Keyword && before == b"const" => (Class::Type, self.type_end(index) - index),
+            _ if self.last == Class::Open(Bracket::Head) && index > 1 && self.lower(index - 2) == b"catch" => {
+                (Class::Type, self.type_end(index) - index)
+            }
+            b"use" if next == b"(" => (Class::Modifier, self.past(index + 1) - index),
+            b"use" if begins => (Class::Import, self.until(index, &[b";"])),
+            b"namespace" if begins => (Class::Namespace, 1 + usize::from(self.is_word(index + 1))),
+            b"declare" | b"__halt_compiler" if next == b"(" => (Class::Directive, self.past(index + 1) - index),
+            b"enddeclare" => (Class::Directive, 1),
+            b"global" | b"goto" | b"break" | b"continue" => (Class::Directive, self.until(index, &[b";", b"}"])),
+            b"yield" if next == b"from" => (Class::Keyword, 2),
+            b"const" | b"echo" | b"return" | b"throw" | b"yield" | b"new" | b"include" | b"include_once" | b"require" | b"require_once" => {
+                (Class::Keyword, 1)
+            }
+            b"if" | b"elseif" | b"for" | b"foreach" | b"while" | b"switch" | b"catch" | b"as" => (Class::Keyword, 1),
+            b"else" | b"do" | b"try" | b"finally" => (Class::Keyword, 1),
+            b"endif" | b"endfor" | b"endforeach" | b"endwhile" | b"endswitch" => (Class::Keyword, 1),
+            b"unset" if next == b"(" => (Class::Keyword, 1),
+            b"case" => (Class::Keyword, 1),
+            b"default" if matches!(next, b":" | b";" | b"=>" | b",") => (Class::Keyword, 1),
+            b"match" if next == b"(" && self.text(self.past(index + 1)) == b"{" => {
+                self.top().body = Some(Bracket::Arms);
+                (Class::Keyword, 1)
+            }
+            b"instanceof" if self.is_word(index + 1) && self.text(index + 2) != b"::" => (Class::Postfix, 2),
+            b"instanceof" => (Class::Infix(Level::Compare), 1),
+            b"and" | b"or" | b"xor" => (Class::Infix(Level::Late), 1),
+            b"print" | b"clone" => (Class::Prefix, 1),
+            b"array" | b"list" if next == b"(" => (Class::Open(Bracket::List), 2),
+            b"exit" | b"die" if next != b"(" => (Class::Constant, 1),
+            _ if begins && next == b":" => (Class::Label, 2),
+            _ => return None,
+        })
+    }
+
+    fn operator(&mut self, index: usize) -> (Class, usize) {
+        let (op, operand, last) = (self.text(index), self.operand, self.last);
+        let bracket = self.top().bracket;
+        let returns = matches!(last, Class::Close(Bracket::Params)) || last == Class::Modifier && self.text(index - 1) == b")";
+        let class = match op {
+            b"(" if operand && self.text(index + 1) == b"..." && self.text(index + 2) == b")" => return (Class::Postfix, 3),
+            // `(A&B)|null $a`
+            b"(" if self.names_type() => return (Class::Type, self.type_end(index) - index),
+            b"(" | b"[" | b"{" | b"#[" => Class::Open(self.opened(index)),
+            b")" | b"]" | b"}" => self.closed(index),
+            b";" => Class::End,
+            b"," => Class::Comma,
+            b"->" | b"?->" | b"::" => Class::Dot,
+            b"=>" => Class::Arrow,
+            b"++" | b"--" => if operand { Class::Postfix } else { Class::Prefix },
+            b":" if returns => return (Class::Modifier, self.type_end(index + 1) - index),
+            // `enum A: string`
+            b":" if self.top().header => return (Class::Modifier, 2),
+            b":" if self.top().choices > 0 => Class::Otherwise,
+            b":" => Class::Colon,
+            b"?" if operand && self.text(index + 1) == b":" => return (Class::Infix(Level::Null), 2),
+            b"?" if operand => Class::Choice,
+            b"?" => return (Class::Type, self.type_end(index) - index),
+            b"&" | b"..." if bracket == Bracket::Params && !operand => Class::Modifier,
+            b"&" if last == Class::Keyword && matches!(self.lower(index - 1).as_slice(), b"function" | b"fn") => Class::Modifier,
+            b"&" if bracket == Bracket::Hooks => Class::Modifier,
+            _ if operand => match level(op) {
+                Some(level) => Class::Infix(level),
+                None if op.ends_with(b"=") => Class::Assign,
+                None => Class::Other,
+            },
+            b"=" => Class::Assign,
+            b"!" | b"-" | b"+" | b"~" | b"@" | b"&" | b"$" | b"..." => Class::Prefix,
+            _ => Class::Other,
+        };
+        (class, 1)
+    }
+
+    /// What the closer at `index` ends, with all that was left open in it. One
+    /// without an opener closes nothing.
+    fn closed(&mut self, index: usize) -> Class {
+        let mate = self.mates[index];
+        let Some(frame) = self.frames.iter().rposition(|frame| frame.open == mate) else { return Class::Other };
+        self.frames.truncate(frame + 1);
+        Class::Close(self.top().bracket)
+    }
+
+    /// What the bracket at `index` opens.
+    fn opened(&mut self, index: usize) -> Bracket {
+        let (last, operand) = (self.last, self.operand);
+        let before = if index > 0 { self.lower(index - 1) } else { Vec::new() };
+        let bracket = self.top().bracket;
+        match self.text(index) {
+            b"#[" => Bracket::Attribute,
+            b"[" if operand => Bracket::Index,
+            b"[" => Bracket::List,
+            b"{" if last == Class::Dot || last == Class::Prefix && before == b"$" => Bracket::Group,
+            // `$a{0}`
+            b"{" if last == Class::Variable && self.code[index - 1].end == self.code[index].start => Bracket::Index,
+            b"{" => {
+                let top = self.top();
+                top.header = false;
+                let body = top.body.take();
+                let hooks = matches!(bracket, Bracket::Members | Bracket::Params);
+                body.unwrap_or(if hooks { Bracket::Hooks } else { Bracket::Block })
+            }
+            _ if last == Class::Routine || last == Class::Keyword && matches!(before.as_slice(), b"function" | b"fn") => Bracket::Params,
+            _ if last == Class::Modifier && before == b"&" => Bracket::Params,
+            _ if last == Class::Keyword => match before.as_slice() {
+                b"if" | b"elseif" | b"for" | b"foreach" | b"while" | b"switch" | b"catch" | b"match" => Bracket::Head,
+                b"unset" | b"class" => Bracket::Call,
+                _ => Bracket::Group,
+            },
+            _ if operand => Bracket::Call,
+            _ => Bracket::Group,
+        }
+    }
+
+    fn follow(&mut self, class: Class, index: usize) {
+        self.operand = match class {
+            Class::Name | Class::Variable | Class::Constant | Class::Text | Class::Broken | Class::Unquote | Class::Postfix => true,
+            Class::Declared | Class::Item | Class::Reference => true,
+            Class::Close(bracket) => {
+                matches!(bracket, Bracket::Group | Bracket::Call | Bracket::List | Bracket::Index | Bracket::Arms)
+            }
+            _ => false,
+        };
+        self.last = class;
+        match class {
+            Class::Open(bracket) => self.frames.push(Frame::new(bracket, index)),
+            Class::Close(_) if self.frames.len() > 1 => drop(self.frames.pop()),
+            Class::Choice => self.top().choices += 1,
+            Class::Otherwise => self.top().choices -= 1,
+            Class::End => {
+                let top = self.top();
+                *top = Frame::new(top.bracket, top.open);
+            }
+            Class::Comma => self.top().choices = 0,
+            _ => {}
+        }
+    }
+}
