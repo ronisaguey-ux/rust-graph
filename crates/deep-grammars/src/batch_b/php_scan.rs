@@ -388,3 +388,65 @@ pub fn scan(src: &[u8]) -> Vec<Raw> {
     let mut halts = false;
     while start < src.len() {
         let next = match states.last() {
+            Some(State::Text(quote)) => {
+                let quote = *quote;
+                let Some(next) = text(src, start, quote, &mut states) else { continue };
+                next
+            }
+            Some(State::Code(_)) => code(src, start, &mut states),
+            _ => {
+                let next = markup(src, start);
+                if matches!(next.sort, Sort::Tag | Sort::Echo) {
+                    states = vec![State::Code(0)];
+                }
+                next
+            }
+        };
+        start = next.end;
+        found.push(next);
+        halts |= next.sort == Sort::Word && src[next.start..next.end].eq_ignore_ascii_case(b"__halt_compiler");
+        if halts && start < src.len() && (next.sort == Sort::Leave || src[next.start..next.end] == *b";") {
+            found.push(Raw { sort: Sort::Markup, start, end: src.len() });
+            break;
+        }
+    }
+    found
+}
+
+/// The index of the closer of each opener and the other way round. A bracket
+/// that has none is its own.
+pub fn pairs(src: &[u8], code: &[Raw]) -> Vec<usize> {
+    let mut mates: Vec<usize> = (0..code.len()).collect();
+    let mut open: Vec<(usize, u8)> = Vec::new();
+    for (index, token) in code.iter().enumerate() {
+        let kind = match token.sort {
+            Sort::Quote | Sort::Unquote => b'"',
+            Sort::Code | Sort::CodeEnd => b'$',
+            // `#[`
+            Sort::Operator => src[token.end - 1],
+            _ => continue,
+        };
+        let opener = match (token.sort, kind) {
+            (Sort::Quote | Sort::Code, _) | (Sort::Operator, b'(' | b'[' | b'{') => {
+                open.push((index, kind));
+                continue;
+            }
+            (Sort::Unquote | Sort::CodeEnd, _) => kind,
+            (_, b')') => b'(',
+            (_, b']') => b'[',
+            (_, b'}') => b'{',
+            _ => continue,
+        };
+        // A brace closes what was left open in it; another closer only its own.
+        let found = match open.last() {
+            Some((_, last)) if *last == opener => Some(open.len() - 1),
+            _ if matches!(opener, b'{' | b'$' | b'"') => open.iter().rposition(|(_, kind)| *kind == opener),
+            _ => None,
+        };
+        if let Some(found) = found {
+            (mates[index], mates[open[found].0]) = (open[found].0, index);
+            open.truncate(found);
+        }
+    }
+    mates
+}
