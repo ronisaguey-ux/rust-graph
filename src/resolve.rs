@@ -12,6 +12,9 @@ use crate::index::{family, hash, Holders, Index, Row};
 use crate::lexer::perl_scan;
 use crate::parser::zig_record::THIS_FILE;
 
+#[path = "resolve/php.rs"]
+mod php;
+
 const MAX_FOLLOW: usize = 8;
 const MAX_RECEIVERS: usize = 4;
 /// The modules of Lua that one name can stand for in a file.
@@ -25,7 +28,7 @@ const MAX_DEAD_ENDS: usize = 1 << 16;
 const MAX_LOOKUPS: usize = 1 << 10;
 /// Searches through the imports whose end is kept.
 const MAX_SEARCHES: usize = 1 << 14;
-const CONSTRUCTORS: [&str; 6] = ["__init__", "constructor", "initialize", "init", "new", "this"];
+const CONSTRUCTORS: [&str; 7] = ["__init__", "__construct", "constructor", "initialize", "init", "new", "this"];
 const EXTENSIONS: [&str; 22] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1", ".awk"];
 
 /// The flow encoding, read back. A symbol's `events` is a comma-separated list
@@ -326,6 +329,8 @@ pub struct Links {
     /// Per search through the imports, where it ends. A hundred files that take
     /// a name from one barrel search all that it hands on for the same thing.
     searches: RefCell<HashMap<Vec<Start>, Search, BuildHasherDefault<Mixer>>>,
+    /// Per name with its namespace, what a tree of PHP declares as that.
+    php: RefCell<HashMap<String, Rc<[Row]>>>,
 }
 
 /// One of the steps a search starts with: the file, the names it looks for as
@@ -837,6 +842,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.families[from as usize] == family("AWK") {
             return self.awk_file(module, from);
         }
+        if self.index.families[from as usize] == family("PHP") && !module.contains('/') && !module.ends_with(".php") {
+            return None;
+        }
         let is_c_family = self.index.families[from as usize] == family("C");
         // A header is included as `"a.hrl"`, a module is called as `a`.
         let is_header = module.ends_with(".hrl");
@@ -1219,6 +1227,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
                 continue;
             }
+            if self.index.families[file as usize] == family("PHP") {
+                if let Some(row) = self.php_method(file, &base, name, depth + 1) {
+                    return Some(row);
+                }
+                continue;
+            }
             if self.index.families[file as usize] == family("PL") {
                 if let Some(row) = self.package_file(file, &base).and_then(|owner| self.method(owner, &base, name, depth + 1)) {
                     return Some(row);
@@ -1269,6 +1283,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         for base in self.source.bases_of(file, class) {
             if self.index.class_in(file, hash(&base)) {
                 if let Some(row) = self.method(file, &base, name, depth + 1) {
+                    return Some(row);
+                }
+                continue;
+            }
+            if self.index.families[file as usize] == family("PHP") {
+                if let Some(row) = self.php_method(file, &base, name, depth + 1) {
                     return Some(row);
                 }
                 continue;
@@ -1684,7 +1704,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             let (owner_file, owner) = self.returned_from_row(facts, &method, file, scope, depth + 1)?;
             return Some((owner_file, owner, "receiver-return"));
         }
-        match self.call(&path, file, &symbol.owner, facts, scope) {
+        match self.call(&path, file, Self::class_around(symbol, facts), facts, scope) {
             // `A(...)`, or `A` with no constructor of its own: the class is
             // the row's own name or the owner of the constructor it found.
             Outcome::Bound(bound) if bound.row.kind == KIND_CLASS || bound.constructor => {
@@ -1826,6 +1846,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if facts.tag == "AWK" && is_awk_function(path) {
             return Outcome::Unknown;
         }
+        if let Some(name) = path.strip_prefix('$').filter(|_| facts.tag == "PHP") {
+            return self.php_held(name, symbol, file, facts);
+        }
         if let Some(name) = path.strip_prefix('.') {
             if !name.is_empty() && !name.contains('.') {
                 let receiver = self.receiver_call(file, symbol, position);
@@ -1855,7 +1878,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 // exists but could not be typed is not that case: the call is
                 // on a value whose class the tree does not state, so it stays
                 // open rather than borrowing an unrelated member of the name.
-                if receiver.is_some() || facts.tag == "PL" {
+                if receiver.is_some() || matches!(facts.tag.as_str(), "PL" | "PHP") {
                     return Outcome::Unknown;
                 }
                 return self.call(name, file, &symbol.owner, facts, scope);
@@ -1879,7 +1902,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let saved = self.prefer_setter;
         self.prefer_setter = assignment;
         self.in_function = symbol.kind == KIND_FUNCTION;
-        let outcome = self.call(path, file, &symbol.owner, facts, scope);
+        let outcome = self.call(path, file, Self::class_around(symbol, facts), facts, scope);
         self.in_function = false;
         self.prefer_setter = saved;
         outcome
@@ -2265,6 +2288,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if facts.tag == "LUA" {
             return self.lua(path, file, class, facts);
         }
+        if facts.tag == "PHP" {
+            return self.php(path, file, class, facts);
+        }
         if let Some((class, method)) = path.split_once("().") {
             let class = class.rsplit('.').next().unwrap_or(class);
             return match self.method_of_class(file, facts, class, method) {
@@ -2530,12 +2556,15 @@ const NIM_SYSTEM: &[&str] = &[
 ];
 
 /// Where an import statement points, for the `imports` section.
-pub fn import_target<S: ImportSource>(resolver: &Resolver<'_, S>, import: &Import, file: u32) -> Option<String> {
+pub fn import_target<S: ImportSource>(resolver: &mut Resolver<'_, S>, import: &Import, file: u32) -> Option<String> {
     import_file(resolver, import, file).map(|target| resolver.index.paths[target as usize].clone())
 }
 
 /// The file an import statement points to.
-pub fn import_file<S: ImportSource>(resolver: &Resolver<'_, S>, import: &Import, file: u32) -> Option<u32> {
+pub fn import_file<S: ImportSource>(resolver: &mut Resolver<'_, S>, import: &Import, file: u32) -> Option<u32> {
+    if resolver.index.families[file as usize] == family("PHP") {
+        return resolver.php_import(import, file);
+    }
     resolver.module_file(&import.module, file)
 }
 
