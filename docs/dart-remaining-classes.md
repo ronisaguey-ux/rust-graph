@@ -25,11 +25,8 @@ functions as well.
 
 ## What remains
 
-Three files of Kotlin, which this work left alone:
-
-- `FlutterTaskHelperTest.kt`, `FlutterPluginTest.kt`: `every { a } returns (b)`. The line reader takes the
-  infix function `returns` for a call with an argument list.
-- `build.gradle.kts` of `integration_test`: a chain of members over more than one line.
+Nothing falls back since 2026-12-28. The last three were files of Kotlin, and the work
+on Kotlin read them: see `kotlin-remaining-classes.md`.
 
 ## What the facts leave out
 

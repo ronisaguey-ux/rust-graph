@@ -36,9 +36,10 @@ The other 3 files of the directory are two C headers that are no C on purpose, a
   lines, was a statement of its own to the one-pass reader. It states nothing now, and
   what it calls is kept.
 
-The Dart corpus holds Kotlin too, and its last 3 fallbacks were Kotlin files. Two were
-the list above; the third lost the call `layout.buildDirectory.value(…)` in a script,
-as `value` is a keyword in other places. It has none now.
+The Dart corpus holds Kotlin too, and its last 3 fallbacks were Kotlin files. Two had
+an infix call behind a lambda, `every { a } returns (b)`; the third lost the call
+`layout.buildDirectory.value(…)` in a script, as `value` is a keyword in other places.
+It has none now.
 
 Two losses the guard does not count were found on the way. The statements of a lambda
 in a script (`kotlin { … }`) were written twice, and `task("x") { … }` was no call.
