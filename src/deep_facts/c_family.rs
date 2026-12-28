@@ -1672,7 +1672,7 @@ impl<'a> Walker<'a> {
             // to the lexer under another word: nothing read it, so every
             // `#import "Local.h"` in the corpus lost its import (464 rows on
             // the Objective-C corpus alone).
-            let trimmed = line.trim_start();
+            let trimmed = behind_comments(line);
             let Some(after_hash) = trimmed.strip_prefix('#').map(str::trim_start) else {
                 continue;
             };
@@ -3122,6 +3122,24 @@ fn parse_c_macro_typed_field(raw: &str) -> Option<(String, Vec<String>, String)>
         return None;
     }
     Some((macro_name.to_string(), args, field_name.to_string()))
+}
+
+/// A line behind the comments it begins with, or begins in: a comment before a
+/// directive is a blank.
+fn behind_comments(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    // Most lines hold no directive.
+    if !rest.contains('#') {
+        return rest;
+    }
+    while let Some(close) = rest.find("*/") {
+        let opened = rest.starts_with("/*");
+        if !opened && rest[..close].contains("/*") || opened && close == 1 {
+            break;
+        }
+        rest = rest[close + 2..].trim_start();
+    }
+    rest
 }
 
 #[cfg(test)]

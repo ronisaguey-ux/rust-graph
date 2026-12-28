@@ -413,13 +413,15 @@ impl<'a> Lexer<'a> {
             if let Some((open, close)) = self.lang.block_comments.iter().find(|pair| rest.starts_with(pair.0.as_bytes())) {
                 let needs_line_start = open.starts_with('=');
                 if !needs_line_start || self.pos == self.line_start {
+                    let directive = self.at_line_start && self.lang.imports == Imports::Include;
                     self.pos += open.len();
                     if self.lang.nested_comments {
                         self.skip_block_nested(open.as_bytes(), close.as_bytes());
                     } else {
                         self.skip_until(close.as_bytes());
                     }
-                    self.at_line_start = false;
+                    // `/* old */ #define A 1`: a comment is a blank there.
+                    self.at_line_start = directive;
                     continue;
                 }
             }
