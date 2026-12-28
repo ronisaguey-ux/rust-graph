@@ -6036,24 +6036,6 @@ fn dotted_piece(text: &str) -> bool {
         self.facts.imports.push(Import { line, module, alias, kind, ..Import::default() });
     }
 
-    /// The statements inside a Kotlin lambda, read one at a time: the body is a
-    /// list of statements, not an expression, and reading it as a value turned
-    /// `repositories { … }` into an anonymous call.
-    pub(crate) fn kt_lambda_statements(&mut self, id: u32) {
-        for child in self.children(id) {
-            match self.kind(child) {
-                "lambda_body" | "lambda_items" | "statements" => self.kt_lambda_statements(child),
-                "expression_statement" => self.expression_statement(child),
-                "script_statement" => self.kt_script_statement(child),
-                "property_declaration" => self.kt_property(child),
-                "call_expression" => {
-                    self.form(child);
-                }
-                _ => {}
-            }
-        }
-    }
-
     /// `rootProject.name = "demo"`, `group = "com.x"`: the flat statement a
     /// Kotlin script keeps, written as the assignment the lexer files.
     pub(crate) fn kt_script_statement(&mut self, id: u32) {
@@ -6062,15 +6044,22 @@ fn dotted_piece(text: &str) -> bool {
         let mut value: Option<u32> = None;
         let mut arguments: Option<u32> = None;
         let mut recovered = false;
+        let mut assigned = false;
         for child in self.children(id) {
             let kind = self.kind(child);
             if kind == "ERROR" || kind.starts_with("ERROR") || kind.contains("MISSING") {
                 recovered = true;
             }
-            if value.is_none() && arguments.is_none() && matches!(kind, "identifier" | "simple_identifier" | "file") {
-                names.push(self.text_string(child));
-                continue;
+            // A word in front of the `=` and the arguments is part of the name,
+            // also when it is a keyword elsewhere: `layout.buildDirectory.value(…)`.
+            if !assigned && value.is_none() && arguments.is_none() && self.node(child).first_child == NONE {
+                let text = self.text_string(child);
+                if Self::dotted_piece(&text) {
+                    names.push(text);
+                    continue;
+                }
             }
+            assigned |= kind == "=";
             if self.is_layout(child) || kind == "=" {
                 continue;
             }
@@ -6091,8 +6080,10 @@ fn dotted_piece(text: &str) -> bool {
         // the corpus). Only the plain shape counts: a line with a value of its
         // own (`… = this == null || isEmpty()`) or one the grammar recovered
         // (`RoutingContext.()` after a broken typealias) keeps the arm below,
-        // which walks that value and records the calls inside it.
-        if let Some(args) = arguments.filter(|_| value.is_none() && !recovered) {
+        // which walks that value and records the calls inside it. The lambda of
+        // `task("x") { … }` is one more argument, which the lexer leaves out.
+        let lambda = value.is_some_and(|node| matches!(self.kind(node), "lambda_literal" | "annotated_lambda" | "lambda_expression"));
+        if let Some(args) = arguments.filter(|_| (value.is_none() || lambda) && !recovered) {
             let path = names.join(".");
             let index = self.push_call(path, line);
             let receiver = if names.len() > 1 {
@@ -6112,10 +6103,9 @@ fn dotted_piece(text: &str) -> bool {
         }
         match value {
             // `tasks.test { … }`: a trailing lambda is not a value, and the
-            // lexer files the line as the name alone. The lambda's own body is
-            // walked here because this arm claims the node.
-            Some(node) if matches!(self.kind(node), "lambda_literal" | "annotated_lambda" | "lambda_expression") => {
-                self.kt_lambda_statements(node);
+            // lexer files the line as the name alone. The walk goes on into the
+            // lambda, so its statements are read there and not here as well.
+            Some(_) if lambda => {
                 let mut text = "[[\"n\",".to_string();
                 push_string(&mut text, &names.join("."));
                 text.push_str("]]");

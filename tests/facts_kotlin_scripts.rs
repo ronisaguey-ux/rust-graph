@@ -71,6 +71,8 @@ const ROWS: &[(&str, &str)] = &[
     ("an include on a later line", "\ninclude(\":p0\")\ninclude(\":p1\")\n"),
     ("a plugin apply with a named argument", "apply(plugin = \"kotlin\")\n"),
     ("a call with several arguments", "include(\":a\", \":b\")\n"),
+    ("a call whose name is a keyword elsewhere", "layout.buildDirectory.value(\"x\")\n"),
+    ("a call with a lambda behind its arguments", "task(\"x\") {\n    doLast(1)\n}\n"),
 ];
 
 #[test]
@@ -96,4 +98,39 @@ fn a_script_call_is_not_also_an_assignment_event() {
     assert_eq!(events.len(), 1, "one event list for one statement: {events:?}");
     assert!(events[0].starts_with("[\"x\","), "the event is the call, not an assignment: {events:?}");
     assert!(events[0].contains("[\"c\","), "the value is the call: {events:?}");
+}
+
+/// A stray token where a statement should start costs itself, not the rest of
+/// the lambda: a template's `<Target>("x") {` is no Kotlin, and the statements
+/// inside it and below it are.
+#[test]
+fn a_stray_token_in_a_lambda_keeps_the_statements_behind_it() {
+    let source = "kotlin {\n    <Target>(\"native\") {\n        binaries {\n            executable()\n        }\n    }\n    sourceSets.getByName(\"main\")\n}\n";
+    let (_, deep) = both(source);
+    for want in [("executable", 4), ("sourceSets.getByName", 7)] {
+        assert!(deep.iter().any(|(name, line)| (name.as_str(), *line) == want), "the cst lost {want:?}: {deep:?}");
+    }
+}
+
+/// The walk descends into a script lambda by itself: read by the statement's
+/// own arm as well, every statement in `kotlin { … }` was written twice.
+#[test]
+fn a_statement_in_a_script_lambda_is_written_once() {
+    let source = "kotlin {\n    group = make(1)\n    inner {\n        jvm(2)\n    }\n}\n";
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::Kotlin).expect("a Kotlin tree");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::Kotlin);
+    let events: String = deep.symbols.iter().map(|symbol| symbol.events.as_str()).collect();
+    for want in ["[\"a\",2,", "[\"x\",4,"] {
+        assert_eq!(events.matches(want).count(), 1, "{want}: {events}");
+    }
+}
+
+/// The name behind the `=` is the value, not one more segment of the target.
+#[test]
+fn a_script_line_assigns_a_name_to_a_name() {
+    let source = "project.group = other\n";
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::Kotlin).expect("a Kotlin tree");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::Kotlin);
+    let events: String = deep.symbols.iter().map(|symbol| symbol.events.as_str()).collect();
+    assert!(events.contains("[\"a\",1,[\"project.group\"],[\"n\",\"other\"]"), "{events}");
 }
