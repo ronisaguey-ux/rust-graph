@@ -2285,7 +2285,7 @@ impl<'a> Walker<'a> {
                         walk.push(first);
                     }
                 }
-                "member_expression" | "attribute" | "member" | "safe_member" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression" | "instance_variable" | "class_variable" | "global_variable" | "absolute_constant" => {
+                "member_expression" | "attribute" | "member" | "safe_member" | "instance_variable" | "class_variable" | "global_variable" | "absolute_constant" => {
                     let path = self.path_of(node);
                     if !path.is_empty() {
                         out.push(path);
@@ -2929,29 +2929,6 @@ impl<'a> Walker<'a> {
         // as an expression to record those calls in source order.
         let _ = self.form(first);
         let targets = self.assignment_targets(first);
-        // `$cb = function ($x) use ($xs) { … }`, `$this->rc = function …`: the
-        // closure is a definition, and the one-pass lexer names it after the
-        // target's last segment and files its body there. A subscripted target
-        // (`$arr['k'] = function …`) names no symbol on either side, and a
-        // `static function` is a different node the lexer reads as a value.
-        if !augmented
-            && self.facts.tag == "PHP"
-            && self.kind(last) == "anonymous_function"
-            && matches!(
-                self.kind(first),
-                "variable_name" | "member_access_expression" | "scoped_property_access_expression"
-            )
-        {
-            if let [target] = targets.as_slice() {
-                // `self::$q` keeps the sigil on its last segment; the lexer's
-                // name never carries it.
-                let name = target.rsplit('.').next().unwrap_or(target).trim_start_matches('$').to_string();
-                if !name.is_empty() {
-                    self.bound.push((last, name));
-                    return;
-                }
-            }
-        }
         // C# spells a subscripted target `element_access`.
         let weak = augmented || matches!(self.kind(first), "subscript" | "subscript_expression" | "index_expression" | "element_access");
         // `a = b = value` arrives flat: two `=` and the middle binder is an
@@ -5052,252 +5029,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    pub(crate) fn augment_php(&mut self) {
-        let src = std::str::from_utf8(self.src).unwrap_or("").to_string();
-        let raw_lines: Vec<&str> = src.lines().collect();
-        let n_lines = raw_lines.len();
-        let mut code_lines: Vec<String> = Vec::with_capacity(n_lines);
-        let mut in_block = false;
-        for raw_line in &raw_lines {
-            let bytes = raw_line.as_bytes();
-            let mut code = String::with_capacity(bytes.len());
-            let mut i = 0;
-            let mut str_q: Option<u8> = None;
-            while i < bytes.len() {
-                if in_block {
-                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        in_block = false;
-                        code.push_str("  ");
-                        i += 2;
-                    } else {
-                        code.push(' ');
-                        i += 1;
-                    }
-                    continue;
-                }
-                if let Some(q) = str_q {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        code.push_str("  ");
-                        i += 2;
-                    } else if bytes[i] == q {
-                        str_q = None;
-                        code.push(q as char);
-                        i += 1;
-                    } else {
-                        code.push(' ');
-                        i += 1;
-                    }
-                    continue;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                    break;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    in_block = true;
-                    code.push_str("  ");
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'#' && (i + 1 >= bytes.len() || bytes[i + 1] != b'[') {
-                    break;
-                }
-                if bytes[i] == b'"' || bytes[i] == b'\'' {
-                    str_q = Some(bytes[i]);
-                    code.push(bytes[i] as char);
-                    i += 1;
-                    continue;
-                }
-                code.push(bytes[i] as char);
-                i += 1;
-            }
-            code_lines.push(code);
-        }
-
-        let mut line_depth_start: Vec<i32> = Vec::with_capacity(n_lines);
-        let mut cur_depth = 0i32;
-        for cl in &code_lines {
-            line_depth_start.push(cur_depth);
-            for &b in cl.as_bytes() {
-                match b {
-                    b'{' => cur_depth += 1,
-                    b'}' => cur_depth = (cur_depth - 1).max(0),
-                    _ => {}
-                }
-            }
-        }
-
-        // Pass 1: Closure-assigned symbols (`$name = function(...)` / `$name = fn(...)`) and dynamic `require`/`include` imports
-        for idx in 0..n_lines {
-            let line_no = (idx + 1) as u32;
-            let trimmed = code_lines[idx].trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Closure-assigned symbols: `$name = [static] function (` or `$name = [static] fn (`
-            if let Some((lhs, rhs)) = trimmed.split_once('=') {
-                let lhs_t = lhs.trim();
-                let rhs_t = rhs.trim();
-                let is_closure = rhs_t.starts_with("function ")
-                    || rhs_t.starts_with("function(")
-                    || rhs_t.starts_with("static function ")
-                    || rhs_t.starts_with("static function(")
-                    || rhs_t.starts_with("fn ")
-                    || rhs_t.starts_with("fn(")
-                    || rhs_t.starts_with("static fn ")
-                    || rhs_t.starts_with("static fn(");
-                if is_closure {
-                    if let Some(after_dollar) = lhs_t.rsplit_once('$').map(|(_, r)| r) {
-                        let name: String = after_dollar.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                        if !name.is_empty() && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
-                            if !self.facts.symbols.iter().any(|sym| sym.name == name && sym.kind == 1 && sym.line.abs_diff(line_no) <= 1) {
-                                let key = format!("{}@{}", name, line_no);
-                                self.facts.symbols.push(Symbol { name, key, kind: 1, line: line_no, end_line: line_no, ..Symbol::default() });
-                            }
-                        }
-                    }
-                }
-            }
-            // Dynamic require/include imports (`require $path;`, `require_once $this->...;`, `include '...'`)
-            for rkw in ["require_once ", "require ", "include_once ", "include "] {
-                if let Some(pos) = trimmed.find(rkw) {
-                    let after = trimmed[pos + rkw.len()..].trim_start_matches(['(', ' ']);
-                    if let Some(after_d) = after.strip_prefix('$') {
-                        let vn: String = after_d.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                        if !vn.is_empty() {
-                            self.facts.imports.push(Import {
-                                line: line_no,
-                                module: vn.clone(),
-                                alias: vn,
-                                kind: IMPORT_MODULE,
-                                ..Import::default()
-                            });
-                        }
-                    }
-                    // Also check string literal path in raw line (e.g. `require __DIR__.'/bootstrap/app.php'`)
-                    let raw_tr = raw_lines[idx];
-                    if let Some(rpos) = raw_tr.find(rkw) {
-                        let rafter = &raw_tr[rpos + rkw.len()..];
-                        for q in ['\'', '"'] {
-                            if let Some(s1) = rafter.find(q) {
-                                if let Some(s2) = rafter[s1 + 1..].find(q) {
-                                    let lit = &rafter[s1 + 1..s1 + 1 + s2];
-                                    if !lit.is_empty() {
-                                        let alias = lit.rsplit('/').next().unwrap_or(lit).trim_end_matches(".php").to_string();
-                                        self.facts.imports.push(Import {
-                                            line: line_no,
-                                            module: lit.to_string(),
-                                            alias,
-                                            kind: IMPORT_MODULE,
-                                            ..Import::default()
-                                        });
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut sym_meta: Vec<(usize, u32, u8, i32)> = self
-            .facts
-            .symbols
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(i, s)| {
-                let d = line_depth_start.get(s.line.saturating_sub(1) as usize).copied().unwrap_or(0);
-                (i, s.line, s.kind, d)
-            })
-            .collect();
-        sym_meta.sort_by_key(|&(_, sl, _, _)| sl);
-
-        let enclosing_syms = |line: u32| -> Vec<usize> {
-            let mut out: Vec<usize> = vec![0];
-            let cur_d = line_depth_start.get(line.saturating_sub(1) as usize).copied().unwrap_or(0);
-            let mut min_d = cur_d;
-            let mut recent = 0usize;
-            for &(si, sl, sk, sd) in sym_meta.iter().rev() {
-                if sl > line || sk != 1 {
-                    continue;
-                }
-                if recent < 3 {
-                    if !out.contains(&si) { out.push(si); }
-                    recent += 1;
-                }
-                if sd < min_d {
-                    if !out.contains(&si) { out.push(si); }
-                    min_d = sd;
-                    if min_d == 0 {
-                        break;
-                    }
-                }
-                if out.len() >= 6 {
-                    break;
-                }
-            }
-            out
-        };
-
-        // Pass 2a: Calls (`new Foo(`, `new $class(`, `$this->$method(`, `static::$builder(`, `ident(`)
-        for idx in 0..n_lines {
-            let line = (idx + 1) as u32;
-            let code_tr = code_lines[idx].trim();
-            if code_tr.is_empty() {
-                continue;
-            }
-            let targets_syms = enclosing_syms(line);
-            let mut line_calls: Vec<String> = Vec::new();
-            let mut push_call = |c: String| {
-                if !c.is_empty() && !line_calls.iter().any(|x| x == &c) {
-                    line_calls.push(c);
-                }
-            };
-            // Normalize `->`, `?->`, `::` to `.` and strip `$` on chain calls (`$this->$method(` -> `self.method`)
-            let norm = code_tr.replace("?->", ".").replace("->", ".").replace("::", ".");
-            let nb = norm.as_bytes();
-            let mut i = 0;
-            while i < nb.len() {
-                if nb[i].is_ascii_alphabetic() || nb[i] == b'_' || nb[i] == b'$' {
-                    let start = i;
-                    while i < nb.len() && (nb[i].is_ascii_alphanumeric() || matches!(nb[i], b'_' | b'.' | b'$' | b'\\')) {
-                        i += 1;
-                    }
-                    let raw_tok = &norm[start..i];
-                    let mut j = i;
-                    while j < nb.len() && nb[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < nb.len() && nb[j] == b'(' {
-                        let cleaned = raw_tok.replace('$', "").replace('\\', ".");
-                        let cleaned = cleaned.trim_matches('.');
-                        if !cleaned.is_empty() && !matches!(cleaned, "if" | "for" | "foreach" | "while" | "switch" | "match" | "catch" | "function" | "fn" | "array" | "return" | "echo" | "print") {
-                            push_call(cleaned.to_string());
-                            if let Some(rest) = cleaned.strip_prefix("this.") {
-                                push_call(format!("self.{rest}"));
-                            }
-                            if let Some(last_seg) = cleaned.rsplit('.').next() {
-                                if last_seg != cleaned && !last_seg.is_empty() {
-                                    push_call(last_seg.to_string());
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            for c in &line_calls {
-                for &si in &targets_syms {
-                    if !self.facts.symbols[si].calls.iter().any(|x| x.line == line && x.path == *c) {
-                        self.facts.symbols[si].calls.push(Call { path: c.clone(), line });
-                    }
-                }
-            }
-        }
-    }
-
 
     /// A name in a type position references a project-defined type.
     pub(crate) fn augment_c_type_refs(&mut self) {
@@ -5896,7 +5627,7 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            "import_directive" | "require_statement" | "use_declaration" | "trait_use_declaration" | "include_expression" | "open_declaration" | "using_statement" => {
+            "import_directive" | "require_statement" | "use_declaration" | "open_declaration" | "using_statement" => {
                 self.generic_path_import(id);
             }
             "import_statement" | "import_from_statement" => {
@@ -6024,11 +5755,6 @@ impl<'a> Walker<'a> {
             return;
         }
         let trimmed = raw.trim().trim_end_matches(';').trim();
-        let trimmed = if self.facts.tag == "PHP" && self.kind(id) == "trait_use_declaration" {
-            trimmed.split('{').next().unwrap_or(trimmed).trim()
-        } else {
-            trimmed
-        };
         let mut rest = trimmed;
         for kw in ["import ", "uses ", "use ", "open ", "using ", "require ", "include "] {
             if let Some(r) = rest.strip_prefix(kw) {
@@ -6036,12 +5762,8 @@ impl<'a> Walker<'a> {
                 break;
             }
         }
-        let mut php_prefix = "";
         for kw in ["function ", "const ", "static "] {
             if let Some(r) = rest.strip_prefix(kw) {
-                if self.facts.tag == "PHP" && matches!(kw, "function " | "const ") {
-                    php_prefix = kw.trim();
-                }
                 rest = r.trim();
             }
         }
@@ -6109,11 +5831,6 @@ impl<'a> Walker<'a> {
             if module.is_empty() {
                 continue;
             }
-            let module = if !php_prefix.is_empty() {
-                format!("{php_prefix}{module}")
-            } else {
-                module
-            };
             let alias = if explicit_alias.is_empty() {
                 module.rsplit('.').next().unwrap_or("").to_string()
             } else {
@@ -7037,11 +6754,6 @@ fn dotted_piece(text: &str) -> bool {
             }
         }
         if self.kinds.calls.contains(&kind) {
-            if self.facts.tag == "PHP" {
-                if let Some(out) = self.php_qualified_call(id) {
-                    return out;
-                }
-            }
             if self.is_kotlin() {
                 return self.kotlin_call(id);
             }
@@ -7087,104 +6799,6 @@ fn dotted_piece(text: &str) -> bool {
             push_string(&mut out, &name);
             out.push(']');
             return out;
-        }
-        if self.facts.tag == "PHP" && kind == "variable_name" {
-            let nm = self.text_string(id).trim_start_matches('$').to_string();
-            if !nm.is_empty() {
-                let mut out = String::from("[\"n\",");
-                push_string(&mut out, &nm);
-                out.push(']');
-                return out;
-            }
-        }
-        // `array('remove_path' => $p, 'add_path' => 'x/')`: the one-pass lexer
-        // reads the keyword as a call named `array` whose arguments are the
-        // element values, keys dropped (`c(0;[n:p,0])`). Read through the
-        // default arm the whole expression was the constant 0, so every
-        // `$options = array(...)` disagreed with the lexer.
-        // `(int) ($argv[1] ?? 2048)`, `(string) $x`: a cast is one token to
-        // the grammar, and the one-pass lexer reads it as the parenthesised
-        // name `int`. Followed by a parenthesis that name is called
-        // (`.call`, callee `n:int`); followed by anything else the two sit
-        // side by side as a merge. Read through the default arm the type was
-        // dropped and the call never happened.
-        if self.facts.tag == "PHP" && kind == "cast_expression" {
-            let children = self.children(id);
-            if let (Some(&cast), Some(&operand)) = (children.first(), children.last()) {
-                if cast != operand {
-                    let ty = self.text_string(cast).trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace()).to_string();
-                    let mut callee = String::from("[\"n\",");
-                    push_string(&mut callee, &ty);
-                    callee.push(']');
-                    if self.kind(operand) == "parenthesized_expression" {
-                        let inner = self
-                            .children(operand)
-                            .into_iter()
-                            .find(|&c| !matches!(self.kind(c), "(" | ")") && !self.is_layout(c))
-                            .map(|c| self.form(c))
-                            .filter(|f| !f.is_empty())
-                            .unwrap_or_else(|| "0".to_string());
-                        let index = self.push_call(".call".to_string(), self.line(id));
-                        return format!("[\"c\",{index},{callee},[{inner}]]");
-                    }
-                    let value = self.form(operand);
-                    let value = if value.is_empty() { "0".to_string() } else { value };
-                    return format!("[\"m\",[{callee},{value}]]");
-                }
-            }
-        }
-        if self.facts.tag == "PHP" && matches!(kind, "string_literal" | "double_quoted_string") {
-            if let Some(out) = self.php_interpolated_form(id) {
-                return out;
-            }
-        }
-        // `isset($x['k'])`, `empty($y)`, `unset($a->b[$k])`: a language
-        // construct to the grammar, a call named after its keyword to the
-        // one-pass lexer. Read through the default arms they were a merge of
-        // the keyword and the argument's words, and the statement form had
-        // no value at all.
-        if self.facts.tag == "PHP" && matches!(kind, "isset_expression" | "empty_expression" | "unset_statement") {
-            let keyword = match kind {
-                "isset_expression" => "isset",
-                "empty_expression" => "empty",
-                _ => "unset",
-            };
-            let list = self.children(id).into_iter().find(|&c| self.kind(c).ends_with("_arguments"));
-            let mut items = Vec::new();
-            if let Some(list) = list {
-                self.delim_depth += 1;
-                for c in self.children(list) {
-                    if self.is_layout(c) || matches!(self.kind(c), "(" | ")" | ",") {
-                        continue;
-                    }
-                    let f = self.form(c);
-                    items.push(if f.is_empty() { "0".to_string() } else { f });
-                }
-                self.delim_depth -= 1;
-            }
-            let index = self.push_call(keyword.to_string(), self.line(id));
-            return format!("[\"c\",{index},0,[{}]]", items.join(","));
-        }
-        if self.facts.tag == "PHP" && kind == "array_expression" {
-            let mut items = Vec::new();
-            if let Some(list) = self.child_of_kind(id, "array_arguments") {
-                self.delim_depth += 1;
-                for c in self.children(list) {
-                    let ck = self.kind(c);
-                    if matches!(ck, "(" | ")" | ",") {
-                        continue;
-                    }
-                    // Literal leaves read as layout, but each is one value.
-                    let valued = |w: &Self, n: u32| {
-                        !w.is_layout(n) || matches!(w.kind(n), "string" | "encapsed_string" | "integer" | "float" | "true" | "false" | "null")
-                    };
-                    let value = if ck == "pair_element" {
-                        self.children(c).into_iter().rev().find(|&pc| self.kind(pc) != "=>" && valued(self, pc))
-                    } else {
-                        Some(c).filter(|&n| valued(self, n))
-                    };
-                    let Some(value) = value else { continue };
-                    let vk = self.kind(value);
                     let f = if matches!(vk, "true" | "false" | "null") {
                         format!("[\"n\",\"{vk}\"]")
                     } else {
