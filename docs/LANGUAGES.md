@@ -18,7 +18,7 @@ separately.
 | COBOL | `.cbl` `.cob` `.cpy` | 3,576 | 11 | 4 |
 | Crystal | `.cr` | 899 | 1 | 1 |
 | D | `.d` | 441 | 2 | 2 |
-| Dart | `.dart` | 4,830 | 825 | 8 |
+| Dart | `.dart` | 4,830 | 3 | 3 |
 | Elixir | `.eex` `.ex` `.exs` `.heex` | 698 | 3 | 0 |
 | Elm | `.elm` | 239 | 0 | 0 |
 | Erlang | `.erl` `.hrl` | 4,335 | 47 | 3 |

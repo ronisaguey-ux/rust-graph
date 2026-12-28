@@ -1,6 +1,6 @@
 # corpus45 sweep — 2026-12-25 (43 languages)
 
-A non-LTO release binary built from this branch, full sweep on 2026-12-25; JavaScript row re-swept 2026-12-26 with the final release binary, MATLAB, OCaml, Objective-C and Zig rows 2026-12-27;
+A non-LTO release binary built from this branch, full sweep on 2026-12-25; JavaScript row re-swept 2026-12-26 with the final release binary, MATLAB, OCaml, Objective-C, Zig and Dart rows 2026-12-27;
 run per corpus directory with `RG_AUDIT=1 RG_LOSSES=1 rust-graph build <dir> --no-cache`.
 
 ```
@@ -12,7 +12,7 @@ clojure	348	348	0	0	0
 cobol	3576	3564	12	11	4
 crystal	899	898	1	1	1
 d	441	439	2	2	2
-dart	4830	4005	825	825	8
+dart	4830	4827	3	3	3
 elixir	698	695	3	3	0
 elm	239	239	0	0	0
 erlang	4335	4288	47	47	3
