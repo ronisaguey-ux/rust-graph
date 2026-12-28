@@ -3236,7 +3236,9 @@ impl Emit<'_> {
             // `grep --color=never @rpath/x`: the value of an option.
             let word_start = self.src[..ident_start].iter().rposition(|byte| byte.is_ascii_whitespace()).map_or(0, |space| space + 1);
             let option = self.src[..ident_start].ends_with(b"=") && self.src[word_start..].starts_with(b"-");
-            if prev_sep || next_sep || pattern || compares || option {
+            // `mv $name.txt $to`: a value and the text after it.
+            let value = self.src[..ident_start].ends_with(b"$") && self.src[ident_start..ident_end].contains(&b'.');
+            if prev_sep || next_sep || pattern || compares || option || value {
                 return;
             }
         }

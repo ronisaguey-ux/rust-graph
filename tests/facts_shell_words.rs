@@ -46,3 +46,24 @@ fn a_value_of_an_option_is_no_command() {
         assert!(!graph.contains(r#""callee":"a.sh:never","line":3"#), "{reader} calls the value:\n{graph}");
     }
 }
+
+/// `s/\"//g` opens no string, so the text of the next one stays text.
+#[test]
+fn an_escaped_quote_opens_no_string() {
+    let body = "#!/bin/sh\nfinding() { echo x; }\nrelease=$(curl https://a.b/c | sed s/\\\"tag_name\\\"://g | sed s/\\\"//g)\necho \"finding the latest\"\nfinding it\n";
+    assert!(build("escaped", body, None).contains(r#""fallbacks":0"#));
+    for reader in ["--lexer", "--deep"] {
+        let graph = build("escaped", body, Some(reader));
+        assert!(graph.contains(r#""callee":"a.sh:finding","line":5"#), "{reader} hides the call:\n{graph}");
+        assert!(!graph.contains(r#""callee":"a.sh:finding","line":4"#), "{reader} calls the text:\n{graph}");
+    }
+}
+
+/// `$guid.icns` is a value and the text after it.
+#[test]
+fn a_value_with_a_suffix_is_no_command() {
+    let body = "#!/bin/sh\nif ! mv $guid.icns $2 >/dev/null 2>&1; then\n  echo \"no\"\nfi\n";
+    assert!(build("suffix", body, None).contains(r#""fallbacks":0"#));
+    let graph = build("suffix", body, Some("--lexer"));
+    assert!(!graph.contains(r#"["guid.icns""#), "a call of the value:\n{graph}");
+}
