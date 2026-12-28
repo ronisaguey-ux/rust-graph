@@ -388,3 +388,67 @@ impl<'a> Reader<'a> {
                 }
                 Class::Pipe if PIPE >= least => {
                     self.bump();
+                    self.read(Some(left))
+                }
+                Class::Postfix if POSTFIX >= least => {
+                    let (op, line) = (self.bump(), left.line);
+                    left.marked(op, line, self.line)
+                }
+                Class::Open(Bracket::Call) => {
+                    let args = self.items(Bracket::Call);
+                    Expr::call(left, args, self.line)
+                }
+                Class::Open(Bracket::Index) => {
+                    let (inner, line) = (self.items(Bracket::Index), left.line);
+                    Expr::new(Node::Index(Box::new(left), inner), line, self.line)
+                }
+                _ if JOIN >= least && self.starts() => {
+                    let right = self.expression(PLUS);
+                    Expr::infix(left, right)
+                }
+                _ => break,
+            };
+        }
+        self.depth -= 1;
+        left
+    }
+
+    /// `getline a < b`, after what is piped into it.
+    fn read(&mut self, piped: Option<Expr>) -> Expr {
+        let line = self.here();
+        self.accept(Class::Getline);
+        let places = matches!(self.class(), Some(Class::Name | Class::Field));
+        let target = places.then(|| self.expression(FIELD));
+        let from = self.accept(Class::Input).then(|| self.expression(PLUS));
+        got(target, piped.or(from), line, self.line)
+    }
+
+    fn operand(&mut self) -> Expr {
+        let line = self.here();
+        match self.class() {
+            Some(Class::Name) => named(self.bump(), line),
+            Some(Class::Bare) => bare(self.bump(), line),
+            Some(Class::Getline) => self.read(None),
+            Some(Class::Prefix) => {
+                let op = self.bump();
+                let inner = self.expression(PREFIX);
+                prefixed(op, inner, line, self.line)
+            }
+            Some(Class::Field) => {
+                self.bump();
+                let (at, whole) = (self.at, self.text() == b"0");
+                let inner = self.expression(FIELD);
+                field(inner, whole && self.at == at + 1, line, self.line)
+            }
+            Some(Class::Open(Bracket::Group)) => {
+                let items = self.items(Bracket::Group);
+                Expr::list(items, false, line, self.line)
+            }
+            Some(Class::Constant | Class::Broken) => {
+                self.bump();
+                Expr::nothing(line, self.line)
+            }
+            _ => Expr::nothing(line, line),
+        }
+    }
+}
