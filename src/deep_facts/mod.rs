@@ -418,17 +418,7 @@ const JS_SOFT: &[&str] = &["from", "of", "get", "set", "module", "global", "type
 const RS_SOFT: &[&str] = &["union", "default", "raw", "auto", "safe", "macro_rules"];
 
 
-// -- Wave 1 language tables (Dart, Haskell, Ruby, PHP, Crystal, F#, Tcl, R, PowerShell) --
-
-const DART_DEFS: &[Def] = &[
-    Def { kind: "class_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "mixin_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "enum_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "extension_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
-    Def { kind: "function_declaration", name: &["identifier"], params: Some("parameter_list"), params_nth: 0, name_last: true, receiver: false, container: false },
-];
-const DART_CALLS: &[&str] = &["call", "const_object_expression"];
-const DART_IMPORTS: &[&str] = &["import_directive"];
+// -- Wave 1 language tables (Haskell, Ruby, PHP, Crystal, F#, Tcl, R, PowerShell) --
 
 const PHP_DEFS: &[Def] = &[
     Def { kind: "class_declaration", name: &["name"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
@@ -526,7 +516,7 @@ fn kinds(lang: Lang) -> Kinds {
         }
         Lang::Scala => Kinds { definitions: SC_DEFS, calls: SC_CALLS, imports: SC_IMPORTS, soft: &[], family: Family::Plain },
         Lang::Dart => {
-            Kinds { definitions: DART_DEFS, calls: DART_CALLS, imports: DART_IMPORTS, soft: &[], family: Family::Plain }
+            Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
         }
         Lang::Haskell => {
             Kinds { definitions: &[], calls: &[], imports: &[], soft: &[], family: Family::Plain }
@@ -866,6 +856,8 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
         walker.run_d();
     } else if lang == Lang::Groovy {
         walker.run_groovy();
+    } else if lang == Lang::Dart {
+        walker.run_dart();
     } else if lang == Lang::Swift {
         walker.run_swift();
     } else if lang == Lang::Perl {
@@ -913,9 +905,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Php {
         walker.augment_php_r38();
     }
-    if lang == Lang::Dart {
-        walker.augment_dart_r38();
-    }
     if lang == Lang::Shell {
         walker.augment_bash_r39();
     }
@@ -951,10 +940,6 @@ pub fn extract(root: &[u8], tree: &Cst, lang: Lang) -> Facts {
     if lang == Lang::Scala {
         walker.augment_scala_v2();
         walker.augment_scala_r2();
-    }
-    if lang == Lang::Dart {
-        walker.augment_dart();
-        walker.augment_dart_r44();
     }
     if lang == Lang::Shell {
         walker.augment_shell();
@@ -1496,40 +1481,6 @@ impl<'a> Walker<'a> {
         self.children(id)
             .into_iter()
             .find(|&child| matches!(self.kind(child), "property_identifier" | "private_property_identifier" | "identifier"))
-    }
-
-    /// Dart lists plain enum values as bare identifiers in the enum body, and
-    /// enhanced ones as entries with their own node. Each is a member of the
-    /// enum named by the enclosing declaration.
-    fn dart_enum_members(&mut self, id: u32) {
-        let owner = self.frame().class.clone();
-        if owner.is_empty() {
-            return;
-        }
-        let members: Vec<u32> = self
-            .children(id)
-            .into_iter()
-            .filter(|&child| matches!(self.kind(child), "identifier" | "enum_constant"))
-            .collect();
-        for node in members {
-            let Some(member) = self.variant_name_node(node) else {
-                continue;
-            };
-            let name = self.text_string(member);
-            let line = self.line(node);
-            self.declared_variants.insert(member);
-            self.enum_members.insert((owner.clone(), name.clone()));
-            self.variant_names.insert(name.clone());
-            if self
-                .facts
-                .symbols
-                .iter()
-                .any(|symbol| symbol.owner == owner && symbol.name == name && symbol.line == line)
-            {
-                continue;
-            }
-            self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, Vec::new());
-        }
     }
 
     /// TypeScript lists enum members as `property_identifier` (or a
@@ -2781,8 +2732,6 @@ impl<'a> Walker<'a> {
             || (self.is_kotlin() && kind == "enum_entry")
         {
             self.enum_variant_member(id);
-        } else if self.language.name == "dart" && kind == "enum_body" {
-            self.dart_enum_members(id);
         } else if matches!(self.language.name, "typescript" | "tsx") && kind == "enum_body" {
             self.ts_enum_members(id);
         }
@@ -4811,221 +4760,6 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            "variable_declaration" | "local_declaration" if self.facts.tag == "DART" => {
-                let line = self.line(id);
-                let children = self.children(id);
-                let decls: Vec<u32> = children
-                    .iter()
-                    .copied()
-                    .filter(|&c| self.kind(c) == "declarator")
-                    .collect();
-                if !decls.is_empty() {
-                    for d in decls {
-                        let dch = self.children(d);
-                        let dline = self.line(d);
-                        if let Some(eq) = dch.iter().position(|&c| self.kind(c) == "=") {
-                            if let Some(name) = dch[..eq]
-                                .iter()
-                                .rev()
-                                .copied()
-                                .find(|&c| !self.is_layout(c))
-                                .map(|c| {
-                                    let t = self.text_string(c);
-                                    t.rsplit('$').next().unwrap_or(&t).to_string()
-                                })
-                                .filter(|s| !s.is_empty())
-                            {
-                                let rhs = dch[eq + 1..].iter().copied().find(|&c| !self.is_layout(c));
-                                let val = rhs
-                                    .map(|c| {
-                                        let k = self.kind(c);
-                                        if matches!(k, "true" | "false" | "null") {
-                                            format!("[\"n\",\"{k}\"]")
-                                        } else {
-                                            let f = self.form(c);
-                                            if f.is_empty() { "0".to_string() } else { f }
-                                        }
-                                    })
-                                    .unwrap_or_else(|| "0".to_string());
-                                if let Some(rnode) = rhs {
-                                    if let Some(cls) = self.constructed(rnode) {
-                                        self.facts.vars.push((name.clone(), cls));
-                                    }
-                                }
-                                self.lexer_event(b'a', dline, &[name], &val, false);
-                            }
-                        }
-                    }
-                } else if let Some(eq) = children.iter().position(|&c| self.kind(c) == "=") {
-                    if let Some(name) = children[..eq]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|&c| self.kind(c) == "identifier")
-                        .map(|c| {
-                            let t = self.text_string(c);
-                            t.rsplit('$').next().unwrap_or(&t).to_string()
-                        })
-                        .filter(|s| !s.is_empty())
-                    {
-                        let rhs = children[eq + 1..].iter().copied().find(|&c| !self.is_layout(c));
-                        let val = rhs
-                            .map(|c| {
-                                let k = self.kind(c);
-                                if matches!(k, "true" | "false" | "null") {
-                                    format!("[\"n\",\"{k}\"]")
-                                } else {
-                                    let f = self.form(c);
-                                    if f.is_empty() { "0".to_string() } else { f }
-                                }
-                            })
-                            .unwrap_or_else(|| "0".to_string());
-                        if let Some(rnode) = rhs {
-                            if let Some(cls) = self.constructed(rnode) {
-                                self.facts.vars.push((name.clone(), cls));
-                            }
-                        }
-                        self.lexer_event(b'a', line, &[name], &val, false);
-                    }
-                }
-            }
-            "member_declaration" if self.facts.tag == "DART" => {
-                let children = self.children(id);
-                let pl_opt = children.iter().copied().find(|&c| self.kind(c) == "parameter_list");
-                if let Some(pl) = pl_opt {
-                    let has_const = children.iter().any(|&c| self.kind(c) == "member_modifier" && self.text(c) == b"const");
-                    if has_const {
-                        if let Some(mh) = children.iter().copied().find(|&c| self.kind(c) == "member_head") {
-                            let idents: Vec<u32> = self.children(mh).into_iter().filter(|&c| self.kind(c) == "identifier").collect();
-                            if idents.len() == 1 {
-                                let name = self.text_string(idents[0]);
-                                if !name.is_empty() {
-                                    let cline = self.line(idents[0]);
-                                    let idx = self.push_call(name, cline);
-                                    let raw_pl = self.text_string(pl);
-                                    let inner = raw_pl.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or("").trim();
-                                    let args = if inner.is_empty() {
-                                        "[]".to_string()
-                                    } else if inner == "{super.key}" || inner == "{super.key,}" {
-                                        r#"[["m",[["n","super.key"]]]]"#.to_string()
-                                    } else {
-                                        let mut parts: Vec<String> = Vec::new();
-                                        let inner_body = inner.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(inner);
-                                        let is_named = inner.starts_with('{') && inner.ends_with('}');
-                                        for item in inner_body.split(',') {
-                                            let it = item.trim();
-                                            if it.is_empty() { continue; }
-                                            let norm = it.replace("this.", "self.");
-                                            let toks: Vec<&str> = norm.split_whitespace().collect();
-                                            if toks.len() == 1 {
-                                                let mut n = String::from(r#"["n","#);
-                                                push_string(&mut n, toks[0]);
-                                                n.push(']');
-                                                parts.push(n);
-                                            } else if !toks.is_empty() {
-                                                let mut sub = Vec::new();
-                                                for tk in toks {
-                                                    if tk == "=" { continue; }
-                                                    let mut n = String::from(r#"["n","#);
-                                                    push_string(&mut n, tk);
-                                                    n.push(']');
-                                                    sub.push(n);
-                                                }
-                                                parts.push(format!(r#"["m",[{}]]"#, sub.join(",")));
-                                            }
-                                        }
-                                        if is_named {
-                                            format!(r#"[["m",[{}]]]"#, parts.join(","))
-                                        } else {
-                                            format!("[{}]", parts.join(","))
-                                        }
-                                    };
-                                    self.lexer_event(b'x', cline, &[], &format!(r#"["c",{idx},0,{args}]"#), false);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let head_name = children
-                        .iter()
-                        .copied()
-                        .find(|&c| self.kind(c) == "member_head")
-                        .and_then(|mh| {
-                            self.children(mh)
-                                .into_iter()
-                                .rev()
-                                .find(|&c| self.kind(c) == "identifier")
-                        })
-                        .map(|c| {
-                            let t = self.text_string(c);
-                            t.rsplit('$').next().unwrap_or(&t).to_string()
-                        })
-                        .filter(|s| !s.is_empty());
-                    let has_eq = children.iter().any(|&c| self.kind(c) == "=");
-                    if !has_eq {
-                        if let Some(mh) = children.iter().copied().find(|&c| self.kind(c) == "member_head") {
-                            let toks: Vec<u32> = self.children(mh).into_iter().filter(|&c| !self.is_layout(c)).collect();
-                            if toks.len() == 2 {
-                                let t0 = self.text_string(toks[0]);
-                                let t1 = self.text_string(toks[1]);
-                                if !t0.is_empty() && !t1.is_empty() {
-                                    let mut val = String::from(r#"["m",[["n","#);
-                                    push_string(&mut val, &t0);
-                                    val.push_str(r#"],["n","#);
-                                    push_string(&mut val, &t1);
-                                    val.push_str("]]]");
-                                    let fline = self.line(toks[0]);
-                                    self.lexer_event(b'x', fline, &[], &val, false);
-                                }
-                            }
-                        }
-                    }
-                    let mut first_eq = true;
-                    for (i, &c) in children.iter().enumerate() {
-                        if self.kind(c) == "=" {
-                            let name_opt = if first_eq {
-                                first_eq = false;
-                                head_name.clone()
-                            } else {
-                                children[..i]
-                                    .iter()
-                                    .rev()
-                                    .copied()
-                                    .find(|&x| self.kind(x) == "identifier")
-                                    .map(|x| {
-                                        let t = self.text_string(x);
-                                        t.rsplit('$').next().unwrap_or(&t).to_string()
-                                    })
-                                    .filter(|s| !s.is_empty())
-                            };
-                            if let Some(name) = name_opt {
-                                let rhs = children[i + 1..].iter().copied().find(|&x| !self.is_layout(x));
-                                let val = rhs
-                                    .map(|x| {
-                                        let k = self.kind(x);
-                                        if matches!(k, "true" | "false" | "null") {
-                                            format!("[\"n\",\"{k}\"]")
-                                        } else {
-                                            let f = self.form(x);
-                                            if f.is_empty() { "0".to_string() } else { f }
-                                        }
-                                    })
-                                    .unwrap_or_else(|| "0".to_string());
-                                if let Some(rnode) = rhs {
-                                    if let Some(cls) = self.constructed(rnode) {
-                                        self.facts.vars.push((name.clone(), cls));
-                                    }
-                                }
-                                let eline = self.line(c);
-                                self.lexer_event(b'a', eline, &[name], &val, false);
-                            }
-                        }
-                    }
-                }
-            }
-            "library_directive" | "part_directive" | "export_directive" if self.facts.tag == "DART" => {
-                self.decl_statement(id);
-            }
             // `unset($a['k']);` is a statement the lexer reads as the call
             // `unset`, so it is the line's event; `form` records the call.
             "unset_statement" if self.facts.tag == "PHP" => {
@@ -5049,47 +4783,6 @@ impl<'a> Walker<'a> {
             "namespace_declaration" if self.facts.tag == "PHP" => {
                 self.decl_statement(id);
             }
-            "metadata" if self.facts.tag == "DART" => {
-                let children = self.children(id);
-                let line = self.line(id);
-                let arg_list = children.iter().copied().find(|&c| self.kind(c) == "argument_list");
-                if let Some(&ident) = children.iter().find(|&&c| self.kind(c) == "identifier") {
-                    let name = self.text_string(ident);
-                    if !name.is_empty() {
-                        let meta_val = if let Some(al) = arg_list {
-                            let idx = self.push_call(name, line);
-                            let args = self.arguments(al);
-                            format!("[\"c\",{idx},0,{args}]")
-                        } else {
-                            self.push_call(name.clone(), line);
-                            let mut n = String::from("[\"n\",");
-                            push_string(&mut n, &name);
-                            n.push(']');
-                            n
-                        };
-                        let mut sib = self.node(id).next_sibling;
-                        while sib != NONE && self.is_layout(sib) {
-                            sib = self.node(sib).next_sibling;
-                        }
-                        if sib != NONE && self.kind(sib) == "library_directive" {
-                            self.lexer_event(b'x', line, &[], &format!("[\"m\",[ {meta_val},[\"n\",\"library\"]]]"), false);
-                        } else if sib != NONE && self.kind(sib) == "class_declaration" {
-                            let cname = self
-                                .children(sib)
-                                .into_iter()
-                                .find(|&c| self.kind(c) == "identifier")
-                                .map(|c| self.text_string(c))
-                                .unwrap_or_default();
-                            if !cname.is_empty() {
-                                let mut cn = String::from("[\"n\",");
-                                push_string(&mut cn, &cname);
-                                cn.push(']');
-                                self.lexer_event(b'x', line, &[], &format!("[\"m\",[ {meta_val},[\"n\",\"class\"],{cn}]]"), false);
-                            }
-                        }
-                    }
-                }
-            }
             "call_command" if self.facts.tag == "TCL" => {
                 self.tcl_call_command(id);
             }
@@ -5107,7 +4800,7 @@ impl<'a> Walker<'a> {
                 let line = self.line(id);
                 self.push_call("param".to_string(), line);
             }
-            _ if matches!(self.facts.tag.as_str(), "R" | "DART" | "PHP" | "PS1" | "FS" | "AWK" | "PAS")
+            _ if matches!(self.facts.tag.as_str(), "R" | "PHP" | "PS1" | "FS" | "AWK" | "PAS")
                 && self.kinds.calls.contains(&kind)
                 && !self.call_texts.contains_key(&id) =>
             {
@@ -6080,7 +5773,7 @@ impl<'a> Walker<'a> {
             if self.facts.tag == "PY" {
                 self.python_header_calls(id);
             }
-            let visibility = self.visibility(id, &name, "");
+            let visibility = self.visibility(id, &name);
             let annotations = self.take_annotations(id);
             // TypeScript declaration merging: a second `interface A` (or a
             // namespace beside it) is the same symbol, and its members and
@@ -6203,7 +5896,7 @@ impl<'a> Walker<'a> {
         if self.facts.tag == "PY" {
             self.python_header_calls(id);
         }
-        let visibility = self.visibility(id, &name, &owner);
+        let visibility = self.visibility(id, &name);
         let annotations = self.take_annotations(id);
         let index = self.add_symbol(name, owner.clone(), KIND_FUNCTION, line, params);
         self.facts.symbols[index].visibility = visibility;
@@ -6360,14 +6053,8 @@ impl<'a> Walker<'a> {
     /// The fact is conservative: a language whose marker this walk does not
     /// recognize stays private, so a dead symbol can never become live by
     /// accident.
-    fn visibility(&self, id: u32, name: &str, owner: &str) -> u8 {
+    fn visibility(&self, id: u32, name: &str) -> u8 {
         match self.facts.tag.as_str() {
-            // Dart privacy is the leading underscore, on the member and on
-            // the type that owns it; everything else is library API.
-            "DART" => {
-                let owner_private = owner.split('.').any(|part| part.starts_with('_'));
-                if name.starts_with('_') || owner_private { VIS_PRIVATE } else { VIS_PUBLIC }
-            }
             "RS" => {
                 let public = self
                     .child_of_kind(id, "visibility_modifier")

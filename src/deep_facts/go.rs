@@ -3885,9 +3885,6 @@ impl<'a> Walker<'a> {
             | "subscript_expression" | "parenthesized_expression" => {
                 self.children(id).first().and_then(|&object| self.value_root_call(object))
             }
-            "await_expression" if self.facts.tag == "DART" => {
-                self.children(id).into_iter().rev().find(|&c| !self.is_layout(c)).and_then(|c| self.value_root_call(c))
-            }
             // `candidate = Path(x).parent / candidate`: a binary value starts
             // with its left operand, which is what the lexer's first token is.
             "binary_operator" | "binary_expression" | "boolean_operator" | "conditional_expression"
@@ -7039,29 +7036,6 @@ fn dotted_piece(text: &str) -> bool {
                 _ => {}
             }
         }
-        if self.facts.tag == "DART" && kind == "const_object_expression" {
-            if let Some(ll) = self.child_of_kind(id, "list_literal") {
-                return self.form(ll);
-            }
-            let children = self.children(id);
-            let mut segs = Vec::new();
-            let mut arg_node = None;
-            for c in children {
-                let ck = self.kind(c);
-                if ck == "argument_list" {
-                    arg_node = Some(c);
-                } else if !self.is_layout(c) && !matches!(ck, "const" | ".") {
-                    segs.push(self.text_string(c));
-                }
-            }
-            let path = segs.join(".");
-            if !path.is_empty() && arg_node.is_some() {
-                let line = self.line(id);
-                let idx = self.push_call(path, line);
-                let args = arg_node.map(|a| self.arguments(a)).unwrap_or_else(|| "[]".to_string());
-                return format!("[\"c\",{idx},0,{args}]");
-            }
-        }
         if self.kinds.calls.contains(&kind) {
             if self.facts.tag == "PHP" {
                 if let Some(out) = self.php_qualified_call(id) {
@@ -7113,40 +7087,6 @@ fn dotted_piece(text: &str) -> bool {
             push_string(&mut out, &name);
             out.push(']');
             return out;
-        }
-        if self.facts.tag == "DART" && matches!(kind, "await_expression" | "null_assertion") {
-            for c in self.children(id) {
-                let ck = self.kind(c);
-                if self.is_layout(c) || matches!(ck, "await" | "new" | "const" | "!") {
-                    continue;
-                }
-                let f = self.form(c);
-                if !f.is_empty() {
-                    return f;
-                }
-            }
-        }
-        if self.facts.tag == "DART" && kind == "list_literal" {
-            let mut items = Vec::new();
-            for c in self.children(id) {
-                let ck = self.kind(c);
-                if matches!(ck, "[" | "]" | ",") {
-                    continue;
-                }
-                if self.is_layout(c) && !matches!(ck, "string_literal" | "string" | "number" | "true" | "false" | "null") {
-                    continue;
-                }
-                let f = if matches!(ck, "true" | "false" | "null") {
-                    format!("[\"n\",\"{ck}\"]")
-                } else {
-                    self.form(c)
-                };
-                items.push(if f.is_empty() { "0".to_string() } else { f });
-            }
-            if items.is_empty() {
-                return "0".to_string();
-            }
-            return format!("[\"t\",[{}]]", items.join(","));
         }
         if self.facts.tag == "PHP" && kind == "variable_name" {
             let nm = self.text_string(id).trim_start_matches('$').to_string();
@@ -7413,7 +7353,7 @@ fn dotted_piece(text: &str) -> bool {
         if matches!(
             kind,
             "member" | "safe_member" | "scope" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression"
-        ) && matches!(self.facts.tag.as_str(), "PHP" | "DART" | "R") {
+        ) && matches!(self.facts.tag.as_str(), "PHP" | "R") {
             let p = self.path_of(id);
             if !p.is_empty() && !p.starts_with('.') {
                 let mut out = String::from("[\"n\",");
@@ -9679,7 +9619,7 @@ fn dotted_piece(text: &str) -> bool {
                 form
             } else if self.language.name == "objc" && objc::is_statement(kind) {
                 self.objc_statement_form(child)
-            } else if kind == "named_argument" && (self.is_kotlin() || self.language.name == "scala" || self.facts.tag == "DART") {
+            } else if kind == "named_argument" && (self.is_kotlin() || self.language.name == "scala") {
                 // Scala's `copy(c = g(y))` is a keyword argument to the lexer -
                 // `[\"k\",name,value]` - and read as a plain form the call on the right of `=` was lost.
                 let parts = self.children(child);
