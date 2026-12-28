@@ -3652,10 +3652,10 @@ impl<'a> Walker<'a> {
             // pointer refers to, so the name is the operand. Read as a bare
             // unary expression the assignment has no target at all and the
             // event cannot be paired with the lexer's.
-            "unary_expression" | "unary" | "pointer_expression" | "field" => self
+            "unary_expression" | "unary" | "pointer_expression" => self
                 .children(id)
                 .into_iter()
-                .filter(|&child| !self.is_layout(child) && !matches!(self.kind(child), "*" | "$"))
+                .filter(|&child| !self.is_layout(child) && self.kind(child) != "*")
                 .find_map(|child| {
                     let targets = self.assignment_targets(child);
                     (!targets.is_empty()).then_some(targets)

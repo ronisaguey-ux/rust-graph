@@ -97,3 +97,17 @@ fn kotlin_getter_files_its_value_on_its_own_line() {
     }
     assert!(failures.is_empty(), "kotlin accessors disagree:\n{}", failures.join("\n"));
 }
+
+/// `field = value` in a setter binds the backing field, whose name is a word
+/// the grammar knows: the CST read the word as a wrapper around a place and,
+/// finding none in it, filed the statement as the bare value.
+#[test]
+fn kotlin_setter_binds_the_backing_field() {
+    let source = "class A {\n    var x: Int = 0\n        set(value) {\n            check(value)\n            field = value\n            field += 2\n        }\n}\n";
+    let (lexer, deep) = both(source);
+    for (side, events) in [("the lexer", &lexer), ("the cst", &deep)] {
+        for want in ["[\"a\",5,[\"field\"],[\"n\",\"value\"]", "[\"a\",6,[\"field\"],"] {
+            assert!(events.contains(want), "{side} has no {want}: {events}");
+        }
+    }
+}
