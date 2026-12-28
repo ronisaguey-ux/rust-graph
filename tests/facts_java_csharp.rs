@@ -527,3 +527,15 @@ fn a_csharp_member_attribute_keeps_the_member_its_name() {
     }
     assert!(problems.is_empty(), "a C# member attribute moved a name or a scope:\n{}", problems.join("\n"));
 }
+
+/// `{ "*" }` is a list, also of one value, and the `u8` of a raw string is no name.
+#[test]
+fn a_csharp_list_and_a_utf8_text_are_read_alike() {
+    let source = "class C {\n    string[] A = { \"*\" };\n    string[] B { get; set; } = { \"*\" };\n    byte[] D = \"\"\"\n        {}\n        \"\"\"u8.ToArray();\n}\n";
+    for (reader, facts) in [("lexer", lexer_facts("cs", source)), ("cst", deep_facts(Lang::CSharp, source))] {
+        let events: String = facts.symbols.iter().map(|symbol| symbol.events.to_string()).collect();
+        assert!(events.contains(r#"["a",2,["A"],["m",[0]],0]"#), "{reader}: {events}");
+        assert!(events.contains(r#"["x",3,["m",[0]]]"#), "{reader}: {events}");
+        assert!(facts.symbols.iter().flat_map(|symbol| &symbol.calls).all(|call| call.path == ".ToArray"), "{reader}: {events}");
+    }
+}
