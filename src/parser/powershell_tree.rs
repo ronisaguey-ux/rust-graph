@@ -388,3 +388,225 @@ impl Command {
         let paths: Option<Vec<String>> = match &of.node {
             Node::Merge(items) => items.iter().map(script).collect(),
             _ => script(of).map(|path| vec![path]),
+        };
+        Some(imported(paths?, true))
+    }
+}
+
+fn imported(paths: Vec<String>, open: bool) -> Node {
+    let module = |path: String| {
+        let path = path.strip_suffix(".psd1").map(str::to_string).unwrap_or(path);
+        Module { path, open, ..Module::default() }
+    };
+    Node::Import(paths.into_iter().map(module).collect())
+}
+
+/// The name of the command that `of` says: the file for a path, and what comes
+/// after the `\` for one of a module.
+fn command_name(of: &Expr) -> Option<String> {
+    let text = match &of.node {
+        Node::Text(text) => text,
+        Node::Instance(text, _) => match &text.node {
+            Node::Text(text) => text,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let name = text.rsplit(['/', '\\']).next().unwrap_or_default().trim().to_ascii_lowercase();
+    match &name[..] {
+        "" => None,
+        "%" | "foreach" => Some("foreach-object".to_string()),
+        "?" | "where" => Some("where-object".to_string()),
+        _ => Some(name).filter(|name| !name.contains(['$', ' '])),
+    }
+}
+
+/// The path that `of` spells. What is not known of it starts with a `$`.
+fn spelled(of: &Expr) -> Option<String> {
+    let all = |items: &[Expr]| items.iter().map(spelled).collect::<Option<Vec<String>>>();
+    match &of.node {
+        Node::Text(text) => Some(text.clone()),
+        Node::Instance(text, _) => spelled(text),
+        Node::Name(name) => Some(format!("${name}")),
+        Node::Member(..) => match &of.path()?[..] {
+            "myinvocation.mycommand.path" | "myinvocation.mycommand.definition" | "myinvocation.mycommand.source" => Some(format!("{HERE}/$")),
+            _ => Some("$".to_string()),
+        },
+        // `$PSScriptRoot + '\a.ps1'`
+        Node::Merge(items) => match &items[..] {
+            [_, second] if spelled(second)?.starts_with(['/', '\\']) => Some(all(items)?.concat()),
+            _ => None,
+        },
+        Node::Call(callee, args) => {
+            let mut parts = Vec::new();
+            for arg in args {
+                match &arg.node {
+                    Node::Pair(_, value) => parts.push(spelled(value)?),
+                    Node::Merge(items) => parts.extend(all(items)?),
+                    _ => parts.push(spelled(arg)?),
+                }
+            }
+            match &callee.path()?[..] {
+                "join-path" => Some(parts.join("/")),
+                "split-path" => Some(format!("{}/..", parts.first()?)),
+                "resolve-path" | "convert-path" => parts.into_iter().next(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The file `of` names: `./a.ps1` next to the script, and `a.ps1` if it is not
+/// known what it stands in.
+fn script(of: &Expr) -> Option<String> {
+    let path = spelled(of)?.replace('\\', "/").replace("$pscommandpath", &format!("{HERE}/$"));
+    if path.starts_with('/') || path.contains([':', '*', '\n']) {
+        return None;
+    }
+    let mut known = false;
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            HERE => (known, parts) = (true, Vec::new()),
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(&"..") | None => parts.push(".."),
+                Some(_) => {
+                    parts.pop();
+                }
+            },
+            _ => parts.push(part),
+        }
+    }
+    if let Some(at) = parts.iter().rposition(|part| part.contains('$')) {
+        known = false;
+        parts.drain(..=at);
+    }
+    if !known {
+        parts.retain(|part| *part != "..");
+    }
+    let next = known && parts.first() != Some(&"..");
+    (!parts.is_empty()).then(|| format!("{}{}", if next { "./" } else { "" }, parts.join("/")))
+}
+
+/// `using module a`
+pub(crate) fn using(words: &[Expr], line: u32, end: u32) -> Expr {
+    let node = match words {
+        [Expr { node: Node::Text(kind), .. }, of, ..] if kind.eq_ignore_ascii_case("module") => script(of).map(|path| imported(vec![path], true)),
+        _ => None,
+    };
+    Expr::new(node.unwrap_or(Node::Constant), line, end)
+}
+
+/// `[A({ b })]`: of what an attribute is given only the code does something.
+pub(crate) fn attribute(args: Vec<Expr>, line: u32, end: u32) -> Option<Expr> {
+    let blocks: Vec<Expr> = args.into_iter().filter(|arg| matches!(arg.node, Node::Routine(_))).collect();
+    (!blocks.is_empty()).then(|| Expr::new(Node::Merge(blocks), line, end))
+}
+
+/// `[of]$name = value` among parameters or in a class.
+pub(crate) fn declared(of: Option<&[u8]>, name: &[u8], value: Option<Expr>, line: u32) -> Expr {
+    let target = typed(of.and_then(|of| type_of(of, line)), bare(name), line);
+    match value {
+        Some(value) => Expr::assign(b"=", target, value),
+        None => target,
+    }
+}
+
+/// `param(...)`
+pub(crate) fn params(items: Vec<Expr>, line: u32, end: u32) -> Expr {
+    Expr::new(Node::Case(items), line, end)
+}
+
+/// A script block, or a function with a name. Its parameters may stand in it.
+pub(crate) fn routine(name: Option<&[u8]>, params: Vec<Expr>, mut body: Vec<Expr>, line: u32, end: u32) -> Expr {
+    let mut params = params;
+    if let Some(at) = body.iter().position(|item| matches!(item.node, Node::Case(_))) {
+        if let Node::Case(mut found) = body.remove(at).node {
+            params.append(&mut found);
+        }
+    }
+    let name = name.map(|name| {
+        let name = lower(name);
+        name.rsplit_once(':').map_or(name.clone(), |(_, name)| name.to_string())
+    });
+    Expr::new(Node::Routine(Box::new(Routine { name, params, body, silent: false })), line, end)
+}
+
+/// A method: what it does last is not what it results in. `base` is what the
+/// constructor of `base` or `this` gets.
+pub(crate) fn method(name: &[u8], params: Vec<Expr>, base: Option<(&[u8], Vec<Expr>)>, body: Vec<Expr>, line: u32, end: u32) -> Expr {
+    let before = base.map(|(word, args)| {
+        let of = if word.eq_ignore_ascii_case(b"base") { BASE.to_string() } else { lower(name) };
+        Expr::call(named(of, line), args, line)
+    });
+    let body = before.into_iter().chain(body).collect();
+    let routine = Routine { name: Some(lower(name)), params, body, silent: true };
+    Expr::new(Node::Routine(Box::new(routine)), line, end)
+}
+
+/// `class name : bases { body }`
+pub(crate) fn class(name: &[u8], bases: &[(&[u8], u32)], body: Vec<Expr>, line: u32, end: u32) -> Expr {
+    let bases = bases.iter().filter_map(|(base, line)| Some(named(type_path(base)?, *line))).collect();
+    Expr::new(Node::Type(Box::new(Type { name: Some(lower(name)), bases, body })), line, end)
+}
+
+/// `foreach (target in list) body`
+pub(crate) fn walked(target: Expr, list: Expr, body: Expr, line: u32) -> Expr {
+    let end = body.end;
+    Expr::new(Expr::walked(vec![target, list], 1, body, line), line, end)
+}
+
+/// `$_` holds `value` in what comes after.
+fn topic(value: Expr) -> Expr {
+    Expr::assign(b"=", named(TOPIC.to_string(), value.line), value)
+}
+
+/// `switch (of) { test { body } }`. Every test and every arm reads `$_`.
+pub(crate) fn switched(of: Vec<Expr>, arms: Vec<(Expr, Expr)>, line: u32, end: u32) -> Expr {
+    let of = grouped(of, line, line);
+    let reads = |expr: &Expr| match &expr.node {
+        Node::Routine(block) => block.body.iter().any(|item| uses(item, TOPIC)),
+        _ => uses(expr, TOPIC),
+    };
+    let of = if arms.iter().any(|(test, body)| reads(test) || reads(body)) { topic(of) } else { Expr::new(Node::Merge(vec![of]), line, line) };
+    let arms = arms.into_iter().map(|(test, body)| {
+        let other = matches!(&test.node, Node::Text(word) if word.eq_ignore_ascii_case("default"));
+        (Some(test).filter(|_| !other), body)
+    });
+    Expr::body(vec![of, Expr::new(Node::Branch(arms.collect()), line, end)], line, end)
+}
+
+/// `try`, `trap`. A handler has the error in `$_`.
+pub(crate) fn tried(body: Expr, handlers: Vec<Expr>, last: Option<Expr>, line: u32, end: u32) -> Expr {
+    let handlers = handlers.into_iter().map(|handler| (uses(&handler, TOPIC).then(|| TOPIC.to_string()), handler)).collect();
+    Expr::new(Node::Try(Box::new(Try { body, handlers, last })), line, end)
+}
+
+/// `data name { body }`
+pub(crate) fn data(name: Option<&[u8]>, body: Expr) -> Expr {
+    match name {
+        Some(name) => Expr::assign(b"=", named(lower(name), body.line), body),
+        None => body,
+    }
+}
+
+/// `throw a`, `exit a`: read, and handed to no one.
+pub(crate) fn left(value: Option<Expr>, line: u32, end: u32) -> Expr {
+    Expr::body(vec![Expr::new(Node::Merge(value.into_iter().collect()), line, end), Expr::nothing(end, end)], line, end)
+}
+
+/// `a && b`, `a || b`: the second runs only if the first says so.
+pub(crate) fn chained(first: Expr, second: Expr) -> Expr {
+    let (line, end) = (first.line, second.end);
+    Expr::new(Node::Branch(vec![(Some(first), second)]), line, end)
+}
+
+/// `input | value`, which is no command.
+pub(crate) fn piped(input: Option<Expr>, value: Expr) -> Expr {
+    match input {
+        Some(input) => Expr::infix(input, value),
+        None => value,
+    }
+}
