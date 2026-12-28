@@ -1,7 +1,7 @@
-//! The tree both readers of D, Dart, Groovy, Swift, Perl, Solidity and Zig build,
+//! The tree both readers of D, Dart, Groovy, PowerShell, Swift, Perl, Solidity and Zig build,
 //! each pair for its own language: `src/parser/d.rs` from tokens and
 //! `src/deep_facts/d.rs` from the CST. What it records is in `d_record.rs`,
-//! `dart_record.rs`, `groovy_record.rs`, `swift_record.rs`, `perl_record.rs`,
+//! `dart_record.rs`, `groovy_record.rs`, `powershell_record.rs`, `swift_record.rs`, `perl_record.rs`,
 //! `solidity_record.rs` and `zig_record.rs`.
 
 use super::fortran::MAX_DEPTH;
@@ -19,7 +19,7 @@ pub(crate) struct Expr {
 pub(crate) enum Node {
     /// A number, a string, a basic type, `null`: names nothing.
     Constant,
-    /// What a text says, where it may name something. Only Perl keeps it.
+    /// What a text says, where it may name something. Only Perl and PowerShell keep it.
     Text(String),
     Name(String),
     /// A name that is declared, and its type if there is one.
