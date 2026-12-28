@@ -45,7 +45,7 @@ separately.
 | Ruby | `.gemspec` `.rake` `.rb` | 2,001 | 18 | 28 |
 | Rust | `.rs` | 94 | 3 | 30 |
 | Scala | `.sc` `.scala` | 798 | 0 | 0 |
-| Shell | `.bash` `.ksh` `.sh` `.zsh` | 583 | 192 | 200 |
+| Shell | `.bash` `.ksh` `.sh` `.zsh` | 583 | 131 | 147 |
 | Solidity | `.sol` | 442 | 0 | 0 |
 | SQL | `.ddl` `.sql` | 250 | 68 | 0 |
 | Swift | `.swift` | 891 | 52 | 23 |
