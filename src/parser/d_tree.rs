@@ -1,8 +1,8 @@
-//! The tree both readers of Awk, D, Dart, Groovy, PowerShell, Swift, Perl, Solidity and Zig build,
+//! The tree both readers of Awk, D, Dart, Groovy, PHP, PowerShell, Swift, Perl, Solidity and Zig build,
 //! each pair for its own language: `src/parser/d.rs` from tokens and
 //! `src/deep_facts/d.rs` from the CST. What it records is in `awk_record.rs`, `d_record.rs`,
-//! `dart_record.rs`, `groovy_record.rs`, `powershell_record.rs`, `swift_record.rs`, `perl_record.rs`,
-//! `solidity_record.rs` and `zig_record.rs`.
+//! `dart_record.rs`, `groovy_record.rs`, `php_record.rs`, `powershell_record.rs`, `swift_record.rs`,
+//! `perl_record.rs`, `solidity_record.rs` and `zig_record.rs`.
 
 use super::fortran::MAX_DEPTH;
 
@@ -11,7 +11,7 @@ pub(crate) struct Expr {
     pub line: u32,
     /// The last line it stands on.
     pub end: u32,
-    /// It is declared public. Only Swift and Solidity say so.
+    /// It is declared public. Only PHP, Swift and Solidity say so.
     pub shown: bool,
     pub(super) height: u32,
 }

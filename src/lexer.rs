@@ -35,6 +35,12 @@ mod ruby_scan;
 #[path = "../crates/deep-grammars/src/batch_b/ruby_tokens.rs"]
 pub(crate) mod ruby_tokens;
 
+/// The PHP cutter, one for both readers.
+#[path = "../crates/deep-grammars/src/batch_b/php_scan.rs"]
+pub(crate) mod php_scan;
+#[path = "../crates/deep-grammars/src/batch_b/php_tokens.rs"]
+pub(crate) mod php_tokens;
+
 /// The Nim cutter, one for both readers.
 #[path = "../crates/deep-grammars/src/batch_e/d_scan.rs"]
 pub(crate) mod d_scan;
@@ -172,7 +178,6 @@ pub struct Lexer<'a> {
     after_value: bool,
     at_line_start: bool,
     heredocs: Vec<Vec<u8>>,
-    in_html: bool,
     /// How many interpolated strings are open: `"#{"#{…}"}"` nests the
     /// scanner once per level, so it is bounded.
     interp_depth: usize,
@@ -203,7 +208,6 @@ impl<'a> Lexer<'a> {
             after_value: false,
             at_line_start: true,
             heredocs: Vec::new(),
-            in_html: lang.tag == "PHP",
             interp_depth: 0,
         };
         if src.starts_with(b"#!") {
@@ -224,7 +228,6 @@ impl<'a> Lexer<'a> {
     pub fn nested(src: &'a [u8], lang: &'static Language, line: u32) -> Self {
         let mut lexer = Lexer::new(src, lang);
         lexer.line = line;
-        lexer.in_html = false;
         lexer
     }
 
@@ -385,33 +388,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn skip_html(&mut self) {
-        while self.pos < self.src.len() {
-            let rest = &self.src[self.pos..];
-            if rest.starts_with(b"<?php") {
-                self.pos += 5;
-                self.in_html = false;
-                return;
-            }
-            if rest.starts_with(b"<?=") {
-                self.pos += 3;
-                self.in_html = false;
-                return;
-            }
-            if rest[0] == b'\n' {
-                self.newline();
-            } else {
-                self.pos += 1;
-            }
-        }
-    }
-
     /// Skips blanks and comments. True when a comment ran to a line end.
     fn skip_trivia(&mut self) {
         loop {
-            if self.in_html {
-                self.skip_html();
-            }
             let byte = self.peek(0);
             if self.pos >= self.src.len() {
                 return;
@@ -431,11 +410,6 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             let rest = &self.src[self.pos..];
-            if self.lang.tag == "PHP" && rest.starts_with(b"?>") {
-                self.pos += 2;
-                self.in_html = true;
-                continue;
-            }
             if let Some((open, close)) = self.lang.block_comments.iter().find(|pair| rest.starts_with(pair.0.as_bytes())) {
                 let needs_line_start = open.starts_with('=');
                 if !needs_line_start || self.pos == self.line_start {
@@ -1944,7 +1918,7 @@ impl<'a> Lexer<'a> {
             1
         } else if matches!(
             self.lang.tag,
-            "JAVA" | "PY" | "C" | "CPP" | "OBJC" | "CS" | "D" | "JS" | "JSX" | "TS" | "TSX" | "PHP" | "DART" | "ZIG"
+            "JAVA" | "PY" | "C" | "CPP" | "OBJC" | "CS" | "D" | "JS" | "JSX" | "TS" | "TSX" | "DART" | "ZIG"
         ) && rest.starts_with(b"=~")
         {
             // `int q=~p;`, `sum(x, where=~m)`: an `=` and a complement. These
@@ -2024,11 +1998,6 @@ mod tests {
     #[test]
     fn heredoc_bodies_are_data() {
         assert_eq!(words("rb", "x = <<~SQL\n  eval(y)\nSQL\nz\n"), ["x", "z"]);
-    }
-
-    #[test]
-    fn php_outside_the_tags_is_html() {
-        assert_eq!(words("php", "<b>eval</b><?php $a; ?>eval<?php $b;"), ["a", "b"]);
     }
 
     #[test]
