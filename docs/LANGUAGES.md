@@ -21,7 +21,7 @@ separately.
 | Dart | `.dart` | 4,830 | 0 | 0 |
 | Elixir | `.eex` `.ex` `.exs` `.heex` | 698 | 3 | 0 |
 | Elm | `.elm` | 239 | 0 | 0 |
-| Erlang | `.erl` `.hrl` | 4,335 | 47 | 3 |
+| Erlang | `.erl` `.hrl` | 4,306 | 1 | 0 |
 | F# | `.fs` `.fsx` | 323 | 4 | 5 |
 | Fortran | `.f` `.f03` `.f08` `.f90` `.f95` `.for` | 2,261 | 0 | 0 |
 | Go | `.go` | 10,560 | 36 | 15 |
