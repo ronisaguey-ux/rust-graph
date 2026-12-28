@@ -388,3 +388,29 @@ pub(crate) fn walked(list: Vec<Expr>, targets: Vec<Expr>, body: Expr, line: u32)
 /// One arm of a `match`: what it is compared with, which `default` has none of,
 /// and its value.
 pub(crate) struct Arm {
+    pub tests: Vec<Expr>,
+    pub value: Expr,
+}
+
+/// `match (of) { a, b => c, default => d }`
+pub(crate) fn matched(of: Expr, arms: Vec<Arm>, line: u32, end: u32) -> Expr {
+    let arms = arms.into_iter().map(|Arm { tests, value }| {
+        let at = tests.first().map_or(value.line, |test| test.line);
+        ((!tests.is_empty()).then(|| Expr::new(Node::Merge(tests), at, at)), value)
+    });
+    let arms = Expr::new(Node::Branch(arms.collect()), line, end);
+    Expr::body(vec![Expr::new(Node::Merge(vec![of]), line, line), arms], line, end)
+}
+
+/// `catch (A $name) { ... }`
+pub(crate) fn handler(head: Vec<Expr>, body: Expr) -> (Option<String>, Expr) {
+    let (line, end) = (body.line, body.end);
+    let mut names = Vec::new();
+    head.iter().for_each(|item| item.names(&mut names));
+    (names.into_iter().next(), Expr::body(head.into_iter().chain([body]).collect(), line, end))
+}
+
+/// `throw a`: no function results in it.
+pub(crate) fn thrown(value: Option<Expr>, line: u32, end: u32) -> Expr {
+    Expr::body(vec![Expr::new(Node::Merge(value.into_iter().collect()), line, end), Expr::nothing(end, end)], line, end)
+}
