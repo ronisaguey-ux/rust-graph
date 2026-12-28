@@ -34,7 +34,7 @@ C and C++ still have such passes, `augment_c_r37` in `src/deep_facts/c.rs` and `
 | Loss rows | 29,473 in 1,595 files | 279 in 213 files |
 
 So 132 C files still rest on those passes, and no C++ file does. An audited build of the corpus takes
-11 s and 269 MB without them, some 30 s and 1 GB with them. awk, PowerShell, Tcl, Clojure, shell and F#
+11 s and 269 MB without them, some 30 s and 1 GB with them. awk, Tcl, Clojure, shell and F#
 have passes of the same kind.
 
 ## What remains in C
