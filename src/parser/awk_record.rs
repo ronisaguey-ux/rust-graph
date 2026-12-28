@@ -1,0 +1,253 @@
+//! What an Awk program records: one writer for both readers.
+//!
+//! The line that is being read is `$0`, and its fields are what is in it. Some
+//! functions store into what they are given: `split(a, b)` binds `b`.
+
+use super::d_tree::{Expr, Node, Routine, Type};
+use super::fortran::merged;
+use super::r_record::{atom, quoted, Sink};
+use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
+
+pub(crate) struct Writer<'s, S: Sink> {
+    sink: &'s mut S,
+}
+
+/// What an expression stores into, and whether that is only a part of it.
+fn place(expr: &Expr) -> Option<(String, bool)> {
+    match &expr.node {
+        Node::Index(base, _) => place(base).map(|(path, _)| (path, true)),
+        _ => expr.path().map(|path| (path, false)),
+    }
+}
+
+/// What the function `name` stores into, and whether some of what it held
+/// stays.
+fn stored(name: &str, args: &[Expr]) -> Option<(String, bool)> {
+    let (at, keeps) = match name {
+        "split" | "patsplit" => (1, false),
+        "match" => (2, false),
+        "asort" | "asorti" => (usize::from(args.len() > 1), args.len() < 2),
+        "sub" | "gsub" => (2, true),
+        _ => return None,
+    };
+    match args.get(at) {
+        Some(arg) => place(arg).map(|(path, part)| (path, keeps || part)),
+        None => (keeps && at == 2).then(|| ("$0".to_string(), true)),
+    }
+}
+
+impl<'s, S: Sink> Writer<'s, S> {
+    pub(crate) fn write(sink: &'s mut S, program: &Expr) {
+        Writer { sink }.statement(program);
+    }
+
+    /// Reads an expression for its events.
+    fn statement(&mut self, expr: &Expr) {
+        match &expr.node {
+            Node::Body(items) => items.iter().for_each(|item| self.statement(item)),
+            Node::Branch(arms) => self.branch(arms),
+            Node::While(test, body) => {
+                self.plain(test);
+                self.sink.event("[\"b\"]");
+                self.statement(body);
+                self.sink.event("[\"j\"]");
+            }
+            Node::Return(value) => {
+                let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
+                self.sink.event(&format!("[\"r\",{},{value}]", expr.line));
+            }
+            Node::Assign(target, value, reads) => self.assign(expr.line, target, value, *reads),
+            Node::Routine(routine) => self.define(routine, expr),
+            Node::Type(of) => self.contain(of, expr),
+            Node::Import(modules) => {
+                let imports = modules.iter().map(|module| Import {
+                    line: expr.line,
+                    module: module.path.clone(),
+                    name: module.name.clone(),
+                    alias: module.alias.clone(),
+                    kind: if module.open { IMPORT_STAR } else { IMPORT_MODULE },
+                });
+                self.sink.facts().imports.extend(imports);
+            }
+            // As a statement the call is all there is to it.
+            Node::Call(callee, args) => {
+                let mut atoms = Vec::new();
+                if !self.store(expr, callee, args) {
+                    self.called(callee, args, &mut atoms);
+                }
+                self.effect(&merged(atoms), expr.line);
+            }
+            Node::Case(_) => {}
+            _ => self.plain(expr),
+        }
+    }
+
+    fn plain(&mut self, expr: &Expr) {
+        let value = self.merge(expr);
+        self.effect(&value, expr.line);
+    }
+
+    fn effect(&mut self, value: &str, line: u32) {
+        if value != "0" {
+            self.sink.event(&format!("[\"x\",{line},{value}]"));
+        }
+    }
+
+    fn merge(&mut self, expr: &Expr) -> String {
+        let mut atoms = Vec::new();
+        self.value(expr, &mut atoms);
+        merged(atoms)
+    }
+
+    /// Reads an expression for its value: what it names, in order. What it does
+    /// on the way there is written first.
+    fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        match &expr.node {
+            Node::Constant | Node::Case(_) => {}
+            Node::Name(name) => atoms.push(atom(name)),
+            Node::Merge(items) => items.iter().for_each(|item| self.value(item, atoms)),
+            Node::Member(base, ..) => match expr.path() {
+                Some(path) => atoms.push(atom(&path)),
+                None => self.value(base, atoms),
+            },
+            Node::Call(callee, args) => {
+                if self.store(expr, callee, args) {
+                    let place = callee.path().and_then(|name| stored(&name, args));
+                    atoms.extend(place.map(|(place, _)| atom(&place)));
+                } else {
+                    self.called(callee, args, atoms);
+                }
+            }
+            // A subscript picks an element, so it is not the value read; the
+            // calls in it still run.
+            Node::Index(base, inner) => {
+                self.value(base, atoms);
+                inner.iter().for_each(|inner| self.calls_in(inner, atoms));
+            }
+            Node::Assign(target, value, reads) => {
+                self.assign(expr.line, target, value, *reads);
+                let mut names = Vec::new();
+                self.targets(target, &mut names, &mut Vec::new(), &mut false);
+                atoms.extend(names.iter().map(|name| atom(name)));
+            }
+            _ => self.statement(expr),
+        }
+    }
+
+    fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        let mut inner = Vec::new();
+        self.value(expr, &mut inner);
+        atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
+    }
+
+    fn branch(&mut self, arms: &[(Option<Expr>, Expr)]) {
+        for (at, (test, arm)) in arms.iter().enumerate() {
+            if at > 0 {
+                self.sink.event("[\"e\"]");
+            }
+            match test {
+                Some(test) => self.plain(test),
+                None if at > 0 => self.sink.event("[\"f\"]"),
+                None => {}
+            }
+            if at == 0 {
+                self.sink.event("[\"b\"]");
+            }
+            self.statement(arm);
+        }
+        if !arms.is_empty() {
+            self.sink.event("[\"j\"]");
+        }
+    }
+
+    /// A namespace holds its functions; what else runs in it belongs around it.
+    fn contain(&mut self, of: &Type, expr: &Expr) {
+        self.sink.contain(of.name.clone().unwrap_or_default(), Vec::new(), expr.line);
+        self.expose();
+        of.body.iter().for_each(|item| self.statement(item));
+        self.sink.close(expr.end);
+    }
+
+    /// Other files can use what was just opened.
+    fn expose(&mut self) {
+        if let Some(symbol) = self.sink.facts().symbols.last_mut() {
+            symbol.visibility = VIS_PUBLIC;
+        }
+    }
+
+    /// `function a::b() { ... }` belongs to `a`, wherever it stands.
+    fn define(&mut self, routine: &Routine, expr: &Expr) {
+        let mut names = Vec::new();
+        routine.params.iter().for_each(|param| param.names(&mut names));
+        let name = routine.name.as_deref().unwrap_or_default();
+        let (owner, name) = match name.split_once("::") {
+            Some(("awk", name)) => (String::new(), name),
+            Some((space, name)) => (space.to_string(), name),
+            None => (self.sink.owner(), name),
+        };
+        self.sink.open_in(name.to_string(), owner, names, expr.line);
+        self.expose();
+        routine.body.iter().for_each(|item| self.statement(item));
+        self.sink.close(expr.end);
+    }
+
+    /// Binds what the function that is called stores into. False if it does not
+    /// store.
+    fn store(&mut self, expr: &Expr, callee: &Expr, args: &[Expr]) -> bool {
+        let place = callee.path().and_then(|name| stored(&name, args));
+        let Some((place, keeps)) = place else { return false };
+        let mut atoms = Vec::new();
+        self.called(callee, args, &mut atoms);
+        let (line, value) = (expr.line, merged(atoms));
+        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", quoted(&place), u8::from(keeps)));
+        true
+    }
+
+    /// `callee(args)`
+    fn called(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
+        let (path, receiver) = match (&callee.node, callee.path()) {
+            (Node::Member(base, ..), Some(path)) => (path, self.merge(base)),
+            (_, Some(path)) => (path, "0".to_string()),
+            // `f(x)(y)`: what is called has no name to follow.
+            _ => {
+                self.value(callee, atoms);
+                args.iter().for_each(|arg| self.value(arg, atoms));
+                return;
+            }
+        };
+        let index = self.sink.call(path, callee.line);
+        let values: Vec<String> = args.iter().map(|arg| self.merge(arg)).collect();
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+    }
+
+    fn assign(&mut self, line: u32, target: &Expr, value: &Expr, reads: bool) {
+        let value = self.merge(value);
+        self.bind(target, &value, line, reads);
+    }
+
+    /// `target = value`. It is weak when what was held before is still in it.
+    fn bind(&mut self, target: &Expr, value: &str, line: u32, mut weak: bool) {
+        let (mut names, mut calls) = (Vec::new(), Vec::new());
+        self.targets(target, &mut names, &mut calls, &mut weak);
+        self.effect(&merged(calls), line);
+        if names.is_empty() {
+            return self.effect(value, line);
+        }
+        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+    }
+
+    /// The names an assignment stores into, and the calls made to get there.
+    fn targets(&mut self, target: &Expr, names: &mut Vec<String>, calls: &mut Vec<String>, weak: &mut bool) {
+        match (&target.node, target.path()) {
+            (_, Some(path)) => names.push(path),
+            (Node::Merge(items), _) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
+            (Node::Index(base, inner), _) => {
+                inner.iter().for_each(|inner| self.calls_in(inner, calls));
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            _ => self.calls_in(target, calls),
+        }
+    }
+}
