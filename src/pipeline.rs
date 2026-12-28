@@ -6351,3 +6351,81 @@ fn claims_the_line(src: &Lines<'_>, tag: &str, line: u32, name: &str) -> bool {
     });
     declared || assigned
 }
+
+// ---------------------------------------------------------------------------
+// Single-file live parse for the LSP's P5 mode.
+// ---------------------------------------------------------------------------
+
+/// Parse one file's bytes and return the same facts a build would record for
+/// it, as one JSON object. No filesystem scanning, no cache, no root.
+pub fn parse_file_json(path: &str, bytes: &[u8]) -> Result<String, String> {
+    let mut content = bytes.to_vec();
+    if content.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        content.drain(..3);
+    }
+    let language = language_of(path, &content)
+        .ok_or_else(|| format!("unknown language for {path}"))?;
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    let facts = parse_source_untimed(&content, path, language);
+    #[cfg(not(all(feature = "deep", feature = "parser")))]
+    let facts = parser::parse(&content, language);
+
+    let mut out = String::with_capacity(256 + facts.symbols.len() * 128);
+    out.push_str("{\"path\":");
+    push_string(&mut out, path);
+    out.push_str(",\"tag\":");
+    push_string(&mut out, &facts.tag);
+    out.push_str(&format!(",\"lines\":{}", facts.lines));
+
+    out.push_str(",\"symbols\":[");
+    let mut first = true;
+    for symbol in &facts.symbols {
+        if symbol.kind == KIND_MODULE && symbol.events.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&symbol_row(path, &facts.tag, symbol));
+    }
+    out.push(']');
+
+    out.push_str(",\"imports\":[");
+    for (index, import) in facts.imports.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let mut row = String::from("{\"file\":");
+        push_string(&mut row, path);
+        row.push_str(&format!(",\"line\":{},\"module\":", import.line));
+        push_string(&mut row, &import.module);
+        row.push_str(",\"name\":");
+        push_string(&mut row, &import.name);
+        row.push_str(",\"alias\":");
+        push_string(&mut row, &import.alias);
+        row.push_str(&format!(",\"star\":{},\"target\":null,\"tag\":\"EXTRACTED\"}}", import.kind == IMPORT_STAR));
+        out.push_str(&row);
+    }
+    out.push(']');
+
+    out.push_str(",\"calls\":[");
+    let mut first_call = true;
+    for symbol in &facts.symbols {
+        let caller = format!("{path}:{}", symbol.key);
+        for call in &symbol.calls {
+            if !first_call {
+                out.push(',');
+            }
+            first_call = false;
+            out.push_str("{\"caller\":");
+            push_string(&mut out, &caller);
+            out.push_str(",\"name\":");
+            push_string(&mut out, &call.path);
+            out.push_str(&format!(",\"line\":{}}}", call.line));
+        }
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
