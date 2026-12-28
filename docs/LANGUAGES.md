@@ -39,7 +39,7 @@ separately.
 | Pascal | `.dpr` `.pas` `.pp` | 3,670 | 31 | 12 |
 | Perl | `.pl` `.pm` | 345 | 63 | 6 |
 | PHP | `.php` `.phtml` | 2,925 | 142 | 54 |
-| PowerShell | `.ps1` `.psm1` | 2,459 | 305 | 307 |
+| PowerShell | `.ps1` `.psm1` | 2,459 | 1 | 7 |
 | Python | `.py` `.pyi` | 2,323 | 3 | 2 |
 | R | `.r` `.rmd` | 1,148 | 13 | 11 |
 | Ruby | `.gemspec` `.rake` `.rb` | 2,001 | 18 | 28 |
