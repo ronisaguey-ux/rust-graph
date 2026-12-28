@@ -228,193 +228,32 @@ pub fn lex_awk(c: &mut Cursor) -> Kind {
         Class::Field => FIELD,
         Class::Postfix => POSTFIX,
         Class::Other => UNKNOWN,
-        previous,
-        UNKNOWN | NEWLINE | SEMI | COMMA | LBRACE | LPAREN | LBRACKET | QUESTION | COLON | DOUBLE_COLON
-            | AND | OR | ASSIGN | PLUS_ASSIGN | MINUS_ASSIGN | STAR_ASSIGN | POW_ASSIGN | SLASH_ASSIGN
-            | PERCENT_ASSIGN | CARET_ASSIGN | EQ | NE | LT | LE | GT | GE | MATCH | NOT_MATCH
-            | PLUS | MINUS | STAR | POW | SLASH | PERCENT | CARET | BANG | PIPE | PIPE_AMP | APPEND
-            | DOLLAR | AT | KW_DO | KW_ELSE | KW_IN | KW_CASE | KW_DEFAULT
-    )
-}
-
-fn lex_token(c: &mut Cursor) -> Kind {
-    match c.peek() {
-        b' ' | b'\t' | b'\x0c' => { c.eat_while(|b| matches!(b, b' ' | b'\t' | b'\x0c')); WHITESPACE }
-        b'\r' => { c.bump(); if c.peek() == b'\n' { c.bump(); NEWLINE } else { WHITESPACE } }
-        b'\n' => { c.bump(); NEWLINE }
-        b'\\' if c.peek_at(1) == b'\n' => { c.bump_n(2); WHITESPACE }
-        b'\\' if c.peek_at(1) == b'\r' && c.peek_at(2) == b'\n' => { c.bump_n(3); WHITESPACE }
-        b'#' => { lex::line_comment(c); COMMENT }
-        b'"' => scan_awk_string(c),
-        b'0'..=b'9' => { scan_awk_number(c); NUMBER }
-        b'.' if c.peek_at(1).is_ascii_digit() => { c.bump(); scan_awk_number(c); NUMBER }
-        b'@' if c.peek_at(1) == b'/' => { c.bump(); if scan_awk_regex(c) == REGEX { TYPED_REGEX } else { BAD_STRING } }
-        b'@' => scan_directive(c).unwrap_or_else(|| { c.bump(); AT }),
-        b'a'..=b'z' | b'A'..=b'Z' | b'_' | 0x80..=0xff => {
-            let start = c.rest();
-            let length = c.eat_while(lex::is_word_byte);
-            keyword(&start[..length])
-        }
-        b'(' => { c.bump(); LPAREN }
-        b')' => { c.bump(); RPAREN }
-        b'[' => { c.bump(); LBRACKET }
-        b']' => { c.bump(); RBRACKET }
-        b'{' => { c.bump(); LBRACE }
-        b'}' => { c.bump(); RBRACE }
-        b',' => { c.bump(); COMMA }
-        b';' => { c.bump(); SEMI }
-        b'=' if c.peek_at(1) == b'=' => { c.bump_n(2); EQ }
-        b'=' => { c.bump(); ASSIGN }
-        b'!' if c.peek_at(1) == b'=' => { c.bump_n(2); NE }
-        b'!' if c.peek_at(1) == b'~' => { c.bump_n(2); NOT_MATCH }
-        b'!' => { c.bump(); BANG }
-        b'<' if c.peek_at(1) == b'=' => { c.bump_n(2); LE }
-        b'<' => { c.bump(); LT }
-        b'>' if c.peek_at(1) == b'=' => { c.bump_n(2); GE }
-        b'>' if c.peek_at(1) == b'>' => { c.bump_n(2); APPEND }
-        b'>' => { c.bump(); GT }
-        b'~' => { c.bump(); MATCH }
-        b'+' if c.peek_at(1) == b'+' => { c.bump_n(2); INCR }
-        b'+' if c.peek_at(1) == b'=' => { c.bump_n(2); PLUS_ASSIGN }
-        b'+' => { c.bump(); PLUS }
-        b'-' if c.peek_at(1) == b'-' => { c.bump_n(2); DECR }
-        b'-' if c.peek_at(1) == b'=' => { c.bump_n(2); MINUS_ASSIGN }
-        b'-' => { c.bump(); MINUS }
-        b'*' if c.peek_at(1) == b'*' && c.peek_at(2) == b'=' => { c.bump_n(3); POW_ASSIGN }
-        b'*' if c.peek_at(1) == b'*' => { c.bump_n(2); POW }
-        b'*' if c.peek_at(1) == b'=' => { c.bump_n(2); STAR_ASSIGN }
-        b'*' => { c.bump(); STAR }
-        b'/' if regex_position(c.previous()) => scan_awk_regex(c),
-        b'/' if c.peek_at(1) == b'=' => { c.bump_n(2); SLASH_ASSIGN }
-        b'/' => { c.bump(); SLASH }
-        b'%' if c.peek_at(1) == b'=' => { c.bump_n(2); PERCENT_ASSIGN }
-        b'%' => { c.bump(); PERCENT }
-        b'^' if c.peek_at(1) == b'=' => { c.bump_n(2); CARET_ASSIGN }
-        b'^' => { c.bump(); CARET }
-        b'&' if c.peek_at(1) == b'&' => { c.bump_n(2); AND }
-        b'|' if c.peek_at(1) == b'|' => { c.bump_n(2); OR }
-        b'|' if c.peek_at(1) == b'&' => { c.bump_n(2); PIPE_AMP }
-        b'|' => { c.bump(); PIPE }
-        b'?' => { c.bump(); QUESTION }
-        b':' if c.peek_at(1) == b':' => { c.bump_n(2); DOUBLE_COLON }
-        b':' => { c.bump(); COLON }
-        b'$' => { c.bump(); DOLLAR }
-        _ => UNKNOWN,
     }
 }
 
-fn scan_directive(c: &mut Cursor) -> Option<Kind> {
-    let rest = c.rest();
-    for (word, kind) in [
-        (b"@include".as_slice(), KW_AT_INCLUDE),
-        (b"@load".as_slice(), KW_AT_LOAD),
-        (b"@namespace".as_slice(), KW_AT_NAMESPACE),
-    ] {
-        if rest.starts_with(word) {
-            let next = rest.get(word.len()).copied().unwrap_or(0);
-            if !lex::is_word_byte(next) && next != b'(' {
-                c.bump_n(word.len());
-                return Some(kind);
-            }
-        }
-    }
-    None
-}
-
-fn bump_escape(c: &mut Cursor) {
-    c.bump();
-    if c.peek() == b'\r' && c.peek_at(1) == b'\n' { c.bump_n(2); } else if !c.at_end() { c.bump_char(); }
-}
-
-fn scan_awk_string(c: &mut Cursor) -> Kind {
-    c.bump();
-    loop {
-        if c.at_end() { return BAD_STRING; }
-        match c.peek() {
-            b'\\' => bump_escape(c),
-            b'"' => { c.bump(); return STRING; }
-            b'\n' => return BAD_STRING,
-            _ => c.bump_char(),
-        }
+fn pair(bracket: Bracket) -> (Kind, Kind) {
+    match bracket {
+        Bracket::Group => (LPAREN, RPAREN),
+        Bracket::Call => (CALL_OPEN, CALL_CLOSE),
+        Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
+        Bracket::Head => (HEAD_OPEN, HEAD_CLOSE),
+        Bracket::Each => (EACH_OPEN, EACH_CLOSE),
+        Bracket::Index => (LBRACKET, RBRACKET),
+        Bracket::Block => (LBRACE, RBRACE),
     }
 }
 
-fn scan_awk_regex(c: &mut Cursor) -> Kind {
-    c.bump();
-    let (mut in_class, mut class_start) = (false, false);
-    loop {
-        if c.at_end() { return BAD_STRING; }
-        match c.peek() {
-            b'\\' => { bump_escape(c); class_start = false; }
-            b'\n' => return BAD_STRING,
-            b'/' if !in_class => { c.bump(); return REGEX; }
-            b'[' if !in_class => { c.bump(); in_class = true; class_start = true; }
-            b'^' if in_class && class_start => c.bump(),
-            b'[' if in_class && matches!(c.peek_at(1), b':' | b'.' | b'=') => {
-                let delim = c.peek_at(1);
-                c.bump_n(2);
-                while !c.at_end() && c.peek() != b'\n' {
-                    if c.peek() == delim && c.peek_at(1) == b']' {
-                        c.bump_n(2);
-                        break;
-                    }
-                    c.bump_char();
-                }
-                class_start = false;
-            }
-            b']' if in_class => {
-                c.bump();
-                if class_start {
-                    class_start = false;
-                } else {
-                    in_class = false;
-                }
-            }
-            _ => {
-                c.bump_char();
-                class_start = false;
-            }
-        }
+fn infix(level: Level) -> Kind {
+    match level {
+        Level::Either => EITHER,
+        Level::Both => BOTH,
+        Level::In => IN,
+        Level::Match => MATCH,
+        Level::Compare => COMPARE,
+        Level::Plus => PLUS,
+        Level::Times => TIMES,
+        Level::Power => POWER,
     }
-}
-
-fn scan_awk_number(c: &mut Cursor) {
-    if c.peek() == b'0' && matches!(c.peek_at(1), b'x' | b'X') && c.peek_at(2).is_ascii_hexdigit() {
-        c.bump_n(2);
-        c.eat_while(|b| b.is_ascii_hexdigit());
-        if c.peek() == b'.' {
-            c.bump();
-            c.eat_while(|b| b.is_ascii_hexdigit());
-        }
-        if matches!(c.peek(), b'p' | b'P') {
-            let sign = usize::from(matches!(c.peek_at(1), b'+' | b'-'));
-            if c.peek_at(1 + sign).is_ascii_digit() {
-                c.bump_n(1 + sign);
-                c.eat_while(|b| b.is_ascii_digit());
-            }
-        }
-        return;
-    }
-    c.eat_while(|b| b.is_ascii_digit());
-    if c.peek() == b'.' {
-        c.bump();
-        c.eat_while(|b| b.is_ascii_digit());
-    }
-    if matches!(c.peek(), b'e' | b'E') {
-        let sign = usize::from(matches!(c.peek_at(1), b'+' | b'-'));
-        if c.peek_at(1 + sign).is_ascii_digit() {
-            c.bump_n(1 + sign);
-            c.eat_while(|b| b.is_ascii_digit());
-        }
-    }
-}
-
-/// `/` starts a regular expression where an operand may start.
-fn regex_position(previous: Kind) -> bool {
-    !matches!(
-        previous,
-        NAME | NUMBER | STRING | REGEX | TYPED_REGEX | RPAREN | RBRACKET | INCR | DECR
-    )
 }
 
 fn keyword(text: &[u8]) -> Kind {
@@ -427,22 +266,136 @@ fn keyword(text: &[u8]) -> Kind {
         b"if" => KW_IF,
         b"else" => KW_ELSE,
         b"while" => KW_WHILE,
-        b"for" => KW_FOR,
         b"do" => KW_DO,
+        b"for" => KW_FOR,
         b"switch" => KW_SWITCH,
         b"case" => KW_CASE,
         b"default" => KW_DEFAULT,
-        b"break" => KW_BREAK,
-        b"continue" => KW_CONTINUE,
-        b"next" => KW_NEXT,
-        b"nextfile" => KW_NEXTFILE,
-        b"exit" => KW_EXIT,
-        b"return" => KW_RETURN,
+        b"print" | b"printf" => KW_PRINT,
         b"delete" => KW_DELETE,
-        b"in" => KW_IN,
-        b"print" => KW_PRINT,
-        b"printf" => KW_PRINTF,
-        b"getline" => KW_GETLINE,
-        _ => NAME,
+        b"exit" => KW_EXIT,
+        _ => KW_RETURN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AWK;
+    use crate::deep::syntax::ERROR;
+    use crate::deep::{Budget, Workspace};
+
+    fn parse(source: &[u8]) -> (usize, String) {
+        let mut workspace = Workspace::default();
+        workspace.parse(source, &AWK, &Budget::default()).expect("input too large");
+        let errors = workspace.tree.nodes.iter().filter(|node| node.kind == ERROR).count();
+        (errors, workspace.tree.sexp(&AWK, false))
+    }
+
+    /// The tree of `source`, which has to be whole.
+    fn tree(source: &str) -> String {
+        let (errors, tree) = parse(source.as_bytes());
+        assert_eq!(errors, 0, "{source}\n{tree}");
+        tree
+    }
+
+    /// How often `kind` stands in the tree of `source`.
+    fn count(source: &str, kind: &str) -> usize {
+        tree(source).matches(&format!("({kind}")).count()
+    }
+
+    #[test]
+    fn rules_and_functions() {
+        for source in [
+            "BEGIN { FS = \":\" }\n/a/, /b/ { print; next }\nNR == 1\nEND { exit 1 }",
+            "BEGIN\n{ a }\nfunction f(a, b,\n  c)\n\n{\n return a b\n}\n$1 ~ /b/ { f($1, 2) } END { }",
+            "@include \"a.awk\"\n@namespace \"b\"\nfunction b::c(d) { return awk::NR; };\nBEGINFILE { a } ENDFILE { b }",
+            "",
+            "# only a comment",
+        ] {
+            tree(source);
+        }
+        assert_eq!(count("a\n{ b }\nc { d }", "pattern_rule"), 2);
+    }
+
+    #[test]
+    fn statements() {
+        for source in [
+            "{ if (a) b; else if (c) d; else { e } while (a) { b } do { a } while (b); do a; while (b)\n c }",
+            "{ for (a in b) c; for (a = 1; a < 2; a++) { b } for (;;) break; for (print 9; 0;); while (a); }",
+            "{ switch (a) { case 1: case /b/: c; break\n default: d } delete a[1], b; delete a\n exit; return\n}",
+            "{\n if (a)\n\n # b\n b\n\n else\n c\n}",
+            "{ ;;; {} { a } }",
+            "{ if (a) { b } else { c }; d }",
+        ] {
+            tree(source);
+        }
+    }
+
+    #[test]
+    fn what_is_printed_and_where() {
+        for source in [
+            "{ print > \"a\" b; print a, b >> c; print(a, b) | \"c\"; printf(\"a\", b) > \"/dev/stderr\" }",
+            "{ print (a)(b), c; print (a > b) ? c : d; print a |& b; print -1 \" \" -2; print a, (b in c) }",
+            "{ print a > b \"c\" d; print a, > b; printf \"%s\", a > (b \"c\") }",
+        ] {
+            tree(source);
+        }
+        assert_eq!(count("{ print a > b; print a | b; print(a) >> b; a > b }", "redirection"), 3);
+    }
+
+    #[test]
+    fn values() {
+        for source in [
+            "{ a = b ? c : d ? e : f; a = b = c; a += b ^ c ^ d; a **= 2; !a && !b || c }",
+            "{ a b c + 1 d; $1 $NF $(NF - 1) $i++ $++i; -a ^ 2; a - -1; a \" \" -1 }",
+            "{ (a, b) in c; a[1, 2] = 3; a[b][c]; a[1] in b; !(a in b) }",
+            "{ a = b ~ c \"d\" && e !~ /f/; a && b = c; !a = b; length; length + 1; a = /b/ ? 1 : 2 }",
+            "{ @a(b); @a[b](c); f(a, , b); a::b(c); g(\n a,\n b\n ) }",
+            "{ print $/= b/ c /= d/ } { print /a/ + /b/ + !/c/ }",
+        ] {
+            tree(source);
+        }
+        assert_eq!(count("{ f(a) (b) }", "concatenation"), 1);
+        assert_eq!(count("{ a - 1 }", "concatenation"), 0);
+        // The `-` takes one from the blank, as it does in Awk.
+        assert_eq!(count("{ a \" \" -1 }", "concatenation"), 1);
+    }
+
+    #[test]
+    fn lines_that_are_read() {
+        for source in [
+            "{ while ((getline a < \"b\") > 0) c; while ((\"a\" b | getline) > 0) d; \"a\" |& getline b[1] }",
+            "{ getline; getline a; getline < b; getline $1; if (getline == 0) c; x = getline < \"a\" \"b\" }",
+            "{ while (\"a\" | getline b > 0) c; \"a\" \"b\" | getline; close(\"a\" \"b\"); getline a[b[1]] < c }",
+        ] {
+            tree(source);
+        }
+        assert_eq!(count("{ \"a\" \"b\" | getline c }", "pipe_getline (concatenation"), 1);
+    }
+
+    #[test]
+    fn a_fault_stays_where_it_is() {
+        for source in ["function a(b, c , ,) {}", "print \"a\"", "BEGIN { if::junk = 3 }"] {
+            assert_eq!(parse(source.as_bytes()).0, 0, "{source}\n{}", parse(source.as_bytes()).1);
+        }
+        let (errors, broken) = parse(b"function f(a) { b = ) c }\nfunction g(d) { ( }\nEND { e }");
+        assert!(errors > 0);
+        assert_eq!(broken.matches("(function_definition").count(), 2, "{broken}");
+        assert_eq!(broken.matches("(end_block").count(), 1, "{broken}");
+    }
+
+    /// Every file under `$AWK_CORPUS`, with those that have errors.
+    #[test]
+    #[ignore]
+    fn real_awk_corpus() {
+        let Ok(directory) = std::env::var("AWK_CORPUS") else { return };
+        let mut names: Vec<_> = std::fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().path()).collect();
+        names.sort();
+        let found = names.iter().map(|name| (name, parse(&std::fs::read(name).unwrap()).0));
+        let broken: Vec<_> = found.filter(|(_, errors)| *errors > 0).collect();
+        for (name, errors) in &broken {
+            println!("{}: {errors} error nodes", name.file_name().unwrap().to_string_lossy());
+        }
+        println!("{} of {} Awk files parse with no error node", names.len() - broken.len(), names.len());
     }
 }
