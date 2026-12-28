@@ -350,192 +350,37 @@ impl Walker<'_> {
                 "call_arguments" => fold.call(self.ps_given(part, depth), end),
                 "given_block" => fold.call(vec![routine(None, Vec::new(), self.ps_inside(part, depth), line, end)], end),
                 _ => fold.value(self.ps_primary(part, depth)),
-            format!(r#"["m",[{}]]"#, vals.join(","))
-        };
-
-        for (idx, raw) in lines.iter().enumerate() {
-            let ln32 = (idx + 1) as u32;
-            let tr = raw.trim();
-            if tr.is_empty() || tr.starts_with('#') { continue; }
-            let enc_si = find_enc(ln32);
-            let sidx = safe_idx[enc_si];
-            let sidx_top = safe_idx[top_si];
-            let tr_low = tr.to_ascii_lowercase();
-
-            // 1. `$this.` -> `self.` normalization (Add-Member, Update-TypeData, Scripting.Classes.MiscOps)
-            if tr_low.contains("$this.") {
-                let vj = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx, 4);
-                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
-                if enc_si != top_si {
-                    let vj_t = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx_top, 4);
-                    extra_ev[top_si].push(format!(r#"["x",{ln32},{vj_t}]"#));
-                }
-                if let Some((lhs_r, _)) = tr.split_once(" = ") {
-                    let lhs_t = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
-                    let lhs_norm = if let Some(rest) = lhs_t.strip_prefix("this.") { format!("self.{rest}") } else { lhs_t };
-                    if !lhs_norm.is_empty() && lhs_norm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
-                        let mut ev = format!(r#"["a",{ln32},["#);
-                        push_string(&mut ev, &lhs_norm);
-                        ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
-                        extra_ev[enc_si].push(ev);
-                        if enc_si != top_si {
-                            let vj_t = tok_range_ps(idx, (idx + 2).min(n_lines.saturating_sub(1)), sidx_top, 4);
-                            let mut evt = format!(r#"["a",{ln32},["#);
-                            push_string(&mut evt, &lhs_norm);
-                            evt.push_str("],"); evt.push_str(&vj_t); evt.push_str(",0]");
-                            extra_ev[top_si].push(evt);
-                        }
-                    }
-                }
-            }
-
-            // 2. Multi-variable destructuring: `$a, $b = ...` (NativeCommandPathUpdate, Exec.Tests, UnixStat)
-            if tr.starts_with('$') {
-                if let Some((lhs_r, rhs_r)) = tr.split_once('=') {
-                    if lhs_r.contains(',') && !rhs_r.starts_with('=') {
-                        // `$null` (and `$_`) in a destructuring list is a
-                        // discard, not a binder: the one-pass lexer does not
-                        // name it as a target, so neither does the row.
-                        let targets: Vec<String> = lhs_r.split(',')
-                            .map(|s| s.trim().trim_start_matches('$').to_ascii_lowercase())
-                            .filter(|s| !s.is_empty() && s != "null" && s != "_" && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-                            .collect();
-                        if !targets.is_empty() && targets.len() <= 16 {
-                            let span = if rhs_r.trim().is_empty() || rhs_r.trim_end().ends_with('{') { 80 } else { 4 };
-                            let n_c = if span > 4 { 48 } else { 8 };
-                            // The row belongs to the symbol the line is in, not
-                            // only to the module: a target list read on one
-                            // symbol cannot pair an event written on another.
-                            let mut sites = vec![(top_si, sidx_top)];
-                            if enc_si != top_si { sites.push((enc_si, sidx)); }
-                            for (si, call) in sites {
-                                let vj = tok_range_ps(idx, (idx + span).min(n_lines.saturating_sub(1)), call, n_c);
-                                let mut ev = format!(r#"["a",{ln32},["#);
-                                for (ti, t) in targets.iter().enumerate() {
-                                    if ti > 0 { ev.push(','); }
-                                    push_string(&mut ev, t);
-                                }
-                                ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
-                                extra_ev[si].push(ev);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Here-string variable chains: `$lhs = @'` or `$lhs = @"`
-            if tr.starts_with('$') && (tr.ends_with("= @'") || tr.ends_with("= @\"")) {
-                if let Some((lhs_r, _)) = tr.split_once('=') {
-                    let lhs = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
-                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        let vj = tok_range_ps(idx, (idx + 80).min(n_lines.saturating_sub(1)), sidx_top, 12);
-                        let mut ev = format!(r#"["a",{ln32},["#);
-                        push_string(&mut ev, &lhs);
-                        ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
-                        extra_ev[top_si].push(ev);
-                    }
-                }
-            }
-
-            // 4. Dotted property assignment `$a.b = rhs` (COM.Basic, search-filter)
-            if tr.starts_with('$') && tr.contains('.') {
-                if let Some((lhs_r, _)) = tr.split_once(" = ") {
-                    let lhs = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
-                    if lhs.contains('.') && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
-                        let vj = tok_range_ps(idx, idx, sidx_top, 2);
-                        let mut ev = format!(r#"["a",{ln32},["#);
-                        push_string(&mut ev, &lhs);
-                        ev.push_str("],"); ev.push_str(&vj); ev.push_str(",0]");
-                        extra_ev[top_si].push(ev);
-                    }
-                }
-            }
-
-            // 5. Pipe / `ForEach-Object` / `$_` inside functions (TortoiseGit, description.ps1, shortcuts.ps1)
-            if enc_si != top_si && (tr_low.contains("foreach-object") || tr.contains("$_")) {
-                let vj = tok_range_ps(idx, idx, sidx, 2);
-                extra_ev[enc_si].push(format!(r#"["x",{ln32},{vj}]"#));
-                if tr.contains("+=") || tr.contains(" = ") {
-                    if let Some(dpos) = tr.find('$') {
-                        let var_nm: String = tr[dpos + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                        if !var_nm.is_empty() {
-                            let mut ev = format!(r#"["a",{ln32},["#);
-                            push_string(&mut ev, &var_nm.to_ascii_lowercase());
-                            ev.push_str(r#"],["n","_"],0]"#);
-                            extra_ev[enc_si].push(ev);
-                        }
-                    }
-                }
-            }
-
-            // 6. `[powershell]::Create()` -> `t:[n:powershell]` (UntrustedDataMode)
-            if tr_low.contains("[powershell]::create") {
-                if let Some((lhs_r, _)) = tr.split_once(" = ") {
-                    let lhs = lhs_r.trim().trim_start_matches('$').to_ascii_lowercase();
-                    if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        let mut ev = format!(r#"["a",{ln32},["#);
-                        push_string(&mut ev, &lhs);
-                        ev.push_str(r#"],["t",[["n","powershell"]]],0]"#);
-                        extra_ev[top_si].push(ev);
-                    }
-                }
-            }
-
-            // 7. `-Encoding utf8` call emitted by lexer (environment-report-logs.Tests.ps1)
-            if tr_low.contains("-encoding utf8") && existing_calls[top_si].insert(("utf8".to_string(), ln32)) {
-                self.facts.symbols[top_si].calls.push(Call { path: "utf8".to_string(), line: ln32 });
             }
         }
-
-        for (si, evs) in extra_ev.into_iter().enumerate() {
-            if evs.is_empty() { continue; }
-            let sym = &mut self.facts.symbols[si];
-            for ev in evs {
-                if !sym.events.is_empty() { sym.events.push(','); }
-                sym.events.push_str(&ev);
-            }
-        }
+        fold.finish(1)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::deep_integration::{self, Lang};
-
-    /// The guard scopes a lexer call to the CST's call atoms, so a padded
-    /// placeholder call (`["c",N,0,[0]]`) used to drop every argument name:
-    /// description.ps1's `$meta = meta_tags $html` fell back on the missing
-    /// `html`. The first padded call atom now carries the statement's names.
-    #[test]
-    fn a_command_call_carries_its_argument_inside_a_call_atom() {
-        let source = "function f($html) {\n    $meta = meta_tags $html\n}\n";
-        let tree = deep_integration::parse_file(source.as_bytes(), Lang::PowerShell).expect("a tree");
-        let facts = extract(source.as_bytes(), &tree, Lang::PowerShell);
-        let f = facts.symbols.iter().find(|s| s.name == "f").expect("function f");
-        let slot = f.calls.iter().position(|c| c.path == "<slot>").expect("the padded slot");
-        let atom_start = format!("[\"c\",{slot},0,[");
-        let at = f.events.find(&atom_start).unwrap_or_else(|| panic!("no padded call atom in {}", f.events));
-        let atom_src = &f.events[at..];
-        let mut depth = 0i32;
-        let mut in_str = false;
-        let mut end = atom_src.len();
-        for (k, ch) in atom_src.char_indices() {
-            if in_str {
-                if ch == '"' { in_str = false; }
-                continue;
-            }
-            match ch {
-                '"' => in_str = true,
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 { end = k + 1; break; }
-                }
-                _ => {}
-            }
+    fn ps_primary(&self, id: u32, depth: u32) -> Expr {
+        let (line, end) = (self.line(id), self.end_line(id));
+        if depth >= MAX_DEPTH {
+            return Expr::nothing(line, line);
         }
-        let atom = &atom_src[..end];
-        assert!(atom.contains(r#"["n","html"]"#), "the call atom dropped its argument: {atom}");
+        let depth = depth + 1;
+        match self.kind(id) {
+            "variable" | "splat" => variable(self.text(id), line),
+            "word" | "identifier" => word(self.text(id), line),
+            "string" => text(self.text(id), line, end),
+            "expandable_string" | "nested_string" => {
+                let mut mixed = Mixed::new(line);
+                self.ps_mixed(&mut mixed, &self.children(id), depth);
+                mixed.finish(end)
+            }
+            "script_block" => routine(None, Vec::new(), self.ps_inside(id, depth), line, end),
+            "hashtable_literal" => {
+                let entries = self.children(id).into_iter().filter(|part| self.kind(*part) == "table_entry").filter_map(|entry| {
+                    let parts = self.children(entry);
+                    let key = self.ps_expression(*parts.first()?, depth);
+                    Some(Expr::pair(key, self.ps_statement(*parts.get(2)?, depth)))
+                });
+                Expr::new(Node::Merge(entries.collect()), line, end)
+            }
+            "parenthesized_expression" | "subexpression" | "array_literal" | "splice" => self.ps_group(id, depth),
+            _ => Expr::nothing(line, end),
+        }
     }
 }
