@@ -503,12 +503,6 @@ pub const LANGUAGES: &[Language] = &[
         extensions: &["ps1", "psm1"],
         line_comments: HASH_COMMENT,
         block_comments: &[("<#", "#>")],
-        interp: Interp::Dollar,
-        sigils: true,
-        ident_extra: b"-",
-        case_insensitive: true,
-        semicolons: false,
-        command_calls: true,
         defs: &["function", "filter"],
         classes: &["class"],
         ..BASE
