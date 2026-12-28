@@ -130,9 +130,9 @@ END {
         "unexpected bogus call D from D[0] (...): {:?}",
         lex.symbols[0].calls
     );
-    // `$i = ...` must bind target `i` in CST facts.
+    // `$i = ...` stores into a field of the line, which is `$0`; `i` is read.
     assert!(
-        deep.symbols[0].events.contains(r#"["a",9,["i"],"#),
+        deep.symbols[0].events.contains(r#"["a",9,["$0"],"#) && !deep.symbols[0].events.contains(r#"["a",9,["i"],"#),
         "missing $i assignment target: {}",
         deep.symbols[0].events
     );
