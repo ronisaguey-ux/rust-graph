@@ -818,6 +818,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.families[from as usize] == family("COBOL") {
             return self.copybook(module, from);
         }
+        if self.index.families[from as usize] == family("DART") {
+            return self.dart_file(module, from);
+        }
         let is_c_family = self.index.families[from as usize] == family("C");
         // A header is included as `"a.hrl"`, a module is called as `a`.
         let is_header = module.ends_with(".hrl");
@@ -833,6 +836,23 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let sibling = join(dir, &path).and_then(|target| self.exact(&target, from));
         let far = || self.by_suffix(&path, from).filter(|found| module.contains('.') || self.can_require(*found, from));
         self.exact(&path, from).or(sibling).or_else(far)
+    }
+
+    /// The Dart file that `uri` names in `from`: next to it, or in the `lib` of
+    /// a package. That stands in a directory with the name of the package, or it
+    /// is around `from` and has a library with that name.
+    fn dart_file(&self, uri: &str, from: u32) -> Option<u32> {
+        let importer = self.index.paths[from as usize].as_str();
+        let Some((package, path)) = uri.strip_prefix("package:").and_then(|uri| uri.split_once('/')) else {
+            return self.exact(&join(parent(importer), uri)?, from);
+        };
+        let named = format!("{package}/lib/{path}");
+        let own = || {
+            let around = |root: &&str| self.exact(&join(root, &format!("lib/{package}.dart")).unwrap_or_default(), from).is_some();
+            let root = std::iter::successors(Some(parent(importer)), |dir| (!dir.is_empty()).then(|| parent(dir))).find(around)?;
+            self.exact(&join(root, &format!("lib/{path}"))?, from)
+        };
+        self.exact(&named, from).or_else(|| self.by_suffix(&named, from)).or_else(own)
     }
 
     /// Whether the Lua file `found` is what one word names in `from`. The word
@@ -932,9 +952,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let mut targets: Vec<u32> = Vec::new();
         // A module of Elm hands on nothing that it imports.
         if own != family("ELM") {
-            // One of Nim, D or Haskell hands on what it says it does, not what
-            // it imports for itself.
-            let kept = [family("NIM"), family("D"), family("HS")].contains(&own);
+            // One of Nim, D, Haskell or Dart hands on what it says it does, not
+            // what it imports for itself.
+            let kept = [family("NIM"), family("D"), family("HS"), family("DART")].contains(&own);
             let imports = self.source.imports_of(file);
             let globs = imports.iter().filter(|import| import.kind == IMPORT_STAR && (!kept || import.alias.is_empty()));
             let mut seen = HashSet::new();
@@ -1115,6 +1135,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     fn construct(&self, class: Row, file: u32, name: &str) -> (Row, bool) {
+        // `init` is a method like any other in Dart: a constructor has the name
+        // of its class.
+        if self.index.families[file as usize] == family("DART") {
+            return (class, true);
+        }
         let owner = hash(name);
         for word in CONSTRUCTORS {
             if let Some(row) = self.index.member(file, owner, hash(word)) {
