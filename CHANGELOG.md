@@ -20,6 +20,19 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **PowerShell is read as a language.** Both readers cut a file into the same tokens
+  and build one tree, so a pass that wrote every name of a line, and calls that the
+  source does not hold, is gone. No PowerShell file of the corpus fell back with
+  that pass, and 948 of 966 without it; none does now. Either reader finds 8,931
+  edges out of those files, where the line reader found 1,859 and `--deep` wrote
+  23,357, most of them more than once. An audited build of the corpus writes 102 MB
+  instead of 1,063 MB, and `using module`, `Import-Module`, dot-sourced scripts and
+  scripts called with `&` are followed. See `docs/powershell-remaining-classes.md`.
+- **A quote behind a backslash opens no string in a shell script**, so
+  `sed s/\"//g` no longer turns the next text into calls, and `mv $a.txt $b` is no
+  call of `$a.txt`.
+- **C# property lists and commented accesses parse.** `{ get; set; } = { "*" }`, a
+  comment between `?` and `.`, and `"""…"""u8` cost no file its tree any more.
 - **Dart is read as a language.** Both readers cut a file into the same tokens and
   build one tree, so a pass that wrote every name of a line, and calls that the
   source does not hold, is gone. Of the 4,686 Dart files of the corpus 813 fell
