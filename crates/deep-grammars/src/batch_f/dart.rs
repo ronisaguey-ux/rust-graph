@@ -369,132 +369,47 @@ fn infix(level: Level) -> Kind {
         Level::Or => OR,
         Level::Xor => XOR,
         Level::And => AND,
+        Level::Shift => SHIFT,
+        Level::Plus => PLUS,
+        Level::Times => TIMES,
+    }
+}
+
+/// The kind of a keyword, which may be more than one word: `await for`, `on A`,
+/// `import 'a.dart' as b`.
 fn keyword(text: &[u8]) -> Kind {
-    match text {
-        b"import" => KW_IMPORT,
-        b"export" => KW_EXPORT,
-        b"library" => KW_LIBRARY,
+    let end = text.iter().position(|byte| !byte.is_ascii_alphabetic()).unwrap_or(text.len());
+    match &text[..end] {
+        b"import" | b"export" => KW_IMPORT,
         b"part" => KW_PART,
+        b"library" => KW_LIBRARY,
         b"class" => KW_CLASS,
-        b"abstract" => KW_ABSTRACT,
-        b"sealed" => KW_SEALED,
-        b"Function" => KW_FUNCTION,
-        b"deferred" => KW_DEFERRED,
-        b"interface" => KW_INTERFACE,
         b"mixin" => KW_MIXIN,
         b"enum" => KW_ENUM,
         b"extension" => KW_EXTENSION,
-        b"extends" => KW_EXTENDS,
-        b"implements" => KW_IMPLEMENTS,
-        b"with" => KW_WITH,
-        b"on" => KW_ON,
-        b"of" => KW_OF,
-        b"typedef" => KW_TYPEDEF,
-        b"static" => KW_STATIC,
-        b"final" => KW_FINAL,
-        b"const" => KW_CONST,
-        b"var" => KW_VAR,
-        b"late" => KW_LATE,
-        b"void" => KW_VOID,
-        b"dynamic" => KW_DYNAMIC,
-        b"int" => KW_INT,
-        b"double" => KW_DOUBLE,
-        b"num" => KW_NUM,
-        b"bool" => KW_BOOL,
-        b"new" => KW_NEW,
-        b"this" => KW_THIS,
-        b"super" => KW_SUPER,
-        b"return" => KW_RETURN,
         b"if" => KW_IF,
         b"else" => KW_ELSE,
-        b"for" => KW_FOR,
-        b"in" => KW_IN,
+        b"for" | b"await" => KW_FOR,
         b"while" => KW_WHILE,
         b"do" => KW_DO,
         b"switch" => KW_SWITCH,
         b"case" => KW_CASE,
         b"default" => KW_DEFAULT,
-        b"break" => KW_BREAK,
-        b"continue" => KW_CONTINUE,
         b"try" => KW_TRY,
+        b"on" if end < text.len() => KW_ON,
         b"catch" => KW_CATCH,
         b"finally" => KW_FINALLY,
-        b"throw" => KW_THROW,
-        b"rethrow" => KW_RETHROW,
-        b"async" => KW_ASYNC,
-        b"await" => KW_AWAIT,
+        b"return" => KW_RETURN,
         b"yield" => KW_YIELD,
-        b"get" => KW_GET,
-        b"set" => KW_SET,
-        b"factory" => KW_FACTORY,
-        b"external" => KW_EXTERNAL,
-        b"covariant" => KW_COVARIANT,
-        b"required" => KW_REQUIRED,
-        b"operator" => KW_OPERATOR,
-        b"as" => KW_AS,
-        b"is" => KW_IS,
-        b"true" => KW_TRUE,
-        b"false" => KW_FALSE,
-        b"null" => KW_NULL,
-        b"show" => KW_SHOW,
-        b"hide" => KW_HIDE,
-        _ => IDENT,
-    }
-}
-
-/// A string from its opening quote: one line, or triple-quoted to the closing
-/// three quotes. `r` prefixes are handled by the caller.
-fn string(c: &mut Cursor) -> Kind {
-    let quote = c.peek();
-    let triple = c.peek_at(1) == quote && c.peek_at(2) == quote;
-    if triple {
-        c.bump_n(3);
-        loop {
-            if c.at_end() {
-                return BAD_STRING;
-            }
-            if c.peek() == b'\\' {
-                c.bump_n(2);
-            } else if c.peek() == quote && c.peek_at(1) == quote && c.peek_at(2) == quote {
-                c.bump_n(3);
-                return STRING;
-            } else {
-                c.bump_char();
-            }
-        }
-    }
-    c.bump();
-    if c.quoted(quote, true) {
-        STRING
-    } else {
-        BAD_STRING
-    }
-}
-
-fn number(c: &mut Cursor) {
-    if c.peek() == b'0' && matches!(c.peek_at(1), b'x' | b'X' | b'b' | b'B') {
-        c.bump_n(2);
-        c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        return;
-    }
-    c.eat_while(|byte| byte.is_ascii_digit() || byte == b'_');
-    if c.peek() == b'.' && c.peek_at(1).is_ascii_digit() {
-        c.bump();
-        c.eat_while(|byte| byte.is_ascii_digit() || byte == b'_');
-    }
-    if matches!(c.peek(), b'e' | b'E') {
-        let sign = usize::from(matches!(c.peek_at(1), b'+' | b'-'));
-        if c.peek_at(1 + sign).is_ascii_digit() {
-            c.bump_n(1 + sign);
-            c.eat_while(|byte| byte.is_ascii_digit());
-        }
+        b"throw" => KW_THROW,
+        _ => KW_EXTENDS,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::harness;
+    use super::*;
 
     const VALID: &[(&str, &[&str])] = &[
         (
@@ -563,8 +478,8 @@ y''';
         let mut tokens = Tokens::default();
         lex(src, &DART, &mut tokens);
         let kinds: Vec<&str> = (0..tokens.len()).map(|i| DART.name(tokens.kind[i])).collect();
-        assert!(kinds.contains(&"string"), "{kinds:?}");
-        assert_eq!(kinds.iter().filter(|kind| **kind == "string").count(), 2, "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|kind| **kind == "quote_open").count(), 1, "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|kind| **kind == "string").count(), 1, "{kinds:?}");
         assert!(kinds.contains(&"comment"), "{kinds:?}");
     }
 }
