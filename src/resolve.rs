@@ -26,7 +26,7 @@ const MAX_LOOKUPS: usize = 1 << 10;
 /// Searches through the imports whose end is kept.
 const MAX_SEARCHES: usize = 1 << 14;
 const CONSTRUCTORS: [&str; 6] = ["__init__", "constructor", "initialize", "init", "new", "this"];
-const EXTENSIONS: [&str; 19] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d"];
+const EXTENSIONS: [&str; 21] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1"];
 
 /// The flow encoding, read back. A symbol's `events` is a comma-separated list
 /// of forms (`["c",index,receiver,args]`, `["r",line,value]`, `["n","a.b"]`,
@@ -795,6 +795,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 return Some(hit);
             }
         }
+        if self.index.families[from as usize] == family("PS1") {
+            return self.powershell_file(module, from);
+        }
         if module.starts_with("./") || module.starts_with("../") {
             return self.exact(&join(dir, module)?, from);
         }
@@ -836,6 +839,20 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let sibling = join(dir, &path).and_then(|target| self.exact(&target, from));
         let far = || self.by_suffix(&path, from).filter(|found| module.contains('.') || self.can_require(*found, from));
         self.exact(&path, from).or(sibling).or_else(far)
+    }
+
+    /// The script or module that `path` names in `from`: next to it if the path
+    /// says so, or else anywhere if there is one. A manifest stands for the
+    /// module with its name, and so does a directory.
+    fn powershell_file(&self, path: &str, from: u32) -> Option<u32> {
+        let path = path.strip_suffix(".psd1").unwrap_or(path);
+        let nested = format!("{path}/{}", path.rsplit('/').next().unwrap_or(path));
+        let found = [path, nested.as_str()].into_iter().find_map(|path| {
+            let near = join(parent(self.index.paths[from as usize].as_str()), path).and_then(|path| self.exact(&path, from));
+            let is_near = path.starts_with("./") || path.starts_with("../");
+            near.or_else(|| if is_near { None } else { self.exact(path, from).or_else(|| self.by_suffix(path, from)) })
+        });
+        found
     }
 
     /// The Dart file that `uri` names in `from`: next to it, or in the `lib` of
@@ -1135,9 +1152,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     }
 
     fn construct(&self, class: Row, file: u32, name: &str) -> (Row, bool) {
-        // `init` is a method like any other in Dart: a constructor has the name
-        // of its class.
-        if self.index.families[file as usize] == family("DART") {
+        // `init` is a method like any other in Dart and PowerShell: a
+        // constructor has the name of its class.
+        if [family("DART"), family("PS1")].contains(&self.index.families[file as usize]) {
             return (class, true);
         }
         let owner = hash(name);
