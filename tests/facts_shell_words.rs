@@ -67,3 +67,20 @@ fn a_value_with_a_suffix_is_no_command() {
     let graph = build("suffix", body, Some("--lexer"));
     assert!(!graph.contains(r#"["guid.icns""#), "a call of the value:\n{graph}");
 }
+
+/// A backslash in `'\'` is a backslash; the one in `$'it\'s'` escapes.
+#[test]
+fn a_backslash_does_not_keep_a_single_quote_open() {
+    let body = "#!/bin/sh\nshow() { echo x; }\ntr '\\' / <in\nshow 1\necho $'it\\'s' 'a\nshow \\'\nshow 2\n";
+    assert!(build("single", body, None).contains(r#""fallbacks":0"#));
+    for reader in ["--lexer", "--deep"] {
+        let graph = build("single", body, Some(reader));
+        for line in [4, 7] {
+            let call = format!(r#""callee":"a.sh:show","line":{line}"#);
+            assert!(graph.contains(&call), "{reader} hides line {line}:\n{graph}");
+        }
+        if reader == "--lexer" {
+            assert!(!graph.contains(r#""callee":"a.sh:show","line":6"#), "the text is called:\n{graph}");
+        }
+    }
+}

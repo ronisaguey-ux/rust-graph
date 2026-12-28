@@ -1180,6 +1180,8 @@ impl<'a> Lexer<'a> {
         let named_escapes = formatted
             && self.lang.tag == "PY"
             && !self.src[start..self.pos].iter().any(|b| matches!(b, b'r' | b'R'));
+        // A shell takes `'\'` as it stands; only `$'\n'` has escapes.
+        let is_shell_raw = self.lang.tag == "SH" && quote == b'\'' && !self.src[..start].ends_with(b"$");
         let is_dart_raw = self.lang.tag == "DART" && &self.src[start..self.pos] == b"r";
         let triple = self.lang.triple_quotes && self.peek(1) == quote && self.peek(2) == quote;
         let closer = [quote; 3];
@@ -1221,12 +1223,12 @@ impl<'a> Lexer<'a> {
             || self.lang.tag == "RS";
         // A Go raw string has no escapes: a backslash is an ordinary byte, so
         // `\\?\` closes at its final backtick rather than swallowing it.
-        let parts = if is_dart_raw {
+        let parts = if is_dart_raw || is_shell_raw {
             // Dart raw strings (`r'\'`, `r"$tag"`, `r'''...'''`) disable both
             // backslash escapes and `$` interpolation.
             while self.pos < self.src.len() && !self.src[self.pos..].starts_with(close) {
                 if self.src[self.pos] == b'\n' {
-                    if !triple {
+                    if !multi_line {
                         break;
                     }
                     self.newline();
