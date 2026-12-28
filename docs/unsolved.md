@@ -457,6 +457,7 @@ Cross-language regression check on the 4 original corpora: **0 movement** (`pyth
 - **Ruby (`src/deep_facts/mod.rs`, `src/deep_facts/go.rs`)**: fixed `command_call` unwrapping (`form(id)` directly instead of `expression_statement(id)`) and emitted `["n","true"|"false"|"nil"]` for Ruby/Crystal boolean/nil literals -> `1401/3183 -> 1301/2263` (`-100` files, `-920` rows).
 - **Multi-language `call_arguments` (`src/deep_facts/go.rs`)**: added `"call_arguments"` to `call_form_link` (excluding `ZIG`/`R` where argument wrappers inflated rows):
   - Awk `308/1049 -> 284/883` (`-24` files, `-166` rows)
+    - **Since 2026-12-28**: the passes over the text of an Awk file are gone. It is cut into tokens by `crates/deep-grammars/src/batch_d/awk_scan.rs` and `awk_tokens.rs`, and read by `src/parser/awk.rs` and `src/deep_facts/awk.rs` into one tree. The state is in `docs/awk-remaining-classes.md`.
   - Erlang `1266/1355 -> 1242/1330` (`-24` files, `-25` rows)
   - Lua `559/837 -> 551/795` (`-8` files, `-42` rows)
   - Solidity `141/189 -> 139/184` (`-2` files, `-5` rows, including `struct_field`)
