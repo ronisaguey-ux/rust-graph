@@ -778,3 +778,210 @@ impl<'a> Cutter<'a> {
             b":" if pattern && !operand && self.last != Class::Key => Class::Prefix,
             b":" if mode == Mode::Case => Class::Colon,
             b":" if self.top().holds_params() => Class::Assign,
+            b":" => Class::Pair,
+            b"?" if !operand => Class::Prefix,
+            // `a?[0]`
+            b"?" if after == b"[" && self.touches(index) && self.touches(index - 1) => Class::Postfix,
+            b"?" if pattern || matches!(after, b":" | b")" | b"," | b"]" | b"}" | b";" | b"=>") => Class::Postfix,
+            b"?" => Class::Choice,
+            b"=>" => Class::Arrow,
+            // What makes the object in place of this constructor.
+            b"=" if mode == Mode::Signature => Class::Arrow,
+            b"=" if mode == Mode::Header => Class::Keyword,
+            b".." | b"?.." if self.sort(index + 1) == Sort::Word => return (Class::Implied, 2),
+            b".." | b"?.." => Class::Cascade,
+            b"." if mode == Mode::Header => return (Class::Modifier, 2),
+            b"." | b"?." if operand => Class::Dot,
+            b"." if self.sort(index + 1) == Sort::Word => return (Class::Name, 2),
+            b"..." | b"...?" if matches!(after, b"]" | b"," | b"}") => Class::Constant,
+            b"!" | b"++" | b"--" if operand => Class::Postfix,
+            b"!" | b"~" | b"+" | b"-" | b"++" | b"--" | b"..." | b"...?" if !operand => Class::Prefix,
+            b"<" | b">" | b"<=" | b">=" | b"==" | b"!=" if pattern && !operand => Class::Prefix,
+            b">" => return self.closer(index),
+            _ => match level(op) {
+                Some(level) => Class::Infix(level),
+                None if op.ends_with(b"=") => Class::Assign,
+                None => Class::Other,
+            },
+        };
+        (class, 1)
+    }
+
+    /// The arguments of a type that open at `index`, unless `<` compares there.
+    fn typed(&mut self, index: usize, mode: Mode) -> Option<(Class, usize)> {
+        let end = self.arguments(index);
+        let after = self.text(end);
+        if matches!(mode, Mode::Signature | Mode::Header) {
+            return Some((Class::Modifier, end - index));
+        }
+        if !self.operand {
+            // `<A>[]`, `<A, B>{}`, `<A>(a) { ... }`
+            return matches!(after, b"[" | b"{" | b"(").then(|| (self.open(end, false), end + 1 - index));
+        }
+        let ends = matches!(
+            after,
+            b"" | b"(" | b")" | b"]" | b"}" | b":" | b";" | b"," | b"." | b"?." | b"==" | b"!=" | b".." | b"?.." | b"?" | b"??" | b"&&" | b"||"
+                | b"=>" | b"is" | b"as"
+        );
+        ends.then_some((Class::Postfix, end - index))
+    }
+
+    /// `>`, `>>`, `>>>`, `>>=`
+    fn closer(&self, index: usize) -> (Class, usize) {
+        let mut last = index;
+        while last < index + 2 && self.touches(last) && self.text(last + 1) == b">" {
+            last += 1;
+        }
+        if self.touches(last) && self.text(last + 1) == b">=" {
+            return (Class::Assign, last + 2 - index);
+        }
+        let level = if last > index { Level::Shift } else { Level::Compare };
+        (Class::Infix(level), last + 1 - index)
+    }
+
+    /// `@A.b(c)`. A record that is declared may follow, after a blank.
+    fn annotation(&mut self, index: usize) -> (Class, usize) {
+        let mut end = index + 2;
+        while self.text(end) == b"." && self.sort(end + 1) == Sort::Word {
+            end += 2;
+        }
+        let end = self.arguments(end);
+        self.head = (self.text(end) == b"(" && self.touches(end - 1)).then_some(Bracket::Given);
+        (Class::Annotation, end - index)
+    }
+
+    /// True when the bracket at `index` holds the parameters of a function
+    /// without a name.
+    fn takes(&self, index: usize, mode: Mode) -> bool {
+        let end = self.past(index);
+        match self.text(end) {
+            _ if end == index => false,
+            b"=>" => mode != Mode::Case,
+            // There the body of the constructor begins.
+            b"{" => mode != Mode::Initial,
+            _ => self.suspends(end),
+        }
+    }
+
+    fn open(&mut self, index: usize, begins: bool) -> Class {
+        let operand = self.operand;
+        let (head, closure) = (self.head.take(), std::mem::take(&mut self.closure));
+        let cases = self.cases.take_if(|cases| *cases == index).is_some();
+        let top = self.top();
+        let (mode, pattern, lone) = (top.mode, top.pattern, top.lone);
+        let (statements, params) = (top.holds_statements(), top.holds_params());
+        let bracket = match self.text(index) {
+            b"[" | b"{" if params && begins => Bracket::Named,
+            b"[" if operand => Bracket::Index,
+            b"[" => Bracket::List,
+            b"(" => match head {
+                Some(head) => head,
+                None if matches!(mode, Mode::Signature | Mode::Header) => Bracket::Params,
+                // `A(:b) = c`
+                None if operand && (pattern || statements && self.text(self.past(index)) == b"=") => Bracket::Fields,
+                None if operand => Bracket::Call,
+                None if !pattern && self.takes(index, mode) => Bracket::Params,
+                None => Bracket::Group,
+            },
+            _ if closure => Bracket::Closure,
+            _ if mode == Mode::Signature || mode == Mode::Initial && operand => Bracket::Block,
+            _ if mode == Mode::Header => Bracket::Members,
+            _ if cases => Bracket::Cases,
+            _ if statements && begins && !pattern => Bracket::Block,
+            _ => Bracket::Table,
+        };
+        let mut frame = Frame::new(bracket, index);
+        match bracket {
+            Bracket::Given => self.top().start = begins,
+            Bracket::Group | Bracket::Fields | Bracket::List | Bracket::Table if pattern || bracket == Bracket::Fields => {
+                (frame.patterns, frame.lones) = (true, lone);
+                frame.begin();
+            }
+            Bracket::Head => match self.text(index.wrapping_sub(1)) {
+                b"for" => {
+                    frame.turn = self.turn(index);
+                    frame.begin();
+                    let destructures = frame.turn.is_some() && self.past(index + 1) == frame.turn.unwrap_or(0);
+                    (frame.pattern, frame.lone) = (destructures, destructures);
+                }
+                b"catch" => {
+                    frame.lones = true;
+                    frame.begin();
+                }
+                _ => {}
+            },
+            Bracket::Members => frame.values = std::mem::take(&mut self.enumerates),
+            _ => {}
+        }
+        self.frames.push(frame);
+        Class::Open(bracket)
+    }
+
+    /// The `in` of the `for` whose head opens at `index`.
+    fn turn(&self, index: usize) -> Option<usize> {
+        let (mut at, end) = (index + 1, self.past(index).saturating_sub(1));
+        while at < end {
+            match self.text(at) {
+                b"in" => return Some(at),
+                b";" | b"=" => return None,
+                _ => at = self.past(at).max(at + 1),
+            }
+        }
+        None
+    }
+
+    fn close(&mut self, index: usize) -> Class {
+        let open = self.mates[index];
+        match self.frames.iter().rposition(|frame| frame.open == open && open != index) {
+            Some(at) => {
+                let bracket = self.frames[at].bracket;
+                self.frames.truncate(at);
+                let mode = self.top().mode;
+                self.closure = bracket == Bracket::Params && !matches!(mode, Mode::Signature | Mode::Header);
+                Class::Close(bracket)
+            }
+            None => Class::Other,
+        }
+    }
+
+    /// Remembers what the token at `index` means for the next one.
+    fn follow(&mut self, class: Class, index: usize) {
+        let another = class == Class::Comma && self.is_name(index + 1);
+        let word = self.text(index);
+        self.operand = match class {
+            Class::Name | Class::Constant | Class::Text | Class::Broken | Class::Unquote | Class::Postfix => true,
+            Class::Declared | Class::Item | Class::Implied | Class::Cascade => true,
+            Class::Close(bracket) => {
+                !matches!(bracket, Bracket::Head | Bracket::Block | Bracket::Members | Bracket::Params | Bracket::Named | Bracket::Given)
+            }
+            _ => false,
+        };
+        self.last = class;
+        if !matches!(class, Class::Close(Bracket::Params) | Class::Modifier) {
+            self.closure = false;
+        }
+        let top = self.frames.last_mut().expect("the file has a frame");
+        let statements = top.holds_statements();
+        match class {
+            Class::Choice => top.choices += 1,
+            Class::Otherwise => top.choices -= 1,
+            Class::Close(Bracket::Block | Bracket::Members) if statements => top.begin(),
+            Class::Close(Bracket::Head) => top.start = statements,
+            Class::Arrow => (top.mode, top.pattern) = (Mode::Plain, false),
+            Class::Assign => (top.pattern, top.lone) = (false, top.lones),
+            Class::Label => top.begin(),
+            Class::Colon if top.mode == Mode::Case => top.begin(),
+            Class::Colon => (top.pattern, top.start) = (false, false),
+            Class::End => {
+                top.values = false;
+                top.begin();
+            }
+            Class::Prefix if top.pattern => top.start = matches!(word, b"var" | b"final" | b":" | b"..."),
+            Class::Pair | Class::Infix(Level::Both | Level::Either) if top.pattern => top.start = true,
+            Class::Comma if top.patterns || top.holds_params() || top.values || top.lones => top.begin(),
+            Class::Comma if top.declares && another => top.name = Some((index + 1, Class::Declared)),
+            Class::Comma => top.choices = 0,
+            _ => {}
+        }
+    }
+}
