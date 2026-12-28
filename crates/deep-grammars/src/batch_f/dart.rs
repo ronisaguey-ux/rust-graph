@@ -1,32 +1,27 @@
-//! Dart: libraries, classes, top-level functions and the statement forms of a
-//! C-family language.
+//! Dart: types, functions, statements, expressions and patterns.
 //!
-//! Dart is brace-and-semicolon syntax, so most of it is the familiar statement
-//! and precedence tables. The lexer knows `//`, `///` and `/* */` comments,
-//! single/double/triple-quoted strings and numeric literals with `_`.
+//! `dart_tokens` decides what each token is where it stands: whether `a b`
+//! declares, what a `{` opens and whether a `<` compares. The lexer-side reader
+//! cuts with the same file, and the grammar is left with no choice that takes
+//! more than one token.
 //!
-//! What is missing, named here rather than accepted silently:
+//! Shapes worth knowing:
 //!
-//! - **String interpolation stays opaque.** `"${a + b}"` is one `string` token;
-//!   the field is not an expression node.
-//! - **Type arguments are not parsed.** `List<int>` lexes `<` and `>` as
-//!   operators; a generic type annotation is not a node, and a generic function
-//!   declaration is only accepted where a predicate can see the `<` (see
-//!   `_class_member`). A declaration written with a generic return type falls
-//!   through to an expression statement and produces an error, which is honest.
-//! - **Class members are one kind** (`member_declaration`) for a field, a
-//!   method or a constructor. Splitting them needs the token after the name,
-//!   which is one past what a three-token predicate can see; the head is
-//!   `type? name` and the rest decides.
-//! - **Annotations (`@override`)** are tokens in a `metadata` rule that may
-//!   precede a declaration; their arguments are parsed, their meaning is not.
-//! - **`switch` cases** are parsed as a flat list of `case`/`default` clauses
-//!   with statements; pattern syntax beyond a constant or a name is not modelled.
-//! - **A map literal `{...}` and an arrow closure `(a) => b` are not
-//!   expressions here**: both start with a delimiter a predicate cannot name,
-//!   and `{` is already the start of a block. A fixture that used either would
-//!   fail, so it is named rather than half-parsed.
+//! - **A string with code in it is a `gstring`**: pieces, references and
+//!   `interpolation`s. Any other string is one token, and those that stand side
+//!   by side are one `strings`.
+//! - **A type is one token with its arguments**, as are `as T`, `is T`, a label,
+//!   an import and a `typedef`.
+//! - **A cascade is a value and its `section`s**, whose steps are siblings.
+//! - **A pattern is an expression** in which names are declared.
+//! - **What stands before a statement is a sibling of it**: modifiers, labels,
+//!   annotations and the `case` of a `switch`.
+//! - **The items of a bracket are flat**: elements and separators are siblings.
 
+use std::cell::RefCell;
+
+use super::dart_scan::Level;
+use super::dart_tokens::{cut, Bracket, Class, Token};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
@@ -35,292 +30,143 @@ rust_graph_deep::grammar! { DART {
     lex = lex_dart;
 
     tokens {
-        LPAREN = "(" open parens,
-        RPAREN = ")" close parens,
-        LBRACKET = "[" open brackets,
-        RBRACKET = "]" close brackets,
-        LBRACE = "{" open braces,
-        RBRACE = "}" close braces,
+        LPAREN = "(" open groups,
+        RPAREN = ")" close groups,
+        CALL_OPEN = "call_open" open calls,
+        CALL_CLOSE = "call_close" close calls,
+        GIVEN_OPEN = "given_open" open givens,
+        GIVEN_CLOSE = "given_close" close givens,
+        FIELDS_OPEN = "fields_open" open fields,
+        FIELDS_CLOSE = "fields_close" close fields,
+        LBRACKET = "[" open lists,
+        RBRACKET = "]" close lists,
+        TABLE_OPEN = "table_open" open tables,
+        TABLE_CLOSE = "table_close" close tables,
+        INDEX_OPEN = "index_open" open indexes,
+        INDEX_CLOSE = "index_close" close indexes,
+        PARAMS_OPEN = "params_open" open params,
+        PARAMS_CLOSE = "params_close" close params,
+        NAMED_OPEN = "named_open" open nameds,
+        NAMED_CLOSE = "named_close" close nameds,
+        HEAD_OPEN = "head_open" open heads,
+        HEAD_CLOSE = "head_close" close heads,
+        LBRACE = "{" open blocks,
+        RBRACE = "}" close blocks,
+        CLOSURE_OPEN = "closure_open" open closures,
+        CLOSURE_CLOSE = "closure_close" close closures,
+        MEMBERS_OPEN = "members_open" open members,
+        MEMBERS_CLOSE = "members_close" close members,
+        CASES_OPEN = "cases_open" open arms,
+        CASES_CLOSE = "cases_close" close arms,
+        CODE_OPEN = "${" open codes,
+        CODE_CLOSE = "code_close" close codes,
+        QUOTE_OPEN = "quote_open" open quotes,
+        QUOTE_CLOSE = "quote_close" close quotes,
+
         COMMA = ",",
-        SEMI = ";",
+        LINE_END = "line_end",
         COLON = ":",
-        DOT = ".",
-        DOTDOT = "..",
-        SPREAD = "...",
-        SPREAD_QM = "...?",
-        QUESTION_DOT = "?.",
-        QUESTION = "?",
+        PAIR_COLON = "pair_colon",
+        CHOICE = "?",
+        OTHERWISE = "otherwise_colon",
         ARROW = "=>",
-        ASSIGN = "=",
-        PLUS_ASSIGN = "+=",
-        MINUS_ASSIGN = "-=",
-        STAR_ASSIGN = "*=",
-        SLASH_ASSIGN = "/=",
-        PERCENT_ASSIGN = "%=",
-        EQ = "==",
-        NE = "!=",
-        LE = "<=",
-        GE = ">=",
-        LT = "<",
-        GT = ">",
-        AND = "&&",
-        OR = "||",
-        BANG = "!",
-        PLUS = "+",
-        MINUS = "-",
-        STAR = "*",
-        SLASH = "/",
-        PERCENT = "%",
-        TILDE_SLASH = "~/",
-        TILDE = "~",
-        AMP = "&",
-        PIPE = "|",
-        CARET = "^",
-        SHL = "<<",
-        GT_JOINED = ">joined",
-        QQ = "??",
-        QQ_ASSIGN = "??=",
-        INCR = "++",
-        DECR = "--",
-        AT = "@",
+        ASSIGN = "assignment_operator",
+        MATCH = "match_operator",
+        NULL = "??",
+        EITHER = "||",
+        BOTH = "&&",
+        EQUAL = "equality_operator",
+        COMPARE = "comparison_operator",
+        OR = "|",
+        XOR = "^",
+        AND = "&",
+        SHIFT = "shift_operator",
+        PLUS = "additive_operator",
+        TIMES = "multiplicative_operator",
+        PREFIX = "prefix_operator",
+        POSTFIX = "postfix_operator",
+        DOT = ".",
+        CASCADE = "..",
+        IMPLIED = "implied_member",
+
         IDENT = "identifier",
-        NUMBER = "number",
+        KEY = "key",
+        CONSTANT = "constant",
         STRING = "string",
         BAD_STRING = "bad_string" bad,
+        PIECE = "string_content",
+        REFERENCE = "reference",
+        MODIFIER = "modifier",
+        LABEL = "label",
+        MARK = "annotation_name",
+        TYPE = "type",
+        DECLARED = "declared_name",
+        ROUTINE = "function_name",
+        ITEM = "constant_name",
 
         KW_IMPORT = "import",
-        KW_EXPORT = "export",
-        KW_LIBRARY = "library",
         KW_PART = "part",
+        KW_LIBRARY = "library",
         KW_CLASS = "class",
-        KW_ABSTRACT = "abstract",
-        KW_SEALED = "sealed",
-        KW_FUNCTION = "Function",
-        KW_DEFERRED = "deferred",
-        KW_INTERFACE = "interface",
         KW_MIXIN = "mixin",
         KW_ENUM = "enum",
         KW_EXTENSION = "extension",
+        /// Also `implements`, `with`, `on` and the `=` of `class A = B with C`.
         KW_EXTENDS = "extends",
-        KW_IMPLEMENTS = "implements",
-        KW_WITH = "with",
-        KW_ON = "on",
-        KW_OF = "of",
-        KW_TYPEDEF = "typedef",
-        KW_STATIC = "static",
-        KW_FINAL = "final",
-        KW_CONST = "const",
-        KW_VAR = "var",
-        KW_LATE = "late",
-        KW_VOID = "void",
-        KW_DYNAMIC = "dynamic",
-        KW_INT = "int",
-        KW_DOUBLE = "double",
-        KW_NUM = "num",
-        KW_BOOL = "bool",
-        KW_NEW = "new",
-        KW_THIS = "this",
-        KW_SUPER = "super",
-        KW_RETURN = "return",
         KW_IF = "if",
         KW_ELSE = "else",
         KW_FOR = "for",
-        KW_IN = "in",
         KW_WHILE = "while",
         KW_DO = "do",
         KW_SWITCH = "switch",
+        /// The `switch` that has a value.
+        KW_SELECT = "select",
         KW_CASE = "case",
         KW_DEFAULT = "default",
-        KW_BREAK = "break",
-        KW_CONTINUE = "continue",
         KW_TRY = "try",
+        /// `on A`
+        KW_ON = "on",
         KW_CATCH = "catch",
         KW_FINALLY = "finally",
-        KW_THROW = "throw",
-        KW_RETHROW = "rethrow",
-        KW_ASYNC = "async",
-        KW_AWAIT = "await",
+        KW_RETURN = "return",
         KW_YIELD = "yield",
-        KW_GET = "get",
-        KW_SET = "set",
-        KW_FACTORY = "factory",
-        KW_EXTERNAL = "external",
-        KW_COVARIANT = "covariant",
-        KW_REQUIRED = "required",
-        KW_OPERATOR = "operator",
-        KW_AS = "as",
-        KW_IS = "is",
-        KW_TRUE = "true",
-        KW_FALSE = "false",
-        KW_NULL = "null",
-        KW_SHOW = "show",
-        KW_HIDE = "hide",
-        KW_ASYNC_STAR = "async*",
-        KW_SYNC_STAR = "sync*",
+        KW_THROW = "throw",
     }
 
-    program: _declaration*,
+    program: _lines,
+    _lines: (_statement | _before | "line_end" | ",")*,
+    block: LBRACE _lines RBRACE,
+    class_body: MEMBERS_OPEN _lines MEMBERS_CLOSE,
+    /// What a clause holds: `if (a) b`, `else { ... }`.
+    _body: _before+ [_bodied] | _bodied,
+    _bodied: _statement | "line_end",
 
-    _declaration:
-        import_directive
-        | export_directive
-        | library_directive
-        | part_directive
-        | &("abstract" "final" "class") class_declaration
-        | &("abstract" "interface" "class") class_declaration
-        | &("abstract" "mixin" "class") class_declaration
-        | &("abstract" "class") class_declaration
-        | &("final" "class") class_declaration
-        | &("interface" "class") class_declaration
-        | &("mixin" "class") class_declaration
-        | &("class") class_declaration
-        | &("sealed" "class") class_declaration
-        | &(_head_token "get" IDENT) getter_declaration
-        | mixin_declaration
-        | enum_declaration
-        | extension_declaration
-        | typedef_declaration
-        | &(IDENT IDENT) function_declaration
-        // `Future<void> f()`: a generic return type.
-        | &(IDENT "<") function_declaration
-        | &("void" IDENT) function_declaration
-        | &("int" IDENT) function_declaration
-        | &("bool" IDENT) function_declaration
-        | &("double" IDENT) function_declaration
-        | metadata
-        | _statement,
-
-    import_directive: "import" STRING import_if* [import_tail] ";",
-    import_if: "if" paren_expression STRING,
-    import_tail: ["deferred"] ["as" IDENT] [("show" | "hide") IDENT ("," IDENT)*],
-    export_directive: "export" STRING import_if* ("," STRING)* ["show" IDENT ("," IDENT)*] ";",
-    /// `library;` names nothing, and `part of` may name a URI or a library.
-    library_directive: "library" [IDENT ("." IDENT)*] ";",
-    part_directive: "part" (STRING | "of" (IDENT ("." IDENT)* | STRING)) ";",
-
-    metadata: "@" _name ["." _name] [argument_list],
-
-    class_declaration: ["abstract"] ["interface" | "final" | "mixin" | "sealed"] "class" IDENT [type_parameters] [class_heritage] class_body,
-    mixin_declaration: "mixin" IDENT [type_parameters] [mixin_heritage] class_body,
-    enum_declaration: "enum" IDENT [class_heritage] enum_body,
-    extension_declaration: "extension" IDENT [type_parameters] ["on" _type] class_body,
-    typedef_declaration: "typedef" IDENT [type_parameters] "=" _type ";",
-
-    class_heritage: _heritage_clause*,
-    _heritage_clause: "extends" _type | "implements" _type ("," _type)* | "with" _type ("," _type)*,
-    mixin_heritage: _heritage_clause*,
-
-    type_parameters: "<" type_parameter ("," type_parameter)* _gt,
-    type_parameter: IDENT ["extends" _type],
-    /// The '?' attaches to every base type, not just a named one: double?.
-    _type: _type_base ["?"] [function_tail],
-    _type_base: _name [type_arguments] | "Function" | "void" | "dynamic" | "int" | "double" | "num" | "bool",
-    type_arguments: "<" _type ("," _type)* _gt,
-    /// A list's close: a lone '>', or the first half of a '>>' that the next
-    /// list closes with its own '>'.
-    _gt: ">" | GT_JOINED,
-    function_tail: "Function" function_parameters,
-    function_parameters: "(" [_function_type_parameter %? ","] ")",
-    _function_type_parameter: _type [IDENT],
-
-    class_body: "{" _class_member* "}",
-    enum_body: "{" [_enum_item ("," _enum_item)*] [","] [enum_members] "}",
-    _enum_item: IDENT [argument_list],
-    enum_members: ";" _class_member*,
-
-    _class_member: metadata | member_declaration,
-
-    /// A field, a method or a constructor: `type? name` then either a parameter
-    /// list (a callable) or a declarator tail (a field). The head is shared
-    /// because telling `int x = 1;` from `int f(` needs the token after the
-    /// name, which is one past what a predicate may look at.
-    member_declaration: member_modifier* member_head _member_rest,
-    member_head: _type [accessor_word] [IDENT] [operator_tail] | accessor_word IDENT,
-    accessor_word: "get" | "set",
-    operator_tail: "operator" _operator_token,
-    member_modifier: "static" | "final" | "const" | "late" | "abstract" | "factory" | "external",
-    _member_rest:
-        [type_parameters] ["." IDENT] parameter_list [method_effect] [initializer_list] (block | ";" | "=>" _expression ";")
-        // A getter or expression-bodied field has no parameter list.
-        | "=>" _expression ";"
-        | _field_rest ";",
-    _field_rest: ["=" _expression] ("," IDENT ["=" _expression])*,
-    operator_index_group: "[" ["="] "]",
-    _operator_token:
-        "==" | "!=" | "<=" | ">=" | "<<" | GT_JOINED ">" | "~/"
-        | operator_index_group
-        | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "~" | "!" | "<" | ">",
-    initializer_list: ":" _expression ("," _expression)*,
-    method_effect: "async" | "async*" | "sync*",
-    parameter_list: "(" [_parameter %? ","] [named_parameters] [optional_parameters] ")",
-    /// The named and optional parameter groups.
-    named_parameters: "{" [_parameter %? ","] "}",
-    optional_parameters: "[" [_parameter %? ","] "]",
-    _parameter: ["required"] _parameter_kind,
-    _parameter_kind:
-        &("this" ".") this_parameter
-        | &("super" ".") this_parameter
-        | &(IDENT IDENT) typed_parameter
-        // `Foo? x`, `List<int> x`: the type suffix follows the name.
-        | &(IDENT "?") typed_parameter
-        | &(IDENT "<") typed_parameter
-        | &("int" IDENT) typed_parameter
-        | &("double" IDENT) typed_parameter
-        | &("num" IDENT) typed_parameter
-        | &("bool" IDENT) typed_parameter
-        | &("dynamic" IDENT) typed_parameter
-        | &("void" IDENT) typed_parameter
-        | plain_parameter,
-    this_parameter: ("this" | "super") "." _name ["=" _expression],
-    typed_parameter: parameter_modifier* _type _name ["=" _expression],
-    plain_parameter: _name ["=" _expression],
-    parameter_modifier: "final" | "const" | "covariant" | "required",
-
-    /// `final x = 1;` and `const int X = 1;`: a modifier run, then either
-    /// declarators or a type and declarators. The two forms share their first
-    /// token, and the second tells them apart (a name follows a type, `=` or
-    /// `,` follows a declarator), which the decision can see.
-    variable_declaration: variable_modifier+ (_typed_declarators | _declarators) ";",
-    variable_modifier: "var" | "final" | "const" | "late",
-    _typed_declarators: _type IDENT ["=" _expression] ("," IDENT ["=" _expression])*,
-    _declarators: declarator ("," declarator)*,
-    declarator: _name ["=" _expression],
-    variable_head: variable_modifier+ (_typed_declarators | _declarators),
-
-    function_declaration:
-        ["external"]
-        _type
-        _name
-        [type_parameters]
-        parameter_list
-        [method_effect]
-        (block | "=>" _expression ";"),
+    /// What stands before a statement and is none.
+    _before: MODIFIER | LABEL | annotation | case_label | default_label,
+    annotation: MARK [given_arguments],
+    given_arguments: GIVEN_OPEN _items GIVEN_CLOSE,
 
     _statement:
         block
-        | &(_head_token "get" IDENT) getter_declaration
+        | import_directive
+        | part_directive
+        | library_directive
+        | class_declaration
+        | mixin_declaration
+        | enum_declaration
+        | extension_declaration
+        | enum_constant
+        | &(ROUTINE | TYPE ROUTINE | TYPE MODIFIER ROUTINE) function_declaration
+        | &(DECLARED | TYPE DECLARED) variable_declaration
         | if_statement
-        | &("await" "for") await_for_statement
-        | for_statement
         | while_statement
         | do_statement
+        | for_statement
         | switch_statement
         | try_statement
         | return_statement
-        | break_statement
-        | continue_statement
-        | throw_statement
-        | &("const" IDENT argument_list) expression_statement
-        | &("const" IDENT ".") expression_statement
-        | &("const" list_literal) expression_statement
-        // `const AlwaysStoppedAnimation<Color?>(x)` opens like a typed
-        // declaration (`const Foo<int> x = ...`); the trial tells them apart.
-        | &(variable_declaration) variable_declaration
-        | &(IDENT IDENT "=") local_declaration
-        | &(IDENT IDENT ";") local_declaration
-        | &(_head_token IDENT) function_declaration
-        | &(IDENT "<" _head_token) function_declaration
-        | expression_statement
+        | yield_statement
+        | expression_statement,
         // After the expression reading, so `a ? b : c;` stays a conditional:
         // only then is `T? name` a declaration and not a ternary.
         | &(_head_token "?" IDENT) nullable_local_declaration

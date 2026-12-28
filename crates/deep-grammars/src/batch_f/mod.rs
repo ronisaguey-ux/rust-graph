@@ -28,6 +28,8 @@ pub mod matlab;
 pub mod matlab_scan;
 pub mod matlab_tokens;
 pub mod dart;
+pub mod dart_scan;
+pub mod dart_tokens;
 pub mod fortran;
 pub mod fortran_lines;
 pub mod fsharp;
