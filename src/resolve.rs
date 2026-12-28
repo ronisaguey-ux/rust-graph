@@ -26,7 +26,7 @@ const MAX_LOOKUPS: usize = 1 << 10;
 /// Searches through the imports whose end is kept.
 const MAX_SEARCHES: usize = 1 << 14;
 const CONSTRUCTORS: [&str; 6] = ["__init__", "constructor", "initialize", "init", "new", "this"];
-const EXTENSIONS: [&str; 21] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1"];
+const EXTENSIONS: [&str; 22] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1", ".awk"];
 
 /// The flow encoding, read back. A symbol's `events` is a comma-separated list
 /// of forms (`["c",index,receiver,args]`, `["r",line,value]`, `["n","a.b"]`,
@@ -547,6 +547,16 @@ fn join(dir: &str, relative: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// The functions of every Awk. A program that defines one of them does not run,
+/// so a call always means the function of the language.
+fn is_awk_function(name: &str) -> bool {
+    matches!(
+        name,
+        "atan2" | "close" | "cos" | "exp" | "gsub" | "index" | "int" | "length" | "log" | "match" | "rand" | "sin" | "split"
+            | "sprintf" | "sqrt" | "srand" | "sub" | "substr" | "system" | "tolower" | "toupper"
+    )
+}
+
 impl<'a, S: ImportSource> Resolver<'a, S> {
     pub fn new(index: &'a Index, source: &'a mut S) -> Self {
         Resolver {
@@ -824,6 +834,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.families[from as usize] == family("DART") {
             return self.dart_file(module, from);
         }
+        if self.index.families[from as usize] == family("AWK") {
+            return self.awk_file(module, from);
+        }
         let is_c_family = self.index.families[from as usize] == family("C");
         // A header is included as `"a.hrl"`, a module is called as `a`.
         let is_header = module.ends_with(".hrl");
@@ -853,6 +866,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             near.or_else(|| if is_near { None } else { self.exact(path, from).or_else(|| self.by_suffix(path, from)) })
         });
         found
+    }
+
+    /// The file that `path` names in `from`: next to it, or else in one of the
+    /// directories that are searched. It may leave the `.awk` out.
+    fn awk_file(&self, path: &str, from: u32) -> Option<u32> {
+        let near = join(parent(self.index.paths[from as usize].as_str()), path).and_then(|path| self.exact(&path, from));
+        near.or_else(|| self.exact(path, from)).or_else(|| self.by_suffix(path, from))
     }
 
     /// The Dart file that `uri` names in `from`: next to it, or in the `lib` of
@@ -1802,6 +1822,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if let Some(row) = self.index.top_level(file, hash(path)) {
                 return Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "same-file", constructor: false });
             }
+        }
+        if facts.tag == "AWK" && is_awk_function(path) {
+            return Outcome::Unknown;
         }
         if let Some(name) = path.strip_prefix('.') {
             if !name.is_empty() && !name.contains('.') {
