@@ -1233,10 +1233,10 @@ impl Barrel {
             let only = rows.next().filter(|_| rows.next().is_none())?;
             Some((first[&only.name], only.line))
         });
-        let resolver = Resolver::new(index, reader);
+        let mut resolver = Resolver::new(index, reader);
         let mut forwards = Vec::new();
         for import in facts.imports.iter().filter(|import| is_reexport_import(import, facts)) {
-            let Some(target) = import_file(&resolver, import, file) else { continue };
+            let Some(target) = import_file(&mut resolver, import, file) else { continue };
             let mut forward = |name: &str, star: bool| {
                 forwards.push(Forward { target, line: import.line, name: hash(name), alias: hash(&import.alias), star });
             };
@@ -1447,7 +1447,7 @@ fn resolve_file(
         row.push_str(",\"alias\":");
         push_string(&mut row, &import.alias);
         row.push_str(&format!(",\"star\":{},\"target\":", import.kind == IMPORT_STAR));
-        let target = import_target(&resolver, import, id);
+        let target = import_target(&mut resolver, import, id);
         push_optional(&mut row, target.as_deref());
         row.push_str(",\"tag\":\"EXTRACTED\"}");
         out.imports.row(&row)?;
@@ -1631,7 +1631,7 @@ fn resolve_file(
                     if bound.is_empty() || bound.starts_with('_') {
                         continue;
                     }
-                    let Some(target_path) = import_target(&resolver, import, id) else { continue };
+                    let Some(target_path) = import_target(&mut resolver, import, id) else { continue };
                     let Some(file) = index.file_at(&target_path) else { continue };
                     let name = if import.name.is_empty() { bound } else { import.name.as_str() };
                     let Some(row) = index.top_level(file, hash(name)) else { continue };
@@ -6312,7 +6312,7 @@ fn is_keyword_callee(tag: &str, name: &str) -> bool {
         // names the tree's identifiers, does not. No value is called `struct`.
         "RS" => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def", "struct"],
         // Both readers build one tree, and `fn` or `def` is a name like any other.
-        "DART" => &[],
+        "DART" | "PHP" => &[],
         _ => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def"],
     };
     keywords.contains(&name)
