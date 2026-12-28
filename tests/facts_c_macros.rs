@@ -109,6 +109,28 @@ int mask(int x, int y) { return keep(x & y) + scale(x * y) + (WIDE long *)(x)[0]
 }
 
 #[test]
+fn a_loop_over_a_braced_condition_keeps_its_header() {
+    let body = r##"/* first */ #include "zone.h"
+void walk(int n) {
+	int i;
+	for (i = first(n); i < n; i++)
+		if (check(i)) {
+			visit(i);
+		}
+}
+"##;
+    both("loop.c", body, &[r#"["first",4"#, r#"["check",5"#, r#"["visit",6"#, "zone.h"]);
+}
+
+#[test]
+fn fields_of_an_event_stand_without_commas() {
+    let body = r##"EVENT(open, ARGS(int a), FIELDS(field(int, a) field(int, b)))
+int run(void) { return start(1); }
+"##;
+    both("fields.c", body, &[r#""name":"run""#, r#"["start",2"#]);
+}
+
+#[test]
 fn an_assembly_template_reads_its_names_and_calls() {
     let body = r##"int halt(int code) {
 	asm (LOCK "xchg " WIDTH(4) "\n" : "=r" (code) : "0" (next(code)));

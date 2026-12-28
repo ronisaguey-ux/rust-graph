@@ -3802,12 +3802,16 @@ impl<'a> Parser<'a> {
     fn open_control(&mut self, mut stmt: &[Token], col: u32) {
         let mut peeled = false;
         // `if (a)` over `if (b) {`: every condition is an event of its own.
-        while matches!(self.lang.tag, "C" | "CPP" | "OBJC") && matches!(self.word_at(stmt, 0).as_deref(), Some("if" | "while")) {
+        while matches!(self.lang.tag, "C" | "CPP" | "OBJC") && matches!(self.word_at(stmt, 0).as_deref(), Some("if" | "for" | "while")) {
             let Some(end) = self.matching_close(stmt, 1) else { break };
             if !matches!(self.word_at(stmt, end + 1).as_deref(), Some("if" | "for" | "while" | "switch")) {
                 break;
             }
-            self.expression_event("x", &stmt[2..end]);
+            if self.word_at(stmt, 0).as_deref() == Some("for") {
+                self.loop_header(&stmt[2..end], stmt[0].line);
+            } else {
+                self.expression_event("x", &stmt[2..end]);
+            }
             self.event("[\"b\"]");
             stmt = &stmt[end + 1..];
         }
