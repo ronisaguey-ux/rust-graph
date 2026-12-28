@@ -330,146 +330,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"exit" => KW_EXIT,
         b"break" | b"continue" => KW_LEAVE,
         _ => KW_FUNCTION,
-        b"end" => KW_END,
-        b"clean" => KW_CLEAN,
-        b"namespace" => KW_NAMESPACE,
-        b"module" => KW_MODULE,
-        b"assembly" => KW_ASSEMBLY,
-        b"string" => KW_STRING_TYPE,
-        b"int" => KW_INT_TYPE,
-        b"bool" => KW_BOOL_TYPE,
-        b"object" => KW_OBJECT_TYPE,
-        _ => IDENT,
     }
-}
-
-/// `$name`, `$env:PATH`, `${weird name}`, `$true`, and `$(`: a subexpression,
-/// which is code again until the `)` that matches it.
-fn variable(c: &mut Cursor) -> Kind {
-    if c.peek_at(1) == b'(' {
-        c.bump_n(2);
-        push_frame(FrameKind::Subexpression);
-        return SUBEXP_OPEN;
-    }
-    c.bump();
-    if c.peek() == b'{' {
-        c.bump();
-        c.eat_while(|byte| byte != b'}' && byte != b'\n');
-        c.eat(b'}');
-        return VARIABLE;
-    }
-    c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'?'));
-    let text = c.since(0);
-    if text.eq_ignore_ascii_case(b"$true") {
-        return KW_TRUE;
-    }
-    if text.eq_ignore_ascii_case(b"$false") {
-        return KW_FALSE;
-    }
-    if text.eq_ignore_ascii_case(b"$null") {
-        return KW_NULL;
-    }
-    VARIABLE
-}
-
-/// `'...'`: no expansion, and `''` is an escaped quote.
-fn single_quoted(c: &mut Cursor) -> Kind {
-    c.bump();
-    while !c.at_end() {
-        if c.peek() == b'\'' {
-            c.bump();
-            if c.peek() == b'\'' {
-                c.bump();
-                continue;
-            }
-            return LITERAL_STRING;
-        }
-        c.bump_char();
-    }
-    BAD_STRING
-}
-
-/// `"`: the switch enters `STRING`, so `$name` and `$( )` inside are nodes.
-fn expanding_string(c: &mut Cursor) -> Kind {
-    c.bump();
-    push_frame(FrameKind::String);
-    STRING_OPEN
-}
-
-/// The `STRING` mode's step: text, one expansion, or the closing quote.
-pub fn lex_string_text(c: &mut Cursor) -> Kind {
-    if top_kind() != Some(FrameKind::String) {
-        // The mode stack and this stack disagree; lexing code cannot lose a
-        // token, and the parser still gets a tree.
-        return lex_powershell(c);
-    }
-    if c.at_end() {
-        pop_frame();
-        return STRING_BAD;
-    }
-    match c.peek() {
-        b'"' => {
-            c.bump();
-            if c.peek() == b'"' {
-                // `""` inside an expanding string is one literal quote.
-                c.bump();
-                return STRING_TEXT;
-            }
-            pop_frame();
-            STRING_CLOSE
-        }
-        b'$' if c.peek_at(1) == b'(' => {
-            c.bump_n(2);
-            push_frame(FrameKind::Subexpression);
-            SUBEXP_OPEN
-        }
-        b'$' if is_word_start(c.peek_at(1)) || c.peek_at(1) == b'{' => {
-            string_variable(c);
-            VARIABLE
-        }
-        _ => {
-            let start = c.pos();
-            while !c.at_end() {
-                match c.peek() {
-                    b'"' => break,
-                    b'`' => c.bump_n(2),
-                    b'$' if is_word_start(c.peek_at(1)) || c.peek_at(1) == b'(' || c.peek_at(1) == b'{' => break,
-                    _ => c.bump_char(),
-                }
-            }
-            if c.pos() == start {
-                c.bump_char();
-            }
-            STRING_TEXT
-        }
-    }
-}
-
-/// A `$name` inside a string: the bytes are the same as in code.
-fn string_variable(c: &mut Cursor) {
-    c.bump();
-    if c.peek() == b'{' {
-        c.bump();
-        c.eat_while(|byte| byte != b'}' && byte != b'\n' && byte != b'"');
-        c.eat(b'}');
-        return;
-    }
-    c.eat_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':'));
-}
-
-/// `@"` or `@'` at a line end, through the `"@` or `'@` that starts a line.
-fn here_string(c: &mut Cursor) -> Kind {
-    let quote = c.peek_at(1);
-    let close = if quote == b'"' { b'"' } else { b'\'' };
-    c.bump_n(2);
-    while !c.at_end() {
-        if c.behind(1) == b'\n' && c.peek() == close && c.peek_at(1) == b'@' {
-            c.bump_n(2);
-            return STRING;
-        }
-        c.bump_char();
-    }
-    BAD_STRING
 }
 
 #[cfg(test)]
@@ -485,7 +346,7 @@ mod tests {
     const VALID: &[(&str, &[&str])] = &[
         (
             "Switch.ps1",
-            &["param_declaration", "pipeline", "try_statement"],
+            &["param_declaration", "switch_statement", "try_statement"],
         ),
         (
             "Build.ps1",
@@ -493,9 +354,9 @@ mod tests {
                 "param_declaration",
                 "function_definition",
                 "pipeline",
+                "foreach_statement",
                 "pipeline",
-                "pipeline",
-                "pipeline",
+                "if_statement",
                 "for_statement",
             ],
         ),
@@ -520,7 +381,7 @@ mod tests {
                 "pipeline",
                 "pipeline",
                 "pipeline",
-                "pipeline",
+                "foreach_statement",
                 "pipeline",
                 "pipeline",
                 "pipeline",
@@ -530,7 +391,7 @@ mod tests {
         ),
         (
             "ps1_objects.ps1",
-            &["using_statement", "pipeline", "enum_definition", "class_definition", "function_definition", "function_definition"],
+            &["using_statement", "enum_definition", "class_definition", "function_definition", "function_definition"],
         ),
         (
             "ps1_syntax.ps1",
@@ -568,6 +429,17 @@ mod tests {
             .count()
     }
 
+    /// The line of the first error and what stands there.
+    fn first_error(src: &[u8]) -> String {
+        let mut workspace = crate::deep::Workspace::default();
+        workspace.parse(src, &POWERSHELL, &Budget::default()).unwrap();
+        let bad = |node: &&crate::deep::tree::Node| node.kind == ERROR || node.flags & HAS_ERROR != 0 && node.flags & TOKEN != 0;
+        let start = workspace.tree.nodes.iter().find(bad).map_or(0, |node| node.start as usize);
+        let line = src[..start].iter().filter(|byte| **byte == b'\n').count() + 1;
+        let text: Vec<u8> = src[start..].iter().copied().take_while(|byte| *byte != b'\n').take(70).collect();
+        format!("line {line}: {}", String::from_utf8_lossy(&text))
+    }
+
     #[test]
     fn valid_fixtures() {
         harness::check_valid("powershell", &POWERSHELL, VALID);
@@ -586,7 +458,7 @@ mod tests {
         assert_eq!(errors(src), 0, "{}", workspace.tree.sexp(&POWERSHELL, true));
         let nodes = &workspace.tree.nodes;
         let subexpressions: Vec<&crate::deep::tree::Node> =
-            nodes.iter().filter(|node| POWERSHELL.name(node.kind) == "subexpression").collect();
+            nodes.iter().filter(|node| POWERSHELL.name(node.kind) == "splice").collect();
         assert_eq!(subexpressions.len(), 1, "{}", workspace.tree.sexp(&POWERSHELL, true));
         let node = subexpressions[0];
         assert_eq!(&src[node.start as usize..node.end as usize], b"$($app.Version)");
@@ -643,6 +515,34 @@ mod tests {
         }
     }
 
+    /// Forms that the corpus writes seldom, each one valid.
+    #[test]
+    fn rare_forms_parse() {
+        let cases = [
+            "$text = @\"\nit's $(Get-Item 2) \"quoted\" { (\n\"@\n$raw = @'\n$(no) } \"\n'@\n$after = 1\n",
+            "$o.(Get-Name 3)(4)\n$type::($m[0])()\n$o.{.ctor}() | f\n",
+            "function xyzzy`u{2195}($p) { $p }\nfunction global:prompt { }\n",
+            "class A { [Thread][Hidden()]$Shown; [int[]] $n = 1, 2 }\n",
+            "$a = 'it''s \\' + \"a`\"b\" # not \" a string\n",
+            "$x ??= $y ?? 1; $z = ${arr}?[0]; $t = $ok ? 'a' : 'b'\n",
+            "a 2>&1 >> (b) && c || d; e *> $null\n",
+        ];
+        for case in cases {
+            assert_eq!(errors(case.as_bytes()), 0, "{case}\n{}", first_error(case.as_bytes()));
+        }
+    }
+
+    /// What follows a member written in brackets is its argument list.
+    #[test]
+    fn a_member_in_brackets_is_called() {
+        for case in ["$o.(f)(1)", "$o.{f}(1)", "$o::($m[0])(1)", "$o.'a b'(1)", "$o.$name(1)"] {
+            let mut workspace = crate::deep::Workspace::default();
+            workspace.parse(case.as_bytes(), &POWERSHELL, &Budget::default()).unwrap();
+            let called = workspace.tree.nodes.iter().any(|node| POWERSHELL.name(node.kind) == "call_arguments");
+            assert!(called, "{case}: {}", workspace.tree.sexp(&POWERSHELL, true));
+        }
+    }
+
     #[test]
     #[ignore]
     fn dump_top_level_kinds() {
@@ -672,7 +572,7 @@ mod tests {
             if errors(&src) == 0 {
                 clean += 1;
             } else {
-                println!("{}: {} error nodes", path.file_name().unwrap().to_string_lossy(), errors(&src));
+                println!("{}: {} error nodes from {}", path.file_name().unwrap().to_string_lossy(), errors(&src), first_error(&src));
             }
         }
         println!("{clean} of {total} PowerShell files parse with no error node");
@@ -688,6 +588,6 @@ mod tests {
             .map(|i| POWERSHELL.name(tokens.kind[i]))
             .filter(|kind| *kind != "whitespace")
             .collect();
-        assert_eq!(kinds, ["identifier", "parameter", "variable", "-eq", "number"]);
+        assert_eq!(kinds, ["command_name", "parameter", "variable", "parameter", "number"]);
     }
 }
