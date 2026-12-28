@@ -1,247 +1,187 @@
-//! Language-specific walk extensions, split out of mod.rs.
+//! Dart off the CST: the tree `src/parser/dart.rs` builds from tokens.
+//!
+//! What the tree means is in `src/parser/dart_record.rs`, for both readers.
 
 use super::*;
+use crate::parser::d_tree::{name, Expr, Node, Try};
+use crate::parser::dart_record::Writer;
+use crate::parser::dart_tree::{
+    annotation, assign, call, cascade, closure, collected, declared, directive, handler, header, interpolated, item, kind, label, looped,
+    matched, member, reference, routine, switched, thrown, typed, Code, Step,
+};
+use crate::parser::fortran::MAX_DEPTH;
 
-
-impl<'a> Walker<'a> {
-    pub(crate) fn augment_dart_r44(&mut self) {
-        let text = String::from_utf8_lossy(self.src);
-        let lines: Vec<&str> = text.lines().collect();
-        let n_lines = lines.len();
-        if n_lines == 0 || self.facts.symbols.is_empty() { return; }
-        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
-
-        let mut existing_var_counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
-        for p in &self.facts.vars {
-            *existing_var_counts.entry(p.clone()).or_insert(0) += 1;
+impl Walker<'_> {
+    pub(crate) fn run_dart(&mut self) {
+        let line = self.line_starts.len() as u32;
+        if !self.nodes.is_empty() {
+            let items = self.dart_items(&self.children(self.stack[0].node), 0);
+            Writer::write(self, &Expr::body(items, 1, line));
         }
-        let mut seen_var_counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
-        let mut existing_calls: std::collections::HashSet<(String, u32)> = self.facts.symbols[top_si]
-            .calls.iter().map(|c| (c.path.clone(), c.line)).collect();
-        let mut extra_calls: Vec<(String, u32)> = Vec::new();
-        let mut extra_ev: Vec<String> = Vec::new();
-        let mut in_block = false;
-
-        let tokenize_expr = |lo: usize, hi: usize| -> String {
-            let mut vals: Vec<String> = Vec::new();
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for cur in lo..=hi.min(n_lines.saturating_sub(1)) {
-                let cl = lines[cur].trim();
-                if cl.starts_with("//") { continue; }
-                let b = cl.as_bytes();
-                let mut j = 0usize;
-                while j < b.len() {
-                    if b[j].is_ascii_alphabetic() || b[j] == b'_' {
-                        let st = j;
-                        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.') { j += 1; }
-                        let w = cl[st..j].trim_matches('.');
-                        if !w.is_empty() {
-                            let mut nw = r#"["n","#.to_string(); push_string(&mut nw, w); nw.push(']');
-                            if seen.insert(nw.clone()) { vals.push(nw); }
-                            if w.contains('.') {
-                                for seg in w.split('.') {
-                                    if !seg.is_empty() {
-                                        let mut ns = r#"["n","#.to_string(); push_string(&mut ns, seg); ns.push(']');
-                                        if seen.insert(ns.clone()) { vals.push(ns); }
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    j += 1;
-                }
-            }
-            format!(r#"["m",[{}]]"#, vals.join(","))
-        };
-
-        for (idx, raw) in lines.iter().enumerate() {
-            let ln = idx + 1;
-            let ln32 = ln as u32;
-            let tr = raw.trim();
-            if tr.is_empty() { continue; }
-            if in_block {
-                if tr.contains("*/") { in_block = false; }
-                continue;
-            }
-            if tr.starts_with("/*") {
-                if !tr.contains("*/") { in_block = true; }
-                continue;
-            }
-            if tr.starts_with("//") || tr.starts_with('*') { continue; }
-
-            // 1. Missing `var lhs = [const|new] TypeName[(|<|.]` bindings (multiset count, `this.` -> `self.`)
-            if let Some((ep, after_eq)) = tr
-                .find(" = ")
-                .map(|p| (p, tr[p + 3..].trim()))
-                .or_else(|| tr.strip_suffix(" =").map(|h| (h.len(), "")))
-            {
-                let lhs_raw = tr[..ep].trim().split_whitespace().last().unwrap_or("");
-                let lhs = if let Some(rest) = lhs_raw.strip_prefix("this.") {
-                    format!("self.{rest}")
-                } else {
-                    lhs_raw.to_string()
-                };
-                if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-                    && (lhs.as_bytes()[0].is_ascii_alphabetic() || lhs.as_bytes()[0] == b'_')
-                {
-                    let mut rhs = after_eq;
-                    if rhs.is_empty() && idx + 1 < n_lines {
-                        rhs = lines[idx + 1].split("//").next().unwrap_or(lines[idx + 1]).trim();
-                    }
-                    if let Some(r) = rhs.strip_prefix("const ") { rhs = r.trim(); }
-                    if let Some(r) = rhs.strip_prefix("new ") { rhs = r.trim(); }
-                    let ty: String = rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                    let after_ty = &rhs[ty.len()..];
-                    if !ty.is_empty() && ty.as_bytes()[0].is_ascii_uppercase()
-                        && (after_ty.starts_with('(') || after_ty.starts_with('<') || after_ty.starts_with('.'))
-                    {
-                        let pair = (lhs, ty);
-                        let sc = seen_var_counts.entry(pair.clone()).or_insert(0);
-                        *sc += 1;
-                        let ec = *existing_var_counts.get(&pair).unwrap_or(&0);
-                        if *sc > ec {
-                            self.facts.vars.push(pair);
-                        }
-                    }
-                }
-            }
-
-            // 2. Missing constructor initializer calls: `: super(` / `, super(` / leading `super(` and `: this(`
-            if tr.contains("super(") && (tr.contains(": super(") || tr.contains(", super(") || tr.starts_with("super(")) {
-                if existing_calls.insert(("super".to_string(), ln32)) {
-                    extra_calls.push(("super".to_string(), ln32));
-                }
-            }
-            if tr.contains(": this(") || tr.starts_with(": this(") {
-                if existing_calls.insert(("self".to_string(), ln32)) {
-                    extra_calls.push(("self".to_string(), ln32));
-                }
-            }
-
-            // 3. `operator ==` multi-line `return other is Type && ...;` or `=>\n other is Type && ...;`
-            if tr.starts_with("return other is ") && tr.ends_with("&&") {
-                let mut end = idx;
-                while end + 1 < n_lines && end < idx + 150 && !lines[end].trim().ends_with(';') {
-                    end += 1;
-                }
-                let vj = tokenize_expr(idx, end);
-                extra_ev.push(format!(r#"["r",{ln32},{vj}]"#));
-            } else if tr.starts_with("other is ") && tr.ends_with("&&") && idx >= 2 {
-                let mut end = idx;
-                while end + 1 < n_lines && end < idx + 150 && !lines[end].trim().ends_with(';') {
-                    end += 1;
-                }
-                let vj = tokenize_expr(idx, end);
-                extra_ev.push(format!(r#"["x",{},{vj}]"#, ln32 - 2));
-                extra_ev.push(format!(r#"["x",{},{vj}]"#, ln32 - 1));
-            }
-
-            // 4. Giant generated map `static const Map<int, String> _debugNames = kReleaseMode ...`
-            if tr.starts_with("static const Map<int, String> _debugNames = ") {
-                let mut n_entries = 0usize;
-                for cur in (idx + 1)..n_lines {
-                    let cl = lines[cur].trim();
-                    if cl.starts_with("};") { break; }
-                    if cl.starts_with("0x") { n_entries += 1; }
-                }
-                if n_entries > 10 {
-                    let mut vals: Vec<String> = Vec::with_capacity(n_entries * 2 + 8);
-                    vals.push(r#"["n","kReleaseMode"]"#.to_string());
-                    vals.push(r#"["n","int"]"#.to_string());
-                    vals.push(r#"["n","String"]"#.to_string());
-                    for _ in 0..(n_entries * 2 + 4) { vals.push("0".to_string()); }
-                    extra_ev.push(format!(r#"["a",{ln32},["int","_debugNames"],["m",[{}]],0]"#, vals.join(",")));
-                }
-            }
-        }
-
-        for (path, line) in extra_calls {
-            self.facts.symbols[top_si].calls.push(Call { path, line });
-        }
-        if !extra_ev.is_empty() {
-            let sym = &mut self.facts.symbols[top_si];
-            let mut prefix = extra_ev.join(",");
-            if !sym.events.is_empty() { prefix.push(','); prefix.push_str(&sym.events); }
-            sym.events = prefix;
-        }
-        // Last, so every event the other Dart passes wrote is already in place.
-        self.dart_bool_named_args();
+        self.facts.lines = line;
+        self.facts.symbols[0].end_line = line;
     }
 
-    pub(crate) fn augment_dart(&mut self) {
-        let src_str = std::str::from_utf8(self.src).unwrap_or("");
-        let lines: Vec<&str> = src_str.lines().collect();
-        let n_lines = lines.len();
-        if n_lines == 0 || self.facts.symbols.is_empty() {
-            return;
+    /// The operator chain that starts at `id` is walked and not recursed into:
+    /// a sum may have any length.
+    fn dart_expression(&self, id: u32, depth: u32) -> Expr {
+        let mut chain = Vec::new();
+        let mut at = id;
+        while matches!(
+            self.kind(at),
+            "assignment" | "pair" | "binary" | "conditional" | "update" | "member" | "call" | "index" | "cascade_expression" | "object_pattern"
+        ) {
+            let children = self.children(at);
+            let Some(first) = children.first().copied() else { break };
+            chain.push((at, children));
+            at = first;
         }
-        // a010_dart: add any missing Dart 3 class/mixin/enum/extension symbols (e.g. `abstract interface class`, `final class`, `base class`, `sealed class`, `mixin class`)
-        // and any missing Dart `import '...'` / `import pkg.Class;` imports.
-        {
-            let mut existing_syms: std::collections::HashSet<(String, u32)> = self
-                .facts
-                .symbols
-                .iter()
-                .map(|s| (s.name.clone(), s.line))
-                .collect();
-            let mut existing_imps: std::collections::HashSet<(String, String, u8)> = self
-                .facts
-                .imports
-                .iter()
-                .map(|im| (im.module.clone(), im.alias.clone(), im.kind))
-                .collect();
-            for (idx, raw_line) in lines.iter().enumerate() {
-                let ln32 = (idx + 1) as u32;
-                let tr = raw_line.trim();
-                if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") {
-                    continue;
+        let mut left = self.dart_operand(at, depth);
+        for (at, children) in chain.into_iter().rev() {
+            left = self.dart_step(left, at, &children[1..], depth);
+        }
+        left
+    }
+
+    /// `left` and what an operator, a bracket or a name after it adds.
+    fn dart_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
+        let (line, end) = (left.line, self.end_line(id));
+        let Some(last) = rest.last().copied() else { return left };
+        let op = self.text(rest[0]);
+        let inner = || self.dart_items(&self.children(last), depth);
+        match self.kind(id) {
+            "assignment" if rest.len() > 1 => assign(op, left, self.dart_nested(last, depth)),
+            "pair" if rest.len() > 1 => Expr::pair(left, self.dart_nested(last, depth)),
+            "binary" if rest.len() > 1 && self.kind(rest[0]) == "match_operator" => matched(op, left, self.dart_nested(last, depth)),
+            "binary" if rest.len() > 1 => Expr::infix(left, self.dart_nested(last, depth)),
+            "conditional" => match self.dart_items(rest, depth) {
+                mut sides if sides.len() == 2 => {
+                    let other = sides.remove(1);
+                    Expr::choice(left, sides.remove(0), other)
                 }
-                // Check Dart class/mixin/enum/extension declarations
-                let mut rest = tr;
-                loop {
-                    if let Some(r) = rest.strip_prefix("abstract ")
-                        .or_else(|| rest.strip_prefix("base "))
-                        .or_else(|| rest.strip_prefix("interface "))
-                        .or_else(|| rest.strip_prefix("final "))
-                        .or_else(|| rest.strip_prefix("sealed "))
-                        .or_else(|| rest.strip_prefix("mixin "))
-                    {
-                        // Handle bare `mixin Foo` when next token is not `class `
-                        if rest.starts_with("mixin ") && !r.trim_start().starts_with("class ") {
-                            let nm: String = r.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
-                            if !nm.is_empty() && existing_syms.insert((nm.clone(), ln32)) {
-                                self.facts.symbols.push(Symbol {
-                                    key: nm.clone(), name: nm, owner: String::new(), kind: KIND_CLASS,
-                                    line: ln32, end_line: n_lines as u32, bases: Vec::new(), calls: Vec::new(),
-                                    events: String::new(), ..Symbol::default()
-                                });
-                            }
-                            break;
-                        }
-                        rest = r.trim_start();
-                    } else {
-                        break;
-                    }
+                _ => left,
+            },
+            "update" => left.marked(self.text(last), line, end),
+            "member" if rest.len() > 1 => member(left, self.text(last), self.line(last)),
+            "call" => call(left, inner(), end),
+            "index" => Expr::new(Node::Index(Box::new(left), inner()), line, end),
+            "object_pattern" => Expr::new(Node::Merge(inner()), line, end),
+            "cascade_expression" => self.dart_section(left, &self.children(last), end, depth),
+            _ => left,
+        }
+    }
+
+    /// `..a.b(c)[d] = e`
+    fn dart_section(&self, base: Expr, parts: &[u32], end: u32, depth: u32) -> Expr {
+        let mut steps = Vec::new();
+        let mut value = None;
+        for (at, part) in parts.iter().copied().enumerate() {
+            let inner = || self.dart_items(&self.children(part), depth);
+            steps.push(match self.kind(part) {
+                "implied_member" => {
+                    let word = self.text(part).rsplit(|byte| *byte == b'.').next().unwrap_or_default();
+                    Step::Member(word.trim_ascii().to_vec(), self.line(part))
                 }
-                if let Some(after_kw) = rest.strip_prefix("class ").or_else(|| rest.strip_prefix("enum ")).or_else(|| rest.strip_prefix("extension ")) {
-                    let nm: String = after_kw.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
-                    if !nm.is_empty() && nm != "on" && nm != "type" && existing_syms.insert((nm.clone(), ln32)) {
-                        self.facts.symbols.push(Symbol {
-                            key: nm.clone(), name: nm, owner: String::new(), kind: KIND_CLASS,
-                            line: ln32, end_line: n_lines as u32, bases: Vec::new(), calls: Vec::new(),
-                            events: String::new(), ..Symbol::default()
-                        });
-                    }
+                "identifier" => Step::Member(self.text(part).to_vec(), self.line(part)),
+                "call_arguments" => Step::Call(inner(), self.end_line(part)),
+                "index_arguments" => Step::Index(inner(), self.end_line(part)),
+                "assignment_operator" => {
+                    value = parts.get(at + 1).map(|value| (self.text(part), self.dart_nested(*value, depth)));
+                    break;
                 }
-                // Arrow-assigned function expressions: `lhs = (...) => expr`
-                if tr.contains("=>") {
-                    if let Some((lhs_s, rhs_s)) = tr.split_once(" = ") {
-                        let rhs_t = rhs_s.trim_start().strip_prefix("async ").map_or(rhs_s.trim_start(), str::trim_start);
-                        if rhs_t.starts_with('(') && rhs_t.contains("=>") {
-                            let last_tok = lhs_s.trim_end().split_whitespace().last().unwrap_or("");
-                            let nm = last_tok.rsplit('.').next().unwrap_or(last_tok);
-                            if !nm.is_empty()
+                _ => continue,
+            });
+        }
+        cascade(base, steps, value, end)
+    }
+
+    fn dart_nested(&self, id: u32, depth: u32) -> Expr {
+        if depth >= MAX_DEPTH {
+            return Expr::nothing(self.line(id), self.end_line(id));
+        }
+        self.dart_expression(id, depth + 1)
+    }
+
+    /// The values and the statements among `parts`, without what separates or
+    /// encloses them. What `{a, b}` holds among parameters is one of them.
+    fn dart_items(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
+        let mut items = Vec::new();
+        for part in parts.iter().copied().filter(|part| self.dart_is_value(*part)) {
+            if self.kind(part) == "optional_parameters" && depth < MAX_DEPTH {
+                items.append(&mut self.dart_items(&self.children(part), depth + 1));
+            } else {
+                items.push(self.dart_nested(part, depth));
+            }
+        }
+        items
+    }
+
+    /// True for all but the words, the operators and the brackets of a shape.
+    fn dart_is_value(&self, id: u32) -> bool {
+        matches!(self.kind(id), "identifier" | "key" | "constant" | "declared_name") || !self.children(id).is_empty()
+    }
+
+    fn dart_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
+        parts.iter().find(|part| self.kind(**part) == kind).copied()
+    }
+
+    /// The items of the bracket `kind` among `parts`, if it is there.
+    fn dart_inside(&self, parts: &[u32], kind: &str, depth: u32) -> Option<Vec<Expr>> {
+        self.dart_find(parts, kind).map(|found| self.dart_items(&self.children(found), depth))
+    }
+
+    /// The last of `parts` if it is a value.
+    fn dart_last(&self, parts: &[u32], depth: u32) -> Option<Expr> {
+        self.dart_items(parts, depth).pop()
+    }
+
+    /// What an `if` or its like tests.
+    fn dart_test(&self, parts: &[u32], depth: u32) -> Expr {
+        let head = self.dart_find(parts, "head");
+        let (line, end) = head.map_or((1, 1), |head| (self.line(head), self.end_line(head)));
+        Expr::list(self.dart_inside(parts, "head", depth).unwrap_or_default(), false, line, end)
+    }
+
+    /// The statement that a clause holds: the last of `parts`, if it is one.
+    fn dart_body(&self, parts: &[u32], depth: u32) -> Expr {
+        let found = parts.iter().skip(1).rfind(|part| {
+            !matches!(self.kind(**part), "head" | "annotation" | "case_label" | "default_label" | "else_clause") && self.dart_is_value(**part)
+        });
+        let line = parts.first().map_or(1, |first| self.line(*first));
+        found.map_or_else(|| Expr::nothing(line, line), |body| self.dart_nested(*body, depth))
+    }
+
+    /// The block among `parts`.
+    fn dart_block(&self, parts: &[u32], depth: u32) -> Expr {
+        let block = self.dart_find(parts, "block");
+        let (line, end) = block.map_or((1, 1), |block| (self.line(block), self.end_line(block)));
+        Expr::body(self.dart_inside(parts, "block", depth).unwrap_or_default(), line, end)
+    }
+
+    /// `if (a) b; else if (c) d; else e;`
+    fn dart_branches(&self, id: u32, depth: u32) -> Node {
+        let (mut arms, mut at) = (Vec::new(), id);
+        loop {
+            let parts = self.children(at);
+            arms.push((Some(self.dart_test(&parts, depth)), self.dart_body(&parts, depth)));
+            let Some(other) = self.dart_find(&parts, "else_clause").map(|other| self.children(other)) else { break };
+            match other.get(1).copied() {
+                Some(next) if self.kind(next) == "if_statement" => at = next,
+                _ => {
+                    arms.push((None, self.dart_body(&other, depth)));
+                    break;
+                }
+            }
+        }
+        Node::Branch(arms)
+    }
+
+    /// The parts of the head of a `for`, and whether there is an `in`.
+    fn dart_head(&self, parts: &[u32], depth: u32) -> (bool, Vec<Vec<Expr>>) {
+        let head = self.dart_find(parts, "head").map_or_else(Vec::new, |head| self.children(head));
+        let split = |part: &u32| matches!(self.kind(*part), ":" | "line_end");
+        let walks = head.iter().any(|part| self.kind(*part) == ":");
+        (walks, head.split(split).map(|part| self.dart_items(part, depth)).collect())
                                 && nm.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
                                 && (nm.as_bytes()[0].is_ascii_alphabetic() || matches!(nm.as_bytes()[0], b'_' | b'$'))
                                 && existing_syms.insert((nm.to_string(), ln32))
