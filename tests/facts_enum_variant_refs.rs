@@ -164,7 +164,8 @@ fn a_kotlin_when_branch_records_and_resolves_its_entry() {
 fn a_dart_switch_case_records_and_resolves_its_value() {
     let record = extract(DART_SWITCH, Lang::Dart);
     let calls = calls_of(&record, "f");
-    assert!(calls.iter().any(|call| call == "active"), "the switch case is missing: {calls:?}");
+    assert!(calls.iter().any(|call| call == "State.active"), "the switch case is missing: {calls:?}");
+    assert_eq!(resolve_in(&record, "fixture.dart", "f", "State.active").as_deref(), Some("fixture.dart:State.active"));
     assert_eq!(resolve_in(&record, "fixture.dart", "f", "active").as_deref(), Some("fixture.dart:State.active"));
 }
 
