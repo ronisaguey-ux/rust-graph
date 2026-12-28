@@ -1,0 +1,191 @@
+{
+  "name": "rust-graph-vscode",
+  "displayName": "rust-graph",
+  "description": "Thin VS Code client for rust-graph-lsp: code knowledge graph navigation, hover, rename, completion and diagnostics.",
+  "version": "0.1.0",
+  "publisher": "ronisaguey",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "keywords": [
+    "rust-graph",
+    "language-server",
+    "knowledge-graph"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/src/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "rust-graph",
+      "properties": {
+        "rustGraph.lspPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the rust-graph-lsp binary. Empty = auto-detect (PATH, then bundled bin/)."
+        },
+        "rustGraph.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the rust-graph binary (used by the LSP for rebuilds). Empty = auto-detect."
+        },
+        "rustGraph.rebuildOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Forward save events to the LSP for index refresh."
+        },
+        "rustGraph.enabledLanguages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".awk",
+            ".bas",
+            ".bash",
+            ".c",
+            ".cbl",
+            ".cc",
+            ".cjs",
+            ".clj",
+            ".cljc",
+            ".cljs",
+            ".cls",
+            ".cob",
+            ".cpp",
+            ".cpy",
+            ".cr",
+            ".cs",
+            ".cts",
+            ".cxx",
+            ".d",
+            ".dart",
+            ".ddl",
+            ".dpr",
+            ".eex",
+            ".elm",
+            ".erl",
+            ".ex",
+            ".exs",
+            ".f",
+            ".f03",
+            ".f08",
+            ".f90",
+            ".f95",
+            ".for",
+            ".fs",
+            ".fsx",
+            ".gemspec",
+            ".go",
+            ".gradle",
+            ".groovy",
+            ".h",
+            ".heex",
+            ".hh",
+            ".hpp",
+            ".hrl",
+            ".hs",
+            ".hxx",
+            ".ipp",
+            ".java",
+            ".jl",
+            ".js",
+            ".jsx",
+            ".ksh",
+            ".kt",
+            ".kts",
+            ".lhs",
+            ".lua",
+            ".m",
+            ".mjs",
+            ".ml",
+            ".mli",
+            ".mm",
+            ".mts",
+            ".nim",
+            ".pas",
+            ".php",
+            ".phtml",
+            ".pl",
+            ".pm",
+            ".pp",
+            ".ps1",
+            ".psm1",
+            ".py",
+            ".pyi",
+            ".r",
+            ".rake",
+            ".rb",
+            ".rmd",
+            ".rs",
+            ".sc",
+            ".scala",
+            ".sh",
+            ".sol",
+            ".sql",
+            ".swift",
+            ".tcl",
+            ".ts",
+            ".tsx",
+            ".vb",
+            ".vbs",
+            ".zig",
+            ".zsh"
+          ],
+          "description": "File extensions for which the rust-graph client activates. Default: all 91 extensions of the 43 supported languages."
+        },
+        "rustGraph.trace": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "LSP client trace level."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "rustGraph.restart",
+        "title": "rust-graph: Restart LSP"
+      },
+      {
+        "command": "rustGraph.rebuild",
+        "title": "rust-graph: Rebuild Graph"
+      },
+      {
+        "command": "rustGraph.showStatus",
+        "title": "rust-graph: Show Status"
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test out/test/unit.test.js",
+    "test:integration": "npm run compile && node out/test/integration/runTest.js",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.4.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ronisaguey-ux/rust-graph.git"
+  }
+}
