@@ -20,6 +20,15 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **Dart is read as a language.** Both readers cut a file into the same tokens and
+  build one tree, so a pass that wrote every name of a line, and calls that the
+  source does not hold, is gone. Of the 4,686 Dart files of the corpus 813 fell
+  back to the lexer, and 2,609 more would have without that pass; none does now.
+  The graph of the `flutter` package has 84,437 call edges from either reader,
+  where the line reader found 49,104 and `--deep` wrote 119,204. Getters, setters,
+  operators, named constructors and the values of an `enum` are functions, a
+  pattern binds its names, and imports are followed into `package:` paths, parts
+  and `show` lists.
 - **Zig is read as a language.** Both readers cut a file into the same tokens and
   build one tree, so a pass that wrote every name of a line, and calls that the
   source does not hold, is gone. Without it 1,012 of the 1,020 Zig files of the
