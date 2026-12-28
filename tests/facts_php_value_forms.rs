@@ -1,16 +1,13 @@
-//! PHP values the one-pass lexer reads as calls or names, and the CST read as
-//! a constant or a merge of words.
+//! PHP values that both readers once took for something else.
 //!
-//! - `array('k' => $v)` is a call named `array` over the element values
+//! - `array('k' => $v)` is a list of its values, as `['k' => $v]` is
 //!   (php-src zip/examples/addglob.php:7, `$options = array(...)`).
-//! - `(int) ($argv[1] ?? 2048)` calls the parenthesised name `int`, and
-//!   `(int) $x` sets it beside its operand (php-src hash/bench.php:6).
-//! - `"zip://$name#$file"` is the merge of the names written in it
+//! - `(int) ($argv[1] ?? 2048)` is its operand (php-src hash/bench.php:6).
+//! - `"zip://$name#$file"` is the merge of the paths written in it
 //!   (php-src zip/examples/encryption.php:47).
 //! - `isset`, `empty` and `unset` are calls named after the keyword
 //!   (php-src mbstring/ucgendat/ucgendat.php:517).
-//! - `\lzf_compress(...)` calls the last segment of the namespaced name; the
-//!   CST took the leading `\` for the callee and recorded a call with no name
+//! - `\lzf_compress(...)` calls the whole name without its first `\`
 //!   (laravel Redis/Connections/PacksPhpRedisValues.php:55).
 
 #![cfg(all(feature = "deep", feature = "parser"))]
@@ -85,37 +82,37 @@ fn agrees(body: &str, events: &[&str]) {
 }
 
 #[test]
-fn an_array_expression_is_a_call_over_its_values() {
+fn an_array_expression_is_its_values() {
     agrees(
         "    $a = array('remove_path' => '/home', 'add_path' => 'images/');\n    $b = array('k' => $x, 'j' => g($y));\n    $c = array($x => $y);\n    $d = array();\n",
         &[
-            "[\"a\",4,[\"a\"],[\"c\",\"array\",0,[0,0]],0]",
-            "[\"a\",5,[\"b\"],[\"c\",\"array\",0,[[\"n\",\"x\"],[\"c\",\"g\",0,[[\"n\",\"y\"]]]]],0]",
-            "[\"a\",6,[\"c\"],[\"c\",\"array\",0,[[\"n\",\"y\"]]],0]",
-            "[\"a\",7,[\"d\"],[\"c\",\"array\",0,[]],0]",
+            "[\"a\",4,[\"a\"],0,0]",
+            "[\"a\",5,[\"b\"],[\"m\",[[\"n\",\"x\"],[\"c\",\"g\",0,[[\"n\",\"y\"]]]]],0]",
+            "[\"a\",6,[\"c\"],[\"n\",\"y\"],0]",
+            "[\"a\",7,[\"d\"],0,0]",
         ],
     );
 }
 
 #[test]
-fn a_cast_calls_or_sits_beside_its_type() {
+fn a_cast_is_its_operand() {
     agrees(
         "    $data = str_repeat(\"\\x00\", (int) ($argv[1] ?? 2048));\n    $s = (string) ($y);\n    $d = (int) $x;\n",
         &[
-            "[\"c\",\".call\",[\"n\",\"int\"],",
-            "[\"a\",5,[\"s\"],[\"c\",\".call\",[\"n\",\"string\"],[[\"n\",\"y\"]]],0]",
-            "[\"a\",6,[\"d\"],[\"m\",[[\"n\",\"int\"],[\"n\",\"x\"]]],0]",
+            "[\"a\",4,[\"data\"],[\"c\",\"str_repeat\",0,[0,[\"n\",\"argv\"]]],0]",
+            "[\"a\",5,[\"s\"],[\"n\",\"y\"],0]",
+            "[\"a\",6,[\"d\"],[\"n\",\"x\"],0]",
         ],
     );
 }
 
 #[test]
-fn a_double_quoted_string_is_the_names_written_in_it() {
+fn a_double_quoted_string_is_the_paths_written_in_it() {
     agrees(
         "    $text = file_get_contents(\"zip://$name#$file\", false, $ctx);\n    $a = \"x {$o->p} $this->q\";\n    $b = \"x ${v} \\$no $1\";\n    $c = 'single $x';\n",
         &[
             "[\"m\",[[\"n\",\"name\"],[\"n\",\"file\"]]]",
-            "[\"a\",5,[\"a\"],[\"m\",[[\"n\",\"o\"],[\"n\",\"self\"]]],0]",
+            "[\"a\",5,[\"a\"],[\"m\",[[\"n\",\"o.p\"],[\"n\",\"self.q\"]]],0]",
             "[\"a\",6,[\"b\"],[\"n\",\"v\"],0]",
             "[\"a\",7,[\"c\"],0,0]",
         ],
@@ -134,7 +131,7 @@ fn isset_empty_and_unset_are_calls() {
 }
 
 #[test]
-fn a_namespaced_call_calls_its_last_segment() {
+fn a_call_keeps_its_namespace() {
     agrees(
         "    return \\lzf_compress($this->client->_serialize($value));\n}\nfunction g()\n{\n    $b = \\Foo\\bar($s);\n    $h = new \\Foo\\Bar($s);\n    $i = \\Foo\\Bar::make($s);\n",
         &["[\"r\",4,[\"c\",\"lzf_compress\",0,[[\"c\",\"self.client._serialize\",[\"n\",\"self.client\"],[[\"n\",\"value\"]]]]]]"],
@@ -143,9 +140,9 @@ fn a_namespaced_call_calls_its_last_segment() {
     let (_, deep) = records(source);
     let g = deep.symbols.iter().find(|row| row.name == "g").expect("the function");
     for event in [
-        "[\"a\",4,[\"b\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",\"bar\",0,[[\"n\",\"s\"]]]]],0]",
-        "[\"a\",5,[\"h\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",\"Bar\",0,[[\"n\",\"s\"]]]]],0]",
-        "[\"a\",6,[\"i\"],[\"m\",[[\"n\",\"Foo\"],[\"c\",\"Bar.make\",[\"n\",\"Bar\"],[[\"n\",\"s\"]]]]],0]",
+        "[\"a\",4,[\"b\"],[\"c\",\"Foo.bar\",0,[[\"n\",\"s\"]]],0]",
+        "[\"a\",5,[\"h\"],[\"c\",\"Foo.Bar\",0,[[\"n\",\"s\"]]],0]",
+        "[\"a\",6,[\"i\"],[\"c\",\"Foo.Bar.make\",[\"n\",\"Foo.Bar\"],[[\"n\",\"s\"]]],0]",
     ] {
         assert!(named(g).contains(event), "{event} not in {}", named(g));
     }
@@ -163,10 +160,14 @@ fn a_typed_class_constant_and_a_set_visibility_parse() {
 }
 
 #[test]
-fn an_assignment_in_an_argument_is_the_keyword_form() {
+fn an_assignment_in_an_argument_binds_its_name() {
     agrees(
         "    list($gTable, $table) = generateMPH($map, $fast = false);\n    g($a[0] = 1, $b .= 'x');\n",
-        &["[\"x\",4,[\"c\",\"generateMPH\",0,[[\"n\",\"map\"],[\"k\",\"fast\",[\"n\",\"false\"]]]]]"],
+        &[
+            "[\"a\",4,[\"fast\"],[\"n\",\"false\"],0]",
+            "[\"a\",4,[\"gTable\",\"table\"],[\"c\",\"generateMPH\",0,[[\"n\",\"map\"],[\"n\",\"fast\"]]],0]",
+            "[\"a\",5,[\"b\"],0,1]",
+        ],
     );
 }
 
