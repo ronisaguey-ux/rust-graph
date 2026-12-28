@@ -318,3 +318,282 @@ fn caller_file_fallback(caller: &str) -> String {
 
 fn is_valid_identifier(name: &str) -> bool {
     let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn line_content<'a>(lines: &LineIndex, text: &'a str, line1: u32) -> Option<&'a str> {
+    let line0 = line1.checked_sub(1)?;
+    if line0 >= lines.line_count() {
+        return None;
+    }
+    let start = lines.line_start(line0)?;
+    let end_raw = if ((line0 + 1) as usize) < lines.line_count() as usize {
+        lines.line_start(line0 + 1)?
+    } else {
+        text.len()
+    };
+    let bytes = text.as_bytes();
+    let mut end = end_raw;
+    if end > start && end <= bytes.len() && bytes[end - 1] == b'\n' {
+        end -= 1;
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+    }
+    if start > end
+        || end > text.len()
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+    {
+        return None;
+    }
+    Some(&text[start..end])
+}
+
+fn find_token_ranges(content: &str, name: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if name.is_empty() {
+        return out;
+    }
+    let mut search_from = 0usize;
+    while search_from <= content.len() {
+        let Some(rel) = content[search_from..].find(name) else {
+            break;
+        };
+        let start = search_from + rel;
+        let end = start + name.len();
+        let before_ok = content[..start]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !is_ident_char(c));
+        let after_ok = content[end..]
+            .chars()
+            .next()
+            .map_or(true, |c| !is_ident_char(c));
+        if before_ok && after_ok {
+            out.push((start, end));
+        }
+        let step = content[start..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        search_from = start + step;
+    }
+    out
+}
+
+fn token_offsets_on_line(
+    lines: &LineIndex,
+    text: &str,
+    line1: u32,
+    name: &str,
+) -> Vec<(usize, usize)> {
+    let Some(content) = line_content(lines, text, line1) else {
+        return Vec::new();
+    };
+    let Some(line0) = line1.checked_sub(1) else {
+        return Vec::new();
+    };
+    let Some(base) = lines.line_start(line0) else {
+        return Vec::new();
+    };
+    find_token_ranges(content, name)
+        .into_iter()
+        .map(|(s, e)| (base + s, base + e))
+        .collect()
+}
+
+fn range_from_offsets(
+    lines: &LineIndex,
+    text: &str,
+    start: usize,
+    end: usize,
+) -> Option<Range> {
+    let s = lines.offset_to_position(text, start)?;
+    let e = lines.offset_to_position(text, end)?;
+    Some(Range { start: s, end: e })
+}
+
+fn add_spans(
+    map: &mut HashMap<Uri, Vec<TextEdit>>,
+    uri: Uri,
+    lines: &LineIndex,
+    text: &str,
+    spans: &[(usize, usize)],
+    new_name: &str,
+) -> Result<(), String> {
+    for &(start, end) in spans {
+        let range = range_from_offsets(lines, text, start, end)
+            .ok_or_else(|| "Cannot rename: invalid span".to_string())?;
+        map.entry(uri.clone()).or_default().push(TextEdit {
+            range,
+            new_text: new_name.to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "rg-rename-{}-{}-{}",
+            name,
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    const A_PY: &str = "def foo():\n    return 1\n";
+
+    fn b_py_normal() -> &'static str {
+        "from a import foo\n\ndef bar():\n    return foo()\n"
+    }
+
+    fn b_py_string_literal() -> &'static str {
+        "from a import foo\n\ndef bar():\n    s = \"foo\"; return foo()\n"
+    }
+
+    fn base_json(edge_tag: &str, extra_unresolved: bool) -> String {
+        let unresolved = if extra_unresolved {
+            r#","unresolved":[{"caller":"b.py:bar:3","name":"foo","line":4,"reason":"ambiguous"}]"#
+        } else {
+            r#","unresolved":[]"#
+        };
+        format!(
+            r#"{{
+                "sources":[
+                    {{"path":"a.py","lang":"python","sha256":"aaa"}},
+                    {{"path":"b.py","lang":"python","sha256":"bbb"}}
+                ],
+                "symbols":[
+                    {{"id":"a.py:foo:1","name":"foo","owner":"","file":"a.py","line":1,"end_line":2,"kind":"function","lang":"python","params":[]}},
+                    {{"id":"b.py:bar:3","name":"bar","owner":"","file":"b.py","line":3,"end_line":4,"kind":"function","lang":"python","params":[]}}
+                ],
+                "edges":[
+                    {{"caller":"b.py:bar:3","callee":"a.py:foo:1","line":4,"kind":"call","tag":"{edge_tag}","strategy":"exact"}}
+                ],
+                "imports":[
+                    {{"file":"b.py","line":1,"module":"a","name":"foo","alias":"","star":false,"target":"a.py","tag":"EXTRACTED"}}
+                ]
+                {unresolved}
+            }}"#
+        )
+    }
+
+    fn setup(name: &str, b_py: &str, json: &str) -> (PathBuf, Index) {
+        let root = tmpdir(name);
+        fs::write(root.join("a.py"), A_PY).unwrap();
+        fs::write(root.join("b.py"), b_py).unwrap();
+        let idx = Index::from_json_str(json, &root).unwrap();
+        (root, idx)
+    }
+
+    fn decl_pos() -> Position {
+        Position {
+            line: 0,
+            character: 4,
+        }
+    }
+
+    #[test]
+    fn successful_rename_edits_declaration_caller_import() {
+        let (root, idx) = setup("ok", b_py_normal(), &base_json("EXTRACTED", false));
+        let edit = rename(&idx, &root, "a.py", decl_pos(), "baz").unwrap();
+        let changes = edit.changes.expect("changes");
+        let a_uri = rel_to_uri(&root, "a.py").unwrap();
+        let b_uri = rel_to_uri(&root, "b.py").unwrap();
+        let a_edits = changes.get(&a_uri).expect("a.py edits");
+        assert_eq!(a_edits.len(), 1);
+        assert_eq!(
+            a_edits[0].range,
+            Range {
+                start: Position {
+                    line: 0,
+                    character: 4
+                },
+                end: Position {
+                    line: 0,
+                    character: 7
+                }
+            }
+        );
+        assert_eq!(a_edits[0].new_text, "baz");
+
+        let b_edits = changes.get(&b_uri).expect("b.py edits");
+        // import line (line 0) + call line (line 3)
+        assert_eq!(b_edits.len(), 2);
+        assert_eq!(b_edits[0].range.start.line, 0);
+        assert_eq!(b_edits[1].range.start.line, 3);
+        assert!(b_edits.iter().all(|e| e.new_text == "baz"));
+
+        let prep = prepare_rename(&idx, &root, "a.py", decl_pos()).unwrap();
+        assert_eq!(prep.start, Position { line: 0, character: 4 });
+        assert_eq!(prep.end, Position { line: 0, character: 7 });
+    }
+
+    #[test]
+    fn inferred_edge_refused() {
+        let (root, idx) = setup("inferred", b_py_normal(), &base_json("INFERRED", false));
+        let prep = prepare_rename(&idx, &root, "a.py", decl_pos()).unwrap_err();
+        assert!(prep.contains("1 inferred"), "got: {prep}");
+        let ren = rename(&idx, &root, "a.py", decl_pos(), "baz").unwrap_err();
+        assert!(ren.contains("1 inferred"), "got: {ren}");
+    }
+
+    #[test]
+    fn unresolved_candidate_refused() {
+        let (root, idx) = setup("unresolved", b_py_normal(), &base_json("EXTRACTED", true));
+        let prep = prepare_rename(&idx, &root, "a.py", decl_pos()).unwrap_err();
+        assert!(prep.contains("unresolved"), "got: {prep}");
+        let ren = rename(&idx, &root, "a.py", decl_pos(), "baz").unwrap_err();
+        assert!(ren.contains("unresolved"), "got: {ren}");
+    }
+
+    #[test]
+    fn string_literal_in_caller_refused() {
+        let (root, idx) = setup(
+            "stringlit",
+            b_py_string_literal(),
+            &base_json("EXTRACTED", false),
+        );
+        let prep = prepare_rename(&idx, &root, "a.py", decl_pos()).unwrap_err();
+        assert!(prep.contains("string literal"), "got: {prep}");
+        let ren = rename(&idx, &root, "a.py", decl_pos(), "baz").unwrap_err();
+        assert!(ren.contains("string literal"), "got: {ren}");
+    }
+
+    #[test]
+    fn unresolved_cursor_position_err() {
+        let (root, idx) = setup("nocursor", b_py_normal(), &base_json("EXTRACTED", false));
+        let pos = Position {
+            line: 40,
+            character: 0,
+        };
+        let prep = prepare_rename(&idx, &root, "a.py", pos).unwrap_err();
+        assert_eq!(prep, "Cannot rename: no resolved symbol at cursor");
+        let ren = rename(&idx, &root, "a.py", pos, "baz").unwrap_err();
+        assert_eq!(ren, "Cannot rename: no resolved symbol at cursor");
+    }
+}
