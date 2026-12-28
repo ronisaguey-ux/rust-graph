@@ -100,258 +100,150 @@ impl Walker<'_> {
             return Expr::nothing(line, line);
         }
         let depth = depth + 1;
-
-        let ps_delta = |s: &str| -> i32 {
-            let mut d = 0i32;
-            for &b in s.as_bytes() {
-                match b {
-                    b'(' | b'[' | b'{' => d += 1,
-                    b')' | b']' | b'}' => d -= 1,
-                    _ => {}
-                }
-            }
-            d
-        };
-        let ps_cont = |s: &str| -> bool {
-            s.ends_with(['`', '|', '+', '-', '*', '/', ',', '=', '\\', '.'])
-        };
-
-        // Pass 2b: Flat x/r/a events per line
-        for idx in 0..n_lines {
-            let line = (idx + 1) as u32;
-            let trimmed = cleaned_lines[idx].trim();
-            let code_tr = code_lines[idx].trim();
-            if trimmed.is_empty() { continue; }
-            let targets_syms = enclosing_syms(line);
-
-            let mut base_parts: Vec<String> = Vec::new();
-            let mut base_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut comma_count: usize = 0;
-            let mut lparen_count: usize = 0;
-            // The de-duplication is a set beside the vector: `parts` reaches
-            // 600 entries and a linear `contains` per token made the lookahead
-            // below quadratic in the line's length (13 ms per line on
-            // powershell/build.psm1). The set makes it O(1) and the vector keeps
-            // the order.
-            let add_ps_tokens = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, s: &str, cc: &mut usize, lc: &mut usize| {
-                for &b in s.as_bytes() {
-                    if b == b',' { *cc += 1; }
-                    else if b == b'(' { *lc += 1; }
-                }
-                let push_n = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, nm: &str| {
-                    if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_' || ch >= 0x80) { return; }
-                    let mut n = String::from("[\"n\",");
-                    push_string(&mut n, nm);
-                    n.push(']');
-                    if !seen.contains(&n) { seen.insert(n.clone()); parts.push(n); }
-                };
-                let push_k = |parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, nm: &str| {
-                    if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_') { return; }
-                    for cand in [nm.to_string(), nm.to_ascii_lowercase()] {
-                        let mut k = String::from("[\"k\",");
-                        push_string(&mut k, &cand);
-                        k.push_str(",0]");
-                        if !seen.contains(&k) { seen.insert(k.clone()); parts.push(k); }
-                    }
-                };
-                let sb = s.as_bytes();
-                let mut j = 0;
-                while j < sb.len() {
-                    if sb[j] == b'=' {
-                        let prev = if j > 0 { sb[j - 1] } else { b' ' };
-                        let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
-                        if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
-                            let mut end = j;
-                            while end > 0 && (sb[end - 1] == b' ' || sb[end - 1] == b'\t') { end -= 1; }
-                            let mut st = end;
-                            while st > 0 && (sb[st - 1].is_ascii_alphanumeric() || sb[st - 1] == b'_') { st -= 1; }
-                            if st < end { push_k(parts, seen, &s[st..end]); }
-                        }
-                    }
-                    j += 1;
-                }
-                let norm = s.replace("::", ".");
-                let mut scan_toks = |src_tok: &str| {
-                    for raw_tok in src_tok.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-')) {
-                        let tok = raw_tok.trim_matches(|c| c == '.' || c == '-');
-                        if tok.is_empty() { continue; }
-                        push_n(parts, seen, tok);
-                        let low = tok.to_ascii_lowercase();
-                        if low != tok { push_n(parts, seen, &low); }
-                        if low == "this" {
-                            push_n(parts, seen, "self");
-                        } else if let Some(rest) = low.strip_prefix("this.") {
-                            push_n(parts, seen, &format!("self.{rest}"));
-                        }
-                        if tok.contains('.') {
-                            let segs: Vec<&str> = tok.split('.').collect();
-                            for seg in &segs {
-                                push_n(parts, seen, seg);
-                                let sl = seg.to_ascii_lowercase();
-                                if sl != *seg { push_n(parts, seen, &sl); }
-                            }
-                            if segs.len() >= 3 {
-                                for w in segs.windows(2) {
-                                    push_n(parts, seen, &format!("{}.{}", w[0], w[1]));
-                                }
-                            }
-                        }
-                        if tok.contains('-') {
-                            for seg in tok.split('-') {
-                                let s0 = seg.trim_matches('.');
-                                if !s0.is_empty() && s0 != tok {
-                                    push_n(parts, seen, s0);
-                                    let sl = s0.to_ascii_lowercase();
-                                    if sl != s0 { push_n(parts, seen, &sl); }
-                                }
-                            }
-                        }
-                    }
-                };
-                scan_toks(&norm);
-                // Also index-strip `$a[0].one` -> `a.one` to match the lexer's path folding.
-                if norm.contains("].") {
-                    let mut no_idx = String::with_capacity(norm.len());
-                    let mut br = 0i32;
-                    for ch in norm.chars() {
-                        match ch {
-                            '[' => br += 1,
-                            ']' if br > 0 => br -= 1,
-                            _ if br == 0 => no_idx.push(ch),
-                            _ => {}
-                        }
-                    }
-                    scan_toks(&no_idx);
-                }
-            };
-
-            add_ps_tokens(&mut base_parts, &mut base_seen, trimmed, &mut comma_count, &mut lparen_count);
-            let has_unclosed_dq = |s: &str| -> bool {
-                let mut cnt = 0usize;
-                let sb = s.as_bytes();
-                let mut k = 0;
-                while k < sb.len() {
-                    if sb[k] == b'`' { k += 2; continue; }
-                    if sb[k] == b'"' { cnt += 1; }
-                    k += 1;
-                }
-                cnt % 2 == 1
-            };
-            let has_unclosed_sq = |s: &str| -> bool {
-                let mut cnt = 0usize;
-                let mut in_d = false;
-                let sb = s.as_bytes();
-                let mut k = 0;
-                while k < sb.len() {
-                    if sb[k] == b'`' && in_d { k += 2; continue; }
-                    if sb[k] == b'"' && cnt % 2 == 0 { in_d = !in_d; }
-                    else if sb[k] == b'\'' && !in_d { cnt += 1; }
-                    k += 1;
-                }
-                cnt % 2 == 1
-            };
-            let mut here_end: Option<&str> = if trimmed.ends_with("@\"") {
-                Some("\"@")
-            } else if trimmed.ends_with("@'") {
-                Some("'@")
-            } else {
-                None
-            };
-            let mut in_dq = here_end.is_none() && has_unclosed_dq(code_tr);
-            let mut in_sq = here_end.is_none() && !in_dq && has_unclosed_sq(code_tr);
-            let mut depth = ps_delta(code_tr);
-            if code_tr.ends_with(['{', '(', '[']) && depth <= 0 { depth = 1; }
-            let mut extra_after_here: usize = 0;
-            let mut prev_cont = ps_cont(code_tr) || here_end.is_some() || in_dq || in_sq || trimmed.contains("\\'");
-            let mut lines_scanned = 1usize;
-            let is_collection_open = code_tr.ends_with("@(") || code_tr.ends_with("@{");
-            let max_parts = if is_collection_open { 900 } else { 600 };
-            let max_look = if is_collection_open { 280 } else { 180 };
-            for look in 1..=max_look {
-                if idx + look >= n_lines || base_parts.len() >= max_parts { break; }
-                let ncode = code_lines[idx + look].trim();
-                let ntr = cleaned_lines[idx + look].trim();
-                if ntr.is_empty() {
-                    if depth > 0 || prev_cont || here_end.is_some() || in_dq || in_sq || extra_after_here > 0 { continue; }
-                    break;
-                }
-                if depth > 0 || prev_cont || here_end.is_some() || in_dq || in_sq || extra_after_here > 0 {
-                    add_ps_tokens(&mut base_parts, &mut base_seen, ntr, &mut comma_count, &mut lparen_count);
-                    lines_scanned += 1;
-                    if let Some(he) = here_end {
-                        if ntr.starts_with(he) {
-                            here_end = None;
-                            extra_after_here = 3;
-                        }
-                    } else if ntr.ends_with("@\"") {
-                        here_end = Some("\"@");
-                    } else if ntr.ends_with("@'") {
-                        here_end = Some("'@");
-                    } else if extra_after_here > 0 {
-                        extra_after_here -= 1;
-                    } else {
-                        depth += ps_delta(ncode);
-                        if !in_sq && has_unclosed_dq(ncode) { in_dq = !in_dq; }
-                        else if !in_dq && has_unclosed_sq(ncode) { in_sq = !in_sq; }
-                    }
-                    prev_cont = ps_cont(ncode) || here_end.is_some() || in_dq || in_sq;
-                    if depth <= 0 && !prev_cont && extra_after_here == 0 { break; }
-                } else {
-                    break;
-                }
-            }
-            let n_calls = (lparen_count + lines_scanned * 4 + 16).min(128);
-            let n_zeros = (comma_count + lines_scanned * 3 + 16).min(360);
-
-            // Assignment targets: `$var = ...`, `$script:var = ...`, `$obj.prop = ...`,
-            // `$a[0].b[1].c = ...`, `{ $this.Prop = ... }`, `$cmd.$param = ...`, `$x ??= ...`.
-            // Keep `${...}` braced variables intact when splitting on `;` / `{` / `}`.
-            let mut a_targets: Vec<String> = Vec::new();
-            let mut segs_code: Vec<&str> = Vec::new();
-            {
-                let cb = code_tr.as_bytes();
-                let mut seg_st = 0usize;
-                let mut in_bvar = false;
-                let mut k = 0usize;
-                while k < cb.len() {
-                    if in_bvar {
-                        if cb[k] == b'}' { in_bvar = false; }
-                        k += 1;
-                        continue;
-                    }
-                    if cb[k] == b'$' && k + 1 < cb.len() && cb[k + 1] == b'{' {
-                        in_bvar = true;
-                        k += 2;
-                        continue;
-                    }
-                    if matches!(cb[k], b';' | b'{' | b'}') {
-                        segs_code.push(&code_tr[seg_st..k]);
-                        seg_st = k + 1;
-                    }
-                    k += 1;
-                }
-                segs_code.push(&code_tr[seg_st..]);
-            }
-            for seg in segs_code {
-                let mut seg_targets: Vec<String> = Vec::new();
-                let sb = seg.as_bytes();
-                let mut pd = 0i32;
-                let mut eq_i = None;
-                for (j, &b) in sb.iter().enumerate() {
-                    match b {
-                        b'(' | b'[' => pd += 1,
-                        b')' | b']' => pd -= 1,
-                        b'=' if pd == 0 => {
-                            let prev = if j > 0 { sb[j - 1] } else { b' ' };
-                            let next = if j + 1 < sb.len() { sb[j + 1] } else { b' ' };
-                            if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
-                                eq_i = Some(j);
-                                break;
-                            }
-                        }
+        let parts = self.children(id);
+        let node = match self.kind(id) {
+            "if_statement" => {
+                let mut arms = vec![(Some(self.ps_test(&parts, depth)), self.ps_block(&parts, depth))];
+                for part in &parts {
+                    let inner = self.children(*part);
+                    match self.kind(*part) {
+                        "elseif_clause" => arms.push((Some(self.ps_test(&inner, depth)), self.ps_block(&inner, depth))),
+                        "else_clause" => arms.push((None, self.ps_block(&inner, depth))),
                         _ => {}
                     }
                 }
+                Node::Branch(arms)
+            }
+            "while_statement" => Node::While(Box::new(self.ps_test(&parts, depth)), Box::new(self.ps_block(&parts, depth))),
+            "do_statement" => {
+                let test = self.ps_find(&parts, "parenthesized_expression").map(|test| self.ps_group(test, depth));
+                Expr::repeated(self.ps_block(&parts, depth), test, line)
+            }
+            "for_statement" => {
+                let head = self.ps_find(&parts, "parenthesized_expression").map_or_else(Vec::new, |head| self.children(head));
+                let head = head.split(|part| self.kind(*part) == "statement_end").map(|part| self.ps_lines(part, depth)).collect();
+                Expr::counted(head, self.ps_block(&parts, depth), line)
+            }
+            "foreach_statement" => {
+                let head = self.ps_find(&parts, "foreach_head").map_or_else(Vec::new, |head| self.children(head));
+                let word = head.iter().position(|part| self.kind(*part) == "in").unwrap_or(head.len());
+                let target = self.ps_find(&head[..word], "expression").map(|target| self.ps_expression(target, depth));
+                let list = self.ps_rest(&head[word..], depth);
+                let nothing = || Expr::nothing(line, line);
+                return walked(target.unwrap_or_else(nothing), list.unwrap_or_else(nothing), self.ps_block(&parts, depth), line);
+            }
+            "switch_statement" => return self.ps_switch(id, &parts, depth),
+            "try_statement" => {
+                let clauses = |kind: &'static str| parts.iter().filter(move |part| self.kind(**part) == kind);
+                let block = |clause: &u32| self.ps_block(&self.children(*clause), depth);
+                let last = clauses("finally_clause").next().map(block);
+                return tried(self.ps_block(&parts, depth), clauses("catch_clause").map(block).collect(), last, line, end);
+            }
+            "trap_statement" => return tried(Expr::nothing(line, line), vec![self.ps_block(&parts, depth)], None, line, end),
+            "class_definition" | "enum_definition" => return self.ps_class(id, &parts, depth),
+            "param_declaration" => return params(self.ps_parameters(&parts, depth), line, end),
+            "named_block" => return self.ps_block(&parts, depth),
+            "data_statement" => {
+                let name = parts.get(1).filter(|name| self.kind(**name) == "word").map(|name| self.text(*name));
+                return data(name, self.ps_block(&parts, depth));
+            }
+            "using_statement" => {
+                let words = parts.iter().filter(|part| self.kind(**part) == "argument").map(|part| self.ps_argument(*part, depth));
+                return using(&words.collect::<Vec<Expr>>(), line, end);
+            }
+            "return_statement" => Node::Return(self.ps_rest(&parts, depth).map(Box::new)),
+            "throw_statement" | "exit_statement" => return left(self.ps_rest(&parts, depth), line, end),
+            "function_definition" => {
+                let name = self.ps_find(&parts, "identifier").map(|name| self.text(name));
+                let body = self.ps_find(&parts, "script_block").map_or_else(Vec::new, |body| self.ps_inside(body, depth));
+                return routine(Some(name.unwrap_or_default()), self.ps_parameters(&parts, depth), body, line, end);
+            }
+            "pipeline" => return self.ps_pipeline(&parts, depth),
+            _ => Node::Constant,
+        };
+        Expr::new(node, line, end)
+    }
+
+    fn ps_switch(&self, id: u32, parts: &[u32], depth: u32) -> Expr {
+        let of = parts.iter().filter(|part| self.kind(**part) == "argument").map(|part| self.ps_argument(*part, depth)).collect();
+        let body = self.ps_find(parts, "switch_body").map_or_else(Vec::new, |body| self.children(body));
+        let arms = body.iter().filter(|part| self.kind(**part) == "switch_clause").map(|clause| {
+            let inner = self.children(*clause);
+            let test = self.ps_find(&inner, "argument").map_or_else(|| Expr::nothing(1, 1), |test| self.ps_argument(test, depth));
+            (test, self.ps_block(&inner, depth))
+        });
+        switched(of, arms.collect(), self.line(id), self.end_line(id))
+    }
+
+    /// The parameters in the `parameters` among `parts`.
+    fn ps_parameters(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
+        let (mut items, mut of) = (Vec::new(), None);
+        for part in self.ps_find(parts, "parameters").map_or_else(Vec::new, |found| self.children(found)) {
+            match self.kind(part) {
+                "attribute" => items.extend(self.ps_attribute(part, depth)),
+                "type_literal" => of = Some(self.text(part)),
+                "parameter_declaration" => {
+                    let inner = self.children(part);
+                    let value = self.ps_find(&inner, "expression").map(|value| self.ps_expression(value, depth));
+                    let name = inner.first().map_or(&b""[..], |name| self.text(*name));
+                    items.push(declared(of.take(), name, value, self.line(part)));
+                }
+                _ => of = None,
+            }
+        }
+        items
+    }
+
+    fn ps_class(&self, id: u32, parts: &[u32], depth: u32) -> Expr {
+        let mut names = parts.iter().filter(|part| self.kind(**part) == "identifier").map(|name| (self.text(*name), self.line(*name)));
+        let name = names.next().unwrap_or_default().0;
+        let bases: Vec<(&[u8], u32)> = names.collect();
+        let (mut body, mut of) = (Vec::new(), None);
+        for part in self.ps_find(parts, "class_body").map_or_else(Vec::new, |body| self.children(body)) {
+            match self.kind(part) {
+                "attribute" => body.extend(self.ps_attribute(part, depth)),
+                "member" => body.extend(self.ps_member(part, &mut of, depth)),
+                _ => of = None,
+            }
+        }
+        class(name, &bases, body, self.line(id), self.end_line(id))
+    }
+
+    /// One part of a class. `of` is the type that is written before it, which an
+    /// attribute may part from it.
+    fn ps_member<'w>(&'w self, id: u32, of: &mut Option<&'w [u8]>, depth: u32) -> Option<Expr> {
+        let parts = self.children(id);
+        let held = parts.iter().position(|part| matches!(self.kind(*part), "identifier" | "variable")).unwrap_or(parts.len());
+        let typed = parts[..held].iter().rfind(|part| self.kind(**part) == "type_literal");
+        *of = typed.map(|of| self.text(*of)).or(*of);
+        let (line, end) = (self.line(*parts.get(held)?), self.end_line(id));
+        let of = of.take();
+        let name = self.text(parts[held]);
+        let rest = &parts[held + 1..];
+        if self.ps_find(rest, "parameters").is_some() {
+            let base = self.ps_find(rest, "identifier").map(|word| {
+                let args = self.ps_find(rest, "call_arguments").map(|args| self.ps_given(args, depth));
+                (self.text(word), args.unwrap_or_default())
+            });
+            let body = self.ps_find(rest, "script_block").map_or_else(Vec::new, |body| self.ps_inside(body, depth));
+            return Some(method(name, self.ps_parameters(rest, depth), base, body, line, end));
+        }
+        let value = self.ps_rest(rest, depth);
+        if self.kind(parts[held]) == "identifier" { value } else { Some(declared(of, name, value, line)) }
+    }
+
+    fn ps_pipeline(&self, parts: &[u32], depth: u32) -> Expr {
+        let mut input = None;
+        let mut parts = parts.iter().copied();
+        while let Some(part) = parts.next() {
+            match self.kind(part) {
+                "command" => input = Some(self.ps_command(part, input.take(), depth)),
+                "expression" => input = Some(piped(input.take(), self.ps_expression(part, depth))),
+                kind @ ("chain_operator" | "assignment_operator") => {
+                    let line = self.line(part);
+                    let first = input.unwrap_or_else(|| Expr::nothing(line, line));
+                    let second = parts.next().map_or_else(|| Expr::nothing(line, line), |second| self.ps_statement(second, depth));
+                    return if kind == "chain_operator" { chained(first, second) } else { Expr::assign(self.text(part), first, second) };
                 if let Some(ei) = eq_i {
                     let mut lhs = seg[..ei].trim();
                     for op in ["??", "+", "-", "*", "/", "%"] {
