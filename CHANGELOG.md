@@ -20,6 +20,15 @@ rustc 1.99.1. The commands that produced them are in `docs/DEEP_PARSER.md`
 
 ### Fixed
 
+- **PHP is read as a language.** Both readers cut a file into the same tokens and
+  build one tree, so the passes that wrote the names of a line again are gone. No PHP
+  file of the corpus falls back; without those passes 41 of the 1,575 did. Either
+  reader finds 18,528 functions and 36,069 edges, where the line reader found 16,302
+  and 15,929, and `--deep` wrote 115,042 edges, most of them false. Namespaces, `use`,
+  traits, declared types and `new A` are followed. The code of a Blade template that
+  is outside of `<?php` is no longer read. See `docs/php-remaining-classes.md`.
+- **A C struct named by a macro is a struct**: `struct TAG(node) {` was taken for the
+  head of a function.
 - **Awk is read as a language.** Both readers cut a file into the same tokens and
   build one tree, so the passes that wrote the names of a line again are gone. 13 of
   the 748 Awk files of the corpus fell back with those passes, and 150 without them;
