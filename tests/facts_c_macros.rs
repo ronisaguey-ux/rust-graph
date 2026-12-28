@@ -136,3 +136,14 @@ int run(void) { return start(1); }
 "##;
     both("interface.c", body, &[r#""name":"run""#, r#"["start",5"#]);
 }
+
+#[test]
+fn a_variable_of_an_unnamed_enum_keeps_its_value() {
+    let body = r##"enum { PLAIN, FANCY } style = PLAIN;
+int pick(void) {
+    static enum { NO, YES = 2 } want = NO;
+    return want;
+}
+"##;
+    both("enum.c", body, &[r#"["a",1,["style"],["n","PLAIN"]"#, r#"["a",3,["want"],["n","NO"]"#]);
+}

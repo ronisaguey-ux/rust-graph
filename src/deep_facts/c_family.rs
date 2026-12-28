@@ -1316,6 +1316,7 @@ impl<'a> Walker<'a> {
                 let value = format!("[\"m\",[{}]]", parts.join(","));
                 self.event(&format!("[\"x\",{decl_line},{value}]"));
             }
+            self.c_enum_value(id);
             return;
         }
         if !words.is_empty() {
@@ -1337,6 +1338,9 @@ impl<'a> Walker<'a> {
             let line = *line;
             self.lexer_event(b'a', line, &[target], &value, false);
         }
+        if self.c_enum_value(id) {
+            return;
+        }
         if let Some(name) = declarator {
             let line = self
                 .child_of_kind(id, "direct_declarator")
@@ -1345,6 +1349,17 @@ impl<'a> Walker<'a> {
             let value = name_form(&name);
             self.event(&format!("[\"x\",{line},{value}]"));
         }
+    }
+
+    /// `enum { A, B } e = A;`: the value that is set. False if there is none.
+    fn c_enum_value(&mut self, id: u32) -> bool {
+        let mut inits = Vec::new();
+        self.c_initializers(id, None, &mut inits);
+        let any = !inits.is_empty();
+        for (name, node, line) in inits {
+            self.assignment_parts(vec![name], node, line, false);
+        }
+        any
     }
 
     /// `(name, value node, line)` for each declarator of a declaration that has
