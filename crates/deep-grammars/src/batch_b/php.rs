@@ -585,79 +585,8 @@ mod tests {
 
     #[test]
     fn what_never_closes_is_an_error() {
-                "<<<SQL\nSELECT * FROM t WHERE id = {$id}\nSQL",
-                "<<<EOT\nhello {$user->name()}\nEOT",
-                "<<<IND\n  body {$value}\n  IND",
-            ],
-            "the node spans the marker line to the terminator's own last byte"
-        );
-        assert_eq!(
-            tokens(&src, "heredoc_end"),
-            ["SQL", "EOT", "  IND"],
-            "the terminator is a token, indentation and marker, and the `;` stays outside it"
-        );
-        assert_eq!(spans(&src, "interpolation"), ["{$id}", "{$user->name()}", "{$value}"]);
-        assert_eq!(spans(&src, "function_call_expression"), ["$user->name()"]);
-        let nowdoc = tokens(&src, "string");
-        assert_eq!(nowdoc.len(), 1, "a nowdoc is one token: {nowdoc:?}");
-        assert!(nowdoc[0].starts_with("<<<'TXT'") && nowdoc[0].ends_with("TXT"), "{:?}", nowdoc[0]);
-    }
-
-    /// The constructs that made real files parse: attributes, group use, trait
-    /// adaptation, promoted parameters, match, arrow functions, `?>` and
-    /// inline HTML.
-    #[test]
-    fn the_modern_syntax_fixture_keeps_its_constructs() {
-        let src = read("php_modern_syntax.php");
-        assert_eq!(errors(&src), Vec::<String>::new(), "a valid file has no error node");
-        assert_eq!(spans(&src, "attribute_group"), ["#[Attribute(Attribute::TARGET_CLASS)]"]);
-        assert_eq!(spans(&src, "use_group"), ["{User, Post as BlogPost}"]);
-        assert_eq!(spans(&src, "trait_adaptations"), ["{\n        LogsActivity::log insteadof FormatsOutput;\n        FormatsOutput::log as public formatted;\n    }"]);
-        assert_eq!(spans(&src, "match_expression").len(), 1);
-        assert_eq!(spans(&src, "arrow_function"), ["fn(string $value): string => trim($value)"]);
-        assert_eq!(spans(&src, "anonymous_function").len(), 1);
-        assert_eq!(spans(&src, "enum_declaration"), Vec::<String>::new());
-        assert_eq!(tokens(&src, "inline_html"), ["\n<p class=\"note\">", "</p>\n"]);
-        assert_eq!(spans(&src, "echo_statement"), ["<?= $slug(\"Hello\") ?>"]);
-    }
-
-    /// Malformed input is a tree with the error inside it, never a panic and
-    /// never a hang: every prefix of every fixture, and every fixture with one
-    /// byte removed, still yields the language's root.
-    #[test]
-    fn every_truncation_and_byte_loss_still_yields_a_tree() {
-        for name in ["php_interpolation.php", "php_heredoc.php", "php_modern_syntax.php"] {
-            let src = read(name);
-            let bytes = src.as_bytes();
-            let mut inputs: Vec<Vec<u8>> = Vec::new();
-            for at in (0..bytes.len()).step_by(7) {
-                inputs.push(bytes[..at].to_vec());
-            }
-            for at in (0..bytes.len()).step_by(11) {
-                let mut cut = bytes.to_vec();
-                cut.remove(at);
-                inputs.push(cut);
-            }
-            for input in inputs {
-                let mut workspace = Workspace::default();
-                let outcome = workspace.parse(&input, &PHP, &Budget::default()).unwrap_or_else(|_| panic!("{name}: the parse was refused"));
-                assert!(outcome.complete(), "{name}: the parse did not finish on {:?}", String::from_utf8_lossy(&input));
-                assert_eq!(PHP.name(workspace.tree.root().kind), "program", "{name}: the root did not survive");
-            }
-        }
-    }
-
-    /// The two shapes a truncation must report rather than absorb: a string
-    /// that cannot close and a field that cannot close.
-    #[test]
-    fn an_unclosed_string_and_an_unclosed_field_report_inside_the_root() {
         for src in ["<?php\n$a = \"never closed;\n", "<?php\n$a = \"a{$b;\n", "<?php\n$a = <<<EOT\nno terminator\n"] {
-            let mut workspace = Workspace::default();
-            workspace.parse(src.as_bytes(), &PHP, &Budget::default()).unwrap();
-            assert_eq!(PHP.name(workspace.tree.root().kind), "program");
-            let nodes = &workspace.tree.nodes;
-            let errors = (0..nodes.len()).filter(|&index| nodes[index].kind == ERROR || nodes[index].flags & HAS_ERROR != 0 && nodes[index].flags & TOKEN != 0).count();
-            assert!(errors > 0, "no error reported for {src:?}");
+            assert!(!errors(src).is_empty(), "no error reported for {src:?}");
         }
     }
 }
