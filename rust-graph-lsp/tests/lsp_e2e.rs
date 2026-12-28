@@ -318,3 +318,162 @@ fn lsp_rebuild_on_save_keeps_index_on_failure_and_swaps_on_success() {
                     break;
                 }
             }
+        }
+    }
+    assert!(saw_rebuild, "no rebuild notification seen");
+    let after = client.request("workspace/symbol", json!({"query": "gadget"}));
+    assert!(after.as_array().map(|a| !a.is_empty()).unwrap_or(false), "after: {after}");
+
+    // Break the fake build; the previous index must survive.
+    std::fs::write(&graph, "not json at all").unwrap();
+    client.notify("textDocument/didChangeWatchedFiles", json!({"changes": [{"uri": uri(&dir, "b.py"), "type": 2}]}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_failure = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(msg) = client.recv(Duration::from_millis(200)) {
+            if msg.get("method") == Some(&json!("window/logMessage")) {
+                let text = msg["params"]["message"].as_str().unwrap_or("");
+                if text.contains("rebuild failed") {
+                    saw_failure = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_failure, "no rebuild failure notification seen");
+    let still = client.request("workspace/symbol", json!({"query": "gadget"}));
+    assert!(still.as_array().map(|a| !a.is_empty()).unwrap_or(false), "previous index was lost: {still}");
+
+    client.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lsp_graph_file_flag_skips_cold_start() {
+    let (dir, graph) = fixture("graphflag");
+    // Point RUST_GRAPH_BIN at a nonexistent script: a cold start would fail, --graph must not build.
+    let mut client = Client::start(&dir, &graph, &["--graph", graph.to_str().unwrap()]);
+    let init = client.initialize(&dir);
+    assert_eq!(init["capabilities"]["definitionProvider"], json!(true));
+    let def = client.request(
+        "textDocument/definition",
+        json!({"textDocument": {"uri": uri(&dir, "a.py")}, "position": {"line": 2, "character": 11}}),
+    );
+    assert_eq!(def[0]["targetUri"], json!(uri(&dir, "b.py")));
+    client.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn lsp_hover_rename_completion() {
+    let (dir, graph) = fixture("features");
+    let mut client = Client::start(&dir, &graph, &[]);
+    let init = client.initialize_opts(&dir, json!({"completion": true}));
+    let caps = &init["capabilities"];
+    assert_eq!(caps["hoverProvider"], json!(true));
+    assert_eq!(caps["renameProvider"]["prepareProvider"], json!(true));
+    assert_eq!(caps["completionProvider"]["resolveProvider"], json!(true));
+
+    // Hover on the call site resolves the target symbol signature.
+    let hover = client.request(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": uri(&dir, "a.py")}, "position": {"line": 2, "character": 11}}),
+    );
+    let value = hover["contents"]["value"].as_str().expect("hover markdown");
+    assert!(value.contains("thing"), "hover: {hover}");
+
+    // thing has one INFERRED caller -> rename refused with an explanation.
+    let refused = client.request_err(
+        "textDocument/prepareRename",
+        json!({"textDocument": {"uri": uri(&dir, "b.py")}, "position": {"line": 0, "character": 5}}),
+    );
+    let refused = refused.expect("prepareRename should refuse thing");
+    let message = refused["message"].as_str().unwrap_or("");
+    assert!(message.contains("inferred"), "refusal message: {message}");
+
+    // foo has no inferred references -> prepareRename returns its declaration range.
+    let prepared = client.request(
+        "textDocument/prepareRename",
+        json!({"textDocument": {"uri": uri(&dir, "a.py")}, "position": {"line": 1, "character": 4}}),
+    );
+    assert_eq!(prepared["start"]["line"], json!(1));
+
+    // rename foo -> bar yields an edit on a.py.
+    let edit = client.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": uri(&dir, "a.py")}, "position": {"line": 1, "character": 4}, "newName": "bar"}),
+    );
+    let edits = edit["changes"][uri(&dir, "a.py")].as_array().expect("a.py edits");
+    assert!(edits.iter().any(|e| e["newText"] == json!("bar")), "edits: {edits:?}");
+
+    // Scope completion returns the imported name and the enclosing function.
+    let completion = client.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri(&dir, "a.py")}, "position": {"line": 1, "character": 10}}),
+    );
+    let labels: Vec<&str> = completion
+        .as_array()
+        .expect("completion array")
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"thing"), "completion labels: {labels:?}");
+    assert!(labels.contains(&"foo"), "completion labels: {labels:?}");
+
+    client.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lsp_live_mode_patches_index_on_did_change() {
+    let dir = temp_dir("live");
+    std::fs::write(dir.join("a.py"), "def foo():\n    pass\n").unwrap();
+    let initial = json!({
+        "sources": [{"path": "a.py", "lang": "PY", "sha256": "aaa", "bytes": 22, "lines": 2}],
+        "symbols": [{"id": "a.py:foo", "name": "foo", "owner": "", "file": "a.py", "line": 1, "end_line": 2, "kind": "function", "lang": "PY", "params": []}],
+        "edges": [], "imports": [], "unresolved": []
+    });
+    let parsed = json!({
+        "path": "a.py",
+        "tag": "PY",
+        "lines": 5,
+        "symbols": [
+            {"id": "a.py:foo", "name": "foo", "owner": "", "file": "a.py", "line": 1, "end_line": 2, "kind": "function", "lang": "PY", "params": []},
+            {"id": "a.py:extra", "name": "extra", "owner": "", "file": "a.py", "line": 4, "end_line": 5, "kind": "function", "lang": "PY", "params": []}
+        ],
+        "imports": [],
+        "calls": []
+    });
+    let graph_path = dir.join("graph.json");
+    let parsed_path = dir.join("parsed.json");
+    std::fs::write(&graph_path, serde_json::to_string(&initial).unwrap()).unwrap();
+    std::fs::write(&parsed_path, serde_json::to_string(&parsed).unwrap()).unwrap();
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"parse-file\" ]; then cat '{}'; else cat '{}'; fi\n",
+        parsed_path.to_string_lossy(),
+        graph_path.to_string_lossy()
+    );
+    let mut client = Client::start_with_script(&dir, &body, &["--live", "--graph", graph_path.to_str().unwrap()]);
+    let init = client.initialize(&dir);
+    assert_eq!(init["capabilities"]["textDocumentSync"], json!(2), "live sync must be Incremental");
+
+    let new_text = "def foo():\n    pass\n\ndef extra():\n    pass\n";
+    client.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri(&dir, "a.py"), "languageId": "python", "version": 1, "text": "def foo():\n    pass\n"}}),
+    );
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri(&dir, "a.py"), "version": 2},
+            "contentChanges": [{"text": new_text}]
+        }),
+    );
+    let found = client.request("workspace/symbol", json!({"query": "extra"}));
+    let found = found.as_array().expect("workspace symbols");
+    assert!(found.iter().any(|s| s["name"] == json!("extra")), "live patch missing extra: {found:?}");
+
+    client.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
