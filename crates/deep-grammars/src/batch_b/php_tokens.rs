@@ -1,0 +1,390 @@
+//! Where each PHP token ends and what it is, for the grammar and for the
+//! lexer-side reader. Std only.
+//!
+//! What a PHP token is depends on what stands around it: `{` opens statements,
+//! a type, the arms of a `match` or the hooks of a property, `:` begins a
+//! block, ends a case or names a type, `&` is an operator or none, and the
+//! words of the language are names behind a `->`. The cutter has the whole file
+//! with its brackets paired, so it looks at what follows and decides each of
+//! these once. Neither reader has to, and both cut a file at the same places.
+//!
+//! What names nothing that runs is one token: a type, `instanceof A`, a label,
+//! `use A\b;`, `global $a`, the captures of a closure.
+
+use super::php_scan::{level, pairs, scan, Level, Raw, Sort};
+
+/// What a token is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Blank,
+    Comment,
+    /// `<?php`
+    Tag,
+    /// What is no PHP.
+    Markup,
+    /// A `;`, and the `?>` that stands for one.
+    End,
+    /// `$a`
+    Variable,
+    /// Also the `a` of `$b->a`.
+    Name,
+    /// The `a` of `a: b` in a call.
+    Key,
+    Constant,
+    Text,
+    /// Text that never closes.
+    Broken,
+    /// The quote before a string with code in it, and the one after it.
+    Quote,
+    Unquote,
+    Piece,
+    /// `$a`, `$a[0]` and `$a->b` in a string.
+    Reference,
+    /// Also `<?=`, which is an `echo`.
+    Keyword,
+    /// `namespace A`
+    Namespace,
+    /// `use A\b`, `use function A\b as c`
+    Import,
+    /// `break 2`, `goto a`, `global $a`, `declare(a=1)`
+    Directive,
+    /// What stands before a declaration or after its parameters: `static`, `&`,
+    /// `use ($a)`, `: A`.
+    Modifier,
+    /// `a:`
+    Label,
+    /// Before the name it declares, and in the header of a type.
+    Type,
+    /// The name of a type, a parameter, a property or a constant.
+    Declared,
+    /// The name of a function.
+    Routine,
+    /// A value of an `enum`.
+    Item,
+    /// `use A, B;` in a type.
+    Traits,
+    Open(Bracket),
+    Close(Bracket),
+    Comma,
+    /// Before a block without braces, and after a `case`.
+    Colon,
+    /// `?` and its `:`.
+    Choice,
+    Otherwise,
+    Arrow,
+    Assign,
+    Infix(Level),
+    /// An operator before a value, also `(int)` and `clone`.
+    Prefix,
+    /// `++`, `instanceof A`, `(...)`
+    Postfix,
+    /// `->`, `?->`, `::`
+    Dot,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bracket {
+    /// A value, and the name in `$a->{b}`.
+    Group,
+    Call,
+    /// `[a]`, `array(a)`, `list($a)`
+    List,
+    Index,
+    Params,
+    /// What a statement tests, goes through or catches.
+    Head,
+    Block,
+    /// The body of a type.
+    Members,
+    /// The arms of a `match`.
+    Arms,
+    /// `{ get => a; }` after a property.
+    Hooks,
+    /// `#[A(b)]`
+    Attribute,
+    /// `{$a}` and `${a}` in a string.
+    Code,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Token {
+    pub class: Class,
+    pub start: usize,
+    pub end: usize,
+}
+
+struct Frame {
+    bracket: Bracket,
+    /// The index of the token that opened it.
+    open: usize,
+    /// What the next `{` opens, if a word has decided that.
+    body: Option<Bracket>,
+    /// `class` and its like have been read, and their body has not.
+    header: bool,
+    /// How many `?` wait for their `:`.
+    choices: u32,
+}
+
+struct Cutter<'a> {
+    src: &'a [u8],
+    /// The tokens that are neither blank nor comments.
+    code: Vec<Raw>,
+    /// The bracket each bracket belongs to.
+    mates: Vec<usize>,
+    frames: Vec<Frame>,
+    last: Class,
+    /// The last token ends a value, so an operator may follow.
+    operand: bool,
+}
+
+/// All tokens of `src`, one after the other and without gaps.
+pub fn cut(src: &[u8]) -> Vec<Token> {
+    let (mut code, mut gaps) = (Vec::new(), Vec::new());
+    for token in scan(src) {
+        let apart = matches!(token.sort, Sort::Blank | Sort::Comment | Sort::Tag | Sort::Markup);
+        if apart { gaps.push(token) } else { code.push(token) }
+    }
+    let mates = pairs(src, &code);
+    let mut cutter = Cutter { src, code, mates, frames: Vec::new(), last: Class::End, operand: false };
+    cutter.frames.push(Frame::new(Bracket::Block, usize::MAX));
+    let (mut index, mut found) = (0, Vec::new());
+    while index < cutter.code.len() {
+        let (class, count) = cutter.class(index);
+        let count = count.clamp(1, cutter.code.len() - index);
+        let end = cutter.code[index + count - 1].end;
+        found.push(Token { class, start: cutter.code[index].start, end });
+        cutter.follow(class, index + count - 1);
+        index += count;
+    }
+    join(found, gaps)
+}
+
+/// The tokens with what stands between them.
+fn join(found: Vec<Token>, gaps: Vec<Raw>) -> Vec<Token> {
+    let kept = |gap: Raw| {
+        let class = match gap.sort {
+            Sort::Comment => Class::Comment,
+            Sort::Tag => Class::Tag,
+            Sort::Markup => Class::Markup,
+            _ => Class::Blank,
+        };
+        Token { class, start: gap.start, end: gap.end }
+    };
+    let (mut all, mut gaps) = (Vec::new(), gaps.into_iter().peekable());
+    for token in found {
+        while let Some(gap) = gaps.next_if(|gap| gap.start < token.end) {
+            // A comment in `A /* b */ | B` is part of that token.
+            if gap.start < token.start {
+                all.push(kept(gap));
+            }
+        }
+        all.push(token);
+    }
+    all.extend(gaps.map(kept));
+    all
+}
+
+impl Frame {
+    fn new(bracket: Bracket, open: usize) -> Frame {
+        Frame { bracket, open, body: None, header: false, choices: 0 }
+    }
+}
+
+fn is_modifier(word: &[u8]) -> bool {
+    matches!(word, b"abstract" | b"final" | b"public" | b"private" | b"protected" | b"readonly" | b"static" | b"var")
+}
+
+impl<'a> Cutter<'a> {
+    fn text(&self, index: usize) -> &'a [u8] {
+        self.code.get(index).map_or(b"", |token| &self.src[token.start..token.end])
+    }
+
+    /// The words of the language may be written in any case.
+    fn lower(&self, index: usize) -> Vec<u8> {
+        self.text(index).to_ascii_lowercase()
+    }
+
+    fn sort(&self, index: usize) -> Sort {
+        self.code.get(index).map_or(Sort::Other, |token| token.sort)
+    }
+
+    fn top(&mut self) -> &mut Frame {
+        // The frame of the file is never popped.
+        self.frames.last_mut().expect("the file has a frame")
+    }
+
+    fn is_word(&self, index: usize) -> bool {
+        self.sort(index) == Sort::Word
+    }
+
+    /// The index after the bracket at `index`, or `index` if none opens there.
+    fn past(&self, index: usize) -> usize {
+        self.mates.get(index).map_or(index, |mate| if *mate > index { mate + 1 } else { index })
+    }
+
+    /// How many tokens stand before the `;` or the `{` after `index`.
+    fn until(&self, index: usize, ends: &[&[u8]]) -> usize {
+        let ends = |at: &usize| self.sort(*at) == Sort::Leave || ends.contains(&self.text(*at));
+        (index + 1..self.code.len()).find(ends).unwrap_or(self.code.len()) - index
+    }
+
+    /// The index after the type at `index`: `?A`, `A|B`, `(A&B)|null`. The `&`
+    /// of `A &$b` is no part of it.
+    fn type_end(&self, index: usize) -> usize {
+        let mut at = index;
+        loop {
+            at += usize::from(self.text(at) == b"?");
+            at = if self.is_word(at) { at + 1 } else { self.past(at) };
+            let more = matches!(self.text(at), b"|" | b"&") && (self.is_word(at + 1) || self.text(at + 1) == b"(");
+            if !more {
+                return at;
+            }
+            at += 1;
+        }
+    }
+
+    /// True when a statement or a member may begin after the last token.
+    fn begins(&self) -> bool {
+        let block = |bracket: Bracket| matches!(bracket, Bracket::Block | Bracket::Members | Bracket::Hooks);
+        match self.last {
+            Class::End | Class::Colon | Class::Label | Class::Traits | Class::Directive | Class::Modifier => true,
+            Class::Open(bracket) => block(bracket),
+            Class::Close(bracket) => block(bracket) || matches!(bracket, Bracket::Head | Bracket::Attribute),
+            _ => false,
+        }
+    }
+
+    /// True when the type of a parameter or a property, or what stands before
+    /// it, may follow.
+    fn names_type(&mut self) -> bool {
+        match self.top().bracket {
+            Bracket::Params => matches!(self.last, Class::Open(_) | Class::Comma | Class::Modifier | Class::Close(Bracket::Attribute)),
+            Bracket::Members => self.begins(),
+            _ => false,
+        }
+    }
+
+    /// What the token at `index` is, and how many it takes together.
+    fn class(&mut self, index: usize) -> (Class, usize) {
+        let class = match self.sort(index) {
+            Sort::Leave => Class::End,
+            Sort::Echo => Class::Keyword,
+            Sort::Number => Class::Constant,
+            Sort::Cast => Class::Prefix,
+            Sort::Text => Class::Text,
+            Sort::Broken => Class::Broken,
+            Sort::Quote => Class::Quote,
+            Sort::Unquote => Class::Unquote,
+            Sort::Piece => Class::Piece,
+            Sort::Reference => Class::Reference,
+            Sort::Code => Class::Open(Bracket::Code),
+            Sort::CodeEnd => self.closed(index),
+            Sort::Variable => {
+                let declares = matches!(self.top().bracket, Bracket::Members | Bracket::Params);
+                let caught = matches!(self.last, Class::Type);
+                if self.last != Class::Dot && (declares && self.last != Class::Assign || caught) { Class::Declared } else { Class::Variable }
+            }
+            Sort::Word => return self.word(index),
+            Sort::Operator => return self.operator(index),
+            _ => Class::Other,
+        };
+        (class, 1)
+    }
+
+    fn word(&mut self, index: usize) -> (Class, usize) {
+        let (bracket, begins) = (self.top().bracket, self.begins());
+        let next = self.text(index + 1);
+        if self.last == Class::Dot {
+            return (Class::Name, 1);
+        }
+        let before = if index > 0 { self.lower(index - 1) } else { Vec::new() };
+        let ahead = if index > 1 { self.lower(index - 2) } else { Vec::new() };
+        match self.last {
+            Class::Keyword if before == b"function" => return (Class::Routine, 1),
+            Class::Modifier if before == b"&" && ahead == b"function" => return (Class::Routine, 1),
+            Class::Keyword if before == b"case" && bracket == Bracket::Members => return (Class::Item, 1),
+            Class::Open(Bracket::Call) | Class::Comma if next == b":" && bracket == Bracket::Call => return (Class::Key, 2),
+            _ => {}
+        }
+        // `const A = 1`, but no `$a = B = 1`.
+        if next == b"=" && !self.operand {
+            return (Class::Declared, 1);
+        }
+        if self.top().header {
+            return self.heading(index);
+        }
+        if bracket == Bracket::Hooks {
+            let named = begins && !is_modifier(&self.lower(index));
+            return (if named { Class::Routine } else { Class::Modifier }, 1);
+        }
+        let word = self.lower(index);
+        if let Some(found) = self.names_type().then(|| self.member(index, &word)).flatten() {
+            return found;
+        }
+        self.keyword(index, &word).unwrap_or((Class::Name, 1))
+    }
+
+    /// A word between `class` and the body of it.
+    fn heading(&mut self, index: usize) -> (Class, usize) {
+        match self.lower(index).as_slice() {
+            b"extends" | b"implements" => (Class::Keyword, 1),
+            _ if self.last == Class::Keyword && matches!(self.lower(index - 1).as_slice(), b"class" | b"interface" | b"trait" | b"enum") => {
+                (Class::Declared, 1)
+            }
+            _ => (Class::Type, 1),
+        }
+    }
+
+    /// A word among the members of a type or the parameters of a function.
+    fn member(&mut self, index: usize, word: &[u8]) -> Option<(Class, usize)> {
+        let members = self.top().bracket == Bracket::Members;
+        let visible = matches!(word, b"public" | b"protected" | b"private") && self.text(index + 1) == b"(";
+        Some(match word {
+            // `private(set)`
+            _ if visible && self.text(index + 3) == b")" => (Class::Modifier, 4),
+            _ if is_modifier(word) => (Class::Modifier, 1),
+            _ if !members => (Class::Type, self.type_end(index) - index),
+            b"function" | b"const" | b"case" => return None,
+            b"use" => {
+                let end = index + self.until(index, &[b";", b"{"]);
+                (Class::Traits, self.past(end).max(end) - index)
+            }
+            _ => (Class::Type, self.type_end(index) - index),
+        })
+    }
+
+    /// True for a word that begins the declaration of a type.
+    fn declares(&self, index: usize) -> bool {
+        let named = self.is_word(index + 1);
+        match self.lower(index).as_slice() {
+            b"class" | b"interface" | b"trait" => named,
+            b"enum" => named && matches!(self.lower(index + 2).as_slice(), b"{" | b":" | b"implements"),
+            _ => false,
+        }
+    }
+
+    fn keyword(&mut self, index: usize, word: &[u8]) -> Option<(Class, usize)> {
+        let begins = self.begins();
+        let before = if index > 0 { self.lower(index - 1) } else { Vec::new() };
+        let follows = self.lower(index + 1);
+        let next = follows.as_slice();
+        let made = self.last == Class::Keyword && before == b"new";
+        let function = matches!(next, b"function" | b"fn");
+        Some(match word {
+            // `new class`, `new #[A] readonly class`
+            b"class" if made || matches!(next, b"{" | b"(" | b"extends" | b"implements") => {
+                let top = self.top();
+                (top.body, top.header) = (Some(Bracket::Members), true);
+                (Class::Keyword, 1)
+            }
+            b"readonly" if made => (Class::Modifier, 1),
+            _ if made => return None,
+            b"class" | b"interface" | b"trait" | b"enum" if self.declares(index) => {
+                let top = self.top();
+                (top.body, top.header) = (Some(Bracket::Members), true);
+                (Class::Keyword, 1)
+            }
+            b"abstract" | b"final" | b"readonly" if next != b"(" => (Class::Modifier, 1),
+            // `static fn`
+            b"static" if function => {
