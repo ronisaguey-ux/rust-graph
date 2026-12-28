@@ -388,3 +388,94 @@ impl<'s, S: Sink> Writer<'s, S> {
         let names = params_of(routine);
         if !names.is_empty() {
             self.bind(&names, from, line, false);
+        }
+        self.params(&routine.params);
+        let around = self.handed.replace(Vec::new());
+        self.run(&routine.body, routine.silent);
+        atoms.extend(std::mem::replace(&mut self.handed, around).unwrap_or_default());
+        if !alone {
+            self.sink.event("[\"j\"]");
+        }
+    }
+
+    /// `callee(args)`
+    fn called(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
+        let (path, receiver, line) = match &callee.node {
+            // `this(a)`: another constructor of the type.
+            Node::Name(name) if name == "self" => (self.class(), "0".to_string(), callee.line),
+            Node::Name(name) => (name.trim_start_matches('.').to_string(), "0".to_string(), callee.line),
+            Node::Member(base, name, line) => {
+                (callee_path(callee).unwrap_or_else(|| format!(".{name}")), self.merge(base), *line)
+            }
+            _ => (String::new(), String::new(), callee.line),
+        };
+        // `f(x)(y)`: what is called has no name to follow.
+        if path.is_empty() {
+            self.value(callee, atoms);
+            args.iter().for_each(|arg| self.value(arg, atoms));
+            return;
+        }
+        let index = self.sink.call(path, line);
+        let from = origin(callee);
+        let values: Vec<String> = args.iter().map(|arg| self.argument(arg, &from)).collect();
+        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+    }
+
+    /// `value`, `name: value`, `() { ... }`
+    fn argument(&mut self, arg: &Expr, from: &str) -> String {
+        match &arg.node {
+            Node::Pair(key, value) => match &key.node {
+                Node::Declared(_, name) => {
+                    let value = self.argument(value, from);
+                    format!("[\"k\",{},{value}]", quoted(name))
+                }
+                _ => self.merge(arg),
+            },
+            Node::Routine(routine) if routine.name.is_none() => {
+                let mut atoms = Vec::new();
+                self.closure(routine, from, arg.line, &mut atoms);
+                merged(atoms)
+            }
+            _ => self.merge(arg),
+        }
+    }
+
+    fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {
+        if let Some((name, routine)) = defined(target, value) {
+            return self.define(name, routine, expr, routine.silent);
+        }
+        let made = made(value);
+        let value = self.merge(value);
+        let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
+        self.targets(target, &mut names, &mut calls, &mut weak);
+        self.effect(&merged(calls), expr.line);
+        self.bind(&names, &value, expr.line, weak);
+        if let Node::Declared(None, name) = &target.node {
+            self.typed(name, made);
+        }
+    }
+
+    /// The names an assignment stores into, and the calls made to get there. It
+    /// is weak when what the name held before is still in it.
+    fn targets(&mut self, target: &Expr, names: &mut Vec<String>, calls: &mut Vec<String>, weak: &mut bool) {
+        match (&target.node, target.path()) {
+            (_, Some(path)) if path.starts_with('.') || path.contains('(') => *weak = true,
+            (_, Some(path)) => names.push(path),
+            (Node::Declared(of, name), _) => {
+                self.typed(name, of.as_deref().and_then(Expr::path));
+                names.push(name.clone());
+            }
+            (Node::Merge(items), _) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
+            (Node::Index(base, inner), _) => {
+                inner.iter().for_each(|inner| self.calls_in(inner, calls));
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            (Node::Member(base, ..), _) => {
+                *weak = true;
+                self.targets(base, names, calls, weak);
+            }
+            _ => self.calls_in(target, calls),
+        }
+    }
+}
