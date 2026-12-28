@@ -1,6 +1,6 @@
-//! The tree both readers of D, Dart, Groovy, PowerShell, Swift, Perl, Solidity and Zig build,
+//! The tree both readers of Awk, D, Dart, Groovy, PowerShell, Swift, Perl, Solidity and Zig build,
 //! each pair for its own language: `src/parser/d.rs` from tokens and
-//! `src/deep_facts/d.rs` from the CST. What it records is in `d_record.rs`,
+//! `src/deep_facts/d.rs` from the CST. What it records is in `awk_record.rs`, `d_record.rs`,
 //! `dart_record.rs`, `groovy_record.rs`, `powershell_record.rs`, `swift_record.rs`, `perl_record.rs`,
 //! `solidity_record.rs` and `zig_record.rs`.
 

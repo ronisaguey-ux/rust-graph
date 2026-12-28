@@ -64,6 +64,10 @@ pub(crate) mod zig_scan;
 pub(crate) mod solidity_scan;
 #[path = "../crates/deep-grammars/src/batch_d/solidity_tokens.rs"]
 pub(crate) mod solidity_tokens;
+#[path = "../crates/deep-grammars/src/batch_d/awk_scan.rs"]
+pub(crate) mod awk_scan;
+#[path = "../crates/deep-grammars/src/batch_d/awk_tokens.rs"]
+pub(crate) mod awk_tokens;
 
 /// The COBOL cutter, one for both readers.
 #[path = "../crates/deep-grammars/src/batch_f/cobol_lines.rs"]
