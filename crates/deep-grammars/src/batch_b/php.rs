@@ -393,358 +393,56 @@ fn infix(level: Level) -> Kind {
         Level::Shift => SHIFT,
         Level::Plus => PLUS,
         Level::Times => TIMES,
-        }
-        _ => {}
     }
-    let start = c.pos();
-    while !c.at_end() {
-        match c.peek() {
-            b'\n' => {
-                c.bump();
-                if heredoc_terminator(c, &marker) {
-                    break;
-                }
-            }
-            b'{' if c.peek_at(1) == b'$' => break,
-            b'$' if c.peek_at(1) == b'{' || is_word_start(c.peek_at(1)) => break,
-            b'\\' => c.bump_n(2),
-            _ => c.bump(),
-        }
-    }
-    if c.pos() == start {
-        c.bump();
-    }
-    DQUOTE_TEXT
 }
 
-/// The marker's line starts here: indentation, the marker, and no word byte
-/// after it (`EOT;`, `EOT,` and a bare `EOT` all close a heredoc).
-fn heredoc_terminator(c: &Cursor, marker: &[u8]) -> bool {
-    if c.pos() != 0 && c.behind(1) != b'\n' {
-        return false;
-    }
-    let rest = c.rest();
-    let mut at = 0;
-    while matches!(rest.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    rest.get(at..).is_some_and(|tail| tail.starts_with(marker)) && !rest.get(at + marker.len()).is_some_and(|byte| is_word_byte(*byte))
-}
-
-/// Bytes from the cursor through the terminator's marker.
-fn terminator_width(c: &Cursor, marker: &[u8]) -> usize {
-    let rest = c.rest();
-    let mut at = 0;
-    while matches!(rest.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    at + marker.len()
-}
-
-fn open_field() {
-    FIELDS.with(|fields| fields.borrow_mut().push(0));
-}
-
-fn close_field() {
-    FIELDS.with(|fields| {
-        fields.borrow_mut().pop();
-    });
-}
-
-fn with_field(change: impl FnOnce(&mut u32)) {
-    FIELDS.with(|fields| {
-        if let Some(depth) = fields.borrow_mut().last_mut() {
-            change(depth);
-        }
-    });
-}
-
-#[inline]
-fn is_word_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
-}
-
-#[inline]
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
-}
-
-fn word(c: &mut Cursor) -> Kind {
-    let start = c.rest();
-    let length = c.eat_while(is_word_byte);
-    let text = &start[..length];
-    // A word after `->`, `?->` or `::` is a name, whatever it spells:
-    // `$this->namespace`, `$a->list()`, `Foo::class`.
-    if matches!(c.previous(), ARROW | NULLSAFE | COLONCOLON | KW_FUNCTION) {
-        return IDENT;
-    }
-    // `f(name: 1)`, `f(default: false)`: a keyword before a `:` right after an
-    // argument opener or a comma is a named argument's name.
-    if matches!(c.previous(), LPAREN | COMMA) && named_argument_ahead(c) {
-        return IDENT;
-    }
-    keyword(text)
-}
-
+/// The kind of a keyword, which may be written in any case: `yield from` and
+/// `static fn` are one.
 fn keyword(text: &[u8]) -> Kind {
-    match text {
-        b"abstract" => KW_ABSTRACT,
-        b"and" => KW_AND,
-        b"array" => KW_ARRAY,
-        b"as" => KW_AS,
-        b"break" => KW_BREAK,
-        b"case" => KW_CASE,
-        b"catch" => KW_CATCH,
+    let text = text.to_ascii_lowercase();
+    let end = text.iter().position(|byte| !byte.is_ascii_alphabetic()).unwrap_or(text.len());
+    match &text[..end] {
         b"class" => KW_CLASS,
-        b"clone" => KW_CLONE,
-        b"const" => KW_CONST,
-        b"continue" => KW_CONTINUE,
-        b"declare" => KW_DECLARE,
-        b"default" => KW_DEFAULT,
-        b"do" => KW_DO,
-        b"echo" => KW_ECHO,
-        b"else" => KW_ELSE,
-        b"elseif" => KW_ELSEIF,
-        b"empty" => KW_EMPTY,
-        b"enddeclare" => KW_ENDDECLARE,
-        b"endfor" => KW_ENDFOR,
-        b"endforeach" => KW_ENDFOREACH,
-        b"endif" => KW_ENDIF,
-        b"endswitch" => KW_ENDSWITCH,
-        b"endwhile" => KW_ENDWHILE,
-        b"enum" => KW_ENUM,
-        b"extends" => KW_EXTENDS,
-        b"false" => KW_FALSE,
-        b"final" => KW_FINAL,
-        b"finally" => KW_FINALLY,
-        b"fn" => KW_FN,
-        b"for" => KW_FOR,
-        b"foreach" => KW_FOREACH,
-        b"from" => KW_FROM,
-        b"function" => KW_FUNCTION,
-        b"global" => KW_GLOBAL,
-        b"goto" => KW_GOTO,
-        b"if" => KW_IF,
-        b"implements" => KW_IMPLEMENTS,
-        b"include" => KW_INCLUDE,
-        b"include_once" => KW_INCLUDE_ONCE,
-        b"instanceof" => KW_INSTANCEOF,
-        b"insteadof" => KW_INSTEADOF,
         b"interface" => KW_INTERFACE,
-        b"isset" => KW_ISSET,
-        b"list" => KW_LIST,
-        b"match" => KW_MATCH,
-        b"namespace" => KW_NAMESPACE,
-        b"new" => KW_NEW,
-        b"null" => KW_NULL,
-        b"or" => KW_OR,
-        b"parent" => KW_PARENT,
-        b"print" => KW_PRINT,
-        b"private" => KW_PRIVATE,
-        b"protected" => KW_PROTECTED,
-        b"public" => KW_PUBLIC,
-        b"readonly" => KW_READONLY,
-        b"require" => KW_REQUIRE,
-        b"require_once" => KW_REQUIRE_ONCE,
-        b"return" => KW_RETURN,
-        b"self" => KW_SELF,
-        b"static" => KW_STATIC,
-        b"switch" => KW_SWITCH,
-        b"throw" => KW_THROW,
         b"trait" => KW_TRAIT,
-        b"true" => KW_TRUE,
-        b"try" => KW_TRY,
-        b"unset" => KW_UNSET,
-        b"use" => KW_USE,
-        b"var" => KW_VAR,
+        b"enum" => KW_ENUM,
+        b"function" => KW_FUNCTION,
+        b"fn" => KW_FN,
+        b"static" if text.ends_with(b"function") => KW_FUNCTION,
+        b"static" if text.ends_with(b"fn") => KW_FN,
+        b"static" => KW_STATIC,
+        b"const" => KW_CONST,
+        b"if" => KW_IF,
+        b"elseif" => KW_ELSEIF,
+        b"else" => KW_ELSE,
+        b"endif" => KW_ENDIF,
+        b"for" => KW_FOR,
+        b"endfor" => KW_ENDFOR,
+        b"foreach" => KW_FOREACH,
+        b"endforeach" => KW_ENDFOREACH,
+        b"as" => KW_AS,
         b"while" => KW_WHILE,
-        b"xor" => KW_XOR,
+        b"endwhile" => KW_ENDWHILE,
+        b"do" => KW_DO,
+        b"switch" => KW_SWITCH,
+        b"endswitch" => KW_ENDSWITCH,
+        b"case" => KW_CASE,
+        b"default" => KW_DEFAULT,
+        b"match" => KW_MATCH,
+        b"try" => KW_TRY,
+        b"catch" => KW_CATCH,
+        b"finally" => KW_FINALLY,
+        b"" | b"echo" => KW_ECHO,
+        b"return" => KW_RETURN,
         b"yield" => KW_YIELD,
-        _ => IDENT,
+        b"throw" => KW_THROW,
+        b"new" => KW_NEW,
+        b"unset" => KW_UNSET,
+        b"include" | b"require" => KW_INCLUDE,
+        _ => KW_EXTENDS,
     }
 }
 
-/// Whether the cursor is just past the name of `name:` — the byte after the
-/// spaces that follow is a colon that does not start a `::`.
-fn named_argument_ahead(c: &Cursor) -> bool {
-    let rest = c.rest();
-    let mut at = 0;
-    while matches!(rest.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    rest.get(at) == Some(&b':') && rest.get(at + 1) != Some(&b':')
-}
-
-/// `//` or `#` to the end of the line, or to a `?>` that closes PHP inside it:
-/// PHP ends a one-line comment at the close tag, so the mode must see it.
-fn line_comment(c: &mut Cursor) {
-    while !c.at_end() && !matches!(c.peek(), b'\n' | b'\r') && !c.starts_with(b"?>") {
-        c.bump();
-    }
-}
-
-/// `/* ... */`. An unclosed one runs to the end of the file.
-fn block_comment(c: &mut Cursor) {
-    c.bump_n(2);
-    while !c.at_end() && !c.starts_with(b"*/") {
-        c.bump();
-    }
-    c.bump_n(2);
-}
-
-/// A single-quoted or backtick string from its quote: one token, and it may
-/// span lines, because PHP lets it.
-fn string(c: &mut Cursor) -> Kind {
-    let quote = c.peek();
-    c.bump();
-    loop {
-        match c.peek() {
-            0 if c.at_end() => return BAD_LITERAL,
-            b'\\' => c.bump_n(2),
-            byte if byte == quote => {
-                c.bump();
-                return STRING;
-            }
-            _ => c.bump(),
-        }
-    }
-}
-
-/// A heredoc or a nowdoc from `<<<`. A nowdoc's body is not code, so the whole
-/// thing is one `STRING` token; a heredoc opens the `HEREDOC` mode after the
-/// line that declares its marker, and its body becomes parts.
-fn heredoc(c: &mut Cursor) -> Kind {
-    let rest = c.rest();
-    let mut at = 3;
-    while matches!(rest.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    let quote = rest.get(at).copied().unwrap_or(0);
-    let quoted = matches!(quote, b'\'' | b'"');
-    if quoted {
-        at += 1;
-    }
-    let mark_start = at;
-    while at < rest.len() && is_word_byte(rest[at]) {
-        at += 1;
-    }
-    let marker = rest[mark_start..at].to_vec();
-    if marker.is_empty() {
-        c.bump_n(3);
-        return BAD_LITERAL;
-    }
-    if quoted && rest.get(at) == Some(&quote) {
-        at += 1;
-    }
-    while at < rest.len() && rest[at] != b'\n' {
-        at += 1;
-    }
-    if at >= rest.len() {
-        c.bump_n(rest.len());
-        return BAD_LITERAL;
-    }
-    at += 1;
-    if quote == b'\'' {
-        return nowdoc_body(c, at, &marker);
-    }
-    c.bump_n(at);
-    HEREDOC_MARKERS.with(|markers| markers.borrow_mut().push(marker));
-    tail_push();
-    HEREDOC_START
-}
-
-/// The body of a nowdoc: every line up to the marker's line, terminator and all,
-/// as one token.
-fn nowdoc_body(c: &mut Cursor, body: usize, marker: &[u8]) -> Kind {
-    let rest = c.rest();
-    let mut line = body;
-    loop {
-        let mut at = line;
-        while matches!(rest.get(at), Some(b' ' | b'\t')) {
-            at += 1;
-        }
-        if rest.get(at..).is_some_and(|tail| tail.starts_with(marker)) && !rest.get(at + marker.len()).is_some_and(|byte| is_word_byte(*byte)) {
-            c.bump_n(at + marker.len());
-            return STRING;
-        }
-        match rest[line..].iter().position(|&byte| byte == b'\n') {
-            Some(offset) => line += offset + 1,
-            None => {
-                c.bump_n(rest.len());
-                return BAD_LITERAL;
-            }
-        }
-    }
-}
-
-/// `(int)`, `(string)`, `(array)` and the rest, as one token.
-fn cast(c: &mut Cursor) -> Option<Kind> {
-    let rest = c.rest();
-    let mut at = 1;
-    while matches!(rest.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    let start = at;
-    while rest.get(at).is_some_and(|byte| is_word_byte(*byte)) {
-        at += 1;
-    }
-    let word = rest.get(start..at)?;
-    while matches!(rest.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    if rest.get(at) != Some(&b')') {
-        return None;
-    }
-    let known = matches!(
-        word,
-        b"int" | b"integer" | b"float" | b"double" | b"string" | b"binary" | b"bool" | b"boolean" | b"array" | b"object" | b"unset"
-    );
-    if !known {
-        return None;
-    }
-    c.bump_n(at + 1);
-    Some(CAST)
-}
-
-fn number(c: &mut Cursor) -> Kind {
-    if c.peek() == b'0' && matches!(c.peek_at(1), b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
-        c.bump_n(2);
-        c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        return NUMBER;
-    }
-    let mut float = false;
-    c.eat_while(|byte| byte.is_ascii_digit() || byte == b'_');
-    if c.peek() == b'.' && c.peek_at(1).is_ascii_digit() {
-        float = true;
-        c.bump();
-        c.eat_while(|byte| byte.is_ascii_digit() || byte == b'_');
-    }
-    if matches!(c.peek(), b'e' | b'E') && (c.peek_at(1).is_ascii_digit() || (matches!(c.peek_at(1), b'+' | b'-') && c.peek_at(2).is_ascii_digit())) {
-        float = true;
-        c.bump_n(2);
-        c.eat_while(|byte| byte.is_ascii_digit() || byte == b'_');
-    }
-    if float { FLOAT } else { NUMBER }
-}
-
-fn operator(c: &mut Cursor) -> Kind {
-    let (a, b, d) = (c.peek(), c.peek_at(1), c.peek_at(2));
-    let (kind, width) = match (a, b, d) {
-        (b'<', b'<', b'=') => (SHL_EQ, 3),
-        (b'>', b'>', b'=') => (SHR_EQ, 3),
-        (b'*', b'*', b'=') => (STARSTAR_EQ, 3),
-        (b'.', b'.', b'.') => (ELLIPSIS, 3),
-        (b'=', b'=', b'=') => (IDENTICAL, 3),
-        (b'!', b'=', b'=') => (NOT_IDENTICAL, 3),
-        (b'<', b'=', b'>') => (SPACESHIP, 3),
-        (b'?', b'-', b'>') => (NULLSAFE, 3),
-        (b'?', b'?', b'=') => (NULLISH_EQ, 3),
-        (b'>', b'>', _) => (SHR, 2),
-        (b'<', b'<', _) => (SHL, 2),
-        (b'*', b'*', _) => (STARSTAR, 2),
-        (b'-', b'>', _) => (ARROW, 2),
-        (b'=', b'>', _) => (FATARROW, 2),
-        (b':', b':', _) => (COLONCOLON, 2),
         (b'=', b'=', _) => (EQ, 2),
         (b'!', b'=', _) => (NE, 2),
         (b'<', b'>', _) => (ANGLE_NE, 2),
