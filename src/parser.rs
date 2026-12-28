@@ -29,6 +29,12 @@ mod d;
 pub(crate) mod d_record;
 #[path = "parser/d_tree.rs"]
 pub(crate) mod d_tree;
+#[path = "parser/dart.rs"]
+mod dart;
+#[path = "parser/dart_record.rs"]
+pub(crate) mod dart_record;
+#[path = "parser/dart_tree.rs"]
+pub(crate) mod dart_tree;
 #[path = "parser/groovy.rs"]
 mod groovy;
 #[path = "parser/groovy_record.rs"]
@@ -553,6 +559,10 @@ impl<'a> Parser<'a> {
             self.run_groovy();
             return self.facts;
         }
+        if self.lang.tag == "DART" {
+            self.run_dart();
+            return self.facts;
+        }
         if self.lang.tag == "SWIFT" {
             self.run_swift();
             return self.facts;
@@ -930,14 +940,6 @@ impl<'a> Parser<'a> {
             }
         }
         if self.lang.semicolons {
-            // Dart metadata annotations (`@override`, `@pragma(...)`,
-            // `@Deprecated(...)`) carry no trailing semicolon. Left open across
-            // the newline, they merged with the following declaration, shifting
-            // its event line onto the annotation and hiding `extension`/`class`
-            // heads behind `@patch`/`@Since`.
-            if self.lang.tag == "DART" && self.dart_annotation_alone(&self.stmt) {
-                self.end_statement();
-            }
             return;
         }
         // `import kotlin.test.*` above a declaration: a star import is a whole
@@ -2884,19 +2886,12 @@ impl<'a> Parser<'a> {
         }
         if last.kind == Kind::Op {
             let raw = self.raw(&last);
-            let dart_block_op = self.lang.tag == "DART"
-                && (raw == b">>"
-                    || (raw == b"?" && self.class_head(&self.stmt).is_some())
-                    || (raw == b"*"
-                        && self.stmt.len() >= 2
-                        && matches!(self.word_at(&self.stmt, self.stmt.len() - 2).as_deref(), Some("sync" | "async"))));
             if raw != b")"
                 && raw != b">"
                 && !(matches!(self.lang.tag, "RS" | "TS" | "TSX" | "CS" | "JAVA") && raw == b">>")
                 && !(self.lang.tag == "JAVA" && raw == b">>>")
                 // `where T : IStore? {`: no C# value opens with a brace.
                 && !(self.lang.tag == "CS" && raw == b"?")
-                && !dart_block_op
                 && raw != b"]"
                 && raw != b"}"
             {
@@ -2921,14 +2916,6 @@ impl<'a> Parser<'a> {
                     return true;
                 }
             }
-        }
-        // Dart constructor with initializer list before body (`Ctor(...) : _a = b {`):
-        // the `=` belongs to the initializer list, so `{` opens the constructor body
-        // unless preceded by `<...>` (a typed map/set literal like `_m = <K, V>{}`).
-        // Checked before `VALUE_FOLLOWS` so a trailing identifier named `type` or `val`
-        // in `: flags = a | type {` still opens the constructor body.
-        if self.lang.tag == "DART" && self.dart_ctor_init_body(&last) {
-            return true;
         }
         let last_word = self.word_at(&self.stmt, self.stmt.len() - 1);
         // `int sides() const {`: in C++ a trailing `const` before `{` qualifies
@@ -2968,44 +2955,6 @@ impl<'a> Parser<'a> {
             }
         }
         !(assign.is_some() && !self.is_op(&last, b")"))
-    }
-
-    /// Whether `self.stmt` is a Dart constructor header with a `: field = expr`
-    /// initializer list ready to open its `{` body (not a `<K, V>{}` literal).
-    fn dart_ctor_init_body(&self, last: &Token) -> bool {
-        if self.is_op(last, b">") || self.is_op(last, b">>") {
-            return false;
-        }
-        let mut depth = 0i32;
-        let mut saw_paren = false;
-        let mut saw_colon = false;
-        let mut saw_assign = false;
-        for tok in &self.stmt {
-            if tok.kind == Kind::Op {
-                match self.raw(tok) {
-                    b"(" | b"[" | b"{" => depth += 1,
-                    b")" | b"]" | b"}" => {
-                        if depth > 0 {
-                            depth -= 1;
-                            if depth == 0 && self.raw(tok) == b")" {
-                                saw_paren = true;
-                            }
-                        }
-                    }
-                    b"=" if depth == 0 => {
-                        if !saw_colon {
-                            return false;
-                        }
-                        saw_assign = true;
-                    }
-                    b":" if depth == 0 && saw_paren && !saw_colon => {
-                        saw_colon = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        saw_colon && saw_assign && self.c_style_head(&self.stmt).is_some()
     }
 
     /// Whether `self.stmt` is a Kotlin assignment (`lhs = rhs`) whose RHS ends
@@ -4320,7 +4269,7 @@ impl<'a> Parser<'a> {
                 key = format!("{stem}#{n}");
             }
         }
-        let visibility = self.visibility(&name, &owner, line);
+        let visibility = self.visibility(&name, line);
         self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, visibility, ..Symbol::default() });
         self.facts.symbols.len() - 1
     }
@@ -4361,12 +4310,8 @@ impl<'a> Parser<'a> {
 
     /// Whether a declaration is exported API. Conservative by construction:
     /// anything this reader cannot justify stays private.
-    fn visibility(&self, name: &str, owner: &str, line: u32) -> u8 {
+    fn visibility(&self, name: &str, line: u32) -> u8 {
         match self.lang.tag {
-            "DART" => {
-                let owner_private = owner.split('.').any(|part| part.starts_with('_'));
-                if name.starts_with('_') || owner_private { VIS_PRIVATE } else { VIS_PUBLIC }
-            }
             // `pub(crate)` is not API: the word is `pub` but the line also
             // opens a restriction group.
             "RS" => {
@@ -7532,63 +7477,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Whether `toks` consists solely of one or more complete Dart metadata
-    /// annotations (`@override`, `@a.b`, `@pragma(...)`, `@Foo<T>(...)`).
-    fn dart_annotation_alone(&self, toks: &[Token]) -> bool {
-        if toks.is_empty() || !self.is_op(&toks[0], b"@") {
-            return false;
-        }
-        let mut at = 0;
-        while at < toks.len() {
-            if !self.is_op(&toks[at], b"@") {
-                return false;
-            }
-            at += 1;
-            if self.word_at(toks, at).is_none() {
-                return false;
-            }
-            at += 1;
-            while toks.get(at).is_some_and(|t| self.is_op(t, b".")) && self.word_at(toks, at + 1).is_some() {
-                at += 2;
-            }
-            if toks.get(at).is_some_and(|t| self.is_op(t, b"<")) {
-                let mut depth = 0i32;
-                let mut closed = None;
-                for (j, tok) in toks[at..].iter().enumerate() {
-                    match self.raw(tok) {
-                        b"<" => depth += 1,
-                        b">" => {
-                            depth -= 1;
-                            if depth == 0 {
-                                closed = Some(at + j + 1);
-                                break;
-                            }
-                        }
-                        b">>" => {
-                            depth -= 2;
-                            if depth <= 0 {
-                                closed = Some(at + j + 1);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                match closed {
-                    Some(next) => at = next,
-                    None => return false,
-                }
-            }
-            if toks.get(at).is_some_and(|t| self.is_op(t, b"(")) {
-                match self.group_at(toks, at) {
-                    Some((_, close)) => at = close + 1,
-                    None => return false,
-                }
-            }
-        }
-        true
-    }
-
     /// `ret name(args) ... {` where no keyword says it is a function.
     fn c_style_head(&self, toks: &[Token]) -> Option<Head> {
         // Go functions always open with `func` (`keyword_head`), never C-style
@@ -7610,10 +7498,10 @@ impl<'a> Parser<'a> {
         // Skip leading modifiers (`private protected override (A, B) F()`):
         // otherwise a modifier before a tuple return type looks like `name(`.
         let mut mod_skip = self.skip_modifiers(toks);
-        // Java/Dart: `@Bean(name = "x") public Object make() {`, `@pragma(...) external T f()`.
+        // `@Bean(name = "x") public Object make() {`.
         // The annotation's own parenthesised group is the first `name(` in the statement,
-        // and it named the method `Bean`/`pragma`. Annotations before a declaration name nothing.
-        if matches!(self.lang.tag, "JAVA" | "DART") {
+        // and it named the method `Bean`. Annotations before a declaration name nothing.
+        if self.lang.tag == "JAVA" {
             mod_skip += self.skip_java_annotations(&toks[mod_skip..]);
         }
         if self.lang.tag == "OBJC" {
@@ -9513,7 +9401,7 @@ impl<'a> Parser<'a> {
     /// Kotlin/Scala alone, so `val[i] = x` in JS stays a subscript assignment.
     fn decl_word(tag: &str, word: &str) -> bool {
         match tag {
-            "JS" | "TS" | "JSX" | "TSX" | "GO" | "CS" | "DART" => {
+            "JS" | "TS" | "JSX" | "TSX" | "GO" | "CS" => {
                 matches!(word, "const" | "let" | "var")
             }
             "KT" | "SCALA" => matches!(word, "const" | "val" | "var"),
@@ -10137,7 +10025,7 @@ val :+ = scala.collection.:+
 
     #[test]
     fn dart_metadata_annotations_end_at_newline_and_preserve_decl_lines() {
-        let dart_src = b"class Platform {\n  @pragma(\"vm:platform-const\")\n  @pragma(\"vm:shared\")\n  static final operatingSystem = _Platform.operatingSystem;\n\n  @Deprecated(\n    'Use newName instead.',\n  )\n  final int oldName;\n}\n@patch\nextension Ext on Object {\n  int get v => 1;\n}\n";
+        let dart_src = b"class Platform {\n  @pragma(\"vm:platform-const\")\n  @pragma(\"vm:shared\")\n  static final operatingSystem = _Platform.operatingSystem;\n\n  @Deprecated(\n    'Use newName instead.',\n  )\n  final int oldName = 1;\n}\n@patch\nextension Ext on Object {\n  int get v => 1;\n}\n";
         let dart_lang = crate::langs::by_content("dart", dart_src).unwrap();
         let facts = parse(dart_src, dart_lang);
         let top = facts.symbols.iter().find(|s| s.name.is_empty()).expect("top");
@@ -10147,7 +10035,7 @@ val :+ = scala.collection.:+
             top.events
         );
         assert!(
-            top.events.contains("[\"x\",9,"),
+            top.events.contains("[\"a\",9,[\"oldName\"]"),
             "oldName should stamp on line 9, not line 6: {}",
             top.events
         );

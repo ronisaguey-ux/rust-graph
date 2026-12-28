@@ -48,7 +48,6 @@ const RS_NOISE: [&str; 20] = [
 const GO_NOISE: [&str; 14] = [
     "if", "else", "for", "return", "var", "const", "type", "defer", "go", "chan", "select", "switch", "case", "default",
 ];
-const NAMED_ARGS_WITH_COLON: [&str; 2] = ["DART", "EX"];
 /// Kotlin's own keywords, which name no value. [`NOISE`] mixes in words of
 /// other languages that are ordinary names here: skipping them lost the callee
 /// of `yield(x)`, `async { … }` and `text.let { … }`. A keyword with a
@@ -574,7 +573,7 @@ impl Emit<'_> {
         let _probe = prof::on().then(|| prof::Probe::enter(6));
         if let Some(name) = self.word(0) {
             let colon = self.op_byte(1) == b':'
-                && (NAMED_ARGS_WITH_COLON.contains(&self.lang.tag)
+                && (self.lang.tag == "EX"
                     || (self.lang.tag == "CS" && self.csharp_attribute_args()))
                 && (self.lang.tag != "EX"
                     || self.tok(0).zip(self.tok(1)).is_some_and(|(k, c)| k.end == c.start));
