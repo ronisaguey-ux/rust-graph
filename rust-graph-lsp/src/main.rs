@@ -318,3 +318,261 @@ fn handle_request(index: &Index, root: &Path, settings: &Settings, req: &Request
             Ok(serde_json::to_value(resolved).map_err(|e| e.to_string())?)
         }
         other => Err(format!("method not found: {other}")),
+    }
+}
+
+fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
+    let (initialize_id, init_params) = connection
+        .initialize_start()
+        .map_err(|e| format!("initialize: {e}"))?;
+
+    let mut root = initial_root(&init_params, options.root.clone());
+    if let Ok(canon) = std::fs::canonicalize(&root) {
+        root = canon;
+    }
+    let settings = settings_from(&init_params, &options);
+
+    let bin = find_graph_bin();
+    let load_started = Instant::now();
+    let (mut index, mut load_error) = match &options.graph {
+        Some(graph) => {
+            let graph_path = if graph.is_absolute() { graph.clone() } else { root.join(graph) };
+            match Index::from_graph_file(&graph_path, &root) {
+                Ok(index) => (index, None),
+                Err(err) => (Index::empty(&root), Some(format!("--graph {}: {err}", graph_path.display()))),
+            }
+        }
+        None => match build_index(&root, &bin) {
+            Ok(index) => (index, None),
+            Err(err) => (Index::empty(&root), Some(err)),
+        },
+    };
+    if load_error.is_none() && options.graph.is_some() {
+        log(&format!(
+            "loaded {} in {} ms ({} symbols, {} edges, {} files)",
+            options.graph.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            load_started.elapsed().as_millis(),
+            index.symbols_by_id.len(),
+            index.edges_by_caller.values().map(|v| v.len()).sum::<usize>(),
+            index.files_by_path.len()
+        ));
+    }
+    if let Some(err) = load_error.take() {
+        log(&format!("initial index load failed: {err}"));
+        log_to_client(&connection, format!("rust-graph: initial index load failed: {err}"));
+    }
+
+    let mut capabilities = json!({
+        "textDocumentSync": if settings.live { 2 } else { 1 },
+        "definitionProvider": true,
+        "referencesProvider": true,
+        "documentSymbolProvider": true,
+        "workspaceSymbolProvider": true,
+        "callHierarchyProvider": true,
+        "hoverProvider": true,
+    });
+    if settings.rename {
+        capabilities["renameProvider"] = json!({ "prepareProvider": true });
+    }
+    if settings.completion {
+        capabilities["completionProvider"] = json!({ "resolveProvider": true, "triggerCharacters": ["."] });
+    }
+    let init_result = json!({
+        "capabilities": capabilities,
+        "serverInfo": { "name": "rust-graph-lsp", "version": env!("CARGO_PKG_VERSION") }
+    });
+    connection
+        .initialize_finish(initialize_id, init_result)
+        .map_err(|e| format!("initialize finish: {e}"))?;
+
+    let mut last_errors: HashSet<String> = HashSet::new();
+    publish_all(&connection, &index, &root, &mut last_errors);
+
+    let mut watcher: Option<Watcher> = if options.rebuild_on_save || settings.live {
+        Some(Watcher::start(
+            root.clone(),
+            Some(bin.clone()),
+            Index::empty(&root),
+            Duration::from_millis(250),
+        ))
+    } else {
+        None
+    };
+
+    let mut documents: HashMap<String, String> = HashMap::new();
+    let mut shutdown_requested = false;
+    loop {
+        match connection.receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(Message::Request(req)) => {
+                if connection.handle_shutdown(&req).map_err(|e| format!("shutdown: {e}"))? {
+                    shutdown_requested = true;
+                    continue;
+                }
+                let result = handle_request(&index, &root, &settings, &req);
+                match result {
+                    Ok(value) => send(&connection, Message::Response(Response::new_ok(req.id, value))),
+                    Err(err) => send(
+                        &connection,
+                        Message::Response(Response::new_err(
+                            req.id,
+                            ErrorCode::InvalidParams as i32,
+                            err,
+                        )),
+                    ),
+                }
+            }
+            Ok(Message::Notification(notif)) => {
+                if notif.method == "exit" {
+                    break;
+                }
+                match notif.method.as_str() {
+                    "textDocument/didOpen" => {
+                        if let Some(td) = notif.params.get("textDocument") {
+                            let text = td.get("text").and_then(Value::as_str).unwrap_or("");
+                            if let Some(uri) = td.get("uri").and_then(Value::as_str) {
+                                if let Ok(u) = serde_json::from_value::<lsp_types::Uri>(Value::String(uri.to_string())) {
+                                    if let Ok(rel) = rel_from_uri(&u, &root) {
+                                        documents.insert(rel.clone(), text.to_string());
+                                        publish_one(&connection, &index, &root, &rel, &mut last_errors);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "textDocument/didChange" => {
+                        if let Some(td) = notif.params.get("textDocument") {
+                            if let Some(uri) = td.get("uri").and_then(Value::as_str) {
+                                if let Ok(u) = serde_json::from_value::<lsp_types::Uri>(Value::String(uri.to_string())) {
+                                    if let Ok(rel) = rel_from_uri(&u, &root) {
+                                        let mut live_text = documents
+                                            .get(&rel)
+                                            .cloned()
+                                            .unwrap_or_else(|| std::fs::read_to_string(root.join(&rel)).unwrap_or_default());
+                                        let changes: Vec<Value> = notif
+                                            .params
+                                            .get("contentChanges")
+                                            .and_then(Value::as_array)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        if settings.live {
+                                            match live::live_change(&mut index, &root, &bin, &rel, &mut live_text, &changes) {
+                                                Ok(()) => {
+                                                    documents.insert(rel.clone(), live_text);
+                                                    publish_one(&connection, &index, &root, &rel, &mut last_errors);
+                                                }
+                                                Err(err) => {
+                                                    log(&format!("live update failed for {rel}: {err}"));
+                                                    log_to_client(&connection, format!("rust-graph: live update failed: {err}"));
+                                                }
+                                            }
+                                        } else {
+                                            live::apply_changes(&mut live_text, &changes);
+                                            documents.insert(rel, live_text);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "textDocument/didSave" => {
+                        if let Some(uri) = notif.params.get("textDocument").and_then(|td| td.get("uri")).and_then(Value::as_str) {
+                            if let Ok(u) = serde_json::from_value::<lsp_types::Uri>(Value::String(uri.to_string())) {
+                                if let Ok(rel) = rel_from_uri(&u, &root) {
+                                    publish_one(&connection, &index, &root, &rel, &mut last_errors);
+                                }
+                            }
+                        }
+                        if settings.live {
+                            if let Some(td) = notif.params.get("textDocument") {
+                                if let Some(uri) = td.get("uri").and_then(Value::as_str) {
+                                    if let Ok(u) = serde_json::from_value::<lsp_types::Uri>(Value::String(uri.to_string())) {
+                                        if let Ok(rel) = rel_from_uri(&u, &root) {
+                                            let text = documents
+                                                .get(&rel)
+                                                .cloned()
+                                                .unwrap_or_else(|| std::fs::read_to_string(root.join(&rel)).unwrap_or_default());
+                                            documents.insert(rel, text);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(w) = watcher.as_ref() {
+                            w.trigger();
+                        }
+                    }
+                    "textDocument/didClose" => {
+                        if let Some(uri) = notif.params.get("textDocument").and_then(|td| td.get("uri")).and_then(Value::as_str) {
+                            if let Ok(u) = serde_json::from_value::<lsp_types::Uri>(Value::String(uri.to_string())) {
+                                if let Ok(rel) = rel_from_uri(&u, &root) {
+                                    documents.remove(&rel);
+                                }
+                            }
+                        }
+                    }
+                    "textDocument/didChangeWatchedFiles" => {
+                        if let Some(w) = watcher.as_ref() {
+                            w.trigger();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Message::Response(_resp)) => {}
+            Err(err) => {
+                if err.is_disconnected() {
+                    break;
+                }
+            }
+        }
+        if let Some(w) = watcher.as_ref() {
+            while let Some(event) = w.poll() {
+                match event {
+                    WatchResult::Rebuilt { index: fresh, duration_ms } => {
+                        let symbols = fresh.symbols_by_id.len();
+                        let files = fresh.files_by_path.len();
+                        index = fresh;
+                        log(&format!(
+                            "rebuild on save: {duration_ms} ms ({} symbols, {} files)",
+                            symbols, files
+                        ));
+                        log_to_client(&connection, format!("rust-graph: rebuilt graph in {duration_ms} ms ({symbols} symbols)"));
+                        publish_all(&connection, &index, &root, &mut last_errors);
+                    }
+                    WatchResult::Failed { error } => {
+                        log(&format!("rebuild failed, keeping previous index: {error}"));
+                        log_to_client(&connection, format!("rust-graph: rebuild failed, keeping previous index: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    drop(watcher);
+    if shutdown_requested {
+        Ok(())
+    } else {
+        Err("exited without shutdown".to_string())
+    }
+}
+
+fn main() {
+    let options = match parse_args() {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
+    let (connection, io_threads) = Connection::stdio();
+    match main_loop(connection, options) {
+        Ok(()) => {
+            let _ = io_threads.join();
+            std::process::exit(0);
+        }
+        Err(err) => {
+            log(&err);
+            drop(io_threads);
+            std::process::exit(1);
+        }
+    }
+}
