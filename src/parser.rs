@@ -9044,7 +9044,10 @@ impl<'a> Parser<'a> {
                 match self.raw(token) {
                     b"(" | b"[" | b"<" => depth += 1,
                     b")" | b"]" | b">" => depth -= 1,
-                    b":" if depth == 0 => {
+                    // Tcl has no `name: type = value` annotation syntax; a single `:`
+                    // before `=` (e.g., prose inside a critcl C comment or braced word
+                    // continued into `int r = TCL_OK;`) must not truncate the target.
+                    b":" if depth == 0 && self.lang.tag != "TCL" => {
                         end = index;
                         break;
                     }
