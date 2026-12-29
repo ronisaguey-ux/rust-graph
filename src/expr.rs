@@ -3221,8 +3221,8 @@ impl Emit<'_> {
                     if matches!(raw, b";" | b"&" | b"|" | b"||" | b"&&" | b"|&" | b"(" | b"{" | b"\x60") {
                         return true;
                     }
-                    if raw == b"=" && i >= 3 && self.toks[i - 3].kind == Kind::Ident {
-                        i -= 3;
+                    if raw == b"=" && !gap.is_empty() && i >= 2 && self.toks[i - 2].kind == Kind::Ident {
+                        i -= 2;
                         continue;
                     }
                     return false;
@@ -3301,12 +3301,13 @@ impl Emit<'_> {
             let pattern = self.src[..ident_start].ends_with(b"*.");
             let compares = self.src[..ident_start].ends_with(b" -")
                 && matches!(&self.src[ident_start..ident_end], b"eq" | b"ne" | b"gt" | b"ge" | b"lt" | b"le");
-            // `grep --color=never @rpath/x`: the value of an option.
-            let word_start = self.src[..ident_start].iter().rposition(|byte| byte.is_ascii_whitespace()).map_or(0, |space| space + 1);
-            let option = self.src[..ident_start].ends_with(b"=") && self.src[word_start..].starts_with(b"-");
+            // `grep --color=never @rpath/x`, `LC_ALL=C sort`, `local x=path y`:
+            // a bare word directly after `=` is an assignment or option value,
+            // never a command callee.
+            let assign_rhs = self.src[..ident_start].ends_with(b"=");
             // `mv $name.txt $to`: a value and the text after it.
             let value = self.src[..ident_start].ends_with(b"$") && self.src[ident_start..ident_end].contains(&b'.');
-            if prev_sep || next_sep || pattern || compares || option || value {
+            if prev_sep || next_sep || pattern || compares || assign_rhs || value {
                 return;
             }
         }
@@ -4382,5 +4383,29 @@ mod tests {
         let (vout, vcalls) = form("scala", "{ val (a: Int, b: Int) = pair; (a, b) }");
         assert!(!vcalls.iter().any(|c| c == "val"), "val (...) must not emit a call: {vcalls:?} ({vout})");
         assert!(!vout.contains(r#"["c",0,0,"#), "val (...) must not form a call: {vout}");
+    }
+
+    #[test]
+    fn shell_assignment_rhs_word_is_not_a_command_call() {
+        for (src, forbidden) in [
+            ("LC_ALL=C sort -u", "C"),
+            ("KUBE_FASTBUILD=true make ginkgo cross", "true"),
+            ("local list_refs_from=path remote=\"${1-}\"", "path"),
+            ("typeset completion_state=cmds fixture_output output", "cmds"),
+            ("grep --color=never pattern file", "never"),
+        ] {
+            let (out, calls) = form("sh", src);
+            assert!(
+                !calls.iter().any(|c| c == forbidden),
+                "RHS word `{forbidden}` in `{src}` must not emit a call: {calls:?} ({out})"
+            );
+        }
+        // Empty env-var assignment (`LANG= ss -nat`) has whitespace after `=`,
+        // so the following command word remains a call.
+        let (out, calls) = form("sh", "LANG= env foo");
+        assert!(
+            calls.iter().any(|c| c == "env"),
+            "command after empty env assignment must still emit a call: {calls:?} ({out})"
+        );
     }
 }
