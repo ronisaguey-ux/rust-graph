@@ -241,6 +241,53 @@ impl<'a> Walker<'a> {
                 let call = self.child_of_kind(group, "call_expression")?;
                 Some(self.form(call))
             }
+            // `[] { ... }()`: an immediately-invoked lambda evaluates to the
+            // names in its body and any call arguments rather than `0`.
+            "call_expression" => {
+                let callee = children.iter().copied().find(|&child| !self.is_layout(child))?;
+                if self.kind(callee) != "lambda_expression" {
+                    return None;
+                }
+                let mut parts = Vec::new();
+                let mut stack = vec![callee];
+                while let Some(node) = stack.pop() {
+                    match self.kind(node) {
+                        "identifier" | "true" | "false" | "nullptr" | "int" | "bool" | "char" | "short" | "long" | "float" | "double" | "void" | "signed" | "unsigned" => {
+                            let name = self.text_string(node);
+                            if !name.is_empty() {
+                                let mut part = String::from("[\"n\",");
+                                push_string(&mut part, &name);
+                                part.push(']');
+                                parts.push(part);
+                            }
+                        }
+                        "number" => parts.push(String::from("0")),
+                        "scoped_type_name" | "qualified_expression" => {
+                            if let Some(path) = self.c_path(node) {
+                                let mut part = String::from("[\"n\",");
+                                push_string(&mut part, &path);
+                                part.push(']');
+                                parts.push(part);
+                            }
+                            if let Some(args) = self.child_of_kind(node, "template_arguments") {
+                                stack.push(args);
+                            }
+                        }
+                        _ => {
+                            for child in self.children(node).into_iter().rev() {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                }
+                if let Some(list) = self.child_of_kind(id, "arguments") {
+                    let args = self.c_item_form(&[list]);
+                    if args != "0" {
+                        parts.push(args);
+                    }
+                }
+                (!parts.is_empty()).then(|| mixed(parts))
+            }
             _ => None,
         }
     }

@@ -160,3 +160,21 @@ fn long_type_expressions_end() {
     let terms = "B<T> && ".repeat(4000);
     both("wide.cpp", &format!("template <class T> requires A<T> && {terms}C<T> void f(T t) {{ g(t); }}\n"), &[r#"["g",1"#]);
 }
+
+/// An immediately-invoked lambda keeps the names from its body.
+#[test]
+fn an_immediately_invoked_lambda_keeps_its_body_names() {
+    let body = r##"constexpr auto lut = [] {
+  std::array<int, 4> table{};
+  int count = 0;
+  bool ok = true;
+  for (int i = 0; i < 4; i++) {
+    if (ok) {
+      table[i] = count++;
+    }
+  }
+  return table;
+}();
+"##;
+    both("iife.hpp", body, &[r#"["a",1,["lut"]"#, r#"["n","table"]"#, r#"["n","int"]"#, r#"["n","bool"]"#]);
+}
