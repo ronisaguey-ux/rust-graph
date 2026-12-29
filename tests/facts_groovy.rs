@@ -143,3 +143,67 @@ fn a_statement_is_read_by_its_shape() {
     ];
     both("statements", body, &facts, &["Integer", "IOException"]);
 }
+
+#[test]
+fn typed_reassignment_and_default_param_keep_their_types() {
+    let body = "class Runner {
+    def field
+    Base typed
+    Runner() {
+        this.field = new Helper()
+        typed = new Sub()
+    }
+    def use(Helper param = null) {
+        def local
+        local = new Helper()
+        local.ping()
+        this.field.ping()
+        param.ping()
+        typed.handle()
+    }
+}
+class Base { void handle() {} }
+class Sub extends Base { void handle() {} }
+class Helper { void ping() {} }
+";
+    let facts = [
+        r#"["local.ping",11,"a.groovy:Helper.ping",null,0]"#,
+        r#"["self.field.ping",12,"a.groovy:Helper.ping",null,0]"#,
+        r#"["param.ping",13,"a.groovy:Helper.ping",null,0]"#,
+        r#"["typed.handle",14,"a.groovy:Base.handle",null,0]"#,
+    ];
+    both("typed_assign", body, &facts, &[]);
+}
+
+#[test]
+fn groovy_typed_variable_resolves_cross_file_without_explicit_import() {
+    let folder = format!("rg-groovy-xfile-{}", std::process::id());
+    let dir = std::env::temp_dir().join(folder);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(
+        dir.join("Helper.groovy"),
+        "class Helper {\n    void work() {}\n}\n",
+    )
+    .expect("helper written");
+    std::fs::write(
+        dir.join("Caller.groovy"),
+        "class Caller {\n    void run(Helper helper) {\n        helper.work()\n    }\n}\n",
+    )
+    .expect("caller written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let graph = String::from_utf8(out.stdout).expect("UTF-8 output");
+    assert!(
+        graph.contains(r#""callee":"Helper.groovy:Helper.work""#),
+        "expected cross-file typed-variable edge to Helper.work:\n{graph}"
+    );
+    assert!(
+        graph.contains(r#""strategy":"typed-variable""#),
+        "expected typed-variable strategy:\n{graph}"
+    );
+}

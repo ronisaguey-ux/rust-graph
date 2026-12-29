@@ -343,6 +343,9 @@ impl<'s, S: Sink> Writer<'s, S> {
             match &param.node {
                 Node::Declared(of, name) => self.typed(name, of.as_deref().and_then(Expr::path)),
                 Node::Assign(target, value, _) => {
+                    if let Node::Declared(of, name) = &target.node {
+                        self.typed(name, of.as_deref().and_then(Expr::path));
+                    }
                     let value = self.merge(value);
                     let mut names = Vec::new();
                     target.names(&mut names);
@@ -430,8 +433,17 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.targets(target, &mut names, &mut calls, &mut weak);
         self.effect(&merged(calls), expr.line);
         self.bind(&names, &value, expr.line, weak);
-        if let Node::Declared(None, name) = &target.node {
-            self.typed(name, made);
+        match &target.node {
+            Node::Declared(None, name) => self.typed(name, made),
+            Node::Name(name) if !self.types.contains_key(name) => self.typed(name, made),
+            Node::Member(..) => {
+                if let Some(path) = target.path().filter(|path| path.starts_with("self.") && path.matches('.').count() == 1) {
+                    if !self.types.contains_key(&path) {
+                        self.typed(&path, made);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

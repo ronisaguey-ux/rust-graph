@@ -1640,6 +1640,15 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 return Some((row, "typed-variable"));
             }
         }
+        // In Groovy, a variable's type may live in the same package or behind a
+        // star import that no explicit import row names.
+        if facts.tag == "GROOVY" {
+            if let Some(target) = self.jvm_type(file, class) {
+                if let Some(row) = self.method(target, class, name, 0) {
+                    return Some((row, "typed-variable"));
+                }
+            }
+        }
         None
     }
 
