@@ -80,6 +80,14 @@ impl<'a> Walker<'a> {
             return;
         }
         match kind {
+            "module_statement" | "program_statement" => {
+                let Some(name) = self.child_of_kind(id, "identifier").map(|name| self.fortran_name(name)) else { return };
+                let index = self.add_symbol(name, String::new(), KIND_MODULE, line, Vec::new());
+                reader.loops.clear();
+                reader.arrays.push(HashSet::new());
+                let (class, receiver) = (String::new(), String::new());
+                self.stack.push(Frame { node: id, symbol: index, class, receiver, container: true, defines: Some(index) });
+            }
             "subroutine_statement" | "function_statement" | "entry_statement" => {
                 let Some(name) = self.child_of_kind(id, "identifier").map(|name| self.fortran_name(name)) else { return };
                 let params = self.child_of_kind(id, "parameter_list").map_or_else(Vec::new, |list| self.fortran_names(list));
@@ -93,7 +101,7 @@ impl<'a> Walker<'a> {
             }
             "end_statement" => {
                 let what = self.fortran_end_word(id);
-                if matches!(&what[..], "" | "subroutine" | "function" | "procedure") && self.stack.len() > 1 {
+                if matches!(&what[..], "" | "subroutine" | "function" | "procedure" | "module" | "program") && self.stack.len() > 1 {
                     reader.loops.clear();
                     reader.arrays.pop();
                     self.fortran_close(self.end_line(id));

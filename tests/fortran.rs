@@ -146,3 +146,38 @@ fn a_call_reaches_a_procedure_in_another_file() {
     std::fs::remove_dir_all(&dir).expect("the directory is removed");
     holds(&String::from_utf8(out.stdout).expect("UTF-8 output"), &[r#"{"caller":"a.f:a","callee":"b.f:b","line":2"#]);
 }
+
+#[test]
+fn modules_and_programs_emit_named_module_symbols() {
+    let mod_body = "\
+module constants
+  implicit none
+  interface generic_op
+    module procedure impl_op
+  end interface
+  integer, parameter :: dp = 8
+contains
+  subroutine helper(x)
+    integer x
+    x = dp
+  end subroutine helper
+end module constants
+";
+    let record = flows("constants.f90", mod_body);
+    holds(&record, &[
+        r#""id":"constants.f90:constants","name":"constants","owner":"","file":"constants.f90","line":1,"end_line":12,"kind":"module","lang":"F90","params":[]"#,
+        r#""id":"constants.f90:helper","name":"helper","owner":"","file":"constants.f90","line":8,"end_line":11,"kind":"function","lang":"F90","params":["x"]"#,
+    ]);
+    assert!(!record.contains("impl_op"), "{record}");
+
+    let prog_body = "\
+program main
+  implicit none
+  call helper()
+end program main
+";
+    let prog_record = flows("main.f90", prog_body);
+    holds(&prog_record, &[
+        r#""id":"main.f90:main","name":"main","owner":"","file":"main.f90","line":1,"end_line":4,"kind":"module","lang":"F90","params":[]"#,
+    ]);
+}

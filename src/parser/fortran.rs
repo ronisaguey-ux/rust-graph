@@ -9,8 +9,8 @@
 //!
 //! `src/deep_facts/fortran.rs` writes the same record off the CST.
 
-use super::{Head, Kind, Parser, Token};
-use crate::facts::{Call, Import, IMPORT_MODULE, IMPORT_STAR, KIND_FUNCTION};
+use super::{Frame, FrameKind, Head, Kind, Parser, Token};
+use crate::facts::{Call, Import, IMPORT_MODULE, IMPORT_STAR, KIND_FUNCTION, KIND_MODULE};
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -89,6 +89,9 @@ impl<'a> Parser<'a> {
                 stmt.clear();
                 if end {
                     self.last_line = token.line;
+                    while self.frames.len() > 1 {
+                        self.pop_frame();
+                    }
                     return;
                 }
             } else {
@@ -199,6 +202,30 @@ impl<'a> Parser<'a> {
                 if let Some(file) = stmt.get(1).filter(|token| token.kind == Kind::Str) {
                     let module = self.string_value(file);
                     self.facts.imports.push(Import { line, module, kind: IMPORT_STAR, ..Import::default() });
+                }
+            }
+            "module" | "program"
+                if self.word_at(stmt, 1).is_some_and(|next| {
+                    word == "program" || !matches!(next.as_str(), "procedure" | "subroutine" | "function")
+                }) =>
+            {
+                if let Some(name) = self.word_at(stmt, 1) {
+                    let index = self.add_symbol(name, String::new(), KIND_MODULE, line, Vec::new());
+                    reader.open.clear();
+                    reader.arrays.push(HashSet::new());
+                    self.last_line = line;
+                    self.frames.push(Frame {
+                        kind: FrameKind::Module,
+                        symbol: index,
+                        class: String::new(),
+                        receiver: String::new(),
+                        col: stmt[0].col,
+                        saved: None,
+                        defines: Some(index),
+                        type_only: false,
+                        initialiser: false,
+                        enumerators: false,
+                    });
                 }
             }
             "entry" => {
@@ -386,7 +413,7 @@ impl<'a> Parser<'a> {
         let second = self.word_at(stmt, 1).unwrap_or_default();
         let what = if word == "end" { second.as_str() } else { &word[3..] };
         match what {
-            "" | "subroutine" | "function" | "procedure" => {
+            "" | "subroutine" | "function" | "procedure" | "program" | "module" => {
                 if self.frames.len() > 1 {
                     reader.open.clear();
                     reader.arrays.pop();
@@ -405,7 +432,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            "program" | "module" | "submodule" | "blockdata" | "enum" => {}
+            "submodule" | "blockdata" | "enum" => {}
             _ => return false,
         }
         true
