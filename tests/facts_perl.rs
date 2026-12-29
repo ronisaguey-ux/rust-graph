@@ -77,11 +77,11 @@ Shop::Cart::clean('A');
         r#""module":"List.Util","name":"first","alias":"first""#,
         r#""a.pl:Shop.Cart.ROOT","events":[["r",5,["c",0,0,[0,["c",1,0,[]]]]]]"#,
         r#"["a",9,["self"],["c",0,["n","class"],[["n","args"]]],0],["a",10,["self.till"],["c",1,["n","Shop.Till"],[["n","args.name"]]],0]"#,
-        r#"["Shop.Till.new",10,"a.pl:Shop.Till.new",null,0]"#,
+        r#"["Shop.Till.new",10,"a.pl:Shop.Till.new",null,1]"#,
         r#""kind":"function","lang":"PL","params":["self","item","_"]"#,
         r#"["clean",16,"a.pl:Shop.Cart.clean",null,0],["self.till.ring",17,"a.pl:Shop.Till.ring",null,0],["LIMIT",17,"a.pl:Shop.Cart.LIMIT",null,0],[".unknown",18,null,null,0]"#,
         r#"["self.count",23,"a.pl:Shop.Till.count",null,0]"#,
-        r#"["Shop.Cart.new",26,"a.pl:Shop.Cart.new",null,0],["cart.add",27,"a.pl:Shop.Cart.add",null,0],["Shop.Cart.clean",28,"a.pl:Shop.Cart.clean",null,0]"#,
+        r#"["Shop.Cart.new",26,"a.pl:Shop.Cart.new",null,1],["cart.add",27,"a.pl:Shop.Cart.add",null,0],["Shop.Cart.clean",28,"a.pl:Shop.Cart.clean",null,0]"#,
     ];
     both("package", body, &facts, &[r#""module":"-norequire""#, r#""module":"qw"#]);
 }
@@ -216,11 +216,12 @@ sub make_pair { 1 }
         r#"["self.name",15,"a.pl:Shop.App.name",null,0]"#,
         r#"["self.count",16,"a.pl:Shop.App.count",null,0]"#,
         r#"["self.log",17,"a.pl:Shop.App.log",null,0]"#,
+        r#"[".info",17,"a.pl:Shop.Log.info",null,0]"#,
         r#"["make_pair",8,"a.pl:Shop.App.make_pair",null,0]"#,
-        r#"["Shop.Log.new",9,"a.pl:Shop.Log.new",null,0]"#,
-        r#"["Shop.Log.new",10,"a.pl:Shop.Log.new",null,0]"#,
-        r#"{"symbol":"a.pl:Shop.App.log","events":[["r",9,["c",0,["n","Shop.Log"],[]]]],"calls":[["Shop.Log.new",9,"a.pl:Shop.Log.new",null,0]]}"#,
-        r#"{"symbol":"a.pl:Shop.App.store","events":[["r",10,["c",0,["n","Shop.Log"],[]]]],"calls":[["Shop.Log.new",10,"a.pl:Shop.Log.new",null,0]]}"#,
+        r#"["Shop.Log.new",9,"a.pl:Shop.Log.new",null,1]"#,
+        r#"["Shop.Log.new",10,"a.pl:Shop.Log.new",null,1]"#,
+        r#"{"symbol":"a.pl:Shop.App.log","events":[["r",9,["c",0,["n","Shop.Log"],[]]]],"calls":[["Shop.Log.new",9,"a.pl:Shop.Log.new",null,1]]}"#,
+        r#"{"symbol":"a.pl:Shop.App.store","events":[["r",10,["c",0,["n","Shop.Log"],[]]]],"calls":[["Shop.Log.new",10,"a.pl:Shop.Log.new",null,1]]}"#,
     ];
     let absent = [r#"["has","#];
     both("has_accessors", body, &facts, &absent);
@@ -232,4 +233,38 @@ sub demo {
 }
 "##;
     both("custom_has", custom, &[r#"["has",4,"a.pl:Shop.CustomHas.has",null,0]"#], &[r#""id":"a.pl:Shop.CustomHas.ignored""#]);
+}
+
+#[test]
+fn base_flag_inheritance_and_constructor_chains() {
+    let body = r##"package My::Base;
+sub new { bless {}, shift }
+sub tap { shift }
+package My::Child;
+use My::Base -base;
+sub ping { 1 }
+sub clone { shift->new->ping }
+sub make {
+    my $self = shift->SUPER::new(@_);
+    $self->tap;
+}
+package My::StrictOnly;
+use My::Base -strict;
+sub ok { 1 }
+package main;
+My::Child->new->ping;
+"##;
+    let facts = [
+        r#""id":"a.pl:My.Child","name":"My.Child","owner":"","file":"a.pl","line":4,"end_line":11,"kind":"class","lang":"PL","params":[],"bases":["My.Base"]"#,
+        r#"["self.new",7,"a.pl:My.Base.new",null,1]"#,
+        r#"[".ping",7,"a.pl:My.Child.ping",null,0]"#,
+        r#"["SUPER.new",9,"a.pl:My.Base.new",null,0]"#,
+        r#"["self.tap",10,"a.pl:My.Base.tap",null,0]"#,
+        r#"["My.Child.new",16,"a.pl:My.Base.new",null,1]"#,
+        r#"[".ping",16,"a.pl:My.Child.ping",null,0]"#,
+    ];
+    let absent = [
+        r#""id":"a.pl:My.StrictOnly","name":"My.StrictOnly","owner":"","file":"a.pl","line":12,"end_line":14,"kind":"class","lang":"PL","params":[],"bases":["My.Base"]"#,
+    ];
+    both("base_flag_and_chains", body, &facts, &absent);
 }

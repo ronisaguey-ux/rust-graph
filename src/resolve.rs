@@ -1718,6 +1718,18 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             // `A(...)`, or `A` with no constructor of its own: the class is
             // the row's own name or the owner of the constructor it found.
             Outcome::Bound(bound) if bound.row.kind == KIND_CLASS || bound.constructor => {
+                if self.index.families[file as usize] == family("PL") && bound.constructor {
+                    if let Some((owner, "new")) = path.rsplit_once('.') {
+                        if owner == "self" {
+                            let class = Self::class_around(symbol, facts);
+                            if !class.is_empty() {
+                                return Some((file, class.to_string(), "receiver-call"));
+                            }
+                        } else if let Some(target) = self.package_file(file, owner) {
+                            return Some((target, owner.to_string(), "receiver-call"));
+                        }
+                    }
+                }
                 Some((bound.row.file, self.class_name(&bound.row)?, "receiver-call"))
             }
             // `make()`: a function produces an instance only when its body
@@ -2119,7 +2131,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             "self" => {
                 let found = self.method(file, class, name, 0);
-                return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Extracted, "same-class"));
+                return found.map_or(Outcome::Unknown, |row| {
+                    Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "same-class", constructor: name == "new" })
+                });
             }
             "SUPER" => {
                 let found = self.overridden(file, class, name);
@@ -2135,7 +2149,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if known.is_some() || imported || self.index.class_in(file, hash(package)) || package.starts_with(char::is_uppercase) {
             if let Some(target) = self.package_file(file, package) {
                 if let Some(row) = self.method(target, package, name, 0) {
-                    return bound(row, Tag::Inferred, strategy);
+                    return Outcome::Bound(Bound {
+                        row,
+                        tag: Tag::Inferred,
+                        strategy,
+                        constructor: name == "new" && known.is_none(),
+                    });
                 }
                 // It is made by a constructor that is not in the tree.
                 if let Some(row) = self.index.top_level(target, hash(package)).filter(|_| name == "new") {

@@ -493,6 +493,9 @@ pub(crate) fn used(keyword: &[u8], name: Option<&[u8]>, args: Vec<Expr>, line: u
     let last = name.rsplit(|byte| *byte == b':').next().unwrap_or_default().to_ascii_lowercase();
     let mut found = vec![module(path.clone(), String::new())];
     if matches!(last.as_slice(), b"parent" | b"base") {
+        if last.as_slice() == b"base" && listed.iter().any(|word| word == "-base") {
+            found[0].shown = true;
+        }
         let classes = listed.iter().filter(|class| class.starts_with(|first: char| first.is_alphabetic()));
         found.extend(classes.map(|class| Module { shown: true, ..module(dotted(class.as_bytes()), String::new()) }));
     } else {

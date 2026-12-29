@@ -574,7 +574,7 @@ impl<'a> Cutter<'a> {
         } else if arity(word).is_some() || self.known.contains_key(word) || matches!(at(self.src, end), b'(' | b':' | b'-') {
             self.put(Class::Prefix, self.at + 1, Want::Value);
         } else {
-            self.put(Class::Constant, end, Want::Operator);
+            self.put(Class::Key, end, Want::Operator);
         }
     }
 
