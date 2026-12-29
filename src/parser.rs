@@ -6142,17 +6142,50 @@ impl<'a> Parser<'a> {
         } else {
             rest.iter().filter(|token| token.kind == Kind::Str).collect()
         };
+        if self.lang.tag == "SH" {
+            // `source "${KUBE_ROOT}/hack/lib/init.sh"`, `source $file`, and
+            // `source $_brew_prefix/share/x.sh` build their path at runtime:
+            // like JS template `require(\`${DIR}/x\`)`, the CST records no raw
+            // import for an unresolved dynamic target. Check the first target
+            // argument's raw bytes before whitespace or command separators.
+            if let Some(first) = rest.first() {
+                let mut arg_start = first.start as usize;
+                while arg_start > 0
+                    && !self.src[arg_start - 1].is_ascii_whitespace()
+                    && !matches!(self.src[arg_start - 1], b';' | b'|' | b'&')
+                {
+                    arg_start -= 1;
+                }
+                let mut arg_end = first.end as usize;
+                while arg_end < self.src.len()
+                    && !self.src[arg_end].is_ascii_whitespace()
+                    && !matches!(self.src[arg_end], b';' | b'|' | b'&' | b'>' | b'<')
+                {
+                    arg_end += 1;
+                }
+                let arg_bytes = &self.src[arg_start..arg_end];
+                if first.interp.is_some() || arg_bytes.contains(&b'$') {
+                    return false;
+                }
+            }
+        }
         if !strings.is_empty() {
             for (index, token) in rest.iter().enumerate() {
                 if token.kind != Kind::Str {
                     continue;
                 }
                 let module = self.string_value(token);
+                if self.lang.tag == "SH" && (token.interp.is_some() || module.contains('$')) {
+                    continue;
+                }
                 let named = index > 0 && rest[index - 1].kind == Kind::Ident;
                 let last = module.rsplit('/').next().unwrap_or("").to_string();
                 let alias = if named { self.text(&rest[index - 1]) } else { last };
                 let kind = if self.lang.tag == "GO" || named { IMPORT_MODULE } else { IMPORT_STAR };
                 self.facts.imports.push(Import { line, module, alias, kind, ..Import::default() });
+                if self.lang.tag == "SH" {
+                    break;
+                }
             }
             return true;
         }
@@ -9720,6 +9753,16 @@ mod brace_context_tests {
         assert!(!module.events.contains("\"k\""), "unexpected alias target after &|: {}", module.events);
         assert!(module.events.contains("\"FOO\""), "expected && assignment target FOO: {}", module.events);
         assert!(module.events.contains("\"BAR\""), "expected local assignment target BAR: {}", module.events);
+    }
+
+    #[test]
+    fn shell_dynamic_source_emits_no_import() {
+        let sh_src = b"source \"${KUBE_ROOT}/hack/lib/init.sh\"\nsource $file\nsource $_brew_prefix/share/chruby/chruby.sh\nsource \"$SCRIPTDIR/make/$bundle\" \"$@\"\nsource \"$(dirname \"$0\")/lib.sh\"\nsource \"/usr/local/share/static.sh\"\nsource ./local.sh\n";
+        let sh_lang = crate::langs::by_content("sh", sh_src).unwrap();
+        let sh_facts = parse(sh_src, sh_lang);
+        assert_eq!(sh_facts.imports.len(), 2, "expected only static imports: {:?}", sh_facts.imports);
+        assert!(sh_facts.imports.iter().any(|im| im.module == "/usr/local/share/static.sh"));
+        assert!(sh_facts.imports.iter().any(|im| im.module == "..local.sh" || im.module == "./local.sh" || im.module.ends_with("local.sh")));
     }
 
     #[test]
