@@ -297,8 +297,11 @@ rust_graph_deep::grammar! { CSHARP {
     namespace_declaration: [attributes] [modifiers] "namespace" _qualified_name (BRANCH "namespace" namespace_alternative)* namespace_tail,
     // The head another branch of a conditional writes.
     namespace_alternative: _qualified_name,
-    type_alternative: [modifiers] ["class"] _name [type_parameters] [base_list],
-    member_alternative: [modifiers] _member_head formal_parameters,
+    type_alternative: [modifiers] ["class" | "struct" | "interface" | "enum" | "record"] _name [type_parameters] [base_list],
+    member_alternative:
+        &([attributes] [modifiers] _type _name ("=" | "," | ";" | dimensions)) field_declaration member_alternative
+        | [modifiers] _member_head formal_parameters,
+    property_alternative: [modifiers] _type _member_name,
     _member_head: &(_type _name) _type _name | _name,
     namespace_tail: ";" _top* | namespace_block,
     namespace_block: "{" _top* "}",
@@ -375,7 +378,7 @@ rust_graph_deep::grammar! { CSHARP {
     // `partial class A(int x);`, `class E : Exception;`: a type may have no body.
     _type_body: class_body [";"] | ";",
     record_parameters: "(" (parameter %? ",") ")",
-    enum_declaration: [attributes] [modifiers] "enum" _name [":" _type] (enum_body [";"] | ";"),
+    enum_declaration: [attributes] [modifiers] "enum" _name (BRANCH type_alternative)* [":" _type] (enum_body [";"] | ";"),
     union_declaration: [attributes] [modifiers] KW_UNION _name [type_parameters] union_cases [base_list] [type_parameter_constraints] _type_body,
     union_cases: "(" (_type %? ",") ")",
     enum_body: "{" (enum_member %? ",") "}",
@@ -418,7 +421,7 @@ rust_graph_deep::grammar! { CSHARP {
         &([attributes] [modifiers] "record" ["class" | "struct"] _name) record_declaration
         | &([attributes] [modifiers] _type _member_name [type_parameters] formal_parameters) method_declaration
         | &([attributes] [modifiers] _type _member_name "=>") expression_bodied_member
-        | &([attributes] [modifiers] _type _member_name property_body) property_declaration
+        | &([attributes] [modifiers] _type _member_name (BRANCH property_alternative)* property_body) property_declaration
         | &([attributes] [modifiers] "~" _name) destructor_declaration
         // extension(BitArray bitArray) { ... }, extension<T>(List<T> list) { ... }:
         // C# 14's extension block is a member of a static class. The lexer mints
@@ -468,7 +471,7 @@ rust_graph_deep::grammar! { CSHARP {
     constructor_declaration: [attributes] [modifiers] _name formal_parameters (BRANCH member_alternative)* [constructor_initializer] (block | "=>" _expression ";" | ";"),
     constructor_initializer: ":" ("base" | "this") arguments,
     destructor_declaration: [attributes] [modifiers] "~" _name empty_arguments (block | "=>" _expression ";" | ";"),
-    property_declaration: [attributes] [modifiers] _type _member_name property_body [property_tail],
+    property_declaration: [attributes] [modifiers] _type _member_name (BRANCH property_alternative)* property_body [property_tail],
     property_tail: "=" (_declared_value | array_initializer) ";" | ";",
     property_body: "{" accessor_declaration* "}",
     // `public int P { get => 1; set => _p = value; }`: an expression-bodied
@@ -513,7 +516,7 @@ rust_graph_deep::grammar! { CSHARP {
     // name; `bool[] values = { true, false };`: a declaration may initialise from
     // a bare array initialiser, which is not an expression. Either form held no
     // rule and made the whole declaration one ERROR.
-    _variable_declarator: _name [dimensions] ["=" (_declared_value | array_initializer)],
+    _variable_declarator: _name [dimensions] ["=" (BRANCH "return")* (_declared_value | array_initializer)],
 
     // ---- types ----
 
@@ -528,7 +531,7 @@ rust_graph_deep::grammar! { CSHARP {
         postfix "." _type_name => qualified_type,
         postfix "::" _type_name => alias_qualified_type,
         postfix dimensions => array_type,
-        postfix BRANCH _type => alternative_type,
+        postfix &(BRANCH _type_head) BRANCH _type => alternative_type,
     },
     // The type after `is` and `as`: a `?` there ends a nullable type only where no
     // operand follows, or `x is T ? a : b` would lose its conditional.
@@ -772,7 +775,7 @@ rust_graph_deep::grammar! { CSHARP {
         // value was read, so every `= ref` was an ERROR (6 files).
         assign: right "=" ["ref"] | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | GT_JOINED ">=" | GT_JOINED GT_JOINED ">=" | "??=" => assignment_expression,
         left BRANCH => alternative_expression,
-        cond: postfix "?" _ref_expression ":" _else_value => conditional_expression,
+        cond: postfix "?" _ref_expression ":" (BRANCH _ref_expression ":")* _else_value => conditional_expression,
         // `arr[1..^1]`, `Take(0..5)`, `[..]`: C# 8's range operator, with an
         // omitted operand on either side. `..` was only a spread inside a
         // collection or a list pattern, so a range anywhere else was an ERROR.
@@ -1244,7 +1247,7 @@ fn splits_fragment(c: &Cursor, line: &[u8]) -> bool {
             || matches!(
                 previous,
                 IDENT | INTEGER | FLOAT | CHAR | STRING | VERBATIM_STRING | INTERPOLATED_STRING | RAW_STRING | RPAREN | GT | GT_END
-                    | KW_THIS | KW_NULL | KW_TRUE | KW_FALSE | KW_VALUE
+                    | KW_THIS | KW_NULL | KW_TRUE | KW_FALSE | KW_VALUE | COLON | ASSIGN
             ))
     {
         return false;
@@ -1254,15 +1257,17 @@ fn splits_fragment(c: &Cursor, line: &[u8]) -> bool {
         return false;
     };
     if !is_word_start(next[0]) {
-        return next[0].is_ascii_digit() || matches!(next[0], b'"' | b'$' | b'@');
+        return !matches!(previous, ASSIGN) && (next[0].is_ascii_digit() || matches!(next[0], b'"' | b'$' | b'@'));
     }
     let end = next.iter().position(|&byte| !is_word_byte(byte)).unwrap_or(next.len());
+    let op_split = matches!(previous, ASSIGN);
     match keyword(&next[..end]) {
-        IDENT => query_word(&next[..end]).is_none(),
+        IDENT => !op_split && query_word(&next[..end]).is_none(),
+        KW_RETURN => previous == ASSIGN,
         KW_NAMESPACE => previous == IDENT,
         KW_PUBLIC | KW_PRIVATE | KW_PROTECTED | KW_INTERNAL => matches!(previous, IDENT | GT | RPAREN),
-        KW_VALUE | KW_NEW | KW_NULL | KW_TRUE | KW_FALSE | KW_THIS | KW_BASE | KW_TYPEOF | KW_NAMEOF | KW_AWAIT => !typed,
-        kind => typed && predefined_type(kind),
+        KW_VALUE | KW_NEW | KW_NULL | KW_TRUE | KW_FALSE | KW_THIS | KW_BASE | KW_TYPEOF | KW_NAMEOF | KW_AWAIT => !typed && !op_split,
+        kind => typed && !op_split && predefined_type(kind),
     }
 }
 
@@ -2167,5 +2172,25 @@ mod tests {
     fn csharp_nested_anonymous_objects_stay_linear() {
         let body = format!("{}1{}", "new { A = ".repeat(24), " }".repeat(24));
         assert!(fixtures::clean(&CSHARP, &format!("class C {{ object X = {body}; }}")));
+    }
+
+    #[test]
+    fn csharp_preprocessor_split_declarations_and_expressions_parse() {
+        for source in [
+            // Split class header with modifiers on the alternate branch
+            "#if A\nnamespace N1\n#else\nnamespace N2\n#endif\n{\n#if A\n    public class C : Base\n#else\n    internal sealed class C : Base\n#endif\n    { }\n}",
+            // Split enum header with modifiers on the alternate branch
+            "namespace N {\n#if A\n    public enum E\n#else\n    internal enum E\n#endif\n    { One, Two }\n}",
+            // Split property header with modifiers on the alternate branch
+            "class C {\n#if A\n    public object? P\n#else\n    private object? P\n#endif\n    { get; set; }\n}",
+            // Split field + constructor header across #if/#else
+            "class C {\n#if A\n    private readonly Span<object?> _v;\n    public C(int x, Span<object?> v)\n#else\n    private readonly object?[] _v;\n    public C(int x, object?[] v)\n#endif\n    { _v = v; }\n}",
+            // Split conditional ternary branch
+            "class C { Exception F(bool ok, string p) => ok ?\n#if A\n    new Exception(p, null) :\n#else\n    new Exception(p) :\n#endif\n    new Exception(); }",
+            // Split local declaration initializer vs return statement
+            "class C { int F() {\n#if DEBUG\n    int r =\n#else\n    return\n#endif\n        G();\n#if DEBUG\n    return r;\n#endif\n} int G() => 1; }",
+        ] {
+            assert!(fixtures::clean(&CSHARP, source), "{source}");
+        }
     }
 }
