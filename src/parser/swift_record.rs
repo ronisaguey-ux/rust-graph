@@ -327,7 +327,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.handed = around;
     }
 
-    /// `self.name` is the field that `name` declares.
+    /// `self.name` and `Owner.name` are the fields that `name` declares.
     fn field(&mut self, item: &Expr) {
         let (field, value) = match &item.node {
             Node::Body(items) => return items.iter().for_each(|item| self.field(item)),
@@ -335,7 +335,16 @@ impl<'s, S: Sink> Writer<'s, S> {
             _ => (item, None),
         };
         if let Node::Declared(of, name) = &field.node {
-            self.typed(&format!("self.{name}"), of.as_deref().map_or(value, Expr::path));
+            let class = of.as_deref().map_or(value, Expr::path);
+            let owner = self.owners.last().filter(|owner| !owner.is_empty()).cloned();
+            let class = match (class.as_deref(), owner.as_deref()) {
+                (Some("Self"), Some(owner)) => Some(owner.to_string()),
+                _ => class,
+            };
+            self.typed(&format!("self.{name}"), class.clone());
+            if let Some(owner) = owner {
+                self.typed(&format!("{owner}.{name}"), class);
+            }
         }
     }
 

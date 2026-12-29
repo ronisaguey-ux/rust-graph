@@ -2462,6 +2462,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
+        // `Box.shared.open()` follows the declared or constructed type of `Box.shared`.
+        if facts.tag == "SWIFT" && parts.len() == 3 {
+            let var = format!("{}.{}", parts[0], parts[1]);
+            if let Some((row, strategy)) = self.typed_method(file, facts, &var, parts[2]) {
+                return self.accessor(file, row, Tag::Inferred, strategy, false);
+            }
+        }
         // `Reader.new(io)`, or `new(io)` in a method of `Reader` itself: Crystal
         // and Ruby hand both to `initialize`. A `def self.new` was found above.
         if matches!(facts.tag.as_str(), "CR" | "RB") && parts.last() == Some(&"new") {

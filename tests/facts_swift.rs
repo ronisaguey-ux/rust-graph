@@ -90,7 +90,7 @@ func run(box: Box?) {
         r#"["idle",4,"a.swift:State.idle",null,0]"#,
         r#"["active",5,"a.swift:State.active",null,0]"#,
         r#"["box.open",6,"a.swift:Box.open",null,0],["idle",6,"a.swift:State.idle",null,0]"#,
-        r#"["State.idle",7,"a.swift:State.idle",null,0]"#,
+        r#"["Box.shared.open",7,"a.swift:Box.open",null,0],["State.idle",7,"a.swift:State.idle",null,0]"#,
         r#"["active",8,"a.swift:State.active",null,0]"#,
         r#"["a",8,["n"],["n","state"],0],["x",8,["n","n"]],["b"],["x",8,["c",8,0,[["n","n"]]]],["j"]"#,
     ];
@@ -181,4 +181,26 @@ fn damaged_code_is_read_to_its_end() {
             assert!(build(name, body, reader).contains(r#""files":1"#));
         }
     }
+}
+
+#[test]
+fn static_singleton_and_self_factory_calls_resolve() {
+    let body = r#"struct Helper {
+    func run() {}
+}
+struct Runner {
+    static let current = Self()
+    static let fallback: Helper = make()
+    func go() {}
+}
+func invoke() {
+    Runner.current.go()
+    Runner.fallback.run()
+}
+"#;
+    let facts = [
+        r#"["Runner.current.go",10,"a.swift:Runner.go",null,0]"#,
+        r#"["Runner.fallback.run",11,"a.swift:Helper.run",null,0]"#,
+    ];
+    both("static_singleton", body, &facts, &[]);
 }
