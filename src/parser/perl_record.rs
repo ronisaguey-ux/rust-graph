@@ -146,6 +146,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             Node::Type(of) => self.contain(of, expr),
             Node::Import(modules) => modules.iter().for_each(|module| self.import(module, expr.line)),
+            Node::Call(callee, args) if self.is_has(callee) => self.attributes(args, expr),
             Node::Declared(..) => {}
             _ => {
                 let value = self.merge(expr);
@@ -519,6 +520,103 @@ impl<'s, S: Sink> Writer<'s, S> {
             _ => self.calls_in(target, calls),
         }
     }
+}
+
+impl<'s, S: Sink> Writer<'s, S> {
+    /// True for a `has` attribute declaration in a package that does not define
+    /// or import its own `has`.
+    fn is_has(&self, callee: &Expr) -> bool {
+        !self.package.is_empty() && !self.known.contains("has") && matches!(&callee.node, Node::Name(name) if name == "has")
+    }
+
+    /// `has 'a'`, `has [qw(a b)]`, `has a => 1`, `has a => sub { ... }`, and
+    /// Moose/Moo option lists `has a => (is => 'ro', default => sub { ... })`:
+    /// each declared attribute is a method on the enclosing package.
+    fn attributes(&mut self, args: &[Expr], expr: &Expr) {
+        let Some((first, rest)) = args.split_first() else {
+            let value = self.merge(expr);
+            return self.effect(&value, expr.line);
+        };
+        let mut names = Vec::new();
+        let (builder, value) = match &first.node {
+            Node::Pair(target, val) => {
+                attr_names(target, &mut names);
+                match &val.node {
+                    Node::Routine(routine) if routine.name.is_none() => (Some(routine.as_ref()), None),
+                    Node::Merge(items) => (default_routine(items), Some(val.as_ref())),
+                    _ => (None, Some(val.as_ref())),
+                }
+            }
+            Node::Text(_) | Node::Merge(_) => {
+                attr_names(first, &mut names);
+                (None, None)
+            }
+            _ => (None, None),
+        };
+        if names.is_empty() {
+            let value = self.merge(expr);
+            return self.effect(&value, expr.line);
+        }
+        let empty = Routine::default();
+        for (i, name) in names.into_iter().enumerate() {
+            let routine = if i == 0 { builder.unwrap_or(&empty) } else { &empty };
+            self.define(name, routine, expr);
+        }
+        if let Some(val) = value {
+            if let (Some(_), Node::Merge(items)) = (builder, &val.node) {
+                let mut skipped = false;
+                for item in items {
+                    if !skipped && is_default_pair(item) {
+                        skipped = true;
+                        continue;
+                    }
+                    let merged = self.merge(item);
+                    self.effect(&merged, item.line);
+                }
+            } else {
+                let merged = self.merge(val);
+                self.effect(&merged, val.line);
+            }
+        }
+        for arg in rest {
+            let merged = self.merge(arg);
+            self.effect(&merged, arg.line);
+        }
+    }
+}
+
+/// Attribute names in a `has` target: `'a'`, `a`, or `[qw(a b)]`.
+fn attr_names(expr: &Expr, names: &mut Vec<String>) {
+    match &expr.node {
+        Node::Text(name)
+            if !name.is_empty()
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            names.push(name.clone());
+        }
+        Node::Merge(items) => items.iter().for_each(|item| attr_names(item, names)),
+        _ => {}
+    }
+}
+
+fn is_default_pair(item: &Expr) -> bool {
+    matches!(
+        &item.node,
+        Node::Pair(k, v)
+            if matches!(&k.node, Node::Text(name) if name == "default" || name == "builder")
+                && matches!(&v.node, Node::Routine(r) if r.name.is_none())
+    )
+}
+
+fn default_routine(items: &[Expr]) -> Option<&Routine> {
+    items.iter().find_map(|item| match &item.node {
+        Node::Pair(k, v) if matches!(&k.node, Node::Text(name) if name == "default" || name == "builder") => match &v.node {
+            Node::Routine(r) if r.name.is_none() => Some(r.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 fn is_block(expr: &Expr) -> bool {

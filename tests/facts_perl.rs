@@ -179,3 +179,57 @@ sub trim { my $x = $_[0]; $x }
     ];
     both("blocks", body, &facts, &[r#"["qw""#, r#"["cmp""#]);
 }
+
+#[test]
+fn has_declares_package_accessors_and_preserves_builder_returns() {
+    let body = r##"package Shop::Log;
+sub new { bless {}, shift }
+sub info { my ($self, $msg) = @_; $msg }
+package Shop::App;
+has 'name';
+has count => 0;
+has [qw(host port)];
+has [qw(first second)] => sub { make_pair() };
+has log => sub { Shop::Log->new };
+has store => (is => 'ro', default => sub { Shop::Log->new });
+sub run {
+    my $self = shift;
+    $self->host;
+    $self->port;
+    $self->name;
+    $self->count;
+    $self->log->info('hi');
+}
+sub make_pair { 1 }
+"##;
+    let facts = [
+        r#""id":"a.pl:Shop.App.name","name":"name","owner":"Shop.App""#,
+        r#""id":"a.pl:Shop.App.count","name":"count","owner":"Shop.App""#,
+        r#""id":"a.pl:Shop.App.host","name":"host","owner":"Shop.App""#,
+        r#""id":"a.pl:Shop.App.port","name":"port","owner":"Shop.App""#,
+        r#""id":"a.pl:Shop.App.first","name":"first","owner":"Shop.App""#,
+        r#""id":"a.pl:Shop.App.second","name":"second","owner":"Shop.App""#,
+        r#""id":"a.pl:Shop.App.log","name":"log","owner":"Shop.App""#,
+        r#""id":"a.pl:Shop.App.store","name":"store","owner":"Shop.App""#,
+        r#"["self.host",13,"a.pl:Shop.App.host",null,0]"#,
+        r#"["self.port",14,"a.pl:Shop.App.port",null,0]"#,
+        r#"["self.name",15,"a.pl:Shop.App.name",null,0]"#,
+        r#"["self.count",16,"a.pl:Shop.App.count",null,0]"#,
+        r#"["self.log",17,"a.pl:Shop.App.log",null,0]"#,
+        r#"["make_pair",8,"a.pl:Shop.App.make_pair",null,0]"#,
+        r#"["Shop.Log.new",9,"a.pl:Shop.Log.new",null,0]"#,
+        r#"["Shop.Log.new",10,"a.pl:Shop.Log.new",null,0]"#,
+        r#"{"symbol":"a.pl:Shop.App.log","events":[["r",9,["c",0,["n","Shop.Log"],[]]]],"calls":[["Shop.Log.new",9,"a.pl:Shop.Log.new",null,0]]}"#,
+        r#"{"symbol":"a.pl:Shop.App.store","events":[["r",10,["c",0,["n","Shop.Log"],[]]]],"calls":[["Shop.Log.new",10,"a.pl:Shop.Log.new",null,0]]}"#,
+    ];
+    let absent = [r#"["has","#];
+    both("has_accessors", body, &facts, &absent);
+
+    let custom = r##"package Shop::CustomHas;
+sub has { my ($self, $k) = @_; $k }
+sub demo {
+    has('ignored');
+}
+"##;
+    both("custom_has", custom, &[r#"["has",4,"a.pl:Shop.CustomHas.has",null,0]"#], &[r#""id":"a.pl:Shop.CustomHas.ignored""#]);
+}
