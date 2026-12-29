@@ -315,9 +315,29 @@ impl<'s, S: Sink> Writer<'s, S> {
                 }
             }
         }
-        self.statement(&of.body);
+        if of.is_enum {
+            self.enum_members(&of.body);
+        } else {
+            self.statement(&of.body);
+        }
         self.scopes.pop();
         self.sink.close(expr.end);
+    }
+
+    /// Records the members of an `Enum`: `Name = val` as a binding, bare `Name`
+    /// as a value event (never a call).
+    fn enum_members(&mut self, body: &Expr) {
+        match &body.node {
+            Node::Body(items) => items.iter().for_each(|item| self.enum_members(item)),
+            Node::Assign(target, value, _) => {
+                if let Node::Name(name) = &target.node {
+                    let value = self.merge(value);
+                    self.bind(std::slice::from_ref(name), &value, body.line, false);
+                }
+            }
+            Node::Name(name) => self.effect(&atom(name), body.line),
+            _ => {}
+        }
     }
 
     /// Other files can use what was just opened unless it says otherwise.

@@ -90,6 +90,7 @@ pub(crate) struct Routine {
 pub(crate) struct Type {
     pub name: String,
     pub private: bool,
+    pub is_enum: bool,
     pub bases: Vec<Expr>,
     pub body: Expr,
 }
@@ -323,10 +324,9 @@ impl Expr {
 
     /// What `Class`, `Enum` or `Namespace` declares.
     pub(crate) fn class(word: &[u8], name: String, items: Vec<Expr>, line: u32, end: u32) -> Expr {
+        let is_enum = word == b"enum";
         let items = match word {
             b"namespace" => return Expr::body(items, line, end),
-            // Its members are constants.
-            b"enum" => Vec::new(),
             _ => items,
         };
         let (mut bases, mut rest) = (Vec::new(), Vec::new());
@@ -337,7 +337,7 @@ impl Expr {
             }
         }
         let body = Expr::body(rest, line, end);
-        Expr::new(Node::Type(Box::new(Type { name, private: false, bases, body })), line, end)
+        Expr::new(Node::Type(Box::new(Type { name, private: false, is_enum, bases, body })), line, end)
     }
 
     /// The statements before the first clause, and each clause with those up to

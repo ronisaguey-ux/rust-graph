@@ -203,3 +203,21 @@ End Sub
         assert!(graph.contains(calls), "{reader} writes no {calls} in:\n{graph}");
     }
 }
+
+#[test]
+fn enum_members_are_recorded_without_becoming_calls() {
+    let body = "Class A
+    Private Enum Mode As Byte
+        Idle
+        Run = 1
+        Fast = Run Or 2
+    End Enum
+End Class
+";
+    let facts = [
+        r#""a.vb:a.mode","name":"mode","owner":"a""#,
+        r#""a.vb:<module>","events":[["x",3,["n","idle"]],["a",4,["run"],0,0],["a",5,["fast"],["n","run"],0]]"#,
+        r#""calls":[]"#,
+    ];
+    both("enum_members", body, &facts, &[]);
+}
