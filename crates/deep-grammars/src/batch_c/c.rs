@@ -178,6 +178,8 @@ rust_graph_deep::grammar! { C {
         /// A macro that takes members, and the first of them.
         GROUP = "marks member group",
         MEMBERS = "marks members",
+        /// A bare operator token passed as a macro argument.
+        OPERATOR_ARG = "marks operator argument",
     }
 
     /// A block alone is the body of a function whose header is in another `#if`.
@@ -662,9 +664,15 @@ rust_graph_deep::grammar! { C {
         | initializer_list
         | &(type_name) type_name
         | "%" (NUMBER | IDENT)
+        | OPERATOR_ARG operator_argument
         // `make(size FROM_HERE)`: a macro that brings more arguments, and
         // `OPTIONS(NONE AVAILABLE(15.0) = 1)`.
         | _expression@assign trailing_macro* ["=" _expression@assign],
+    operator_argument:
+        "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<"
+        | ">joined" (">=" | ">")
+        | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<="
+        | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "!" | "~" | "++" | "--",
     /// `int NOTHROW(run(int n)) {`: a macro is given all but the type.
     prototype_argument: IDENT parameter_list,
     /// `__builtin_available(macOS 10.9, iOS 7, *)`: the versions it asks for.

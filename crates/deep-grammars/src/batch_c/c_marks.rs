@@ -721,6 +721,7 @@ impl Shaper {
                         self.outside(at, area, begins);
                     }
                 }
+                kind if bracket == LPAREN && self.is_operator_argument(at, kind) => self.mark(at, OPERATOR_ARG),
                 _ => {}
             }
         }
@@ -976,6 +977,39 @@ impl Shaper {
         } else if first && self.annotates(next, area) {
             self.annotations.push(at);
         }
+    }
+
+    /// Whether `at` is a bare operator token passed as a macro argument, as
+    /// `BITOP(byteset, *c, |=)`, `BITOP(byteset, *c, &)`, or `APPLY(a, >>)`.
+    fn is_operator_argument(&self, at: usize, kind: Kind) -> bool {
+        if !matches!(self.before(at, 1), LPAREN | COMMA) {
+            return false;
+        }
+        if kind == STAR && self.before(at, 1) == COMMA && self.before(at, 2) == NUMBER && self.before(at, 3) == IDENT {
+            // `__builtin_available(macOS 10.9, iOS 7, *)`: `*` belongs to `platform_version`.
+            return false;
+        }
+        if kind == STAR && self.before(at, 1) == LPAREN && self.kind(at + 1) == RPAREN
+            && matches!(self.kind(at + 2), LPAREN | LBRACKET)
+        {
+            // `void (*)(void)` / `int (*)[N]`: abstract pointer declarator, not a macro operator argument.
+            return false;
+        }
+        let end = if kind == GT_JOINED && matches!(self.kind(at + 1), GT | GE) {
+            at + 2
+        } else if matches!(
+            kind,
+            PLUS | MINUS | STAR | SLASH | PERCENT | AMP | PIPE | CARET | SHL
+                | ASSIGN | PLUS_EQ | MINUS_EQ | STAR_EQ | SLASH_EQ | PERCENT_EQ
+                | AMP_EQ | PIPE_EQ | CARET_EQ | SHL_EQ
+                | EQ | NE | LT | LE | GT | GE | ANDAND | OROR | BANG | TILDE
+                | INCREMENT | DECREMENT
+        ) {
+            at + 1
+        } else {
+            return false;
+        };
+        matches!(self.kind(end), COMMA | RPAREN)
     }
 
     /// Whether `at` is one of two names before a type that fills parentheses.

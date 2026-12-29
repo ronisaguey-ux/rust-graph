@@ -169,3 +169,39 @@ int pick(void) {
 "##;
     both("enum.c", body, &[r#"["a",1,["style"],["n","PLAIN"]"#, r#"["a",3,["want"],["n","NO"]"#]);
 }
+
+#[test]
+fn a_macro_argument_may_be_a_bare_operator() {
+    let body = r##"#define BITOP(a,b,op) ((a)[(b)/8] op 1<<((b)%8))
+int span(unsigned char *byteset, const unsigned char *c) {
+    int hit = 0;
+    for (; *c && BITOP(byteset, *c, |=); c++) hit++;
+    for (; *c && BITOP(byteset, *c, &); c++) hit--;
+    return hit + APPLY(a, >>) + APPLY(a, >>=);
+}
+"##;
+    both("operator_arg.c", body, &[r#""name":"span""#, r#"["BITOP",4"#, r#"["BITOP",5"#, r#"["APPLY",6"#]);
+}
+
+#[test]
+fn an_abstract_pointer_declarator_is_not_an_operator_argument() {
+    let body = r##"int run(void (*)(void), int (*)[4]);
+void call(void *p) {
+    ((void (*)(void))(unsigned long)p)();
+}
+"##;
+    both("abstract_ptr.c", body, &[r#""name":"call""#]);
+    let dir = std::env::temp_dir().join(format!("rg-macros-cmp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("abstract_ptr.c"), body).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--compare"])
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!report.contains("cst errors="), "unexpected CST errors:
+{report}");
+}
