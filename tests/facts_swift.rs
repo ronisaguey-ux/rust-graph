@@ -204,3 +204,125 @@ func invoke() {
     ];
     both("static_singleton", body, &facts, &[]);
 }
+
+fn build_multi(name: &str, files: &[(&str, &str)], reader: Option<&str>) -> String {
+    let folder = format!("rg-swift-multi-{}-{name}{}", std::process::id(), reader.unwrap_or("--both"));
+    let dir = std::env::temp_dir().join(folder);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (rel, body) in files {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("parent directory");
+        }
+        std::fs::write(p, body).expect("sample file written");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .args(reader)
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+#[test]
+fn visibility_inherits_in_public_enum_protocol_and_extension() {
+    let body = r#"public enum Color {
+    case red, green
+    func hex() -> Int { 0 }
+}
+public protocol Runner {
+    func go()
+    var ready: Bool { get }
+}
+public struct Box {
+    func stay() {}
+}
+public extension Box {
+    func open() {}
+    var label: String { "" }
+    private(set) var tag: Int { get { 0 } set {} }
+    private func secret() {}
+    fileprivate func local() {}
+    internal func inner() {}
+    package func pkg() {}
+}
+"#;
+    let facts = [
+        r#""id":"a.swift:Color.red","name":"red","owner":"Color","file":"a.swift","line":2,"end_line":2,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Color.green","name":"green","owner":"Color","file":"a.swift","line":2,"end_line":2,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Runner.go","name":"go","owner":"Runner","file":"a.swift","line":6,"end_line":6,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Box.open","name":"open","owner":"Box","file":"a.swift","line":13,"end_line":13,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Box.label","name":"label","owner":"Box","file":"a.swift","line":14,"end_line":14,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Box.tag","name":"tag","owner":"Box","file":"a.swift","line":15,"end_line":15,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+    ];
+    let absent = [
+        r#""id":"a.swift:Color.hex","name":"hex","owner":"Color","file":"a.swift","line":3,"end_line":3,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Box.stay","name":"stay","owner":"Box","file":"a.swift","line":10,"end_line":10,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Box.secret","name":"secret","owner":"Box","file":"a.swift","line":16,"end_line":16,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Box.local","name":"local","owner":"Box","file":"a.swift","line":17,"end_line":17,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Box.inner","name":"inner","owner":"Box","file":"a.swift","line":18,"end_line":18,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+        r#""id":"a.swift:Box.pkg","name":"pkg","owner":"Box","file":"a.swift","line":19,"end_line":19,"kind":"function","lang":"SWIFT","params":[],"visibility":"public""#,
+    ];
+    both("visibility_inherit", body, &facts, &absent);
+}
+
+#[test]
+fn cross_file_types_extensions_constructors_and_ambiguity() {
+    let files = [
+        (
+            "core/Proto.swift",
+            "public protocol Proto {\n    func protoStep()\n}\n",
+        ),
+        (
+            "core/Box.swift",
+            "public struct Box: Proto {\n    public init(_ v: Int) {}\n    public func ping() {}\n}\n",
+        ),
+        (
+            "core/BoxExt.swift",
+            "public extension Box {\n    func extra() {\n        self.ping()\n    }\n    static func make() -> Box { Box(1) }\n}\n",
+        ),
+        (
+            "core/Use.swift",
+            "func use(b: Box) {\n    let x = Box(2)\n    b.ping()\n    b.extra()\n    b.protoStep()\n    x.ping()\n    let y = Box.make()\n    y.extra()\n}\nfunc amb(d: Dup) {\n    d.clash()\n}\n",
+        ),
+        ("a/Dup.swift", "struct Dup { func clash() {} }\n"),
+        ("b/Dup.swift", "struct Dup { func clash() {} }\n"),
+    ];
+    let audited = build_multi("xfile", &files, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "xfile falls back:\n{audited}");
+    let facts = [
+        r#"["self.ping",3,"core/Box.swift:Box.ping",null,0]"#,
+        r#"["Box",5,"core/Box.swift:Box.init",null,1]"#,
+        r#"["Box",2,"core/Box.swift:Box.init",null,1]"#,
+        r#"["b.ping",3,"core/Box.swift:Box.ping",null,0]"#,
+        r#"["b.extra",4,"core/BoxExt.swift:Box.extra",null,0]"#,
+        r#"["b.protoStep",5,"core/Proto.swift:Proto.protoStep",null,0]"#,
+        r#"["Box.make",7,"core/BoxExt.swift:Box.make",null,0]"#,
+        r#"["d.clash",11,null,null,0]"#,
+    ];
+    for reader in ["--lexer", "--deep"] {
+        let graph = build_multi("xfile", &files, Some(reader));
+        for fact in facts {
+            assert!(graph.contains(fact), "{reader} missing {fact} in:\n{graph}");
+        }
+    }
+}
+
+#[test]
+fn many_duplicate_keys_on_one_line_stay_consistent() {
+    let mut body = String::with_capacity(600 * 12);
+    for _ in 0..600 {
+        body.push_str("func f() {} ");
+    }
+    body.push('\n');
+    let facts = [
+        r#""id":"a.swift:f""#,
+        r#""id":"a.swift:f@1""#,
+        r#""id":"a.swift:f@1#2""#,
+        r#""id":"a.swift:f@1#599""#,
+    ];
+    both("dup_keys", &body, &facts, &[]);
+}

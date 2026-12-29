@@ -9,6 +9,7 @@ use super::d_tree::{Expr, Module, Node, Routine, Try, Type};
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, VIS_PUBLIC};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub(crate) struct Writer<'s, S: Sink> {
@@ -89,10 +90,10 @@ fn refers(expr: &Expr) -> bool {
 }
 
 /// `Self.a` is `self.a`: both are of the type around it.
-fn own(path: &str) -> String {
+fn own(path: &str) -> Cow<'_, str> {
     match path.strip_prefix("Self") {
-        Some(rest) if rest.is_empty() || rest.starts_with('.') => format!("self{rest}"),
-        _ => path.to_string(),
+        Some(rest) if rest.is_empty() || rest.starts_with('.') => Cow::Owned(format!("self{rest}")),
+        _ => Cow::Borrowed(path),
     }
 }
 
@@ -419,7 +420,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             Node::Name(name) => (name.trim_start_matches('.').to_string(), "0".to_string(), callee.line),
             Node::Member(base, name, line) => {
-                (callee.path().map_or_else(|| format!(".{name}"), |path| own(&path)), self.merge(base), *line)
+                (callee.path().map_or_else(|| format!(".{name}"), |path| own(&path).into_owned()), self.merge(base), *line)
             }
             _ => (String::new(), String::new(), callee.line),
         };
@@ -431,24 +432,25 @@ impl<'s, S: Sink> Writer<'s, S> {
             return;
         }
         let index = self.sink.call(path, line);
-        let from = origin(callee);
-        let values: Vec<String> = args.iter().map(|arg| self.argument(arg, &from)).collect();
+        let mut from: Option<String> = None;
+        let values: Vec<String> = args.iter().map(|arg| self.argument(arg, callee, &mut from)).collect();
         atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
     }
 
     /// `value`, `name: value`, `{ ... }`
-    fn argument(&mut self, arg: &Expr, from: &str) -> String {
+    fn argument(&mut self, arg: &Expr, callee: &Expr, from: &mut Option<String>) -> String {
         match &arg.node {
             Node::Pair(key, value) => match &key.node {
                 Node::Declared(_, name) => {
-                    let value = self.argument(value, from);
+                    let value = self.argument(value, callee, from);
                     format!("[\"k\",{},{value}]", quoted(name))
                 }
                 _ => self.merge(arg),
             },
             Node::Routine(routine) if routine.name.is_none() => {
+                let from = from.get_or_insert_with(|| origin(callee)).clone();
                 let mut atoms = Vec::new();
-                self.closure(routine, from, arg.line, &mut atoms);
+                self.closure(routine, &from, arg.line, &mut atoms);
                 merged(atoms)
             }
             _ => self.merge(arg),
@@ -480,7 +482,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// is weak when what the name held before is still in it.
     fn targets(&mut self, target: &Expr, names: &mut Vec<String>, calls: &mut Vec<String>, weak: &mut bool) {
         match (&target.node, target.path()) {
-            (_, Some(path)) => names.push(own(&path)),
+            (_, Some(path)) => names.push(own(&path).into_owned()),
             (Node::Declared(of, name), _) => {
                 self.typed(name, of.as_deref().and_then(Expr::path));
                 names.push(name.clone());

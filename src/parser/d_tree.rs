@@ -13,6 +13,8 @@ pub(crate) struct Expr {
     pub end: u32,
     /// It is declared public. Only PHP, Swift and Solidity say so.
     pub shown: bool,
+    /// Per-language visibility/kind bits (fits in padding before `height`).
+    pub swift_flags: u8,
     pub(super) height: u32,
 }
 
@@ -126,11 +128,11 @@ impl Expr {
         if below >= MAX_DEPTH {
             return Expr::nothing(line, end);
         }
-        Expr { node, line, end, height: below + 1, shown: false }
+        Expr { node, line, end, height: below + 1, shown: false, swift_flags: 0 }
     }
 
     pub(crate) fn nothing(line: u32, end: u32) -> Expr {
-        Expr { node: Node::Constant, line, end, height: 1, shown: false }
+        Expr { node: Node::Constant, line, end, height: 1, shown: false, swift_flags: 0 }
     }
 
     pub(crate) fn body(items: Vec<Expr>, line: u32, end: u32) -> Expr {
@@ -153,7 +155,7 @@ impl Expr {
             Node::Merge(mut items) if right.height < MAX_DEPTH => {
                 let height = left.height.max(right.height + 1);
                 items.push(right);
-                Expr { node: Node::Merge(items), line, end, height, shown: false }
+                Expr { node: Node::Merge(items), line, end, height, shown: false, swift_flags: 0 }
             }
             node => Expr::new(Node::Merge(vec![Expr { node, ..left }, right]), line, end),
         }

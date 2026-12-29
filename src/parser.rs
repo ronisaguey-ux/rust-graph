@@ -288,6 +288,9 @@ pub struct Parser<'a> {
     /// functions cost 883 ms against 107 ms for 4,000, and a 1.82 MB OTP test
     /// file 1.28 s against 129 ms for its half.
     taken: std::collections::HashSet<String>,
+    /// Next `#n` suffix to try per colliding `base@line` stem, avoiding O(N²)
+    /// linear probing when many same-name symbols share one line.
+    next_suffix: std::collections::HashMap<String, u32>,
     last_line: u32,
     /// Tokens read past the cursor to decide what a `{` opens, in stream order.
     ahead: VecDeque<Token>,
@@ -332,6 +335,7 @@ pub fn parse(src: &[u8], lang: &'static Language) -> Facts {
         bodyless: false,
         pending: None,
         taken: std::collections::HashSet::new(),
+        next_suffix: std::collections::HashMap::new(),
         last_line: 1,
         ahead: VecDeque::new(),
         declaring: false,
@@ -4230,12 +4234,14 @@ impl<'a> Parser<'a> {
         // The CST's add_symbol numbers them the same way.
         if taken && !self.taken.insert(key.clone()) {
             let stem = key;
-            let mut n = 2u32;
+            let next = self.next_suffix.entry(stem.clone()).or_insert(2);
+            let mut n = *next;
             key = format!("{stem}#{n}");
             while !self.taken.insert(key.clone()) {
                 n += 1;
                 key = format!("{stem}#{n}");
             }
+            *next = n + 1;
         }
         let visibility = self.visibility(&name, line);
         self.facts.symbols.push(Symbol { key, name, owner, kind, line, end_line: line, params, visibility, ..Symbol::default() });

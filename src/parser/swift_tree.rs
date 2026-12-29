@@ -306,15 +306,62 @@ pub(crate) fn thrown(value: Option<Expr>, line: u32, end: u32) -> Node {
     Node::Body(vec![Expr::new(Node::Merge(value.into_iter().collect()), line, end), Expr::nothing(end, end)])
 }
 
+pub(crate) const SWIFT_HIDDEN: u8 = 1;
+pub(crate) const SWIFT_CASE: u8 = 2;
+pub(crate) const SWIFT_ENUM: u8 = 4;
+pub(crate) const SWIFT_OPEN_MEMBERS: u8 = 8;
+
 /// True for the words that let another module use what is declared.
 pub(crate) fn exposes(modifier: &[u8]) -> bool {
     matches!(modifier, b"public" | b"open")
 }
 
-/// Marks what a statement declares as public.
-pub(crate) fn exposed(expr: &mut Expr) {
+/// True for an explicit access modifier that keeps a member non-public inside a
+/// `public extension`. `private(set)` restricts only the setter, not the getter.
+pub(crate) fn hides(modifier: &[u8]) -> bool {
+    matches!(modifier, b"private" | b"fileprivate" | b"internal" | b"package")
+}
+
+/// Marks what a statement declares as explicitly non-public.
+pub(crate) fn concealed(expr: &mut Expr) {
     if let Node::Body(items) = &mut expr.node {
-        items.iter_mut().for_each(exposed);
+        items.iter_mut().for_each(concealed);
+    }
+    expr.swift_flags |= SWIFT_HIDDEN;
+}
+
+/// Marks a direct member of a `public protocol` or `public extension` as public
+/// unless it carries an explicit narrower access modifier.
+fn expose_member(expr: &mut Expr) {
+    if expr.swift_flags & SWIFT_HIDDEN != 0 {
+        return;
+    }
+    match &mut expr.node {
+        Node::Body(items) => items.iter_mut().for_each(expose_member),
+        Node::Routine(_) => expr.shown = true,
+        Node::Type(_) => exposed(expr),
+        _ => {}
+    }
+}
+
+/// Marks what a statement declares as public, propagating Swift's inherited
+/// visibility to `public enum` cases and direct `public protocol` /
+/// `public extension` members.
+pub(crate) fn exposed(expr: &mut Expr) {
+    let flags = expr.swift_flags;
+    match &mut expr.node {
+        Node::Body(items) => items.iter_mut().for_each(exposed),
+        Node::Type(of) if flags & SWIFT_ENUM != 0 => {
+            for item in &mut of.body {
+                if item.swift_flags & SWIFT_CASE != 0 {
+                    item.shown = true;
+                }
+            }
+        }
+        Node::Type(of) if flags & SWIFT_OPEN_MEMBERS != 0 => {
+            of.body.iter_mut().for_each(expose_member);
+        }
+        _ => {}
     }
     expr.shown = true;
 }

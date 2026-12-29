@@ -9,8 +9,8 @@ use super::d_tree::{Expr, Node, Try};
 use super::fortran::MAX_DEPTH;
 use super::swift_record::Writer;
 use super::swift_tree::{
-    accessor, argument, assign, bare, closure, exposed, exposes, guarded, handler, header, import, item, kind, member, name, pattern, property,
-    routine, selector, switched, thrown, trailed, typed, walked, Code,
+    accessor, argument, assign, bare, closure, concealed, exposed, exposes, guarded, handler, header, hides, import, item, kind, member, name,
+    pattern, property, routine, selector, switched, thrown, trailed, typed, walked, Code, SWIFT_CASE, SWIFT_ENUM, SWIFT_OPEN_MEMBERS,
 };
 use super::Parser;
 use crate::lexer::swift_scan::Level;
@@ -49,7 +49,7 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_swift(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
+        let (mut toks, mut line) = (Vec::with_capacity(self.src.len() / 6), 1);
         for token in cut(self.src) {
             if !matches!(token.class, Class::Blank | Class::Comment) {
                 toks.push((token, line));
@@ -132,18 +132,24 @@ impl<'a> Reader<'a> {
 
     /// The statements up to the end of the block, which is left standing.
     fn lines(&mut self) -> Vec<Expr> {
-        let (mut items, mut shown) = (Vec::new(), false);
+        let (mut items, mut shown, mut hidden) = (Vec::new(), false, false);
         while !matches!(self.class(), None | Some(Class::Close(_))) {
             if self.class() == Some(Class::Modifier) {
-                shown |= exposes(self.bump());
+                let word = self.bump();
+                shown |= exposes(word);
+                hidden |= hides(word);
             } else if self.class() == Some(Class::Attribute) {
                 items.extend(self.attribute());
             } else if let Some(label) = self.label() {
                 items.push(label);
             } else if self.begins() {
                 let mut found = self.statement();
-                if std::mem::take(&mut shown) {
+                let was_shown = std::mem::take(&mut shown);
+                let was_hidden = std::mem::take(&mut hidden);
+                if was_shown {
                     exposed(&mut found);
+                } else if was_hidden {
+                    concealed(&mut found);
                 }
                 items.push(found);
             } else {
@@ -214,7 +220,10 @@ impl<'a> Reader<'a> {
                 if self.accept(Class::Assign) {
                     self.maybe();
                 }
-                item(name, params)
+                self.depth -= 1;
+                let mut expr = self.expr(item(name, params), line);
+                expr.swift_flags = SWIFT_CASE;
+                return expr;
             }
             Some(Class::Accessor) => {
                 let word = self.bump();
@@ -224,7 +233,11 @@ impl<'a> Reader<'a> {
                 self.depth -= 1;
                 return accessor(word, params, body, line, self.line);
             }
-            Some(Class::Keyword) => self.keyword(line),
+            Some(Class::Keyword) => {
+                let expr = self.keyword(line);
+                self.depth -= 1;
+                return expr;
+            }
             _ => {
                 let found = self.expression(ANY);
                 self.depth -= 1;
@@ -341,8 +354,9 @@ impl<'a> Reader<'a> {
         Node::Try(Box::new(Try { body, handlers, last: None }))
     }
 
-    fn keyword(&mut self, line: u32) -> Node {
-        match self.bump() {
+    fn keyword(&mut self, line: u32) -> Expr {
+        let word = self.bump();
+        let node = match word {
             b"let" | b"var" => self.properties(),
             b"func" | b"macro" => self.routine(line),
             b"if" => self.branches(),
@@ -374,8 +388,18 @@ impl<'a> Reader<'a> {
                 let value = self.maybe();
                 thrown(value, line, self.line)
             }
-            _ => self.header(),
-        }
+            _ => {
+                let header = self.header();
+                let mut expr = self.expr(header, line);
+                expr.swift_flags = match word {
+                    b"enum" => SWIFT_ENUM,
+                    b"protocol" | b"extension" => SWIFT_OPEN_MEMBERS,
+                    _ => 0,
+                };
+                return expr;
+            }
+        };
+        self.expr(node, line)
     }
 
     /// `a: A = b, c = d { ... }`, after `let` or `var`.

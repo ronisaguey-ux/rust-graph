@@ -331,6 +331,8 @@ pub struct Links {
     searches: RefCell<HashMap<Vec<Start>, Search, BuildHasherDefault<Mixer>>>,
     /// Per name with its namespace, what a tree of PHP declares as that.
     php: RefCell<HashMap<String, Rc<[Row]>>>,
+    /// Per class-name hash, the sorted deduplicated Swift files declaring that type or extension.
+    swift_types: RefCell<HashMap<u64, Rc<[u32]>>>,
 }
 
 /// One of the steps a search starts with: the file, the names it looks for as
@@ -1192,13 +1194,109 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 return (row, true);
             }
         }
+        if self.index.families[file as usize] == family("SWIFT") {
+            if let Some(row) = self.swift_member(file, owner, hash("init")) {
+                return (row, true);
+            }
+        }
         (class, true)
+    }
+
+    /// The sorted deduplicated Swift files that declare or extend `class_hash`.
+    fn swift_type_files(&self, class_hash: u64) -> Rc<[u32]> {
+        let mut cache = self.links.swift_types.borrow_mut();
+        if let Some(files) = cache.get(&class_hash) {
+            return files.clone();
+        }
+        let swift = family("SWIFT");
+        let mut files: Vec<u32> = self
+            .index
+            .named(class_hash)
+            .into_iter()
+            .filter(|row| row.kind == KIND_CLASS && self.index.families[row.file as usize] == swift)
+            .map(|row| row.file)
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        let files: Rc<[u32]> = files.into();
+        cache.insert(class_hash, files.clone());
+        files
+    }
+
+    /// A member `name_hash` of Swift type `class_hash` declared in another Swift
+    /// file (primary declaration or `extension` in the same module). Prefers a
+    /// unique match in the same directory, then a unique match across Swift
+    /// files; returns `None` when ambiguous.
+    fn swift_member(&self, file: u32, class_hash: u64, name_hash: u64) -> Option<Row> {
+        let files = self.swift_type_files(class_hash);
+        if files.is_empty() {
+            return None;
+        }
+        let dir = parent(&self.index.paths[file as usize]);
+        let mut near_hit: Option<Row> = None;
+        let mut near_count = 0u32;
+        let mut any_hit: Option<Row> = None;
+        let mut any_count = 0u32;
+        for &owner_file in files.iter() {
+            if owner_file == file {
+                continue;
+            }
+            let Some(row) = self.index.member(owner_file, class_hash, name_hash) else {
+                continue;
+            };
+            any_count += 1;
+            if any_count == 1 {
+                any_hit = Some(row);
+            }
+            if parent(&self.index.paths[owner_file as usize]) == dir {
+                near_count += 1;
+                if near_count == 1 {
+                    near_hit = Some(row);
+                }
+            }
+        }
+        if near_count == 1 {
+            return near_hit;
+        }
+        if near_count == 0 && any_count == 1 {
+            return any_hit;
+        }
+        None
+    }
+
+    /// Cross-file bare name lookup for Swift: includes types (binding `init` via
+    /// `construct` when present) and resolves a unique `init` when a type is
+    /// split across a primary declaration and extensions in sibling files.
+    fn swift_global(&self, file: u32, name: &str) -> Outcome {
+        match self.global(file, name, true) {
+            Outcome::Bound(mut bound) => {
+                if bound.row.kind == KIND_CLASS {
+                    let (row, constructor) = self.construct(bound.row, bound.row.file, name);
+                    bound.row = row;
+                    bound.constructor = constructor;
+                }
+                Outcome::Bound(bound)
+            }
+            Outcome::Ambiguous => {
+                if let Some(row) = self.swift_member(file, hash(name), hash("init")) {
+                    return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy: "swift-type", constructor: true });
+                }
+                Outcome::Ambiguous
+            }
+            other => other,
+        }
     }
 
     fn method(&mut self, file: u32, class: &str, name: &str, depth: usize) -> Option<Row> {
         let key = (file, hash(class), hash(name));
         if let Some(row) = self.index.member(file, key.1, key.2) {
             return Some(row);
+        }
+        let is_swift = self.index.families[file as usize] == family("SWIFT");
+        if is_swift {
+            if let Some(row) = self.swift_member(file, key.1, key.2) {
+                return Some(row);
+            }
         }
         // A member written as a dotted declaration keeps its whole path as
         // its name: `F.prototype.m = function` is the row `F.prototype.m`,
@@ -1217,12 +1315,28 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.families[file as usize] == family("SOL") {
             return self.inherited(file, class, name);
         }
-        let bases = self.source.bases_of(file, class);
+        let mut bases = self.source.bases_of(file, class);
+        if is_swift {
+            let files = self.swift_type_files(key.1);
+            if files.len() <= 16 {
+                for &owner_file in files.iter() {
+                    if owner_file == file {
+                        continue;
+                    }
+                    for base in self.source.bases_of(owner_file, class) {
+                        if !bases.contains(&base) {
+                            bases.push(base);
+                        }
+                    }
+                }
+            }
+        }
         if bases.is_empty() {
+            self.dead_methods.record(key, depth);
             return None;
         }
         for base in bases {
-            if self.index.class_in(file, hash(&base)) {
+            if self.index.class_in(file, hash(&base)) || is_swift {
                 if let Some(row) = self.method(file, &base, name, depth + 1) {
                     return Some(row);
                 }
@@ -1603,6 +1717,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             return self.method(owner, &class, name, 0).map(|row| (row, "typed-variable"));
         }
         if self.index.class_in(file, hash(class)) {
+            return self.method(file, class, name, 0).map(|row| (row, "typed-variable"));
+        }
+        if facts.tag == "SWIFT" {
             return self.method(file, class, name, 0).map(|row| (row, "typed-variable"));
         }
         // The classes of MATLAB are visible in every file.
@@ -2370,7 +2487,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if parts[0] == "self" && facts.tag != "NIM" {
             if parts.len() == 2 && !class.is_empty() {
                 if let Some(row) = self.method(file, class, parts[1], 0) {
-                    return bound(row, Tag::Extracted, "same-class", false);
+                    let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-class") } else { (Tag::Inferred, "swift-type") };
+                    return bound(row, tag, strategy, false);
                 }
                 // `this.constructor` is the class itself, not a method of it.
                 if parts[1] == "constructor" && matches!(facts.tag.as_str(), "JS" | "JSX" | "TS" | "TSX") {
@@ -2397,7 +2515,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if parts.len() == 1 && scope.members && !class.is_empty() {
             if let Some(row) = self.method(file, class, parts[0], 0) {
-                return bound(row, Tag::Extracted, "same-class", false);
+                let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-class") } else { (Tag::Inferred, "swift-type") };
+                return bound(row, tag, strategy, false);
             }
         }
         if parts.len() == 1 {
@@ -2481,7 +2600,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             if self.index.class_in(file, hash(parts[0])) {
                 if let Some(row) = self.method(file, parts[0], parts[1], 0) {
-                    return self.accessor(file, row, Tag::Extracted, "same-file", false);
+                    let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-file") } else { (Tag::Inferred, "swift-type") };
+                    return self.accessor(file, row, tag, strategy, false);
+                }
+            } else if facts.tag == "SWIFT" {
+                if let Some(row) = self.method(file, parts[0], parts[1], 0) {
+                    return self.accessor(file, row, Tag::Inferred, "swift-type", false);
                 }
             }
             if self.index.families[file as usize] == family("JAVA") {
@@ -2566,6 +2690,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         if parts.len() == 1 && scope.globals {
+            if facts.tag == "SWIFT" {
+                return self.swift_global(file, parts[0]);
+            }
             return self.global(file, parts[0], facts.tag == "M");
         }
         if facts.tag == "SOL" {

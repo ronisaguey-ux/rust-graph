@@ -704,6 +704,9 @@ struct Walker<'a> {
     /// a scan of every symbol answered, without the O(symbols) scan per add.
     keys: std::collections::HashSet<String>,
     keys_upto: usize,
+    /// Next `#n` suffix to try per colliding `base@line` stem, avoiding O(N²)
+    /// linear probing when many same-name symbols share one line.
+    next_suffix: std::collections::HashMap<String, u32>,
     /// Class names already in `facts.symbols[..class_names_upto]`: a lookup
     /// for `X.y`'s owner would otherwise scan every symbol per member access.
     class_names: std::collections::HashSet<String>,
@@ -986,6 +989,7 @@ impl<'a> Walker<'a> {
             go_literal_frames: std::collections::HashMap::new(),
             keys: std::collections::HashSet::new(),
             keys_upto: 0,
+            next_suffix: std::collections::HashMap::new(),
             class_names: std::collections::HashSet::new(),
             class_names_upto: 0,
             var_index: std::collections::HashMap::new(),
@@ -1745,12 +1749,14 @@ impl<'a> Walker<'a> {
         // key is unique within the file; numbered as the lexer numbers it.
         if taken && self.keys.contains(&key) {
             let stem = key;
-            let mut n = 2u32;
+            let next = self.next_suffix.entry(stem.clone()).or_insert(2);
+            let mut n = *next;
             key = format!("{stem}#{n}");
             while self.keys.contains(&key) {
                 n += 1;
                 key = format!("{stem}#{n}");
             }
+            *next = n + 1;
         }
         key
     }

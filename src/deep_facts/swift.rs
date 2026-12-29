@@ -7,8 +7,8 @@ use crate::parser::d_tree::{Expr, Node, Try};
 use crate::parser::fortran::MAX_DEPTH;
 use crate::parser::swift_record::Writer;
 use crate::parser::swift_tree::{
-    accessor, argument, assign, bare, closure, exposed, exposes, guarded, handler, header, import, item, kind, member, name, pattern, property,
-    routine, selector, switched, thrown, trailed, typed, walked, Code,
+    accessor, argument, assign, bare, closure, concealed, exposed, exposes, guarded, handler, header, hides, import, item, kind, member, name,
+    pattern, property, routine, selector, switched, thrown, trailed, typed, walked, Code, SWIFT_CASE, SWIFT_ENUM, SWIFT_OPEN_MEMBERS,
 };
 
 impl Walker<'_> {
@@ -94,10 +94,14 @@ impl Walker<'_> {
 
     /// The statements among `parts`. What stands before one says who may use it.
     fn s_lines(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        let (mut items, mut shown) = (Vec::new(), false);
+        let (mut items, mut shown, mut hidden) = (Vec::new(), false, false);
         for part in parts.iter().copied() {
             match self.kind(part) {
-                "modifier" => shown |= exposes(self.text(part)),
+                "modifier" => {
+                    let word = self.text(part);
+                    shown |= exposes(word);
+                    hidden |= hides(word);
+                }
                 "attribute" => {
                     let inner = self.children(part);
                     items.extend(self.s_find(&inner, "given_arguments").map(|_| self.s_nested(part, depth)));
@@ -105,8 +109,12 @@ impl Walker<'_> {
                 "case_label" | "default_label" => items.push(self.s_nested(part, depth)),
                 _ if self.s_is_value(part) => {
                     let mut found = self.s_nested(part, depth);
-                    if std::mem::take(&mut shown) {
+                    let was_shown = std::mem::take(&mut shown);
+                    let was_hidden = std::mem::take(&mut hidden);
+                    if was_shown {
                         exposed(&mut found);
+                    } else if was_hidden {
+                        concealed(&mut found);
                     }
                     items.push(found);
                 }
@@ -221,7 +229,13 @@ impl Walker<'_> {
                 let name = self.s_find(&parts, "declared_name").map(|name| self.text(name));
                 let bases = parts.iter().filter(|part| self.kind(**part) == "bases").flat_map(|bases| self.children(*bases));
                 let bases = bases.filter(|base| self.kind(*base) == "type").map(|base| kind(self.text(base), self.line(base)));
-                header(name, bases.collect(), self.s_block(&parts, "class_body", depth).unwrap_or_default())
+                let mut expr = Expr::new(header(name, bases.collect(), self.s_block(&parts, "class_body", depth).unwrap_or_default()), line, end);
+                expr.swift_flags = match self.kind(id) {
+                    "enum_declaration" => SWIFT_ENUM,
+                    "protocol_declaration" | "extension_declaration" => SWIFT_OPEN_MEMBERS,
+                    _ => 0,
+                };
+                return expr;
             }
             "function_declaration" => {
                 let name = self.s_find(&parts, "function_name").map_or(&b""[..], |name| self.text(name));
@@ -229,7 +243,11 @@ impl Walker<'_> {
                 let result = self.s_find(&parts, "result_type").map(|result| self.text(result));
                 routine(name, params, result, self.s_code(&parts, depth), line, end)
             }
-            "enum_case" => item(first, self.s_inside(&parts, "parameters", depth).unwrap_or_default()),
+            "enum_case" => {
+                let mut expr = Expr::new(item(first, self.s_inside(&parts, "parameters", depth).unwrap_or_default()), line, end);
+                expr.swift_flags = SWIFT_CASE;
+                return expr;
+            }
             "accessor" => {
                 let params = self.s_inside(&parts, "parameters", depth).unwrap_or_default();
                 return accessor(first, params, self.s_block(&parts, "block", depth), line, end);
