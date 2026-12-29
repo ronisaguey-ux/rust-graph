@@ -217,3 +217,49 @@ fn a_long_chain_of_else_if_is_read_to_its_end() {
     let body = function(&format!("{arms}last();\nafter();"));
     both("chain", &body, &[r#"["g599",2,"#, r#"["last",2,"#, r#"["after",3,"#], &[]);
 }
+
+#[test]
+fn bitpack_containers_parse_as_types() {
+    let body = r##"const std = @import("std");
+const timespec = std.c.timespec;
+pub extern "c" fn park(
+    flags: bitpack struct(u32) {
+        abstime: bool = false,
+        unused: u31 = 0,
+    },
+    ts: ?*timespec,
+) c_int;
+test "nested bitpack" {
+    _ = bitpack struct {
+        a: u8,
+        d: bitpack union {
+            x: u16,
+            y: i16,
+        },
+    };
+}
+"##;
+    let facts = [
+        r#""name":"park","owner":"","file":"a.zig","line":3,"end_line":9,"kind":"function""#,
+        r#""params":["flags","ts"]"#,
+    ];
+    both("bitpack", body, &facts, &[r#"["n","bitpack"]"#]);
+}
+
+#[test]
+fn a_field_whose_type_is_a_switch_reads_its_calls() {
+    let body = r##"nesting_stack: switch (safety_checks) {
+    .checked_to_fixed_depth => |fixed_buffer_size| [BitStack.numBitsToNumBytes(fixed_buffer_size)]u8,
+    .assumed_correct => void,
+} = switch (safety_checks) {
+    .checked_to_fixed_depth => @splat(0),
+    .assumed_correct => {},
+},
+"##;
+    let facts = [
+        r#"["BitStack.numBitsToNumBytes",2,"#,
+        r#"["@splat",5,"#,
+        r#"["a",1,["nesting_stack"],"#,
+    ];
+    both("switch_field", body, &facts, &[]);
+}

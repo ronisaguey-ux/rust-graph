@@ -122,7 +122,7 @@ pub fn waits(word: &[u8], after: &[u8]) -> bool {
 /// True for a word that names nothing by itself: `if`, `struct`, `try`.
 pub fn is_keyword(word: &[u8]) -> bool {
     const KEYWORDS: &[&[u8]] = &[
-        b"addrspace", b"align", b"allowzero", b"and", b"anyframe", b"anytype", b"asm", b"break", b"callconv", b"catch",
+        b"addrspace", b"align", b"allowzero", b"and", b"anyframe", b"anytype", b"asm", b"bitpack", b"break", b"callconv", b"catch",
         b"comptime", b"const", b"continue", b"defer", b"else", b"enum", b"errdefer", b"error", b"export", b"extern", b"false", b"fn", b"for",
         b"if", b"inline", b"linksection", b"noalias", b"noinline", b"nosuspend", b"null", b"opaque", b"or", b"orelse", b"packed", b"pub",
         b"resume", b"return", b"struct", b"suspend", b"switch", b"test", b"threadlocal", b"true", b"try", b"undefined", b"union",

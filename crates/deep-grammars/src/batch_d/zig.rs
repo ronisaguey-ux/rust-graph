@@ -91,6 +91,7 @@ rust_graph_deep::grammar! { ZIG {
         KW_NOINLINE = "noinline",
         KW_THREADLOCAL = "threadlocal",
         KW_PACKED = "packed",
+        KW_BITPACK = "bitpack",
         KW_ALLOWZERO = "allowzero",
         KW_VOLATILE = "volatile",
         KW_NOALIAS = "noalias",
@@ -140,7 +141,7 @@ rust_graph_deep::grammar! { ZIG {
         [_visibility] _decl_head
         | test_declaration
         | &("comptime" (FIELD_NAME | "const" | "var")) comptime_declaration
-        | field_declaration
+        | &(FIELD_NAME | LABEL_NAME) field_declaration
         | container_expr_item
         | ",",
 
@@ -165,9 +166,9 @@ rust_graph_deep::grammar! { ZIG {
     parameter: ["comptime"] ["noalias"] (_name_and_type | "...") ["..."],
     _name_and_type: FIELD_NAME _expression | _expression,
 
-    container_declaration: ["packed" | "extern"] ("struct" | "union" | "opaque") [paren_expression] container_body | "enum" [paren_expression] [container_body],
+    container_declaration: ["packed" | "bitpack" | "extern"] ("struct" | "union" | "opaque") [paren_expression] container_body | "enum" [paren_expression] [container_body],
     container_body: "{" _container_item* "}",
-    field_declaration: FIELD_NAME _type_expr [align_clause] ["=" _expression] [","],
+    field_declaration: (FIELD_NAME | LABEL_NAME) _type_expr [align_clause] ["=" _expression] [","],
     var_declaration: ("const" | "var") _var_binding [align_clause] [addrspace_clause] [linksection_clause] ("," [("const" | "var")] _var_binding)* ["=" _expression] [";"],
     _var_binding: (FIELD_NAME | LABEL_NAME) _type_expr | _value_chain,
     test_declaration: "test" [STRING | IDENT ("." IDENT)*] block,
@@ -445,6 +446,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"noinline" => KW_NOINLINE,
         b"threadlocal" => KW_THREADLOCAL,
         b"packed" => KW_PACKED,
+        b"bitpack" => KW_BITPACK,
         b"allowzero" => KW_ALLOWZERO,
         b"volatile" => KW_VOLATILE,
         b"noalias" => KW_NOALIAS,

@@ -622,7 +622,7 @@ impl<'a> Reader<'a> {
                 let name = self.bump();
                 Node::Name(format!("@{}", String::from_utf8_lossy(name)))
             }
-            b"packed" | b"extern" | b"struct" | b"union" | b"opaque" | b"enum" => return self.contained(line),
+            b"packed" | b"bitpack" | b"extern" | b"struct" | b"union" | b"opaque" | b"enum" => return self.contained(line),
             b"if" => return self.chosen(line, true),
             b"inline" | b"while" | b"for" => return self.turns(line),
             b"switch" => return self.switched(line),
@@ -684,7 +684,7 @@ impl<'a> Reader<'a> {
 
     /// `struct { ... }`, `union(enum) { ... }`
     fn contained(&mut self, line: u32) -> Expr {
-        let _ = self.accept(b"packed") || self.accept(b"extern");
+        let _ = self.accept(b"packed") || self.accept(b"bitpack") || self.accept(b"extern");
         self.bump();
         let given = self.list(b"(", b")");
         if self.peek(0) != b"{" {
