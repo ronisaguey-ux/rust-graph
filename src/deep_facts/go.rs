@@ -4182,6 +4182,12 @@ impl<'a> Walker<'a> {
             .filter(|s| s.kind == 1)
             .map(|s| (s.name.clone(), s.line))
             .collect();
+        let mut existing_imports: std::collections::HashSet<(String, u32)> = self
+            .facts
+            .imports
+            .iter()
+            .map(|imp| (imp.module.clone(), imp.line))
+            .collect();
         let has_sym_near = |set: &std::collections::HashSet<(String, u32)>, name: &str, ln: u32| {
             set.contains(&(name.to_string(), ln))
                 || (ln > 0 && set.contains(&(name.to_string(), ln - 1)))
@@ -4199,23 +4205,21 @@ impl<'a> Walker<'a> {
                     open_slices.push(raw_tr[op_pos + 6..].trim());
                 }
                 for r in open_slices {
-                    let r2 = r.strip_prefix("type ").map(|x| x.trim()).unwrap_or(r);
-                    for cand in [r, r2] {
-                        let mod_path: String = cand
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.' | '`'))
-                            .collect();
-                        let mod_path = mod_path.trim_matches('.').to_string();
-                        if !mod_path.is_empty() {
-                            let alias = mod_path.rsplit('.').next().unwrap_or("").to_string();
-                            self.facts.imports.push(Import {
-                                line: line_no,
-                                module: mod_path,
-                                alias,
-                                kind: IMPORT_MODULE,
-                                ..Import::default()
-                            });
-                        }
+                    let cand = r.strip_prefix("type ").map(|x| x.trim()).unwrap_or(r);
+                    let mod_path: String = cand
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.' | '`'))
+                        .collect();
+                    let mod_path = mod_path.trim_matches('.').to_string();
+                    if !mod_path.is_empty() && existing_imports.insert((mod_path.clone(), line_no)) {
+                        let alias = mod_path.rsplit('.').next().unwrap_or("").to_string();
+                        self.facts.imports.push(Import {
+                            line: line_no,
+                            module: mod_path,
+                            alias,
+                            kind: IMPORT_MODULE,
+                            ..Import::default()
+                        });
                     }
                 }
             }
