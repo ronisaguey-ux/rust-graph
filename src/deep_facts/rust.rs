@@ -1729,7 +1729,12 @@ impl<'a> Walker<'a> {
             // never read (`asyncio|7` on the python fixture `async_worker.py`).
             "scoped_identifier" | "scoped_type_identifier" => {
                 if self.is_rust() {
-                    Some(self.rust_turbofish_path(id).unwrap_or_else(|| self.text_string(id).replace("::", ".")))
+                    Some(
+                        self.rust_turbofish_path(id)
+                            .unwrap_or_else(|| self.text_string(id).replace("::", "."))
+                            .trim_start_matches('.')
+                            .to_string(),
+                    )
                 } else {
                     Some(self.text_string(id).replace("::", "."))
                 }
