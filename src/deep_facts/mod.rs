@@ -2852,7 +2852,7 @@ impl<'a> Walker<'a> {
             // the line as one flat node, nothing read it, and every Gradle
             // script in the corpus lost its assignments (rootProject.name,
             // group, version: 165 rows).
-            "script_statement" => self.kt_script_statement(id),
+            "script_statement" | "error_script_statement" => self.kt_script_statement(id),
             // `package akka`: Scala's clause is the same event Kotlin's is, and
             // without it every file with a package statement lost its first
             // line.

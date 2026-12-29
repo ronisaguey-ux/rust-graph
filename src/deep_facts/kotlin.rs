@@ -179,7 +179,7 @@ impl<'a> Walker<'a> {
             // `x as Map<K, V>?`, `it as () -> Application`: a type is the names
             // written in it.
             "nullable_type" | "generic_type" | "function_type" | "receiver_function_type" | "suspend_function_type"
-            | "parenthesized_type" | "annotated_type" | "intersection_type" => {
+            | "parenthesized_type" | "annotated_type" | "intersection_type" | "union_type" => {
                 let mut names = Vec::new();
                 self.kotlin_type_names(id, &mut names);
                 Some(names_value(&names))
@@ -283,7 +283,7 @@ pub(super) const KT_CALLS: &[&str] = &["call_expression"];
 /// record — the largest kotlin cluster the guard still saw.
 pub(super) const KT_SOFT: &[&str] = &[
     "abstract", "actual", "annotation", "by", "companion", "const", "constructor", "context", "crossinline",
-    "data", "delegate", "dynamic", "enum", "expect", "external", "field", "file", "final", "get", "infix", "init",
+    "data", "delegate", "dynamic", "enum", "error", "expect", "external", "field", "file", "final", "get", "infix", "init",
     "inline", "inner", "internal", "lateinit", "noinline", "open", "operator", "out", "override", "private",
     "protected", "public", "reified", "sealed", "set", "suspend", "tailrec", "value", "vararg", "where",
 ];

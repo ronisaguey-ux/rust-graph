@@ -133,7 +133,7 @@ impl Line {
             RPAREN => !self.heads.pop().unwrap_or(false),
             IDENT => !self.infix && !self.annotation,
             INTEGER | FLOAT | CHAR | RBRACKET | RBRACE | KW_THIS | KW_NULL | KW_TRUE | KW_FALSE | BANG_BANG | KW_VALUE
-            | KW_FIELD | KW_DATA | KW_FILE => true,
+            | KW_FIELD | KW_DATA | KW_ERROR | KW_FILE => true,
             _ => false,
         };
     }
@@ -231,6 +231,7 @@ rust_graph_deep::grammar! { KOTLIN {
         KW_DELEGATE = "delegate",
         KW_DYNAMIC = "dynamic",
         KW_ENUM = "enum",
+        KW_ERROR = "error",
         KW_EXPECT = "expect",
         KW_EXTERNAL = "external",
         KW_FIELD = "field",
@@ -319,7 +320,7 @@ rust_graph_deep::grammar! { KOTLIN {
     /// plain assignment — and never a bare block, so a broken declaration is
     /// recovered inside itself instead of being re-read as a top-level
     /// statement.
-    _top: package_header | import_header | &("@" _annotation_target) file_annotation | &([modifiers] ("get" | "set")) accessor | &("@" _name annotation_arguments LINE_END _name) annotated_script_statement | _declaration | &("field" ("=" | ":")) backing_field | if_statement | for_statement | while_statement | when_statement | try_statement | &(_script_head (type_arguments (arguments | lambda_literal) | (arguments | lambda_literal) ("." | "?.") | subscript | _script_operator)) expression_statement | &(_script_value) expression_statement | script_statement | LINE_END | ";",
+    _top: package_header | import_header | &("@" _annotation_target) file_annotation | &([modifiers] ("get" | "set")) accessor | &("@" _name annotation_arguments LINE_END _name) annotated_script_statement | _declaration | &("field" ("=" | ":")) backing_field | if_statement | for_statement | while_statement | when_statement | try_statement | &(_script_head (type_arguments (arguments | lambda_literal) | (arguments | lambda_literal) ("." | "?.") | subscript | _script_operator)) expression_statement | &(_script_value) expression_statement | &("error" _error_script_follow) error_script_statement | script_statement | LINE_END | ";",
     /// `@Suppress("…")` above a Gradle DSL block: the annotation is a modifier
     /// of the script statement, not of a declaration. The lookahead names the
     /// shape — an annotation with a parenthesised argument, a line break, then
@@ -340,6 +341,8 @@ rust_graph_deep::grammar! { KOTLIN {
     /// not: `data class X` and `abstract class X` are declarations, and a start
     /// set that both shares cannot be decided.
     _script_head: (IDENT | "file") ("." _name)*,
+    error_script_statement: "error" ("." _name)* [arguments] [lambda_literal] ["=" _expression],
+    _error_script_follow: arguments | "." | "=",
 
     package_header: "package" _qualified_name,
     import_header: "import" _qualified_name ["as" _name],
@@ -349,7 +352,7 @@ rust_graph_deep::grammar! { KOTLIN {
     _package_segment: "suspend",
 
     modifiers: _modifier+,
-    _modifier: annotation [LINE_END] | _modifier_word | context_receivers [LINE_END],
+    _modifier: annotation [LINE_END] | &("error" ("class" | "object")) "error" | _modifier_word | context_receivers [LINE_END],
     /// `context(_: KaSession)` before a declaration: a modifier-shaped list
     /// of receiver types (Kotlin 2.x). Guarded by the `(` after `context`, so
     /// a call to a function named `context` is untouched.
@@ -748,6 +751,7 @@ rust_graph_deep::grammar! { KOTLIN {
     /// has, so `A.B` still reads as a qualified type.
     _type: precedence _type_head {
         left "&" => intersection_type,
+        left "|" => union_type,
         postfix "?" => nullable_type,
         postfix type_arguments => generic_type,
         postfix &("." function_parameters "->") "." function_parameters "->" _type => receiver_function_type,
@@ -768,7 +772,9 @@ rust_graph_deep::grammar! { KOTLIN {
         | _name,
     /// `@Composable () -> Unit`: the brackets are the function type's, not the
     /// annotation's arguments.
-    annotated_type: &(plain_annotation+ function_parameters "->") plain_annotation+ _type | annotations _type,
+    annotated_type: &(plain_annotation+ function_parameters "->") plain_annotation+ _type | &(plain_annotation+ paren_union_lookahead) plain_annotation+ _type | annotations _type,
+    paren_union_lookahead: "(" _type_atom ("|" _type_atom)+ ")",
+    _type_atom: plain_annotation* _qualified_name [type_arguments] ["?"],
     plain_annotation: "@" _qualified_name,
     /// `context(T) () -> R`
     context_function_type: "context" context_types [LINE_END] _type,
@@ -794,7 +800,7 @@ rust_graph_deep::grammar! { KOTLIN {
     _name:
         IDENT | "abstract" | "actual" | "annotation" | "by" | "companion" | "const"
         | "constructor" | "context" | "crossinline" | "data" | "delegate" | "dynamic" | "enum"
-        | "expect" | "external" | "field" | "file" | "final" | "get" | "infix" | "init" | "inline"
+        | "error" | "expect" | "external" | "field" | "file" | "final" | "get" | "infix" | "init" | "inline"
         | "inner" | "internal" | "lateinit" | "noinline" | "open" | "operator" | "out"
         | "override" | "private" | "protected" | "public" | "reified" | "sealed" | "set"
         | "tailrec" | "value" | "vararg" | "where",
@@ -1006,7 +1012,7 @@ fn is_name(kind: Kind) -> bool {
         kind,
         IDENT | KW_ABSTRACT | KW_ACTUAL | KW_ANNOTATION | KW_BY | KW_COMPANION | KW_CONST
             | KW_CONSTRUCTOR | KW_CONTEXT | KW_CROSSINLINE | KW_DATA | KW_DELEGATE | KW_DYNAMIC
-            | KW_ENUM | KW_EXPECT | KW_EXTERNAL | KW_FIELD | KW_FILE | KW_FINAL | KW_GET | KW_INFIX
+            | KW_ENUM | KW_ERROR | KW_EXPECT | KW_EXTERNAL | KW_FIELD | KW_FILE | KW_FINAL | KW_GET | KW_INFIX
             | KW_INIT | KW_INLINE | KW_INNER | KW_INTERNAL | KW_LATEINIT | KW_NOINLINE | KW_OPEN
             | KW_OPERATOR | KW_OUT | KW_OVERRIDE | KW_PRIVATE | KW_PROTECTED | KW_PUBLIC
             | KW_REIFIED | KW_SEALED | KW_SET | KW_SUSPEND | KW_TAILREC | KW_VALUE | KW_VARARG
@@ -1069,6 +1075,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"delegate" => KW_DELEGATE,
         b"dynamic" => KW_DYNAMIC,
         b"enum" => KW_ENUM,
+        b"error" => KW_ERROR,
         b"expect" => KW_EXPECT,
         b"external" => KW_EXTERNAL,
         b"field" => KW_FIELD,
