@@ -39,6 +39,8 @@ impl<'a> Walker<'a> {
         let mut in_brace_cmt = false;
         let mut in_paren_cmt = false;
         let mut in_uses = false;
+        let mut uses_buf = String::new();
+        let mut uses_line: u32 = 0;
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
             let bytes = raw_line.as_bytes();
@@ -47,12 +49,12 @@ impl<'a> Walker<'a> {
             let mut in_str = false;
             while i < bytes.len() {
                 if in_brace_cmt {
-                    if bytes[i] == b'}' { in_brace_cmt = false; }
+                    if bytes[i] == b'}' { in_brace_cmt = false; stripped.push(' '); }
                     i += 1;
                     continue;
                 }
                 if in_paren_cmt {
-                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b')' { in_paren_cmt = false; i += 2; }
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b')' { in_paren_cmt = false; stripped.push(' '); i += 2; }
                     else { i += 1; }
                     continue;
                 }
@@ -63,8 +65,8 @@ impl<'a> Walker<'a> {
                     continue;
                 }
                 if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' { break; }
-                if bytes[i] == b'{' { in_brace_cmt = true; i += 1; continue; }
-                if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' { in_paren_cmt = true; i += 2; continue; }
+                if bytes[i] == b'{' { in_brace_cmt = true; stripped.push(' '); i += 1; continue; }
+                if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' { in_paren_cmt = true; stripped.push(' '); i += 2; continue; }
                 if bytes[i] == b'\'' { in_str = true; }
                 let ch = raw_line[i..].chars().next().unwrap_or(' ');
                 stripped.push(ch);
@@ -74,11 +76,13 @@ impl<'a> Walker<'a> {
             if code.is_empty() { continue; }
             let low = code.to_ascii_lowercase();
 
-            // `uses a, b, c;` (single or multiline)
+            // `uses a, b, c;` (single or multiline, preserving directive splits and dotted continuations)
             let uses_body = if in_uses {
                 Some(low.as_str())
             } else if low == "uses" || low.starts_with("uses ") || low.starts_with("uses\t") {
                 in_uses = true;
+                uses_buf.clear();
+                uses_line = ln32;
                 Some(low.strip_prefix("uses").unwrap_or("").trim_start())
             } else {
                 None
@@ -89,22 +93,22 @@ impl<'a> Walker<'a> {
                 } else {
                     (ub, false)
                 };
-                for seg in part.split(',') {
-                    let s0 = seg.trim().split_whitespace().next().unwrap_or("");
-                    let mod_nm: String = s0.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
-                    let mod_nm = mod_nm.trim_matches('.').to_string();
-                    if !mod_nm.is_empty() && is_id_start(mod_nm.as_bytes()[0]) {
+                if !uses_buf.is_empty() { uses_buf.push(' '); }
+                uses_buf.push_str(part);
+                if done {
+                    in_uses = false;
+                    for mod_nm in pascal_uses_units(&uses_buf) {
                         let alias = mod_nm.rsplit('.').next().unwrap_or(&mod_nm).to_string();
                         for knd in [0u8, IMPORT_STAR] {
                             if existing_imports.insert((mod_nm.clone(), String::new(), alias.clone(), knd)) {
                                 self.facts.imports.push(Import {
-                                    module: mod_nm.clone(), name: String::new(), alias: alias.clone(), kind: knd, line: ln32,
+                                    module: mod_nm.clone(), name: String::new(), alias: alias.clone(), kind: knd, line: uses_line,
                                 });
                             }
                         }
                     }
+                    uses_buf.clear();
                 }
-                if done { in_uses = false; }
             }
 
             // Missing `procedure` / `function` / `constructor` / `destructor` symbols
@@ -1730,5 +1734,77 @@ fn pas_emit_stmt_events(
         for &tsi in &target_syms {
             extra_events[tsi].push(format!("[\"x\",{ln32},{},0]", pas_build_value_json_v2(s, safe_call_idx[tsi])));
         }
+    }
+}
+
+/// Parses unit names from a stripped, lowercased Pascal `uses` body (between
+/// `uses` and `;`). Joins whitespace around `.` so dotted unit names split by
+/// inline comments or newlines stay intact, splits directive-separated branch
+/// names (`{$ifdef X}a{$else}b{$endif}`), stops before `in '...'` paths, and
+/// strips leading `&` keyword-escape prefixes (`&procedure`).
+fn pascal_uses_units(body: &str) -> Vec<String> {
+    let mut joined = String::with_capacity(body.len());
+    for ch in body.chars() {
+        if ch == '.' {
+            while joined.ends_with(|c: char| c.is_ascii_whitespace()) {
+                joined.pop();
+            }
+            joined.push('.');
+        } else if ch.is_ascii_whitespace() && joined.ends_with('.') {
+            continue;
+        } else {
+            joined.push(ch);
+        }
+    }
+    let mut out = Vec::new();
+    for seg in joined.split(',') {
+        for tok in seg.split_whitespace() {
+            if tok == "in" || tok.starts_with('\'') {
+                break;
+            }
+            let raw = tok.strip_prefix('&').unwrap_or(tok);
+            let mod_nm: String = raw
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            let mod_nm = mod_nm.trim_matches('.').to_string();
+            if !mod_nm.is_empty() && (mod_nm.as_bytes()[0].is_ascii_alphabetic() || mod_nm.as_bytes()[0] == b'_') {
+                out.push(mod_nm);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod pascal_uses_tests {
+    use super::pascal_uses_units;
+
+    #[test]
+    fn directive_split_branches_keep_both_units() {
+        // Mirrors `{$ifdef FPC_USE_LIBC}initc{$ELSE}Syscall{$ENDIF}, unixutil;`
+        assert_eq!(pascal_uses_units("initc  syscall , unixutil"), vec!["initc", "syscall", "unixutil"]);
+    }
+
+    #[test]
+    fn ampersand_escaped_keyword_unit_is_kept() {
+        assert_eq!(pascal_uses_units("&procedure"), vec!["procedure"]);
+    }
+
+    #[test]
+    fn multiline_comment_split_dotted_unit_is_joined() {
+        // Mirrors `unitdots{...}.nsA{...}\n  .nsAA{...}.nsAAA;`
+        assert_eq!(
+            pascal_uses_units("dot, unitdots .nsa   .nsaa .nsaaa"),
+            vec!["dot", "unitdots.nsa.nsaa.nsaaa"]
+        );
+    }
+
+    #[test]
+    fn in_path_specifier_does_not_emit_extra_unit() {
+        assert_eq!(
+            pascal_uses_units("myunit in 'sub/myunit.pas', other"),
+            vec!["myunit", "other"]
+        );
     }
 }
