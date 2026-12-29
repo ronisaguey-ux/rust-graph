@@ -467,7 +467,8 @@ fn section_mark(src: &[u8], start: usize) -> Option<usize> {
     let name = |at: usize| run(line, at, is_word);
     let opens = line.starts_with(b"<<") && is_name(line, 2) && (name(2) == line.len() || line.ends_with(b">>"));
     let closes = is_name(line, 0) && &line[name(0)..] == b">>";
-    (opens || closes).then_some(end)
+    let placeholder = line.starts_with(b"##") && is_name(line, 2) && name(2) == line.len();
+    (opens || closes || placeholder).then_some(end)
 }
 
 /// What the `fun` before `next` starts.

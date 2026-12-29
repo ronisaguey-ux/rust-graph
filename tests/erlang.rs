@@ -217,3 +217,15 @@ fn a_call_reaches_the_module_and_the_header_it_names() {
         r#""caller":"a.erl:f","callee":"include/b.hrl:help""#,
     ]);
 }
+
+#[test]
+fn template_placeholders_do_not_turn_following_attributes_into_calls() {
+    let body = "##module\n\n-export([format_error/1]).\n\n##code\n\nformat_error(S) ->\n    io_lib:write_string(S).\n\n##eof\n";
+    let parsed = record("template_mark.hrl", body);
+    holds(&parsed, &[
+        r#""name":"format_error","owner":"","file":"template_mark.hrl","line":7,"end_line":8,"kind":"function""#,
+        r#""visibility":"public""#,
+        r#"["io_lib.write_string",8"#,
+    ]);
+    assert!(!parsed.contains(r#"["export""#), "an attribute after a placeholder is no call:\n{parsed}");
+}
