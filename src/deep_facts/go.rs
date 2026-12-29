@@ -1319,11 +1319,14 @@ impl<'a> Walker<'a> {
                 _ => format!("[\"m\",[{}]]", items.join(",")),
             };
         }
-        // `s = {"foo"}`: a literal that holds one constant is a literal still.
+        // `s = {"foo"}` or `m["x"] = {{}}`: a literal that holds one constant
+        // (or one nested literal that evaluates to a constant) is a literal still.
         if kind == "literal_value" && self.language.name == "go" {
             let mut elements = self.children(id).into_iter().filter(|&child| !matches!(self.kind(child), "{" | "}" | ","));
             if let (Some(only), None) = (elements.next(), elements.next()) {
-                if self.node(only).first_child == NONE && self.decl_value(only) == "0" {
+                if (self.node(only).first_child == NONE || self.kind(only) == "literal_value")
+                    && self.decl_value(only) == "0"
+                {
                     return "[\"m\",[0]]".to_string();
                 }
             }

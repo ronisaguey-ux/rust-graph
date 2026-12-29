@@ -236,3 +236,9 @@ fn methods_take_type_parameters_and_literals_may_lack_a_type() {
 "#;
     both("generics", body, &[r#""name":"Map","owner":"V""#, r#"["mask",7"#, r#"["a",4,["w"],["m",[0]]"#]);
 }
+
+#[test]
+fn a_nested_empty_literal_keeps_its_merge_shape() {
+    let body = "func f(req *Request) {\n\treq.MultipartForm.File[\"x\"] = {{}}\n}\n";
+    both("nested_literal", body, &[r#"["a",3,["req.MultipartForm.File"],["m",[0]]"#]);
+}
