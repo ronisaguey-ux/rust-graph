@@ -836,6 +836,7 @@ impl<'a> Parser<'a> {
                             | b"return"
                             | b"sizeof"
                             | b"typeof"
+                            | b"__typeof"
                             | b"__typeof__"
                             | b"alignas"
                             | b"_Alignas"

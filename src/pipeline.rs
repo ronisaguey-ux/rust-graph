@@ -2853,10 +2853,10 @@ impl Accepted {
 /// of reading the statement as an expression. Only a bare path counts:
 /// `match.group` is an attribute of a name and a real call.
 #[cfg(all(feature = "deep", feature = "parser"))]
-const KEYWORD_STATEMENTS: [&str; 26] = [
+const KEYWORD_STATEMENTS: [&str; 28] = [
     "assert", "return", "yield", "await", "throw", "raise", "del", "delete", "new", "sizeof", "defined", "if", "elif",
     "else", "for", "foreach", "while", "until", "unless", "switch", "try", "except", "finally", "with", "do",
-    "match",
+    "match", "__typeof", "__typeof__",
 ];
 
 /// A lexer call with no name in the source for the CST to read.
@@ -6303,6 +6303,7 @@ fn is_keyword_callee(tag: &str, name: &str) -> bool {
         "C" | "CPP" | "OBJC" => &[
             "int", "char", "void", "unsigned", "signed", "long", "short", "float", "double", "const", "struct",
             "union", "enum", "static", "extern", "inline", "register", "volatile", "typedef", "auto", "sizeof",
+            "typeof", "__typeof", "__typeof__",
         ],
         // Elixir control and block keywords are never callees: `case (if x do ...)`
         // and `receive(do: ...)` put a keyword before `(`.
