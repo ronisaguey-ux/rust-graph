@@ -104,6 +104,10 @@ impl<'a> Walker<'a> {
                 self.cpp_constraint(id);
                 return false;
             }
+            "requirement_body" => {
+                self.cpp_requirement_events(id);
+                return false;
+            }
             "for_statement" => {
                 self.cpp_range(id);
                 return false;
@@ -361,6 +365,51 @@ impl<'a> Walker<'a> {
             }
         }
         self.assignment_parts(vec![name], value, line, false);
+    }
+
+    /// Assignment and compound-assignment requirements inside a C++20
+    /// `requires(...) { ... }` body, including `{ lhs = rhs } -> constraint;`.
+    fn cpp_requirement_events(&mut self, body: u32) {
+        for req in self.children(body) {
+            let expr = if self.kind(req) == "compound_requirement" {
+                let Some(list) = self.child_of_kind(req, "initializer_list") else { continue };
+                let Some(inner) = self.children(list).into_iter().find(|&c| !self.is_layout(c)) else { continue };
+                inner
+            } else {
+                req
+            };
+            if self.kind(expr) != "assignment_expression" {
+                continue;
+            }
+            let children = self.children(expr);
+            let Some(op) = children.iter().position(|&c| {
+                matches!(self.kind(c), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">=")
+            }) else { continue };
+            let shifted = op > 0 && self.kind(children[op - 1]) == ">joined";
+            let weak = self.kind(children[op]) != "=";
+            let Some(&target) = children[..op - usize::from(shifted)].iter().rev().find(|&&c| !self.is_layout(c)) else { continue };
+            let Some(&value) = children.get(op + 1) else { continue };
+            // `mod.rs` already emits an `a` event when `c_path(target)` is Some.
+            if self.c_path(target).is_some() {
+                continue;
+            }
+            let name = match self.kind(target) {
+                "identifier" => Some(self.text_string(target)),
+                "unary_expression" => self
+                    .children(target)
+                    .into_iter()
+                    .find(|&c| !self.is_layout(c))
+                    .filter(|&c| self.kind(c) == "identifier")
+                    .map(|c| self.text_string(c)),
+                _ => None,
+            };
+            let form = self.form(value);
+            let line = self.line(expr);
+            match name.filter(|n| !n.is_empty()) {
+                Some(name) => self.lexer_event(b'a', line, &[name], &form, weak),
+                None => self.lexer_event(b'x', line, &[], &form, false),
+            }
+        }
     }
 
     /// A function that is only declared has no body to open a symbol. A name

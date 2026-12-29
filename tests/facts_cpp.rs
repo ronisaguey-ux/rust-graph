@@ -178,3 +178,46 @@ fn an_immediately_invoked_lambda_keeps_its_body_names() {
 "##;
     both("iife.hpp", body, &[r#"["a",1,["lut"]"#, r#"["n","table"]"#, r#"["n","int"]"#, r#"["n","bool"]"#]);
 }
+
+/// C++20 `requires` expressions keep compound requirements, qualified calls
+/// (including calls in template arguments), assignment requirements, and
+/// multi-segment `requires` clauses without falling back.
+#[test]
+fn requires_expressions_keep_calls_and_assignments() {
+    let body = r##"template <class From, class To>
+concept convertible = is_conv_v<From, To> && requires { static_cast<To>(std::declval<From>()); };
+
+template <class T>
+concept bounded = requires {
+  { T::min() } -> same_as<int>;
+  requires bool_constant<T::is_bounded()>::value;
+};
+
+template <class L, class R>
+concept writable = requires(L lhs, R&& rhs, int n) {
+  { lhs = std::forward<R>(rhs) } -> same_as<L>;
+  *lhs = std::forward<R>(rhs);
+  { lhs += n } -> same_as<L&>;
+};
+
+template <class T>
+  requires
+    requires { typename T::value_type; } &&
+    is_valid_v<typename T::value_type>
+struct Wrapper {
+  using type = typename T::value_type;
+};
+"##;
+    both(
+        "concepts.hpp",
+        body,
+        &[
+            r#"["a",2,["convertible"]"#,
+            r#"["a",5,["bounded"]"#,
+            r#"["a",11,["writable"]"#,
+            r#"["a",12,["lhs"]"#,
+            r#"["a",13,["lhs"]"#,
+            r#"["a",14,["lhs"]"#,
+        ],
+    );
+}

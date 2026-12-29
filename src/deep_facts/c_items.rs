@@ -209,8 +209,69 @@ impl<'a> Walker<'a> {
         let children = self.children(id);
         let Some(at) = children.iter().position(|&child| self.kind(child) == "requires_clause") else { return };
         let class = children[at + 1..].iter().any(|&child| self.c_has_kind(child, "class_specifier"));
-        let form = self.c_item_form(&children[at..if class { children.len() } else { at + 1 }]);
+        let slice = &children[at..if class { children.len() } else { at + 1 }];
+        let segments = self.c_segments(slice);
+        let form = self.c_item_form(slice);
         self.lexer_event(b'x', self.line(children[at]), &[], &form, false);
+        for segment in segments.iter().skip(1) {
+            if let Some(first) = segment.parts.first() {
+                self.lexer_event(b'x', first.line, &[], &segment.form(), false);
+            }
+        }
+    }
+
+    /// Names and calls inside a C++20 `requirement_body`, preserving compound
+    /// requirements (`{ expr } -> constraint;`) and call receivers (`T::f()`).
+    fn cpp_requirement_collect(&mut self, id: u32, out: &mut Vec<String>) {
+        match self.kind(id) {
+            "call_expression" => {
+                let form = self.form(id);
+                if form != "0" {
+                    out.push(form);
+                }
+            }
+            // `bool_constant<T::flag()>::value`: a call inside template
+            // arguments parses as a type followed by a parameter list.
+            "template_arguments" => {
+                let parts = self.children(id);
+                let mut i = 0;
+                while i < parts.len() {
+                    let typed = matches!(self.kind(parts[i]), "plain_type_name" | "user_type_name" | "scoped_type_name");
+                    if typed && i + 1 < parts.len() && self.kind(parts[i + 1]) == "parameter_list" {
+                        if let Some(path) = self.c_path(parts[i]) {
+                            let line = self.line(parts[i]);
+                            let index = self.c_called(&path, line);
+                            let receiver = match path.rsplit_once('.') {
+                                Some((base, _)) if !base.is_empty() => self.c_param_form(&[base.to_string()]),
+                                _ => String::from("0"),
+                            };
+                            let args = self.c_parameter_forms(parts[i + 1]).join(",");
+                            out.push(format!("[\"c\",{index},{receiver},[{args}]]"));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    self.cpp_requirement_collect(parts[i], out);
+                    i += 1;
+                }
+            }
+            "scoped_type_name" | "scoped_name" if !self.c_has_kind(id, "template_arguments") => {
+                let name = self.c_words_of(id).join(".");
+                if !name.is_empty() {
+                    out.push(self.c_param_form(std::slice::from_ref(&name)));
+                }
+            }
+            _ if self.node(id).first_child == NONE => {
+                if let Some(name) = self.leaf_name(id) {
+                    out.push(self.c_param_form(std::slice::from_ref(&name)));
+                }
+            }
+            _ => {
+                for child in self.children(id) {
+                    self.cpp_requirement_collect(child, out);
+                }
+            }
+        }
     }
 
     /// The values that only C++ writes.
@@ -228,8 +289,17 @@ impl<'a> Walker<'a> {
             "requires_expression" => {
                 let mut parts = Vec::new();
                 for &part in &children {
-                    let nodes = if self.kind(part) == "requirement_body" { self.children(part) } else { vec![part] };
-                    parts.push(self.c_item_form(&nodes));
+                    if self.kind(part) == "requirement_body" {
+                        let mut body_parts = Vec::new();
+                        for req in self.children(part) {
+                            self.cpp_requirement_collect(req, &mut body_parts);
+                        }
+                        if !body_parts.is_empty() {
+                            parts.push(mixed(body_parts));
+                        }
+                    } else {
+                        parts.push(self.c_item_form(&[part]));
+                    }
                 }
                 parts.retain(|part| part != "0");
                 Some(mixed(parts))
