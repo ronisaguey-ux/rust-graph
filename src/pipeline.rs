@@ -6046,6 +6046,109 @@ fn parse_source(bytes: &[u8], path: &str, language: &'static Language) -> Facts 
     facts
 }
 
+/// Masks EEx/HEEx template markup so only Elixir code inside `<% ... %>` tags
+/// reaches the Elixir CST parser, preserving exact byte offsets and line breaks.
+/// Returns `None` if a tag is left unclosed so the caller reports a real syntax error.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn mask_eex_template(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![b' '; bytes.len()];
+    for (dst, &src) in out.iter_mut().zip(bytes) {
+        if matches!(src, b'\n' | b'\r') {
+            *dst = src;
+        }
+    }
+    let find_bytes = |haystack: &[u8], needle: &[u8]| -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i..].starts_with(b"<%") {
+            i += 1;
+            continue;
+        }
+        // HEEx comment: `<%!-- ... --%>`
+        if bytes[i..].starts_with(b"<%!--") {
+            let end = find_bytes(&bytes[i + 5..], b"--%>")?;
+            i += 5 + end + 4;
+            continue;
+        }
+        // EEx comment or escaped literal tag: `<%# ... %>`, `<%% ... %>`
+        if bytes[i..].starts_with(b"<%#") || bytes[i..].starts_with(b"<%%") {
+            let end = find_bytes(&bytes[i + 3..], b"%>")?;
+            i += 3 + end + 2;
+            continue;
+        }
+        // Code tag: `<%|=`, `<%!=`, `<%=`, `<%-`, `<%|`, `<%`
+        let open_len = if bytes[i..].starts_with(b"<%|=") || bytes[i..].starts_with(b"<%!=") {
+            4
+        } else if bytes[i..].starts_with(b"<%=")
+            || bytes[i..].starts_with(b"<%-")
+            || bytes[i..].starts_with(b"<%|")
+        {
+            3
+        } else {
+            2
+        };
+        let code_start = i + open_len;
+        let mut j = code_start;
+        let mut closed = None;
+        while j < bytes.len() {
+            let rest = &bytes[j..];
+            if rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''") {
+                let delim = &bytes[j..j + 3];
+                j += 3;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[j..].starts_with(delim) {
+                        j += 3;
+                        break;
+                    }
+                    j += 1;
+                }
+                continue;
+            }
+            if bytes[j] == b'"' || bytes[j] == b'\'' {
+                let quote = bytes[j];
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[j] == quote {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                continue;
+            }
+            if bytes[j] == b'#' {
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                continue;
+            }
+            if rest.starts_with(b"-%>") {
+                closed = Some((j, j + 3));
+                break;
+            }
+            if rest.starts_with(b"%>") {
+                closed = Some((j, j + 2));
+                break;
+            }
+            j += 1;
+        }
+        let (code_end, close_end) = closed?;
+        out[code_start..code_end].copy_from_slice(&bytes[code_start..code_end]);
+        i = close_end;
+    }
+    Some(out)
+}
+
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn parse_source_untimed(bytes: &[u8], path: &str, language: &'static Language) -> Facts {
     use gate::deep_integration::{self, Lang};
@@ -6078,7 +6181,12 @@ fn parse_source_untimed(bytes: &[u8], path: &str, language: &'static Language) -
         return lexer;
     };
     let lexer = parser::parse(bytes, language);
-    let cst_parsed = deep_integration::parse_file(bytes, lang);
+    let eex_masked = (lang == Lang::Elixir
+        && (path.ends_with(".eex") || path.ends_with(".heex")))
+        .then(|| mask_eex_template(bytes))
+        .flatten();
+    let cst_bytes = eex_masked.as_deref().unwrap_or(bytes);
+    let cst_parsed = deep_integration::parse_file(cst_bytes, lang);
     let Some(cst) = cst_parsed else {
         let fallback = Some("the deep parser returned no tree".to_string());
         deep_run::record(path, deep_run::Taken { fallback, ..deep_run::Taken::default() });
@@ -6430,3 +6538,56 @@ pub fn parse_file_json(path: &str, bytes: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
+
+
+#[cfg(all(test, feature = "deep", feature = "parser"))]
+mod eex_template_tests {
+    use super::mask_eex_template;
+    use crate::deep_integration::{self, Lang};
+
+    #[test]
+    fn masks_valid_eex_tags_and_preserves_offsets_and_newlines() {
+        let src = b"foo <%= if true do %>bar.<% end %>\n";
+        let masked = mask_eex_template(src).expect("balanced eex tags");
+        assert_eq!(masked.len(), src.len());
+        let text = std::str::from_utf8(&masked).unwrap();
+        assert_eq!(text, "        if true do          end   \n");
+        let cst = deep_integration::parse_file(&masked, Lang::Elixir).expect("cst");
+        assert_eq!(cst.errors, 0, "expected 0 CST errors on masked EEx template");
+    }
+
+    #[test]
+    fn masks_eex_bindings_and_ignores_comments_and_escaped_tags() {
+        let src = b"<div>\n  <%# ignored %>\n  <%!-- heex comment --%>\n  <%% literal %%>\n  <%= bar %>\n</div>\n";
+        let masked = mask_eex_template(src).expect("balanced eex tags");
+        assert_eq!(masked.len(), src.len());
+        assert_eq!(masked.iter().filter(|&&b| b == b'\n').count(), 6);
+        let text = std::str::from_utf8(&masked).unwrap();
+        assert!(text.contains("bar"));
+        assert!(!text.contains("ignored"));
+        assert!(!text.contains("heex comment"));
+        assert!(!text.contains("literal"));
+        let cst = deep_integration::parse_file(&masked, Lang::Elixir).expect("cst");
+        assert_eq!(cst.errors, 0, "expected 0 CST errors on masked bindings template");
+    }
+
+    #[test]
+    fn respects_string_and_comment_delimiters_inside_eex_tag() {
+        let src = b"<% x = \"%>\" # %>\ny = x -%>\n";
+        let masked = mask_eex_template(src).expect("closing tag after string and comment");
+        assert_eq!(masked.len(), src.len());
+        let text = std::str::from_utf8(&masked).unwrap();
+        assert!(text.contains("x = \"%>\""));
+        assert!(text.contains("y = x"));
+        let cst = deep_integration::parse_file(&masked, Lang::Elixir).expect("cst");
+        assert_eq!(cst.errors, 0, "expected 0 CST errors with quoted %> and trim -%>");
+    }
+
+    #[test]
+    fn returns_none_for_unclosed_eex_tag() {
+        assert!(mask_eex_template(b"foo <%= bar").is_none());
+        assert!(mask_eex_template(b"foo <%# unclosed").is_none());
+        assert!(mask_eex_template(b"foo <%!-- unclosed").is_none());
+        assert!(mask_eex_template(b"foo <%% unclosed").is_none());
+    }
+}
