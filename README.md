@@ -47,6 +47,7 @@ rust-graph build path/to/repo --stdout | jq '.edges | length'
 rust-graph build <root> [--out DIR] [--stdout] [--cache DIR] [--no-cache]
                         [--max-files N] [--max-file-bytes N]
 rust-graph languages
+rust-graph parse-file <path> [--stdin]
 rust-graph --version
 ```
 
@@ -63,6 +64,43 @@ rust-graph --version
 authoritative list and always matches the lexer: **43 languages, 91 extensions**.
 Exit status is `0` on success and `2` on a usage error, an unreadable root or an
 unwritable output path. A tree with no files is a success with an empty graph.
+
+`parse-file` prints one file's facts as JSON (symbols, imports and same-file
+calls), the same shape a build records for that file. It reads from `--stdin`
+when given, otherwise from the path, and is used by the LSP's live mode.
+
+## Editor integration (LSP and VS Code)
+
+Two companion packages bring the graph into an editor without touching the core
+binary:
+
+- **`rust-graph-lsp`** — a standalone Language Server Protocol server over
+  stdio. It loads a graph JSON into memory and serves navigation
+  (`definition`, `references`, `documentSymbol`, `workspace/symbol`,
+  call hierarchy), hover signatures + comment blocks, parse-level diagnostics,
+  conservative rename (refuses ambiguous, inferred or unresolved cases),
+  opt-in completion, and a live incremental mode that re-parses changed buffers
+  through `rust-graph parse-file --stdin`. `--rebuild-on-save` debounces saves
+  and re-runs a full build into a new index; `--live` switches
+  `textDocumentSync` to Incremental.
+- **`rust-graph-vscode`** — a thin VS Code client that spawns the LSP, registers
+  all 43 languages, shows a status bar item with file/symbol counts, surfaces
+  diagnostics, forwards saves for rebuild, and adds commands `rust-graph:
+  Restart LSP`, `rust-graph: Rebuild Graph` and `rust-graph: Show Status`.
+  It auto-detects the LSP binary (`rustGraph.lspPath`, then `PATH`, then the
+  bundled `bin/`) and restarts a crashed server up to three times with backoff.
+
+Build and run the server directly:
+
+```sh
+cargo build --release -p rust-graph-lsp
+rust-graph-lsp --root path/to/repo [--graph graph.json] [--rebuild-on-save] [--live]
+```
+
+The server's own `rust-graph-lsp/README.md` documents settings, status
+notifications and the honest benchmark caveats (query p99 ~29 ms passes, while
+index load ~670 ms and resident memory ~224 MB currently miss the 200 ms / 47 MB
+targets). The VS Code client is documented in `rust-graph-vscode/README.md`.
 
 ## Output
 
@@ -138,9 +176,12 @@ for to parse source; none produces a code graph on its own.
 | **Query DSL / error recovery** | JSON is the interface; per-file lexer fallback | S-expression queries, error nodes | queries, error nodes | highlight queries, error nodes | no S-expr API, error nodes |
 | **License** | AGPL-3.0 | MIT | MIT | MIT OR Apache-2.0 | MIT |
 
-**What it does not have.** It is a batch graph builder, not an editor engine: no
-incremental reparse (unchanged files are skipped by SHA-256) and no query
-language (the JSON graph is the interface). mesquite is a careful pure-Rust port
+**What it does not have.** The core binary is a batch graph builder, not an
+editor engine: no query language (the JSON graph is the interface) and no live
+incremental reparse in `build` itself (unchanged files are skipped by SHA-256).
+Editor navigation, hover, diagnostics, rename, completion and live incremental
+mode live in the companion `rust-graph-lsp` server and `rust-graph-vscode`
+client described above. mesquite is a careful pure-Rust port
 but only 58 grammars and no extraction, resolution or CLI, trailing upstream
 0.25.10. arborium highlights syntax with no symbol model. tree-sitter-language-pack
 needs network and a cache, and its outline stays single-file.
