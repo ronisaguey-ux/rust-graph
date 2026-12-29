@@ -3,7 +3,7 @@ use std::path::Path;
 
 use lsp_types::{Location, Position, Range};
 
-use crate::index::{Index, Symbol};
+use crate::index::Index;
 use crate::util;
 
 fn point(pos: Position) -> Range {
@@ -13,30 +13,10 @@ fn point(pos: Position) -> Range {
     }
 }
 
-fn find_named_symbol<'a>(index: &'a Index, file: &str, name: &str) -> Option<&'a Symbol> {
-    let ids = index.symbols_by_file.get(file)?;
-    let mut cands: Vec<&Symbol> = ids
-        .iter()
-        .filter_map(|id| index.symbols_by_id.get(id))
-        .filter(|s| s.name == name)
-        .collect();
-    if cands.is_empty() {
-        return None;
-    }
-    cands.sort_by(|a, b| {
-        let ao = !a.owner.is_empty();
-        let bo = !b.owner.is_empty();
-        ao.cmp(&bo)
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    Some(cands[0])
-}
-
-fn resolve_cursor_symbol_id(index: &Index, file: &str, position: Position) -> Option<String> {
+fn resolve_cursor_symbol_id(index: &Index, file: &str, position: Position) -> Option<u32> {
     // (a) symbol at cursor
     if let Some(sym) = index.symbol_at(file, position) {
-        return Some(sym.id.clone());
+        return Some(sym.id);
     }
 
     let line1 = position.line + 1;
@@ -54,8 +34,8 @@ fn resolve_cursor_symbol_id(index: &Index, file: &str, position: Position) -> Op
                 if imp.name.is_empty() {
                     return None;
                 }
-                if let Some(sym) = find_named_symbol(index, tf, &imp.name) {
-                    return Some(sym.id.clone());
+                if let Some(sym) = index.find_named_symbol(tf, &imp.name) {
+                    return Some(sym.id);
                 }
                 return None;
             } else {
@@ -66,17 +46,12 @@ fn resolve_cursor_symbol_id(index: &Index, file: &str, position: Position) -> Op
 
     // (c) call site
     if let Some(caller) = index.enclosing_symbol(file, line1) {
-        let edges = index
-            .edges_by_caller
-            .get(&caller.id)
-            .cloned()
-            .unwrap_or_default();
-        let mut callees: HashSet<String> = HashSet::new();
-        for edge in edges {
-            if edge.line != line1 || edge.kind != "call" {
+        let mut callees: HashSet<u32> = HashSet::new();
+        for edge in index.edges_from_id(caller.id) {
+            if edge.line != line1 || index.edge_kind(edge.kind) != "call" {
                 continue;
             }
-            callees.insert(edge.callee.clone());
+            callees.insert(edge.callee);
         }
         if callees.len() == 1 {
             return callees.into_iter().next();
@@ -99,43 +74,43 @@ pub fn references(
         None => return Vec::new(),
     };
 
-    let sym = match index.symbols_by_id.get(&id) {
+    let sym = match index.symbol_by_str_id(id) {
         Some(s) => s,
         None => return Vec::new(),
     };
+    let sym_file = index.s(sym.file);
+    let sym_name = index.s(sym.name);
 
     let mut locations: Vec<Location> = Vec::new();
 
     // edges_by_callee kind=="call" -> caller location
-    if let Some(edges) = index.edges_by_callee.get(&id) {
-        for edge in edges {
-            if edge.kind != "call" {
-                continue;
-            }
-            if let Some(caller_sym) = index.symbols_by_id.get(&edge.caller) {
-                let uri = match util::rel_to_uri(root, &caller_sym.file) {
-                    Some(u) => u,
-                    None => continue,
-                };
-                let pos = Position {
-                    line: edge.line.saturating_sub(1),
-                    character: 0,
-                };
-                locations.push(Location {
-                    uri,
-                    range: point(pos),
-                });
-            }
+    for edge in index.edges_to_id(id) {
+        if index.edge_kind(edge.kind) != "call" {
+            continue;
+        }
+        if let Some(caller_sym) = index.symbol_by_str_id(edge.caller) {
+            let uri = match util::rel_to_uri(root, index.s(caller_sym.file)) {
+                Some(u) => u,
+                None => continue,
+            };
+            let pos = Position {
+                line: edge.line.saturating_sub(1),
+                character: 0,
+            };
+            locations.push(Location {
+                uri,
+                range: point(pos),
+            });
         }
     }
 
     // imports whose target==Some(symbol.file) and (name==symbol.name||alias==symbol.name||star)
     for (_f, imports) in &index.imports_by_file {
         for imp in imports {
-            if imp.target.as_deref() != Some(sym.file.as_str()) {
+            if imp.target.as_deref() != Some(sym_file) {
                 continue;
             }
-            if !(imp.name == sym.name || imp.alias == sym.name || imp.star) {
+            if !(imp.name == sym_name || imp.alias == sym_name || imp.star) {
                 continue;
             }
             let uri = match util::rel_to_uri(root, &imp.file) {
@@ -155,7 +130,7 @@ pub fn references(
 
     // include_declaration
     if include_declaration {
-        if let Some(uri) = util::rel_to_uri(root, &sym.file) {
+        if let Some(uri) = util::rel_to_uri(root, sym_file) {
             let pos = Position {
                 line: sym.line.saturating_sub(1),
                 character: 0,

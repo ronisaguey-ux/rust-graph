@@ -45,16 +45,17 @@ pub fn document_symbols(index: &Index, root: &Path, file: &str) -> Vec<DocumentS
             start: pos,
             end: pos,
         };
-        let name = sym.name.clone();
-        let detail = if sym.owner.is_empty() {
+        let name = index.s(sym.name).to_string();
+        let owner = index.s(sym.owner);
+        let detail = if owner.is_empty() {
             None
         } else {
-            Some(format!("{}.{}", sym.owner, name))
+            Some(format!("{}.{}", owner, name))
         };
         out.push(DocumentSymbol {
             name,
             detail,
-            kind: symbol_kind(&sym.kind),
+            kind: symbol_kind(index.sym_kind(sym.kind)),
             tags: None,
             deprecated: None,
             range,
@@ -75,19 +76,18 @@ pub fn workspace_symbols(
     let mut out = Vec::new();
 
     if query.is_empty() {
-        let mut ids: Vec<String> = index.symbols_by_id.keys().cloned().collect();
-        ids.sort();
+        let mut idxs: Vec<u32> = (0..index.symbols.len() as u32).collect();
+        idxs.sort_by(|&a, &b| index.s(index.symbols[a as usize].id).cmp(index.s(index.symbols[b as usize].id)));
         let mut seen = HashSet::new();
-        for id in ids {
-            if !seen.insert(id.clone()) {
+        for idx in idxs {
+            let sym = &index.symbols[idx as usize];
+            if !seen.insert(sym.id) {
                 continue;
             }
-            if let Some(sym) = index.symbols_by_id.get(&id) {
-                if let Some(info) = build_info(index, root, sym) {
-                    out.push(info);
-                    if out.len() >= limit {
-                        break;
-                    }
+            if let Some(info) = build_info(index, root, sym) {
+                out.push(info);
+                if out.len() >= limit {
+                    break;
                 }
             }
         }
@@ -97,12 +97,12 @@ pub fn workspace_symbols(
     let q = query.to_lowercase();
     let limit = if limit == 0 { 100 } else { limit };
     let cap = limit * 2;
-    let mut buckets: [std::collections::BinaryHeap<(usize, String)>; 4] = Default::default();
+    let mut buckets: [std::collections::BinaryHeap<(usize, &str, u32)>; 4] = Default::default();
     let q_ascii = q.is_ascii();
-    for (key, ids) in &index.symbols_by_name {
+    for (key, sym_idxs) in index.name_entries() {
         let lowered;
         let hay: &str = if q_ascii {
-            key.as_str()
+            key
         } else {
             lowered = key.to_lowercase();
             lowered.as_str()
@@ -119,8 +119,9 @@ pub fn workspace_symbols(
             continue;
         };
         let name_len = key.len();
-        for id in ids {
-            let item = (name_len, id.clone());
+        for &sym_idx in sym_idxs {
+            let sym_id_str = index.s(index.symbols[sym_idx as usize].id);
+            let item = (name_len, sym_id_str, sym_idx);
             let heap = &mut buckets[rank];
             if heap.len() < cap {
                 heap.push(item);
@@ -136,19 +137,18 @@ pub fn workspace_symbols(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for heap in buckets.into_iter() {
-        let mut items: Vec<(usize, String)> = heap.into_vec();
+        let mut items: Vec<(usize, &str, u32)> = heap.into_vec();
         items.sort();
-        for (_, id) in items {
+        for (_, _, sym_idx) in items {
             if out.len() >= limit {
                 break;
             }
-            if !seen.insert(id.clone()) {
+            let sym = &index.symbols[sym_idx as usize];
+            if !seen.insert(sym.id) {
                 continue;
             }
-            if let Some(sym) = index.symbols_by_id.get(&id) {
-                if let Some(info) = build_info(index, root, sym) {
-                    out.push(info);
-                }
+            if let Some(info) = build_info(index, root, sym) {
+                out.push(info);
             }
         }
         if out.len() >= limit {
@@ -182,20 +182,22 @@ fn is_subsequence_ci(hay: &str, needle: &str) -> bool {
     true
 }
 
-fn build_info(index: &Index, root: &Path, sym: &crate::index::Symbol) -> Option<SymbolInformation> {
-    let uri = rel_to_uri(root, &sym.file)?;
-    let range = match index.files_by_path.get(&sym.file) {
+fn build_info(index: &Index, root: &Path, sym: &crate::index::CompactSymbol) -> Option<SymbolInformation> {
+    let sym_file = index.s(sym.file);
+    let uri = rel_to_uri(root, sym_file)?;
+    let range = match index.files_by_path.get(sym_file) {
         Some(fi) => fi.lines.range_for_lines(sym.line, sym.end_line),
         None => LineIndex::default().range_for_lines(1, 1),
     };
-    let container_name = if sym.owner.is_empty() {
+    let owner = index.s(sym.owner);
+    let container_name = if owner.is_empty() {
         None
     } else {
-        Some(sym.owner.clone())
+        Some(owner.to_string())
     };
     Some(SymbolInformation {
-        name: sym.name.clone(),
-        kind: symbol_kind(&sym.kind),
+        name: index.s(sym.name).to_string(),
+        kind: symbol_kind(index.sym_kind(sym.kind)),
         tags: None,
         deprecated: None,
         location: Location { uri, range },

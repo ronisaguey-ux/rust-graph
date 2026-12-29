@@ -227,7 +227,7 @@ mod tests {
         let root = PathBuf::from("/tmp/rg-root");
         let json = r#"{"sources":[],"symbols":[],"edges":[],"imports":[],"unresolved":[]}"#;
         let idx = parse_build_output(json, &root).expect("valid");
-        assert_eq!(idx.symbols_by_id.len(), 0);
+        assert_eq!(idx.symbol_count(), 0);
         let bad = parse_build_output("not json", &root);
         assert!(bad.is_err());
     }

@@ -2,14 +2,15 @@ use std::path::Path;
 
 use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 
-use crate::index::{Index, Symbol};
+use crate::index::{CompactSymbol, Index};
 
 pub fn hover(index: &Index, root: &Path, file: &str, position: Position) -> Option<Hover> {
     let (symbol, inferred) = resolve(index, file, position)?;
-    let source = std::fs::read_to_string(root.join(&symbol.file)).unwrap_or_default();
+    let sym_file = index.s(symbol.file);
+    let source = std::fs::read_to_string(root.join(sym_file)).unwrap_or_default();
     let lines: Vec<&str> = source.lines().collect();
 
-    let signature = build_signature(symbol, &lines);
+    let signature = build_signature(index, symbol, &lines);
     let doc = collect_doc(symbol, &lines);
 
     let mut value = format!("```\n{signature}\n```");
@@ -24,7 +25,7 @@ pub fn hover(index: &Index, root: &Path, file: &str, position: Position) -> Opti
     let line0 = symbol.line.saturating_sub(1);
     let end_char = index
         .files_by_path
-        .get(&symbol.file)
+        .get(sym_file)
         .and_then(|fi| fi.lines.line_length_utf16(line0))
         .unwrap_or(0);
     let range = Range {
@@ -41,7 +42,7 @@ pub fn hover(index: &Index, root: &Path, file: &str, position: Position) -> Opti
     })
 }
 
-fn resolve<'a>(index: &'a Index, file: &str, position: Position) -> Option<(&'a Symbol, bool)> {
+fn resolve<'a>(index: &'a Index, file: &str, position: Position) -> Option<(&'a CompactSymbol, bool)> {
     // 1. Direct symbol at cursor.
     if let Some(sym) = index.symbol_at(file, position) {
         return Some((sym, false));
@@ -62,35 +63,18 @@ fn resolve<'a>(index: &'a Index, file: &str, position: Position) -> Option<(&'a 
             if imp.name.is_empty() {
                 return None;
             }
-            let mut cands: Vec<&Symbol> = index
-                .symbols_by_file
-                .get(tf)
-                .into_iter()
-                .flat_map(|ids| ids.iter())
-                .filter_map(|id| index.symbols_by_id.get(id))
-                .filter(|s| s.name == imp.name)
-                .collect();
-            cands.sort_by(|a, b| {
-                let oa = !a.owner.is_empty();
-                let ob = !b.owner.is_empty();
-                oa.cmp(&ob)
-                    .then_with(|| a.line.cmp(&b.line))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            return cands.first().map(|s| (*s, false));
+            return index.find_named_symbol(tf, &imp.name).map(|s| (s, false));
         }
     }
 
     // 3. Call site.
     let caller = index.enclosing_symbol(file, line1)?;
-    let mut matched: Option<(&'a Symbol, bool)> = None;
-    if let Some(edges) = index.edges_by_caller.get(&caller.id) {
-        for edge in edges {
-            if edge.line == line1 && edge.kind == "call" {
-                if let Some(callee) = index.symbols_by_id.get(&edge.callee) {
-                    matched = Some((callee, edge.tag == "INFERRED"));
-                    break;
-                }
+    let mut matched: Option<(&'a CompactSymbol, bool)> = None;
+    for edge in index.edges_from_id(caller.id) {
+        if edge.line == line1 && index.edge_kind(edge.kind) == "call" {
+            if let Some(callee) = index.symbol_by_str_id(edge.callee) {
+                matched = Some((callee, index.edge_tag(edge.tag) == "INFERRED"));
+                break;
             }
         }
     }
@@ -98,10 +82,11 @@ fn resolve<'a>(index: &'a Index, file: &str, position: Position) -> Option<(&'a 
         return matched;
     }
     // If there is an unresolved candidate for this caller and line, do not guess.
+    let caller_id_str = index.s(caller.id);
     let has_unresolved = index.unresolved_by_name.values().any(|cands| {
         cands
             .iter()
-            .any(|c| c.caller == caller.id && c.line == line1)
+            .any(|c| c.caller == caller_id_str && c.line == line1)
     });
     if has_unresolved {
         return None;
@@ -109,7 +94,7 @@ fn resolve<'a>(index: &'a Index, file: &str, position: Position) -> Option<(&'a 
     None
 }
 
-fn build_signature(symbol: &Symbol, lines: &[&str]) -> String {
+fn build_signature(index: &Index, symbol: &CompactSymbol, lines: &[&str]) -> String {
     let mut sig = "";
     if symbol.line >= 1 {
         if let Some(raw) = lines.get((symbol.line - 1) as usize) {
@@ -120,10 +105,12 @@ fn build_signature(symbol: &Symbol, lines: &[&str]) -> String {
     if !trimmed.is_empty() {
         return trimmed.to_string();
     }
-    if !symbol.params.is_empty() {
-        return format!("{}({})", symbol.name, symbol.params.join(", "));
+    let name = index.s(symbol.name);
+    if symbol.params_len > 0 {
+        let params = index.sym_params(symbol).collect::<Vec<_>>().join(", ");
+        return format!("{name}({params})");
     }
-    symbol.name.clone()
+    name.to_string()
 }
 
 fn strip_comment_marker(line: &str) -> Option<&str> {
@@ -136,7 +123,7 @@ fn strip_comment_marker(line: &str) -> Option<&str> {
     None
 }
 
-fn collect_doc(symbol: &Symbol, lines: &[&str]) -> String {
+fn collect_doc(symbol: &CompactSymbol, lines: &[&str]) -> String {
     let mut collected: Vec<&str> = Vec::new();
     if symbol.line < 2 {
         return String::new();

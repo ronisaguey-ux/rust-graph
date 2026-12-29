@@ -101,9 +101,9 @@ fn build_index(root: &Path, bin: &Path) -> Result<(Index, u64), String> {
     log(&format!(
         "built graph for {} in {duration_ms} ms ({} symbols, {} edges, {} files)",
         root.display(),
-        index.symbols_by_id.len(),
-        index.edges_by_caller.values().map(|v| v.len()).sum::<usize>(),
-        index.files_by_path.len()
+        index.symbol_count(),
+        index.edge_count(),
+        index.file_count()
     ));
     Ok((index, duration_ms))
 }
@@ -119,9 +119,9 @@ fn status_payload(
         "state": state,
         "version": env!("CARGO_PKG_VERSION"),
         "root": root.display().to_string(),
-        "files": index.files_by_path.len(),
-        "symbols": index.symbols_by_id.len(),
-        "edges": index.edges_by_caller.values().map(|v| v.len()).sum::<usize>(),
+        "files": index.file_count(),
+        "symbols": index.symbol_count(),
+        "edges": index.edge_count(),
         "lastBuildMs": last_build_ms,
         "error": last_error,
     })
@@ -391,9 +391,9 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
             "loaded {} in {} ms ({} symbols, {} edges, {} files)",
             options.graph.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             load_started.elapsed().as_millis(),
-            index.symbols_by_id.len(),
-            index.edges_by_caller.values().map(|v| v.len()).sum::<usize>(),
-            index.files_by_path.len()
+            index.symbol_count(),
+            index.edge_count(),
+            index.file_count()
         ));
     }
     let mut last_error: Option<String> = None;
@@ -634,8 +634,8 @@ fn main_loop(connection: Connection, options: Options) -> Result<(), String> {
             while let Some(event) = w.poll() {
                 match event {
                     WatchResult::Rebuilt { index: fresh, duration_ms } => {
-                        let symbols = fresh.symbols_by_id.len();
-                        let files = fresh.files_by_path.len();
+                        let symbols = fresh.symbol_count();
+                        let files = fresh.file_count();
                         index = fresh;
                         last_build_ms = Some(duration_ms);
                         last_error = None;

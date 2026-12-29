@@ -103,14 +103,14 @@ fn perf_index_load_and_queries() {
     let rss_delta = rss_after as i64 - rss_before as i64;
 
     let json_bytes = fs::metadata(&graph_path).unwrap().len() as usize;
-    let symbols = index.symbols_by_id.len();
-    let edges: usize = index.edges_by_caller.values().map(|v| v.len()).sum();
+    let symbols = index.symbol_count();
+    let edges: usize = index.edge_count();
 
     // Query latencies.
     let mut latencies: Vec<u64> = Vec::with_capacity(5000);
     let first_file = "f0.py".to_string();
     let pos = Position { line: 0, character: 0 };
-    let first_sym = index.symbols_by_id.values().next().cloned();
+    let first_sym = index.symbols.first().copied();
     let mut item_opt = first_sym
         .as_ref()
         .and_then(|s| queries::call_hierarchy::item_for_symbol(&index, &root, s));
@@ -167,8 +167,7 @@ fn perf_index_load_and_queries() {
     #[cfg(not(debug_assertions))]
     {
         // Query latency targets from the PRD are hard gates. Index load time and
-        // resident memory targets are reported above but not asserted: the
-        // current String-based index exceeds them (see README "Performance").
+        // resident memory are reported above (compact interned index in src/index.rs).
         assert!(p50 < 5000, "p50 {} us >= 5000", p50);
         assert!(p99 < 50000, "p99 {} us >= 50000", p99);
     }

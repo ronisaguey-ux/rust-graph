@@ -4,14 +4,14 @@ use std::path::Path;
 
 use lsp_types::{Position, Range, TextEdit, Uri, WorkspaceEdit};
 
-use crate::index::{Index, Symbol};
+use crate::index::{CompactSymbol, Index};
 use crate::position::LineIndex;
 use crate::util::rel_to_uri;
 
 /// Resolve the symbol id under the cursor: declaration, import, or unique call target.
 pub fn resolve_symbol_id(index: &Index, file: &str, position: Position) -> Option<String> {
     if let Some(sym) = index.symbol_at(file, position) {
-        return Some(sym.id.clone());
+        return Some(index.s(sym.id).to_string());
     }
 
     let line1 = position.line + 1;
@@ -25,9 +25,10 @@ pub fn resolve_symbol_id(index: &Index, file: &str, position: Position) -> Optio
             let Some(target) = imp.target.as_deref() else {
                 continue;
             };
-            let Some(ids) = index.symbols_by_file.get(target) else {
+            let idxs = index.symbol_indices_in_file(target);
+            if idxs.is_empty() {
                 continue;
-            };
+            }
             let mut wanted = Vec::new();
             if !imp.name.is_empty() {
                 wanted.push(imp.name.as_str());
@@ -35,11 +36,10 @@ pub fn resolve_symbol_id(index: &Index, file: &str, position: Position) -> Optio
             if !imp.alias.is_empty() {
                 wanted.push(imp.alias.as_str());
             }
-            for id in ids {
-                if let Some(sym) = index.symbols_by_id.get(id) {
-                    if wanted.iter().any(|w| *w == sym.name) {
-                        return Some(sym.id.clone());
-                    }
+            for &sym_idx in idxs {
+                let sym = &index.symbols[sym_idx as usize];
+                if wanted.iter().any(|w| *w == index.s(sym.name)) {
+                    return Some(index.s(sym.id).to_string());
                 }
             }
         }
@@ -47,16 +47,14 @@ pub fn resolve_symbol_id(index: &Index, file: &str, position: Position) -> Optio
 
     // Call site: enclosing symbol's call edges on this line, unique callee only.
     if let Some(enc) = index.enclosing_symbol(file, line1) {
-        if let Some(edges) = index.edges_by_caller.get(&enc.id) {
-            let mut callees = BTreeSet::new();
-            for edge in edges {
-                if edge.kind == "call" && edge.line == line1 {
-                    callees.insert(edge.callee.clone());
-                }
+        let mut callees = BTreeSet::new();
+        for edge in index.edges_from_id(enc.id) {
+            if index.edge_kind(edge.kind) == "call" && edge.line == line1 {
+                callees.insert(index.s(edge.callee).to_string());
             }
-            if callees.len() == 1 {
-                return callees.into_iter().next();
-            }
+        }
+        if callees.len() == 1 {
+            return callees.into_iter().next();
         }
     }
 
@@ -72,16 +70,18 @@ pub fn prepare_rename(
     let Some(symbol_id) = resolve_symbol_id(index, file, position) else {
         return Err("Cannot rename: no resolved symbol at cursor".to_string());
     };
-    let Some(symbol) = index.symbols_by_id.get(&symbol_id) else {
+    let Some(symbol) = index.symbol(&symbol_id) else {
         return Err("Cannot rename: no resolved symbol at cursor".to_string());
     };
 
     check_soundness(index, root, symbol)?;
 
-    let text = fs::read_to_string(root.join(&symbol.file))
-        .map_err(|_| format!("Cannot rename: cannot read {}", symbol.file))?;
+    let sym_file = index.s(symbol.file);
+    let sym_name = index.s(symbol.name);
+    let text = fs::read_to_string(root.join(sym_file))
+        .map_err(|_| format!("Cannot rename: cannot read {sym_file}"))?;
     let lines = LineIndex::new(&text);
-    let spans = token_offsets_on_line(&lines, &text, symbol.line, &symbol.name);
+    let spans = token_offsets_on_line(&lines, &text, symbol.line, sym_name);
     let Some((start, end)) = spans.first().copied() else {
         return Err("Cannot rename: declaration span not found".to_string());
     };
@@ -104,73 +104,72 @@ pub fn rename(
     let Some(symbol_id) = resolve_symbol_id(index, file, position) else {
         return Err("Cannot rename: no resolved symbol at cursor".to_string());
     };
-    let Some(symbol) = index.symbols_by_id.get(&symbol_id) else {
+    let Some(symbol) = index.symbol(&symbol_id) else {
         return Err("Cannot rename: no resolved symbol at cursor".to_string());
     };
 
     check_soundness(index, root, symbol)?;
 
+    let sym_file = index.s(symbol.file);
+    let sym_name = index.s(symbol.name);
     let mut map: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
 
     // Declaration edit.
     {
-        let text = fs::read_to_string(root.join(&symbol.file))
-            .map_err(|_| format!("Cannot rename: cannot read {}", symbol.file))?;
+        let text = fs::read_to_string(root.join(sym_file))
+            .map_err(|_| format!("Cannot rename: cannot read {sym_file}"))?;
         let lines = LineIndex::new(&text);
-        let spans = token_offsets_on_line(&lines, &text, symbol.line, &symbol.name);
+        let spans = token_offsets_on_line(&lines, &text, symbol.line, sym_name);
         if spans.is_empty() {
             return Err("Cannot rename: declaration span not found".to_string());
         }
-        let uri = rel_to_uri(root, &symbol.file)
-            .ok_or_else(|| format!("Cannot rename: cannot build URI for {}", symbol.file))?;
+        let uri = rel_to_uri(root, sym_file)
+            .ok_or_else(|| format!("Cannot rename: cannot build URI for {sym_file}"))?;
         add_spans(&mut map, uri, &lines, &text, &spans, new_name)?;
     }
 
     // Call-site edits for extracted call edges.
-    if let Some(edges) = index.edges_by_callee.get(&symbol.id) {
-        for edge in edges {
-            if edge.kind != "call" || edge.tag != "EXTRACTED" {
-                continue;
-            }
-            let caller_file = index
-                .symbols_by_id
-                .get(&edge.caller)
-                .map(|s| s.file.clone())
-                .unwrap_or_else(|| caller_file_fallback(&edge.caller));
-
-            let text = fs::read_to_string(root.join(&caller_file)).map_err(|_| {
-                format!(
-                    "Cannot rename: reference span not found at {}:{}",
-                    caller_file, edge.line
-                )
-            })?;
-            let lines = LineIndex::new(&text);
-            let spans = token_offsets_on_line(&lines, &text, edge.line, &symbol.name);
-            if spans.is_empty() {
-                return Err(format!(
-                    "Cannot rename: reference span not found at {}:{}",
-                    caller_file, edge.line
-                ));
-            }
-            let uri = rel_to_uri(root, &caller_file)
-                .ok_or_else(|| format!("Cannot rename: cannot build URI for {caller_file}"))?;
-            add_spans(&mut map, uri, &lines, &text, &spans, new_name)?;
+    for edge in index.edges_to_id(symbol.id) {
+        if index.edge_kind(edge.kind) != "call" || index.edge_tag(edge.tag) != "EXTRACTED" {
+            continue;
         }
+        let caller_file = index
+            .symbol_by_str_id(edge.caller)
+            .map(|s| index.s(s.file).to_string())
+            .unwrap_or_else(|| caller_file_fallback(index.s(edge.caller)));
+
+        let text = fs::read_to_string(root.join(&caller_file)).map_err(|_| {
+            format!(
+                "Cannot rename: reference span not found at {}:{}",
+                caller_file, edge.line
+            )
+        })?;
+        let lines = LineIndex::new(&text);
+        let spans = token_offsets_on_line(&lines, &text, edge.line, sym_name);
+        if spans.is_empty() {
+            return Err(format!(
+                "Cannot rename: reference span not found at {}:{}",
+                caller_file, edge.line
+            ));
+        }
+        let uri = rel_to_uri(root, &caller_file)
+            .ok_or_else(|| format!("Cannot rename: cannot build URI for {caller_file}"))?;
+        add_spans(&mut map, uri, &lines, &text, &spans, new_name)?;
     }
 
     // Import edits for extracted imports of this symbol.
     for imports in index.imports_by_file.values() {
         for imp in imports {
-            if imp.target.as_deref() != Some(symbol.file.as_str()) {
+            if imp.target.as_deref() != Some(sym_file) {
                 continue;
             }
-            if imp.name != symbol.name && imp.alias != symbol.name {
+            if imp.name != sym_name && imp.alias != sym_name {
                 continue;
             }
             if imp.tag != "EXTRACTED" {
                 continue;
             }
-            if imp.file == symbol.file {
+            if imp.file == sym_file {
                 continue;
             }
             let imported_name = if !imp.alias.is_empty() {
@@ -224,14 +223,15 @@ pub fn rename(
     })
 }
 
-fn check_soundness(index: &Index, root: &Path, symbol: &Symbol) -> Result<(), String> {
+fn check_soundness(index: &Index, root: &Path, symbol: &CompactSymbol) -> Result<(), String> {
+    let sym_file = index.s(symbol.file);
+    let sym_name = index.s(symbol.name);
+
     // Rule 3: no inferred call edges to this symbol.
     let mut inferred_edges = 0usize;
-    if let Some(edges) = index.edges_by_callee.get(&symbol.id) {
-        for edge in edges {
-            if edge.kind == "call" && edge.tag != "EXTRACTED" {
-                inferred_edges += 1;
-            }
+    for edge in index.edges_to_id(symbol.id) {
+        if index.edge_kind(edge.kind) == "call" && index.edge_tag(edge.tag) != "EXTRACTED" {
+            inferred_edges += 1;
         }
     }
     if inferred_edges > 0 {
@@ -241,7 +241,7 @@ fn check_soundness(index: &Index, root: &Path, symbol: &Symbol) -> Result<(), St
     }
 
     // Rule 4: no unresolved candidates sharing the name.
-    if let Some(cands) = index.unresolved_by_name.get(&symbol.name) {
+    if let Some(cands) = index.unresolved_by_name.get(sym_name) {
         if !cands.is_empty() {
             return Err(format!(
                 "Cannot rename: {} unresolved candidates share this name; rename refused for safety",
@@ -254,10 +254,10 @@ fn check_soundness(index: &Index, root: &Path, symbol: &Symbol) -> Result<(), St
     let mut inferred_imports = 0usize;
     for imports in index.imports_by_file.values() {
         for imp in imports {
-            if imp.target.as_deref() != Some(symbol.file.as_str()) {
+            if imp.target.as_deref() != Some(sym_file) {
                 continue;
             }
-            if imp.name != symbol.name && imp.alias != symbol.name {
+            if imp.name != sym_name && imp.alias != sym_name {
                 continue;
             }
             if imp.tag != "EXTRACTED" {
@@ -273,26 +273,24 @@ fn check_soundness(index: &Index, root: &Path, symbol: &Symbol) -> Result<(), St
 
     // Rule 7: refuse if a relevant source file mentions the name as a string literal.
     let mut relevant: BTreeSet<String> = BTreeSet::new();
-    relevant.insert(symbol.file.clone());
-    if let Some(edges) = index.edges_by_callee.get(&symbol.id) {
-        for edge in edges {
-            if let Some(caller_sym) = index.symbols_by_id.get(&edge.caller) {
-                relevant.insert(caller_sym.file.clone());
-            }
+    relevant.insert(sym_file.to_string());
+    for edge in index.edges_to_id(symbol.id) {
+        if let Some(caller_sym) = index.symbol_by_str_id(edge.caller) {
+            relevant.insert(index.s(caller_sym.file).to_string());
         }
     }
     for imports in index.imports_by_file.values() {
         for imp in imports {
-            if imp.target.as_deref() != Some(symbol.file.as_str()) {
+            if imp.target.as_deref() != Some(sym_file) {
                 continue;
             }
-            if imp.name != symbol.name && imp.alias != symbol.name {
+            if imp.name != sym_name && imp.alias != sym_name {
                 continue;
             }
             relevant.insert(imp.file.clone());
         }
     }
-    let quoted = format!("\"{}\"", symbol.name);
+    let quoted = format!("\"{sym_name}\"");
     for path in index.files_by_path.keys() {
         if !relevant.contains(path) {
             continue;
@@ -300,8 +298,7 @@ fn check_soundness(index: &Index, root: &Path, symbol: &Symbol) -> Result<(), St
         let text = fs::read_to_string(root.join(path)).unwrap_or_default();
         if text.contains(&quoted) {
             return Err(format!(
-                "Cannot rename: string literal mentions {}; rename refused for safety",
-                symbol.name
+                "Cannot rename: string literal mentions {sym_name}; rename refused for safety"
             ));
         }
     }

@@ -6,23 +6,26 @@ use lsp_types::{
 };
 use serde_json::json;
 
-use crate::index::{Index, Symbol};
+use crate::index::{CompactSymbol, Index};
 use crate::position::LineIndex;
 use crate::queries::symbols::symbol_kind;
 use crate::util::{rel_from_uri, rel_to_uri};
 
-pub fn item_for_symbol(index: &Index, root: &Path, symbol: &Symbol) -> Option<CallHierarchyItem> {
+pub fn item_for_symbol(index: &Index, root: &Path, symbol: &CompactSymbol) -> Option<CallHierarchyItem> {
     item_with_tag(index, root, symbol, "EXTRACTED")
 }
 
 pub fn item_with_tag(
     index: &Index,
     root: &Path,
-    symbol: &Symbol,
+    symbol: &CompactSymbol,
     tag: &str,
 ) -> Option<CallHierarchyItem> {
-    let uri = rel_to_uri(root, &symbol.file)?;
-    let range = match index.files_by_path.get(&symbol.file) {
+    let file = index.s(symbol.file);
+    let name = index.s(symbol.name);
+    let owner = index.s(symbol.owner);
+    let uri = rel_to_uri(root, file)?;
+    let range = match index.files_by_path.get(file) {
         Some(fi) => fi.lines.range_for_lines(symbol.line, symbol.end_line),
         None => LineIndex::default().range_for_lines(1, 1),
     };
@@ -34,20 +37,20 @@ pub fn item_with_tag(
         start: pos,
         end: pos,
     };
-    let detail = Some(if symbol.owner.is_empty() {
-        symbol.params.join(", ")
+    let detail = Some(if owner.is_empty() {
+        index.sym_params(symbol).collect::<Vec<_>>().join(", ")
     } else {
-        format!("{}.{}", symbol.owner, symbol.name)
+        format!("{}.{}", owner, name)
     });
     Some(CallHierarchyItem {
-        name: symbol.name.clone(),
-        kind: symbol_kind(&symbol.kind),
+        name: name.to_string(),
+        kind: symbol_kind(index.sym_kind(symbol.kind)),
         tags: None,
         detail,
         uri,
         range,
         selection_range,
-        data: Some(json!({"symbol_id": symbol.id, "tag": tag})),
+        data: Some(json!({"symbol_id": index.s(symbol.id), "tag": tag})),
     })
 }
 
@@ -64,8 +67,8 @@ pub fn symbol_id_from_item(index: &Index, item: &CallHierarchyItem) -> Option<St
     let file = rel_from_uri(&item.uri, &index.root)?;
     let target_line = item.selection_range.start.line + 1;
     for sym in index.symbols_in_file(&file) {
-        if sym.name == item.name && sym.line == target_line {
-            return Some(sym.id.clone());
+        if index.s(sym.name) == item.name && sym.line == target_line {
+            return Some(index.s(sym.id).to_string());
         }
     }
     None
@@ -98,7 +101,7 @@ pub fn prepare(index: &Index, root: &Path, file: &str, position: Position) -> Ve
                 }
             }
             if let Some(tf) = target_file {
-                if index.symbols_by_file.contains_key(&tf) {
+                if index.has_file_symbols(&tf) {
                     let mut wanted: Vec<&str> = Vec::new();
                     if !imp.name.is_empty() {
                         wanted.push(imp.name.as_str());
@@ -108,13 +111,12 @@ pub fn prepare(index: &Index, root: &Path, file: &str, position: Position) -> Ve
                     }
                     let mut seen = HashSet::new();
                     let mut items = Vec::new();
-                    for id in index.symbols_by_file.get(&tf).cloned().unwrap_or_default() {
-                        if let Some(sym) = index.symbols_by_id.get(&id) {
-                            if wanted.is_empty() || wanted.iter().any(|w| *w == sym.name) {
-                                if seen.insert(sym.id.clone()) {
-                                    if let Some(item) = item_for_symbol(index, root, sym) {
-                                        items.push(item);
-                                    }
+                    for &sym_idx in index.symbol_indices_in_file(&tf) {
+                        let sym = &index.symbols[sym_idx as usize];
+                        if wanted.is_empty() || wanted.iter().any(|w| *w == index.s(sym.name)) {
+                            if seen.insert(sym.id) {
+                                if let Some(item) = item_for_symbol(index, root, sym) {
+                                    items.push(item);
                                 }
                             }
                         }
@@ -129,23 +131,21 @@ pub fn prepare(index: &Index, root: &Path, file: &str, position: Position) -> Ve
 
     // (c) call site -> enclosing symbol edges by caller line/kind call
     if let Some(enc) = index.enclosing_symbol(file, line1) {
-        let mut seen_callee: HashSet<String> = HashSet::new();
+        let mut seen_callee: HashSet<u32> = HashSet::new();
         let mut items = Vec::new();
-        if let Some(edges) = index.edges_by_caller.get(&enc.id) {
-            for edge in edges {
-                if edge.kind != "call" {
-                    continue;
-                }
-                if edge.line != line1 {
-                    continue;
-                }
-                if !seen_callee.insert(edge.callee.clone()) {
-                    continue;
-                }
-                if let Some(callee_sym) = index.symbol(&edge.callee) {
-                    if let Some(item) = item_with_tag(index, root, callee_sym, &edge.tag) {
-                        items.push(item);
-                    }
+        for edge in index.edges_from_id(enc.id) {
+            if index.edge_kind(edge.kind) != "call" {
+                continue;
+            }
+            if edge.line != line1 {
+                continue;
+            }
+            if !seen_callee.insert(edge.callee) {
+                continue;
+            }
+            if let Some(callee_sym) = index.symbol_by_str_id(edge.callee) {
+                if let Some(item) = item_with_tag(index, root, callee_sym, index.edge_tag(edge.tag)) {
+                    items.push(item);
                 }
             }
         }
@@ -165,24 +165,22 @@ pub fn incoming(
         return out;
     };
 
-    let mut groups: BTreeMap<String, (Vec<u32>, String)> = BTreeMap::new();
-    if let Some(edges) = index.edges_by_callee.get(&id) {
-        for edge in edges {
-            if edge.kind != "call" {
-                continue;
-            }
-            let entry = groups
-                .entry(edge.caller.clone())
-                .or_insert_with(|| (Vec::new(), edge.tag.clone()));
-            entry.0.push(edge.line);
+    let mut groups: BTreeMap<&str, (Vec<u32>, &str)> = BTreeMap::new();
+    for edge in index.edges_to(&id) {
+        if index.edge_kind(edge.kind) != "call" {
+            continue;
         }
+        let entry = groups
+            .entry(index.s(edge.caller))
+            .or_insert_with(|| (Vec::new(), index.edge_tag(edge.tag)));
+        entry.0.push(edge.line);
     }
 
     for (caller_id, (mut lines, tag)) in groups {
-        let Some(caller_sym) = index.symbol(&caller_id) else {
+        let Some(caller_sym) = index.symbol(caller_id) else {
             continue;
         };
-        let Some(from) = item_with_tag(index, root, caller_sym, &tag) else {
+        let Some(from) = item_with_tag(index, root, caller_sym, tag) else {
             continue;
         };
         lines.sort();
@@ -214,24 +212,22 @@ pub fn outgoing(
         return out;
     };
 
-    let mut groups: BTreeMap<String, (Vec<u32>, String)> = BTreeMap::new();
-    if let Some(edges) = index.edges_by_caller.get(&id) {
-        for edge in edges {
-            if edge.kind != "call" {
-                continue;
-            }
-            let entry = groups
-                .entry(edge.callee.clone())
-                .or_insert_with(|| (Vec::new(), edge.tag.clone()));
-            entry.0.push(edge.line);
+    let mut groups: BTreeMap<&str, (Vec<u32>, &str)> = BTreeMap::new();
+    for edge in index.edges_from(&id) {
+        if index.edge_kind(edge.kind) != "call" {
+            continue;
         }
+        let entry = groups
+            .entry(index.s(edge.callee))
+            .or_insert_with(|| (Vec::new(), index.edge_tag(edge.tag)));
+        entry.0.push(edge.line);
     }
 
     for (callee_id, (mut lines, tag)) in groups {
-        let Some(callee_sym) = index.symbol(&callee_id) else {
+        let Some(callee_sym) = index.symbol(callee_id) else {
             continue;
         };
-        let Some(to) = item_with_tag(index, root, callee_sym, &tag) else {
+        let Some(to) = item_with_tag(index, root, callee_sym, tag) else {
             continue;
         };
         lines.sort();

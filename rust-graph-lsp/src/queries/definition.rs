@@ -3,7 +3,7 @@ use std::path::Path;
 
 use lsp_types::{LocationLink, Position, Range};
 
-use crate::index::{Index, Symbol};
+use crate::index::Index;
 use crate::util;
 
 fn point(pos: Position) -> Range {
@@ -11,26 +11,6 @@ fn point(pos: Position) -> Range {
         start: pos,
         end: pos,
     }
-}
-
-fn find_named_symbol<'a>(index: &'a Index, file: &str, name: &str) -> Option<&'a Symbol> {
-    let ids = index.symbols_by_file.get(file)?;
-    let mut cands: Vec<&Symbol> = ids
-        .iter()
-        .filter_map(|id| index.symbols_by_id.get(id))
-        .filter(|s| s.name == name)
-        .collect();
-    if cands.is_empty() {
-        return None;
-    }
-    cands.sort_by(|a, b| {
-        let ao = !a.owner.is_empty();
-        let bo = !b.owner.is_empty();
-        ao.cmp(&bo)
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    Some(cands[0])
 }
 
 pub fn definition(index: &Index, root: &Path, file: &str, position: Position) -> Vec<LocationLink> {
@@ -45,7 +25,7 @@ pub fn definition(index: &Index, root: &Path, file: &str, position: Position) ->
                     continue;
                 }
                 if !imp.name.is_empty() {
-                    if let Some(sym) = find_named_symbol(index, tf, &imp.name) {
+                    if let Some(sym) = index.find_named_symbol(tf, &imp.name) {
                         let uri = match util::rel_to_uri(root, tf) {
                             Some(u) => u,
                             None => continue,
@@ -82,11 +62,12 @@ pub fn definition(index: &Index, root: &Path, file: &str, position: Position) ->
 
     // 2. Definition at cursor.
     if let Some(sym) = index.symbol_at(file, position) {
-        let uri = match util::rel_to_uri(root, &sym.file) {
+        let sym_file = index.s(sym.file);
+        let uri = match util::rel_to_uri(root, sym_file) {
             Some(u) => u,
             None => return Vec::new(),
         };
-        let lines = index.files_by_path.get(&sym.file).map(|fi| fi.lines.clone()).unwrap_or_default();
+        let lines = index.files_by_path.get(sym_file).map(|fi| fi.lines.clone()).unwrap_or_default();
         return vec![LocationLink {
             origin_selection_range: None,
             target_uri: uri,
@@ -98,30 +79,25 @@ pub fn definition(index: &Index, root: &Path, file: &str, position: Position) ->
     // 3. Call site.
     let line1 = position.line + 1;
     if let Some(caller) = index.enclosing_symbol(file, line1) {
-        let edges = index
-            .edges_by_caller
-            .get(&caller.id)
-            .cloned()
-            .unwrap_or_default();
         let mut out = Vec::new();
-        let mut seen: HashSet<(String, u32)> = HashSet::new();
-        for edge in edges {
-            if edge.line != line1 || edge.kind != "call" {
+        let mut seen: HashSet<(u32, u32)> = HashSet::new();
+        for edge in index.edges_from_id(caller.id) {
+            if edge.line != line1 || index.edge_kind(edge.kind) != "call" {
                 continue;
             }
-            if let Some(target_sym) = index.symbols_by_id.get(&edge.callee) {
-                let key = (target_sym.file.clone(), target_sym.line);
-                if seen.contains(&key) {
+            if let Some(target_sym) = index.symbol_by_str_id(edge.callee) {
+                let key = (target_sym.file, target_sym.line);
+                if !seen.insert(key) {
                     continue;
                 }
-                seen.insert(key);
-                let uri = match util::rel_to_uri(root, &target_sym.file) {
+                let tf = index.s(target_sym.file);
+                let uri = match util::rel_to_uri(root, tf) {
                     Some(u) => u,
                     None => continue,
                 };
                 let lines = index
                     .files_by_path
-                    .get(&target_sym.file)
+                    .get(tf)
                     .map(|fi| fi.lines.clone())
                     .unwrap_or_default();
                 out.push(LocationLink {

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use lsp_types::{CompletionItem, CompletionItemKind, Documentation, Position};
 
-use crate::index::{Index, Symbol};
+use crate::index::{CompactSymbol, Index};
 use crate::position::LineIndex;
 
 fn read_source(root: &Path, file: &str) -> String {
@@ -413,28 +413,30 @@ fn id_owner(id: &str) -> Option<&str> {
 }
 
 fn member_items(index: &Index, type_name: &str) -> Vec<CompletionItem> {
-    let mut syms: Vec<&Symbol> = index
-        .symbols_by_id
-        .values()
+    let mut syms: Vec<&CompactSymbol> = index
+        .symbols
+        .iter()
         .filter(|sym| {
-            let owner_match = sym.owner == type_name
-                || id_owner(&sym.id).map(|o| o == type_name).unwrap_or(false);
-            owner_match && !sym.name.is_empty()
+            let owner_match = index.s(sym.owner) == type_name
+                || id_owner(index.s(sym.id)).map(|o| o == type_name).unwrap_or(false);
+            owner_match && sym.name != 0
         })
         .collect();
     syms.sort_by(|a, b| {
-        (a.line, &a.name, &a.id).cmp(&(b.line, &b.name, &b.id))
+        (a.line, index.s(a.name), index.s(a.id)).cmp(&(b.line, index.s(b.name), index.s(b.id)))
     });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for sym in syms {
-        let sort_text = Some(format!("{:06}_{}", sym.line, sym.name));
+        let name = index.s(sym.name);
+        let kind = index.sym_kind(sym.kind);
+        let sort_text = Some(format!("{:06}_{name}", sym.line));
         push_item(
             &mut out,
             &mut seen,
-            sym.name.clone(),
-            map_kind(&sym.kind),
-            Some(sym.kind.clone()),
+            name.to_string(),
+            map_kind(kind),
+            Some(kind.to_string()),
             sort_text,
         );
     }
@@ -470,12 +472,13 @@ fn module_alias_items(index: &Index, file: &str, receiver: &str, line1: u32) -> 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for sym in syms {
-            let sort_text = Some(format!("{:06}_{}", sym.line, sym.name));
+            let name = index.s(sym.name);
+            let sort_text = Some(format!("{:06}_{name}", sym.line));
             push_item(
                 &mut out,
                 &mut seen,
-                sym.name.clone(),
-                map_kind(&sym.kind),
+                name.to_string(),
+                map_kind(index.sym_kind(sym.kind)),
                 Some(format!("module {}", target)),
                 sort_text,
             );
@@ -497,7 +500,7 @@ fn resolve_receiver_type(
 ) -> Option<String> {
     // a) parameter annotation of enclosing symbol
     if let Some(enc) = index.enclosing_symbol(file, position.line + 1) {
-        for param in &enc.params {
+        for param in index.sym_params(enc) {
             if let Some((name, ty)) = parse_param_annotation(param) {
                 if name == receiver {
                     return Some(ty);
@@ -562,7 +565,7 @@ pub fn completion(index: &Index, root: &Path, file: &str, position: Position) ->
             // 1. params of enclosing symbol
             let enclosing = index.enclosing_symbol(file, line1);
             if let Some(enc) = enclosing {
-                for param in &enc.params {
+                for param in index.sym_params(enc) {
                     if let Some(name) = param_name(param) {
                         push_item(
                             &mut items,
@@ -620,16 +623,18 @@ pub fn completion(index: &Index, root: &Path, file: &str, position: Position) ->
                 if sym.line > line1 {
                     continue;
                 }
-                let detail = if sym.owner.is_empty() {
-                    sym.kind.clone()
+                let owner = index.s(sym.owner);
+                let kind = index.sym_kind(sym.kind);
+                let detail = if owner.is_empty() {
+                    kind.to_string()
                 } else {
-                    format!("{} in {}", sym.kind, sym.owner)
+                    format!("{kind} in {owner}")
                 };
                 push_item(
                     &mut items,
                     &mut seen,
-                    sym.name.clone(),
-                    map_kind(&sym.kind),
+                    index.s(sym.name).to_string(),
+                    map_kind(kind),
                     Some(detail),
                     None,
                 );
@@ -662,13 +667,14 @@ pub fn completion(index: &Index, root: &Path, file: &str, position: Position) ->
 
 pub fn completion_resolve(index: &Index, mut item: CompletionItem) -> CompletionItem {
     if item.detail.is_some() {
-        if let Some(ids) = index.symbols_by_name.get(&item.label) {
-            if ids.len() == 1 {
-                if let Some(sym) = index.symbols_by_id.get(&ids[0]) {
-                    item.documentation =
-                        Some(Documentation::String(format!("{} {}", sym.kind, sym.id)));
-                }
-            }
+        let idxs = index.symbol_indices_by_name(&item.label);
+        if idxs.len() == 1 {
+            let sym = &index.symbols[idxs[0] as usize];
+            item.documentation = Some(Documentation::String(format!(
+                "{} {}",
+                index.sym_kind(sym.kind),
+                index.s(sym.id)
+            )));
         }
     }
     item

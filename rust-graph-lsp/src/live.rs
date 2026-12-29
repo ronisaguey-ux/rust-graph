@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use lsp_types:: Position;
 use serde_json::Value;
 
-use crate::index::{Candidate, Edge, FileInfo, Import, Index, Symbol};
+use crate::index::{CompactEdge, CompactSymbol, Candidate, FileInfo, Import, Index, NONE_STR};
 use crate::position::LineIndex;
 
 /// Apply LSP content changes (full or incremental) to the current buffer text.
@@ -115,63 +115,94 @@ fn u32_field(v: &Value, key: &str) -> u32 {
 /// Replace one file's symbols, imports and same-file call edges in the index
 /// with the freshly parsed facts. Never panics on missing optional fields.
 pub fn patch_index_from_parse(index: &mut Index, rel: &str, live_text: &str, parsed: &Value) -> Result<(), String> {
-    let old_ids: Vec<String> = index.symbols_by_file.remove(rel).unwrap_or_default();
-    for id in &old_ids {
-        index.symbols_by_id.remove(id);
-        index.edges_by_caller.remove(id);
-    }
-    // Prune the old ids from name maps.
-    let old_set: std::collections::HashSet<&String> = old_ids.iter().collect();
-    index.symbols_by_name.retain(|_, ids| {
-        ids.retain(|id| !old_set.contains(id));
-        !ids.is_empty()
-    });
+    let rel_id = index.pool.intern(rel);
+    let old_id_sids: std::collections::HashSet<u32> = index
+        .symbol_indices_in_file(rel)
+        .iter()
+        .map(|&idx| index.symbols[idx as usize].id)
+        .collect();
+    let old_id_strs: std::collections::HashSet<String> = old_id_sids
+        .iter()
+        .map(|&sid| index.s(sid).to_string())
+        .collect();
+
+    // Remove old symbols and edges originating from old symbols in this file.
+    index.symbols.retain(|s| s.file != rel_id);
+    index.edges.retain(|e| !old_id_sids.contains(&e.caller));
+
     // Drop unresolved candidates whose caller was in the old file set.
     index.unresolved_by_name.retain(|_, cands| {
-        cands.retain(|c| !old_set.contains(&c.caller));
+        cands.retain(|c| !old_id_strs.contains(&c.caller));
         !cands.is_empty()
     });
 
     let tag = str_field(parsed, "tag");
-    let mut new_ids: Vec<String> = Vec::new();
+    let mut new_sym_info: Vec<(u32, String, String)> = Vec::new();
+    let mut new_id_set: std::collections::HashSet<u32> = std::collections::HashSet::new();
     if let Some(symbols) = parsed.get("symbols").and_then(Value::as_array) {
         for row in symbols {
             let id = str_field(row, "id");
             if id.is_empty() {
                 continue;
             }
-            let symbol = Symbol {
-                id: id.clone(),
-                name: str_field(row, "name"),
-                owner: str_field(row, "owner"),
-                file: rel.to_string(),
+            let id_s = index.pool.intern(&id);
+            let name = str_field(row, "name");
+            let name_s = index.pool.intern(&name);
+            let owner = str_field(row, "owner");
+            let owner_s = index.pool.intern(&owner);
+            let kind = str_field(row, "kind");
+            let kind_s = index.intern_sym_kind(&kind);
+            let lang = {
+                let l = str_field(row, "lang");
+                if l.is_empty() { tag.clone() } else { l }
+            };
+            let lang_s = index.intern_sym_lang(&lang);
+            let params: Vec<String> = row
+                .get("params")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let (params_start, params_len) = index.push_params(&params);
+            let signature = row
+                .get("signature")
+                .and_then(Value::as_str)
+                .map(|s| index.pool.intern(s))
+                .unwrap_or(NONE_STR);
+            let doc = row
+                .get("doc")
+                .and_then(Value::as_str)
+                .map(|s| index.pool.intern(s))
+                .unwrap_or(NONE_STR);
+            let return_type = row
+                .get("return_type")
+                .and_then(Value::as_str)
+                .map(|s| index.pool.intern(s))
+                .unwrap_or(NONE_STR);
+
+            // Replace if duplicate id appears in parsed output.
+            if new_id_set.contains(&id_s) {
+                index.symbols.retain(|s| s.id != id_s);
+                new_sym_info.retain(|(sid, _, _)| *sid != id_s);
+            }
+            index.symbols.push(CompactSymbol {
+                id: id_s,
+                name: name_s,
+                owner: owner_s,
+                file: rel_id,
                 line: u32_field(row, "line"),
                 end_line: u32_field(row, "end_line"),
-                kind: str_field(row, "kind"),
-                lang: {
-                    let l = str_field(row, "lang");
-                    if l.is_empty() { tag.clone() } else { l }
-                },
-                params: row
-                    .get("params")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default(),
-                signature: row.get("signature").and_then(Value::as_str).map(|s| s.to_string()),
-                doc: row.get("doc").and_then(Value::as_str).map(|s| s.to_string()),
-                return_type: row.get("return_type").and_then(Value::as_str).map(|s| s.to_string()),
-            };
-            push_name(index, &symbol.name, &id);
-            if !symbol.owner.is_empty() {
-                push_name(index, &format!("{}.{}", symbol.owner, symbol.name), &id);
-            }
-            index.symbols_by_id.insert(id.clone(), symbol);
-            if !new_ids.contains(&id) {
-                new_ids.push(id);
-            }
+                kind: kind_s,
+                lang: lang_s,
+                params_start,
+                params_len,
+                signature,
+                doc,
+                return_type,
+            });
+            new_id_set.insert(id_s);
+            new_sym_info.push((id_s, id, name));
         }
     }
-    index.symbols_by_file.insert(rel.to_string(), new_ids.clone());
 
     // Imports: replace for this file. Targets stay None — cross-file resolution
     // is the batch build's job, restored on save.
@@ -196,30 +227,34 @@ pub fn patch_index_from_parse(index: &mut Index, rel: &str, live_text: &str, par
     index.imports_by_file.insert(rel.to_string(), imports);
 
     // Same-file call resolution: conservative unique exact-name match.
-    let mut new_edges: crate::index::FastMap<String, Vec<Edge>> = crate::index::fast_map();
+    let call_kind = index.intern_edge_kind("call");
+    let inferred_tag = index.intern_edge_tag("INFERRED");
+    let live_strategy = index.intern_edge_strategy("live");
     if let Some(calls) = parsed.get("calls").and_then(Value::as_array) {
         for call in calls {
             let caller = str_field(call, "caller");
-            if !index.symbols_by_id.contains_key(&caller) {
+            let Some(caller_sid) = index.pool.get_id(&caller) else {
+                continue;
+            };
+            if !new_id_set.contains(&caller_sid) {
                 continue;
             }
             let path = str_field(call, "name");
             let line = u32_field(call, "line");
             let leaf = path.rsplit('.').next().unwrap_or(&path);
-            let candidates: Vec<&Symbol> = new_ids
+            let candidates: Vec<u32> = new_sym_info
                 .iter()
-                .filter_map(|id| index.symbols_by_id.get(id))
-                .filter(|s| s.name == leaf || s.name == path)
+                .filter(|(_, _, name)| name == leaf || name == &path)
+                .map(|(sid, _, _)| *sid)
                 .collect();
             if candidates.len() == 1 {
-                let callee = candidates[0].id.clone();
-                new_edges.entry(caller.clone()).or_default().push(Edge {
-                    caller,
-                    callee,
+                index.edges.push(CompactEdge {
+                    caller: caller_sid,
+                    callee: candidates[0],
                     line,
-                    kind: "call".to_string(),
-                    tag: "INFERRED".to_string(),
-                    strategy: "live".to_string(),
+                    kind: call_kind,
+                    tag: inferred_tag,
+                    strategy: live_strategy,
                 });
             } else if candidates.is_empty() {
                 let entry = index
@@ -236,9 +271,6 @@ pub fn patch_index_from_parse(index: &mut Index, rel: &str, live_text: &str, par
                 }
             }
         }
-    }
-    for (caller, edges) in new_edges {
-        index.edges_by_caller.insert(caller, edges);
     }
 
     // Update the file line table and error counts from live text.
@@ -269,24 +301,8 @@ pub fn patch_index_from_parse(index: &mut Index, rel: &str, live_text: &str, par
         }
     }
 
-    // Rebuild the reverse edge map from the caller map.
-    index.edges_by_callee.clear();
-    for edges in index.edges_by_caller.values() {
-        for edge in edges {
-            index.edges_by_callee
-                .entry(edge.callee.clone())
-                .or_default()
-                .push(edge.clone());
-        }
-    }
+    index.rebuild_indices();
     Ok(())
-}
-
-fn push_name(index: &mut Index, name: &str, id: &str) {
-    let entry = index.symbols_by_name.entry(name.to_string()).or_default();
-    if !entry.iter().any(|x| x == id) {
-        entry.push(id.to_string());
-    }
 }
 
 /// Apply an incremental keystroke edit to the buffer and patch the index.
@@ -343,12 +359,12 @@ mod tests {
             "calls": [{"caller": "a.py:foo", "name": "bar", "line": 2}]
         });
         patch_index_from_parse(&mut index, "a.py", "def foo(x):\n    return bar(x)\n\ndef bar():\n    pass\n", &parsed).unwrap();
-        assert_eq!(index.symbols_by_id.len(), 2);
-        let edges = index.edges_by_caller.get("a.py:foo").unwrap();
+        assert_eq!(index.symbol_count(), 2);
+        let edges: Vec<_> = index.edges_from("a.py:foo").collect();
         assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].callee, "a.py:bar");
-        assert_eq!(edges[0].tag, "INFERRED");
-        assert!(index.edges_by_callee.contains_key("a.py:bar"));
+        assert_eq!(index.s(edges[0].callee), "a.py:bar");
+        assert_eq!(index.edge_tag(edges[0].tag), "INFERRED");
+        assert_eq!(index.edges_to("a.py:bar").len(), 1);
 
         // A second patch removes foo's edge and renames bar.
         let parsed2 = json!({
@@ -360,10 +376,10 @@ mod tests {
             "calls": []
         });
         patch_index_from_parse(&mut index, "a.py", "def baz():\n    pass\n", &parsed2).unwrap();
-        assert_eq!(index.symbols_by_id.len(), 1);
-        assert!(index.symbols_by_name.get("foo").is_none());
-        assert!(index.symbols_by_name.get("baz").is_some());
-        assert!(!index.edges_by_callee.contains_key("a.py:bar"));
+        assert_eq!(index.symbol_count(), 1);
+        assert!(index.symbol_indices_by_name("foo").is_empty());
+        assert!(!index.symbol_indices_by_name("baz").is_empty());
+        assert_eq!(index.edges_to("a.py:bar").len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
