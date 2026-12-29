@@ -887,4 +887,23 @@ mod tests {
         assert!(top.events.contains(r#"["n","ln"],0,0"#), "multi-literal zeros collapsed: {}", top.events);
         assert!(top.events.contains(r#"["a",3,["f1.q2"]"#), "subscript target dropped: {}", top.events);
     }
+
+    #[test]
+    fn sql_typed_and_prefixed_string_literals_parse_without_errors() {
+        let source = concat!(
+            "SELECT date '1999-01-08', sqrt(float8 '64'), jsonb '[]', pg_catalog.int4 '42';\n",
+            "SELECT timestamp with time zone '2001-12-27 04:05:06+08', timestamp(2) without time zone 'now';\n",
+            "SELECT double precision '1.5', character varying(10) 'abc', interval(0) '1 day', '-1 day'::interval;\n",
+            "SELECT POSITION(B'1010' IN B'00001010'), X'FF', E'a\\nb', U&'d\\0061t' AS U&\"d\\0061t\";\n",
+            "SELECT EXTRACT(EPOCH FROM DATE '1970-01-01');\n",
+            "CREATE INDEX idx_with ON t (a) WITH (fillfactor = 50);\n",
+            "CREATE MATERIALIZED VIEW mv_nodata AS SELECT 1 WITH NO DATA;\n",
+            "CREATE TABLE ex_tbl (a int, EXCLUDE USING gist (a WITH =));\n",
+        );
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::Sql).expect("a tree");
+        assert_eq!(tree.errors, 0, "typed/prefixed literals or WITH clauses produced CST errors");
+        let facts = extract(source.as_bytes(), &tree, Lang::Sql);
+        let top = &facts.symbols[0];
+        assert!(top.calls.iter().any(|c| c.path == "sqrt"), "missing sqrt call: {:?}", top.calls);
+    }
 }

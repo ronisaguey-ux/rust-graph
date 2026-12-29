@@ -202,6 +202,10 @@ rust_graph_deep::grammar! { SQL {
         /// `OR REPLACE` folded into one token, so `CREATE OR REPLACE VIEW` and
         /// `CREATE OR REPLACE FUNCTION` are told apart by their next word.
         OR_REPLACE = "OR REPLACE",
+        /// `WITH TIME ZONE` or `WITHOUT TIME ZONE` folded into one token, so
+        /// typed literals (`timestamp with time zone '...'`) never collide with
+        /// trailing `WITH` clauses (`WITH NO DATA`, `WITH (...)`, `WITH =`).
+        WITH_TIME_ZONE = "WITH TIME ZONE",
         KW_TRUNCATE = "TRUNCATE",
         KW_COMMENT = "COMMENT",
         KW_BEGIN = "BEGIN",
@@ -550,9 +554,9 @@ rust_graph_deep::grammar! { SQL {
     generated_expr: "(" _expression ")",
 
     data_type: _type_name (_type_word | type_arguments)* [array_suffixes],
-    _type_name: IDENT | QUOTED_IDENT | "TEXT",
+    _type_name: IDENT | QUOTED_IDENT | "TEXT" | "INTERVAL",
     _type_word:
-        ("WITH" | "WITHOUT") "TIME" "ZONE"
+        WITH_TIME_ZONE
         | "PRECISION" | "VARYING" | "UNSIGNED" | "SIGNED" | "ZEROFILL",
     type_arguments: "(" (NUMBER % ",") ")",
     array_suffixes: ARRAY_SUFFIX [array_suffixes],
@@ -932,6 +936,10 @@ rust_graph_deep::grammar! { SQL {
         filter: postfix filter_clause => filter_expression,
         within_group: postfix "WITHIN" "GROUP" within_group_body => within_group_expression,
         window: postfix over_clause => window_expression,
+        typed_literal: postfix STRING => typed_literal,
+        typed_literal_tz: postfix WITH_TIME_ZONE STRING => typed_literal,
+        typed_literal_prec: postfix "PRECISION" STRING => typed_literal,
+        typed_literal_var: postfix "VARYING" [type_arguments] STRING => typed_literal,
         call: postfix call_arguments => call,
         member: postfix member_expression => member,
     },
@@ -977,7 +985,7 @@ rust_graph_deep::grammar! { SQL {
     case_when: "WHEN" _expression "THEN" _expression,
     cast_expression_call: "CAST" cast_body,
     cast_body: "(" _expression "AS" data_type ")",
-    interval_expression: "INTERVAL" (STRING | NUMBER) [_interval_unit],
+    interval_expression: "INTERVAL" [type_arguments] (STRING | NUMBER) [_interval_unit],
     _interval_unit: IDENT,
     any_expression: ("ANY" | "SOME" | "ALL") paren_expression,
     extract_expression: "EXTRACT" extract_body,
@@ -1248,6 +1256,17 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
             c.eat_while(|byte| byte != b'\n');
             SEMI
         }
+        // Unicode string literals `U&'...'` and unicode quoted identifiers `U&"..."`.
+        b'U' | b'u' if c.peek_at(1) == b'&' && c.peek_at(2) == b'\'' => {
+            c.bump_n(2);
+            if sql_string(c) { STRING } else { BAD_STRING }
+        }
+        b'U' | b'u' if c.peek_at(1) == b'&' && c.peek_at(2) == b'"' => {
+            c.bump_n(2);
+            c.bump();
+            c.quoted(b'"', true);
+            QUOTED_IDENT
+        }
         b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
             let start = c.rest();
             let length = c.eat_while(lex::is_word_byte);
@@ -1265,6 +1284,28 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
                 if word.len() >= 7 && word[..7].eq_ignore_ascii_case(b"REPLACE") && !word.get(7).is_some_and(|byte| lex::is_word_byte(*byte)) {
                     c.bump_n(index + 7);
                     return OR_REPLACE;
+                }
+            }
+            // Fold `WITH TIME ZONE` / `WITHOUT TIME ZONE` into one token so
+            // typed literals like `timestamp with time zone '...'` do not
+            // conflict with trailing `WITH` clauses (`WITH (...)`, `WITH NO DATA`).
+            if upper == b"WITH" || upper == b"WITHOUT" {
+                let rest = c.rest();
+                let mut index = 0;
+                while index < rest.len() && matches!(rest[index], b' ' | b'\t' | b'\r' | b'\n') {
+                    index += 1;
+                }
+                let w1 = &rest[index..];
+                if w1.len() >= 4 && w1[..4].eq_ignore_ascii_case(b"TIME") && !w1.get(4).is_some_and(|byte| lex::is_word_byte(*byte)) {
+                    let mut idx2 = index + 4;
+                    while idx2 < rest.len() && matches!(rest[idx2], b' ' | b'\t' | b'\r' | b'\n') {
+                        idx2 += 1;
+                    }
+                    let w2 = &rest[idx2..];
+                    if w2.len() >= 4 && w2[..4].eq_ignore_ascii_case(b"ZONE") && !w2.get(4).is_some_and(|byte| lex::is_word_byte(*byte)) {
+                        c.bump_n(idx2 + 4);
+                        return WITH_TIME_ZONE;
+                    }
                 }
             }
             keyword(&upper)

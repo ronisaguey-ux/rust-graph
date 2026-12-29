@@ -76,3 +76,11 @@ MERGE INTO t USING s ON t.id = s.id
     WHEN NOT MATCHED BY SOURCE THEN DELETE
     WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id);
 COMMENT ON FUNCTION f(int) IS 'x';
+
+SELECT date '1999-01-08', sqrt(float8 '64'), jsonb '{"a": 1}', pg_catalog.int4 '42';
+SELECT timestamp with time zone '2001-12-27 04:05:06+08', timestamp(2) without time zone 'now';
+SELECT double precision '1.5', character varying(10) 'abc', interval(0) '1 day', '-1 day'::interval;
+SELECT POSITION(B'1010' IN B'00001010'), X'FF', E'line1\nline2', U&'d\0061t' AS U&"d\0061t";
+SELECT EXTRACT(EPOCH FROM DATE '1970-01-01');
+CREATE INDEX idx_with_opts ON t (a) WITH (fillfactor = 50);
+CREATE MATERIALIZED VIEW mv_no_data AS SELECT 1 WITH NO DATA;
