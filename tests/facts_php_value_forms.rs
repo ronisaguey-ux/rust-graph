@@ -203,3 +203,36 @@ fn a_static_or_dynamic_property_is_named_without_its_sigil() {
         &["[\"x\",4,[\"c\",\"chdir\",0,[[\"n\",\"Extract_Phar.temp\"]]]]"],
     );
 }
+
+#[test]
+fn a_single_class_union_type_keeps_its_class() {
+    let source = concat!(
+        "<?php\n",
+        "class Box {\n",
+        "    public function take(\n",
+        "        Arrayable|array $items,\n",
+        "        \\App\\Date|string|null $when,\n",
+        "        int|string|null $plain,\n",
+        "        Alpha|Beta|null $ambig,\n",
+        "        ?Gamma $maybe,\n",
+        "        Foo|false $or_false\n",
+        "    ) {\n",
+        "        return $items->toArray();\n",
+        "    }\n",
+        "}\n",
+    );
+    let (lexer, deep) = records(source);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+    for (name, expected) in [
+        ("items", Some("Arrayable")),
+        ("when", Some("App.Date")),
+        ("maybe", Some("Gamma")),
+        ("or_false", Some("Foo")),
+        ("plain", None),
+        ("ambig", None),
+    ] {
+        assert_eq!(lexer.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()), expected, "lexer var {name}");
+        assert_eq!(deep.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()), expected, "deep var {name}");
+    }
+}

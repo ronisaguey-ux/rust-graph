@@ -142,14 +142,17 @@ fn stored(target: Expr) -> Expr {
     }
 }
 
-/// The class a type names, if it is one: `A` for `?A` and `A|null`.
+/// The class a type names, if it is one: `A` for `?A`, `A|null`, and unions
+/// that name one class alongside basic types such as `A|array|string`.
 fn class_of(of: &[u8]) -> Option<String> {
     let of = text(of);
-    let mut parts = of.trim_start_matches('?').split('|').map(str::trim).filter(|part| !part.eq_ignore_ascii_case("null"));
+    let mut parts = of
+        .split('|')
+        .map(|part| part.trim().trim_start_matches('?'))
+        .filter(|part| !part.is_empty() && !BASIC.iter().any(|word| part.eq_ignore_ascii_case(word)));
     let class = parts.next().filter(|_| parts.next().is_none())?;
     let named = class.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\\' | 128..));
-    let basic = BASIC.iter().any(|word| class.eq_ignore_ascii_case(word));
-    (named && !basic && !class.is_empty()).then(|| class.to_string())
+    (named && !class.is_empty()).then(|| class.to_string())
 }
 
 fn kind(of: &[u8], line: u32) -> Expr {
