@@ -237,6 +237,9 @@ impl Cutter {
         // The parameters of a method end its name.
         self.defines &= bracket != Bracket::Call;
         self.push(Scope::Bracket(bracket));
+        if matches!(bracket, Bracket::Block | Bracket::Body) {
+            self.top().outer = Some(self.locals.clone());
+        }
         self.top().declares = declares;
         (Class::Open(bracket), end)
     }
@@ -474,7 +477,9 @@ impl Cutter {
             }
             b"do" => {
                 self.settle();
-                self.block()
+                let class = self.block();
+                self.top().outer = Some(self.locals.clone());
+                class
             }
             b"end" => {
                 self.end();
@@ -584,7 +589,12 @@ impl Cutter {
 
     fn close(&mut self, start: usize) -> (Class, usize) {
         match self.frames.pop() {
-            Some(Frame { scope: Scope::Bracket(bracket), .. }) => (Class::Close(bracket), start + 1),
+            Some(Frame { scope: Scope::Bracket(bracket), outer, .. }) => {
+                if let Some(outer) = outer {
+                    self.locals = outer;
+                }
+                (Class::Close(bracket), start + 1)
+            }
             _ => (Class::Other, start + 1),
         }
     }
@@ -738,6 +748,17 @@ mod tests {
         assert_eq!(count("foo { a }; foo(1) { |b| b }; x = {a: 1}; foo.bar do |b| b end", Class::Open(Bracket::Block)), 2);
         assert_eq!(count("-> { 1 }; ->(x) { x }; -> x, y { x }", Class::Open(Bracket::Body)), 3);
         assert_eq!(count("foo { |a, b = 1| a | b }; foo do\n|c| end", Class::Close(Bracket::Params)), 2);
+    }
+
+    #[test]
+    fn block_locals_do_not_leak_past_block_end() {
+        // Parameters and new locals in `do ... end` and `{ ... }` stay scoped to the block,
+        // while outer locals remain visible inside the block.
+        assert_eq!(count("xs.each do |attribute| attribute -1 end; attribute -1", Class::Argument), 1);
+        assert_eq!(count("xs.each { |item| item -1 }; item -1", Class::Argument), 1);
+        assert_eq!(count("outer = 1; xs.each do |inner| outer -1; inner -1 end; outer -1; inner -1", Class::Argument), 1);
+        // After a block parameter of the same name closes, a command call still parses.
+        assert_eq!(count("xs.each do |k, attr| attr end; attr :a, :b", Class::Argument), 1);
     }
 
     #[test]
