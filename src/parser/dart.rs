@@ -8,7 +8,7 @@
 use super::d_tree::{name, Expr, Node, Try};
 use super::dart_record::Writer;
 use super::dart_tree::{
-    annotation, assign, call, cascade, closure, collected, declared, directive, handler, header, interpolated, item, kind, label, looped,
+    alias, annotation, assign, call, cascade, closure, collected, declared, directive, handler, header, interpolated, item, kind, label, looped,
     matched, member, reference, routine, switched, thrown, typed, Code, Step,
 };
 use super::fortran::MAX_DEPTH;
@@ -136,6 +136,7 @@ impl<'a> Reader<'a> {
                 !clause && !self.catches()
             }
             Some(Class::Directive | Class::Routine | Class::Item | Class::Open(Bracket::Block)) => true,
+            Some(Class::Modifier) if self.text().starts_with(b"typedef") => true,
             _ => self.starts(),
         }
     }
@@ -229,6 +230,10 @@ impl<'a> Reader<'a> {
             Some(Class::Directive) => {
                 let node = directive(self.bump());
                 self.expr(node, line)
+            }
+            Some(Class::Modifier) if self.text().starts_with(b"typedef") => {
+                let bytes = self.bump();
+                alias(bytes, line).map_or_else(|| Expr::nothing(line, self.line), |node| self.expr(node, line))
             }
             Some(Class::Item) => self.item(line),
             Some(Class::Keyword) if !self.starts() => self.keyword(line),

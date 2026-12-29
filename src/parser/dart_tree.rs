@@ -38,6 +38,48 @@ pub(crate) fn kind(of: &[u8], line: u32) -> Expr {
     path_of(of).map_or_else(|| Expr::nothing(line, line), |path| Expr::new(Node::Name(path), line, line))
 }
 
+/// `typedef A = b.C;` and `typedef A<T> = Map<String, T>;`: declares `A`
+/// as a type whose base is `b.C` (or `Map`). Function and record typedefs
+/// have no class base and are ignored.
+pub(crate) fn alias(source: &[u8], line: u32) -> Option<Node> {
+    let source = text(source);
+    let rest = source.strip_prefix("typedef")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let eq = rest
+        .char_indices()
+        .find(|(_, ch)| match ch {
+            '<' => {
+                depth += 1;
+                false
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            '=' => depth == 0,
+            _ => false,
+        })?
+        .0;
+    let lhs = rest[..eq].trim();
+    let name = lhs.split(|ch: char| ch == '<' || ch.is_whitespace()).next()?.trim();
+    if name.is_empty() || !name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$')) {
+        return None;
+    }
+    let rhs = rest[eq + 1..].trim().trim_end_matches(';').trim();
+    if rhs.starts_with('(') {
+        return None;
+    }
+    let target = path_of(rhs.as_bytes())?;
+    Some(Node::Type(Box::new(Type {
+        name: Some(name.to_string()),
+        bases: vec![Expr::new(Node::Name(target), line, line)],
+        body: Vec::new(),
+    })))
+}
+
 /// `a`, `this.a` and `super.a` among parameters.
 pub(crate) fn declared(word: &[u8], line: u32) -> Expr {
     Expr::declared(last(word), line)

@@ -204,3 +204,24 @@ fn a_long_chain_keeps_the_tree() {
     let body = format!("void f(int n) {{\n  {arms}{{ last(); }}\n}}\n");
     both("chain", &body, &[r#"["step0",2,null,null,0]"#, r#"["step599",2,null,null,0]"#, r#"["last",2,null,null,0]"#], &[]);
 }
+
+#[test]
+fn a_typedef_alias_declares_its_type_and_base() {
+    let body = r#"typedef Alias = b.Target;
+typedef MemoryAllocations = FlutterMemoryAllocations;
+typedef WidgetStateMap<T> = Map<String, T>;
+typedef Callback = void Function(int x);
+typedef Builder = Widget Function(BuildContext ctx);
+typedef Pair = (int, String);
+typedef Legacy(int x);
+"#;
+    let facts = [
+        r#""name":"Alias""#,
+        r#""bases":["b.Target"]"#,
+        r#""name":"MemoryAllocations""#,
+        r#""bases":["FlutterMemoryAllocations"]"#,
+        r#""name":"WidgetStateMap""#,
+        r#""bases":["Map"]"#,
+    ];
+    both("typedefs", body, &facts, &[r#""name":"Callback""#, r#""name":"Builder""#, r#""name":"Pair""#, r#""name":"Legacy""#]);
+}

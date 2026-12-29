@@ -6,7 +6,7 @@ use super::*;
 use crate::parser::d_tree::{name, Expr, Node, Try};
 use crate::parser::dart_record::Writer;
 use crate::parser::dart_tree::{
-    annotation, assign, call, cascade, closure, collected, declared, directive, handler, header, interpolated, item, kind, label, looped,
+    alias, annotation, assign, call, cascade, closure, collected, declared, directive, handler, header, interpolated, item, kind, label, looped,
     matched, member, reference, routine, switched, thrown, typed, Code, Step,
 };
 use crate::parser::fortran::MAX_DEPTH;
@@ -118,7 +118,9 @@ impl Walker<'_> {
 
     /// True for all but the words, the operators and the brackets of a shape.
     fn dart_is_value(&self, id: u32) -> bool {
-        matches!(self.kind(id), "identifier" | "key" | "constant" | "declared_name") || !self.children(id).is_empty()
+        matches!(self.kind(id), "identifier" | "key" | "constant" | "declared_name")
+            || (self.kind(id) == "modifier" && self.text(id).starts_with(b"typedef"))
+            || !self.children(id).is_empty()
     }
 
     fn dart_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
@@ -246,6 +248,7 @@ impl Walker<'_> {
             }
             "annotation" => return annotation(first, inside("given_arguments"), line, end),
             "import_directive" | "part_directive" | "library_directive" => directive(self.text(id)),
+            "modifier" => alias(self.text(id), line).unwrap_or(Node::Constant),
             "class_declaration" | "mixin_declaration" | "enum_declaration" | "extension_declaration" => {
                 let bases = parts.iter().filter(|part| self.kind(**part) == "bases").flat_map(|bases| self.children(*bases));
                 let bases = bases.filter(|base| self.kind(*base) == "type").map(|base| kind(self.text(base), self.line(base)));
