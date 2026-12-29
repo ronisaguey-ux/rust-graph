@@ -4802,7 +4802,7 @@ impl<'a> Parser<'a> {
             .is_some_and(|word| {
                 matches!(
                     word.as_str(),
-                    "return" | "goto" | "if" | "for" | "while" | "switch" | "break" | "continue" | "sizeof"
+                    "return" | "goto" | "if" | "else" | "do" | "for" | "while" | "switch" | "break" | "continue" | "sizeof"
                         | "throw" | "delete" | "co_return" | "co_await"
                 )
             })
@@ -10179,6 +10179,24 @@ val :+ = scala.collection.:+
             top.events.contains(r#"["a",3,["ULong"]"#) && !top.events.contains("letULong"),
             "F# `let [<Literal>] ULong = 1` must target `ULong`, not `letULong`: {}",
             top.events
+        );
+    }
+
+    #[test]
+    fn cpp_unbraced_else_call_closes_control_frame_before_next_override_method() {
+        let src = b"class V {\n    void visit(TypeSArray *t) override\n    {\n        if (t->dim)\n        {\n            t->next->accept(this);\n        }\n        else\n            assert(0);\n    }\n    void visit(TypeVector *t) override\n    {\n        t->elementType()->accept(this);\n    }\n};\n";
+        let lang = crate::langs::by_content("cc", src).unwrap();
+        let facts = parse(src, lang);
+        let visits: Vec<u32> = facts
+            .symbols
+            .iter()
+            .filter(|s| s.name == "visit" && s.kind == crate::parser::KIND_FUNCTION)
+            .map(|s| s.line)
+            .collect();
+        assert_eq!(visits, vec![3, 12], "expected both visit overrides as methods: {visits:?}");
+        assert!(
+            facts.symbols.iter().all(|s| !s.calls.iter().any(|c| c.path == "visit" && c.line == 11)),
+            "second visit override header must not be misread as a call inside the first visit"
         );
     }
 }
