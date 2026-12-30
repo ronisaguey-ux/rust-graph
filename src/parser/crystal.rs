@@ -403,8 +403,10 @@ impl<'a> Reader<'a> {
                 return Expr::group(items, line, self.line);
             }
             Class::Open(bracket @ (Bracket::Array | Bracket::Tuple)) => {
-                let items = self.items(bracket);
-                return self.expr(Node::Merge(items), line);
+                let mut items = self.items(bracket);
+                items.retain(|item| !matches!(item.node, Node::Constant));
+                let node = if items.is_empty() { Node::Constant } else { Node::Merge(items) };
+                return self.expr(node, line);
             }
             Class::Open(Bracket::Choice) => return self.choice(line),
             Class::Open(Bracket::Inner) => {

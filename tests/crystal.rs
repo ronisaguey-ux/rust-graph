@@ -266,3 +266,35 @@ fn deep_nesting_does_not_run_out_of_stack() {
         }
     }
 }
+
+#[test]
+fn extend_adds_mixin_bases_except_self() {
+    let body = r##"module Mixins
+  module ClassMethods
+    def build : Int32
+      1
+    end
+  end
+  module Helper
+    extend self
+    def ping : Int32
+      2
+    end
+  end
+  class Service
+    extend ClassMethods
+    extend Enumerable({String, String})
+    DATA = {1, 2, [3, 4], {5 => 6}}
+  end
+end
+"##;
+    let graph = record("mixins.cr", body);
+    holds(&graph, &[
+        r#""name":"Service","owner":"","file":"mixins.cr","line":13,"end_line":17,"kind":"class","lang":"CR","params":[],"bases":["ClassMethods","Enumerable"]"#,
+    ]);
+    assert!(
+        !graph.contains(r#""name":"Helper","owner":"","file":"mixins.cr","line":7,"end_line":12,"kind":"class","lang":"CR","params":[],"bases":["self"]"#),
+        "extend self should not add self as a base:
+{graph}"
+    );
+}
