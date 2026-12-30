@@ -109,6 +109,7 @@ rust_graph_deep::grammar! { PASCAL {
         KW_PROCEDURE = "procedure",
         KW_FUNCTION = "function",
         KW_FORWARD = "forward",
+        KW_EXTERNAL = "external",
         KW_OUT = "out",
         KW_CONSTREF = "constref",
         KW_IN = "in",
@@ -199,21 +200,21 @@ rust_graph_deep::grammar! { PASCAL {
     label_name: _name | NUMBER,
     dotted_name: _field_name ("." _field_name)*,
     identifier_list: _field_name ("," _field_name)*,
-    hint_directive: (_name | "forward") (STRING | NUMBER | _name)*,
+    hint_directive: (_name | "forward" | "external") (STRING | NUMBER | _name | "external")*,
     bracket_directive: bracket_group [";"],
     bracket_group: "[" bracket_item ("," bracket_item)* "]",
     bracket_item: (_name | "public" | "private" | "protected" | "published") [":" _expression],
     class_directive:
         bracket_directive
-        | (_name | "forward") (_name | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ";",
+        | (_name | "forward" | "external") (_name | "in" | "out" | "external" | STRING | NUMBER | "," | directive_arg_group)* ";",
 
-    const_section: ("const" | "resourcestring") (&(identifier_list (":" | "=")) const_declaration | post_directive | ";")*,
+    const_section: ("const" | "resourcestring") [inline_visibility] (&(identifier_list (":" | "=")) const_declaration | post_directive | ";")*,
     const_declaration: identifier_list [":" _type] ["=" _expression] [hint_directive*] ";",
     public_directive: "public" (_name | STRING | NUMBER | ",")* ";",
     post_directive:
         bracket_directive
-        | (_name | "forward") (_name | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ";",
-    type_section: "type" (&(["generic"] _field_name [generic_parameters] "=") type_declaration | post_directive | ";")*,
+        | (_name | "forward" | "external") (_name | "in" | "out" | "external" | STRING | NUMBER | "," | directive_arg_group)* ";",
+    type_section: "type" [inline_visibility] (&(["generic"] _field_name [generic_parameters] "=") type_declaration | post_directive | ";")*,
     type_declaration: ["generic"] _field_name [generic_parameters] "=" type_rhs [hint_directive*] ";",
     type_rhs:
         &("type" _name [class_parents] "for") type_helper
@@ -222,12 +223,12 @@ rust_graph_deep::grammar! { PASCAL {
     generic_param: ["const"] _field_name ("," _field_name)* [":" _type ("," _type)*],
     generic_arguments: "<" _type ("," _type)* ">",
     var_section: ("var" | "threadvar") (&(identifier_list ":") variable_declaration | public_directive | var_post_directive | ";")*,
-    class_var_section: ("var" | "threadvar") (&(identifier_list ":") variable_declaration | var_post_directive | ";")*,
+    class_var_section: ("var" | "threadvar") [inline_visibility] (&(identifier_list ":") variable_declaration | var_post_directive | ";")*,
     variable_declaration: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [hint_directive*] ";",
     var_post_directive:
         bracket_directive
         | "=" _expression ";"
-        | (_name | "forward") (_name | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ["=" _expression] ";",
+        | (_name | "forward" | "external") (_name | "in" | "out" | "external" | STRING | NUMBER | "," | directive_arg_group)* ["=" _expression] ";",
 
     _type:
         ("packed" | "bitpacked") _type
@@ -244,7 +245,7 @@ rust_graph_deep::grammar! { PASCAL {
         | "specialize" dotted_type
         | subrange_type
         | dotted_type,
-    dotted_type: _name [generic_arguments] ("." ["specialize"] _field_name [generic_arguments])* [shortstring_index] [".." _expression],
+    dotted_type: _primary_name [generic_arguments] ("." ["specialize"] _field_name [generic_arguments])* [shortstring_index] [".." _expression],
     subrange_type:
         (NUMBER | STRING) [".." _expression]
         | ("-" | "+") (NUMBER | _name) [("-" | "+") NUMBER] [".." _expression],
@@ -260,16 +261,17 @@ rust_graph_deep::grammar! { PASCAL {
     class_after:
         class_of
         | &(_name [class_parents] "for") helper_for [class_body] ["end"]
-        | &(_name (STRING | _name STRING)) class_ext [class_parents] [class_body] ["end"]
-        | &(_name (class_parents | "end" | "private" | "protected" | "public" | "published" | "automated" | "strict" | "procedure" | "function" | "constructor" | "destructor" | "class" | "property" | "const" | "type" | "var" | _name)) _name [class_parents] [class_body] ["end"]
+        | &((_name | "external") (STRING | _name STRING)) class_ext [class_parents] [class_body] ["end"]
+        | &((_name | "external") (class_parents | "end" | "private" | "protected" | "public" | "published" | "automated" | "strict" | "procedure" | "function" | "constructor" | "destructor" | "class" | "property" | "const" | "type" | "var" | _name)) (_name | "external") [class_parents] [class_body] ["end"]
         | class_parents [class_body] ["end"]
         | class_member+ ["end"]
         | "end",
-    class_ext: _name (STRING [_name STRING] | _name STRING),
+    class_ext: (_name | "external") (STRING [_name STRING] | _name STRING),
     class_of: "of" _type,
     interface_type: ("interface" | "dispinterface" | "objcprotocol") [interface_after],
     interface_after:
-        &(_name (STRING | _name STRING)) class_ext [class_parents] [interface_guid] [class_body] ["end"]
+        &((_name | "external") (STRING | _name STRING)) class_ext [class_parents] [interface_guid] [class_body] ["end"]
+        | &("external" (class_parents | interface_guid | "end" | "private" | "protected" | "public" | "published" | "automated" | "strict" | "procedure" | "function" | "constructor" | "destructor" | "class" | "property" | "const" | "type" | "var" | _name)) "external" [class_parents] [interface_guid] [class_body] ["end"]
         | STRING [class_parents] [interface_guid] [class_body] ["end"]
         | class_parents [interface_guid] [class_body] ["end"]
         | &(interface_guid) interface_guid [class_body] ["end"]
@@ -290,10 +292,11 @@ rust_graph_deep::grammar! { PASCAL {
         | &(identifier_list ":") class_field
         | class_directive,
     class_visibility: ["strict"] ("private" | "protected" | "public" | "published" | "automated"),
+    inline_visibility: "private" | "protected" | "public" | "published" | "automated",
     class_prefixed: "class" (class_var_section | const_section | type_section | property_declaration | class_field),
     class_method:
         [("class" ["generic"] | "generic" ["class"])] ("procedure" | "function" | "constructor" | "destructor") _routine_name [generic_parameters] [parameters] [":" _type] ["=" _field_name] ";"
-        | ["class"] "operator" [receiver] operator_name [parameters] [_name] [":" _type] ";",
+        | ["class"] "operator" _operator_target [parameters] [_name] [":" _type] ";",
     class_field: identifier_list ":" _type ["=" _expression] ["absolute" _expression] [hint_directive*] [";"],
     property_declaration: "property" _field_name [property_parameters] [":" _type] property_specifier* ";",
     property_specifier: _field_name [_expression] | property_parameters,
@@ -320,13 +323,22 @@ rust_graph_deep::grammar! { PASCAL {
         ("const" | "var" | "out" | "constref") identifier_list [":" _type ["=" _expression]]
         | identifier_list ":" _type ["=" _expression],
     routine_declaration:
-        [("class" ["generic"] | "generic" ["class"])] ("procedure" | "function" | "constructor" | "destructor") _routine_name [generic_parameters] [parameters] [":" _type] ";" (routine_directive | _declaration)* [body]
-        | ["class"] "operator" [receiver] operator_name [parameters] [_name] [":" _type] ";" (routine_directive | _declaration)* [body],
+        [("class" ["generic"] | "generic" ["class"])] ("procedure" | "function" | "constructor" | "destructor") _routine_name [generic_parameters] [parameters] [":" _type] ";" routine_tail
+        | ["class"] "operator" _operator_target [parameters] [_name] [":" _type] ";" routine_tail,
+    routine_tail:
+        routine_directive* [
+            routine_terminating_directive routine_directive*
+            | _declaration+ [body]
+            | body
+        ],
+    routine_terminating_directive:
+        ("forward" | "external") (_name | "public" | "in" | "out" | "external" | "forward" | STRING | NUMBER | "," | directive_arg_group)* ";",
     /// TChild.Run: the method's class is a node of its own so the method stays
     /// the first identifier the record readers see.
     _routine_name: &(_field_name [generic_arguments] ".") receiver _routine_name_tail | _field_name,
     _routine_name_tail: &(_field_name [generic_arguments] ".") receiver _routine_name_tail | _field_name,
     receiver: _field_name [generic_arguments] ".",
+    _operator_target: &(_field_name [generic_arguments] ".") receiver _operator_target | operator_name,
     operator_name:
         _field_name
         | "+" | "-" | "*" | "/" | "**" | "=" | "<" | ">" | "<=" | ">=" | "<>" | ":="
@@ -334,10 +346,11 @@ rust_graph_deep::grammar! { PASCAL {
         | "in" | "not" | "and" | "or" | "xor" | "div" | "mod" | "shl" | "shr",
     routine_directive:
         bracket_directive
-        | (_name | "forward") (_name | "public" | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ";",
+        | public_directive
+        | _name (_name | "public" | "in" | "out" | STRING | NUMBER | "," | directive_arg_group)* ";",
     directive_arg_group: "(" _expression ")",
 
-    body: "begin" _statements "end" ";" | asm_body ";" | "forward" ";",
+    body: "begin" _statements "end" ";" | asm_body ";",
     asm_body: "asm" ASM_TEXT* "asm_end",
     unit_end: "end" ".",
 
@@ -376,7 +389,7 @@ rust_graph_deep::grammar! { PASCAL {
         "finally" _statements "end"
         | "except" except_handlers "end",
     except_handlers: (exception_handler | _statement [";"] | ";")* ["else" _statements],
-    exception_handler: "on" [_field_name ":"] _type "do" [_statement] [";"],
+    exception_handler: "on" (&(_field_name ":") _field_name ":" _type | _type) "do" [_statement] [";"],
     raise_statement: "raise" [_expression] [_name _expression ("," _expression)*],
     asm_statement: "asm" ASM_TEXT* "asm_end",
     goto_statement: "goto" _expression,
@@ -392,6 +405,7 @@ rust_graph_deep::grammar! { PASCAL {
         left "*" | "/" | "**" | "div" | "mod" | "shl" | "shr" | "<<" | ">>" => multiplicative,
         prefix "not" | "-" | "+" | "@" => unary,
         postfix index_expression => index,
+        postfix &(generic_arguments ("." | call_arguments | ";")) generic_arguments => generic_instantiation,
         postfix call_arguments => call,
         postfix "." (&("specialize" _field_name) "specialize" _field_name [generic_arguments] | _field_name) => member,
         postfix "^" => dereference,
@@ -401,12 +415,12 @@ rust_graph_deep::grammar! { PASCAL {
     array_type: "array" [array_indices] "of" (_type | "const"),
     array_indices: "[" _expression (".." _expression)? ("," _expression (".." _expression)?)* "]",
     enumeration_type: "(" _field_name [("=" | ":=") _expression] ("," _field_name [("=" | ":=") _expression])* ")",
-    index_expression: "[" _expression ("," _expression)* "]",
+    index_expression: "[" _expression [".." _expression] ("," _expression [".." _expression])* "]",
     call_arguments: "(" [_argument %? ","] ")",
     _primary:
         "specialize" dotted_type
         | "inherited" [_expression]
-        | _name
+        | _primary_name
         | NUMBER
         | STRING
         | "nil"
@@ -415,8 +429,11 @@ rust_graph_deep::grammar! { PASCAL {
         | set_constructor
         | parenthesized_expression,
     _name: IDENT,
+    _primary_name:
+        IDENT | "out" | "forward" | "external" | "constref" | "strict"
+        | "reference" | "absolute" | "generic" | "operator",
     _field_name:
-        IDENT | "out" | "is" | "on" | "reference" | "strict" | "forward"
+        IDENT | "out" | "is" | "on" | "reference" | "strict" | "forward" | "external"
         | "constref" | "otherwise" | "generic" | "specialize" | "absolute"
         | "object" | "file" | "operator",
     set_constructor: "[" [set_element %? ","] "]",
@@ -440,11 +457,19 @@ pub fn lex_pascal(c: &mut Cursor) -> Kind {
             WHITESPACE
         }
         b'{' => {
+            if let Some(skip) = skip_else_directive_branch(c.rest()) {
+                c.bump_n(skip);
+                return COMMENT;
+            }
             c.eat_while(|byte| byte != b'}');
             c.eat(b'}');
             COMMENT
         }
         b'(' if c.peek_at(1) == b'*' => {
+            if let Some(skip) = skip_else_directive_branch(c.rest()) {
+                c.bump_n(skip);
+                return COMMENT;
+            }
             lex::block_comment(c, b"(*", b"*)", false);
             COMMENT
         }
@@ -498,7 +523,14 @@ pub fn lex_pascal(c: &mut Cursor) -> Kind {
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
             let start = c.rest();
             let length = c.eat_while(lex::is_word_byte);
-            keyword(&lex::upper(&start[..length]))
+            if !(2..=14).contains(&length) {
+                return IDENT;
+            }
+            let mut buf = [0u8; 14];
+            for (dst, &byte) in buf[..length].iter_mut().zip(&start[..length]) {
+                *dst = byte.to_ascii_uppercase();
+            }
+            keyword(&buf[..length])
         }
         b'(' => { c.bump(); LPAREN }
         b')' => { c.bump(); RPAREN }
@@ -532,6 +564,145 @@ pub fn lex_pascal(c: &mut Cursor) -> Kind {
         b'^' => { c.bump(); CARET }
         _ => UNKNOWN,
     }
+}
+
+
+/// Classifies a Pascal compiler directive opening at `bytes` (`{$...}` or `(*$...*)`).
+/// Returns `(delta, end_offset)` where `delta` is `+1` for `{$IF...}`, `-1` for
+/// `{$ENDIF}`/`{$IFEND}`/`{$ENDC}`, `2` for `{$ELSE}`/`{$ELSEIF}`/`{$ELSEC}`, or `0`
+/// for any other directive/comment.
+fn classify_cond_directive(bytes: &[u8]) -> Option<(i8, usize)> {
+    let (prefix_len, is_brace) = if bytes.len() >= 2 && bytes[0] == b'{' && bytes[1] == b'$' {
+        (2usize, true)
+    } else if bytes.len() >= 3 && bytes[0] == b'(' && bytes[1] == b'*' && bytes[2] == b'$' {
+        (3usize, false)
+    } else {
+        return None;
+    };
+    let mut i = prefix_len;
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let name_len = i - start;
+    if !(2..=6).contains(&name_len) {
+        return None;
+    }
+    let mut buf = [0u8; 6];
+    for (dst, &b) in buf[..name_len].iter_mut().zip(&bytes[start..i]) {
+        *dst = b.to_ascii_uppercase();
+    }
+    let delta = match &buf[..name_len] {
+        b"IF" | b"IFDEF" | b"IFNDEF" | b"IFOPT" | b"IFC" => 1i8,
+        b"ENDIF" | b"IFEND" | b"ENDC" => -1i8,
+        b"ELSE" | b"ELSEIF" | b"ELSEC" => 2i8,
+        _ => return None,
+    };
+    // Find end of this directive comment.
+    let mut end = i;
+    if is_brace {
+        while end < bytes.len() && bytes[end] != b'}' {
+            end += 1;
+        }
+        if end < bytes.len() {
+            end += 1;
+        }
+    } else {
+        while end + 1 < bytes.len() && !(bytes[end] == b'*' && bytes[end + 1] == b')') {
+            end += 1;
+        }
+        if end + 1 < bytes.len() {
+            end += 2;
+        } else {
+            end = bytes.len();
+        }
+    }
+    Some((delta, end))
+}
+
+/// When positioned at `{$ELSE}` / `{$ELSEIF ...}` (or `(*$ELSE*)`), skips the
+/// inactive conditional branch through its matching `{$ENDIF}` / `{$IFEND}` so
+/// the parser sees one coherent branch instead of two alternatives concatenated.
+/// Returns `None` if no matching `{$ENDIF}` exists.
+fn skip_else_directive_branch(bytes: &[u8]) -> Option<usize> {
+    let (delta, mut pos) = classify_cond_directive(bytes)?;
+    if delta != 2 {
+        return None;
+    }
+    let mut depth = 1i32;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\'' => {
+                pos += 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\'' {
+                        pos += 1;
+                        if pos < bytes.len() && bytes[pos] == b'\'' {
+                            pos += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if bytes[pos] == b'\n' {
+                        break;
+                    }
+                    pos += 1;
+                }
+            }
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' => {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            }
+            b'{' => {
+                if let Some((d, adv)) = classify_cond_directive(&bytes[pos..]) {
+                    pos += adv;
+                    if d == 1 {
+                        depth += 1;
+                    } else if d == -1 {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(pos);
+                        }
+                    }
+                } else {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != b'}' {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() {
+                        pos += 1;
+                    }
+                }
+            }
+            b'(' if pos + 1 < bytes.len() && bytes[pos + 1] == b'*' => {
+                if let Some((d, adv)) = classify_cond_directive(&bytes[pos..]) {
+                    pos += adv;
+                    if d == 1 {
+                        depth += 1;
+                    } else if d == -1 {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(pos);
+                        }
+                    }
+                } else {
+                    pos += 2;
+                    while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b')') {
+                        pos += 1;
+                    }
+                    if pos + 1 < bytes.len() {
+                        pos += 2;
+                    } else {
+                        pos = bytes.len();
+                    }
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+    None
 }
 
 /// Lexes a Pascal string or character-code literal, including adjacent pieces
@@ -697,6 +868,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"PROCEDURE" => KW_PROCEDURE,
         b"FUNCTION" => KW_FUNCTION,
         b"FORWARD" => KW_FORWARD,
+        b"EXTERNAL" => KW_EXTERNAL,
         b"IN" => KW_IN,
         b"OUT" => KW_OUT,
         b"CONSTREF" => KW_CONSTREF,
@@ -950,6 +1122,93 @@ var
 begin
   X += 1
 end;
+end."#;
+        let result = harness::parse(&PASCAL, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
+    }
+
+    /// Contextual keywords (`out`, `external`, `forward`), named `class operator`
+    /// methods, inline section visibility (`type public`, `var private`),
+    /// `external`/`forward` routines before a main `begin ... end.` block,
+    /// Delphi-mode generic expressions, type-only `on E do` handlers, array
+    /// slices `a[0..n]`, and `{$IFDEF}...{$ELSE}...{$ENDIF}` conditional branches.
+    #[test]
+    fn contextual_keywords_operators_slices_and_ifdef_else_parse() {
+        let src = br#"program ModernPascalDemo;
+uses
+{$IFDEF DEMO_ALT}
+  SysUtils;
+{$ELSE}
+  Classes, SysUtils;
+{$ENDIF}
+
+const
+  Limit = {$IFDEF BIG} 64 {$ELSE} 16 {$ENDIF};
+
+type
+  {$IFNDEF DOC}
+  generic TBox<T> = class(TObject)
+  {$ELSE}
+  TBox = class(TObject)
+  {$ENDIF}
+  type public
+    TEntry = record
+      Value: T;
+      class operator Initialize(var Dest: TEntry);
+      class operator Implicit(const A: TEntry): T;
+    end;
+  var private
+    FData: array of T;
+  public
+    function Slice(Lo, Hi: Integer): T;
+  end;
+  TExtObj1 = objcclass external (TObject)
+  private
+  end;
+  TExtObj2 = objcclass external
+  private
+  end;
+
+procedure ExtCall; external name '_ext_call';
+procedure AsmEntry; assembler; nostackframe; public name '_ENTRY'; section '.init';
+asm
+  nop
+end;
+procedure Helper(var out: Integer); forward;
+
+class operator TBox.TEntry.Initialize(var Dest: TBox.TEntry);
+begin
+  Dest.Value := Default(T);
+end;
+
+class operator TBox.TEntry.Implicit(const A: TBox.TEntry): T;
+begin
+  Result := A.Value;
+end;
+
+function TBox.Slice(Lo, Hi: Integer): T;
+var
+  Sub: array of T;
+begin
+  Sub := FData[Lo..Hi - 1];
+  Result := Sub[0];
+end;
+
+procedure Helper(var out: Integer);
+begin
+  out := out + 1;
+end;
+
+var
+  N: Integer;
+begin
+  try
+    N := TBox<Integer>.Create.Slice(0, Limit);
+    Helper(N);
+  except
+    on Exception do
+      N := 0;
+  end;
 end."#;
         let result = harness::parse(&PASCAL, src);
         assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
