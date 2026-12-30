@@ -100,6 +100,10 @@ pub fn operator(src: &[u8], start: usize) -> Option<Operator> {
     let dot = usize::from(src.get(start) == Some(&b'.'));
     let rest = src.get(start + dot..)?;
     let found = match rest.first()? {
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'0'..=b'9' | b' ' | b'\t' | b'\n' | b'\r'
+        | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'"' | b'\'' | b'#' | b'@' | b'$' | b'?' | b'.' => {
+            return None;
+        }
         b'!' if !rest.starts_with(b"!=") => Operator { length: 1, infix: None, prefix: true },
         b':' if dot == 1 => return None,
         b'-' if rest.starts_with(b"->") => return None,
@@ -115,7 +119,14 @@ pub fn operator(src: &[u8], start: usize) -> Option<Operator> {
 
 /// The length of what is no operator and still has a name: `:->`, `:(.)`.
 pub fn spelled(rest: &[u8]) -> Option<usize> {
-    [&b"..."[..], b"..", b"->", b"::", b".", b"?", b"$"].iter().find(|text| rest.starts_with(text)).map(|text| text.len())
+    match rest {
+        [b'.', b'.', b'.', ..] => Some(3),
+        [b'.', b'.', ..] => Some(2),
+        [b'.', ..] => Some(1),
+        [b'-', b'>', ..] | [b':', b':', ..] => Some(2),
+        [b'?' | b'$', ..] => Some(1),
+        _ => None,
+    }
 }
 
 fn unicode(rest: &[u8]) -> Option<Operator> {
