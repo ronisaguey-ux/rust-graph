@@ -214,3 +214,35 @@ fn a_statement_binds_branches_and_returns() {
     ];
     both("statements", body, &facts, &[r#"["split-it",3"#]);
 }
+
+#[test]
+fn a_module_class_stays_visible_with_export_modulemember_and_aliases_resolve() {
+    let body = r##"using module .\Lib\Tools.psm1
+Import-Module -Global "$PSScriptRoot/Lib/More.psm1"
+$a = New-Object Tool
+$b = New-Object -Type Tool
+$c = [Tool]::new()
+$ws = New-Object -Com WScript.Shell
+Test-It
+Get-More
+hidden-it
+"##;
+    let files = [
+        ("a.ps1", body),
+        (
+            "Lib/Tools.psm1",
+            "class Tool { Tool() {} }\nfunction Test-It { hidden-it }\nfunction hidden-it { }\nExport-ModuleMember -Function Test-It\n",
+        ),
+        ("Lib/More.psm1", "function Get-More { 1 }\n"),
+    ];
+    let facts = [
+        r#"["tool",3,"Lib/Tools.psm1:tool""#,
+        r#"["tool",4,"Lib/Tools.psm1:tool""#,
+        r#"["tool",5,"Lib/Tools.psm1:tool""#,
+        r#"["new-object",6,null,null,0]"#,
+        r#"["test-it",7,"Lib/Tools.psm1:test-it",null,0]"#,
+        r#"["get-more",8,"Lib/More.psm1:get-more",null,0]"#,
+        r#"["hidden-it",9,null,null,0]"#,
+    ];
+    all("module_class_and_aliases", &files, &facts, &[r#"["wscript.shell""#]);
+}
