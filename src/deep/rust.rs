@@ -285,7 +285,7 @@ rust_graph_deep::grammar! { RUST {
         | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod"
         | "move" | "mut" | "pub" | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super"
         | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "union" | "default"
-        | "macro_rules" | "macro" | "raw" | "auto" | "safe" | "_"
+        | "macro_rules" | "macro" | "raw" | "auto" | "safe" | "try" | "_"
         | "," | ";" | ":" | "::" | "." | ".." | "..." | "..=" | "->" | "=>" | "#" | "$" | "?" | "@" | "~"
         | "=" | "==" | "!=" | "<" | "<=" | LT_JOINED | ">" | GT_JOINED | ">=" | "!" | "+" | "-" | "*" | "/" | "%" | "^" | "&" | "|" | "&&" | "||"
         | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=",
@@ -986,6 +986,9 @@ mod tests {
         assert!(tree.contains("(while_expression while (block (expression_statement (call_expression identifier (arguments)))) (block))"), "{tree}");
         assert!(tree.contains("(match_expression match (try_expression (field_expression (block (expression_statement identifier)) identifier (arguments))) (match_block"), "{tree}");
         assert!(tree.contains("(if_expression if (binary_expression (binary_expression (block (expression_statement identifier)) identifier) identifier) (block))"), "{tree}");
+        // A keyword is a token in a macro token tree: `[try]` in
+        // macro_rules! patterns must not be an error node.
+        assert!(clean("macro_rules! m { ([try] $x:expr) => { $x }; }\nm!([try] 1);\n"));
         // Macros 2.0, as in core and std.
         assert_eq!(
             named("pub(crate) macro m($x:expr) { $x }\nmacro n { () => {} }\n"),

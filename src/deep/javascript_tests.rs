@@ -184,6 +184,24 @@ fn a_declared_type_marks_parameter_variance() {
 }
 
 #[test]
+fn template_literal_types_and_jsx_tag_comments_parse() {
+    // A template literal type substitution is a type, not an expression:
+    // `Capitalize<K>` must not be read as the `<` comparison operator.
+    for src in [
+        "type T = `on${Capitalize<K>}`;\n",
+        "type U = { [K in string & keyof T as `on${Capitalize<K>}`]?: T[K] };\n",
+        "type V = K extends `~brand~${infer _}` ? never : K;\n",
+    ] {
+        assert!(clean(src, &TYPESCRIPT), "{src:?}");
+    }
+    // A line or block comment may sit between JSX attributes.
+    assert!(clean("const x = <div\n // a comment between attributes\n className=\"a\"\n>hi</div>;\n", &TSX));
+    assert!(clean("const y = <div /* inline */ id=\"b\"/>;\n", &TSX));
+    // A generic JSX tag holds type arguments, not type parameters.
+    assert!(clean("const z = <ButtonIconSelect<TextAlign | false> group=\"a\" />;\n", &TSX));
+}
+
+#[test]
 fn line_ends_end_statements_where_asi_does() {
     assert_eq!(
         named("a\n++b\nlet x = 1\n[1, 2].map(f)\nreturn\n", &JAVASCRIPT),

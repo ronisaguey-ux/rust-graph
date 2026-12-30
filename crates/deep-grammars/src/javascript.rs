@@ -600,6 +600,12 @@ rust_graph_deep::grammar! { TYPESCRIPT {
     /// `call_expression` like any other. JavaScript has no empty substitution,
     /// so `${}` is an error node, not a substitution.
     template_substitution: TEMPLATE_SUBSTITUTION_OPEN _expressions TEMPLATE_SUBSTITUTION_CLOSE,
+    /// A template literal type: the same tokens as a template literal, but
+    /// each substitution holds a type (`Capitalize<K>`, `infer P`), not an
+    /// expression. Parsing it as an expression read `Capitalize<K>` as `<`.
+    template_literal_type: TEMPLATE_START (_template_type_part)* TEMPLATE_END,
+    _template_type_part: string_fragment | template_type_substitution,
+    template_type_substitution: TEMPLATE_SUBSTITUTION_OPEN _type TEMPLATE_SUBSTITUTION_CLOSE,
     /// A JSX element or fragment. Its tags are tokens, but every `{...}` part
     /// is ordinary code again (the lexer leaves the JSX state for it), so an
     /// attribute value and a child expression are expressions: a call written
@@ -607,7 +613,7 @@ rust_graph_deep::grammar! { TYPESCRIPT {
     /// its attributes and the closing tag are nodes, so `<A.B/>` and `<a:b/>`
     /// keep their shape.
     jsx_element:
-        JSX_TAG_OPEN jsx_element_name [type_parameters] (jsx_attribute | jsx_spread_attribute)* (JSX_TAG_END _jsx_child* jsx_closing_element | JSX_SELF_CLOSING)
+        JSX_TAG_OPEN jsx_element_name [type_arguments] (jsx_attribute | jsx_spread_attribute)* (JSX_TAG_END _jsx_child* jsx_closing_element | JSX_SELF_CLOSING)
         | jsx_fragment,
     jsx_fragment: JSX_FRAGMENT_OPEN _jsx_child* JSX_FRAGMENT_CLOSE,
     jsx_closing_element: JSX_TAG_CLOSE_OPEN jsx_element_name JSX_TAG_END,
@@ -695,7 +701,7 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         | type_query
         | infer_type
         | literal_type
-        | template_string
+        | template_literal_type
         | "this"
         | "void"
         | "null"
@@ -1339,6 +1345,14 @@ fn lex_jsx_tag(c: &mut Cursor) -> Kind {
         b':' => {
             c.bump();
             COLON
+        }
+        b'/' if c.peek_at(1) == b'/' => {
+            c.eat_while(|byte| byte != b'\n');
+            COMMENT
+        }
+        b'/' if c.peek_at(1) == b'*' => {
+            block_comment(c);
+            COMMENT
         }
         b'/' => {
             c.bump();
