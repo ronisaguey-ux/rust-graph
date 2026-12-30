@@ -55,7 +55,16 @@ jobs:
           while IFS= read -r lang; do
             [ -z "$lang" ] && continue
             echo "=== fuzzing $lang ==="
-            "$BIN" fuzz --lang "$lang" --seconds 30 --seed 20261108 --crash-dir crashes 2>&1 | tee -a fuzz.log || rc=1
+            # A parser hang must fail its own language loudly, not eat the
+            # 45-minute job budget and hide which language stalled.
+            timeout -k 10 180 "$BIN" fuzz --lang "$lang" --seconds 30 --seed 20261108 --crash-dir crashes 2>&1 | tee -a fuzz.log
+            frc=${PIPESTATUS[0]}
+            if [ "$frc" -eq 124 ] || [ "$frc" -eq 137 ]; then
+              echo "FAIL HANG: $lang fuzz did not finish in 180s (timeout rc=$frc)" | tee -a fuzz.log
+              rc=1
+            elif [ "$frc" -ne 0 ]; then
+              rc=1
+            fi
           done < shard-langs.txt
           if [ "${{ matrix.shard }}" = "0" ]; then
             echo "=== fixtures corpus ==="
