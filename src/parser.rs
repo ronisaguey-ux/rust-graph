@@ -316,6 +316,10 @@ pub struct Parser<'a> {
     /// Byte offset of each line's first byte, so a symbol's declaration line
     /// can be read back for its visibility modifiers.
     line_starts: Vec<u32>,
+    /// Names bound as parameters, receivers or assignment targets in each
+    /// symbol: a Go function value in value position that is a local is not a
+    /// reference to a function of the same name.
+    go_locals: std::collections::HashMap<usize, std::collections::HashSet<String>>,
 }
 
 pub fn parse(src: &[u8], lang: &'static Language) -> Facts {
@@ -345,6 +349,7 @@ pub fn parse(src: &[u8], lang: &'static Language) -> Facts {
         unclosed: false,
         typedef_block: None,
         line_starts,
+        go_locals: std::collections::HashMap::new(),
     };
     parser.run()
 }
@@ -3718,6 +3723,7 @@ impl<'a> Parser<'a> {
                 && self
                     .word_at(&stmt, self.skip_modifiers(&stmt))
                     .is_some_and(|word| !self.lang.defs.contains(&word.as_str()));
+            self.go_note_literal_binding(&stmt);
             self.push_function(head, start_col, None);
             // `if done := func() bool {` … `}(); done {`: the header goes on
             // behind the function it assigns.
@@ -4534,6 +4540,9 @@ impl<'a> Parser<'a> {
             return;
         }
         let value = self.values(toks);
+        if self.lang.tag == "GO" {
+            self.go_value_refs(toks, false);
+        }
         if value != "0" || form == "r" {
             self.event(&format!("[\"{form}\",{line},{value}]"));
         }
@@ -4564,6 +4573,352 @@ impl<'a> Parser<'a> {
             1 if items.is_empty() => "0".to_string(),
             1 => items,
             _ => format!("[\"t\",[{items}]]"),
+        }
+    }
+
+    /// Record a Go function-value reference (a bare name in value position).
+    fn go_edge(&mut self, name: &str, line: u32) {
+        if name.is_empty() {
+            return;
+        }
+        let symbol = self.top().symbol;
+        if self.go_is_local(name) {
+            return;
+        }
+        if !self.facts.symbols[symbol].calls.iter().any(|call| call.path == name && call.line == line) {
+            self.facts.symbols[symbol].calls.push(crate::facts::Call { path: name.to_string(), line });
+        }
+    }
+
+    fn go_note_local(&mut self, name: &str) {
+        if name.is_empty() || name.contains('.') {
+            return;
+        }
+        let symbol = self.top().symbol;
+        self.go_locals.entry(symbol).or_default().insert(name.to_string());
+    }
+
+    /// A Go function literal assigned to a local (g := func() { ... }) is a
+    /// binding of the enclosing function, not a reference to a function of
+    /// that name.
+    fn go_note_literal_binding(&mut self, stmt: &[Token]) {
+        if self.lang.tag != "GO" || self.top().kind == FrameKind::Module {
+            return;
+        }
+        if let Some(eq) = self.top_level_assign(stmt) {
+            if matches!(self.raw(&stmt[eq]), b":=" | b"=") {
+                let names: Vec<String> = stmt[..eq]
+                    .iter()
+                    .filter(|token| token.kind == Kind::Ident)
+                    .map(|token| self.text(token))
+                    .collect();
+                for name in names {
+                    self.go_note_local(&name);
+                }
+            }
+        }
+    }
+
+    fn go_is_local(&self, name: &str) -> bool {
+        let symbol = self.top().symbol;
+        self.facts.symbols[symbol].params.iter().any(|param| param == name)
+            || self.top().receiver == name
+            || self.go_locals.get(&symbol).is_some_and(|names| names.contains(name))
+    }
+
+    fn go_next_sig(toks: &[Token], mut at: usize, end: usize) -> Option<usize> {
+        while at < end {
+            if toks[at].kind != Kind::Newline {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn go_prev_sig(toks: &[Token], mut at: usize, start: usize) -> Option<usize> {
+        while at > start {
+            at -= 1;
+            if toks[at].kind != Kind::Newline {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn go_match(&self, toks: &[Token], open: usize, end: usize, open_byte: u8, close_byte: u8) -> Option<usize> {
+        let mut depth = 0i32;
+        for (at, token) in toks.iter().enumerate().take(end).skip(open) {
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.raw(token) {
+                raw if raw == [open_byte] => depth += 1,
+                raw if raw == [close_byte] => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn go_is_keyword(word: &str) -> bool {
+        matches!(
+            word,
+            "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else" | "fallthrough"
+                | "for" | "func" | "go" | "goto" | "if" | "import" | "interface" | "map" | "package" | "range"
+                | "return" | "select" | "struct" | "switch" | "type" | "var"
+        )
+    }
+
+    fn go_is_predeclared(word: &str) -> bool {
+        matches!(
+            word,
+            "nil" | "true" | "false" | "iota" | "any" | "bool" | "byte" | "comparable" | "complex64"
+                | "complex128" | "error" | "float32" | "float64" | "int" | "int8" | "int16" | "int32" | "int64"
+                | "rune" | "string" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr"
+        )
+    }
+
+    /// Bare names in expression value positions: call arguments, composite and
+    /// map literal elements, and (when `bare`) the expression itself. Skips
+    /// callees, member paths, type heads, keys and local bindings.
+    fn go_value_refs(&mut self, toks: &[Token], bare: bool) {
+        if self.lang.tag != "GO" || toks.is_empty() {
+            return;
+        }
+        let mut found: Vec<(String, u32)> = Vec::new();
+        self.go_scan_tokens(toks, 0, toks.len(), bare, &mut found);
+        for (name, line) in found {
+            self.go_edge(&name, line);
+        }
+    }
+
+    fn go_scan_tokens(&self, toks: &[Token], start: usize, end: usize, bare: bool, out: &mut Vec<(String, u32)>) {
+        let mut at = start;
+        while at < end {
+            let token = &toks[at];
+            if token.kind == Kind::Newline {
+                at += 1;
+                continue;
+            }
+            if token.kind != Kind::Ident {
+                if token.kind == Kind::Op {
+                    match self.raw(token) {
+                        b"(" => {
+                            if let Some(close) = self.go_match(toks, at, end, b'(', b')') {
+                                let next = Self::go_next_sig(toks, close + 1, end);
+                                let call_after = next.is_some_and(|j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"(");
+                                // `(chan int)(c)`, `(func() T)(nil)`: a type in
+                                // parentheses in front of an operand is a conversion.
+                                if !call_after {
+                                    self.go_scan_tokens(toks, at + 1, close, bare, out);
+                                }
+                                at = close + 1;
+                                continue;
+                            }
+                        }
+                        b"[" => {
+                            if let Some(close) = self.go_match(toks, at, end, b'[', b']') {
+                                let prev = Self::go_prev_sig(toks, at, start);
+                                let value_before = prev.is_some_and(|j| {
+                                    let p = &toks[j];
+                                    matches!(p.kind, Kind::Ident | Kind::Str | Kind::Num)
+                                        || (p.kind == Kind::Op && matches!(self.raw(p), b")" | b"]" | b"}"))
+                                });
+                                if value_before {
+                                    self.go_scan_tokens(toks, at + 1, close, bare, out);
+                                }
+                                at = close + 1;
+                                continue;
+                            }
+                        }
+                        b"{" => {
+                            if let Some(close) = self.go_match(toks, at, end, b'{', b'}') {
+                                let mut depth = 0i32;
+                                let mut part = at + 1;
+                                for j in at + 1..close {
+                                    let piece = &toks[j];
+                                    if piece.kind != Kind::Op {
+                                        continue;
+                                    }
+                                    match self.raw(piece) {
+                                        b"(" | b"[" | b"{" => depth += 1,
+                                        b")" | b"]" | b"}" => depth -= 1,
+                                        b"," if depth == 0 => {
+                                            self.go_scan_literal_part(toks, part, j, out);
+                                            part = j + 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                self.go_scan_literal_part(toks, part, close, out);
+                                at = close + 1;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                at += 1;
+                continue;
+            }
+            let word = self.text(token);
+            let next = Self::go_next_sig(toks, at + 1, end);
+            let prev = Self::go_prev_sig(toks, at, start);
+            if word == "func" {
+                let type_context = prev.is_some_and(|j| {
+                    let p = &toks[j];
+                    (p.kind == Kind::Op && matches!(self.raw(p), b"]" | b"*"))
+                        || (p.kind == Kind::Ident && self.text(p) == "chan")
+                });
+                let mut cursor = at + 1;
+                if let Some(j) = Self::go_next_sig(toks, cursor, end).filter(|&j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"(") {
+                    if let Some(close) = self.go_match(toks, j, end, b'(', b')') {
+                        cursor = close + 1;
+                    }
+                }
+                if !type_context {
+                    while cursor < end {
+                        if toks[cursor].kind == Kind::Op && self.raw(&toks[cursor]) == b"{" {
+                            if let Some(close) = self.go_match(toks, cursor, end, b'{', b'}') {
+                                cursor = close + 1;
+                            }
+                            break;
+                        }
+                        if toks[cursor].kind == Kind::Op && matches!(self.raw(&toks[cursor]), b")" | b",") {
+                            break;
+                        }
+                        cursor += 1;
+                    }
+                }
+                at = cursor;
+                continue;
+            }
+            if word == "struct" || word == "interface" {
+                let mut cursor = at + 1;
+                if let Some(j) = Self::go_next_sig(toks, cursor, end).filter(|&j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"{") {
+                    if let Some(close) = self.go_match(toks, j, end, b'{', b'}') {
+                        cursor = close + 1;
+                    }
+                }
+                at = cursor;
+                continue;
+            }
+            if word == "map" {
+                let mut cursor = at + 1;
+                if let Some(j) = Self::go_next_sig(toks, cursor, end).filter(|&j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"[") {
+                    if let Some(close) = self.go_match(toks, j, end, b'[', b']') {
+                        cursor = close + 1;
+                    }
+                }
+                at = cursor;
+                continue;
+            }
+            if Self::go_is_keyword(&word) || Self::go_is_predeclared(&word) {
+                at += 1;
+                continue;
+            }
+            let next_op = next.map(|j| &toks[j]).filter(|t| t.kind == Kind::Op);
+            let prev_op = prev.map(|j| &toks[j]).filter(|t| t.kind == Kind::Op);
+            if let Some(j) = next.map(|j| &toks[j]).filter(|t| t.kind == Kind::Op && self.raw(t) == b"(").map(|_| next.unwrap()) {
+                if let Some(close) = self.go_match(toks, j, end, b'(', b')') {
+                    self.go_scan_tokens(toks, j + 1, close, true, out);
+                    at = close + 1;
+                    continue;
+                }
+            }
+            if let Some(j) = next.map(|j| &toks[j]).filter(|t| t.kind == Kind::Op && self.raw(t) == b"[").map(|_| next.unwrap()) {
+                if let Some(close) = self.go_match(toks, j, end, b'[', b']') {
+                    let after = Self::go_next_sig(toks, close + 1, end);
+                    let generic_call = after.is_some_and(|k| toks[k].kind == Kind::Op && self.raw(&toks[k]) == b"(");
+                    if generic_call {
+                        if let Some(k) = after {
+                            if let Some(pclose) = self.go_match(toks, k, end, b'(', b')') {
+                                self.go_scan_tokens(toks, k + 1, pclose, true, out);
+                                at = pclose + 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        if bare && !prev_op.is_some_and(|t| self.raw(t) == b".") && !next_op.is_some_and(|t| self.raw(t) == b".") {
+                            out.push((word.clone(), token.line));
+                        }
+                        self.go_scan_tokens(toks, j + 1, close, bare, out);
+                        at = close + 1;
+                        continue;
+                    }
+                }
+            }
+            let is_dot = prev_op.is_some_and(|t| self.raw(t) == b".") || next_op.is_some_and(|t| self.raw(t) == b".");
+            let is_key = next_op.is_some_and(|t| self.raw(t) == b":");
+            let is_type_head = next_op.is_some_and(|t| self.raw(t) == b"{");
+            let type_after = prev_op.is_some_and(|t| self.raw(t) == b"]");
+            if bare && !is_dot && !is_key && !is_type_head && !type_after {
+                out.push((word, token.line));
+            }
+            at += 1;
+        }
+    }
+
+    fn go_scan_literal_part(&self, toks: &[Token], start: usize, end: usize, out: &mut Vec<(String, u32)>) {
+        let mut depth = 0i32;
+        let mut colon = None;
+        for j in start..end {
+            let token = &toks[j];
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.raw(token) {
+                b"(" | b"[" | b"{" => depth += 1,
+                b")" | b"]" | b"}" => depth -= 1,
+                b":" if depth == 0 => {
+                    colon = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let value_start = colon.map_or(start, |at| at + 1);
+        self.go_scan_tokens(toks, value_start, end, true, out);
+    }
+
+    /// Calls and value references inside a Go assignment target's index
+    /// expressions and parenthesised subexpressions. The target's own name is
+    /// bound, not read.
+    fn go_target_lhs_calls(&mut self, lhs: &[Token]) {
+        if self.lang.tag != "GO" {
+            return;
+        }
+        let mut at = 0usize;
+        while at < lhs.len() {
+            if lhs[at].kind == Kind::Op {
+                match self.raw(&lhs[at]) {
+                    b"[" => {
+                        if let Some(close) = self.go_match(lhs, at, lhs.len(), b'[', b']') {
+                            let inner = &lhs[at + 1..close];
+                            let _ = self.values(inner);
+                            self.go_value_refs(inner, true);
+                            at = close + 1;
+                            continue;
+                        }
+                    }
+                    b"(" => {
+                        if let Some(close) = self.go_match(lhs, at, lhs.len(), b'(', b')') {
+                            let inner: Vec<Token> = lhs[at + 1..close].to_vec();
+                            self.go_target_lhs_calls(&inner);
+                            at = close + 1;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            at += 1;
         }
     }
 
@@ -4953,6 +5308,12 @@ impl<'a> Parser<'a> {
                 self.event("[\"e\"]");
             }
             if let Some(colon) = self.case_label_end(stmt) {
+                if self.lang.tag == "GO" && word.as_deref() == Some("case") && colon > 1 {
+                    let label = &stmt[1..colon];
+                    if let Some(first) = label.iter().find(|token| token.kind != Kind::Newline) {
+                        self.expression_event_at("x", label, first.line);
+                    }
+                }
                 self.brace_statement(&stmt[colon + 1..]);
             }
             return;
@@ -5001,6 +5362,7 @@ impl<'a> Parser<'a> {
         }
         if self.function_head(stmt, false).is_some_and(|head| head.body.is_some()) {
             let head = self.function_head(stmt, false).unwrap_or_default();
+            self.go_note_literal_binding(stmt);
             self.inline_function(head, stmt);
             return;
         }
@@ -9590,6 +9952,7 @@ impl<'a> Parser<'a> {
     }
 
     fn assignment(&mut self, targets: &[Token], value: &[Token], line: u32, augmented: bool) {
+        let lhs = targets;
         // `let this: Handle<'a, JsValue> = ..`, `const m: Omit<A, B> = ..`:
         // the annotation is a type, not a target. Left in, its generic
         // argument was a comma at depth 0 and the binding split into three
@@ -9697,6 +10060,13 @@ impl<'a> Parser<'a> {
             None => self.target_path(targets).into_iter().collect(),
         };
         let expr = self.values(value);
+        if self.lang.tag == "GO" {
+            self.go_target_lhs_calls(lhs);
+            for name in &names {
+                self.go_note_local(name);
+            }
+            self.go_value_refs(value, true);
+        }
         if names.is_empty() {
             if expr != "0" {
                 self.event(&format!("[\"x\",{line},{expr}]"));
