@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::facts::{Facts, Import, Symbol, ATTR_DELETE, ATTR_READ, ATTR_WRITE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
+use crate::facts::{Facts, Import, Symbol, ATTR_DELETE, ATTR_READ, ATTR_WRITE, IMPORT_HIDE, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PRIVATE, VIS_PUBLIC};
 #[cfg(feature = "coroner-facts")]
 use crate::facts::{CommentMetrics, CoronerSymbol, BINDING_PARAM};
 use crate::index::{hash, Index, Row};
@@ -31,7 +31,7 @@ const SKIPPED_DIRS: [&str; 14] = [
 ];
 const PACK_MAGIC: &[u8; 8] = b"RGPACK01";
 /// Bump when a parser change alters what a record holds: old records are void.
-const FACTS_VERSION: u32 = 2;
+const FACTS_VERSION: u32 = 3;
 const TOP_LIST: usize = 15;
 
 pub struct Options {
@@ -1187,9 +1187,11 @@ fn reference_edge(out: &mut Section, caller: &str, target: &str, line: u32, stra
 /// used has the same row. A named re-export's name appears in the file's export
 /// table (or is the default forwarded by `export { default as X }`).
 fn is_reexport_import(import: &Import, facts: &Facts) -> bool {
-    (import.kind == IMPORT_STAR && facts.reexports.iter().any(|(module, _)| *module == import.module))
-        || import.name == "default"
-        || facts.exports.iter().any(|(name, _)| *name == import.alias || *name == import.name)
+    match import.kind {
+        IMPORT_STAR => facts.reexports.iter().any(|(module, _)| *module == import.module),
+        IMPORT_MODULE => import.name == "default" || facts.exports.iter().any(|(name, _)| *name == import.alias || *name == import.name),
+        _ => false,
+    }
 }
 
 /// What a barrel that leads to a file takes from it. A row goes by its place
@@ -1437,7 +1439,7 @@ fn resolve_file(
     }
     emit_barrel_edges(id, facts, path, reader, index, out)?;
     let mut resolver = Resolver::new(index, reader);
-    for import in &facts.imports {
+    for import in facts.imports.iter().filter(|import| import.kind != IMPORT_HIDE) {
         let mut row = String::from("{\"file\":");
         push_string(&mut row, path);
         row.push_str(&format!(",\"line\":{},\"module\":", import.line));
@@ -1626,7 +1628,7 @@ fn resolve_file(
                 }
             }
             if path.ends_with("__init__.py") {
-                for import in facts.imports.iter().filter(|import| import.kind != IMPORT_STAR) {
+                for import in facts.imports.iter().filter(|import| import.kind == IMPORT_MODULE) {
                     let bound = if import.alias.is_empty() { import.name.as_str() } else { import.alias.as_str() };
                     if bound.is_empty() || bound.starts_with('_') {
                         continue;
@@ -6505,10 +6507,12 @@ pub fn parse_file_json(path: &str, bytes: &[u8]) -> Result<String, String> {
     out.push(']');
 
     out.push_str(",\"imports\":[");
-    for (index, import) in facts.imports.iter().enumerate() {
-        if index > 0 {
+    let mut first_import = true;
+    for import in facts.imports.iter().filter(|import| import.kind != IMPORT_HIDE) {
+        if !first_import {
             out.push(',');
         }
+        first_import = false;
         let mut row = String::from("{\"file\":");
         push_string(&mut row, path);
         row.push_str(&format!(",\"line\":{},\"module\":", import.line));

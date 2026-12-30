@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
-use crate::facts::{Facts, Import, Symbol, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PUBLIC};
+use crate::facts::{Facts, Import, Symbol, IMPORT_HIDE, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_FUNCTION, KIND_MODULE, VIS_PUBLIC};
 use crate::index::{family, hash, Holders, Index, Row};
 use crate::lexer::perl_scan;
 use crate::parser::zig_record::THIS_FILE;
@@ -30,6 +30,9 @@ const MAX_LOOKUPS: usize = 1 << 10;
 const MAX_SEARCHES: usize = 1 << 14;
 const CONSTRUCTORS: [&str; 7] = ["__init__", "__construct", "constructor", "initialize", "init", "new", "this"];
 const EXTENSIONS: [&str; 22] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1", ".awk"];
+
+/// Hidden names of Haskell imports: line -> module -> alias -> names.
+type HiddenImports = HashMap<u32, HashMap<String, HashMap<String, HashSet<String>>>>;
 
 /// The flow encoding, read back. A symbol's `events` is a comma-separated list
 /// of forms (`["c",index,receiver,args]`, `["r",line,value]`, `["n","a.b"]`,
@@ -449,8 +452,10 @@ pub struct Resolver<'a, S: ImportSource> {
     proto_bases: Option<(u32, HashMap<String, Vec<String>>)>,
     /// Per file, last-written `(var -> class)` map from `facts.vars`.
     var_types: Option<(u32, usize, HashMap<String, String>)>,
-    /// Per file, non-star import indices keyed by first alias segment, plus star import indices.
+    /// Per file, named/module import indices keyed by first alias segment, plus star import indices.
     import_index: Option<(u32, usize, HashMap<String, Vec<usize>>, Vec<usize>)>,
+    /// Per file, names that its Haskell imports leave out, by import line, module and alias.
+    hidden_imports: Option<(u32, usize, HiddenImports)>,
     /// The call being resolved writes its target: prefer the setter of an
     /// accessor pair over the getter.
     prefer_setter: bool,
@@ -585,6 +590,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             proto_bases: None,
             var_types: None,
             import_index: None,
+            hidden_imports: None,
             prefer_setter: false,
             in_function: false,
             tables: HashMap::new(),
@@ -616,15 +622,39 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         let mut by_head: HashMap<String, Vec<usize>> = HashMap::new();
         let mut stars: Vec<usize> = Vec::new();
+        let mut hidden: HiddenImports = HiddenImports::new();
         for (idx, import) in facts.imports.iter().enumerate() {
-            if import.kind == IMPORT_STAR {
-                stars.push(idx);
-            } else {
-                let head = import.alias.split('.').next().unwrap_or("");
-                by_head.entry(head.to_string()).or_default().push(idx);
+            match import.kind {
+                IMPORT_STAR => stars.push(idx),
+                IMPORT_MODULE => {
+                    let head = import.alias.split('.').next().unwrap_or("");
+                    by_head.entry(head.to_string()).or_default().push(idx);
+                }
+                IMPORT_HIDE => {
+                    hidden
+                        .entry(import.line)
+                        .or_default()
+                        .entry(import.module.clone())
+                        .or_default()
+                        .entry(import.alias.clone())
+                        .or_default()
+                        .insert(import.name.clone());
+                }
+                _ => {}
             }
         }
         self.import_index = Some((file, facts.imports.len(), by_head, stars));
+        self.hidden_imports = Some((file, facts.imports.len(), hidden));
+    }
+
+    /// Whether the import on this line leaves `name` out.
+    fn import_hides(&self, import: &Import, name: &str) -> bool {
+        self.hidden_imports
+            .as_ref()
+            .and_then(|(_, _, hidden)| hidden.get(&import.line))
+            .and_then(|by_module| by_module.get(&import.module))
+            .and_then(|by_alias| by_alias.get(&import.alias))
+            .is_some_and(|names| names.contains(name))
     }
 
     fn exact(&self, stem_path: &str, file: u32) -> Option<u32> {
@@ -1077,7 +1107,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if !closed && (default_first || wanted.holders.may_bind(file)) {
                 let imports = self.source.imports_of(file);
                 let binds = |import: &&Import| {
-                    import.kind != IMPORT_STAR
+                    import.kind == IMPORT_MODULE
                         && (import.alias == *first || (default_first && import.name == "default"))
                 };
                 reexported.extend(imports.iter().filter(binds).cloned());
@@ -1749,6 +1779,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
 
     /// Follow one import, with `rest` the path still to apply after it.
     fn through(&mut self, import: &Import, rest: &[&str], from: u32, depth: usize) -> Option<(Row, bool)> {
+        if rest.first().copied().is_some_and(|name| self.import_hides(import, name)) {
+            return None;
+        }
         let key = (from, import.kind, import.module.clone(), import.name.clone(), import.alias.clone(), rest.join("\0"), depth);
         if let Some(hit) = self.through_cache.get(&key) {
             return *hit;
@@ -2851,7 +2884,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             // Several modules of Haskell or Elm can share one name:
             // `import A as M`, `import B as M`.
             let several = matches!(facts.tag.as_str(), "HS" | "ELM");
-            let shared = facts.imports.iter().filter(|other| several && other.kind != IMPORT_STAR && other.alias == import.alias);
+            let shared = facts.imports.iter().filter(|other| several && other.kind == IMPORT_MODULE && other.alias == import.alias);
             for other in shared {
                 if let Some((row, constructor)) = self.through(other, &parts[width..], file, 0) {
                     return bound(row, Tag::Extracted, "import", constructor);
@@ -2950,6 +2983,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             let mut star_hits: Vec<(Row, bool)> = Vec::new();
             for idx in star_idxs {
                 let import = &facts.imports[idx];
+                if self.import_hides(import, parts[0]) {
+                    continue;
+                }
                 if let Some(target) = self.module_file(&import.module, file) {
                     if let Some((row, constructor)) = self.in_file(target, &parts, 0, Some(file)) {
                         if !star_hits.iter().any(|(seen, _)| seen.file == row.file && seen.name == row.name) {
