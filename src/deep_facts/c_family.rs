@@ -1558,12 +1558,21 @@ impl<'a> Walker<'a> {
     pub(crate) fn c_descendant(&self, id: u32, kind: &str) -> Option<u32> {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
-            for child in self.children(node).into_iter().rev() {
+            let mark = stack.len();
+            let mut matched = None;
+            let mut child = self.node(node).first_child;
+            while child != NONE {
                 if self.kind(child) == kind {
-                    return Some(child);
+                    matched = Some(child);
+                } else if self.node(child).first_child != NONE {
+                    stack.push(child);
                 }
-                stack.push(child);
+                child = self.node(child).next_sibling;
             }
+            if matched.is_some() {
+                return matched;
+            }
+            stack[mark..].reverse();
         }
         None
     }
@@ -1575,12 +1584,15 @@ impl<'a> Walker<'a> {
     fn c_own_parenthesized_declarator(&self, id: u32) -> bool {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
-            for child in self.children(node) {
+            let mut child = self.node(node).first_child;
+            while child != NONE {
                 match self.kind(child) {
                     "parenthesized_declarator" => return true,
                     "parameter_list" | "compound_statement" | "initializer_list" => {}
-                    _ => stack.push(child),
+                    _ if self.node(child).first_child != NONE => stack.push(child),
+                    _ => {}
                 }
+                child = self.node(child).next_sibling;
             }
         }
         false
@@ -1590,11 +1602,15 @@ impl<'a> Walker<'a> {
     pub(crate) fn c_has_kind(&self, id: u32, kind: &str) -> bool {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
-            for child in self.children(node) {
+            let mut child = self.node(node).first_child;
+            while child != NONE {
                 if self.kind(child) == kind {
                     return true;
                 }
-                stack.push(child);
+                if self.node(child).first_child != NONE {
+                    stack.push(child);
+                }
+                child = self.node(child).next_sibling;
             }
         }
         false
@@ -1604,15 +1620,24 @@ impl<'a> Walker<'a> {
     pub(crate) fn declarator_of(&self, id: u32) -> Option<String> {
         let mut stack = vec![id];
         while let Some(node) = stack.pop() {
-            for child in self.children(node).into_iter().rev() {
+            let mark = stack.len();
+            let mut matched = None;
+            let mut child = self.node(node).first_child;
+            while child != NONE {
                 match self.kind(child) {
                     "parameter_list" | "compound_statement" | "initializer_list" => {}
-                    "identifier" => return Some(self.text_string(child)),
+                    "identifier" => matched = Some((child, false)),
                     // `int Counter::total = 0;` defines the member it names.
-                    "scoped_type_name" => return self.c_path(child),
-                    _ => stack.push(child),
+                    "scoped_type_name" => matched = Some((child, true)),
+                    _ if self.node(child).first_child != NONE => stack.push(child),
+                    _ => {}
                 }
+                child = self.node(child).next_sibling;
             }
+            if let Some((child, is_scoped)) = matched {
+                return if is_scoped { self.c_path(child) } else { Some(self.text_string(child)) };
+            }
+            stack[mark..].reverse();
         }
         None
     }

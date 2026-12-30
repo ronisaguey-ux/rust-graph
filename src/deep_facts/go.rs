@@ -8945,6 +8945,29 @@ fn dotted_piece(text: &str) -> bool {
             // `node->run(x)`: the member is called, not read. Only the calls in
             // its object are facts of their own.
             self.form_path(callee);
+        } else if self.language.name == "cpp" && self.kind(callee) == "parenthesized_expression" {
+            // `(std::numeric_limits<std::size_t>::max)()`, `(max)(a, b)`:
+            // macro-suppression parentheses hide the call from the lexer, which
+            // reads the callee's names into the expression value. Keep the
+            // parenthesized callee's form in the receiver slot while still
+            // recording the call edge under its unwrapped path.
+            let value = self.form(callee);
+            if value != "0" {
+                receiver_call = Some(value);
+            }
+        } else if self.language.name == "cpp"
+            && self.kind(callee) == "qualified_expression"
+            && (self.c_has_kind(callee, "template_arguments") || self.c_has_kind(callee, "decltype_arguments"))
+        {
+            // `std::numeric_limits<std::size_t>::max()`: expand the templated
+            // scope with `cpp_form` so both the base scope and its template
+            // arguments stay visible as names in the receiver slot.
+            let owner = self.node(callee).first_child;
+            if owner != NONE {
+                if let Some(form) = self.cpp_form(owner) {
+                    receiver_call = Some(form);
+                }
+            }
         } else if self.language.name == "cpp" && !self.path_of(callee).is_empty() && !self.path_of(callee).starts_with('.') {
             // `node->run(x)`: the callee is a name, and what is called in an
             // index of it (`nodes[next()].run`) is read where it is written.
@@ -9143,6 +9166,9 @@ fn dotted_piece(text: &str) -> bool {
             // The lexer records the scope of `a::b::f()` as the receiver.
             "qualified_identifier" | "qualified_expression" | "scoped_identifier" if matches!(self.language.name, "cpp" | "objc") => {
                 let path = self.path_of(callee);
+                if let Some(receiver) = receiver_call {
+                    return (path, receiver);
+                }
                 match path.rsplit_once('.') {
                     Some((owner, _)) => {
                         let mut out = "[\"n\",".to_string();
@@ -9152,6 +9178,11 @@ fn dotted_piece(text: &str) -> bool {
                     }
                     None => (path, "0".to_string()),
                 }
+            }
+            "parenthesized_expression" if self.language.name == "cpp" => {
+                let path = self.path_of(callee);
+                let receiver = receiver_call.unwrap_or_else(|| "0".to_string());
+                (path, receiver)
             }
             "call" | "call_expression" | "new_expression" => {
                 // `f()(...)`: the callee is an inner call, and the name is the

@@ -70,12 +70,39 @@ impl<'a> Walker<'a> {
             }
             "plain_type_name" | "user_type_name" | "scoped_type_name" | "qualified_expression" | "template_id_expression" => {
                 // The name of a function that is defined is written outside it.
-                let defined = self.children(self.frame().node).contains(&id) && self.child_of_kind(self.frame().node, "direct_declarator").is_none();
-                let symbol = if defined { self.stack[self.stack.len().saturating_sub(2)].symbol } else { self.frame().symbol };
-                for part in self.children(id) {
+                let symbol = if self.stack.len() > 1 {
+                    let frame_node = self.frame().node;
+                    let id_start = self.node(id).start;
+                    let mut is_direct = false;
+                    let mut has_direct_decl = false;
+                    let mut child = self.node(frame_node).first_child;
+                    while child != NONE {
+                        if child == id {
+                            is_direct = true;
+                        }
+                        if self.kind(child) == "direct_declarator" {
+                            has_direct_decl = true;
+                            break;
+                        }
+                        if !is_direct && self.node(child).start > id_start {
+                            break;
+                        }
+                        child = self.node(child).next_sibling;
+                    }
+                    if is_direct && !has_direct_decl {
+                        self.stack[self.stack.len() - 2].symbol
+                    } else {
+                        self.frame().symbol
+                    }
+                } else {
+                    self.frame().symbol
+                };
+                let mut part = self.node(id).first_child;
+                while part != NONE {
                     if self.kind(part) == "identifier" {
                         self.type_uses.push(TypeUse { symbol, line: self.line(part), name: self.text_string(part), made_with: None });
                     }
+                    part = self.node(part).next_sibling;
                 }
                 return false;
             }
@@ -118,9 +145,18 @@ impl<'a> Walker<'a> {
     }
 
     fn cpp_count(&self, arguments: u32) -> usize {
-        let parts = self.children(arguments);
-        let commas = parts.iter().filter(|&&part| self.kind(part) == ",").count();
-        if parts.iter().any(|&part| !self.is_layout(part)) { commas + 1 } else { 0 }
+        let mut commas = 0usize;
+        let mut has_arg = false;
+        let mut part = self.node(arguments).first_child;
+        while part != NONE {
+            if self.kind(part) == "," {
+                commas += 1;
+            } else if !self.is_layout(part) {
+                has_arg = true;
+            }
+            part = self.node(part).next_sibling;
+        }
+        if has_arg { commas + 1 } else { 0 }
     }
 
     /// An object of the type `class` is made, which calls its constructor.
@@ -132,29 +168,49 @@ impl<'a> Walker<'a> {
     /// `a + b`, `a[0]`, `a(1)`: a use of the operator that this file declares
     /// for the type of an operand.
     fn cpp_operator_use(&mut self, id: u32) {
-        let parts = self.children(id);
-        let sign = match self.kind(id) {
-            "subscript_expression" => String::from("operator[]"),
-            "call_expression" => String::from("operator()"),
-            _ => {
-                let sign = parts.iter().find(|&&part| self.is_layout(part) && !self.text(part).is_empty());
-                let Some(&sign) = sign else { return };
-                format!("operator{}", self.text_string(sign).trim())
-            }
-        };
-        let declared = |owner: &str| self.facts.symbols.iter().any(|symbol| symbol.name == sign && symbol.owner == owner);
-        for operand in parts.iter().filter(|&&part| self.kind(part) == "identifier").map(|&part| self.text_string(part)) {
-            let Some((_, class)) = self.facts.vars.iter().rev().find(|(name, _)| *name == operand) else { continue };
-            let path = if declared(class) {
-                format!("{class}.{sign}")
-            } else if declared("") {
-                sign.clone()
-            } else {
-                continue;
-            };
-            let line = self.line(id);
-            self.push_call(path, line);
+        if self.facts.vars.is_empty() {
             return;
+        }
+        let mut sign_owned: Option<String> = None;
+        let mut part = self.node(id).first_child;
+        while part != NONE {
+            if self.kind(part) == "identifier" {
+                let text = self.text(part);
+                if let Some((_, class)) = self.facts.vars.iter().rev().find(|(name, _)| name.as_bytes() == text) {
+                    let sign: &str = match self.kind(id) {
+                        "subscript_expression" => "operator[]",
+                        "call_expression" => "operator()",
+                        _ => {
+                            if sign_owned.is_none() {
+                                let mut op = self.node(id).first_child;
+                                while op != NONE {
+                                    if self.is_layout(op) && !self.text(op).is_empty() {
+                                        sign_owned = Some(format!("operator{}", self.text_string(op).trim()));
+                                        break;
+                                    }
+                                    op = self.node(op).next_sibling;
+                                }
+                            }
+                            match sign_owned.as_deref() {
+                                Some(s) => s,
+                                None => return,
+                            }
+                        }
+                    };
+                    let path = if self.facts.symbols.iter().any(|symbol| symbol.name == sign && symbol.owner == *class) {
+                        format!("{class}.{sign}")
+                    } else if self.facts.symbols.iter().any(|symbol| symbol.name == sign && symbol.owner.is_empty()) {
+                        sign.to_string()
+                    } else {
+                        part = self.node(part).next_sibling;
+                        continue;
+                    };
+                    let line = self.line(id);
+                    self.push_call(path, line);
+                    return;
+                }
+            }
+            part = self.node(part).next_sibling;
         }
     }
 
@@ -162,32 +218,40 @@ impl<'a> Walker<'a> {
     /// where it is named, as a function is where it is called. The runtime calls
     /// a constructor that takes the arguments, and the destructor of any object.
     pub(crate) fn cpp_type_uses(&mut self) {
-        let classes: std::collections::HashSet<String> =
-            self.facts.symbols.iter().filter(|symbol| symbol.kind == KIND_CLASS).map(|symbol| symbol.name.clone()).collect();
+        let mut class_indices: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut ctor_arities: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+        for (idx, symbol) in self.facts.symbols.iter().enumerate() {
+            if symbol.kind == KIND_CLASS {
+                class_indices.entry(symbol.name.clone()).or_insert(idx);
+            }
+            if !symbol.owner.is_empty() && symbol.name == symbol.owner {
+                ctor_arities.insert((symbol.name.clone(), symbol.params.len()));
+            }
+        }
         let mut filed = std::collections::HashSet::new();
         for TypeUse { symbol, line, name, made_with } in std::mem::take(&mut self.type_uses) {
-            if !classes.contains(&name) {
+            let Some(&class_idx) = class_indices.get(&name) else {
                 continue;
-            }
-            let symbols = &mut self.facts.symbols;
-            let symbol = match made_with {
+            };
+            let target_symbol = match made_with {
                 None => symbol,
-                Some(count) if symbols.iter().any(|own| own.name == name && own.owner == name && own.params.len() == count) => {
-                    symbols.iter().position(|class| class.kind == KIND_CLASS && class.name == name).unwrap_or(symbol)
-                }
+                Some(count) if ctor_arities.contains(&(name.clone(), count)) => class_idx,
                 Some(_) => continue,
             };
-            if filed.insert((symbol, line, name.clone())) {
-                symbols[symbol].calls.push(Call { path: name, line });
+            if filed.insert((target_symbol, line, name.clone())) {
+                self.facts.symbols[target_symbol].calls.push(Call { path: name, line });
             }
         }
         for at in 0..self.facts.symbols.len() {
-            let Symbol { name, owner, line, .. } = &self.facts.symbols[at];
-            if name.strip_prefix('~').is_some_and(|class| class == owner) {
-                let call = Call { path: name.clone(), line: *line };
-                if let Some(class) = self.facts.symbols.iter().position(|class| class.kind == KIND_CLASS && class.name == *owner) {
-                    self.facts.symbols[class].calls.push(call);
+            let (name, owner, line) = {
+                let Symbol { name, owner, line, .. } = &self.facts.symbols[at];
+                if !name.strip_prefix('~').is_some_and(|class| class == owner) {
+                    continue;
                 }
+                (name.clone(), owner.clone(), *line)
+            };
+            if let Some(&class_idx) = class_indices.get(&owner) {
+                self.facts.symbols[class_idx].calls.push(Call { path: name, line });
             }
         }
     }
