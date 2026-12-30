@@ -25,8 +25,9 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_powershell(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
-        for token in cut(self.src) {
+        let raw = cut(self.src);
+        let (mut toks, mut line) = (Vec::with_capacity(raw.len() / 2), 1);
+        for token in raw {
             if !matches!(token.class, Class::Blank | Class::Comment) {
                 toks.push((token, line));
             }
@@ -169,8 +170,17 @@ impl<'a> Reader<'a> {
     }
 
     fn keyword(&mut self, line: u32) -> Expr {
-        let word = self.bump().to_ascii_lowercase();
-        match &word[..] {
+        let raw = self.bump();
+        let mut buf = [0u8; 16];
+        let word: &[u8] = if raw.len() <= buf.len() {
+            for (dst, &src) in buf.iter_mut().zip(raw) {
+                *dst = src.to_ascii_lowercase();
+            }
+            &buf[..raw.len()]
+        } else {
+            b""
+        };
+        match word {
             b"if" => {
                 let mut arms = vec![(Some(self.group(Bracket::Paren)), self.block())];
                 while self.accept_word(b"elseif") {
@@ -570,7 +580,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A member, an index or the arguments after a value.
-    fn step(&mut self, fold: &mut Fold) -> bool {
+    fn step(&mut self, fold: &mut Fold<'a>) -> bool {
         match self.class() {
             Some(Class::Dot) => {
                 self.bump();

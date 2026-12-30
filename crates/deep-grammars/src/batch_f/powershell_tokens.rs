@@ -193,16 +193,24 @@ struct Cutter<'a> {
     looped: bool,
 }
 
-fn lower(word: &[u8]) -> Vec<u8> {
-    word.to_ascii_lowercase()
+#[inline]
+fn lower_stack<'b, const N: usize>(word: &[u8], buf: &'b mut [u8; N]) -> Option<&'b [u8]> {
+    if word.len() > N {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(word) {
+        *dst = src.to_ascii_lowercase();
+    }
+    Some(&buf[..word.len()])
 }
 
 /// True for the operators that are words: `-eq`, `-cnotlike`.
 fn is_operator(name: &[u8]) -> bool {
-    let name = lower(name);
+    let mut buf = [0u8; 16];
+    let Some(name) = lower_stack(name, &mut buf) else { return false };
     let plain = match name.strip_prefix(b"c").or_else(|| name.strip_prefix(b"i")) {
         Some(rest) if is_compared(rest) => rest,
-        _ => &name[..],
+        _ => name,
     };
     is_compared(plain)
         || matches!(
@@ -221,7 +229,9 @@ fn is_compared(name: &[u8]) -> bool {
 
 /// True for the operators that are words and stand before a value.
 fn is_prefix(name: &[u8]) -> bool {
-    matches!(&lower(name)[..], b"not" | b"bnot" | b"join" | b"split" | b"csplit" | b"isplit")
+    let mut buf = [0u8; 8];
+    let Some(name) = lower_stack(name, &mut buf) else { return false };
+    matches!(name, b"not" | b"bnot" | b"join" | b"split" | b"csplit" | b"isplit")
 }
 
 pub fn cut(src: &[u8]) -> Vec<Token> {
@@ -399,25 +409,30 @@ impl Cutter<'_> {
     }
 
     fn newline(&mut self) {
-        let next = self.scan.next(self.at + 1);
-        let word = lower(&self.scan.src[next..self.scan.name(next)]);
         let joined = match self.body() {
             Body::Each | Body::For | Body::Values | Body::Mark => true,
             Body::Switch => !self.fresh,
             Body::Class => matches!(self.last, Class::Type | Class::Modifier),
             Body::Items | Body::Table => false,
-        };
-        let joined = joined
-            || self.head.is_some()
+        } || self.head.is_some()
             || matches!(
                 self.last,
                 Class::Operator | Class::Prefix | Class::Assign | Class::Comma | Class::Pipe | Class::Chain | Class::Invoke | Class::Dot
                     | Class::Close(Bracket::Mark)
-            )
-            || self.scan.byte(next) == b'|'
-            || self.scan.starts(next, b"&&")
-            || self.last == Class::Close(Bracket::Block) && matches!(&word[..], b"else" | b"elseif" | b"catch" | b"finally")
-            || self.looped && matches!(&word[..], b"while" | b"until");
+            );
+        let joined = joined || {
+            let next = self.scan.next(self.at + 1);
+            if self.scan.byte(next) == b'|' || self.scan.starts(next, b"&&") {
+                true
+            } else if self.last == Class::Close(Bracket::Block) || self.looped {
+                let mut buf = [0u8; 8];
+                let word = lower_stack(&self.scan.src[next..self.scan.name(next)], &mut buf).unwrap_or(b"");
+                (self.last == Class::Close(Bracket::Block) && matches!(word, b"else" | b"elseif" | b"catch" | b"finally"))
+                    || (self.looped && matches!(word, b"while" | b"until"))
+            } else {
+                false
+            }
+        };
         if joined {
             return self.gap(Class::Blank, self.at + 1);
         }
@@ -428,14 +443,15 @@ impl Cutter<'_> {
     /// The keyword at this place, and what stands after it.
     fn keyword(&mut self) -> bool {
         let end = self.scan.name(self.at);
-        let word = lower(&self.scan.src[self.at..end]);
         if matches!(self.scan.byte(end), b'-' | b'.' | b'\\' | b'/' | b':' | b'=') {
             return false;
         }
+        let mut buf = [0u8; 16];
+        let Some(word) = lower_stack(&self.scan.src[self.at..end], &mut buf) else { return false };
         let next = self.scan.next(end);
         let follows = self.scan.byte(next);
         let named = self.scan.name(self.scan.blank(end)) > self.scan.blank(end);
-        let (mode, head) = match &word[..] {
+        let (mode, head) = match word {
             b"while" | b"until" if self.looped && follows == b'(' => (Mode::Argument, Some(Head::Until)),
             b"if" | b"elseif" | b"while" if follows == b'(' => (Mode::Argument, Some(Head::Plain)),
             b"for" if follows == b'(' => (Mode::Argument, Some(Head::For)),
@@ -857,8 +873,8 @@ impl Cutter<'_> {
             }
             return;
         }
-        let word = lower(&self.scan.src[self.at..end]);
-        if matches!(&word[..], b"static" | b"hidden") {
+        let mut buf = [0u8; 8];
+        if matches!(lower_stack(&self.scan.src[self.at..end], &mut buf), Some(b"static" | b"hidden")) {
             return self.push(Class::Modifier, end);
         }
         self.push(Class::Name, end);

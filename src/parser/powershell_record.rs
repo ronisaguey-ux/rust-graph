@@ -11,6 +11,7 @@ use super::perl_tree::{uses, TOPIC};
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
@@ -225,8 +226,16 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        let mut out = String::with_capacity(24 + value.len() + names.len() * 12);
+        let _ = write!(out, "[\"a\",{line},[");
+        for (at, name) in names.iter().enumerate() {
+            if at > 0 {
+                out.push(',');
+            }
+            out.push_str(&quoted(name));
+        }
+        let _ = write!(out, "],{value},{}]", u8::from(weak));
+        self.sink.event(&out);
     }
 
     /// Binds `names`, and gives what stands for `value` from then on: a call is
@@ -338,7 +347,9 @@ impl<'s, S: Sink> Writer<'s, S> {
         let bases = of.bases.iter().filter_map(Expr::path).collect();
         let name = of.name.clone().unwrap_or_default();
         self.sink.contain(name.clone(), bases, expr.line);
-        self.expose(&name);
+        if let Some(symbol) = self.sink.facts().symbols.last_mut() {
+            symbol.visibility = VIS_PUBLIC;
+        }
         let around = std::mem::replace(&mut self.class, name);
         for item in &of.body {
             let field = match &item.node {
@@ -457,7 +468,17 @@ impl<'s, S: Sink> Writer<'s, S> {
         };
         let index = self.sink.call(path, line);
         let values = self.arguments(args, origin(callee));
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        let cap = 20 + receiver.len() + values.iter().map(|v| v.len() + 1).sum::<usize>();
+        let mut out = String::with_capacity(cap);
+        let _ = write!(out, "[\"c\",{index},{receiver},[");
+        for (at, value) in values.iter().enumerate() {
+            if at > 0 {
+                out.push(',');
+            }
+            out.push_str(value);
+        }
+        out.push_str("]]");
+        atoms.push(out);
     }
 
     /// What a command is given. The blocks among it run last, on the rest.
@@ -466,6 +487,21 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Pair(_, value) => matches!(value.node, Node::Routine(_)),
             node => matches!(node, Node::Routine(_)),
         };
+        if !args.iter().any(given) {
+            return args
+                .iter()
+                .map(|arg| {
+                    let value = self.merge(arg);
+                    match &arg.node {
+                        Node::Pair(key, _) => match &key.node {
+                            Node::Text(name) => format!("[\"k\",{},{value}]", quoted(name)),
+                            _ => value,
+                        },
+                        _ => value,
+                    }
+                })
+                .collect();
+        }
         let mut values: Vec<String> = args.iter().map(|arg| if given(arg) { String::new() } else { self.merge(arg) }).collect();
         let find = |wanted: &dyn Fn(&Expr) -> bool| args.iter().position(|arg| matches!(&arg.node, Node::Pair(key, _) if wanted(key)));
         let input = find(&|key| matches!(key.node, Node::Constant));
@@ -493,14 +529,14 @@ impl<'s, S: Sink> Writer<'s, S> {
             self.worked(block, topic, &from, arg.line, &mut atoms);
             values[at] = merged(atoms);
         }
-        let named = args.iter().zip(values).map(|(arg, value)| match &arg.node {
-            Node::Pair(key, _) => match &key.node {
-                Node::Text(name) => format!("[\"k\",{},{value}]", quoted(name)),
-                _ => value,
-            },
-            _ => value,
-        });
-        named.collect()
+        for (arg, value) in args.iter().zip(values.iter_mut()) {
+            if let Node::Pair(key, _) = &arg.node {
+                if let Node::Text(name) = &key.node {
+                    *value = format!("[\"k\",{},{value}]", quoted(name));
+                }
+            }
+        }
+        values
     }
 
     fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {

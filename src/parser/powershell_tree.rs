@@ -22,11 +22,23 @@ const HERE: &str = "$psscriptroot";
 /// Text in small letters, without the backticks that escape what they stand
 /// before.
 fn lower(text: &[u8]) -> String {
+    if text.is_ascii() {
+        let mut out = String::with_capacity(text.len());
+        for &byte in text {
+            if byte != b'`' {
+                out.push(byte.to_ascii_lowercase() as char);
+            }
+        }
+        return out;
+    }
     let kept: Vec<u8> = text.iter().filter(|byte| **byte != b'`').map(u8::to_ascii_lowercase).collect();
     String::from_utf8_lossy(&kept).into_owned()
 }
 
 fn plain(text: &[u8]) -> String {
+    if !text.contains(&b'`') {
+        return String::from_utf8_lossy(text).into_owned();
+    }
     String::from_utf8_lossy(text).replace('`', "")
 }
 
@@ -110,26 +122,26 @@ pub(crate) fn grouped(mut items: Vec<Expr>, line: u32, end: u32) -> Expr {
 
 /// An expression, read from left to right: no operator holds tighter than
 /// another here, since all they do is name what their sides name.
-pub(crate) struct Fold {
+pub(crate) struct Fold<'a> {
     sides: Vec<Expr>,
-    casts: Vec<(Vec<u8>, u32)>,
+    casts: Vec<(&'a [u8], u32)>,
     now: Option<Expr>,
     /// `++` stands before the value.
     steps: bool,
     line: u32,
 }
 
-impl Fold {
-    pub(crate) fn new(line: u32) -> Fold {
+impl<'a> Fold<'a> {
+    pub(crate) fn new(line: u32) -> Fold<'a> {
         Fold { sides: Vec::new(), casts: Vec::new(), now: None, steps: false, line }
     }
 
     /// `[A]` before a value, or on its own.
-    pub(crate) fn cast(&mut self, name: &[u8], line: u32) {
+    pub(crate) fn cast(&mut self, name: &'a [u8], line: u32) {
         if self.now.is_some() {
             self.next();
         }
-        self.casts.push((name.to_vec(), line));
+        self.casts.push((name, line));
     }
 
     pub(crate) fn value(&mut self, value: Expr) {
@@ -147,7 +159,7 @@ impl Fold {
     fn base(&mut self) -> Expr {
         let Some(now) = self.now.take() else {
             let last = self.casts.pop();
-            return last.and_then(|(name, line)| type_of(&name, line)).unwrap_or_else(|| Expr::nothing(self.line, self.line));
+            return last.and_then(|(name, line)| type_of(name, line)).unwrap_or_else(|| Expr::nothing(self.line, self.line));
         };
         match now.node {
             // `([A]$a).b`
@@ -201,7 +213,7 @@ impl Fold {
         let casts = std::mem::take(&mut self.casts);
         let steps = std::mem::take(&mut self.steps);
         let Some(side) = self.now.take() else { return };
-        let of = casts.into_iter().rev().find_map(|(name, line)| type_of(&name, line));
+        let of = casts.into_iter().rev().find_map(|(name, line)| type_of(name, line));
         let (line, end) = (side.line, side.end);
         let side = match (side.node, of) {
             (Node::Name(name), Some(of)) if !name.contains('.') && name != TOPIC => typed(Some(of), name, end),
@@ -277,7 +289,23 @@ fn names_parameter(key: &str, name: &str) -> bool {
 fn is_switch(name: &str) -> bool {
     matches!(
         name,
-        "append" | "asjob" | "confirm" | "debug" | "force" | "nonewline" | "passthru" | "quiet" | "raw" | "recurse" | "verbose" | "wait" | "whatif"
+        "append"
+            | "asjob"
+            | "confirm"
+            | "debug"
+            | "disablenamechecking"
+            | "force"
+            | "global"
+            | "noclobber"
+            | "nonewline"
+            | "passthru"
+            | "quiet"
+            | "raw"
+            | "recurse"
+            | "skipeditioncheck"
+            | "verbose"
+            | "wait"
+            | "whatif"
     )
 }
 
