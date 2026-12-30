@@ -283,7 +283,7 @@ pub(crate) fn signature(expr: &Expr) -> &Expr {
 pub(crate) fn definition<'e>(callee: &Expr, params: &'e [Expr]) -> Option<Definition<'e>> {
     let callee = callee.bare();
     let (owner, name) = match &callee.node {
-        Node::Curly(base, _) => return definition(base, params),
+        Node::Curly(base, _) | Node::Where(base) => return definition(base, params),
         Node::Member(base, field, _) => (Some(base.path()?), field.clone()),
         // `(f::Filter)(x)`: what a value of that type does when it is called.
         Node::Typed(_, of) => (None, format!("(::{})", head(of)?)),
@@ -315,6 +315,16 @@ pub(crate) fn declared(expr: &Expr, names: &mut Vec<String>) {
 /// What a name is worth: `a`, `:a` and `var"a b"` spell one, `+` is an operator.
 pub(crate) fn named(text: &[u8]) -> Node {
     let name = text.strip_prefix(b":").filter(|rest| !rest.is_empty()).unwrap_or(text);
+    if let Some(&first) = name.first() {
+        if matches!(first, b'a'..=b'z' | b'A'..=b'Z' | b'_') {
+            let name = if first == b'v' {
+                name.strip_prefix(b"var\"").and_then(|rest| rest.strip_suffix(b"\"")).unwrap_or(name)
+            } else {
+                name
+            };
+            return Node::Name(String::from_utf8_lossy(name).into_owned());
+        }
+    }
     if operator(name, 0).is_some() || spelled(name).is_some() || name == b":" {
         return Node::Operator(String::from_utf8_lossy(name).into_owned());
     }
