@@ -43,7 +43,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --release --features parser --test parser_gate -- --nocapture 2>&1 | tee gate.log
+          cargo test --release --features "deep parser" --test parser_gate -- --nocapture 2>&1 | tee gate.log
       - name: Report failures
         if: failure()
         shell: bash
