@@ -80,7 +80,9 @@ fn included(body: &Expr, ruby: bool) -> Vec<String> {
         let path = callee.path();
         if ruby {
             if matches!(path.as_deref(), Some("include" | "prepend" | "extend")) {
-                out.extend(args.iter().filter_map(head));
+                // `extend self` makes a module's own methods its module methods;
+                // it mixes no other module in.
+                out.extend(args.iter().filter_map(head).filter(|module| module != "self"));
             }
         } else if path.as_deref() == Some("include") {
             out.extend(args.first().and_then(head));
