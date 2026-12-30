@@ -5,6 +5,7 @@ use super::r_record::{atom, quoted, Sink};
 use super::vbnet_tree::{Expr, Node, Routine, Try, Type};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
@@ -195,11 +196,24 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        let mut buf = String::with_capacity(24 + value.len() + names.len() * 16);
+        let _ = write!(buf, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str(&quoted(name));
+        }
+        let _ = write!(buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
+        match &expr.node {
+            Node::Constant => return "0".to_string(),
+            Node::Name(name) => return atom(name),
+            _ => {}
+        }
         let mut atoms = Vec::new();
         self.value(expr, &mut atoms);
         merged(atoms)
@@ -357,6 +371,14 @@ impl<'s, S: Sink> Writer<'s, S> {
         let params: Vec<&Expr> = routine.params.iter().chain(accessors.iter().flat_map(|inner| &inner.params)).collect();
         let names = params.iter().filter_map(|param| Some(variable(param)?.0)).collect();
         let name = routine.name.clone().unwrap_or_else(|| format!("<anonymous>@{}", expr.line));
+        if !routine.handles.is_empty() {
+            let handler = atom(&name);
+            for handle in &routine.handles {
+                if let Some(event) = self.path(handle) {
+                    self.bind(std::slice::from_ref(&event), &handler, handle.line, true);
+                }
+            }
+        }
         let owner = if routine.name.is_some() { self.sink.owner() } else { String::new() };
         let around = std::mem::replace(&mut self.result, (name.clone(), false));
         self.sink.open_in(name, owner, names, expr.line);
@@ -433,8 +455,16 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn reach(&mut self, path: String, line: u32, receiver: &str, args: &[Expr], atoms: &mut Vec<String>) {
         let index = self.sink.call(path, line);
-        let values: Vec<String> = args.iter().map(|arg| self.argument(arg)).collect();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        let mut buf = String::with_capacity(16 + receiver.len() + args.len() * 12);
+        let _ = write!(buf, "[\"c\",{index},{receiver},[");
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str(&self.argument(arg));
+        }
+        buf.push_str("]]");
+        atoms.push(buf);
     }
 
     /// `value`, `name:=value`
