@@ -29,7 +29,7 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_haskell(&mut self) {
-        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::with_capacity(self.src.len() / 6));
         let (mut start, mut line) = (0, 1);
         while start < self.src.len() || cutter.owes() > 0 {
             let (class, end) = cutter.next(self.src, start);
