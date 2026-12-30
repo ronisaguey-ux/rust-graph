@@ -467,6 +467,9 @@ pub struct Resolver<'a, S: ImportSource> {
     in_file_cache: HashMap<(u32, String, usize, Option<u32>), Option<(Row, bool)>>,
     /// Per (importing file, import, rest path, depth) follow through an import.
     through_cache: HashMap<(u32, u8, String, String, String, String, usize), Option<(Row, bool)>>,
+    /// Per (importing file, MATLAB package path) the file that the package
+    /// folder names, or `None` when no unique file matches.
+    matlab_packages: HashMap<(u32, String), Option<u32>>,
 }
 
 /// The bases a JavaScript prototype assignment states:
@@ -588,6 +591,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             unique_members: None,
             in_file_cache: HashMap::new(),
             through_cache: HashMap::new(),
+            matlab_packages: HashMap::new(),
         }
     }
 
@@ -1468,8 +1472,23 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 continue;
             }
             if self.index.families[file as usize] == family("M") {
-                let Outcome::Bound(found) = self.global(file, &base, true) else { continue };
-                if let Some(row) = self.method(found.row.file, &base, name, depth + 1) {
+                let (owner_file, owner) = match base.rsplit_once('.') {
+                    Some((package, leaf)) => {
+                        let package: Vec<&str> = package.split('.').collect();
+                        match self.matlab_package_file(file, &package, leaf) {
+                            Some(owner_file) => (owner_file, leaf),
+                            None => match self.global(file, &base, true) {
+                                Outcome::Bound(found) => (found.row.file, base.as_str()),
+                                _ => continue,
+                            },
+                        }
+                    }
+                    None => match self.global(file, &base, true) {
+                        Outcome::Bound(found) => (found.row.file, base.as_str()),
+                        _ => continue,
+                    },
+                };
+                if let Some(row) = self.method(owner_file, owner, name, depth + 1) {
                     return Some(row);
                 }
                 continue;
@@ -1843,6 +1862,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         // The classes of MATLAB are visible in every file.
         if facts.tag == "M" {
+            if let Some((package, leaf)) = class.rsplit_once('.') {
+                let package: Vec<&str> = package.split('.').collect();
+                if let Some(owner_file) = self.matlab_package_file(file, &package, leaf) {
+                    if let Some(row) = self.method(owner_file, leaf, name, 0) {
+                        return Some((row, "typed-variable"));
+                    }
+                }
+            }
             let Outcome::Bound(found) = self.global(file, class, true) else { return None };
             return self.method(found.row.file, class, name, 0).map(|row| (row, "typed-variable"));
         }
@@ -2193,6 +2220,95 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             (_, []) => Outcome::Unknown,
             _ => Outcome::Ambiguous,
         }
+    }
+
+    /// The MATLAB file in the package folder `package` whose name is `name`:
+    /// `a.b` finds `+a/+b/name.m`. The package root nearest above `from` wins;
+    /// otherwise a unique package file in the tree is used.
+    fn matlab_package_file(&mut self, from: u32, package: &[&str], name: &str) -> Option<u32> {
+        if package.is_empty() || name.is_empty() {
+            return None;
+        }
+        let mut suffix = String::new();
+        for part in package {
+            if !suffix.is_empty() {
+                suffix.push('/');
+            }
+            suffix.push('+');
+            suffix.push_str(part);
+        }
+        suffix.push('/');
+        suffix.push_str(name);
+        suffix.push_str(".m");
+        let key = (from, suffix);
+        if let Some(found) = self.matlab_packages.get(&key) {
+            return *found;
+        }
+        let index = self.index;
+        let family = index.families[from as usize];
+        let importer = index.paths[from as usize].as_str();
+        let mut near: Option<(usize, u32)> = None;
+        let mut tied = false;
+        let mut any: Option<u32> = None;
+        let mut several = false;
+        for &candidate in index.candidates(name) {
+            if index.families[candidate as usize] != family {
+                continue;
+            }
+            let file = index.paths[candidate as usize].as_str();
+            let root = if file == key.1.as_str() {
+                ""
+            } else if let Some(root) = file.strip_suffix(key.1.as_str()).and_then(|root| root.strip_suffix('/')) {
+                root
+            } else {
+                continue;
+            };
+            let contains = root.is_empty() || importer.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'));
+            if contains {
+                match near {
+                    Some((depth, _)) if depth > root.len() => {}
+                    Some((depth, _)) if depth == root.len() => tied = true,
+                    _ => {
+                        near = Some((root.len(), candidate));
+                        tied = false;
+                    }
+                }
+            }
+            if any.is_some_and(|seen| seen != candidate) {
+                several = true;
+            }
+            any = Some(candidate);
+        }
+        let found = if let Some((_, candidate)) = near {
+            (!tied).then_some(candidate)
+        } else if !several {
+            any
+        } else {
+            None
+        };
+        self.matlab_packages.insert(key, found);
+        found
+    }
+
+    /// A dotted MATLAB call: a function or class in package folders, or a
+    /// method of a class that such a package holds.
+    fn matlab_package(&mut self, file: u32, parts: &[&str]) -> Option<(Row, bool)> {
+        if parts.len() < 2 {
+            return None;
+        }
+        let (&name, package) = parts.split_last()?;
+        if let Some(owner_file) = self.matlab_package_file(file, package, name) {
+            if let Some(row) = self.index.top_level(owner_file, hash(name)) {
+                return Some((row, row.kind == KIND_CLASS));
+            }
+        }
+        let (&method, class) = parts.split_last()?;
+        let (&class, package) = class.split_last()?;
+        let owner_file = self.matlab_package_file(file, package, class)?;
+        if !self.index.class_in(owner_file, hash(class)) {
+            return None;
+        }
+        self.method(owner_file, class, method, 0).map(|row| (row, false))
     }
 
     /// The file of the package `name`: the one that is read, the one that `use`
@@ -2787,6 +2903,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 if let Some(row) = self.jvm_member(file, parts[0], parts[1]) {
                     return bound(row, Tag::Inferred, "jvm-type", false);
                 }
+            }
+        }
+        if facts.tag == "M" && parts.len() > 1 {
+            if let Some((row, constructor)) = self.matlab_package(file, &parts) {
+                return bound(row, Tag::Inferred, "package", constructor);
             }
         }
         // `Box.shared.open()` follows the declared or constructed type of `Box.shared`.

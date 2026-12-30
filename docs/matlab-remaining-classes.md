@@ -36,5 +36,7 @@ tokens and build one tree (`src/parser/matlab.rs`), and one writer records it
 `a (1)` calls `a` or picks an element of it. A name that the function assigns or takes is a variable;
 any other is a call, also if the variable comes from `load` or `eval`.
 
-A class is found from another file by its name, in the same folder or where only one class has it. A
-class in a package folder (`+name`) is not found by its full name.
+A class is found from another file by its name, in the same folder or where only one class has it.
+Dotted package names (`pkg.Class`, `pkg.Class.method`, `pkg.function`) are resolved through
+package folders (`+pkg/Class.m`, `+pkg/function.m`), preferring the package root nearest the
+caller. Class-definition folders (`@Class`) are still not resolved by their full package name.
