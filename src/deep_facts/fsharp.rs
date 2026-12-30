@@ -1,199 +1,165 @@
-//! Language-specific walk extensions, split out of mod.rs.
+//! F#-specific CST walk and augmentation extensions, split out of mod.rs.
+
+use std::fmt::Write as _;
 
 use super::*;
 
-
 impl<'a> Walker<'a> {
-    #[allow(dead_code)]
-    pub(crate) fn augment_fsharp_l1(&mut self) {
-        let src_str = std::str::from_utf8(self.src).unwrap_or("");
-        let lines: Vec<&str> = src_str.lines().collect();
-        let n_lines = lines.len();
-        if n_lines == 0 || self.facts.symbols.is_empty() {
+    /// F#-specific statement/binding entry hook.
+    ///
+    /// Emits CST-grounded assignment events for `let`/`use` value bindings
+    /// (`let x = expr`, `let (a, b) = expr`) in the enclosing frame before
+    /// `open_definition` pushes a child symbol, and for mutable/ref
+    /// assignments (`x <- expr`, `r := expr`) in `expression_statement`.
+    pub(crate) fn fsharp_enter(&mut self, id: u32) -> bool {
+        match self.kind(id) {
+            "let_binding" => {
+                self.fsharp_let_assignment(id);
+                false
+            }
+            "expression_statement" => self.fsharp_assign_statement(id),
+            _ => false,
+        }
+    }
+
+    fn fsharp_let_assignment(&mut self, id: u32) {
+        let children = self.children(id);
+        let Some(&pat) = children.iter().find(|&&c| self.kind(c) == "binding_pattern") else {
+            return;
+        };
+        let Some(&body) = children.iter().find(|&&c| self.kind(c) == "let_body") else {
+            return;
+        };
+        let targets = self.fsharp_binding_targets(pat);
+        if targets.is_empty() {
             return;
         }
-        let orig_n_syms = self.facts.symbols.len();
-        let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
-        let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'';
-
-        // 1. Missing F# `open [type] Module.Path` imports
-        let mut existing_imports: std::collections::HashSet<(String, String, String)> = self
-            .facts
-            .imports
-            .iter()
-            .map(|imp| (imp.module.clone(), imp.name.clone(), imp.alias.clone()))
-            .collect();
-        let mut existing_syms: std::collections::HashSet<(String, u32)> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|s| (s.name.clone(), s.line))
-            .collect();
-        let mut existing_keys: std::collections::HashSet<String> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|s| s.key.clone())
-            .collect();
-
-        let mut in_bc = false;
-        for (idx, raw_line) in lines.iter().enumerate() {
-            let ln32 = (idx + 1) as u32;
-            let mut tr = raw_line.trim();
-            if in_bc {
-                if let Some(pos) = tr.find("*)") {
-                    in_bc = false;
-                    tr = tr[pos + 2..].trim();
+        // Emit an assignment when `let_body` directly holds an expression, or
+        // a single-expression indented `block` (`let x =\n    expr`).
+        let direct = self.children(body).into_iter().find(|&c| {
+            !self.is_layout(c) && !matches!(self.kind(c), "in" | "newline" | "let_binding")
+        });
+        let rhs = match direct {
+            Some(c) if self.kind(c) == "block" => {
+                let stmts: Vec<u32> = self
+                    .children(c)
+                    .into_iter()
+                    .filter(|&s| !self.is_layout(s) && !matches!(self.kind(s), "indent" | "dedent" | "newline"))
+                    .collect();
+                if stmts.len() == 1 && self.kind(stmts[0]) == "expression_statement" {
+                    self.children(stmts[0])
+                        .into_iter()
+                        .find(|&e| !self.is_layout(e) && self.kind(e) != "newline")
                 } else {
-                    continue;
+                    None
                 }
             }
-            if tr.starts_with("(*") && !tr.starts_with("(*)") {
-                if let Some(pos) = tr.find("*)") {
-                    tr = tr[pos + 2..].trim();
-                } else {
-                    in_bc = true;
-                    continue;
-                }
+            other => other,
+        };
+        let Some(rhs) = rhs else {
+            return;
+        };
+        let value = self.form(rhs);
+        let line = self.line(id);
+        let mut ev = String::with_capacity(32 + value.len());
+        let _ = write!(ev, "[\"a\",{line},[");
+        for (i, t) in targets.iter().enumerate() {
+            if i > 0 {
+                ev.push(',');
             }
-            if tr.is_empty() || tr.starts_with("//") {
+            push_string(&mut ev, t);
+        }
+        ev.push_str("],");
+        ev.push_str(&value);
+        ev.push(']');
+        self.event(&ev);
+    }
+
+    fn fsharp_binding_targets(&self, pat: u32) -> Vec<String> {
+        let mut items: Vec<u32> = Vec::new();
+        for c in self.children(pat) {
+            if self.is_layout(c) || matches!(self.kind(c), "struct" | "as" | "type_parameters" | ",") {
                 continue;
             }
-            let code_no_cmt = tr.split("//").next().unwrap_or(tr).trim();
-
-            // `open [type] Foo.Bar.Baz`
-            if let Some(rest) = code_no_cmt.strip_prefix("open ") {
-                let rest = rest.trim_start();
-                let rest = rest.strip_prefix("type ").unwrap_or(rest).trim_start();
-                let mod_path: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
-                    .collect();
-                let mod_path = mod_path.trim_matches('.').to_string();
-                if !mod_path.is_empty() {
-                    let alias = mod_path.rsplit('.').next().unwrap_or(&mod_path).to_string();
-                    if existing_imports.insert((mod_path.clone(), String::new(), alias.clone())) {
-                        self.facts.imports.push(Import {
-                            module: mod_path,
-                            name: String::new(),
-                            alias,
-                            kind: 0,
-                            line: ln32,
-                        });
-                    }
-                }
-            }
-
-            // Symbols: let / let! / use / and / member / static member / override / default / type / module
-            let toks: Vec<&str> = code_no_cmt.split_whitespace().collect();
-            if !toks.is_empty() {
-                let first = toks[0];
-                if matches!(first, "let" | "let!" | "use" | "use!" | "and") {
-                    let mut ti = 1usize;
-                    while ti < toks.len()
-                        && matches!(toks[ti], "rec" | "inline" | "mutable" | "private" | "internal" | "public" | "static")
-                    {
-                        ti += 1;
-                    }
-                    if ti < toks.len() {
-                        let raw_nm = toks[ti].trim_start_matches('(').trim_start_matches("``");
-                        let nm: String = raw_nm
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\'')
-                            .collect();
-                        if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) && existing_syms.insert((nm.clone(), ln32)) {
-                            self.facts.symbols.push(Symbol {
-                                key: if existing_keys.insert(nm.clone()) { nm.clone() } else { let k = format!("{nm}@{ln32}"); existing_keys.insert(k.clone()); k }, name: nm, owner: String::new(), kind: KIND_FUNCTION,
-                                line: ln32, end_line: n_lines as u32, bases: Vec::new(), calls: Vec::new(),
-                                events: String::new(), ..Symbol::default()
-                            });
-                        }
-                    }
-                } else if matches!(first, "member" | "override" | "default")
-                    || (first == "static" && toks.get(1) == Some(&"member"))
-                {
-                    let mut ti = if first == "static" { 2usize } else { 1usize };
-                    while ti < toks.len() && matches!(toks[ti], "private" | "internal" | "public" | "inline" | "val") {
-                        ti += 1;
-                    }
-                    if ti < toks.len() {
-                        let raw_m = toks[ti].split('(').next().unwrap_or(toks[ti]);
-                        let after_dot = raw_m.rsplit('.').next().unwrap_or(raw_m);
-                        let nm: String = after_dot
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\'')
-                            .collect();
-                        if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) && existing_syms.insert((nm.clone(), ln32)) {
-                            self.facts.symbols.push(Symbol {
-                                key: if existing_keys.insert(nm.clone()) { nm.clone() } else { let k = format!("{nm}@{ln32}"); existing_keys.insert(k.clone()); k }, name: nm, owner: String::new(), kind: KIND_FUNCTION,
-                                line: ln32, end_line: n_lines as u32, bases: Vec::new(), calls: Vec::new(),
-                                events: String::new(), ..Symbol::default()
-                            });
-                        }
-                    }
-                } else if matches!(first, "type" | "module") {
-                    let mut ti = 1usize;
-                    while ti < toks.len() && matches!(toks[ti], "rec" | "private" | "internal" | "public") {
-                        ti += 1;
-                    }
-                    if ti < toks.len() {
-                        let raw_t = toks[ti].split('(').next().unwrap_or(toks[ti]).split('<').next().unwrap_or(toks[ti]);
-                        let nm: String = raw_t
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            .collect();
-                        if !nm.is_empty() && is_id_start(nm.as_bytes()[0]) && existing_syms.insert((nm.clone(), ln32)) {
-                            self.facts.symbols.push(Symbol {
-                                key: if existing_keys.insert(nm.clone()) { nm.clone() } else { let k = format!("{nm}@{ln32}"); existing_keys.insert(k.clone()); k }, name: nm, owner: String::new(), kind: KIND_CLASS,
-                                line: ln32, end_line: n_lines as u32, bases: Vec::new(), calls: Vec::new(),
-                                events: String::new(), ..Symbol::default()
-                            });
-                        }
-                    }
-                }
-            }
+            items.push(c);
         }
+        // `let f a b = ...` has a head identifier followed by parameter patterns;
+        // that is a function definition, not a value assignment.
+        if items.len() != 1 {
+            return Vec::new();
+        }
+        let head = items[0];
+        let mut out = Vec::new();
+        self.fsharp_collect_pattern_names(head, &mut out);
+        out
+    }
 
-        // 2. General F# call + var scanner (fast: [0, inner_sym, last_sym])
-        let n_syms = self.facts.symbols.len();
-        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|sym| sym.calls.iter().map(|c| (c.path.clone(), c.line)).collect())
-            .collect();
-
-        let mut sym_spans: Vec<(u32, u32, usize)> = self
-            .facts
-            .symbols
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
-            .collect();
-        sym_spans.sort_by_key(|&(st, _, _)| st);
-
-        let mut bc_depth: i32 = 0;
-        let mut prev_trailing_id: Option<String> = None;
-        for (idx, raw_line) in lines.iter().enumerate() {
-            let ln32 = (idx + 1) as u32;
-            let bytes = raw_line.as_bytes();
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
+    fn fsharp_collect_pattern_names(&self, id: u32, out: &mut Vec<String>) {
+        match self.kind(id) {
+            "identifier" => {
+                let name = self.text_string(id);
+                let name = name.trim_matches('`');
+                if !name.is_empty() && name != "_" {
+                    out.push(name.to_string());
                 }
             }
-            let mut target_syms: Vec<usize> = vec![0];
-            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
-                if !target_syms.contains(&last_si) {
-                    target_syms.push(last_si);
+            "parenthesized_pattern" | "parenthesized_expression" => {
+                for c in self.children(id) {
+                    if !self.is_layout(c) && !matches!(self.kind(c), "(" | ")" | "struct") {
+                        self.fsharp_collect_pattern_names(c, out);
+                    }
                 }
+            }
+            "binary" => {
+                let ch = self.children(id);
+                if ch.iter().any(|&c| self.kind(c) == ",") {
+                    for c in ch {
+                        if !self.is_layout(c) && self.kind(c) != "," {
+                            self.fsharp_collect_pattern_names(c, out);
+                        }
+                    }
+                } else if ch.iter().any(|&c| self.kind(c) == ":") {
+                    if let Some(&first) = ch.iter().find(|&&c| !self.is_layout(c)) {
+                        self.fsharp_collect_pattern_names(first, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fsharp_assign_statement(&mut self, id: u32) -> bool {
+        let Some(expr) = self.children(id).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "newline") else {
+            return false;
+        };
+        if self.kind(expr) != "binary" {
+            return false;
+        }
+        // F#'s grammar puts all infix operators at one left-associative level,
+        // so `acc <- acc + 1` parses as `binary(binary(acc, "<-", acc), "+", 1)`.
+        // Walk down the left spine to find `<-` or `:=` and collect trailing RHS
+        // operands along the way.
+        let mut rhs_nodes: Vec<u32> = Vec::new();
+        let mut cur = expr;
+        let mut found_lhs: Option<u32> = None;
+        while self.kind(cur) == "binary" {
+            let ch = self.children(cur);
+            if let Some(op_idx) = ch.iter().position(|&c| {
+                let t = self.text(c);
+                t == b"<-" || t == b":="
+            }) {
+                found_lhs = ch[..op_idx].iter().rev().copied().find(|&c| !self.is_layout(c));
+                if let Some(&r) = ch[op_idx + 1..].iter().find(|&&c| !self.is_layout(c)) {
+                    rhs_nodes.push(r);
+                }
+                break;
+            }
+            let non_layout: Vec<u32> = ch.into_iter().filter(|&c| !self.is_layout(c)).collect();
+            if non_layout.len() >= 2 && self.kind(non_layout[0]) == "binary" {
+                rhs_nodes.push(*non_layout.last().unwrap());
+                cur = non_layout[0];
+            } else {
+                break;
             }
             let trimmed_start = raw_line.trim_start();
             if bc_depth == 0 && trimmed_start.starts_with('(') {
