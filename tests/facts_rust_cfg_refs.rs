@@ -8,6 +8,7 @@
 //! compiles is still walked.
 //!
 //! Run with `cargo test --features "deep parser" --test facts_rust_cfg_refs`.
+#![cfg(all(feature = "deep", feature = "parser"))]
 
 use std::fs;
 use std::path::PathBuf;
