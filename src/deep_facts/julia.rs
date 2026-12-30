@@ -378,55 +378,105 @@ impl Walker<'_> {
             cur = self.node(cur).next_sibling;
         }
         let mut other = None;
-        for arm in parts[arms..].iter().rev().filter(|part| is_arm(part)) {
-            let (line, inner) = (self.line(*arm), self.children(*arm));
-            other = Some(if self.kind(*arm) == "else_clause" {
-                self.julia_block(&inner[1..], line, depth)
+        for arm in arms.into_iter().rev() {
+            let line = self.line(arm);
+            let inner0 = self.node(arm).first_child;
+            other = Some(if self.kind(arm) == "else_clause" {
+                let start = if inner0 != NONE { self.node(inner0).next_sibling } else { NONE };
+                self.julia_block_until(start, NONE, line, depth)
             } else {
-                Expr::new(self.julia_arm(&inner, line, other, depth), line, self.end_line(*arm))
+                Expr::new(self.julia_arm_until(inner0, NONE, line, other, depth), line, self.end_line(arm))
             });
         }
-        self.julia_arm(&parts[..arms], self.line(parts[0]), other, depth)
+        self.julia_arm_until(first, first_arm, self.line(first), other, depth)
     }
 
-    fn julia_arm(&self, parts: &[u32], line: u32, other: Option<Expr>, depth: u32) -> Node {
-        let test = parts.get(1).map_or_else(|| Expr::new(Node::Constant, line, line), |test| self.julia_nested(*test, depth));
-        let then = self.julia_block(&parts[2.min(parts.len())..], line, depth);
+    fn julia_arm_until(&self, first: u32, stop: u32, line: u32, other: Option<Expr>, depth: u32) -> Node {
+        let test_id = if first != NONE && first != stop {
+            let next = self.node(first).next_sibling;
+            (next != NONE && next != stop).then_some(next)
+        } else {
+            None
+        };
+        let test = test_id.map_or_else(|| Expr::new(Node::Constant, line, line), |t| self.julia_nested(t, depth));
+        let body_start = test_id.map_or(NONE, |t| self.node(t).next_sibling);
+        let then = self.julia_block_until(body_start, stop, line, depth);
         Node::If(Box::new(test), Box::new(then), other.map(Box::new))
     }
 
-    fn julia_attempt(&self, parts: &[u32], line: u32, depth: u32) -> Node {
-        let is_clause = |part: &u32| matches!(self.kind(*part), "catch_clause" | "else_clause" | "finally_clause");
-        let body = parts.iter().position(is_clause).unwrap_or(parts.len());
-        let mut found = Try { body: self.julia_block(&parts[1..body.max(1)], line, depth), catch: None, other: None, last: None };
-        for clause in parts.iter().filter(|part| is_clause(part)) {
-            let (at, inner) = (self.line(*clause), self.children(*clause));
-            match self.kind(*clause) {
-                "catch_clause" => {
-                    let name = inner.get(1).filter(|name| self.kind(**name) == "identifier").map(|name| self.text_string(*name));
-                    let from = 1 + usize::from(name.is_some());
-                    found.catch = Some((name, self.julia_block(&inner[from..], at, depth)));
-                }
-                "else_clause" => found.other = Some(self.julia_block(&inner[1..], at, depth)),
-                _ => found.last = Some(self.julia_block(&inner[1..], at, depth)),
+    fn julia_attempt(&self, first: u32, line: u32, depth: u32) -> Node {
+        let is_clause = |id: u32| matches!(self.kind(id), "catch_clause" | "else_clause" | "finally_clause");
+        let mut first_clause = NONE;
+        let mut cur = first;
+        while cur != NONE {
+            if is_clause(cur) {
+                first_clause = cur;
+                break;
             }
+            cur = self.node(cur).next_sibling;
+        }
+        let body_start = if first != NONE { self.node(first).next_sibling } else { NONE };
+        let mut found = Try {
+            body: self.julia_block_until(body_start, first_clause, line, depth),
+            catch: None,
+            other: None,
+            last: None,
+        };
+        let mut cur = first_clause;
+        while cur != NONE {
+            if is_clause(cur) {
+                let at = self.line(cur);
+                let c0 = self.node(cur).first_child;
+                let c1 = if c0 != NONE { self.node(c0).next_sibling } else { NONE };
+                match self.kind(cur) {
+                    "catch_clause" => {
+                        let name = (c1 != NONE && self.kind(c1) == "identifier").then(|| self.text_string(c1));
+                        let from = if name.is_some() { self.node(c1).next_sibling } else { c1 };
+                        found.catch = Some((name, self.julia_block_until(from, NONE, at, depth)));
+                    }
+                    "else_clause" => found.other = Some(self.julia_block_until(c1, NONE, at, depth)),
+                    _ => found.last = Some(self.julia_block_until(c1, NONE, at, depth)),
+                }
+            }
+            cur = self.node(cur).next_sibling;
         }
         Node::Try(Box::new(found))
     }
 
-    fn julia_paths(&self, parts: &[u32], depth: u32) -> Vec<Path> {
+    fn julia_paths(&self, mut cur: u32, depth: u32) -> Vec<Path> {
         let mut paths = Vec::new();
-        for (at, part) in parts.iter().enumerate().filter(|(_, part)| self.kind(**part) == "import_path") {
-            let inner = self.children(*part);
-            let renamed = inner.iter().position(|part| self.kind(*part) == "as");
-            let named = &inner[..renamed.unwrap_or(inner.len())];
-            let dots = named.first().filter(|first| self.kind(**first) == "import_dots").map_or(&b""[..], |dots| self.text(*dots));
-            let names = named.iter().filter(|part| !matches!(self.kind(**part), "." | "import_dots"));
-            let names: Vec<Expr> = names.map(|name| self.julia_field(*name, depth)).collect();
-            let alias = renamed.and_then(|at| inner.get(at + 1)).map(|alias| self.text_string(*alias));
-            let mut path = Path::new(dots, &names, alias);
-            path.from = parts.get(at + 1).is_some_and(|next| self.kind(*next) == ":");
-            paths.push(path);
+        while cur != NONE {
+            let next = self.node(cur).next_sibling;
+            if self.kind(cur) == "import_path" {
+                let mut inner = self.node(cur).first_child;
+                let dots = if inner != NONE && self.kind(inner) == "import_dots" {
+                    let d = self.text(inner);
+                    inner = self.node(inner).next_sibling;
+                    d
+                } else {
+                    &b""[..]
+                };
+                let mut names = Vec::new();
+                let mut alias = None;
+                while inner != NONE {
+                    let kind = self.kind(inner);
+                    if kind == "as" {
+                        let a = self.node(inner).next_sibling;
+                        if a != NONE {
+                            alias = Some(self.text_string(a));
+                        }
+                        break;
+                    }
+                    if !matches!(kind, "." | "import_dots") {
+                        names.push(self.julia_field(inner, depth));
+                    }
+                    inner = self.node(inner).next_sibling;
+                }
+                let mut path = Path::new(dots, &names, alias);
+                path.from = next != NONE && self.kind(next) == ":";
+                paths.push(path);
+            }
+            cur = next;
         }
         paths
     }
