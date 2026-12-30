@@ -218,3 +218,21 @@ fn a_keyword_inside_a_value_is_no_call() {
 "#;
     both("keywords", body, &[r#"["step",5"#, r#"["more",6"#, r#"["x",10"#], &[r#"["synchronized""#, r#"["while""#]);
 }
+
+#[test]
+fn repeated_identical_calls_on_one_line_keep_their_rows() {
+    let body = r#"class A {
+    void f() {
+        tick(); tick();
+        run(() -> { step(); });
+        consume(make(1), make(2));
+    }
+}
+"#;
+    let audited = build("repeated", body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "repeated falls back:\n{audited}");
+    let deep = build("repeated", body, Some("--deep"));
+    assert_eq!(deep.matches(r#"["tick",3"#).count(), 2, "two calls on line 3:\n{deep}");
+    assert_eq!(deep.matches(r#"["step",4"#).count(), 1, "lambda body call once:\n{deep}");
+    assert_eq!(deep.matches(r#"["make",5"#).count(), 2, "two nested calls on line 5:\n{deep}");
+}

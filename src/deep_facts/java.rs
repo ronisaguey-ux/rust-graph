@@ -211,7 +211,7 @@ impl<'a> Walker<'a> {
                     let name = name_node.map(|node| self.text_string(node));
                     if let Some(name) = name {
                         let line = self.line(id);
-                        let index = self.push_call(name, line);
+                        let index = self.java_push_call(id, name, line);
                         // A method with no body is a statement to the one-pass
                         // reader: it writes one `x` over the whole header, the
                         // call included, and the CST wrote the call alone, so
@@ -270,7 +270,7 @@ impl<'a> Walker<'a> {
                     .map(|node| self.text_string(node));
                 if let Some(name) = name {
                     let line = self.line(mark);
-                    self.push_call(name, line);
+                    self.java_push_call(mark, name, line);
                 }
             }
         }
@@ -393,17 +393,10 @@ impl<'a> Walker<'a> {
             return None;
         }
         // One pass only: the creation's call is recorded by the chain's own
-        // value, and reading it a second time would give it a second index.
-        let callee = self.decl_callee(creation);
-        let created = self.decl_path(callee);
-        let line = self.line(creation);
+        // value, and reading it a second time reuses the same row.
         let symbol = self.frame().symbol;
-        let before = self.facts.symbols[symbol].calls.len();
         let full = self.decl_value(id);
-        let index = self.facts.symbols[symbol].calls[before..]
-            .iter()
-            .position(|call| call.path == created && call.line == line)
-            .map(|at| before + at)?;
+        let index = *self.java_call_nodes.get(&(symbol, creation))?;
         let needle = format!("[\"c\",{index},");
         let start = full.find(&needle)?;
         let end = Self::json_array_end(&full, start)?;
@@ -499,7 +492,7 @@ impl<'a> Walker<'a> {
                 }
                 let line = self.line(id);
                 if let Some(name) = &name {
-                    let index = self.push_call(name.clone(), line);
+                    let index = self.java_push_call(id, name.clone(), line);
                     parts.push(format!("[\"c\",{index},0,[{}]]", params.join(",")));
                 }
                 continue;
@@ -969,7 +962,7 @@ impl<'a> Walker<'a> {
                     continue;
                 }
                 let line = self.line(id);
-                let index = self.push_call("catch".to_string(), line);
+                let index = self.java_push_call(id, "catch".to_string(), line);
                 parts.push(format!("[\"c\",{index},0,[{value}]]"));
                 continue;
             }
@@ -989,10 +982,9 @@ impl<'a> Walker<'a> {
     /// `import java.util.List;` reaches `java_import` once per prefix and files
     /// carry both `java.util` and `java.util.List`. One statement is one
     /// import: keep the longest module on each line and drop its prefixes.
-    /// Java spells the receiver `this.` where every other reader spells `self.`,
-    /// and two readers can file the same call. Normalise first, then keep the
-    /// first row for each (path, line) — one call is one row — and remap every
-    /// `["c", idx, ...]` reference in `symbol.events` so indices stay valid.
+    /// Java spells the receiver `this.` where every other reader spells `self.`.
+    /// Each call node is filed once by [`Self::java_push_call`], so two
+    /// identical calls on one line keep their own rows.
     pub(crate) fn normalize_java_calls(&mut self) {
         for symbol in self.facts.symbols.iter_mut() {
             for call in symbol.calls.iter_mut() {
@@ -1000,28 +992,20 @@ impl<'a> Walker<'a> {
                     call.path = format!("self.{rest}");
                 }
             }
-            let old_len = symbol.calls.len();
-            let mut seen: std::collections::HashMap<(String, u32), usize> =
-                std::collections::HashMap::with_capacity(old_len);
-            let mut remap: Vec<usize> = Vec::with_capacity(old_len);
-            let mut kept: Vec<Call> = Vec::with_capacity(old_len);
-            for call in symbol.calls.drain(..) {
-                let key = (call.path.clone(), call.line);
-                if let Some(&first) = seen.get(&key) {
-                    remap.push(first);
-                } else {
-                    let next = kept.len();
-                    seen.insert(key, next);
-                    remap.push(next);
-                    kept.push(call);
-                }
-            }
-            let dropped = kept.len() != old_len;
-            symbol.calls = kept;
-            if dropped && !symbol.events.is_empty() {
-                symbol.events = remap_event_call_indices(&symbol.events, &remap);
-            }
         }
+    }
+
+    /// File a Java call node once per symbol and return its row index. Reading
+    /// a block as a value and walking it later meets the same call node twice,
+    /// while `f(); f();` on one line is two nodes and two calls.
+    pub(crate) fn java_push_call(&mut self, node: u32, path: String, line: u32) -> usize {
+        let symbol = self.frame().symbol;
+        if let Some(&index) = self.java_call_nodes.get(&(symbol, node)) {
+            return index;
+        }
+        let index = self.push_call(path, line);
+        self.java_call_nodes.insert((symbol, node), index);
+        index
     }
 
     pub(crate) fn prune_java_import_prefixes(&mut self) {
@@ -1076,51 +1060,4 @@ impl<'a> Walker<'a> {
             self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
         }
     }
-}
-
-fn remap_event_call_indices(events: &str, remap: &[usize]) -> String {
-    use std::fmt::Write;
-    let bytes = events.as_bytes();
-    let mut out = String::with_capacity(events.len());
-    let mut last = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if bytes[i] == b'[' && bytes[i..].starts_with(b"[\"c\",") {
-            let num_start = i + 5;
-            let mut num_end = num_start;
-            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
-                num_end += 1;
-            }
-            if num_end > num_start && bytes.get(num_end) == Some(&b',') {
-                if let Ok(old_idx) = events[num_start..num_end].parse::<usize>() {
-                    if let Some(&new_idx) = remap.get(old_idx) {
-                        if new_idx != old_idx {
-                            out.push_str(&events[last..num_start]);
-                            let _ = write!(out, "{new_idx}");
-                            last = num_end;
-                        }
-                    }
-                }
-                i = num_end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out.push_str(&events[last..]);
-    out
 }

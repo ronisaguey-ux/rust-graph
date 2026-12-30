@@ -1774,6 +1774,9 @@ impl<'a> Walker<'a> {
             path
         };
         let line = self.call_line(callee, id);
+        if self.kinds.family == Family::Java {
+            return self.java_push_call(id, path, line);
+        }
         self.push_call(path, line)
     }
 

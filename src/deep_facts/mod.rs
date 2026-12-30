@@ -677,6 +677,10 @@ struct Walker<'a> {
     /// one call and one index, which is what the text in the event refers to
     /// (P5-11).
     call_texts: std::collections::HashMap<u32, String>,
+    /// Java call rows by (symbol, source node): reading a block as a value and
+    /// walking it later meets the same node twice, so the first row's index is
+    /// reused. Two distinct calls on one line are two nodes and keep two rows.
+    java_call_nodes: std::collections::HashMap<(usize, u32), usize>,
     /// The type names C++ code uses, and how many arguments an object of the
     /// type is made with. The class may be written after them, so they are told
     /// from other types once all are read.
@@ -981,6 +985,7 @@ impl<'a> Walker<'a> {
             macro_prefix: None,
             statement_lines: std::collections::HashMap::new(),
             call_texts: std::collections::HashMap::new(),
+            java_call_nodes: std::collections::HashMap::new(),
             type_uses: Vec::new(),
             kotlin_calls: std::collections::HashMap::new(),
             export_depth: 0,
