@@ -7119,7 +7119,7 @@ fn dotted_piece(text: &str) -> bool {
                 }
                 "macro_text" | "string" | "string_macro" | "concatenated_string" | "bridged_argument" | "argument_declaration"
                 | "macro_type_argument" | "selector_text" | "macro_operator" | "macro_condition" | "type_initializer" | "template_call"
-                | "new_expression" | "delete_expression" | "lambda_expression" | "macro_block" | "declaration_specifiers" => {
+                | "new_expression" | "delete_expression" | "lambda_expression" | "macro_block" | "macro_receiver" | "declaration_specifiers" => {
                     if let Some(out) = self.objc_macro_form(id) {
                         return out;
                     }

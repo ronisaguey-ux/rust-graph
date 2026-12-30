@@ -1023,12 +1023,18 @@ rust_graph_deep::grammar! { OBJC {
     /// `[(view) hide]`, `[(__bridge NSArray *)(list) firstObject]`: the name in
     /// parentheses is the receiver, unless an operand of a cast follows.
     _receiver:
-        &(_scoped_ident _type_arguments macro_text_parens) _expression
+        &(IDENT _message_name ":") IDENT
+        | &(("self" | "super") _message_name ":") ("self" | "super")
+        | &(_scoped_ident _type_arguments macro_text_parens) _expression
         | &(_scoped_ident _type_arguments) generic_receiver
         | &([cast_type] parenthesized_name _message_name (_message_name | "." | "->" | macro_text_parens | macro_text_brackets)) _expression
         | &(cast_type parenthesized_name _message_name) receiver_cast
         | &(parenthesized_name _message_name) parenthesized_expression
+        | &(IDENT (IDENT | "self" | "super") _message_name) macro_receiver
         | _expression,
+    /// `[MACRO obj sel:arg]`, `[mColor s addObject:x]`: a macro qualifier or
+    /// split identifier before the selector keeps the message arguments parsed.
+    macro_receiver: IDENT (IDENT | "self" | "super"),
     receiver_cast: cast_type parenthesized_expression,
     generic_receiver: _scoped_ident _type_arguments,
     _message_selector: _message_name | _message_keywords,
