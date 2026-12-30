@@ -1,0 +1,74 @@
+name: Parser gate
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 5 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parser-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
+  CARGO_TERM_COLOR: always
+
+jobs:
+  parser-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Cache target
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: parser-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            parser-gate-${{ runner.os }}-
+      - name: Build tree-sitter driver
+        shell: bash
+        run: sh bench/build-tsdrv.sh 2>&1 | tee tsdrv.log
+      - name: Parser gate test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release --features parser --test parser_gate -- --nocapture 2>&1 | tee gate.log
+      - name: Report failures
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Parser gate failure"
+            for f in tsdrv.log gate.log; do
+              if [ -s "$f" ]; then
+                echo "### $f"
+                echo '```'
+                grep -nE 'not ok|error|FAILED|panicked|failed|ratio|expected' "$f" | head -80 || true
+                if [ "$(grep -cE 'not ok|error|FAILED|panicked|failed|ratio|expected' "$f")" = "0" ]; then
+                  tail -50 "$f"
+                fi
+                echo '```'
+              fi
+            done
+            echo "What to fix: lines not ending in ok above. Full output attached as artifact parser-gate-logs."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parser-gate-logs
+          path: |
+            tsdrv.log
+            gate.log
+          retention-days: 14
