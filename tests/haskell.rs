@@ -157,6 +157,41 @@ fn modules_hand_on_what_they_export() {
 }
 
 #[test]
+fn hiding_a_name_leaves_it_to_another_import() {
+    let files = [
+        ("src/A.hs", "module A where\nfoo x = x\nbar x = x\n"),
+        ("src/B.hs", "module B where\nfoo x = x\n"),
+        (
+            "src/Main.hs",
+            "module Main where\nimport A hiding (foo)\nimport B\nimport qualified A as Q hiding (bar)\nmain = do\n  foo 1\n  bar 2\n  A.bar 3\n  Q.foo 4\n  Q.bar 5\n",
+        ),
+    ];
+    let record = record(&files);
+    holds(
+        &record,
+        &[
+            r#""caller":"src/Main.hs:main","callee":"src/B.hs:foo","line":6,"#,
+            r#""caller":"src/Main.hs:main","callee":"src/A.hs:bar","line":7,"#,
+            r#""caller":"src/Main.hs:main","callee":"src/A.hs:bar","line":8,"#,
+            r#""caller":"src/Main.hs:main","callee":"src/A.hs:foo","line":9,"#,
+        ],
+    );
+    assert!(!record.contains(r#""callee":"src/A.hs:foo","line":6"#), "hidden foo resolves through A:\n{record}");
+    assert!(!record.contains(r#""callee":"src/A.hs:bar","line":10"#), "qualified hidden bar resolves through Q:\n{record}");
+    assert!(!record.contains(r#""module":"A","name":"foo","alias":"A""#), "a hiding list is not an import row:\n{record}");
+}
+
+#[test]
+fn hiding_only_removes_a_name_from_its_own_import() {
+    let files = [
+        ("src/Main2.hs", "module Main where\nimport A hiding (foo)\nimport A\nmain = foo 1\n"),
+        ("src/A.hs", "module A where\nfoo x = x\n"),
+    ];
+    let record = record(&files);
+    holds(&record, &[r#""caller":"src/Main2.hs:main","callee":"src/A.hs:foo","line":4,"#]);
+}
+
+#[test]
 fn cpp_split_module_header_after_import_has_no_fallback() {
     let iconv_like = r##"{-# LANGUAGE CPP #-}
 module GHC.IO.Encoding.Iconv
