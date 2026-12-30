@@ -173,6 +173,7 @@ rust_graph_deep::grammar! { PYTHON {
         NE = "!=",
         LTGT = "<>",
         BANG = "!",
+        BACKTICK = "`",
         PLUS_EQ = "+=",
         MINUS_EQ = "-=",
         STAR_EQ = "*=",
@@ -281,8 +282,11 @@ rust_graph_deep::grammar! { PYTHON {
     decorator: "@" _expression NEWLINE,
 
     parameters: "(" (_param_item %? ",") ")",
-    _param_item: parameter | star_parameter | "/",
+    _param_item: parameter | tuple_parameter | star_parameter | "/",
     parameter: _name [":" _expression] ["=" _expression],
+    tuple_parameter: tuple_param_group ["=" _expression],
+    tuple_param_group: "(" (_tuple_param_item %? ",") ")",
+    _tuple_param_item: _name | tuple_param_group,
     star_parameter: ("*" | "**") [_name [":" _star_expression]],
     type_parameters: "[" (type_parameter %? ",") "]",
     type_parameter: ["*" | "**"] _name [":" _expression] ["=" _expression],
@@ -342,6 +346,7 @@ rust_graph_deep::grammar! { PYTHON {
         | parenthesized_expression
         | list
         | dictionary
+        | repr_expression
         | lambda
         | yield,
 
@@ -369,15 +374,19 @@ rust_graph_deep::grammar! { PYTHON {
     parenthesized_expression: "(" (_list_item %? ",") ")",
     list: "[" (_list_item %? ",") "]",
     dictionary: "{" (_dictionary_item %? ",") "}",
+    /// Python 2's backtick repr form: `` `expr` `` or `` `1, 2` ``.
+    repr_expression: "`" _expressions "`",
     _list_item: _star_expression [_comprehension],
     _dictionary_item: _key_value [_comprehension],
     _key_value: precedence _dictionary_entry { left ":" => pair, },
     _dictionary_entry: dictionary_splat | _star_expression,
     _comprehension: for_in_clause (for_in_clause | if_clause)*,
-    for_in_clause: ["async"] "for" _targets "in" _expression@disjunction,
+    for_in_clause: ["async"] "for" _targets "in" _for_in_item ("," _for_in_item)*,
+    _for_in_item: &("lambda") _old_lambda | _expression@disjunction,
+    _old_lambda: "lambda" (_lambda_item %? ",") ":" _expression@disjunction,
     if_clause: "if" _expression@disjunction,
     lambda: "lambda" (_lambda_item %? ",") ":" _expression,
-    _lambda_item: lambda_parameter | lambda_star_parameter | "/",
+    _lambda_item: lambda_parameter | tuple_parameter | lambda_star_parameter | "/",
     lambda_star_parameter: ("*" | "**") [_name],
     lambda_parameter: _name ["=" _expression],
     yield: "yield" ["from" _expression | _expressions],
@@ -722,14 +731,8 @@ pub fn lex_field(c: &mut Cursor) -> Kind {
                 with_field(|field| field.spec = true);
                 return COLON;
             }
-            b'\n' | b'\r' if !fstring_quotes().is_some_and(|(_, triple, _)| triple) => {
-                // A one-line f-string cannot hold this field: the string ends
-                // badly at its line, as it does between fields.
-                c.bump();
-                c.eat(b'\n');
-                abandon_string();
-                return FSTRING_BAD;
-            }
+            // PEP 701 (Python 3.12+): newlines and `#` comments are valid
+            // inside `{...}` replacement fields even in single-quoted f-strings.
             _ => {}
         }
     }
@@ -799,26 +802,43 @@ fn string(c: &mut Cursor) -> Kind {
 
 /// The rest of a string after its opening quotes. True if it closed.
 fn string_body(c: &mut Cursor, quote: u8, triple: bool) -> bool {
-    loop {
-        if c.at_end() {
-            return false;
-        }
-        match c.peek() {
-            b'\\' => c.bump_n(2),
-            byte if byte == quote => {
-                if !triple {
-                    c.bump();
+    let bytes = c.rest();
+    let len = bytes.len();
+    let mut i = 0;
+    if triple {
+        while i < len {
+            let byte = bytes[i];
+            if byte == quote {
+                if i + 2 < len && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                    c.bump_n(i + 3);
                     return true;
                 }
-                if c.peek_at(1) == quote && c.peek_at(2) == quote {
-                    c.bump_n(3);
-                    return true;
-                }
-                c.bump();
+                i += 1;
+            } else if byte == b'\\' {
+                i = (i + 2).min(len);
+            } else {
+                i += 1;
             }
-            b'\n' | b'\r' if !triple => return false,
-            _ => c.bump(),
         }
+        c.bump_n(len);
+        false
+    } else {
+        while i < len {
+            let byte = bytes[i];
+            if byte == quote {
+                c.bump_n(i + 1);
+                return true;
+            } else if byte == b'\\' {
+                i = (i + 2).min(len);
+            } else if byte == b'\n' || byte == b'\r' {
+                c.bump_n(i);
+                return false;
+            } else {
+                i += 1;
+            }
+        }
+        c.bump_n(len);
+        false
     }
 }
 
@@ -898,6 +918,7 @@ fn operator(c: &mut Cursor) -> Kind {
         (b'<', ..) => (LT, 1),
         (b'>', ..) => (GT, 1),
         (b'!', ..) => (BANG, 1),
+        (b'`', ..) => (BACKTICK, 1),
         _ => return UNKNOWN,
     };
     c.bump_n(width);

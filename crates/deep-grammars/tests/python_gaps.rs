@@ -308,3 +308,54 @@ fn a_lambda_in_a_tuple_names_no_function() {
     let texts: Vec<&str> = parsed.of_kind("function_definition").into_iter().map(|index| parsed.text(index)).collect();
     assert_eq!(texts, ["g = lambda: 3", "h = lambda: 4"]);
 }
+
+#[test]
+fn pep701_multiline_and_commented_fstring_fields_parse_cleanly() {
+    let parsed = clean(
+        "s = f\"{1+2 = # my comment\n  }\"\n\
+         t = f\"{compute(\n    a,\n    b, # arg comment\n) + 1}\"\n",
+    );
+    assert_eq!(parsed.of_kind("f_string").len(), 2);
+    assert_eq!(parsed.of_kind("interpolation").len(), 2);
+    let calls: Vec<&str> = parsed.of_kind("call").into_iter().map(|i| parsed.text(i)).collect();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].starts_with("compute("));
+}
+
+#[test]
+fn python2_tuple_parameters_parse_cleanly() {
+    let parsed = clean(
+        "def f4(two, (compound, (argument, list))): pass\n\
+         def f5((compound, first), two=(1, 2)): pass\n\
+         def v3(a, (b, c), *rest): return a, b, c, rest\n\
+         def d31v((x)): pass\n\
+         def d32v((x,)): pass\n\
+         g = lambda (a, b): a + b\n",
+    );
+    assert_eq!(parsed.of_kind("function_definition").len(), 6);
+    assert_eq!(parsed.of_kind("tuple_parameter").len(), 6);
+}
+
+#[test]
+fn python2_backtick_repr_expressions_parse_cleanly() {
+    let parsed = clean(
+        "x = `x`\n\
+         y = `1 or 2 or 3`\n\
+         z = `1, 2`\n\
+         w = `helper(x)`\n",
+    );
+    let reprs: Vec<&str> = parsed.of_kind("repr_expression").into_iter().map(|i| parsed.text(i)).collect();
+    assert_eq!(reprs, ["`x`", "`1 or 2 or 3`", "`1, 2`", "`helper(x)`"]);
+    let calls: Vec<&str> = parsed.of_kind("call").into_iter().map(|i| parsed.text(i)).collect();
+    assert_eq!(calls, ["helper(x)"]);
+}
+
+#[test]
+fn python2_unparenthesized_comprehension_iterables_and_old_lambda() {
+    let parsed = clean(
+        "a = [x() for x in lambda: True, lambda: False if x()]\n\
+         b = [x for x in 1, 2, 3 if x > 1]\n",
+    );
+    assert_eq!(parsed.of_kind("for_in_clause").len(), 2);
+    assert_eq!(parsed.of_kind("if_clause").len(), 2);
+}
