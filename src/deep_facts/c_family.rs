@@ -2807,15 +2807,27 @@ impl<'a> Walker<'a> {
     /// guard pairs. Read as an anonymous value it wrote no call at all, so
     /// every message line was a row nothing could pair.
     pub(crate) fn c_message_form(&mut self, id: u32) -> Option<String> {
-        let kids: Vec<u32> = self.children(id).into_iter().filter(|&child| !matches!(self.kind(child), "[" | "]")).collect();
-        let (&receiver, selector_parts) = kids.split_first()?;
+        let mut child = self.node(id).first_child;
+        let mut receiver = None;
+        while child != NONE {
+            if !matches!(self.kind(child), "[" | "]") {
+                receiver = Some(child);
+                child = self.node(child).next_sibling;
+                break;
+            }
+            child = self.node(child).next_sibling;
+        }
+        let receiver = receiver?;
         // `[[Greeter alloc] initWithName:@"world"]`: a receiver that is itself
         // a message is a call of its own, so it is read as a value. A plain
         // name or member path is written as the name, which is what the
         // one-pass reader puts in the receiver slot.
-        let receiver_value = if matches!(self.kind(receiver), "message" | "call_expression") || self.language.name == "objc" && self.kind(receiver) == "subscript_expression" {
+        let receiver_kind = self.kind(receiver);
+        let receiver_value = if matches!(receiver_kind, "message" | "call_expression" | "macro_receiver")
+            || self.language.name == "objc" && receiver_kind == "subscript_expression"
+        {
             self.form(receiver)
-        } else if self.kind(receiver) == "generic_receiver" {
+        } else if receiver_kind == "generic_receiver" {
             let parts = self.c_objc_decl_parts(receiver);
             if parts.len() > 1 {
                 format!("[\"m\",[{}]]", parts.join(","))
@@ -2825,7 +2837,8 @@ impl<'a> Walker<'a> {
         } else {
             match self.c_receiver_path(receiver) {
                 Some(path) if !path.is_empty() && !path.starts_with('.') => {
-                    let mut form = String::from("[\"n\",");
+                    let mut form = String::with_capacity(path.len() + 8);
+                    form.push_str("[\"n\",");
                     push_string(&mut form, &path);
                     form.push(']');
                     form
@@ -2838,8 +2851,11 @@ impl<'a> Walker<'a> {
         // `a:x, y b:z`: a value follows each colon and comma, and any other
         // word names the next part of the selector.
         let mut value_next = false;
-        for &kid in selector_parts {
+        while child != NONE {
+            let kid = child;
+            child = self.node(child).next_sibling;
             match self.kind(kid) {
+                "[" | "]" => {}
                 ":" => {
                     selector.push(':');
                     value_next = true;
@@ -2855,7 +2871,13 @@ impl<'a> Walker<'a> {
                     let last = args.pop();
                     args.push(mixed(last.into_iter().chain([self.c_param_form(&self.c_words_of(kid))]).collect()));
                 }
-                _ => selector.push_str(&self.text_string(kid)),
+                _ => {
+                    let raw = self.text(kid);
+                    match std::str::from_utf8(raw) {
+                        Ok(s) => selector.push_str(s),
+                        Err(_) => selector.push_str(&String::from_utf8_lossy(raw)),
+                    }
+                }
             }
         }
         if selector.is_empty() {
@@ -2863,7 +2885,18 @@ impl<'a> Walker<'a> {
         }
         let line = self.line(id);
         let index = self.push_call(selector, line);
-        Some(format!("[\"c\",{index},{receiver_value},[{}]]", args.join(",")))
+        let args_len: usize = args.iter().map(String::len).sum::<usize>() + args.len();
+        let mut out = String::with_capacity(16 + receiver_value.len() + args_len);
+        use std::fmt::Write;
+        let _ = write!(out, "[\"c\",{index},{receiver_value},[");
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(arg);
+        }
+        out.push_str("]]");
+        Some(out)
     }
 
     pub(crate) fn c_receiver_path(&self, id: u32) -> Option<String> {

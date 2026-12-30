@@ -273,3 +273,18 @@ Class classOf(Value *value) {
 "##;
     both("a.mm", body, &["go", "map", "flex", "hash", "classOf"], &[("map", "go"), ("flex", "go"), ("classOf", "go")], &["SWIFT_CC"]);
 }
+
+#[test]
+fn macro_prefixed_and_split_receivers_keep_message_calls() {
+    let body = r##"#import <Foundation/Foundation.h>
+static int makeColor(int r, int g, int b) { return r + g + b; }
+@implementation Palette
+- (void)initializeColors {
+    [mColor s addObject:makeColor(8, 8, 8)];
+    [MACRO obj go];
+    [MACRO self apply:makeColor(1, 2, 3)];
+}
+@end
+"##;
+    both("palette.m", body, &["makeColor", "initializeColors"], &[("initializeColors", "makeColor")], &[]);
+}

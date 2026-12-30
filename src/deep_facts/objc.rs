@@ -52,7 +52,7 @@ impl<'a> Walker<'a> {
             "block_pointer_type" => {
                 let mut is_void_ret = false;
                 if let Some(bt) = self.child_of_kind(id, "block_type_name") {
-                    is_void_ret = self.text_string(bt).trim() == "void";
+                    is_void_ret = self.text(bt).trim_ascii() == b"void";
                     self.c_objc_decl_walk(bt, out);
                 }
                 if let Some(bp) = self.child_of_kind(id, "block_pointer_parameters") {
@@ -110,22 +110,23 @@ impl<'a> Walker<'a> {
             }
             _ => {}
         }
-        let kids = self.children(id);
-        if kids.is_empty() {
-            let text = self.text_string(id);
-            if text == "void" {
+        if self.node(id).first_child == NONE {
+            let raw = self.text(id);
+            if raw == b"void" {
                 out.push("0".to_string());
-            } else if !text.is_empty()
-                && text.as_bytes()[0].is_ascii_alphabetic()
-                || text.starts_with('_')
-            {
-                let mut f = String::from("[\"n\",");
-                push_string(&mut f, &text);
-                f.push(']');
-                out.push(f);
+            } else if let Some(&first) = raw.first() {
+                if first.is_ascii_alphabetic() || first == b'_' {
+                    let text = String::from_utf8_lossy(raw);
+                    let mut f = String::with_capacity(text.len() + 8);
+                    f.push_str("[\"n\",");
+                    push_string(&mut f, &text);
+                    f.push(']');
+                    out.push(f);
+                }
             }
             return;
         }
+        let kids = self.children(id);
         let mut i = 0;
         while i < kids.len() {
             let child = kids[i];
@@ -169,17 +170,19 @@ impl<'a> Walker<'a> {
                 i += 1;
                 continue;
             }
-            let text = self.text_string(child);
-            if !text.is_empty() && (text.as_bytes()[0].is_ascii_alphabetic() || text.starts_with('_')) {
+            let raw = self.text(child);
+            if raw.first().is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_') {
+                let text = String::from_utf8_lossy(raw);
                 if i + 1 < kids.len() && self.kind(kids[i + 1]) == "macro_attribute_group" {
-                    let idx = self.push_call(text, line);
+                    let idx = self.push_call(text.into_owned(), line);
                     let mut inner = Vec::new();
                     self.c_objc_attr_group_walk(kids[i + 1], &mut inner);
                     out.push(format!("[\"c\",{idx},0,[{}]]", inner.join(",")));
                     i += 2;
                     continue;
                 }
-                let mut f = String::from("[\"n\",");
+                let mut f = String::with_capacity(text.len() + 8);
+                f.push_str("[\"n\",");
                 push_string(&mut f, &text);
                 f.push(']');
                 out.push(f);
@@ -406,11 +409,31 @@ impl<'a> Walker<'a> {
         assigned
     }
 
+    /// Zero-allocation check for whether a subtree contains a `struct_body` or `enum_body`.
+    fn objc_has_type_body(&self, id: u32) -> bool {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            let kind = self.kind(child);
+            if matches!(kind, "struct_body" | "enum_body") {
+                return true;
+            }
+            if matches!(kind, "type_specifier" | "struct_or_union_specifier" | "enum_specifier")
+                && self.objc_has_type_body(child)
+            {
+                return true;
+            }
+            child = self.node(child).next_sibling;
+        }
+        false
+    }
+
     /// `NSString *a = nil, *b = [x y];`. Whether the declaration is read here:
     /// a type with a body, and variables without a value, are not.
     pub(crate) fn objc_declaration(&mut self, id: u32) -> bool {
-        if self.c_has_kind(id, "struct_body") || self.c_has_kind(id, "enum_body") {
-            return false;
+        if let Some(specs) = self.child_of_kind(id, "declaration_specifiers") {
+            if self.objc_has_type_body(specs) {
+                return false;
+            }
         }
         let parts = self.children(id);
         if self.objc_declarators(&parts) {
@@ -424,12 +447,23 @@ impl<'a> Walker<'a> {
             return true;
         }
         // `CGFloat parts[[color count]];`: the message is a call.
-        let mut sizes: Vec<u32> = parts.iter().copied().filter(|&part| self.kind(part) == "direct_declarator").collect();
-        for kind in ["array_suffix", "message"] {
-            sizes = sizes.iter().flat_map(|&part| self.children(part)).filter(|&child| self.kind(child) == kind).collect();
-        }
-        for size in sizes {
-            self.form(size);
+        for &part in &parts {
+            if self.kind(part) != "direct_declarator" {
+                continue;
+            }
+            let mut suffix = self.node(part).first_child;
+            while suffix != NONE {
+                if self.kind(suffix) == "array_suffix" {
+                    let mut inner = self.node(suffix).first_child;
+                    while inner != NONE {
+                        if self.kind(inner) == "message" {
+                            self.form(inner);
+                        }
+                        inner = self.node(inner).next_sibling;
+                    }
+                }
+                suffix = self.node(suffix).next_sibling;
+            }
         }
         // `typedef int T;`, `id f(int x);`, `void (^done)(int);`
         let specifiers = parts.first().copied().filter(|&first| self.kind(first) == "declaration_specifiers");
@@ -792,11 +826,24 @@ impl<'a> Walker<'a> {
     /// `self.a = b;`, `a[i] = b;`: one target and its value. Whether the
     /// statement is one.
     pub(crate) fn objc_assignment(&mut self, id: u32) -> bool {
-        let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
-        let &[item] = items.as_slice() else { return false };
+        let mut item = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if !self.is_layout(child) {
+                if item.is_some() {
+                    return false;
+                }
+                item = Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        let Some(item) = item else { return false };
+        if self.kind(item) != "assignment_expression" {
+            return false;
+        }
         let Some((name, value)) = self.objc_assigned(item) else { return false };
-        let target = self.children(item)[0];
-        if self.kind(target) == "identifier" || self.kind(value) == "assignment_expression" {
+        let target = self.node(item).first_child;
+        if target == NONE || self.kind(target) == "identifier" || self.kind(value) == "assignment_expression" {
             return false;
         }
         self.read.insert(item);
@@ -812,12 +859,22 @@ impl<'a> Walker<'a> {
 
     /// The target and the value of `a = b`, `a.b = c`.
     fn objc_assigned(&self, id: u32) -> Option<(String, u32)> {
-        let children = self.children(id);
-        let [target, equals, value] = children.as_slice() else { return None };
-        if self.kind(id) != "assignment_expression" || self.kind(*equals) != "=" {
+        if self.kind(id) != "assignment_expression" {
             return None;
         }
-        self.c_receiver_path(*target).filter(|path| !path.is_empty() && !path.starts_with('.')).map(|path| (path, *value))
+        let target = self.node(id).first_child;
+        if target == NONE {
+            return None;
+        }
+        let equals = self.node(target).next_sibling;
+        if equals == NONE || self.kind(equals) != "=" {
+            return None;
+        }
+        let value = self.node(equals).next_sibling;
+        if value == NONE || self.node(value).next_sibling != NONE {
+            return None;
+        }
+        self.c_receiver_path(target).filter(|path| !path.is_empty() && !path.starts_with('.')).map(|path| (path, value))
     }
 
     /// `@onExit { … }`, `MutexLocker lock(mutex);`, `try { … } catch (…) { … }`
@@ -875,15 +932,33 @@ impl<'a> Walker<'a> {
     /// `[a b].c.d`, `[a b][i]`: what is read of a value that has no name.
     /// `None` when the base has one, which makes the whole a path.
     pub(crate) fn objc_access_form(&mut self, id: u32) -> Option<String> {
-        let (mut base, mut members, mut index) = (id, Vec::new(), None);
+        let (mut base, mut member_nodes, mut index) = (id, Vec::new(), None);
         loop {
-            let parts = self.children(base);
+            let first = self.node(base).first_child;
             match self.kind(base) {
-                "field_expression" => members.push(self.text_string(*parts.last()?)),
-                "subscript_expression" => index = parts.get(1).copied(),
+                "field_expression" => {
+                    if first == NONE {
+                        return None;
+                    }
+                    let mut last = first;
+                    let mut next = self.node(last).next_sibling;
+                    while next != NONE {
+                        last = next;
+                        next = self.node(last).next_sibling;
+                    }
+                    member_nodes.push(last);
+                    base = first;
+                }
+                "subscript_expression" => {
+                    if first == NONE {
+                        return None;
+                    }
+                    let second = self.node(first).next_sibling;
+                    index = (second != NONE).then_some(second);
+                    base = first;
+                }
                 _ => break,
             }
-            base = *parts.first()?;
         }
         if self.c_receiver_path(base).is_some_and(|path| !path.is_empty()) {
             return None;
@@ -891,11 +966,15 @@ impl<'a> Walker<'a> {
         let mut items = vec![self.form(base)];
         // Only an index of the value itself is read, one of a member is not.
         if let Some(index) = index {
-            let inner: Vec<u32> = self.children(index).into_iter().filter(|&part| !matches!(self.kind(part), "[" | "]")).collect();
-            for part in inner {
-                items.push(self.form(part));
+            let mut part = self.node(index).first_child;
+            while part != NONE {
+                if !matches!(self.kind(part), "[" | "]") {
+                    items.push(self.form(part));
+                }
+                part = self.node(part).next_sibling;
             }
         }
+        let mut members: Vec<String> = member_nodes.into_iter().map(|n| self.text_string(n)).collect();
         if !members.is_empty() {
             members.reverse();
             items.push(self.c_param_form(&[members.join(".")]));
