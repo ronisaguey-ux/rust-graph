@@ -511,7 +511,7 @@ impl Cutter {
             let quoted = &src[next..end] == b"var" && at(src, end) == b'"';
             return (Class::Symbol, if quoted { macro_text_end(src, end).unwrap_or(end) } else { end });
         }
-        if self.top().names {
+        if self.top().names || (self.top().scope == Scope::Bracket(Bracket::Group) && at(src, blanks_end(src, next)) == b')') {
             return (Class::Name, next);
         }
         match at(src, next) {
@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn an_operator_can_be_a_name() {
-        assert_eq!(count("map(+, xs); ==(a, b); (:); (->); f(-)", Class::Name), 9);
+        assert_eq!(count("map(+, xs); ==(a, b); (:); (->); f(-)", Class::Name), 10);
         assert_eq!(count("-x; !y; a -b", Class::Prefix), 2);
         assert_eq!(count("2x + 3(y) - 1.5", Class::Coefficient), 2);
     }
