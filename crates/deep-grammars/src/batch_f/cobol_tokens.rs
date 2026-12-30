@@ -791,6 +791,14 @@ mod tests {
     }
 
     #[test]
+    fn an_unclosed_quote_in_sql_does_not_swallow_the_bracket_after_it() {
+        let found = body("EXEC SQL SELECT REPLACE('sometext, ',', '.') END-EXEC.");
+        assert!(!found.contains("Broken‹"), "{found}");
+        assert!(!found.contains("Stray‹"), "{found}");
+        assert!(found.ends_with("Close‹)› EndExec‹END-EXEC› Period‹.›"), "{found}");
+    }
+
+    #[test]
     fn what_xml_suppresses_starts_no_statement() {
         let found = body("EVALUATE A WHEN 1 XML GENERATE B FROM C SUPPRESS D WHEN SPACES END-XML WHEN 2 STOP RUN END-EVALUATE.");
         assert_eq!(found.matches("When‹").count(), 2, "{found}");

@@ -289,7 +289,7 @@ impl Scanner<'_> {
     /// where a line that goes on with it has its next quote.
     fn text(&mut self, start: usize, open: usize) {
         let quote = self.src[open];
-        let (mut index, mut at) = (self.line, open + 1);
+        let (opened, mut index, mut at) = (self.line, self.line, open + 1);
         loop {
             let line = self.lines[index];
             let closing = |mut at: usize, to: usize| loop {
@@ -313,6 +313,13 @@ impl Scanner<'_> {
                 (Some(end), next) if end < line.to || next.is_none() => return self.finish(start, end, Sort::Text),
                 (_, Some((next, from))) => (index, at) = (next, from),
                 (_, None) => {
+                    // Embedded SQL and CICS are foreign code: a quote that does
+                    // not close is no reason to swallow the COBOL delimiters
+                    // that follow it. Keep the quote as a mark on its own.
+                    if matches!(self.around, Around::Sql | Around::Cics) {
+                        self.line = opened;
+                        return self.push(start, open + 1, Sort::Mark);
+                    }
                     let end = line.start + self.src[line.start..line.to].trim_ascii_end().len();
                     return match closing(at, line.end) {
                         Some(end) => self.finish(start, end, Sort::Text),
