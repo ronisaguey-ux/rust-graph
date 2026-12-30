@@ -158,6 +158,16 @@ pub struct Cutter {
 }
 
 impl Cutter {
+    /// Resets state for a new file while keeping allocated buffer capacities.
+    pub fn reset(&mut self) {
+        self.within = false;
+        self.open.clear();
+        self.named = Named::Not;
+        self.valued = false;
+        self.endless.clear();
+        self.unclosed.clear();
+    }
+
     /// The class of the token at `start` and where it ends.
     pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
         let first = src[start];

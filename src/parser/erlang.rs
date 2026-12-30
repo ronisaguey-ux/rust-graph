@@ -5,6 +5,8 @@
 //! tree means is in `erlang_record.rs`; `src/deep_facts/erlang.rs` builds the
 //! same tree off the CST.
 
+use std::cell::RefCell;
+
 use super::erlang_record::Writer;
 use super::erlang_tree::{unquoted, Clause, Expr, Node, Piece, Try};
 use super::fortran::MAX_DEPTH;
@@ -51,30 +53,47 @@ struct Reader<'a> {
     line: u32,
 }
 
+thread_local! {
+    static ERLANG_CUTTER: RefCell<Cutter> = RefCell::new(Cutter::default());
+}
+
 impl Parser<'_> {
     pub(super) fn run_erlang(&mut self) {
-        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
-        let (mut start, mut line) = (0, 1);
-        while start < self.src.len() {
-            let (class, end) = cutter.next(self.src, start);
-            let end_line = line + self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
-            if !matches!(class, Class::Blank | Class::Comment) {
-                toks.push(Token { class, start, end, line, end_line });
+        let src = self.src;
+        let mut toks = Vec::with_capacity(src.len() / 5);
+        let line = ERLANG_CUTTER.with(|cell| {
+            let mut cutter = cell.borrow_mut();
+            cutter.reset();
+            let (mut start, mut line) = (0, 1u32);
+            while start < src.len() {
+                let (class, end) = cutter.next(src, start);
+                let may_span = matches!(class, Class::Blank | Class::Text | Class::Attribute | Class::Macro)
+                    || (class == Class::Atom && src[start] == b'\'')
+                    || (class == Class::Constant && src[start] == b'$');
+                let end_line = if may_span {
+                    line + src[start..end].iter().filter(|&&byte| byte == b'\n').count() as u32
+                } else {
+                    line
+                };
+                if !matches!(class, Class::Blank | Class::Comment) {
+                    toks.push(Token { class, start, end, line, end_line });
+                }
+                line = end_line;
+                start = end;
             }
-            line = end_line;
-            start = end;
-        }
-        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
-        let mut forms = Vec::new();
+            line
+        });
+        let mut reader = Reader { src, toks, at: 0, depth: 0, line: 1 };
+        let mut writer = Writer::new();
         while reader.at < reader.toks.len() {
             match reader.form() {
-                Some(form) => forms.push(form),
+                Some(form) => writer.form(self, &form),
                 None => reader.at += 1,
             }
         }
         self.facts.symbols[0].end_line = line;
         self.facts.lines = line;
-        Writer::write(self, &forms);
+        writer.finish(self);
     }
 }
 
@@ -116,7 +135,7 @@ impl<'a> Reader<'a> {
         found
     }
 
-    fn expr(&self, node: Node, line: u32) -> Expr {
+    fn expr(&self, node: Node<'a>, line: u32) -> Expr<'a> {
         Expr::new(node, line, self.line)
     }
 
@@ -132,7 +151,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn form(&mut self) -> Option<Expr> {
+    fn form(&mut self) -> Option<Expr<'a>> {
         let line = self.here();
         if self.class() == Some(Class::Attribute) {
             let name = self.bump();
@@ -146,7 +165,7 @@ impl<'a> Reader<'a> {
     }
 
     /// What stands up to the end of a bracket or of an attribute.
-    fn pieces(&mut self) -> Vec<Piece> {
+    fn pieces(&mut self) -> Vec<Piece<'a>> {
         let mut pieces = Vec::new();
         while let Some(class) = self.class().filter(|class| !matches!(class, Class::Close(_) | Class::Stop)) {
             if self.starts() {
@@ -163,14 +182,14 @@ impl<'a> Reader<'a> {
         pieces
     }
 
-    fn bracket(&mut self, bracket: Bracket) -> Vec<Piece> {
+    fn bracket(&mut self, bracket: Bracket) -> Vec<Piece<'a>> {
         self.bump();
         let pieces = self.pieces();
         self.accept(Class::Close(bracket));
         pieces
     }
 
-    fn clauses(&mut self) -> Vec<Clause> {
+    fn clauses(&mut self) -> Vec<Clause<'a>> {
         let mut clauses = Vec::new();
         while self.starts() {
             let head = Some(self.expression(ANY));
@@ -184,7 +203,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The clauses of an `if`, and what a `receive` does after a while.
-    fn tested(&mut self) -> Vec<Clause> {
+    fn tested(&mut self) -> Vec<Clause<'a>> {
         let mut clauses = Vec::new();
         while self.starts() {
             clauses.push(Clause { head: None, tests: self.tests(), body: self.arrow() });
@@ -195,7 +214,7 @@ impl<'a> Reader<'a> {
         clauses
     }
 
-    fn tests(&mut self) -> Vec<Expr> {
+    fn tests(&mut self) -> Vec<Expr<'a>> {
         let mut tests = Vec::new();
         while self.starts() {
             tests.push(self.expression(ANY));
@@ -206,12 +225,12 @@ impl<'a> Reader<'a> {
         tests
     }
 
-    fn arrow(&mut self) -> Option<Expr> {
+    fn arrow(&mut self) -> Option<Expr<'a>> {
         let line = self.here();
         self.accept(Class::Arrow).then(|| self.body(line))
     }
 
-    fn body(&mut self, line: u32) -> Expr {
+    fn body(&mut self, line: u32) -> Expr<'a> {
         let mut items = Vec::new();
         while self.starts() {
             items.push(self.expression(ANY));
@@ -222,7 +241,7 @@ impl<'a> Reader<'a> {
         self.expr(Node::Body(items), line)
     }
 
-    fn expression(&mut self, least: u8) -> Expr {
+    fn expression(&mut self, least: u8) -> Expr<'a> {
         let line = self.here();
         if self.depth >= MAX_DEPTH {
             self.bump();
@@ -265,7 +284,7 @@ impl<'a> Reader<'a> {
     }
 
     /// `#name{...}`, `#name.field`, `#module:name{...}`
-    fn record(&mut self, base: Option<Expr>, line: u32) -> Expr {
+    fn record(&mut self, base: Option<Expr<'a>>, line: u32) -> Expr<'a> {
         self.bump();
         let mut field = None;
         while matches!(self.class(), Some(Class::Atom | Class::Variable | Class::Macro)) {
@@ -281,7 +300,7 @@ impl<'a> Reader<'a> {
         Expr::record(base, fields, field, line, self.line)
     }
 
-    fn operand(&mut self) -> Expr {
+    fn operand(&mut self) -> Expr<'a> {
         let line = self.here();
         if !self.starts() {
             return Expr::nothing(line, line);
@@ -330,7 +349,7 @@ impl<'a> Reader<'a> {
         self.expr(node, line)
     }
 
-    fn keyword(&mut self) -> Node {
+    fn keyword(&mut self) -> Node<'a> {
         let line = self.here();
         let node = match self.bump() {
             b"catch" => return self.expression(MATCH).node,

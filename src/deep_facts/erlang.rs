@@ -7,182 +7,321 @@ use crate::parser::erlang_record::Writer;
 use crate::parser::erlang_tree::{unquoted, Clause, Expr, Node, Piece, Try};
 use crate::parser::fortran::MAX_DEPTH;
 
-impl Walker<'_> {
+impl<'a> Walker<'a> {
     pub(crate) fn run_erlang(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let forms: Vec<Expr> = self.children(self.stack[0].node).iter().map(|form| self.erl_form(*form)).collect();
-            Writer::write(self, &forms);
+            let mut writer = Writer::new();
+            let mut child = self.node(self.stack[0].node).first_child;
+            while child != NONE {
+                let form = self.erl_form(child);
+                writer.form(self, &form);
+                child = self.node(child).next_sibling;
+            }
+            writer.finish(self);
         }
         self.facts.lines = line;
         self.facts.symbols[0].end_line = line;
     }
 
-    fn erl_form(&self, id: u32) -> Expr {
-        let (parts, line, end) = (self.children(id), self.line(id), self.end_line(id));
-        match (self.kind(id), parts.split_first()) {
-            ("attribute", Some((name, rest))) => Expr::attribute(self.text(*name), self.erl_pieces(rest, 0), line, end),
-            ("function_definition", _) => Expr::new(Node::Function(self.erl_clauses(&parts, 0)), line, end),
+    #[inline]
+    fn erl_span(&self, id: u32) -> (u32, u32) {
+        let node = self.node(id);
+        let line = self.line_of(node.start);
+        let end_off = node.end.saturating_sub(1);
+        let end = if end_off <= node.start || self.line_starts.get(line as usize).is_none_or(|&next| end_off < next) {
+            line
+        } else {
+            self.line_of(end_off)
+        };
+        (line, end)
+    }
+
+    #[inline]
+    fn erl_first(&self, id: u32) -> Option<u32> {
+        let c = self.node(id).first_child;
+        (c != NONE).then_some(c)
+    }
+
+    #[inline]
+    fn erl_next(&self, id: u32) -> Option<u32> {
+        let c = self.node(id).next_sibling;
+        (c != NONE).then_some(c)
+    }
+
+    fn erl_last(&self, id: u32) -> Option<u32> {
+        let mut child = self.node(id).first_child;
+        let mut last = NONE;
+        while child != NONE {
+            last = child;
+            child = self.node(child).next_sibling;
+        }
+        (last != NONE).then_some(last)
+    }
+
+    fn erl_form(&self, id: u32) -> Expr<'a> {
+        let (line, end) = self.erl_span(id);
+        match (self.kind(id), self.erl_first(id)) {
+            ("attribute", Some(name)) => {
+                let pieces = self.erl_pieces_from(self.node(name).next_sibling, 0);
+                Expr::attribute(self.text(name), pieces, line, end)
+            }
+            ("function_definition", _) => Expr::new(Node::Function(self.erl_clauses_from(self.node(id).first_child, 0)), line, end),
             _ => Expr::nothing(line, end),
         }
     }
 
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a list may be put together from any number of parts.
-    fn erl_expression(&self, id: u32, depth: u32) -> Expr {
+    fn erl_expression(&self, id: u32, depth: u32) -> Expr<'a> {
         let mut chain = Vec::new();
         let mut at = id;
         while matches!(
             self.kind(at),
             "generator" | "pair" | "annotated" | "binary" | "match_expression" | "remote" | "call" | "updated" | "adjacent"
         ) {
-            let children = self.children(at);
-            let Some(first) = children.first().copied() else { break };
-            chain.push((at, children));
+            let first = self.node(at).first_child;
+            if first == NONE {
+                break;
+            }
+            chain.push(at);
             at = first;
         }
         let mut left = self.erl_operand(at, depth);
-        for (at, children) in chain.into_iter().rev() {
-            left = self.erl_step(left, at, &children[1..], depth);
+        for at in chain.into_iter().rev() {
+            left = self.erl_step(left, at, depth);
         }
         left
     }
 
     /// `left` and what an operator or a bracket after it adds.
-    fn erl_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
-        let Some(last) = rest.last().copied() else { return left };
+    fn erl_step(&self, left: Expr<'a>, id: u32, depth: u32) -> Expr<'a> {
+        let first = self.node(id).first_child;
+        let second = self.node(first).next_sibling;
+        if second == NONE {
+            return left;
+        }
+        let mut last = second;
+        let mut has_third = false;
+        let mut cur = self.node(second).next_sibling;
+        while cur != NONE {
+            has_third = true;
+            last = cur;
+            cur = self.node(cur).next_sibling;
+        }
         match self.kind(id) {
-            "remote" if rest.len() > 1 => Expr::remote(left, self.erl_operand(last, depth)),
-            "call" => Expr::call(left, self.erl_pieces(&self.children(last), depth), self.end_line(id)),
+            "remote" if has_third => Expr::remote(left, self.erl_operand(last, depth)),
+            "call" => Expr::call(left, self.erl_pieces_from(self.node(last).first_child, depth), self.end_line(id)),
             "updated" => {
                 let line = left.line;
                 self.erl_record(Some(left), last, line, depth)
             }
             "adjacent" => Expr::infix(b"", left, self.erl_operand(last, depth)),
-            _ if rest.len() > 1 => Expr::infix(self.text(rest[0]), left, self.erl_nested(last, depth)),
+            _ if has_third => Expr::infix(self.text(second), left, self.erl_nested(last, depth)),
             _ => left,
         }
     }
 
-    fn erl_nested(&self, id: u32, depth: u32) -> Expr {
+    fn erl_nested(&self, id: u32, depth: u32) -> Expr<'a> {
         if depth >= MAX_DEPTH {
-            return Expr::nothing(self.line(id), self.end_line(id));
+            let (line, end) = self.erl_span(id);
+            return Expr::nothing(line, end);
         }
         self.erl_expression(id, depth + 1)
     }
 
     /// True for all but the words, the operators and the brackets of a shape.
+    #[inline]
     fn erl_is_value(&self, id: u32) -> bool {
         self.node(id).first_child != NONE || matches!(self.kind(id), "atom" | "variable" | "constant" | "string")
     }
 
-    fn erl_pieces(&self, parts: &[u32], depth: u32) -> Vec<Piece> {
-        let mut out = Vec::with_capacity(parts.len());
-        for &part in parts {
-            let kind = self.kind(part);
-            if matches!(kind, "(" | ")" | "[" | "]" | "{" | "}" | "<<" | ">>" | ".") {
-                continue;
+    fn erl_pieces_from(&self, mut child: u32, depth: u32) -> Vec<Piece<'a>> {
+        let mut out = Vec::new();
+        while child != NONE {
+            let kind = self.kind(child);
+            if !matches!(kind, "(" | ")" | "[" | "]" | "{" | "}" | "<<" | ">>" | ".") {
+                out.push(if self.node(child).first_child != NONE || matches!(kind, "atom" | "variable" | "constant" | "string") {
+                    Piece::Value(self.erl_nested(child, depth))
+                } else {
+                    match kind {
+                        "," => Piece::Comma,
+                        "||" => Piece::Bars,
+                        _ => Piece::Other,
+                    }
+                });
             }
-            out.push(if self.node(part).first_child != NONE || matches!(kind, "atom" | "variable" | "constant" | "string") {
-                Piece::Value(self.erl_nested(part, depth))
-            } else {
-                match kind {
-                    "," => Piece::Comma,
-                    "||" => Piece::Bars,
-                    _ => Piece::Other,
-                }
-            });
+            child = self.node(child).next_sibling;
         }
         out
     }
 
-    fn erl_values(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        parts.iter().filter(|part| self.erl_is_value(**part)).map(|part| self.erl_nested(*part, depth)).collect()
-    }
-
-    fn erl_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
-        parts.iter().copied().find(|part| self.kind(*part) == kind)
+    fn erl_values_range(&self, mut child: u32, stop: u32, depth: u32) -> Vec<Expr<'a>> {
+        let mut out = Vec::new();
+        while child != stop && child != NONE {
+            if self.erl_is_value(child) {
+                out.push(self.erl_nested(child, depth));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
     }
 
     /// The expressions that are direct parts of a shape, as its body.
-    fn erl_body(&self, parts: &[u32], line: u32, depth: u32) -> Expr {
-        let end = parts.last().map_or(line, |last| self.end_line(*last));
-        Expr::new(Node::Body(self.erl_values(parts, depth)), line, end)
-    }
-
-    fn erl_clauses(&self, parts: &[u32], depth: u32) -> Vec<Clause> {
-        let clauses = parts.iter().filter(|part| matches!(self.kind(**part), "clause" | "function_clause" | "test_clause" | "timeout"));
-        clauses.map(|clause| self.erl_clause(*clause, depth)).collect()
-    }
-
-    fn erl_clause(&self, id: u32, depth: u32) -> Clause {
-        let parts = self.children(id);
-        let arrow = parts.iter().position(|part| self.kind(*part) == "->");
-        let (before, after) = parts.split_at(arrow.unwrap_or(parts.len()));
-        let body = after.first().map(|arrow| self.erl_body(after, self.line(*arrow), depth));
-        if matches!(self.kind(id), "test_clause" | "timeout") {
-            return Clause { head: None, tests: self.erl_values(before, depth), body };
+    fn erl_body_from(&self, mut child: u32, line: u32, depth: u32) -> Expr<'a> {
+        let mut values = Vec::new();
+        let mut last = NONE;
+        while child != NONE {
+            last = child;
+            if self.erl_is_value(child) {
+                values.push(self.erl_nested(child, depth));
+            }
+            child = self.node(child).next_sibling;
         }
-        let guard = self.erl_find(before, "guard");
-        let head = before.first().filter(|head| Some(**head) != guard).map(|head| self.erl_nested(*head, depth));
-        let tests = guard.map_or_else(Vec::new, |guard| self.erl_values(&self.children(guard), depth));
+        let end = if last == NONE { line } else { self.end_line(last) };
+        Expr::new(Node::Body(values), line, end)
+    }
+
+    fn erl_clauses_from(&self, mut child: u32, depth: u32) -> Vec<Clause<'a>> {
+        let mut out = Vec::new();
+        while child != NONE {
+            if matches!(self.kind(child), "clause" | "function_clause" | "test_clause" | "timeout") {
+                out.push(self.erl_clause(child, depth));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
+    }
+
+    fn erl_clause(&self, id: u32, depth: u32) -> Clause<'a> {
+        let first = self.node(id).first_child;
+        let mut arrow = NONE;
+        let mut guard = NONE;
+        let mut cur = first;
+        while cur != NONE {
+            let k = self.kind(cur);
+            if k == "->" {
+                arrow = cur;
+                break;
+            }
+            if guard == NONE && k == "guard" {
+                guard = cur;
+            }
+            cur = self.node(cur).next_sibling;
+        }
+        let body = (arrow != NONE).then(|| self.erl_body_from(arrow, self.line(arrow), depth));
+        if matches!(self.kind(id), "test_clause" | "timeout") {
+            return Clause { head: None, tests: self.erl_values_range(first, arrow, depth), body };
+        }
+        let head = (first != NONE && first != arrow && first != guard).then(|| self.erl_nested(first, depth));
+        let tests = if guard != NONE {
+            self.erl_values_range(self.node(guard).first_child, NONE, depth)
+        } else {
+            Vec::new()
+        };
         Clause { head, tests, body }
     }
 
     /// `#name{...}`, `#name.field`
-    fn erl_record(&self, base: Option<Expr>, id: u32, line: u32, depth: u32) -> Expr {
-        let parts = self.children(id);
-        let fields = self.erl_find(&parts, "tuple").map(|fields| self.erl_pieces(&self.children(fields), depth));
-        let dot = parts.iter().position(|part| self.kind(*part) == "field_dot");
-        let field = dot.and_then(|dot| parts.get(dot + 1)).map(|field| unquoted(self.text(*field)));
+    fn erl_record(&self, base: Option<Expr<'a>>, id: u32, line: u32, depth: u32) -> Expr<'a> {
+        let mut fields = None;
+        let mut field = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            match self.kind(child) {
+                "tuple" if fields.is_none() => {
+                    fields = Some(self.erl_pieces_from(self.node(child).first_child, depth));
+                }
+                "field_dot" if field.is_none() => {
+                    let next = self.node(child).next_sibling;
+                    if next != NONE {
+                        field = Some(unquoted(self.text(next)));
+                    }
+                }
+                _ => {}
+            }
+            child = self.node(child).next_sibling;
+        }
         Expr::record(base, fields, field, line, self.end_line(id))
     }
 
-    fn erl_operand(&self, id: u32, depth: u32) -> Expr {
-        let (line, end) = (self.line(id), self.end_line(id));
-        let parts = self.children(id);
-        let clauses = |kind: &str| self.erl_find(&parts, kind).map_or_else(Vec::new, |found| self.erl_clauses(&self.children(found), depth));
+    fn erl_operand(&self, id: u32, depth: u32) -> Expr<'a> {
+        let (line, end) = self.erl_span(id);
         let node = match self.kind(id) {
             "atom" => Node::atom(self.text(id)),
             "variable" => Node::variable(self.text(id)),
             "constant" => Node::constant(self.text(id)),
             "string" => Node::text(self.text(id)),
             "macro_use" => {
-                let Some(name) = parts.first() else { return Expr::nothing(line, end) };
-                let name = Expr::new(Node::of_macro(self.text(*name)), line, self.end_line(*name));
-                return match parts.get(1) {
-                    Some(follower) if depth < MAX_DEPTH => Expr::after_macro(name, self.erl_operand(*follower, depth + 1)),
-                    _ => name,
+                let Some(name) = self.erl_first(id) else { return Expr::nothing(line, end) };
+                let name_expr = Expr::new(Node::of_macro(self.text(name)), line, self.end_line(name));
+                return match self.erl_next(name) {
+                    Some(follower) if depth < MAX_DEPTH => Expr::after_macro(name_expr, self.erl_operand(follower, depth + 1)),
+                    _ => name_expr,
                 };
             }
-            "unary" => match parts.last() {
-                Some(inner) if parts.len() > 1 => return Expr::prefixed(self.erl_nested(*inner, depth), line),
-                _ => Node::Constant,
-            },
+            "unary" => {
+                let first = self.erl_first(id);
+                let last = self.erl_last(id);
+                match (first, last) {
+                    (Some(f), Some(l)) if f != l => return Expr::prefixed(self.erl_nested(l, depth), line),
+                    _ => Node::Constant,
+                }
+            }
             "record" => return self.erl_record(None, id, line, depth),
             "parenthesized_expression" | "list" | "tuple" | "binary_literal" => {
-                Node::bracket(parts.first().map_or(b"", |open| self.text(*open)), self.erl_pieces(&parts, depth))
+                let first = self.node(id).first_child;
+                let open = if first == NONE { b"".as_slice() } else { self.text(first) };
+                Node::bracket(open, self.erl_pieces_from(first, depth))
             }
-            "fun_reference" if parts.len() > 1 => return Expr::refer(self.erl_nested(parts[1], depth), line, end),
-            "catch_expression" if parts.len() > 1 => self.erl_nested(parts[1], depth).node,
-            "fun_expression" => Node::Fun(self.erl_clauses(&parts, depth)),
-            "begin_expression" => self.erl_body(&parts, line, depth).node,
-            "case_expression" if parts.len() > 1 => {
-                Node::Case(Box::new(self.erl_nested(parts[1], depth)), self.erl_clauses(&parts[2..], depth))
-            }
+            "fun_reference" => match self.erl_first(id).and_then(|first| self.erl_next(first)) {
+                Some(target) => return Expr::refer(self.erl_nested(target, depth), line, end),
+                None => Node::Constant,
+            },
+            "catch_expression" => match self.erl_first(id).and_then(|first| self.erl_next(first)) {
+                Some(target) => self.erl_nested(target, depth).node,
+                None => Node::Constant,
+            },
+            "fun_expression" => Node::Fun(self.erl_clauses_from(self.node(id).first_child, depth)),
+            "begin_expression" => self.erl_body_from(self.node(id).first_child, line, depth).node,
+            "case_expression" => match self.erl_first(id).and_then(|first| self.erl_next(first)) {
+                Some(of) => Node::Case(
+                    Box::new(self.erl_nested(of, depth)),
+                    self.erl_clauses_from(self.node(of).next_sibling, depth),
+                ),
+                None => Node::Constant,
+            },
             "if_expression" | "receive_expression" => {
-                Node::Case(Box::new(Expr::nothing(line, line)), self.erl_clauses(&parts, depth))
+                Node::Case(Box::new(Expr::nothing(line, line)), self.erl_clauses_from(self.node(id).first_child, depth))
             }
             "try_expression" | "maybe_expression" => {
-                let inner = ["clause", "handlers", "cleanup", "otherwise"];
-                let body: Vec<u32> = parts.iter().copied().filter(|part| !inner.contains(&self.kind(*part))).collect();
-                let last = self.erl_find(&parts, "cleanup");
-                Node::Try(Box::new(Try {
-                    body: self.erl_body(&body, line, depth),
-                    arms: self.erl_clauses(&parts, depth),
-                    handlers: clauses(if self.kind(id) == "try_expression" { "handlers" } else { "otherwise" }),
-                    last: last.map(|last| self.erl_body(&self.children(last), self.line(last), depth)),
-                }))
+                let handler_kind = if self.kind(id) == "try_expression" { "handlers" } else { "otherwise" };
+                let mut body_vals = Vec::new();
+                let mut body_last = NONE;
+                let mut arms = Vec::new();
+                let mut handlers = Vec::new();
+                let mut cleanup = NONE;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    let k = self.kind(child);
+                    if matches!(k, "clause" | "function_clause" | "test_clause" | "timeout") {
+                        arms.push(self.erl_clause(child, depth));
+                    } else if k == handler_kind {
+                        handlers = self.erl_clauses_from(self.node(child).first_child, depth);
+                    } else if k == "cleanup" {
+                        cleanup = child;
+                    } else if !matches!(k, "handlers" | "otherwise") {
+                        body_last = child;
+                        if self.erl_is_value(child) {
+                            body_vals.push(self.erl_nested(child, depth));
+                        }
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                let body_end = if body_last == NONE { line } else { self.end_line(body_last) };
+                let body = Expr::new(Node::Body(body_vals), line, body_end);
+                let last = (cleanup != NONE).then(|| self.erl_body_from(self.node(cleanup).first_child, self.line(cleanup), depth));
+                Node::Try(Box::new(Try { body, arms, handlers, last }))
             }
             _ => Node::Constant,
         };

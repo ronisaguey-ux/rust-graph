@@ -2,88 +2,90 @@
 //! and `src/deep_facts/erlang.rs` from the CST. What it records is in
 //! `erlang_record.rs`.
 
+use std::borrow::Cow;
+
 use super::fortran::MAX_DEPTH;
 
-pub(crate) struct Expr {
-    pub node: Node,
+pub(crate) struct Expr<'a> {
+    pub node: Node<'a>,
     pub line: u32,
     /// The last line it stands on.
     pub end: u32,
     height: u32,
 }
 
-pub(crate) enum Node {
+pub(crate) enum Node<'a> {
     /// A type, a character: names nothing.
     Constant,
     Number(usize),
-    Text(String),
-    Atom(String),
-    Variable(String),
+    Text(&'a [u8]),
+    Atom(Cow<'a, str>),
+    Variable(Cow<'a, str>),
     /// `?NAME`
-    Macro(String),
+    Macro(Cow<'a, str>),
     /// The sides of an operator that only combines them.
-    Merge(Vec<Expr>),
+    Merge(Vec<Expr<'a>>),
     /// `[a, b]`, `{a, b}`
-    List(Vec<Expr>),
+    List(Vec<Expr<'a>>),
     /// `(a)`, and what a `fun` is handed.
-    Group(Vec<Expr>),
-    Binary(Vec<Expr>),
+    Group(Vec<Expr<'a>>),
+    Binary(Vec<Expr<'a>>),
     /// `[a || b <- c, d]`: the result and what it is made from.
-    Comprehension(Vec<Expr>, Vec<Expr>),
+    Comprehension(Vec<Expr<'a>>, Vec<Expr<'a>>),
     /// `#r{a = 1}`, `X#{a => 1}`: what it starts from, and the fields.
-    Record(Option<Box<Expr>>, Vec<Expr>),
+    Record(Option<Box<Expr<'a>>>, Vec<Expr<'a>>),
     /// `X#r.a`
-    Field(Box<Expr>, String),
+    Field(Box<Expr<'a>>, Cow<'a, str>),
     /// `a:b`: a function of a module, or what a `catch` matches.
-    Remote(Box<Expr>, Box<Expr>),
-    Call(Box<Expr>, Vec<Expr>),
+    Remote(Box<Expr<'a>>, Box<Expr<'a>>),
+    Call(Box<Expr<'a>>, Vec<Expr<'a>>),
     /// `a => b`, and `a = b` in a record.
-    Pair(Box<Expr>, Box<Expr>),
-    Generator(Box<Expr>, Box<Expr>),
-    Match(Box<Expr>, Box<Expr>),
-    Body(Vec<Expr>),
+    Pair(Box<Expr<'a>>, Box<Expr<'a>>),
+    Generator(Box<Expr<'a>>, Box<Expr<'a>>),
+    Match(Box<Expr<'a>>, Box<Expr<'a>>),
+    Body(Vec<Expr<'a>>),
     /// What a `case` looks at, and its clauses. An `if` and a `receive` look at
     /// nothing.
-    Case(Box<Expr>, Vec<Clause>),
-    Try(Box<Try>),
-    Fun(Vec<Clause>),
+    Case(Box<Expr<'a>>, Vec<Clause<'a>>),
+    Try(Box<Try<'a>>),
+    Fun(Vec<Clause<'a>>),
     /// `fun f/1`, `fun m:f/1`
-    Refer(Box<Expr>),
-    Function(Vec<Clause>),
+    Refer(Box<Expr<'a>>),
+    Function(Vec<Clause<'a>>),
     /// `-name(...)`
-    Attribute(String, Vec<Expr>),
+    Attribute(Cow<'a, str>, Vec<Expr<'a>>),
 }
 
-pub(crate) struct Clause {
-    pub head: Option<Expr>,
-    pub tests: Vec<Expr>,
-    pub body: Option<Expr>,
+pub(crate) struct Clause<'a> {
+    pub head: Option<Expr<'a>>,
+    pub tests: Vec<Expr<'a>>,
+    pub body: Option<Expr<'a>>,
 }
 
 /// `try`, and `maybe`, whose `else` handles a match that failed.
-pub(crate) struct Try {
-    pub body: Expr,
-    pub arms: Vec<Clause>,
-    pub handlers: Vec<Clause>,
-    pub last: Option<Expr>,
+pub(crate) struct Try<'a> {
+    pub body: Expr<'a>,
+    pub arms: Vec<Clause<'a>>,
+    pub handlers: Vec<Clause<'a>>,
+    pub last: Option<Expr<'a>>,
 }
 
 /// What a bracket or an attribute holds, in order.
-pub(crate) enum Piece {
-    Value(Expr),
+pub(crate) enum Piece<'a> {
+    Value(Expr<'a>),
     Comma,
     Bars,
     /// A `;`, a `->`, a `when` or an operator without its sides.
     Other,
 }
 
-impl Clause {
-    fn each(&self, see: &mut dyn FnMut(&Expr)) {
+impl<'a> Clause<'a> {
+    fn each(&self, see: &mut dyn FnMut(&Expr<'a>)) {
         self.head.iter().chain(&self.tests).chain(&self.body).for_each(see);
     }
 
     /// What the function or the `fun` is handed.
-    pub(crate) fn args(&self) -> &[Expr] {
+    pub(crate) fn args(&self) -> &[Expr<'a>] {
         match self.head.as_ref().map(|head| &head.node) {
             Some(Node::Call(_, args) | Node::Group(args)) => args,
             _ => &[],
@@ -99,8 +101,8 @@ impl Clause {
     }
 }
 
-impl Node {
-    fn each(&self, see: &mut dyn FnMut(&Expr)) {
+impl<'a> Node<'a> {
+    fn each(&self, see: &mut dyn FnMut(&Expr<'a>)) {
         match self {
             Node::Constant | Node::Number(_) | Node::Text(_) | Node::Atom(_) | Node::Variable(_) | Node::Macro(_) => {}
             Node::Merge(items) | Node::List(items) | Node::Group(items) | Node::Binary(items) | Node::Body(items) => {
@@ -135,10 +137,10 @@ impl Node {
     }
 }
 
-impl Expr {
+impl<'a> Expr<'a> {
     /// Past `MAX_DEPTH` an expression names nothing, so no reader of the tree
     /// can run out of stack.
-    pub(crate) fn new(node: Node, line: u32, end: u32) -> Expr {
+    pub(crate) fn new(node: Node<'a>, line: u32, end: u32) -> Expr<'a> {
         let mut below = 0;
         node.each(&mut |inner| below = below.max(inner.height));
         if below >= MAX_DEPTH {
@@ -147,17 +149,17 @@ impl Expr {
         Expr { node, line, end, height: below + 1 }
     }
 
-    pub(crate) fn nothing(line: u32, end: u32) -> Expr {
+    pub(crate) fn nothing(line: u32, end: u32) -> Expr<'a> {
         Expr { node: Node::Constant, line, end, height: 1 }
     }
 
     /// `op inner`. An operator before a value leaves what it names the same.
-    pub(crate) fn prefixed(inner: Expr, line: u32) -> Expr {
+    pub(crate) fn prefixed(inner: Expr<'a>, line: u32) -> Expr<'a> {
         Expr { line, ..inner }
     }
 
     /// `left op right`. An operator chain of any length stays one level deep.
-    pub(crate) fn infix(op: &[u8], left: Expr, right: Expr) -> Expr {
+    pub(crate) fn infix(op: &[u8], left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
         let (line, end) = (left.line, right.end);
         let node = match op {
             // What stands after it is a type.
@@ -178,20 +180,31 @@ impl Expr {
     }
 
     /// `module:function`
-    pub(crate) fn remote(left: Expr, right: Expr) -> Expr {
+    pub(crate) fn remote(left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
         let (line, end) = (left.line, right.end);
         Expr::new(Node::Remote(Box::new(left), Box::new(right)), line, end)
     }
 
-    pub(crate) fn call(callee: Expr, pieces: Vec<Piece>, end: u32) -> Expr {
+    pub(crate) fn call(callee: Expr<'a>, pieces: Vec<Piece<'a>>, end: u32) -> Expr<'a> {
         let line = callee.line;
         Expr::new(Node::Call(Box::new(callee), listed(pieces)), line, end)
     }
 
-    /// `#name{...}` or `#name.field` after `base`.
-    pub(crate) fn record(base: Option<Expr>, fields: Option<Vec<Piece>>, field: Option<String>, line: u32, end: u32) -> Expr {
+    /// `#name{...}`, `#{K => V || ...}`, or `#name.field` after `base`.
+    pub(crate) fn record(
+        base: Option<Expr<'a>>,
+        fields: Option<Vec<Piece<'a>>>,
+        field: Option<Cow<'a, str>>,
+        line: u32,
+        end: u32,
+    ) -> Expr<'a> {
         let base = base.map(Box::new);
         let node = match (fields, field, base) {
+            (Some(mut fields), _, None) if fields.iter().any(|piece| matches!(piece, Piece::Bars)) => {
+                let bars = fields.iter().position(|piece| matches!(piece, Piece::Bars)).unwrap();
+                let parts = fields.split_off(bars);
+                Node::Comprehension(listed(fields), listed(parts))
+            }
             (Some(fields), _, base) => {
                 let fields = listed(fields).into_iter().map(|field| match field.node {
                     Node::Match(name, value) => Expr { node: Node::Pair(name, value), ..field },
@@ -208,14 +221,14 @@ impl Expr {
 
     /// `?line f(x)`: a macro without arguments is part of the text it stands
     /// before, and otherwise a remark about the code there.
-    pub(crate) fn after_macro(before: Expr, follower: Expr) -> Expr {
+    pub(crate) fn after_macro(before: Expr<'a>, follower: Expr<'a>) -> Expr<'a> {
         match follower.node {
             Node::Text(_) | Node::Macro(_) | Node::Merge(_) => Expr::infix(b"", before, follower),
             node => Expr { node, ..follower },
         }
     }
 
-    pub(crate) fn refer(inner: Expr, line: u32, end: u32) -> Expr {
+    pub(crate) fn refer(inner: Expr<'a>, line: u32, end: u32) -> Expr<'a> {
         let name = match inner.node {
             Node::Merge(mut parts) => parts.swap_remove(0),
             node => Expr { node, ..inner },
@@ -224,8 +237,12 @@ impl Expr {
     }
 
     /// `-name(a, b).`, `-name a.`: `text` is the `-` and the name.
-    pub(crate) fn attribute(text: &[u8], pieces: Vec<Piece>, line: u32, end: u32) -> Expr {
-        let name = String::from_utf8_lossy(text).trim_start_matches(|first: char| first == '-' || first <= ' ').to_string();
+    pub(crate) fn attribute(text: &'a [u8], pieces: Vec<Piece<'a>>, line: u32, end: u32) -> Expr<'a> {
+        let trimmed = match text.iter().position(|&b| b != b'-' && b > b' ') {
+            Some(at) => &text[at..],
+            None => b"",
+        };
+        let name = String::from_utf8_lossy(trimmed);
         let mut items = listed(pieces);
         if let [Expr { node: Node::Group(inner), .. }] = &mut items[..] {
             items = std::mem::take(inner);
@@ -234,7 +251,7 @@ impl Expr {
     }
 
     /// What is in the parentheses around one expression.
-    pub(crate) fn bare(&self) -> &Expr {
+    pub(crate) fn bare(&self) -> &Expr<'a> {
         match &self.node {
             Node::Group(items) if items.len() == 1 => items[0].bare(),
             _ => self,
@@ -244,15 +261,15 @@ impl Expr {
     /// The name that an atom, a variable or a macro is.
     pub(crate) fn name(&self) -> Option<&str> {
         match &self.bare().node {
-            Node::Atom(name) | Node::Variable(name) | Node::Macro(name) => Some(name),
+            Node::Atom(name) | Node::Variable(name) | Node::Macro(name) => Some(name.as_ref()),
             _ => None,
         }
     }
 
     /// The variables a pattern stores into.
-    pub(crate) fn declared(&self, names: &mut Vec<String>) {
+    pub(crate) fn declared<'b>(&'b self, names: &mut Vec<&'b str>) {
         match &self.node {
-            Node::Variable(name) if name != "_" && !names.contains(name) => names.push(name.clone()),
+            Node::Variable(name) if name != "_" && !names.contains(&name.as_ref()) => names.push(name.as_ref()),
             Node::Merge(items) | Node::List(items) | Node::Group(items) => items.iter().for_each(|item| item.declared(names)),
             // `<<Name:Size/binary>>` reads the size.
             Node::Binary(items) => items.iter().for_each(|item| item.sized().declared(names)),
@@ -267,7 +284,7 @@ impl Expr {
         }
     }
 
-    fn sized(&self) -> &Expr {
+    fn sized(&self) -> &Expr<'a> {
         match &self.node {
             Node::Merge(items) => items[0].sized(),
             Node::Remote(value, _) => value,
@@ -276,9 +293,9 @@ impl Expr {
     }
 }
 
-impl Node {
+impl<'a> Node<'a> {
     /// What a bracket that opens with `open` is.
-    pub(crate) fn bracket(open: &[u8], pieces: Vec<Piece>) -> Node {
+    pub(crate) fn bracket(open: &[u8], pieces: Vec<Piece<'a>>) -> Node<'a> {
         if let Some(bars) = pieces.iter().position(|piece| matches!(piece, Piece::Bars)) {
             let mut results = pieces;
             let parts = results.split_off(bars);
@@ -293,16 +310,16 @@ impl Node {
     }
 
     /// `f`, `'f'`, `F`
-    pub(crate) fn atom(text: &[u8]) -> Node {
+    pub(crate) fn atom(text: &'a [u8]) -> Node<'a> {
         Node::Atom(unquoted(text))
     }
 
-    pub(crate) fn variable(text: &[u8]) -> Node {
+    pub(crate) fn variable(text: &'a [u8]) -> Node<'a> {
         Node::Variable(unquoted(text))
     }
 
     /// `??NAME` is the text of an argument.
-    pub(crate) fn of_macro(text: &[u8]) -> Node {
+    pub(crate) fn of_macro(text: &'a [u8]) -> Node<'a> {
         match text {
             [b'?', b'?', ..] => Node::Constant,
             [_, name @ ..] => Node::Macro(unquoted(name.trim_ascii_start())),
@@ -310,24 +327,24 @@ impl Node {
         }
     }
 
-    pub(crate) fn constant(text: &[u8]) -> Node {
+    pub(crate) fn constant(text: &[u8]) -> Node<'a> {
         std::str::from_utf8(text).ok().and_then(|text| text.parse().ok()).map_or(Node::Constant, Node::Number)
     }
 
-    pub(crate) fn text(text: &[u8]) -> Node {
-        Node::Text(String::from_utf8_lossy(text).trim_matches('"').to_string())
+    pub(crate) fn text(text: &'a [u8]) -> Node<'a> {
+        Node::Text(text)
     }
 }
 
 /// A name without the quotes around it.
-pub(crate) fn unquoted(text: &[u8]) -> String {
+pub(crate) fn unquoted<'a>(text: &'a [u8]) -> Cow<'a, str> {
     let inner = text.strip_prefix(b"'").and_then(|text| text.strip_suffix(b"'")).unwrap_or(text);
-    String::from_utf8_lossy(inner).into_owned()
+    String::from_utf8_lossy(inner)
 }
 
 /// The expressions between the commas. `a when b` is one of them.
-fn listed(pieces: Vec<Piece>) -> Vec<Expr> {
-    let mut items: Vec<Expr> = Vec::new();
+fn listed<'a>(pieces: Vec<Piece<'a>>) -> Vec<Expr<'a>> {
+    let mut items: Vec<Expr<'a>> = Vec::new();
     let mut joins = false;
     for piece in pieces {
         match piece {

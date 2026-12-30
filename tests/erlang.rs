@@ -263,3 +263,94 @@ run(X) -> X.
         r#""name":"run","owner":"","file":"exported_macro.erl","line":4,"end_line":4,"kind":"function","lang":"ERL","params":["X"],"visibility":"public""#,
     ]);
 }
+
+#[test]
+fn map_comprehensions_and_map_generators_bind_keys_and_values() {
+    let body = r##"-module(maps_comp).
+f(Map, Key) ->
+    #{Key := Existing} = Map,
+    A = #{K => transform(V) || K := V <- Map, V > 0},
+    B = [combine(K, V) || K := V <:- Map],
+    {Existing, A, B}.
+"##;
+    let parsed = record("maps_comp.erl", body);
+    holds(&parsed, &[
+        // Map pattern `#{Key := Existing} = Map` binds only Existing (Key is matched, not declared).
+        r#"["a",3,["Existing"],["n","Map"],0]"#,
+        // Map comprehension evaluates generator before body and binds both K and V.
+        r#"["a",4,["K","V"],["n","Map"],0],["x",4,["n","V"]],["a",4,["A"],["m",[["n","K"],["c",0,0,[["n","V"]]]]],0]"#,
+        // Strict map generator in list comprehension also binds both K and V.
+        r#"["a",5,["K","V"],["n","Map"],0],["a",5,["B"],["c",1,0,[["n","K"],["n","V"]]],0]"#,
+    ]);
+    assert!(!parsed.contains(r#"["a",3,["Key""#), "map pattern key is not declared:\n{parsed}");
+}
+
+#[test]
+fn module_alias_macros_resolve_remote_calls_and_imports() {
+    let dir = std::env::temp_dir().join(format!("rg-erlang-{}-macro-mods", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    let files = [
+        (
+            "caller.erl",
+            r##"-module(caller).
+-define(WORKER, worker).
+-define(SELF, ?MODULE).
+-define(AMB, one).
+-define(AMB, two).
+
+run(X) ->
+    ?WORKER:do_work(X),
+    ?SELF:helper(X),
+    ?AMB:uncertain(X),
+    fun ?WORKER:do_work/1.
+
+helper(Y) -> Y.
+"##,
+        ),
+        (
+            "worker.erl",
+            "-module(worker).\n-export([do_work/1]).\ndo_work(X) -> X.\n",
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).expect("the sample is written");
+    }
+    let mut graphs = Vec::new();
+    for reader in readers() {
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+            .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", reader, "--stdout"])
+            .output()
+            .expect("the binary runs");
+        assert!(out.status.success(), "{reader} ends with {}", out.status);
+        let full = String::from_utf8(out.stdout).expect("UTF-8 output");
+        let rows = ["\"id\":", "\"module\":", "\"caller\":", "\"events\":"];
+        let kept: Vec<&str> = full.lines().filter(|line| rows.iter().any(|row| line.contains(row))).collect();
+        graphs.push(kept.join("\n"));
+    }
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(graphs.windows(2).all(|pair| pair[0] == pair[1]), "the readers differ:\n{}", graphs.join("\n\n"));
+    let graph = &graphs[0];
+    holds(graph, &[
+        r#""module":"worker","name":"","alias":"worker""#,
+        r#""caller":"caller.erl:run","callee":"worker.erl:do_work""#,
+        r#""caller":"caller.erl:run","callee":"caller.erl:helper""#,
+        r#"["AMB.uncertain",10"#,
+        r#"["n","worker.do_work"]"#,
+    ]);
+    assert!(!graph.contains(r#""module":"WORKER""#), "resolved macro should not emit WORKER module:\n{graph}");
+    assert!(!graph.contains(r#""module":"SELF""#), "self macro should not emit SELF module:\n{graph}");
+}
+
+#[test]
+fn native_record_defaults_record_calls() {
+    let body = r##"-module(native_rec).
+-record #vec{x = init(1), y = step(2)}.
+-record(classic, {z = legacy(3)}).
+"##;
+    let parsed = record("native_rec.erl", body);
+    holds(&parsed, &[
+        r#"["init",2"#,
+        r#"["step",2"#,
+        r#"["legacy",3"#,
+    ]);
+}
