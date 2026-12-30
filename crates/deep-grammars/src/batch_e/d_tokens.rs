@@ -15,6 +15,7 @@ use super::d_scan::{level, next, pairs, Level, Raw, Sort};
 
 /// What a token is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Class {
     Blank,
     Comment,
@@ -183,13 +184,22 @@ struct Cutter<'a> {
     found: Vec<Token>,
 }
 
-/// All tokens of `src`, one after the other and without gaps.
-pub fn cut(src: &[u8]) -> Vec<Token> {
-    let (mut code, mut gaps, mut start) = (Vec::new(), Vec::new(), 0);
+/// Classifies the non-trivia tokens of `src`, optionally collecting trivia gaps.
+fn classify(src: &[u8], collect_gaps: bool) -> (Vec<Token>, Vec<Raw>) {
+    let est = src.len() / 5 + 16;
+    let mut code = Vec::with_capacity(est);
+    let mut gaps = if collect_gaps { Vec::with_capacity(est) } else { Vec::new() };
+    let mut start = 0;
     while start < src.len() {
         let token = next(src, start);
         start = token.end;
-        if matches!(token.sort, Sort::Blank | Sort::Comment) { gaps.push(token) } else { code.push(token) }
+        if matches!(token.sort, Sort::Blank | Sort::Comment) {
+            if collect_gaps {
+                gaps.push(token);
+            }
+        } else {
+            code.push(token);
+        }
     }
     let mates = pairs(src, &code);
     let mut ends: Vec<usize> = (0..=code.len()).collect();
@@ -198,6 +208,7 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
             ends[index] = ends[mates[index].max(index) + 1];
         }
     }
+    let cap = code.len();
     let mut cutter = Cutter {
         src,
         code,
@@ -209,7 +220,7 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
         trailing: false,
         head: None,
         contract: false,
-        found: Vec::new(),
+        found: Vec::with_capacity(cap),
     };
     let mut index = 0;
     while index < cutter.code.len() {
@@ -219,8 +230,22 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
         cutter.follow(class, index, index + count);
         index += count;
     }
-    let (mut all, mut gaps) = (Vec::new(), gaps.into_iter().peekable());
-    for token in cutter.found {
+    (cutter.found, gaps)
+}
+
+/// Only the non-blank, non-comment tokens of `src`.
+#[allow(dead_code)]
+pub fn cut_code(src: &[u8]) -> Vec<Token> {
+    classify(src, false).0
+}
+
+/// All tokens of `src`, one after the other and without gaps.
+#[allow(dead_code)]
+pub fn cut(src: &[u8]) -> Vec<Token> {
+    let (found, gaps) = classify(src, true);
+    let mut all = Vec::with_capacity(found.len() + gaps.len());
+    let mut gaps = gaps.into_iter().peekable();
+    for token in found {
         while let Some(gap) = gaps.next_if(|gap| gap.start < token.end) {
             // A comment in `cast( /* a */ T)` is part of that token.
             if gap.start < token.start {
@@ -233,6 +258,7 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
     all
 }
 
+#[allow(dead_code)]
 fn trivia(gap: Raw) -> Token {
     let class = if gap.sort == Sort::Comment { Class::Comment } else { Class::Blank };
     Token { class, start: gap.start, end: gap.end }
@@ -570,7 +596,9 @@ impl<'a> Cutter<'a> {
         match word {
             b"module" => {}
             b"import" if after != b"(" => mode = Mode::Import,
-            b"public" if after == b"import" => (mode, count) = (Mode::Import, 2),
+            b"public" | b"static" if after == b"import" => (mode, count) = (Mode::Import, 2),
+            b"public" if after == b"static" && self.text(index + 2) == b"import" => (mode, count) = (Mode::Import, 3),
+            b"static" if after == b"public" && self.text(index + 2) == b"import" => (mode, count) = (Mode::Import, 3),
             b"struct" | b"class" | b"interface" | b"union" | b"template" => mode = Mode::Header,
             b"enum" if matches!(after, b"{" | b":") => mode = Mode::Values,
             b"enum" if self.is_name(index + 1) && matches!(self.text(index + 2), b"{" | b":" | b";") => mode = Mode::Values,
