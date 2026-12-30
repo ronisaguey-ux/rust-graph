@@ -348,6 +348,22 @@ func other() int { return 1 }
 }
 
 #[test]
+fn a_call_value_in_a_map_literal_is_a_call() {
+    let body = r#"func Main() {
+	m := map[string]bool{"a": shouldHaveOrphanFinalizer(1), "b": other(2)}
+	_ = m
+}
+func shouldHaveOrphanFinalizer(x int) bool { return true }
+func other(x int) bool { return true }
+"#;
+    both(
+        "map_call_values",
+        body,
+        &[r#"["shouldHaveOrphanFinalizer",3"#, r#"["other",3"#],
+    );
+}
+
+#[test]
 fn untyped_composite_literal_in_binary_and_paren_expressions() {
     let body = r#"func f(s [1]int, items [][1]int) {
 	_ = s == {1}

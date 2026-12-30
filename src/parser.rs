@@ -4827,6 +4827,9 @@ impl<'a> Parser<'a> {
             let prev_op = prev.map(|j| &toks[j]).filter(|t| t.kind == Kind::Op);
             if let Some(j) = next.map(|j| &toks[j]).filter(|t| t.kind == Kind::Op && self.raw(t) == b"(").map(|_| next.unwrap()) {
                 if let Some(close) = self.go_match(toks, j, end, b'(', b')') {
+                    if bare && !prev_op.is_some_and(|t| self.raw(t) == b".") {
+                        out.push((word.to_string(), token.line));
+                    }
                     self.go_scan_tokens(toks, j + 1, close, true, out);
                     at = close + 1;
                     continue;
