@@ -209,6 +209,26 @@ include("util.jl")
 }
 
 #[test]
+fn import_paths_keep_their_parenthesized_and_dotted_names() {
+    let body = r##"import A.B: C.d, e
+import A.B: C.d as x
+using X, Y: z
+import Foo: (@m)
+"##;
+    let rec = record("import_paths.jl", body);
+    holds(&rec, &[
+        r#""module":"A.B.C.d","name":"","alias":"d""#,
+        r#""module":"A.B.e","name":"","alias":"e""#,
+        r#""module":"A.B.C.d","name":"","alias":"x""#,
+        r#""module":"X","name":"","alias":"X""#,
+        r#""module":"Y.z","name":"","alias":"z""#,
+        r#""module":"Foo.@m","name":"","alias":"@m""#,
+    ]);
+    assert!(!rec.contains(r#""alias":"C.d""#), "a dotted import used the whole path as its alias:\n{rec}");
+    assert!(!rec.contains(r#""module":"Y","name":""#), "a colon path was split into separate imports:\n{rec}");
+}
+
+#[test]
 fn a_string_runs_only_what_it_interpolates() {
     let body = r##"s = "a $x b $(f(y)) \$z"
 r"no $(g(1))"
