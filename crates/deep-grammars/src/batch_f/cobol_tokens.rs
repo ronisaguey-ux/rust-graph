@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 
+#[allow(unused_imports)]
+pub use super::cobol_scan::joined;
 use super::cobol_scan::{scan, Piece, Sort};
 use super::cobol_words::Group;
 
@@ -805,5 +807,15 @@ mod tests {
     fn free_form_starts_anywhere() {
         let read = read("identification division.\nprogram-id. a.\nprocedure division.\nmain.\n  display 'x'.\n");
         assert!(read.ends_with("Paragraph‹main› Period‹.› Verb‹display› Text‹'x'› Period‹.›"), "{read}");
+    }
+
+    #[test]
+    fn acucobol_terminal_debug_lines_produce_no_stray_tokens() {
+        let src = "* ACU terminal format\nIDENTIFICATION DIVISION.\nPROGRAM-ID. P.\nPROCEDURE DIVISION.\n\\D    DISPLAY 'DBG'.\n\\d    STOP RUN.\n";
+        let out = read(src);
+        assert!(!out.contains("Stray"), "{out}");
+        assert!(out.contains("Verb‹DISPLAY› Text‹'DBG'›"), "{out}");
+        assert!(out.contains("Verb‹STOP› Word‹RUN›"), "{out}");
+        assert!(joined(src.as_bytes()).is_empty());
     }
 }

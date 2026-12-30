@@ -3,7 +3,7 @@
 //! `cobol_record.rs`.
 
 use super::cobol_record::Writer;
-use super::cobol_tree::{function, literal, name, reference, word, At, Items, Part};
+use super::cobol_tree::{function, level, literal, name, reference, word, At, Items, Part};
 use super::d_tree::Expr;
 use super::fortran::MAX_DEPTH;
 use super::Parser;
@@ -27,7 +27,7 @@ fn lines_in(text: &[u8]) -> u32 {
 impl Parser<'_> {
     pub(super) fn run_cobol(&mut self) {
         let found = cut(self.src);
-        let (mut toks, mut line) = (Vec::new(), 1);
+        let (mut toks, mut line) = (Vec::with_capacity(found.tokens.len() / 2), 1);
         for token in found.tokens {
             if !matches!(token.class, Class::Blank | Class::Comment) {
                 toks.push((token, line));
@@ -55,12 +55,12 @@ impl Reader<'_> {
     }
 
     /// What the next token says, also if it goes on in another line.
-    fn bump(&mut self) -> Vec<u8> {
-        let Some((token, line)) = self.toks.get(self.at).copied() else { return Vec::new() };
+    fn bump(&mut self) -> &[u8] {
+        let Some((token, line)) = self.toks.get(self.at).copied() else { return b"" };
         let text = &self.src[token.start..token.end];
         self.line = line + lines_in(text);
         self.at += 1;
-        self.joined.get(&token.start).cloned().unwrap_or_else(|| text.to_vec())
+        self.joined.get(&token.start).map_or(text, Vec::as_slice)
     }
 
     fn accept(&mut self, class: Class) -> bool {
@@ -82,38 +82,51 @@ impl Reader<'_> {
             let item = self.statement();
             return items.push(item);
         }
-        let text = self.bump();
         match class {
             Class::Section | Class::Paragraph => {
+                let unit = name(self.bump());
                 let parts = self.sentence();
                 let at = self.since(line);
                 match class {
-                    Class::Section => items.section(name(&text), parts, at),
-                    _ => items.paragraph(name(&text), at),
+                    Class::Section => items.section(unit, parts, at),
+                    _ => items.paragraph(unit, at),
                 }
             }
             Class::Program => {
+                self.bump();
                 self.accept(Class::Period);
                 let parts = self.sentence();
                 items.program(parts, self.since(line));
             }
             Class::End => {
+                self.bump();
                 let parts = self.sentence();
                 items.end(parts, self.since(line));
             }
             Class::Division => {
+                let div = word(self.bump());
                 let parts = self.sentence();
-                items.division(&word(&text), parts, self.since(line));
+                items.division(&div, parts, self.since(line));
             }
             Class::Level => {
+                let lvl = level(self.bump());
                 let parts = self.sentence();
-                items.data(parts, self.since(line));
+                items.data(lvl, parts, self.since(line));
             }
-            Class::Heading | Class::Entry => {
+            Class::Entry => {
+                let head = word(self.bump());
                 let parts = self.sentence();
-                items.other(parts, self.since(line));
+                items.entry(&head, parts, self.since(line));
             }
-            _ => items.other(Vec::new(), self.since(line)),
+            Class::Heading => {
+                let head = word(self.bump());
+                let parts = self.sentence();
+                items.heading(&head, parts, self.since(line));
+            }
+            _ => {
+                self.bump();
+                items.other(Vec::new(), self.since(line));
+            }
         }
     }
 
@@ -149,18 +162,18 @@ impl Reader<'_> {
             match class {
                 Class::Name => parts.push(Part::Value(self.reference())),
                 Class::Function => {
-                    let called = name(&self.bump());
+                    let called = name(self.bump());
                     let groups = self.groups();
                     parts.push(Part::Value(function(called, groups, line, self.line)));
                 }
-                Class::Word => parts.push(Part::Word(word(&self.bump()))),
-                Class::Operator => parts.push(Part::Mark(word(&self.bump()))),
+                Class::Word => parts.push(Part::Word(word(self.bump()))),
+                Class::Operator => parts.push(Part::Mark(word(self.bump()))),
                 Class::Constant => {
                     self.bump();
                     parts.push(Part::Value(Expr::nothing(line, self.line)));
                 }
                 Class::Text | Class::Broken => {
-                    let text = literal(&self.bump());
+                    let text = literal(self.bump());
                     parts.push(Part::Value(Expr::new(text, line, self.line)));
                 }
                 Class::Picture | Class::Pseudo => {
@@ -179,9 +192,9 @@ impl Reader<'_> {
 
     fn reference(&mut self) -> Expr {
         let line = self.here();
-        let mut names = vec![name(&self.bump())];
+        let mut names = vec![name(self.bump())];
         while self.accept(Class::Of) {
-            names.push(name(&self.bump()));
+            names.push(name(self.bump()));
         }
         let groups = self.groups();
         reference(&names, groups, line, self.line)
@@ -210,8 +223,8 @@ impl Reader<'_> {
     /// `COPY a REPLACING ==b== BY ==c==.`
     fn copy(&mut self) -> Expr {
         let line = self.here();
-        let copies = word(&self.bump()) == "COPY";
-        let text = if copies && matches!(self.class(), Some(Class::Name | Class::Text)) { self.bump() } else { Vec::new() };
+        let copies = word(self.bump()) == "COPY";
+        let text = if copies && matches!(self.class(), Some(Class::Name | Class::Text)) { self.bump().to_vec() } else { Vec::new() };
         while !matches!(self.class(), None | Some(Class::CopyEnd | Class::Copy | Class::Period)) && !self.is_statement() && self.is_part() {
             self.bump();
         }
@@ -257,7 +270,7 @@ impl Reader<'_> {
         let done = match self.class() {
             Some(Class::Copy) => self.copy(),
             Some(class) => {
-                let verb = word(&self.bump());
+                let verb = word(self.bump());
                 self.of(class, &verb, line)
             }
             None => Expr::nothing(line, line),

@@ -208,3 +208,118 @@ fn a_copybook_and_a_program_are_found_in_other_files() {
     ];
     all("copy", &files, &facts, &[r#""module":"y""#]);
 }
+
+#[test]
+fn data_division_hierarchy_and_condition_names() {
+    let body = r##"       IDENTIFICATION DIVISION.
+       PROGRAM-ID. HIER.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-REC.
+           05  WS-GROUP.
+               10  WS-LEAF PIC X(4).
+           05  FILLER.
+               10  WS-UNDER-FILLER PIC X(4).
+           05  WS-FLAG PIC X.
+               88  IS-YES VALUE 'Y'.
+               88  IS-NO  VALUE 'N'.
+           05  WS-CALLEE PIC X(8) VALUE 'HELPER'.
+       77  WS-CODE PIC 9.
+           88  CODE-OK VALUE 0.
+       PROCEDURE DIVISION.
+       MAIN.
+           MOVE 'A' TO WS-REC.
+           CALL WS-CALLEE USING WS-LEAF.
+           IF IS-YES AND CODE-OK
+               DISPLAY WS-UNDER-FILLER
+           END-IF.
+           STOP RUN.
+"##;
+    let facts = [
+        r#"["a",6,["ws-group"],["n","ws-rec"],0]"#,
+        r#"["a",7,["ws-leaf"],["n","ws-group"],0]"#,
+        r#"["a",9,["ws-under-filler"],["n","ws-rec"],0]"#,
+        r#"["a",10,["ws-flag"],["n","ws-rec"],0]"#,
+        r#"["a",11,["is-yes"],["n","ws-flag"],0]"#,
+        r#"["a",12,["is-no"],["n","ws-flag"],0]"#,
+        r#"["a",13,["ws-callee"],["n","ws-rec"],0]"#,
+        r#"["a",15,["code-ok"],["n","ws-code"],0]"#,
+        r#"["helper",19,null,null,0]"#,
+    ];
+    both("hierarchy", body, &facts, &[r#"["a",8,"#, r#"["a",14,"#]);
+}
+
+#[test]
+fn file_section_select_status_and_write_link() {
+    let body = r##"       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FILES.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT OUT-FILE ASSIGN TO 'out.dat'
+               FILE STATUS IS WS-STAT.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  OUT-FILE.
+       01  OUT-REC.
+           05  OUT-NAME PIC X(20).
+       WORKING-STORAGE SECTION.
+       01  WS-STAT PIC XX.
+       01  WS-IN   PIC X(20).
+       PROCEDURE DIVISION.
+       MAIN.
+           WRITE OUT-REC FROM WS-IN.
+           WRITE OUT-REC.
+           STOP RUN.
+"##;
+    let facts = [
+        r#"["a",6,["ws-stat"],["n","out-file"],0]"#,
+        r#"["a",11,["out-rec"],["n","out-file"],0]"#,
+        r#"["a",12,["out-name"],["n","out-rec"],0]"#,
+        r#"["a",18,["out-rec"],["n","ws-in"],0]"#,
+        r#"["a",18,["out-file"],["n","out-rec"],0]"#,
+        r#"["a",19,["out-file"],["n","out-rec"],0]"#,
+    ];
+    both("files", body, &facts, &[r#"["a",14,"#, r#"["a",15,"#]);
+}
+
+#[test]
+fn perform_thru_calls_intermediate_paragraphs() {
+    let body = r##"       IDENTIFICATION DIVISION.
+       PROGRAM-ID. THRUPROG.
+       PROCEDURE DIVISION.
+       MAIN.
+           PERFORM STEP-1 THRU STEP-3.
+           STOP RUN.
+       STEP-1.
+           MOVE 1 TO A.
+       STEP-2.
+           MOVE 2 TO B.
+       STEP-3.
+           EXIT.
+"##;
+    let facts = [
+        r#"["step-1",5,"a.cbl:thruprog.step-1",null,0]"#,
+        r#"["step-2",5,"a.cbl:thruprog.step-2",null,0]"#,
+        r#"["step-3",5,"a.cbl:thruprog.step-3",null,0]"#,
+    ];
+    both("thru", body, &facts, &[]);
+}
+
+#[test]
+fn acucobol_terminal_debug_lines_parse_without_fallback() {
+    let body = "* Sample ACU terminal format.\n\
+IDENTIFICATION DIVISION.\n\
+PROGRAM-ID. ACUDBG.\n\
+PROCEDURE DIVISION.\n\
+      DISPLAY 'OK'\n\
+      END-DISPLAY.\n\
+\\D    DISPLAY 'DBG'\n\
+\\D    END-DISPLAY.\n\
+      STOP RUN.\n";
+    let facts = [
+        r#""name":"acudbg","owner":"","file":"a.cbl""#,
+        r#"["r",9,0]"#,
+    ];
+    both("acudbg", body, &facts, &[]);
+}

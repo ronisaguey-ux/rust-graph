@@ -4,6 +4,7 @@
 //! and paragraphs are its own functions, which `PERFORM` and `GO TO` call. All
 //! data is of the program, so a paragraph is given nothing.
 
+use super::cobol_tree::CobolProgram;
 use super::d_tree::{Expr, Module, Node, Routine};
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
@@ -18,14 +19,17 @@ pub(crate) struct Writer<'s, S: Sink> {
     program: String,
 }
 
-/// Every name that a statement of `expr` stores into.
-fn stored(expr: &Expr, found: &mut HashSet<String>) {
+/// Every name that a statement of `expr` stores into (excluding a data item's
+/// own Data Division hierarchy declaration line).
+fn stored(expr: &Expr, fixed: &HashMap<String, (String, u32)>, found: &mut HashSet<String>) {
     if let Node::Assign(target, ..) = &expr.node {
         each_target(target, &mut |path, _| {
-            found.insert(path);
+            if fixed.get(&path).is_none_or(|(_, decl_line)| *decl_line != expr.line) {
+                found.insert(path);
+            }
         });
     }
-    expr.node.each(&mut |inner| stored(inner, found));
+    expr.node.each(&mut |inner| stored(inner, fixed, found));
 }
 
 /// The names in the target of an assignment, and whether each is only stored
@@ -43,13 +47,19 @@ fn each_target(target: &Expr, see: &mut dyn FnMut(String, bool)) {
 }
 
 impl<'s, S: Sink> Writer<'s, S> {
-    pub(crate) fn write(sink: &'s mut S, (program, mut fixed): (Expr, HashMap<String, String>)) {
-        if !fixed.is_empty() {
+    pub(crate) fn write(sink: &'s mut S, CobolProgram { body, fixed }: CobolProgram) {
+        let fixed = if fixed.is_empty() {
+            HashMap::new()
+        } else {
             let mut changed = HashSet::new();
-            stored(&program, &mut changed);
-            fixed.retain(|name, _| !changed.contains(name));
-        }
-        Writer { sink, fixed, program: String::new() }.statement(&program);
+            stored(&body, &fixed, &mut changed);
+            fixed
+                .into_iter()
+                .filter(|(name, _)| !changed.contains(name))
+                .map(|(name, (val, _))| (name, val))
+                .collect()
+        };
+        Writer { sink, fixed, program: String::new() }.statement(&body);
     }
 
     /// Reads an expression for its events.

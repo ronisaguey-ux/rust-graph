@@ -4,9 +4,9 @@
 //! `src/parser/cobol_record.rs`, for both readers.
 
 use super::*;
-use crate::lexer::cobol_tokens::cut;
+use crate::lexer::cobol_tokens::joined;
 use crate::parser::cobol_record::Writer;
-use crate::parser::cobol_tree::{function, literal, name, reference, word, At, Items, Part};
+use crate::parser::cobol_tree::{function, level, literal, name, reference, word, At, Items, Part};
 use crate::parser::d_tree::Expr;
 use crate::parser::fortran::MAX_DEPTH;
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ impl Walker<'_> {
         let mut items = Items::default();
         if !self.nodes.is_empty() {
             // Only a word that goes on in the next line says more than its bytes.
-            let joined = cut(self.src).joined;
+            let joined = joined(self.src);
             let reader = Reader { walker: self, joined };
             for id in reader.children(self.stack[0].node) {
                 reader.item(id, &mut items);
@@ -67,8 +67,9 @@ impl Reader<'_, '_> {
             "program_id" => items.program(self.parts(rest, 0), at),
             "end_marker" => items.end(self.parts(rest, 0), at),
             "division_header" => items.division(&word(first), self.parts(rest, 0), at),
-            "data_description" => items.data(self.parts(rest, 0), at),
-            "heading" | "entry" => items.other(self.parts(rest, 0), at),
+            "data_description" => items.data(level(first), self.parts(rest, 0), at),
+            "entry" => items.entry(&word(first), self.parts(rest, 0), at),
+            "heading" => items.heading(&word(first), self.parts(rest, 0), at),
             "ERROR" | "." => items.other(Vec::new(), at),
             _ => items.push(self.statement(id, 0)),
         }

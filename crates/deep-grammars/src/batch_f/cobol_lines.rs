@@ -48,6 +48,10 @@ fn trimmed(text: &[u8]) -> &[u8] {
     text.trim_ascii()
 }
 
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|part| part.eq_ignore_ascii_case(needle))
+}
+
 /// The bytes of each line without its break, with their start.
 fn split(src: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     let mut at = 0;
@@ -61,12 +65,11 @@ fn split(src: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
 
 /// `>>SOURCE FORMAT IS FREE`, `$SET SOURCEFORMAT"FREE"`
 fn stated(line: &[u8]) -> Option<bool> {
-    let line = trimmed(line).to_ascii_uppercase();
-    let is = |word: &[u8]| line.windows(word.len()).any(|part| part == word);
-    if !(line.starts_with(b">>") || line.starts_with(b"$")) || !is(b"SOURCE") {
+    let line = trimmed(line);
+    if !(line.starts_with(b">>") || line.starts_with(b"$")) || !contains_ignore_ascii_case(line, b"SOURCE") {
         return None;
     }
-    match (is(b"FREE"), is(b"FIXED")) {
+    match (contains_ignore_ascii_case(line, b"FREE"), contains_ignore_ascii_case(line, b"FIXED")) {
         (true, _) => Some(false),
         (_, true) => Some(true),
         _ => None,
@@ -135,39 +138,77 @@ fn is_directive(code: &[u8]) -> bool {
         return word.eq_ignore_ascii_case(b"CBL") || word.eq_ignore_ascii_case(b"CONTROL");
     }
     let end = code.iter().position(|byte| !byte.is_ascii_alphanumeric()).unwrap_or(code.len());
-    let (word, rest) = (code[..end].to_ascii_uppercase(), trimmed(&code[end..]));
-    match word.as_slice() {
-        b"CBL" | b"PROCESS" => code.get(end) == Some(&b' ') && !rest.is_empty() && !rest.starts_with(b"."),
-        b"EJECT" | b"SKIP1" | b"SKIP2" | b"SKIP3" => matches!(rest, b"" | b"."),
-        b"TITLE" => rest.starts_with(b"'") || rest.starts_with(b"\""),
-        _ => false,
+    let (word, rest) = (&code[..end], trimmed(&code[end..]));
+    if word.eq_ignore_ascii_case(b"CBL") || word.eq_ignore_ascii_case(b"PROCESS") {
+        code.get(end) == Some(&b' ') && !rest.is_empty() && !rest.starts_with(b".")
+    } else if word.eq_ignore_ascii_case(b"EJECT")
+        || word.eq_ignore_ascii_case(b"SKIP1")
+        || word.eq_ignore_ascii_case(b"SKIP2")
+        || word.eq_ignore_ascii_case(b"SKIP3")
+    {
+        matches!(rest, b"" | b".")
+    } else if word.eq_ignore_ascii_case(b"TITLE") {
+        rest.starts_with(b"'") || rest.starts_with(b"\"")
+    } else {
+        false
     }
+}
+
+/// Fast check for whether `src` may contain any continuation line (`-` in
+/// column 1 or column 7).
+pub fn has_continuation(src: &[u8]) -> bool {
+    for (_, line) in split(src) {
+        if line.first() == Some(&b'-') || line.get(column(line, NUMBERED)) == Some(&b'-') {
+            return true;
+        }
+    }
+    false
 }
 
 /// The lines, and whether they are of the fixed format.
 pub fn lines(src: &[u8]) -> (Vec<Line>, bool) {
     let fixed = is_fixed(src);
     let cut = fixed && has_labels(src);
-    let read = |(start, line): (usize, &[u8])| {
+    let mut out = Vec::with_capacity(src.len() / 48 + 1);
+    for (start, line) in split(src) {
         let end = start + line.len();
         let mark = column(line, if fixed { NUMBERED } else { 0 });
         let to = if cut { column(line, CARD) } else { line.len() };
         let first = line.get(mark).copied().unwrap_or(b' ');
+        // ACUCOBOL terminal format uses `\D` at column 1 for debugging lines.
+        let acu_debug = !fixed
+            && line.len() >= 2
+            && line[0] == b'\\'
+            && matches!(line[1], b'D' | b'd')
+            && line.get(2).is_none_or(u8::is_ascii_whitespace);
         // Before the mark there may be a tab, and the code follows at once.
-        let from = if fixed && first != b'\t' { (mark + 1).min(to) } else { mark.min(to) };
+        let from = if acu_debug {
+            2.min(to)
+        } else if fixed && first != b'\t' {
+            (mark + 1).min(to)
+        } else {
+            mark.min(to)
+        };
         let line_of = |kind, from: usize| Line { start, from: start + from, to: start + to.max(from), end, kind };
+        let mark_pos = mark.min(to);
         // A file of any format can have comments that start with the line.
-        if line.first() == Some(&b'*') || matches!(first, b'*' | b'/') || is_directive(&line[mark.min(to)..to]) || is_directive(&line[from..to]) {
-            return line_of(Kind::Skipped, line.len());
+        if line.first() == Some(&b'*')
+            || matches!(first, b'*' | b'/')
+            || is_directive(&line[from..to])
+            || (mark_pos != from && is_directive(&line[mark_pos..to]))
+        {
+            out.push(line_of(Kind::Skipped, line.len()));
+            continue;
         }
         // Without columns, `-` goes on with a text and nothing else.
         let goes_on = first == b'-' && (fixed || matches!(trimmed(&line[1..]).first(), Some(b'"' | b'\'')));
         let from = if goes_on { (mark + 1).min(to) } else { from };
-        match trimmed(&line[from..to]) {
+        let item = match trimmed(&line[from..to]) {
             [] => line_of(Kind::Skipped, line.len()),
             _ if goes_on => line_of(Kind::Continued, from),
             _ => line_of(Kind::Code, from),
-        }
-    };
-    (split(src).map(read).collect(), fixed)
+        };
+        out.push(item);
+    }
+    (out, fixed)
 }

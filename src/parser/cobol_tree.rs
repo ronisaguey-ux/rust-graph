@@ -28,6 +28,17 @@ pub(crate) fn word(text: &[u8]) -> String {
     String::from_utf8_lossy(text).to_uppercase()
 }
 
+/// Numeric level of a data description (`01`, `05`, `66`, `77`, `88`).
+pub(crate) fn level(text: &[u8]) -> u8 {
+    text.iter().fold(0u8, |acc, &byte| {
+        if byte.is_ascii_digit() {
+            acc.saturating_mul(10).saturating_add(byte - b'0')
+        } else {
+            acc
+        }
+    })
+}
+
 /// What stands in the quotes of `'ABC'`. Only a program or a method is meant by
 /// it, so the case of its letters says nothing.
 pub(crate) fn literal(text: &[u8]) -> Node {
@@ -54,14 +65,17 @@ pub(crate) fn function(name: String, groups: Vec<Vec<Part>>, line: u32, end: u32
     groups.fold(called, |base, group| Expr::new(Node::Index(Box::new(base), values(group)), line, end))
 }
 
-/// The values among the parts, each for itself.
-fn values(parts: Vec<Part>) -> Vec<Expr> {
-    let value = |part| match part {
+fn value_of(part: Part) -> Option<Expr> {
+    match part {
         Part::Value(value) | Part::Copy(value) => Some(value),
         Part::Group(parts, line, end) => Some(Expr::list(values(parts), false, line, end)),
         Part::Word(_) | Part::Mark(_) => None,
-    };
-    parts.into_iter().filter_map(value).collect()
+    }
+}
+
+/// The values among the parts, each for itself.
+fn values(parts: Vec<Part>) -> Vec<Expr> {
+    parts.into_iter().filter_map(value_of).collect()
 }
 
 /// The values among the parts; an operator makes one of its two sides.
@@ -73,7 +87,7 @@ fn combined(parts: Vec<Part>) -> Vec<Expr> {
             joins = true;
             continue;
         }
-        for value in values(vec![part]) {
+        if let Some(value) = value_of(part) {
             match found.pop_if(|_| joins) {
                 Some(left) => found.push(Expr::infix(left, value)),
                 None => found.push(value),
@@ -98,7 +112,7 @@ impl Clauses {
             };
             match (said, found.last_mut()) {
                 (Some(head), _) => found.push((head, Vec::new())),
-                (None, Some((_, held))) => held.append(&mut values(vec![part])),
+                (None, Some((_, held))) => if let Some(v) = value_of(part) { held.push(v); },
                 (None, None) => {}
             }
         }
@@ -220,9 +234,14 @@ impl At {
             "WRITE" | "REWRITE" | "RELEASE" => {
                 let mut of = Clauses::new(parts, &["FROM", "AFTER", "BEFORE"]);
                 let (record, from) = (of.take(&[""]), of.take(&["FROM"]));
-                let Some(Node::Name(name)) = record.first().filter(|_| !from.is_empty()).map(|record| &record.node) else { return self.merge(record) };
-                let written = self.expr(Node::Name(name.clone()));
-                self.body(vec![self.assign(record, from, false), written])
+                if let Some(Node::Name(name)) = record.first().map(|record| &record.node) {
+                    let written = self.expr(Node::Declared(None, name.clone()));
+                    if !from.is_empty() {
+                        return self.body(vec![self.assign(record, from, false), written]);
+                    }
+                    return written;
+                }
+                self.merge(record)
             }
             "CALL" | "INVOKE" => self.called(verb, Clauses::new(parts, &["USING", "RETURNING", "GIVING"])),
             "GO" => {
@@ -335,7 +354,15 @@ impl At {
             count.extend(held);
         }
         let calls: Vec<Expr> = self.calls(names).collect();
-        items.push(self.repeated(of, count, self.body(calls)));
+        let body = if calls.len() == 2 {
+            let mut iter = calls.into_iter();
+            let first = iter.next().unwrap();
+            let second = iter.next().unwrap();
+            self.expr(Node::Pair(Box::new(first), Box::new(second)))
+        } else {
+            self.body(calls)
+        };
+        items.push(self.repeated(of, count, body));
         Expr::list(items, true, self.line, self.end)
     }
 
@@ -453,8 +480,16 @@ impl At {
             match part {
                 Part::Word(word) => writes = word == "INTO" || (writes && word == "DIAGNOSTICS"),
                 Part::Mark(mark) if mark == "=" => writes = false,
-                part if writes => into.append(&mut values(vec![part])),
-                part => from.append(&mut values(vec![part])),
+                part if writes => {
+                    if let Some(v) = value_of(part) {
+                        into.push(v);
+                    }
+                }
+                part => {
+                    if let Some(v) = value_of(part) {
+                        from.push(v);
+                    }
+                }
             }
         }
         match callee {
@@ -473,7 +508,7 @@ impl At {
         for part in parts {
             match (part, options.last_mut()) {
                 (Part::Word(word), _) => options.push((word, Vec::new())),
-                (part, Some((_, held))) => held.append(&mut values(vec![part])),
+                (part, Some((_, held))) => if let Some(v) = value_of(part) { held.push(v); },
                 _ => {}
             }
         }
@@ -553,6 +588,94 @@ fn declared(names: Vec<Expr>) -> Vec<Expr> {
     names.iter().filter_map(|name| Some(Expr::declared(name.path()?.as_bytes(), name.line))).collect()
 }
 
+/// The finished COBOL program tree and its constant string initializers.
+pub(crate) struct CobolProgram {
+    pub body: Expr,
+    /// `(value, decl_line)` for each data item with a string `VALUE`, so Data
+    /// Division structural links at `decl_line` do not invalidate `CALL` targets.
+    pub fixed: HashMap<String, (String, u32)>,
+}
+
+/// Expands `PERFORM a THRU b` ranges into intermediate paragraphs and links
+/// `WRITE record` to its `FD`/`SD` file when declared in the same program.
+fn resolve_expr(expr: &mut Expr, units: &[String], record_files: &HashMap<String, String>) {
+    match &mut expr.node {
+        Node::Pair(first, second) => {
+            let (line, end) = (expr.line, expr.end);
+            let start_name = match &first.node {
+                Node::Call(callee, _) => callee.path(),
+                _ => None,
+            };
+            let end_name = match &second.node {
+                Node::Call(callee, _) => callee.path(),
+                _ => None,
+            };
+            let expanded = start_name.zip(end_name).and_then(|(s, e)| {
+                let i = units.iter().position(|u| u == &s)?;
+                let j = units.iter().position(|u| u == &e)?;
+                (i < j).then(|| &units[i..=j])
+            });
+            let calls: Vec<Expr> = if let Some(slice) = expanded {
+                let call_line = first.line;
+                slice
+                    .iter()
+                    .map(|name| {
+                        Expr::new(
+                            Node::Call(Box::new(Expr::new(Node::Name(name.clone()), call_line, call_line)), Vec::new()),
+                            line,
+                            end,
+                        )
+                    })
+                    .collect()
+            } else {
+                let mut f = Expr::nothing(line, end);
+                let mut s = Expr::nothing(line, end);
+                std::mem::swap(&mut f, first);
+                std::mem::swap(&mut s, second);
+                vec![f, s]
+            };
+            expr.node = Node::Body(calls);
+        }
+        Node::Declared(None, record) => {
+            let (line, end) = (expr.line, expr.end);
+            if let Some(file) = record_files.get(record.as_str()) {
+                let target = Box::new(Expr::new(Node::Name(file.clone()), line, end));
+                let value = Box::new(Expr::new(Node::Name(record.clone()), line, end));
+                expr.node = Node::Assign(target, value, false);
+            } else {
+                let name = std::mem::take(record);
+                expr.node = Node::Name(name);
+            }
+        }
+        Node::Body(items) | Node::Merge(items) => {
+            for item in items {
+                resolve_expr(item, units, record_files);
+            }
+        }
+        Node::Branch(arms) => {
+            for (test, arm) in arms {
+                if let Some(test) = test {
+                    resolve_expr(test, units, record_files);
+                }
+                resolve_expr(arm, units, record_files);
+            }
+        }
+        Node::While(test, body) => {
+            resolve_expr(test, units, record_files);
+            resolve_expr(body, units, record_files);
+        }
+        Node::Routine(routine) => {
+            // Nested programs (`!routine.silent`) are already resolved when closed.
+            if routine.silent {
+                for item in &mut routine.body {
+                    resolve_expr(item, units, record_files);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A program, a section or a paragraph that is read.
 struct Unit {
     kind: Kind,
@@ -561,6 +684,10 @@ struct Unit {
     params: Vec<Expr>,
     result: Option<Expr>,
     body: Vec<Expr>,
+    /// Ordered section/paragraph names inside this program (for `PERFORM THRU`).
+    units: Vec<String>,
+    /// `01` record name -> `FD`/`SD` file name inside this program.
+    record_files: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -578,21 +705,67 @@ pub(crate) struct Items {
     open: Vec<Unit>,
     /// The last line that belongs to what is open.
     last: u32,
-    /// The text each data item starts with.
-    pub fixed: HashMap<String, String>,
+    /// The text each data item starts with, and its declaration line.
+    pub fixed: HashMap<String, (String, u32)>,
+    /// Active Data Division group hierarchy (`01`..`49`).
+    levels: Vec<(u8, String)>,
+    /// Immediately preceding non-88/non-66 data item (parent of level `88`).
+    last_data: Option<String>,
+    /// Current `FD`/`SD` file in `FILE SECTION`.
+    current_file: Option<String>,
+    /// Top-level sections/paragraphs outside any `PROGRAM-ID` (copybooks).
+    top_units: Vec<String>,
+    /// Top-level `01` record -> `FD`/`SD` file mapping outside any `PROGRAM-ID`.
+    top_record_files: HashMap<String, String>,
 }
 
 impl Items {
+    fn reset_data_context(&mut self) {
+        self.levels.clear();
+        self.last_data = None;
+        self.current_file = None;
+    }
+
+    fn record_unit(&mut self, name: &str) {
+        if let Some(prog) = self.open.iter_mut().rev().find(|u| u.kind == Kind::Program) {
+            prog.units.push(name.to_string());
+        } else {
+            self.top_units.push(name.to_string());
+        }
+    }
+
+    fn record_file_link(&mut self, record: String, file: String) {
+        if let Some(prog) = self.open.iter_mut().rev().find(|u| u.kind == Kind::Program) {
+            prog.record_files.insert(record, file);
+        } else {
+            self.top_record_files.insert(record, file);
+        }
+    }
+
     fn unit(&mut self, kind: Kind, name: String, at: At) {
         self.last = at.end;
-        self.open.push(Unit { kind, name, line: at.line, params: Vec::new(), result: None, body: Vec::new() });
+        self.open.push(Unit {
+            kind,
+            name,
+            line: at.line,
+            params: Vec::new(),
+            result: None,
+            body: Vec::new(),
+            units: Vec::new(),
+            record_files: HashMap::new(),
+        });
     }
 
     /// Closes what is open down to a unit of `kind`, and those too.
     fn close(&mut self, kind: Kind) {
         while let Some(unit) = self.open.pop_if(|unit| unit.kind >= kind) {
-            let Unit { name, line, params, result, mut body, kind } = unit;
+            let Unit { name, line, params, result, mut body, kind, units, record_files } = unit;
             body.extend(result.map(|result| At { line: result.line, end: result.end }.leave(Some(result))));
+            if kind == Kind::Program {
+                for item in &mut body {
+                    resolve_expr(item, &units, &record_files);
+                }
+            }
             // A paragraph results in nothing, a program may.
             let routine = Routine { name: Some(name), params, body, silent: kind != Kind::Program };
             self.add(Expr::new(Node::Routine(Box::new(routine)), line, self.last));
@@ -617,17 +790,20 @@ impl Items {
     pub(crate) fn section(&mut self, name: String, parts: Vec<Part>, at: At) {
         self.close(Kind::Section);
         self.other(parts, at);
+        self.record_unit(&name);
         self.unit(Kind::Section, name, at);
     }
 
     pub(crate) fn paragraph(&mut self, name: String, at: At) {
         self.close(Kind::Paragraph);
+        self.record_unit(&name);
         self.unit(Kind::Paragraph, name, at);
     }
 
     /// `PROGRAM-ID. a.`
     pub(crate) fn program(&mut self, parts: Vec<Part>, at: At) {
         self.close(Kind::Section);
+        self.reset_data_context();
         if let Some(name) = values(parts).iter().find_map(said) {
             self.unit(Kind::Program, name, at);
         }
@@ -636,6 +812,7 @@ impl Items {
     /// `END PROGRAM a.`, `END DECLARATIVES.`
     pub(crate) fn end(&mut self, parts: Vec<Part>, at: At) {
         self.close(Kind::Section);
+        self.reset_data_context();
         self.last = at.end;
         let name = values(parts).iter().find_map(said);
         while name.as_ref().is_some_and(|name| self.open.iter().any(|unit| unit.name == *name)) {
@@ -646,6 +823,7 @@ impl Items {
     /// `PROCEDURE DIVISION USING a RETURNING b.`
     pub(crate) fn division(&mut self, name: &str, mut parts: Vec<Part>, at: At) {
         self.close(Kind::Section);
+        self.reset_data_context();
         copies(&mut parts).into_iter().for_each(|copy| self.push(copy));
         self.last = self.last.max(at.end);
         let Some(program) = self.open.last_mut().filter(|_| name == "PROCEDURE") else { return };
@@ -654,18 +832,104 @@ impl Items {
         program.result = of.take(&["RETURNING", "GIVING"]).into_iter().next();
     }
 
+    /// `WORKING-STORAGE SECTION.`, `FILE SECTION.`, `LINKAGE SECTION.`, etc.
+    pub(crate) fn heading(&mut self, _head: &str, parts: Vec<Part>, at: At) {
+        self.reset_data_context();
+        self.other(parts, at);
+    }
+
+    /// `SELECT file ... FILE STATUS IS stat.`, `FD file.`, `SD file.`
+    pub(crate) fn entry(&mut self, head: &str, mut parts: Vec<Part>, at: At) {
+        copies(&mut parts).into_iter().for_each(|copy| self.push(copy));
+        self.last = self.last.max(at.end);
+        match head {
+            "SELECT" => {
+                let mut of = Clauses::new(
+                    parts,
+                    &[
+                        "ASSIGN",
+                        "ORGANIZATION",
+                        "ACCESS",
+                        "RECORD",
+                        "ALTERNATE",
+                        "RELATIVE",
+                        "STATUS",
+                        "LOCK",
+                        "SHARING",
+                        "RESERVE",
+                        "PADDING",
+                        "COLLATING",
+                    ],
+                );
+                let (file, status) = (of.take(&[""]), of.take(&["STATUS"]));
+                if !file.is_empty() && !status.is_empty() {
+                    self.push(at.assign(status, file, false));
+                }
+            }
+            "FD" | "SD" => {
+                self.levels.clear();
+                self.last_data = None;
+                self.current_file = values(parts).into_iter().next().and_then(|expr| expr.path());
+            }
+            _ => {}
+        }
+    }
+
     /// `05 a REDEFINES b PIC X VALUE 'c'.`
-    pub(crate) fn data(&mut self, mut parts: Vec<Part>, at: At) {
+    pub(crate) fn data(&mut self, level: u8, mut parts: Vec<Part>, at: At) {
         copies(&mut parts).into_iter().for_each(|copy| self.push(copy));
         self.last = self.last.max(at.end);
         let mut of = Clauses::new(parts, &["REDEFINES", "RENAMES", "VALUE", "PIC", "PICTURE", "OCCURS", "USAGE", "INDEXED", "DEPENDING"]);
         let (named, other, value) = (of.take(&[""]), of.take(&["REDEFINES", "RENAMES"]), of.take(&["VALUE"]));
-        let Some(name) = named.first().and_then(Expr::path) else { return };
-        if let Some(Expr { node: Node::Text(text), .. }) = value.first() {
-            self.fixed.insert(name, text.clone());
-        }
-        if !other.is_empty() {
-            self.push(at.assign(named, other, false));
+        let name = named.first().and_then(Expr::path);
+        match level {
+            1..=49 => {
+                while self.levels.last().is_some_and(|(lvl, _)| *lvl >= level) {
+                    self.levels.pop();
+                }
+                let parent = self.levels.last().map(|(_, p)| p.clone());
+                let Some(name) = name else { return };
+                if let Some(Expr { node: Node::Text(text), .. }) = value.first() {
+                    self.fixed.insert(name.clone(), (text.clone(), at.line));
+                }
+                if !other.is_empty() {
+                    self.push(at.assign(named, other, false));
+                } else if let Some(parent) = parent {
+                    self.push(at.assign(named, vec![at.expr(Node::Name(parent))], false));
+                } else if level == 1 {
+                    if let Some(file) = self.current_file.clone() {
+                        self.record_file_link(name.clone(), file.clone());
+                        self.push(at.assign(named, vec![at.expr(Node::Name(file))], false));
+                    }
+                }
+                self.levels.push((level, name.clone()));
+                self.last_data = Some(name);
+            }
+            88 => {
+                if let (Some(_), Some(parent)) = (name, self.last_data.clone()) {
+                    self.push(at.assign(named, vec![at.expr(Node::Name(parent))], false));
+                }
+            }
+            77 => {
+                self.levels.clear();
+                let Some(name) = name else { return };
+                if let Some(Expr { node: Node::Text(text), .. }) = value.first() {
+                    self.fixed.insert(name.clone(), (text.clone(), at.line));
+                }
+                if !other.is_empty() {
+                    self.push(at.assign(named, other, false));
+                }
+                self.last_data = Some(name);
+            }
+            _ => {
+                let Some(name) = name else { return };
+                if let Some(Expr { node: Node::Text(text), .. }) = value.first() {
+                    self.fixed.insert(name, (text.clone(), at.line));
+                }
+                if !other.is_empty() {
+                    self.push(at.assign(named, other, false));
+                }
+            }
         }
     }
 
@@ -675,10 +939,13 @@ impl Items {
         self.last = self.last.max(at.end);
     }
 
-    pub(crate) fn finish(mut self, end: u32) -> (Expr, HashMap<String, String>) {
+    pub(crate) fn finish(mut self, end: u32) -> CobolProgram {
         while !self.open.is_empty() {
             self.close(Kind::Program);
         }
-        (Expr::body(self.done, 1, end), self.fixed)
+        for item in &mut self.done {
+            resolve_expr(item, &self.top_units, &self.top_record_files);
+        }
+        CobolProgram { body: Expr::body(self.done, 1, end), fixed: self.fixed }
     }
 }

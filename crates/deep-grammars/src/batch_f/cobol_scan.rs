@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use super::cobol_lines::{lines, Kind, Line};
+use super::cobol_lines::{has_continuation, lines, Kind, Line};
 use super::cobol_words::{known, Group};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,12 +76,35 @@ struct Scanner<'a> {
 
 pub fn scan(src: &[u8]) -> Scan {
     let (lines, fixed) = lines(src);
-    let scan = Scan { pieces: Vec::new(), joined: BTreeMap::new(), fixed };
+    let cap = lines.len().saturating_mul(4);
+    let scan = Scan { pieces: Vec::with_capacity(cap), joined: BTreeMap::new(), fixed };
     let mut scanner = Scanner { src, lines, line: 0, at: 0, around: Around::Code, scan };
     while scanner.line < scanner.lines.len() {
         scanner.line();
     }
     scanner.scan
+}
+
+/// Only the continued-token map, skipping the scan when `src` has no
+/// continuation lines.
+pub fn joined(src: &[u8]) -> BTreeMap<usize, Vec<u8>> {
+    if !has_continuation(src) {
+        return BTreeMap::new();
+    }
+    scan(src).joined
+}
+
+fn is_literal_prefix(word: &[u8]) -> bool {
+    matches!(word.len(), 1 | 2)
+        && (word.eq_ignore_ascii_case(b"X")
+            || word.eq_ignore_ascii_case(b"N")
+            || word.eq_ignore_ascii_case(b"NX")
+            || word.eq_ignore_ascii_case(b"B")
+            || word.eq_ignore_ascii_case(b"BX")
+            || word.eq_ignore_ascii_case(b"G")
+            || word.eq_ignore_ascii_case(b"H")
+            || word.eq_ignore_ascii_case(b"U")
+            || word.eq_ignore_ascii_case(b"Z"))
 }
 
 pub fn is_letter(byte: u8) -> bool {
@@ -253,8 +276,7 @@ impl Scanner<'_> {
             return self.push(at, number, Sort::Number);
         }
         // `X"0D"`, `N'a'`
-        let is_prefix = matches!(code.get(end), Some(b'"' | b'\''))
-            && matches!(code[at..end].to_ascii_uppercase().as_slice(), b"X" | b"N" | b"NX" | b"B" | b"BX" | b"G" | b"H" | b"U" | b"Z");
+        let is_prefix = matches!(code.get(end), Some(b'"' | b'\'')) && is_literal_prefix(&code[at..end]);
         if is_prefix {
             return self.text(at, end);
         }
