@@ -205,6 +205,40 @@ fn a_static_or_dynamic_property_is_named_without_its_sigil() {
 }
 
 #[test]
+fn attributes_do_not_run() {
+    let source = concat!(
+        "<?php\n",
+        "#[Attribute(Attribute::TARGET_CLASS)]\n",
+        "#[AsCommand(name: 'make:session-table', aliases: ['session:table'])]\n",
+        "class A\n",
+        "{\n",
+        "    #[Deprecated(since: '8.1')]\n",
+        "    #[ZendTestPropertyAttribute($attributeShouldNotBeRead)]\n",
+        "    public function f(#[Sensitive] string $x)\n",
+        "    {\n",
+        "        return $x;\n",
+        "    }\n",
+        "}\n",
+    );
+    let (lexer, deep) = records(source);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+    for reader in [&lexer, &deep] {
+        let class = reader.symbols.iter().find(|row| row.name == "A").expect("the class");
+        assert_eq!(class.line, 4);
+        let f = reader.symbols.iter().find(|row| row.name == "f").expect("the method");
+        assert_eq!(f.line, 8);
+        assert_eq!(f.params, vec!["x".to_string()]);
+        assert!(f.calls.is_empty(), "{:?}", f.calls);
+        assert_eq!(f.events, "[\"r\",10,[\"n\",\"x\"]]");
+        for symbol in reader.symbols.iter().filter(|row| row.name != "f") {
+            assert!(symbol.calls.is_empty(), "{}: {:?}", symbol.name, symbol.calls);
+            assert!(symbol.events.is_empty(), "{}: {}", symbol.name, symbol.events);
+        }
+    }
+}
+
+#[test]
 fn a_single_class_union_type_keeps_its_class() {
     let source = concat!(
         "<?php\n",
