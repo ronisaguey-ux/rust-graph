@@ -94,7 +94,7 @@ pub(crate) fn holes(text: &[u8], line: u32, depth: u32) -> Node {
 
 impl<'a> Reader<'a> {
     fn over(src: &'a [u8], mut line: u32, depth: u32) -> Reader<'a> {
-        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::with_capacity(src.len() / 6));
         let (mut start, first) = (0, line);
         while start < src.len() || cutter.owes() > 0 {
             let (class, end) = cutter.next(src, start);
@@ -120,12 +120,17 @@ impl<'a> Reader<'a> {
     }
 
     fn bump(&mut self) -> &'a [u8] {
-        let text = self.text();
         if let Some(token) = self.toks.get(self.at) {
-            self.line = token.line + breaks(text);
+            let text = &self.src[token.start..token.end];
+            self.line = match token.class {
+                Class::Newline | Class::Text | Class::Broken => token.line + breaks(text),
+                _ => token.line,
+            };
             self.at += 1;
+            text
+        } else {
+            b""
         }
-        text
     }
 
     fn accept(&mut self, class: Class) -> bool {
@@ -289,8 +294,17 @@ impl<'a> Reader<'a> {
 
     /// The statement that a word starts.
     fn keyword(&mut self, line: u32) -> Option<Expr> {
-        let word = self.bump().to_ascii_lowercase();
-        let found = match &word[..] {
+        let raw = self.bump();
+        let mut buf = [0u8; 16];
+        let word: &[u8] = if raw.len() <= buf.len() {
+            for (dst, &src) in buf.iter_mut().zip(raw) {
+                *dst = src.to_ascii_lowercase();
+            }
+            &buf[..raw.len()]
+        } else {
+            raw
+        };
+        let found = match word {
             b"if" => {
                 let test = self.given();
                 self.accept_word(b"then");
@@ -422,8 +436,8 @@ impl<'a> Reader<'a> {
     /// `Sub a(b As c) Handles d`, `Property a As b`, `Get`
     fn routine(&mut self) -> Expr {
         let line = self.here();
-        let word = self.bump().to_ascii_lowercase();
-        let mut found = Routine { name: Some(name(&word)), ..Routine::default() };
+        let word = self.bump();
+        let mut found = Routine { name: Some(name(word)), ..Routine::default() };
         if self.class() == Some(Class::Name) {
             found.name = Some(name(self.bump()));
         }
@@ -441,7 +455,11 @@ impl<'a> Reader<'a> {
                     self.bump();
                     self.value();
                 }
-                Some(Class::Keyword) if self.is_word(b"handles") || self.is_word(b"implements") => {
+                Some(Class::Keyword) if self.is_word(b"handles") => {
+                    self.bump();
+                    found.handles.extend(self.listed());
+                }
+                Some(Class::Keyword) if self.is_word(b"implements") => {
                     self.bump();
                     self.listed();
                 }
@@ -451,13 +469,13 @@ impl<'a> Reader<'a> {
         if let Some(items) = self.block() {
             found.body = Some(Expr::body(items, line, self.line));
         }
-        Expr::routine(&word, found, value, line, self.line)
+        Expr::routine(word, found, value, line, self.line)
     }
 
     /// `Class a(Of b)`, `Enum a As b`, `Namespace a.b`
     fn class_type(&mut self) -> Expr {
         let line = self.here();
-        let word = self.bump().to_ascii_lowercase();
+        let word = self.bump();
         let mut named = String::new();
         loop {
             match self.class() {
@@ -469,7 +487,7 @@ impl<'a> Reader<'a> {
             }
         }
         let items = self.block().unwrap_or_default();
-        Expr::class(&word, named, items, line, self.line)
+        Expr::class(word, named, items, line, self.line)
     }
 
     fn expression(&mut self, least: u8) -> Expr {

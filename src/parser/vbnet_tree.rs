@@ -85,6 +85,8 @@ pub(crate) struct Routine {
     pub body: Option<Expr>,
     /// The body holds the accessors of a property or an event.
     pub property: bool,
+    /// Events named in a `Handles a.b, c.d` clause.
+    pub handles: Vec<Expr>,
 }
 
 pub(crate) struct Type {
@@ -115,54 +117,90 @@ pub(crate) fn name(text: &[u8]) -> String {
         [head @ .., b'$' | b'%' | b'&' | b'!' | b'#' | b'@'] if !head.is_empty() => head,
         _ => text,
     };
-    let text = String::from_utf8_lossy(text).to_lowercase();
-    match &text[..] {
-        "me" | "myclass" => "self".to_string(),
-        _ => text,
+    if text.eq_ignore_ascii_case(b"me") || text.eq_ignore_ascii_case(b"myclass") {
+        return "self".to_string();
     }
+    if text.is_ascii() {
+        let mut out = String::with_capacity(text.len());
+        for &b in text {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+        return out;
+    }
+    String::from_utf8_lossy(text).to_lowercase()
 }
 
 impl Node {
-    fn each(&self, see: &mut dyn FnMut(&Expr)) {
+    fn max_height(&self) -> u32 {
         match self {
-            Node::Constant | Node::Name(_) | Node::Subject | Node::Import(_) => {}
-            Node::Return(inner) | Node::Clause(_, inner) => inner.iter().for_each(|inner| see(inner)),
+            Node::Constant | Node::Name(_) | Node::Subject | Node::Import(_) => 0,
+            Node::Return(inner) | Node::Clause(_, inner) => inner.as_ref().map_or(0, |e| e.height),
             Node::Merge(items) | Node::List(items) | Node::Declare(items) | Node::Query(items) | Node::Body(items) => {
-                items.iter().for_each(see);
+                items.iter().fold(0, |m, e| m.max(e.height))
             }
-            Node::Member(inner, ..) => see(inner),
+            Node::Member(inner, ..) => inner.height,
             Node::New(base, items) => {
-                base.iter().for_each(|base| see(base));
-                items.iter().for_each(see);
+                let mut m = base.as_ref().map_or(0, |e| e.height);
+                for e in items {
+                    m = m.max(e.height);
+                }
+                m
             }
             Node::Call(base, items) | Node::Array(base, items) | Node::Filled(base, items) => {
-                see(base);
-                items.iter().for_each(see);
-            }
-            Node::Typed(left, right) | Node::Named(left, right) | Node::Assign(left, right, _) => {
-                see(left);
-                see(right);
-            }
-            Node::While(left, right) | Node::Repeat(left, right) | Node::With(left, right) => {
-                see(left);
-                see(right);
-            }
-            Node::Routine(routine) => routine.params.iter().chain(&routine.result).chain(&routine.body).for_each(see),
-            Node::Type(of) => {
-                of.bases.iter().for_each(&mut *see);
-                see(&of.body);
-            }
-            Node::Branch(arms) => arms.iter().for_each(|(test, arm)| {
-                test.iter().for_each(&mut *see);
-                see(arm);
-            }),
-            Node::Try(parts) => {
-                see(&parts.body);
-                for (error, handler) in &parts.handlers {
-                    error.iter().for_each(&mut *see);
-                    see(handler);
+                let mut m = base.height;
+                for e in items {
+                    m = m.max(e.height);
                 }
-                parts.last.iter().for_each(see);
+                m
+            }
+            Node::Typed(left, right)
+            | Node::Named(left, right)
+            | Node::Assign(left, right, _)
+            | Node::While(left, right)
+            | Node::Repeat(left, right)
+            | Node::With(left, right) => left.height.max(right.height),
+            Node::Routine(routine) => {
+                let mut m = routine.result.as_ref().map_or(0, |e| e.height);
+                if let Some(body) = &routine.body {
+                    m = m.max(body.height);
+                }
+                for e in &routine.params {
+                    m = m.max(e.height);
+                }
+                for e in &routine.handles {
+                    m = m.max(e.height);
+                }
+                m
+            }
+            Node::Type(of) => {
+                let mut m = of.body.height;
+                for e in &of.bases {
+                    m = m.max(e.height);
+                }
+                m
+            }
+            Node::Branch(arms) => {
+                let mut m = 0;
+                for (test, arm) in arms {
+                    if let Some(t) = test {
+                        m = m.max(t.height);
+                    }
+                    m = m.max(arm.height);
+                }
+                m
+            }
+            Node::Try(parts) => {
+                let mut m = parts.body.height;
+                for (error, handler) in &parts.handlers {
+                    if let Some(e) = error {
+                        m = m.max(e.height);
+                    }
+                    m = m.max(handler.height);
+                }
+                if let Some(last) = &parts.last {
+                    m = m.max(last.height);
+                }
+                m
             }
         }
     }
@@ -172,8 +210,7 @@ impl Expr {
     /// Past `MAX_DEPTH` an expression names nothing, so no reader of the tree
     /// can run out of stack.
     pub(crate) fn new(node: Node, line: u32, end: u32) -> Expr {
-        let mut below = 0;
-        node.each(&mut |inner| below = below.max(inner.height));
+        let below = node.max_height();
         if below >= MAX_DEPTH {
             return Expr::nothing(line, end);
         }
@@ -284,10 +321,16 @@ impl Expr {
 
     /// What `Sub`, `Property`, `Event` or `Get` declares.
     pub(crate) fn routine(word: &[u8], routine: Routine, value: Option<Expr>, line: u32, end: u32) -> Expr {
-        match word {
-            b"property" => Expr::property(routine, value, line, end),
-            b"event" if routine.body.is_none() => Expr::nothing(line, end),
-            _ => Expr::new(Node::Routine(Box::new(Routine { property: word == b"event", ..routine })), line, end),
+        if word.eq_ignore_ascii_case(b"property") {
+            Expr::property(routine, value, line, end)
+        } else if word.eq_ignore_ascii_case(b"event") {
+            if routine.body.is_none() {
+                Expr::nothing(line, end)
+            } else {
+                Expr::new(Node::Routine(Box::new(Routine { property: true, ..routine })), line, end)
+            }
+        } else {
+            Expr::new(Node::Routine(Box::new(Routine { property: false, ..routine })), line, end)
         }
     }
 
@@ -324,11 +367,10 @@ impl Expr {
 
     /// What `Class`, `Enum` or `Namespace` declares.
     pub(crate) fn class(word: &[u8], name: String, items: Vec<Expr>, line: u32, end: u32) -> Expr {
-        let is_enum = word == b"enum";
-        let items = match word {
-            b"namespace" => return Expr::body(items, line, end),
-            _ => items,
-        };
+        if word.eq_ignore_ascii_case(b"namespace") {
+            return Expr::body(items, line, end);
+        }
+        let is_enum = word.eq_ignore_ascii_case(b"enum");
         let (mut bases, mut rest) = (Vec::new(), Vec::new());
         for item in items {
             match item.node {
