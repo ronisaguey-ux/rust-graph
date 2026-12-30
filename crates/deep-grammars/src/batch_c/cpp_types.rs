@@ -476,6 +476,9 @@ impl Brackets<'_> {
         let mut at = self.pointers(types.end);
         let named = matches!(self.kind(at), IDENT | LPAREN) && at < end;
         if named {
+            if self.kind(at) == LPAREN && !self.parameter_brackets(at) {
+                return None;
+            }
             at = self.declared(at);
         }
         at = self.abstract_end(at, true);
@@ -488,6 +491,66 @@ impl Brackets<'_> {
         let product = named && types.end + 1 < end && self.kind(types.end) != IDENT;
         let certain = types.specified && !(call && types.user.is_none()) || types.end < end && !product && !call;
         (at == end || self.kind(at) == ASSIGN).then_some(certain)
+    }
+
+    /// Whether the brackets at `open` after a type hold a declarator or the
+    /// parameters of a function type: `(*cb)(int)` and `(int, char)` do,
+    /// `(d.x)` does not.
+    fn parameter_brackets(&self, open: usize) -> bool {
+        self.declarator_bracket(open) || self.parameters(open, true)
+    }
+
+    /// Whether the brackets at `open` hold the declarator of a parameter:
+    /// `(x)`, `(*f)`, `(*f[3])`, `(WINAPI *f)`. Expressions such as `(d.x)`
+    /// are no declarator.
+    fn declarator_bracket(&self, open: usize) -> bool {
+        let (mut at, close) = (open + 1, self.mate(open));
+        if at >= close {
+            return at == close;
+        }
+        // `(WINAPI *cb)`: macro specifiers before the pointers.
+        while self.kind(at) == IDENT && matches!(self.kind(at + 1), STAR | AMP | ANDAND | IDENT | GLOBAL | KW_CONST | KW_VOLATILE) {
+            at = self.macro_end(at);
+        }
+        at = self.pointers(at);
+        if at < close {
+            at = match self.kind(at) {
+                LPAREN if self.opens(at) => {
+                    if !self.declarator_bracket(at) {
+                        return false;
+                    }
+                    self.past(at)
+                }
+                KW_OPERATOR => self.operator(at),
+                TILDE => at + 2,
+                IDENT | GLOBAL => {
+                    let end = self.declared(at);
+                    if end <= at {
+                        return false;
+                    }
+                    end
+                }
+                _ => return false,
+            };
+        }
+        loop {
+            if at >= close {
+                return at == close;
+            }
+            at = match self.kind(at) {
+                LBRACKET if self.opens(at) => self.past(at),
+                LPAREN if self.opens(at) => {
+                    if !self.parameters(at, true) {
+                        return false;
+                    }
+                    self.past(at)
+                }
+                KW_CONST | KW_CONSTEXPR | KW_VOLATILE | AMP | ANDAND | ELLIPSIS => at + 1,
+                KW_NOEXCEPT => self.macro_end(at),
+                _ if self.attribute(at) > at => self.attribute(at),
+                _ => return false,
+            };
+        }
     }
 
     /// The next `,` from `index` that is in no bracket, or the end of the list.

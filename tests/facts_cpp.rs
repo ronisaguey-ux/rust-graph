@@ -120,6 +120,26 @@ fn an_object_is_made_where_no_parameter_can_stand() {
     both("objects.cpp", body, &[r#"["a",2,["pack"]"#, r#"["a",3,["args"]"#, r#"["first",3"#, r#"["release",4"#]);
 }
 
+/// A parenthesized constructor argument that is no parameter declaration
+/// stays a construction: `typename T::U(d.str(e), e.len)` names no
+/// declarator, so the line keeps its value and calls.
+#[test]
+fn a_type_argument_that_is_no_declarator_is_constructed() {
+    let body = r##"template <typename BasicJsonType>
+void construct_leaf(const node &e, const document_data &d) {
+  BasicJsonType value(typename BasicJsonType::string_t(d.str(e), e.len));
+  use(value);
+}
+"##;
+    let audited = build("materialize.cpp", body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "materialize.cpp falls back:\n{audited}");
+    assert!(audited.contains(r#""recoveries":0"#), "materialize.cpp has recoveries:\n{audited}");
+    let deep = build("materialize.cpp", body, Some("--deep"));
+    for fact in [r#"["a",3,["value"]"#, r#"["d.str",3"#, r#"["e.len",3"#, r#"["use",4"#] {
+        assert!(deep.contains(fact), "--deep writes no {fact} in:\n{deep}");
+    }
+}
+
 /// Two headers of one function open one body.
 #[test]
 fn the_branches_of_an_if_may_be_pieces_of_a_function() {
