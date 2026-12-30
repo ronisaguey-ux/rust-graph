@@ -425,6 +425,8 @@ const FS_DEFS: &[Def] = &[
     Def { kind: "namespace_declaration", name: &["qualified_name", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "type_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: true },
     Def { kind: "let_binding", name: &["binding_pattern", "identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: false },
+    Def { kind: "member_declaration", name: &["member_name"], params: None, params_nth: 0, name_last: false, receiver: false, container: false },
+    Def { kind: "val_declaration", name: &["identifier"], params: None, params_nth: 0, name_last: false, receiver: false, container: false },
 ];
 const FS_CALLS: &[&str] = &["application"];
 const FS_IMPORTS: &[&str] = &["open_declaration"];

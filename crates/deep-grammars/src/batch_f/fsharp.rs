@@ -244,8 +244,8 @@ rust_graph_deep::grammar! { FSHARP {
         ["=" let_body | "with" _body [NEWLINE] | NEWLINE [block]],
     type_sig_block: INDENT _type_sig_line* DEDENT,
     _type_sig_line: NEWLINE | type_sig_block | _type [NEWLINE],
-    _member_target: &(IDENT ".") IDENT "." _member_name | _member_name,
-    _member_name: IDENT | parenthesized_pattern,
+    _member_target: &(IDENT ".") IDENT "." member_name | member_name,
+    member_name: IDENT | parenthesized_pattern,
     val_declaration: [KW_MOD] "val" _modifier* IDENT ":" _type ["=" let_body | NEWLINE],
     inherit_declaration: "inherit" _type [argument_list] [NEWLINE],
     interface_declaration: "interface" _type ["with" (NEWLINE block | _expression [NEWLINE]) | NEWLINE],
@@ -280,7 +280,7 @@ rust_graph_deep::grammar! { FSHARP {
     generic_type: "<" [_type ("," _type)* [NEWLINE] [type_constraints]] ">",
     parenthesized_type: "(" [_paren_type_inner] ")",
     _paren_type_inner:
-        [KW_MOD] KW_MEMBER _member_name ":" _type
+        [KW_MOD] KW_MEMBER member_name ":" _type
         | "new" ":" _type
         | _type (("," | OP) _type)*,
     function_type: "->" [NEWLINE] [_type],
