@@ -21,42 +21,47 @@ impl<'a> Walker<'a> {
             | "alias_qualified_type" | "element_access" => self.csharp_member(id),
             // `(name, Load(x))`, `[1, ..rest]`, `table[i, j]`: the values between
             // the commas.
-            "parenthesized_expression" if self.csharp_is_tuple(id) => {
-                let items: Vec<String> = self.csharp_operands(id).into_iter().map(|item| self.form(item)).collect();
-                format!("[\"t\",[{}]]", items.join(","))
-            }
+            "parenthesized_expression" if self.csharp_is_tuple(id) => self.csharp_wrap_children(id, 't', true),
             "tuple_type" | "tuple_designation" | "collection_expression" | "subscript" | "dimensions"
             | "arguments" | "formal_parameters" | "indexer_parameters" => {
-                let mut items = self.csharp_operands(id);
-                if let [list] = items[..] {
-                    if self.kind(list) == "collection_items" {
-                        items = self.csharp_operands(list);
-                    }
-                }
-                let items: Vec<String> = items.into_iter().map(|item| self.form(item)).collect();
-                if items.is_empty() { "0".to_string() } else { format!("[\"t\",[{}]]", items.join(",")) }
+                let target = match self.csharp_only_operand(id) {
+                    Some(list) if self.kind(list) == "collection_items" => list,
+                    _ => id,
+                };
+                self.csharp_wrap_children(target, 't', false)
             }
             // `string[] names = { "*" };`: a list, also of one value.
-            "array_initializer" => {
-                let items: Vec<String> = self.csharp_operands(id).into_iter().map(|item| self.form(item)).collect();
-                if items.is_empty() { "0".to_string() } else { format!("[\"m\",[{}]]", items.join(",")) }
-            }
+            "array_initializer" => self.csharp_wrap_children(id, 'm', false),
             // The body of a block lambda is statements, which the walk files.
             "block" => "0".to_string(),
             "lambda_expression" | "typed_lambda_expression" => {
-                self.csharp_operands(id).last().map_or_else(|| "0".to_string(), |&body| self.form(body))
+                self.csharp_last_operand(id).map_or_else(|| "0".to_string(), |body| self.form(body))
             }
             // `a + b + c + …` nests one level a term: read it as one list.
             "binary_expression" => {
                 let mut items = Vec::new();
                 let mut spine = id;
                 while self.kind(spine) == "binary_expression" {
-                    let mut operands = self.csharp_operands(spine);
-                    if operands.is_empty() {
+                    let mut first = NONE;
+                    let tail_start = items.len();
+                    let mut child = self.node(spine).first_child;
+                    while child != NONE {
+                        if self.csharp_carries_value(child) {
+                            if first == NONE {
+                                first = child;
+                            } else {
+                                items.push(child);
+                            }
+                        }
+                        child = self.node(child).next_sibling;
+                    }
+                    if first == NONE {
                         break;
                     }
-                    spine = operands.remove(0);
-                    items.extend(operands.into_iter().rev());
+                    if items.len() - tail_start > 1 {
+                        items[tail_start..].reverse();
+                    }
+                    spine = first;
                 }
                 items.push(spine);
                 items.reverse();
@@ -67,23 +72,23 @@ impl<'a> Walker<'a> {
             "query_expression" | "from_clause" | "let_clause" | "where_clause" | "join_clause" | "orderby_clause"
             | "select_clause" | "group_clause" | "query_continuation" => {
                 let mut parts = Vec::new();
-                for child in self.children(id) {
+                let mut child = self.node(id).first_child;
+                while child != NONE {
                     match self.leaf_name(child) {
                         Some(word) if self.is_layout(child) => parts.push(names_value(&[word])),
                         None if self.is_layout(child) => {}
                         _ => parts.push(self.form(child)),
                     }
+                    child = self.node(child).next_sibling;
                 }
                 merged(parts)
             }
+            "modifiers" | "type_parameter_constraints" => names_value(&self.c_words_of(id)),
             "attribute_section" => match self.csharp_attribute_section(id, false) {
                 text if text.is_empty() => "0".to_string(),
                 text => text,
             },
-            _ => {
-                let items = self.csharp_operands(id);
-                self.csharp_merge(&items)
-            }
+            _ => self.csharp_merge_children(id),
         })
     }
 
@@ -126,7 +131,18 @@ impl<'a> Walker<'a> {
                 return false;
             }
             "method_declaration" | "constructor_declaration" | "delegate_declaration" => {
-                if !self.children(id).into_iter().any(|child| matches!(self.kind(child), "block" | "=>")) {
+                let mut has_body = false;
+                let mut has_alt = false;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    match self.kind(child) {
+                        "block" | "=>" => has_body = true,
+                        "member_alternative" => has_alt = true,
+                        _ => {}
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                if !has_body || has_alt {
                     self.csharp_header_event(id);
                 }
                 return false;
@@ -146,10 +162,21 @@ impl<'a> Walker<'a> {
                     self.lexer_event(b'x', self.line(mark), &[], &value, false);
                 }
             }
-            "expression_statement" => return self.csharp_operands(id).first().is_some_and(|&value| {
+            "expression_statement" => return self.csharp_first_operand(id).is_some_and(|value| {
                 let line = self.line(id);
                 self.csharp_binding(value, line)
             }),
+            "closed_expression_statement" => {
+                if let Some(value) = self.csharp_first_operand(id) {
+                    let line = self.line(id);
+                    if !self.csharp_binding(value, line) {
+                        let form = self.form(value);
+                        if form != "0" {
+                            self.lexer_event(b'x', line, &[], &form, false);
+                        }
+                    }
+                }
+            }
             "for_statement" => {
                 let header = self.child_of_kind(id, "for_header").map(|header| self.children(header)).unwrap_or_default();
                 let mut parts = Vec::new();
@@ -196,7 +223,7 @@ impl<'a> Walker<'a> {
             }
             // `yield return x` is read as a return, `yield break` as its words.
             "yield_statement" if self.child_of_kind(id, "break").is_some() => {
-                self.lexer_event(b'x', self.line(id), &[], &names_value(&["break".to_string()]), false);
+                self.lexer_event(b'x', self.line(id), &[], "[\"n\",\"break\"]", false);
             }
             "yield_statement" => self.return_statement(id),
             // `using Pair = (string Key, int Count);` names a type no file declares.
@@ -307,13 +334,13 @@ impl<'a> Walker<'a> {
     fn csharp_bind(&mut self, target: String, value: u32) {
         let mut value = value;
         while !self.csharp_is_call(value) {
-            let Some(&first) = self.csharp_operands(value).first() else { return };
+            let Some(first) = self.csharp_first_operand(value) else { return };
             value = first;
         }
         if self.kind(value) != "object_creation" {
             return;
         }
-        let path = self.csharp_operands(value).first().map(|&made| self.path_of(made)).unwrap_or_default();
+        let path = self.csharp_first_operand(value).map(|made| self.path_of(made)).unwrap_or_default();
         let class = path.rsplit('.').next().unwrap_or("");
         if class.starts_with(|ch: char| ch.is_uppercase()) {
             self.facts.vars.push((target, class.to_string()));
@@ -622,16 +649,24 @@ impl<'a> Walker<'a> {
         if self.node(id).first_child == NONE {
             return Some(self.csharp_word(id).unwrap_or_default());
         }
-        let operands = self.csharp_operands(id);
-        Some(match (self.kind(id), &operands[..]) {
-            (
-                "member_access" | "conditional_member_access" | "alias_qualified_expression" | "qualified_type"
-                | "alias_qualified_type",
-                &[object, .., name],
-            ) => format!("{}.{}", self.path_of(object), self.path_of(name)),
-            ("element_access" | "generic_type" | "alternative_type" | "null_forgiving" | "nullable_type", &[object, ..])
-            | ("parenthesized_expression" | "parenthesized_type" | "typeof_expression", &[object])
-            | ("stackalloc_expression", &[_, object, ..]) => self.path_of(object),
+        Some(match self.kind(id) {
+            "member_access" | "conditional_member_access" | "alias_qualified_expression" | "qualified_type"
+            | "alias_qualified_type" => {
+                if let Some((object, name)) = self.csharp_first_last_operand(id) {
+                    format!("{}.{}", self.path_of(object), self.path_of(name))
+                } else {
+                    String::new()
+                }
+            }
+            "element_access" | "generic_type" | "alternative_type" | "null_forgiving" | "nullable_type" => {
+                self.csharp_first_operand(id).map_or_else(String::new, |object| self.path_of(object))
+            }
+            "parenthesized_expression" | "parenthesized_type" | "typeof_expression" => {
+                self.csharp_only_operand(id).map_or_else(String::new, |object| self.path_of(object))
+            }
+            "stackalloc_expression" => {
+                self.csharp_second_operand(id).map_or_else(String::new, |object| self.path_of(object))
+            }
             _ => String::new(),
         })
     }
@@ -661,7 +696,7 @@ impl<'a> Walker<'a> {
         match self.kind(id) {
             "invocation_expression" | "conditional_invocation" | "generic_invocation" | "nameof_expression" => true,
             // `new int[3]` makes an array and calls nothing.
-            "object_creation" => self.csharp_operands(id).first().is_some_and(|&made| self.kind(made) != "array_type"),
+            "object_creation" => self.csharp_first_operand(id).is_some_and(|made| self.kind(made) != "array_type"),
             _ => false,
         }
     }
@@ -717,13 +752,24 @@ impl<'a> Walker<'a> {
     }
 
     fn csharp_arguments(&mut self, list: u32) -> String {
-        let mut items = Vec::new();
-        for argument in self.csharp_operands(list) {
-            // `rows.Select(Load)` names the function it passes.
-            self.note_value_refs(argument);
-            items.push(self.form(argument));
+        let mut out = String::from("[");
+        let mut first = true;
+        let mut child = self.node(list).first_child;
+        while child != NONE {
+            let next = self.node(child).next_sibling;
+            if self.csharp_carries_value(child) {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                // `rows.Select(Load)` names the function it passes.
+                self.note_value_refs(child);
+                out.push_str(&self.form(child));
+            }
+            child = next;
         }
-        format!("[{}]", items.join(","))
+        out.push(']');
+        out
     }
 
     /// `store.Size`, `rows[i].Next`, `Load(x).Next`: the path, and the values
@@ -743,7 +789,7 @@ impl<'a> Walker<'a> {
     /// starts with.
     fn csharp_inner_values(&mut self, id: u32, values: &mut Vec<String>) {
         if self.node(id).first_child == NONE {
-            if self.csharp_word(id).is_none() {
+            if !self.csharp_has_word(id) {
                 values.push(self.form(id));
             }
             return;
@@ -751,37 +797,224 @@ impl<'a> Walker<'a> {
         match self.kind(id) {
             "member_access" | "conditional_member_access" | "alias_qualified_expression" | "qualified_type"
             | "alias_qualified_type" | "element_access" | "generic_type" | "null_forgiving" | "nullable_type" => {
-                for child in self.csharp_operands(id) {
-                    self.csharp_inner_values(child, values);
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    let next = self.node(child).next_sibling;
+                    if self.csharp_carries_value(child) {
+                        self.csharp_inner_values(child, values);
+                    }
+                    child = next;
                 }
             }
             "parenthesized_expression" | "parenthesized_type" if !self.path_of(id).is_empty() => {
-                for child in self.csharp_operands(id) {
-                    self.csharp_inner_values(child, values);
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    let next = self.node(child).next_sibling;
+                    if self.csharp_carries_value(child) {
+                        self.csharp_inner_values(child, values);
+                    }
+                    child = next;
                 }
             }
             _ => values.push(self.form(id)),
         }
     }
 
-    /// The children of a node that carry a value.
-    fn csharp_operands(&self, id: u32) -> Vec<u32> {
-        self.children(id).into_iter().filter(|&child| self.csharp_carries_value(child)).collect()
+    /// Zero-allocation check matching `csharp_word(id).is_some()`.
+    #[inline]
+    fn csharp_has_word(&self, id: u32) -> bool {
+        match self.kind(id) {
+            "this" | "bool" | "byte" | "sbyte" | "short" | "ushort" | "int" | "uint" | "long" | "ulong" | "char"
+            | "float" | "double" | "decimal" | "object" | "string" | "void" | "base" | "global" | "var" | "default"
+            | "switch" | "with" | "stackalloc" | "out" | "async" | "readonly" => true,
+            _ if self.is_layout(id) => false,
+            _ => self.leaf_name(id).is_some(),
+        }
     }
 
+    /// The children of a node that carry a value, collected in a single pass.
+    fn csharp_operands(&self, id: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                out.push(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
+    }
+
+    #[inline]
+    fn csharp_first_operand(&self, id: u32) -> Option<u32> {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                return Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
+    }
+
+    #[inline]
+    fn csharp_last_operand(&self, id: u32) -> Option<u32> {
+        let mut last = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                last = Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        last
+    }
+
+    #[inline]
+    fn csharp_only_operand(&self, id: u32) -> Option<u32> {
+        let mut found = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        found
+    }
+
+    #[inline]
+    fn csharp_second_operand(&self, id: u32) -> Option<u32> {
+        let mut seen = 0u8;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                seen += 1;
+                if seen == 2 {
+                    return Some(child);
+                }
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
+    }
+
+    #[inline]
+    fn csharp_first_last_operand(&self, id: u32) -> Option<(u32, u32)> {
+        let mut first = None;
+        let mut last = None;
+        let mut count = 0u32;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                if first.is_none() {
+                    first = Some(child);
+                }
+                last = Some(child);
+                count += 1;
+            }
+            child = self.node(child).next_sibling;
+        }
+        if count >= 2 { Some((first.unwrap(), last.unwrap())) } else { None }
+    }
+
+    #[inline]
     fn csharp_carries_value(&self, id: u32) -> bool {
-        !self.is_layout(id) || self.csharp_word(id).is_some() || self.kind(id) == "raw_string_literal"
+        !self.is_layout(id) || self.csharp_has_word(id) || self.kind(id) == "raw_string_literal"
+    }
+
+    fn csharp_wrap_children(&mut self, id: u32, tag: char, keep_empty: bool) -> String {
+        let mut out = String::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                if out.is_empty() {
+                    out.reserve(48);
+                    out.push_str("[\"");
+                    out.push(tag);
+                    out.push_str("\",[");
+                } else {
+                    out.push(',');
+                }
+                out.push_str(&self.form(child));
+            }
+            child = self.node(child).next_sibling;
+        }
+        if out.is_empty() {
+            if keep_empty { format!("[\"{tag}\",[]]") } else { "0".to_string() }
+        } else {
+            out.push_str("]]");
+            out
+        }
+    }
+
+    fn csharp_merge_children(&mut self, id: u32) -> String {
+        let mut first = NONE;
+        let mut second = NONE;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                if first == NONE {
+                    first = child;
+                } else {
+                    second = child;
+                    break;
+                }
+            }
+            child = self.node(child).next_sibling;
+        }
+        if first == NONE {
+            return "0".to_string();
+        }
+        if second == NONE {
+            return self.form(first);
+        }
+        let mut out = String::with_capacity(64);
+        out.push_str("[\"m\",[");
+        out.push_str(&self.form(first));
+        out.push(',');
+        out.push_str(&self.form(second));
+        child = self.node(second).next_sibling;
+        while child != NONE {
+            if self.csharp_carries_value(child) {
+                out.push(',');
+                out.push_str(&self.form(child));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out.push_str("]]");
+        out
     }
 
     fn csharp_merge(&mut self, items: &[u32]) -> String {
-        let parts = items.iter().map(|&item| self.form(item)).collect();
-        merged(parts)
+        match items {
+            [] => "0".to_string(),
+            [only] => self.form(*only),
+            [first, rest @ ..] => {
+                let mut out = String::with_capacity(items.len() * 16 + 8);
+                out.push_str("[\"m\",[");
+                out.push_str(&self.form(*first));
+                for &item in rest {
+                    out.push(',');
+                    out.push_str(&self.form(item));
+                }
+                out.push_str("]]");
+                out
+            }
+        }
     }
 
     /// `$"{Load(x)} of {total:n0}"`: the values in the holes of a string. The
     /// text is one token to the grammar, so each hole is parsed on its own.
     fn csharp_text(&mut self, id: u32) -> String {
-        let text = self.text(id).to_vec();
+        let raw = self.text(id);
+        if !raw.contains(&b'{') || !raw.contains(&b'$') {
+            return "0".to_string();
+        }
+        let text = raw.to_vec();
         let line = self.line(id);
         let mut parts = Vec::new();
         for (hole, offset) in string_holes(&text) {

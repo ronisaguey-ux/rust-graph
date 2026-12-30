@@ -1061,6 +1061,8 @@ pub fn lex(c: &mut Cursor) -> Kind {
             let line = c.since(start);
             if never_compiled(line) {
                 skip_branch(c);
+            } else if consume_branch_if_header(c, line) {
+                return COMMENT;
             } else if splits_fragment(c, line) {
                 return BRANCH;
             }
@@ -1235,6 +1237,214 @@ fn skip_branch(c: &mut Cursor) {
         }
         c.eat_while(|byte| byte != b'\n');
     }
+}
+
+/// When `#if ... else if (a && #else else if (b && #endif c)` repeats the
+/// `else if (` header inside `#else`/`#elif` right after `&&` or `||`, consume
+/// the repeated header through `(` as a `COMMENT` so parentheses stay balanced
+/// and the condition expression parses intact.
+fn consume_branch_if_header(c: &mut Cursor, line: &[u8]) -> bool {
+    if !matches!(c.previous(), ANDAND | OROR) || !matches!(directive(line).0, b"else" | b"elif") {
+        return false;
+    }
+    let rest = c.rest();
+    let mut i = 0;
+    loop {
+        while i < rest.len() && rest[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if rest.get(i..i + 2) == Some(b"//") || rest.get(i) == Some(&b'#') {
+            while i < rest.len() && rest[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if rest.get(i..i + 4) == Some(b"else") && !rest.get(i + 4).is_some_and(|&b| is_word_byte(b)) {
+        i += 4;
+        while i < rest.len() && rest[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    if rest.get(i..i + 2) != Some(b"if") || rest.get(i + 2).is_some_and(|&b| is_word_byte(b)) {
+        return false;
+    }
+    i += 2;
+    while i < rest.len() && rest[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if rest.get(i) != Some(&b'(') {
+        return false;
+    }
+    c.bump_n(i + 1);
+    true
+}
+
+/// Whether the closing `)` or `}` at `c.pos()` is a duplicate delimiter at the
+/// end of an `#else`/`#elif` branch whose matching opener was already closed by
+/// the preceding `#if` branch (e.g. `#if A true); #else false); #endif` or
+/// `#if DEBUG ... } else { ... } #else goto LDone; } #endif`).
+#[cold]
+#[inline(never)]
+fn redundant_branch_close(c: &Cursor, open: u8, close: u8) -> bool {
+    let rest = c.rest();
+    let mut i = 1;
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if close == b')' {
+        while i < rest.len() && rest[i] == b')' {
+            i += 1;
+            while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+        if rest.get(i) != Some(&b';') {
+            return false;
+        }
+        i += 1;
+    }
+    loop {
+        while i < rest.len() && rest[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if rest.get(i..i + 2) == Some(b"//") {
+            while i < rest.len() && rest[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if rest.get(i) != Some(&b'#') {
+        return false;
+    }
+    let dir_end = rest[i..].iter().position(|&b| b == b'\n').map_or(rest.len(), |n| i + n);
+    if !matches!(directive(&rest[i..dir_end]).0, b"endif" | b"else" | b"elif") {
+        return false;
+    }
+
+    // Scan backwards from c.pos() to locate the enclosing #else/#elif at depth 0,
+    // and ensure the matching #if was not skipped by never_compiled.
+    let before = &c.source()[..c.pos()];
+    let min_offset = before.len().saturating_sub(16 * 1024);
+    let mut line_end = before.len();
+    let mut pp_depth = 0u32;
+    let mut branch_start: Option<usize> = None;
+    let mut lines_checked = 0u32;
+    while line_end > min_offset && lines_checked < 256 {
+        lines_checked += 1;
+        let line_start = before[..line_end].iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
+        let trimmed = before[line_start..line_end].trim_ascii_start();
+        if trimmed.starts_with(b"#") {
+            match directive(trimmed).0 {
+                b"endif" => pp_depth += 1,
+                b"if" => {
+                    if pp_depth == 0 {
+                        if branch_start.is_none() || never_compiled(trimmed) {
+                            return false;
+                        }
+                        break;
+                    }
+                    pp_depth -= 1;
+                }
+                b"else" | b"elif" if pp_depth == 0 => {
+                    if branch_start.is_none() {
+                        branch_start = Some((line_end + 1).min(before.len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if line_start == 0 {
+            break;
+        }
+        line_end = line_start - 1;
+    }
+    let Some(start) = branch_start else {
+        return false;
+    };
+
+    // Count open/close balance inside the #else/#elif branch before c.pos().
+    let slice = &before[start..];
+    let mut depth = 0i32;
+    let mut j = 0;
+    let mut in_block_comment = false;
+    let mut at_line_start = true;
+    while j < slice.len() {
+        let b = slice[j];
+        if in_block_comment {
+            if b == b'*' && slice.get(j + 1) == Some(&b'/') {
+                in_block_comment = false;
+                j += 2;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if at_line_start {
+            if matches!(b, b' ' | b'\t' | b'\r') {
+                j += 1;
+                continue;
+            }
+            if b == b'#' {
+                while j < slice.len() && slice[j] != b'\n' {
+                    j += 1;
+                }
+                continue;
+            }
+            at_line_start = false;
+        }
+        if b == b'\n' {
+            at_line_start = true;
+            j += 1;
+            continue;
+        }
+        if b == b'/' && slice.get(j + 1) == Some(&b'/') {
+            while j < slice.len() && slice[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if b == b'/' && slice.get(j + 1) == Some(&b'*') {
+            in_block_comment = true;
+            j += 2;
+            continue;
+        }
+        if b == b'@' && slice.get(j + 1) == Some(&b'"') {
+            j += 2;
+            while j < slice.len() {
+                if slice[j] == b'"' {
+                    if slice.get(j + 1) == Some(&b'"') {
+                        j += 2;
+                    } else {
+                        j += 1;
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            j += 1;
+            while j < slice.len() && slice[j] != q {
+                j += if slice[j] == b'\\' { 2 } else { 1 };
+            }
+            j += 1;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+        }
+        j += 1;
+    }
+    depth <= 0
 }
 
 /// Whether the `#else` just read stands between two unfinished fragments: an
@@ -1769,10 +1979,12 @@ fn operator(c: &mut Cursor) -> Kind {
     let (a, b, d) = (c.peek(), c.peek_at(1), c.peek_at(2));
     let (kind, width) = match (a, b, d) {
         (b'(', _, _) => (LPAREN, 1),
+        (b')', b';' | b')' | b' ' | b'\t', _) => (if redundant_branch_close(c, b'(', b')') { COMMENT } else { RPAREN }, 1),
         (b')', _, _) => (RPAREN, 1),
         (b'[', _, _) => (LBRACKET, 1),
         (b']', _, _) => (RBRACKET, 1),
         (b'{', _, _) => (LBRACE, 1),
+        (b'}', b'\n' | b'\r' | b' ' | b'\t' | b'/' | b'#', _) => (if redundant_branch_close(c, b'{', b'}') { COMMENT } else { RBRACE }, 1),
         (b'}', _, _) => (RBRACE, 1),
         (b';', _, _) => (SEMI, 1),
         (b',', _, _) => (COMMA, 1),
@@ -2189,6 +2401,22 @@ mod tests {
             "class C { Exception F(bool ok, string p) => ok ?\n#if A\n    new Exception(p, null) :\n#else\n    new Exception(p) :\n#endif\n    new Exception(); }",
             // Split local declaration initializer vs return statement
             "class C { int F() {\n#if DEBUG\n    int r =\n#else\n    return\n#endif\n        G();\n#if DEBUG\n    return r;\n#endif\n} int G() => 1; }",
+        ] {
+            assert!(fixtures::clean(&CSHARP, source), "{source}");
+        }
+    }
+
+    #[test]
+    fn csharp_preprocessor_unbalanced_branches_parse() {
+        for source in [
+            // Repeated `else if (` header split across #if/#else after `&&`
+            "class C { bool M(int a, int b) {\n    if (a == 0) { return false; }\n#if MT\n    else if (a > 0 &&\n#else\n    else if (b == 0 &&\n#endif\n        Check(a))\n    { return true; }\n    return false;\n} bool Check(int x) => x > 0; }",
+            // Duplicate closing `);` in #else branch of an expression-bodied property
+            "class C {\n    private static bool Enabled => Read(\n        \"flag\",\n#if WASI\n        true);\n#else\n        false);\n#endif\n    static bool Read(string k, bool d) => d;\n}",
+            // Duplicate closing `}` in #else branch after `} else { ... }` in #if
+            "class C {\n    void M(bool ok) {\n        if (ok) {\n#if DEBUG\n            Work();\n        }\n        else {\n            Fail();\n        }\n#else\n            goto Done;\n        }\n#endif\n        if (ok) {\n            After();\n        }\n    Done:;\n    }\n    void Work() {} void Fail() {} void After() {}\n}",
+            // `#if false` skipped by never_compiled must keep `#else`'s closing `}`
+            "class C {\n    void M(bool ok) {\n        if (ok) {\n#if false\n            Work();\n        }\n#else\n            After();\n        }\n#endif\n    }\n    void Work() {} void After() {}\n}",
         ] {
             assert!(fixtures::clean(&CSHARP, source), "{source}");
         }

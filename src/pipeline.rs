@@ -3171,6 +3171,10 @@ return verdict(Some("symbol"), detail, accepted);
                         || is_method_declaration_line(&lexer.tag, &lines, call.line)
                         || is_member_signature_line(&lexer.tag, &lines, call.line, &name)
                         || (lexer.tag == "JAVA" && is_java_method_declaration(&lines, call.line, &name))
+                        || (lexer.tag == "CS"
+                            && deep.symbols.iter().any(|row| {
+                                row.kind == KIND_FUNCTION && row.line == call.line && leaf(&row.name) == leaf(&call.path)
+                            }))
                         || (matches!(lexer.tag.as_str(), "JAVA" | "SCALA" | "KT") && is_annotation_line(&lines, call.line))
                         // `error?: (e: any) => void`, `readonly x: T`,
                         // `constructor(...): Base`: a `.d.ts` member declares

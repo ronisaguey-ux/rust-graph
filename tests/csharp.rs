@@ -123,3 +123,84 @@ fn a_verbatim_name_is_not_a_keyword() {
     let facts = [r#"["n","this"]"#, r#"["kind"],["n","delegate.Method"]"#, r#"["o.event"]"#];
     check("verbatim", body, &facts, &[r#""name":"Value""#, r#""name":"kind""#, r#"["n","self"]"#, "@"]);
 }
+
+#[test]
+fn preprocessor_split_branches_keep_facts() {
+    let body = r##"class PreprocessorCases
+{
+#if NET
+    public object? Key
+#else
+    private object? Key
+#endif
+    { get; set; }
+
+    private static bool Enabled => Query(
+        "flag",
+#if WASI
+        true);
+#else
+        false);
+#endif
+
+#if NET
+    private readonly int _a;
+    public PreprocessorCases(int a)
+#else
+    private readonly long _a;
+    public PreprocessorCases(long a)
+#endif
+    {
+        _a = (int)a;
+    }
+
+    bool Check(int x, int y)
+    {
+        if (x == 0)
+        {
+            return false;
+        }
+#if MT
+        else if (x > 0 &&
+#else
+        else if (y == 0 &&
+#endif
+            TryStart(x))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    void Compute(bool ok)
+    {
+        if (ok)
+        {
+#if DEBUG
+            StepA();
+        }
+        else
+        {
+            StepB();
+        }
+#else
+            goto Done;
+        }
+#endif
+        if (ok)
+        {
+            AdjustDbl(1);
+        }
+    Done:;
+    }
+}
+"##;
+    let facts = [
+        r#"["n","private"]"#,
+        r#"["n","false"]"#,
+        r#""name":"PreprocessorCases""#,
+        r#"["TryStart","#,
+        r#"["AdjustDbl","#,
+    ];
+    check("preprocessor_split_branches", body, &facts, &[]);
+}
