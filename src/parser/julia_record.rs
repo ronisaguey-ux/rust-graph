@@ -467,17 +467,21 @@ impl<S: Sink> Writer<'_, S> {
     }
 
     fn import(&mut self, paths: &[Path], line: u32) {
-        let from = paths.first().filter(|path| path.from);
-        for path in &paths[usize::from(from.is_some())..] {
+        let mut from: Option<&Path> = None;
+        for path in paths {
+            if path.from {
+                from = Some(path);
+                continue;
+            }
             let module = match from {
-                Some(from) if from.module.ends_with('.') => format!("{}{}", from.module, path.module),
-                Some(from) => format!("{}.{}", from.module, path.module),
+                Some(base) if base.module.ends_with('.') => format!("{}{}", base.module, path.module),
+                Some(base) => format!("{}.{}", base.module, path.module),
                 None => path.module.clone(),
             };
-            let alias = match (&path.alias, from) {
-                (Some(alias), _) => alias.clone(),
-                (None, Some(_)) => path.module.clone(),
-                (None, None) => module.rsplit('.').next().unwrap_or_default().to_string(),
+            let alias = match &path.alias {
+                Some(alias) => alias.clone(),
+                // `import A.B: C.d` binds `d`, not the whole `C.d` path.
+                None => path.module.rsplit('.').next().unwrap_or_default().to_string(),
             };
             self.0.facts().imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
         }

@@ -245,9 +245,9 @@ impl Expr {
         }
     }
 
-    /// The name an import takes: `f`, `+`, `@m`.
+    /// The name an import takes: `f`, `+`, `@m`, also under parentheses.
     fn imported(&self) -> Option<String> {
-        match &self.node {
+        match &self.bare().node {
             Node::Macro(name, _) => Some(name.clone()),
             _ => self.name(),
         }
