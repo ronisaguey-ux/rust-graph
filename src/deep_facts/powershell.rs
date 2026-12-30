@@ -327,10 +327,12 @@ impl Walker<'_> {
 
     /// An expression, whose parts are all next to each other.
     fn ps_fold(&self, parts: &[u32], depth: u32) -> Expr {
-        let mut fold = Fold::new(parts.first().map_or(1, |first| self.line(*first)));
+        let mut last_end = parts.first().map_or(1, |first| self.line(*first));
+        let mut fold = Fold::new(last_end);
         let mut parts = parts.iter().copied();
         while let Some(part) = parts.next() {
             let (line, end) = (self.line(part), self.end_line(part));
+            last_end = end;
             match self.kind(part) {
                 "prefix_operator" => fold.prefix(self.text(part)),
                 "type_literal" => fold.cast(self.text(part), line),
@@ -352,7 +354,7 @@ impl Walker<'_> {
                 _ => fold.value(self.ps_primary(part, depth)),
             }
         }
-        fold.finish(1)
+        fold.finish(last_end)
     }
 
     fn ps_primary(&self, id: u32, depth: u32) -> Expr {
