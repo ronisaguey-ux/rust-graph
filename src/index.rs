@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::facts::{Facts, IMPORT_STAR, KIND_CLASS, KIND_MODULE};
+use crate::facts::{Facts, IMPORT_MODULE, IMPORT_STAR, KIND_CLASS, KIND_MODULE};
 
 pub fn hash(text: &str) -> u64 {
     let mut value = 0xcbf2_9ce4_8422_2325u64;
@@ -109,7 +109,7 @@ impl Index {
             self.stems.entry(hash(plain)).or_default().push(file);
         }
         self.file_start.push(self.rows.len() as u32);
-        let named = facts.imports.iter().filter(|import| import.kind != IMPORT_STAR);
+        let named = facts.imports.iter().filter(|import| import.kind == IMPORT_MODULE);
         self.bound.extend(named.map(|import| (hash(&import.alias) as u32, file)));
         for symbol in &facts.symbols {
             if symbol.kind == KIND_MODULE {

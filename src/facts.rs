@@ -32,6 +32,8 @@ pub struct Attr {
 
 pub const IMPORT_MODULE: u8 = 0;
 pub const IMPORT_STAR: u8 = 1;
+/// A name that a Haskell `hiding` list leaves out of its import.
+pub const IMPORT_HIDE: u8 = 2;
 
 #[derive(Default, Debug, Clone)]
 pub struct Import {
