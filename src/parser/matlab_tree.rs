@@ -8,12 +8,38 @@
 //! method that belongs to its class and to no object is `silent`.
 
 use super::d_tree::{Expr, Node, Routine, Type};
-use crate::lexer::matlab_scan::{scan, Sort};
+use crate::lexer::matlab_scan::scan;
+
+fn starts_word(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+}
+
+fn in_word(byte: u8) -> bool {
+    starts_word(byte) || byte.is_ascii_digit()
+}
 
 /// The words of `a.b`, without the blanks and the comments between them.
 fn words(raw: &[u8]) -> Vec<&[u8]> {
-    let named = scan(raw).code.into_iter().filter(|token| matches!(token.sort, Sort::Word | Sort::Keyword | Sort::Last));
-    named.map(|token| &raw[token.start..token.end]).collect()
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let byte = raw[i];
+        if byte == b'%' || byte == b'#' || raw[i..].starts_with(b"...") {
+            while i < raw.len() && raw[i] != b'\n' {
+                i += 1;
+            }
+        } else if starts_word(byte) {
+            let start = i;
+            i += 1;
+            while i < raw.len() && in_word(raw[i]) {
+                i += 1;
+            }
+            out.push(&raw[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn name(raw: &[u8]) -> String {
@@ -101,6 +127,9 @@ pub(crate) fn class(name: Option<&[u8]>, bases: Vec<Expr>, body: Expr, line: u32
 
 /// `methods (Static)`: true if they belong to no object.
 fn is_static(attributes: &[u8]) -> bool {
+    if !attributes.windows(6).any(|window| window.eq_ignore_ascii_case(b"static")) {
+        return false;
+    }
     let code = scan(attributes).code;
     let text = |index: usize| code.get(index).map_or(&b""[..], |token| &attributes[token.start..token.end]);
     let found = (1..code.len()).find(|index| text(*index).eq_ignore_ascii_case(b"static"));

@@ -233,3 +233,23 @@ fn damage_costs_only_what_it_stands_in() {
         }
     }
 }
+
+#[test]
+fn do_and_until_work_as_matlab_identifiers_and_octave_loops() {
+    let body = r##"function out = step (dz, dn, dv, do)
+  until = norm ([dz; dn; dv; do]);
+  do = until + 1;
+  out = do;
+  i = 0;
+  do
+    i = i + 1;
+  until (i >= out)
+end
+"##;
+    let facts = [
+        r#""name":"step","owner":"","file":"a.m","line":1,"end_line":9"#,
+        r#""params":["dz","dn","dv","do"]"#,
+        r#"["norm",2,null,null,0]"#,
+    ];
+    both("do_until", body, &facts, &[]);
+}
