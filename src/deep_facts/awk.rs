@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::parser::awk_record::Writer;
-use crate::parser::awk_tree::{bare, directive, exit, field, got, named, prefixed, printed, program, routine, rule};
+use crate::parser::awk_tree::{bare, directive, exit, field, got, named, prefixed, printed, program, routine, rule, string_text};
 use crate::parser::d_tree::{Expr, Node};
 use crate::parser::fortran::MAX_DEPTH;
 
@@ -176,7 +176,13 @@ impl Walker<'_> {
             "block" | "begin_block" | "end_block" | "beginfile_block" | "endfile_block" => {
                 return Expr::new(Node::Body(self.awk_children_items(id, depth)), line, end);
             }
-            "constant" | "bad_string" => return Expr::nothing(line, end),
+            "constant" => {
+                return match string_text(self.text(id)) {
+                    Some(text) => Expr::new(Node::Text(text), line, end),
+                    None => Expr::nothing(line, end),
+                };
+            }
+            "bad_string" => return Expr::nothing(line, end),
             _ => {}
         }
         let parts = self.children(id);

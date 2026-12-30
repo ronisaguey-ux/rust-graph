@@ -44,9 +44,14 @@ pub(crate) fn field(inner: Expr, whole: bool, line: u32, end: u32) -> Expr {
 /// `op inner`. `@a(b)` calls the function whose name is in `a`.
 pub(crate) fn prefixed(op: &[u8], inner: Expr, line: u32, end: u32) -> Expr {
     match inner.node {
-        Node::Call(callee, args) if op == b"@" => Expr::new(Node::Merge(std::iter::once(*callee).chain(args).collect()), line, end),
+        Node::Call(callee, args) if op == b"@" => Expr::new(Node::Instance(callee, args), line, end),
         node => Expr { node, ..inner }.marked(op, line, end),
     }
+}
+
+/// The text inside a string literal token, if the token is one.
+pub(crate) fn string_text(raw: &[u8]) -> Option<String> {
+    (raw.len() >= 2 && raw.first() == Some(&b'"') && raw.last() == Some(&b'"')).then(|| unquote(raw))
 }
 
 /// `length`
