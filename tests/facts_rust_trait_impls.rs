@@ -11,6 +11,7 @@
 //! method, never every impl of it.
 //!
 //! Run with `cargo test --features "deep parser" --test facts_rust_trait_impls`.
+#![cfg(all(feature = "deep", feature = "parser"))]
 
 use std::fs;
 use std::path::PathBuf;
