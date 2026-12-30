@@ -95,12 +95,14 @@ impl Walker<'_> {
     }
 
     /// The values and the statements among `parts`, without what separates or
-    /// encloses them. The words before a function say who can use it.
+    /// encloses them. The words before a function say who can use it; an
+    /// attribute declares it and does not run.
     fn php_items(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
         let (mut items, mut modifiers) = (Vec::new(), Vec::new());
         for part in parts.iter().copied() {
             match self.kind(part) {
                 "modifier" => modifiers.push(self.text(part)),
+                "attributes" => {}
                 _ if self.php_is_value(part) => {
                     let mut item = self.php_nested(part, depth);
                     item.shown |= self.kind(part) == "function_declaration" && is_shown(&modifiers);
@@ -123,8 +125,7 @@ impl Walker<'_> {
 
     /// The items of a bracket, where attributes say nothing that runs.
     fn php_plain(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        let parts: Vec<u32> = parts.iter().copied().filter(|part| self.kind(*part) != "attributes").collect();
-        self.php_items(&parts, depth)
+        self.php_items(parts, depth)
     }
 
     fn php_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
@@ -261,7 +262,8 @@ impl Walker<'_> {
             "throw_expression" => return thrown(self.php_last(&parts, depth), line, end),
             "include_expression" => return included(self.php_last(&parts, depth), line, end),
             "new_expression" => return self.php_instance(&parts, line, end, depth),
-            "attributes" | "parenthesized_expression" => return Expr::list(items(), false, line, end),
+            "attributes" => return Expr::nothing(line, end),
+            "parenthesized_expression" => return Expr::list(items(), false, line, end),
             "echo_statement" | "static_statement" | "const_declaration" => return Expr::list(items(), true, line, end),
             "expression_statement" | "property_declaration" => {
                 let hooks = self.php_find(&parts, "hooks");
