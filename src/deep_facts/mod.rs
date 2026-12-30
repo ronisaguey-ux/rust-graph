@@ -2793,6 +2793,9 @@ impl<'a> Walker<'a> {
         if self.language.name == "csharp" && self.csharp_enter(id) {
             return;
         }
+        if self.language.name == "fsharp" && self.fsharp_enter(id) {
+            return;
+        }
         if let Some(def) = self.kinds.definitions.iter().find(|def| def.kind == kind) {
             self.open_definition(id, def);
             if self.language.name == "csharp" && !def.container {
@@ -5277,6 +5280,9 @@ impl<'a> Walker<'a> {
         }
         if self.is_kotlin() {
             return self.kotlin_form(id);
+        }
+        if self.language.name == "fsharp" {
+            return self.fsharp_form(id);
         }
         None
     }

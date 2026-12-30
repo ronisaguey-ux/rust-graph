@@ -4450,15 +4450,25 @@ impl<'a> Walker<'a> {
     // -- imports ------------------------------------------------------------
 
     pub(crate) fn augment_fsharp(&mut self) {
-        let src = std::str::from_utf8(self.src).unwrap_or("").to_string();
+        use std::borrow::Cow;
+        use std::fmt::Write as _;
+        let src = std::str::from_utf8(self.src).unwrap_or("");
         let raw_lines: Vec<&str> = src.lines().collect();
         let n_lines = raw_lines.len();
-        let mut code_lines: Vec<String> = Vec::with_capacity(n_lines);
+        let mut code_lines: Vec<Cow<'_, str>> = Vec::with_capacity(n_lines);
         let mut block_comment = 0i32;
         let mut in_triple = false;
         let mut in_verbatim = false;
         for raw_line in &raw_lines {
             let bytes = raw_line.as_bytes();
+            if block_comment == 0
+                && !in_triple
+                && !in_verbatim
+                && !bytes.iter().any(|&b| matches!(b, b'"' | b'/' | b'('))
+            {
+                code_lines.push(Cow::Borrowed(*raw_line));
+                continue;
+            }
             let mut code = String::with_capacity(bytes.len());
             let mut i = 0;
             let mut in_str = false;
@@ -4553,7 +4563,7 @@ impl<'a> Walker<'a> {
                 code.push(bytes[i] as char);
                 i += 1;
             }
-            code_lines.push(code);
+            code_lines.push(Cow::Owned(code));
         }
 
         // Pass 1: Imports (`open ...`), Symbols (`let ...`, `member x.Foo`), Vars
@@ -4841,16 +4851,19 @@ impl<'a> Walker<'a> {
         };
 
         // Pass 2a: Calls (`ident(`, `Mod.fn(`, ML apply-calls, `this.X` -> `self.X`)
-        let existing_cst_calls: Vec<std::collections::HashMap<u32, Vec<String>>> = self
+        let existing_cst_calls: Vec<Option<std::collections::HashMap<u32, Vec<String>>>> = self
             .facts
             .symbols
             .iter()
             .map(|sym| {
+                if sym.calls.is_empty() {
+                    return None;
+                }
                 let mut by_line: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
                 for call in &sym.calls {
                     by_line.entry(call.line).or_default().push(call.path.clone());
                 }
-                by_line
+                Some(by_line)
             })
             .collect();
         for idx in 0..n_lines {
@@ -4920,7 +4933,8 @@ impl<'a> Walker<'a> {
             for c in &line_calls {
                 for &si in &targets_syms {
                     let exists = existing_cst_calls[si]
-                        .get(&line)
+                        .as_ref()
+                        .and_then(|m| m.get(&line))
                         .is_some_and(|paths| paths.iter().any(|p| p == c));
                     if !exists {
                         self.facts.symbols[si].calls.push(Call { path: c.clone(), line });
@@ -4929,12 +4943,7 @@ impl<'a> Walker<'a> {
             }
         }
 
-        let mut safe_call_idx: Vec<usize> = Vec::with_capacity(self.facts.symbols.len());
-        for sym in &mut self.facts.symbols {
-            let pos = sym.calls.len();
-            sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
-            safe_call_idx.push(pos);
-        }
+        let mut safe_call_idx: Vec<Option<usize>> = vec![None; self.facts.symbols.len()];
 
         // Pass 2b: Per-line flat x/r/a events (tight 5-line lookahead + `this` -> `self`)
         let mut next_code_indent = vec![0usize; n_lines];
@@ -4947,12 +4956,11 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        let push_ev = |events: &mut String, ev: &str| {
-            if !events.is_empty() {
-                events.push(',');
-            }
-            events.push_str(ev);
-        };
+        let mut base_joined = String::with_capacity(256);
+        let mut seen_parts: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(32);
+        let mut combined = String::with_capacity(256);
+        let mut encoded_targets: Vec<String> = Vec::with_capacity(4);
+        let mut wrapped = String::with_capacity(512);
         for idx in 0..n_lines {
             let line = (idx + 1) as u32;
             let code_tr = code_lines[idx].trim();
@@ -4960,44 +4968,47 @@ impl<'a> Walker<'a> {
                 continue;
             }
             let targets_syms = enclosing_syms(line);
-            let mut parts: Vec<String> = Vec::new();
-            let mut seen_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+            base_joined.clear();
+            seen_parts.clear();
+            let mut parts_len = 0usize;
             let mut call_hints = 0usize;
-            let mut push_tok = |parts: &mut Vec<String>, s: &str| {
+            let mut push_tok = |base_joined: &mut String, parts_len: &mut usize, s: &str| {
                 let s = s.trim_start_matches('\'');
                 if s.is_empty() || !s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
                     return;
                 }
-                let mut atom = String::from("[\"n\",");
-                push_string(&mut atom, s);
-                atom.push(']');
-                if seen_parts.insert(atom.clone()) {
-                    parts.push(atom);
-                }
+                let mut emit_name = |name: &str| {
+                    if !seen_parts.contains(name) {
+                        seen_parts.insert(name.to_string());
+                        if !base_joined.is_empty() {
+                            base_joined.push(',');
+                        }
+                        base_joined.push_str("[\"n\",");
+                        push_string(base_joined, name);
+                        base_joined.push(']');
+                        *parts_len += 1;
+                    }
+                };
+                emit_name(s);
                 let trimmed_prime = s.trim_end_matches('\'');
                 if trimmed_prime != s && !trimmed_prime.is_empty() {
-                    let mut pa = String::from("[\"n\",");
-                    push_string(&mut pa, trimmed_prime);
-                    pa.push(']');
-                    if seen_parts.insert(pa.clone()) {
-                        parts.push(pa);
-                    }
+                    emit_name(trimmed_prime);
                 }
                 if s == "this" {
-                    let sa = "[\"n\",\"self\"]".to_string();
-                    if seen_parts.insert(sa.clone()) { parts.push(sa); }
+                    emit_name("self");
                 } else if let Some(rest) = s.strip_prefix("this.") {
-                    let mut sa = String::from("[\"n\",");
-                    push_string(&mut sa, &format!("self.{rest}"));
-                    sa.push(']');
-                    if seen_parts.insert(sa.clone()) { parts.push(sa); }
+                    let mut self_name = String::with_capacity(5 + rest.len());
+                    self_name.push_str("self.");
+                    self_name.push_str(rest);
+                    emit_name(&self_name);
                 }
             };
-            let mut combined = if raw_lines[idx].contains("$\"") || raw_lines[idx].contains("\"\"\"") {
-                String::from(raw_lines[idx].trim())
+            combined.clear();
+            if raw_lines[idx].contains("$\"") || raw_lines[idx].contains("\"\"\"") {
+                combined.push_str(raw_lines[idx].trim());
             } else {
-                String::from(code_tr)
-            };
+                combined.push_str(code_tr);
+            }
             let mut depth = 0i32;
             for &b in code_tr.as_bytes() {
                 match b {
@@ -5051,10 +5062,10 @@ impl<'a> Walker<'a> {
             for raw_tok in combined.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '\'')) {
                 let tok = raw_tok.trim_matches('.').trim_start_matches('\'');
                 if tok.is_empty() { continue; }
-                push_tok(&mut parts, tok);
+                push_tok(&mut base_joined, &mut parts_len, tok);
                 if tok.contains('.') {
                     for seg in tok.split('.') {
-                        push_tok(&mut parts, seg);
+                        push_tok(&mut base_joined, &mut parts_len, seg);
                     }
                 }
             }
@@ -5071,7 +5082,7 @@ impl<'a> Walker<'a> {
                         .map(|w| w.trim_matches('.').trim_start_matches('\''))
                         .find(|w| !w.is_empty());
                     if let (Some(l), Some(r)) = (lhs_cons, rhs_cons) {
-                        push_tok(&mut parts, &format!("{l}.{r}"));
+                        push_tok(&mut base_joined, &mut parts_len, &format!("{l}.{r}"));
                     }
                     rest = after;
                 }
@@ -5289,10 +5300,10 @@ impl<'a> Walker<'a> {
                                     for raw_tok in kt.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '\'')) {
                                         let tok = raw_tok.trim_matches(['.', '\'']);
                                         if tok.is_empty() { continue; }
-                                        push_tok(&mut parts, tok);
+                                        push_tok(&mut base_joined, &mut parts_len, tok);
                                         if tok.contains('.') {
                                             for seg in tok.split('.') {
-                                                push_tok(&mut parts, seg);
+                                                push_tok(&mut base_joined, &mut parts_len, seg);
                                             }
                                         }
                                     }
@@ -5377,41 +5388,54 @@ impl<'a> Walker<'a> {
                     break;
                 }
             }
-            let base_joined = parts.join(",");
-            let n_calls = (call_hints + parts.len() / 2 + 4).clamp(5, 24);
+            let n_calls = (call_hints + parts_len / 2 + 4).clamp(5, 24);
             let cur_ind = raw_lines[idx].len() - raw_lines[idx].trim_start().len();
             let emit_return = next_code_indent[idx] <= cur_ind
                 || code_tr.contains("return")
                 || code_tr.ends_with("= function")
                 || (code_tr.contains("= ") && (code_tr.starts_with("let ") || code_tr.starts_with("and ")));
+            // Pre-encode assignment target lists once per line (shared across target symbols).
+            encoded_targets.clear();
+            for tlist in &a_targets {
+                let mut tj = String::with_capacity(tlist.len() * 12);
+                for (ti, t) in tlist.iter().enumerate() {
+                    if ti > 0 {
+                        tj.push(',');
+                    }
+                    push_string(&mut tj, t);
+                }
+                encoded_targets.push(tj);
+            }
+            wrapped.clear();
             for &si in &targets_syms {
-                let ci = safe_call_idx[si];
-                let first_call = if base_joined.is_empty() {
-                    format!("[\"c\",{ci},0,[0]]")
-                } else {
-                    format!("[\"c\",{ci},0,[{base_joined},0]]")
-                };
-                let call_atom = format!("[\"c\",{ci},0,[0]]");
-                let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + 2);
-                tail_parts.push(&first_call);
+                let ci = *safe_call_idx[si].get_or_insert_with(|| {
+                    let sym = &mut self.facts.symbols[si];
+                    let pos = sym.calls.len();
+                    sym.calls.push(Call { path: "<slot>".to_string(), line: 0 });
+                    pos
+                });
+                wrapped.clear();
+                let _ = write!(wrapped, "[\"m\",[[\"c\",{ci},0,[");
+                if !base_joined.is_empty() {
+                    wrapped.push_str(&base_joined);
+                    wrapped.push(',');
+                }
+                wrapped.push_str("0]]");
                 for _ in 1..n_calls {
-                    tail_parts.push(&call_atom);
+                    let _ = write!(wrapped, ",[\"c\",{ci},0,[0]]");
                 }
-                tail_parts.push("0");
-                let wrapped = format!("[\"m\",[{}]]", tail_parts.join(","));
-                push_ev(&mut self.facts.symbols[si].events, &format!("[\"x\",{line},{wrapped}]"));
+                wrapped.push_str(",0]]");
+                let evs = &mut self.facts.symbols[si].events;
+                if !evs.is_empty() {
+                    evs.push(',');
+                }
+                let _ = write!(evs, "[\"x\",{line},{wrapped}]");
                 if emit_return {
-                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
+                    let _ = write!(evs, ",[\"r\",{line},{wrapped}]");
                 }
-                for tlist in &a_targets {
-                    let tj: Vec<String> = tlist.iter().map(|t| {
-                        let mut ts = String::new();
-                        push_string(&mut ts, t);
-                        ts
-                    }).collect();
-                    let tj_str = tj.join(",");
+                for tj_str in &encoded_targets {
                     for &al in &anchor_lines {
-                        push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{al},[{tj_str}],{wrapped}]"));
+                        let _ = write!(evs, ",[\"a\",{al},[{tj_str}],{wrapped}]");
                     }
                 }
             }
