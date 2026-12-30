@@ -39,6 +39,22 @@ fn called(expr: &Expr) -> Option<(String, &[Expr])> {
     }
 }
 
+/// The metatable a value stands for: `mt` or `{ __index = M }`.
+fn metatable_of(value: &Expr) -> Option<String> {
+    match &value.node {
+        Node::Type(table) => fields(table).find(|(name, _)| *name == "__index").and_then(|(_, index)| path(index)),
+        _ => path(value),
+    }
+}
+
+/// The metatable that `setmetatable(target, mt)` gives.
+fn metatable_given(value: &Expr) -> Option<String> {
+    match called(value) {
+        Some((callee, [_, metatable, ..])) if callee == "setmetatable" => metatable_of(metatable),
+        _ => None,
+    }
+}
+
 /// The table that is written in a value: `{}`, `setmetatable({}, a)`, `a or {}`.
 fn literal(value: &Expr) -> Option<&Type> {
     match &value.node {
@@ -88,6 +104,10 @@ struct Tables {
     shown: HashSet<String>,
     /// The functions that are in any table under their own names, and it.
     kept: Vec<(String, String)>,
+    /// The metatables that each function returns.
+    returns: HashMap<String, Vec<String>>,
+    /// The table that each function returning an object makes.
+    makers: HashMap<String, String>,
 }
 
 impl Tables {
@@ -106,6 +126,7 @@ impl Tables {
                 tables.build(owner, metatable);
             }
         }
+        tables.learn_makers();
         let kept = std::mem::take(&mut tables.kept);
         let shown: Vec<String> = kept.into_iter().filter(|(table, _)| tables.is_shown(table)).map(|(_, name)| name).collect();
         tables.shown.extend(shown);
@@ -151,6 +172,106 @@ impl Tables {
         }
     }
 
+    /// The table a metatable stands for: itself, or its `__index` in it.
+    fn class_of_metatable(&self, metatable: &str) -> Option<String> {
+        let mut line: Vec<&str> = vec![metatable];
+        let mut at = 0;
+        while let Some(&behind) = line.get(at).filter(|_| at < MAX_LINE) {
+            if self.owners.contains(behind) {
+                return Some(behind.to_string());
+            }
+            line.extend(self.bases.get(behind).into_iter().flatten().map(String::as_str));
+            at += 1;
+        }
+        None
+    }
+
+    /// Pairs the functions that return an object with its table.
+    fn learn_makers(&mut self) {
+        let returns = std::mem::take(&mut self.returns);
+        for (name, metatables) in returns {
+            let mut class: Option<String> = None;
+            let mut many = false;
+            for metatable in metatables {
+                let Some(found) = self.class_of_metatable(&metatable) else { continue };
+                match &class {
+                    Some(known) if known != &found => {
+                        many = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => class = Some(found),
+                }
+            }
+            if let (Some(class), false) = (class, many) {
+                self.makers.insert(name, class);
+            }
+        }
+    }
+
+    /// The metatables that a function returns.
+    fn record_routine(&mut self, name: &str, routine: &Routine) {
+        let mut aliases: HashMap<String, Option<String>> = HashMap::new();
+        let mut found = Vec::new();
+        for item in &routine.body {
+            Self::scan_returns(item, &mut aliases, &mut found);
+        }
+        if !found.is_empty() {
+            self.returns.entry(name.to_string()).or_default().extend(found);
+        }
+    }
+
+    /// The returns of a function body, with the locals that hold its object.
+    fn scan_returns(expr: &Expr, aliases: &mut HashMap<String, Option<String>>, found: &mut Vec<String>) {
+        match &expr.node {
+            Node::Return(value) => {
+                if let Some(value) = value.as_deref() {
+                    let first = match &value.node {
+                        Node::Merge(items) => items.first().unwrap_or(value),
+                        _ => value,
+                    };
+                    if let Some(metatable) = metatable_given(first) {
+                        found.push(metatable);
+                    } else if let Node::Name(name) = &first.node {
+                        if let Some(Some(metatable)) = aliases.get(name) {
+                            found.push(metatable.clone());
+                        }
+                    }
+                }
+            }
+            Node::Routine(_) => {}
+            Node::Assign(target, value, _) => {
+                if let Some(name) = path(target) {
+                    if let Some(metatable) = metatable_given(value) {
+                        let slot = aliases.entry(name).or_insert_with(|| Some(metatable.clone()));
+                        if slot.as_deref() != Some(metatable.as_str()) {
+                            *slot = None;
+                        }
+                    } else if let Some(slot) = aliases.get_mut(&name) {
+                        if slot.is_some() {
+                            *slot = None;
+                        }
+                    }
+                }
+                Self::scan_returns(target, aliases, found);
+                Self::scan_returns(value, aliases, found);
+            }
+            Node::Body(items) | Node::Merge(items) | Node::Case(items) => {
+                items.iter().for_each(|inner| Self::scan_returns(inner, aliases, found));
+            }
+            Node::Branch(arms) => {
+                for (test, arm) in arms {
+                    if let Some(test) = test {
+                        Self::scan_returns(test, aliases, found);
+                    }
+                    Self::scan_returns(arm, aliases, found);
+                }
+            }
+            Node::While(_, body) => Self::scan_returns(body, aliases, found),
+            _ => {}
+        }
+    }
+
     /// `setmetatable(target, metatable)` in a function of `owner`.
     fn dress(&mut self, target: Option<&str>, metatable: &Expr, owner: &str, made: &mut Vec<(String, String)>) {
         let index = match &metatable.node {
@@ -181,6 +302,9 @@ impl Tables {
     fn learn(&mut self, expr: &Expr, owner: &str, made: &mut Vec<(String, String)>) {
         match &expr.node {
             Node::Routine(routine) => {
+                if let Some(name) = &routine.name {
+                    self.record_routine(name, routine);
+                }
                 let around = routine.name.as_ref().and_then(|name| name.rsplit_once('.')).map(|(around, _)| around);
                 let around = around.filter(|around| *around != "self");
                 self.owners.extend(around.map(str::to_string));
@@ -188,6 +312,11 @@ impl Tables {
                 return expr.node.each(&mut |inner| self.learn(inner, owner, made));
             }
             Node::Assign(target, value, _) => {
+                if let (Some(name), Node::Routine(routine)) = (path(target), &value.node) {
+                    if routine.name.is_none() {
+                        self.record_routine(&name, routine);
+                    }
+                }
                 if let Some(target) = path(target) {
                     self.store(&target, value, owner, made);
                 }
@@ -599,7 +728,11 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn made(&self, value: &Expr) -> Option<String> {
         let (callee, args) = called(value)?;
         if callee == "setmetatable" {
-            return path(args.get(1)?).filter(|metatable| self.tables.owners.contains(metatable));
+            let metatable = metatable_of(args.get(1)?)?;
+            return self.tables.class_of_metatable(&metatable);
+        }
+        if let Some(class) = self.tables.makers.get(&callee) {
+            return Some(class.clone());
         }
         let class = [".new", ".init", ".create"].iter().find_map(|maker| callee.strip_suffix(maker)).unwrap_or(&callee);
         let required = matches!(&value.node, Node::Call(callee, _) if matches!(&callee.node, Node::Member(base, ..) if matches!(base.node, Node::Import(_))));
