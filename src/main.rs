@@ -44,6 +44,9 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--max-file-bytes" => options.max_file_bytes = number(args.next(), "--max-file-bytes")?,
             #[cfg(all(feature = "deep", feature = "parser"))] "--frce-report" => options.frce_report = true,
             #[cfg(all(feature = "deep", feature = "parser"))] "--frce-dump" => options.frce_dump = Some(PathBuf::from(args.next().ok_or("--frce-dump needs a file")?)),
+            // The lexer is the only reader a default build has, so the flags that
+            // ask for it are accepted in every build (one reader per record).
+            #[cfg(not(all(feature = "deep", feature = "parser")))] "--lexer" | "--no-fallback" => {},
             #[cfg(all(feature = "deep", feature = "parser"))] "--deep" | "--lexer" | "--no-fallback" | "--compare" => { if options.path != pipeline::PathMode::Auto { return Err("choose one of --deep and --lexer, not both".to_string()); } options.path = match arg.as_str() { "--deep" => pipeline::PathMode::Deep, "--lexer" | "--no-fallback" => pipeline::PathMode::Lexer, _ => pipeline::PathMode::Compare }; },
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path if root.is_none() => root = Some(PathBuf::from(path)),
