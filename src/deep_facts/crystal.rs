@@ -12,7 +12,7 @@ impl Walker<'_> {
     pub(crate) fn run_crystal(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let program = self.crystal_body(&self.children(self.stack[0].node), 1, line, 0);
+            let program = self.crystal_body_of(self.stack[0].node, 0, 1, line, 0);
             if self.is_ruby() {
                 Writer::ruby(self, &program);
             } else {
@@ -23,37 +23,110 @@ impl Walker<'_> {
         self.facts.symbols[0].end_line = line;
     }
 
+    #[inline]
     fn is_ruby(&self) -> bool {
         self.language.name == "ruby"
+    }
+
+    #[inline]
+    fn crystal_child_at(&self, id: u32, index: usize) -> Option<u32> {
+        let mut child = self.node(id).first_child;
+        let mut i = 0;
+        while child != NONE {
+            if i == index {
+                return Some(child);
+            }
+            child = self.node(child).next_sibling;
+            i += 1;
+        }
+        None
+    }
+
+    #[inline]
+    fn crystal_last_child(&self, id: u32) -> Option<u32> {
+        let mut child = self.node(id).first_child;
+        let mut last = NONE;
+        while child != NONE {
+            last = child;
+            child = self.node(child).next_sibling;
+        }
+        (last != NONE).then_some(last)
+    }
+
+    #[inline]
+    fn crystal_is_chain_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "modified"
+                | "assignment"
+                | "sequence"
+                | "do_call"
+                | "named_argument"
+                | "key_value"
+                | "declaration"
+                | "proc_type"
+                | "conditional"
+                | "binary"
+                | "typed_literal"
+                | "marked"
+                | "member"
+                | "call"
+                | "element_reference"
+                | "command_call"
+                | "call_with_block"
+                | "joined"
+                | "tagged"
+        )
     }
 
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a sum may have any length.
     fn crystal_expression(&self, id: u32, depth: u32) -> Expr {
-        let mut chain = Vec::new();
-        let mut at = id;
-        while matches!(
-            self.kind(at),
-            "modified" | "assignment" | "sequence" | "do_call" | "named_argument" | "key_value" | "declaration"
-                | "proc_type" | "conditional" | "binary" | "typed_literal" | "marked" | "member" | "call"
-                | "element_reference" | "command_call" | "call_with_block" | "joined" | "tagged"
-        ) {
-            let children = self.children(at);
-            let Some(first) = children.first().copied() else { break };
-            chain.push((at, children));
-            at = first;
+        if !Self::crystal_is_chain_kind(self.kind(id)) {
+            return self.crystal_operand(id, depth);
+        }
+        let first = self.node(id).first_child;
+        if first == NONE {
+            return self.crystal_operand(id, depth);
+        }
+        if !Self::crystal_is_chain_kind(self.kind(first)) {
+            let left = self.crystal_operand(first, depth);
+            return self.crystal_step(left, id, depth);
+        }
+        let mut chain = Vec::with_capacity(4);
+        chain.push(id);
+        let mut at = first;
+        while Self::crystal_is_chain_kind(self.kind(at)) {
+            let next = self.node(at).first_child;
+            if next == NONE {
+                break;
+            }
+            chain.push(at);
+            at = next;
         }
         let mut left = self.crystal_operand(at, depth);
-        for (at, children) in chain.into_iter().rev() {
-            left = self.crystal_step(left, at, &children[1..], depth);
+        for at in chain.into_iter().rev() {
+            left = self.crystal_step(left, at, depth);
         }
         left
     }
 
     /// `left` and what an operator or a bracket after it adds.
-    fn crystal_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
+    fn crystal_step(&self, left: Expr, id: u32, depth: u32) -> Expr {
+        let first = self.node(id).first_child;
+        let second = if first != NONE { self.node(first).next_sibling } else { NONE };
+        if second == NONE {
+            return left;
+        }
+        let mut last = second;
+        let mut has_more = false;
+        let mut cur = self.node(second).next_sibling;
+        while cur != NONE {
+            has_more = true;
+            last = cur;
+            cur = self.node(cur).next_sibling;
+        }
         let (line, end) = (left.line, self.end_line(id));
-        let Some(last) = rest.last().copied() else { return left };
         let node = match self.kind(id) {
             "modified" => {
                 let inner = self.children(last);
@@ -62,18 +135,18 @@ impl Walker<'_> {
                 }
                 return left;
             }
-            "assignment" | "key_value" | "proc_type" | "binary" if rest.len() > 1 => {
-                return Expr::infix(self.text(rest[0]), left, self.crystal_nested(last, depth));
+            "assignment" | "key_value" | "proc_type" | "binary" if has_more => {
+                return Expr::infix(self.text(second), left, self.crystal_nested(last, depth));
             }
-            "sequence" if rest.len() > 1 => return Expr::comma(left, self.crystal_nested(last, depth)),
-            "named_argument" if rest.len() > 1 => return Expr::named(left, self.crystal_nested(last, depth)),
+            "sequence" if has_more => return Expr::comma(left, self.crystal_nested(last, depth)),
+            "named_argument" if has_more => return Expr::named(left, self.crystal_nested(last, depth)),
             "member" if self.is_ruby() && self.kind(last) == "parenthesized_expression" => {
-                let inner = self.children(last);
-                let name = Expr::new(Node::Name("call".to_string()), self.line(last), self.line(last));
-                return Expr::call(Expr::member(left, name, false), self.crystal_items(&inner, depth), end);
+                let at = self.line(last);
+                let name = Expr::new(Node::Name("call".to_string()), at, at);
+                return Expr::call(Expr::member(left, name, false), self.crystal_children_items(last, 0, depth), end);
             }
-            "member" if rest.len() > 1 => {
-                return Expr::member(left, self.crystal_field(last, depth), self.text(rest[0]) == b"::");
+            "member" if has_more => {
+                return Expr::member(left, self.crystal_field(last, depth), self.text(second) == b"::");
             }
             "declaration" => Node::Typed(Box::new(left)),
             "conditional" => {
@@ -86,32 +159,32 @@ impl Walker<'_> {
                 Node::Merge(sides)
             }
             "call" => {
-                let inner = self.children(last);
-                return Expr::call(left, self.crystal_items(&inner, depth), end);
+                return Expr::call(left, self.crystal_children_items(last, 0, depth), end);
             }
             "command_call" => {
                 let inner = self.children(last);
                 return Expr::call(left, self.crystal_parameters(&inner[1..], depth), end);
             }
-            "element_reference" => {
-                let inner = self.children(last);
-                Node::Index(Box::new(left), self.crystal_items(&inner, depth))
-            }
+            "element_reference" => Node::Index(Box::new(left), self.crystal_children_items(last, 0, depth)),
             "do_call" | "call_with_block" => {
-                let inner = self.children(last);
-                let given = inner.iter().find(|part| self.kind(**part) == "block_parameters");
-                let params = given.map_or_else(Vec::new, |given| self.crystal_items(&self.children(*given), depth));
-                return Expr::block(left, params, self.crystal_attempt(&inner, line, end, depth), end);
+                let mut params = Vec::new();
+                let mut child = self.node(last).first_child;
+                while child != NONE {
+                    if self.kind(child) == "block_parameters" {
+                        params = self.crystal_children_items(child, 0, depth);
+                        break;
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                return Expr::block(left, params, self.crystal_attempt_of(last, 0, line, end, depth), end);
             }
             "joined" if self.kind(last) == "glued_expression" => {
-                let inner = self.children(last);
-                let items = self.crystal_items(&inner, depth);
+                let items = self.crystal_children_items(last, 0, depth);
                 return Expr::glued(left, &hole(&items), items, end);
             }
             "joined" | "typed_literal" if matches!(self.kind(last), "interpolated_string" | "heredoc_body" | "tuple") => {
-                let inner = self.children(last);
                 let mut items = vec![left];
-                items.append(&mut self.crystal_items(&inner, depth));
+                self.crystal_push_children_items(last, 0, depth, &mut items);
                 Node::Merge(items)
             }
             _ => return left,
@@ -119,21 +192,31 @@ impl Walker<'_> {
         Expr::new(node, line, end)
     }
 
+    #[inline]
     fn crystal_nested(&self, id: u32, depth: u32) -> Expr {
         if depth >= MAX_DEPTH {
-            return Expr::nothing(self.line(id), self.end_line(id));
+            let line = self.line(id);
+            return Expr::nothing(line, self.end_line(id));
         }
         self.crystal_expression(id, depth + 1)
     }
 
     /// `x`, or `x = y = z`, flat among the children of what holds it.
     fn crystal_value(&self, parts: &[u32], depth: u32) -> Expr {
-        let sides: Vec<&[u32]> = parts.chunks(2).collect();
-        let mut sides = sides.into_iter().rev();
-        let last = sides.next().map_or(0, |side| side[0]);
-        sides.fold(self.crystal_nested(last, depth), |value, side| {
-            Expr::infix(self.text(side[1]), self.crystal_nested(side[0], depth), value)
-        })
+        let len = parts.len();
+        if len == 0 {
+            return self.crystal_nested(0, depth);
+        }
+        if len <= 2 {
+            return self.crystal_nested(parts[0], depth);
+        }
+        let mut idx = (len - 1) & !1;
+        let mut value = self.crystal_nested(parts[idx], depth);
+        while idx >= 2 {
+            idx -= 2;
+            value = Expr::infix(self.text(parts[idx + 1]), self.crystal_nested(parts[idx], depth), value);
+        }
+        value
     }
 
     /// `a, b = c`, flat among the children of what hands them on.
@@ -152,59 +235,136 @@ impl Walker<'_> {
         })
     }
 
+    #[inline]
+    fn crystal_push_item(&self, part: u32, depth: u32, items: &mut Vec<Expr>) {
+        match self.kind(part) {
+            "newline" | ";" | "," | "bare_comma" | "then" | "end" | "annotation_use" | "block_parameters" => {}
+            // `class A ... end if b`
+            "modifier_clause" => {
+                let inner = self.children(part);
+                if let Some(before) = items.pop().filter(|_| inner.len() > 1) {
+                    let test = self.crystal_condition(&inner[1..], depth);
+                    items.push(Expr::modified(before, self.text(inner[0]), test));
+                }
+            }
+            "rescue_clause" | "elsif_clause" | "else_clause" | "ensure_clause" | "when_clause" | "chosen_tag" => {}
+            "string_field" | "interpolation" => self.crystal_push_children_items(part, 0, depth, items),
+            "macro_tag" | "choice_tag" => items.push(self.crystal_tag(part, depth)),
+            "expression_statement" => {
+                let first = self.node(part).first_child;
+                if first != NONE {
+                    items.push(self.crystal_nested(first, depth));
+                }
+            }
+            _ if self.crystal_is_token(part) => {}
+            _ => items.push(self.crystal_nested(part, depth)),
+        }
+    }
+
+    fn crystal_push_children_items(&self, parent: u32, skip: usize, depth: u32, items: &mut Vec<Expr>) {
+        let mut child = self.node(parent).first_child;
+        let mut skipped = 0;
+        while child != NONE && skipped < skip {
+            child = self.node(child).next_sibling;
+            skipped += 1;
+        }
+        while child != NONE {
+            self.crystal_push_item(child, depth, items);
+            child = self.node(child).next_sibling;
+        }
+    }
+
+    fn crystal_children_items(&self, parent: u32, skip: usize, depth: u32) -> Vec<Expr> {
+        let mut items = Vec::new();
+        self.crystal_push_children_items(parent, skip, depth, &mut items);
+        items
+    }
+
+    /// Items for an array, tuple, or hash literal, dropping pure `Node::Constant`
+    /// elements so large constant data tables allocate no `Vec<Expr>`.
+    fn crystal_merge_children(&self, parent: u32, depth: u32) -> Node {
+        let mut items = Vec::new();
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            let next = self.node(child).next_sibling;
+            let followed_by_modifier = next != NONE && self.kind(next) == "modifier_clause";
+            if !followed_by_modifier {
+                let mut target = child;
+                if self.kind(target) == "expression_statement" {
+                    let first = self.node(target).first_child;
+                    if first == NONE {
+                        child = next;
+                        continue;
+                    }
+                    target = first;
+                }
+                if matches!(self.kind(target), "number" | "constant" | "regex") {
+                    child = next;
+                    continue;
+                }
+            }
+            let before_len = items.len();
+            self.crystal_push_item(child, depth, &mut items);
+            if !followed_by_modifier && items.len() == before_len + 1 && matches!(items[before_len].node, Node::Constant) {
+                items.pop();
+            }
+            child = next;
+        }
+        if items.is_empty() {
+            Node::Constant
+        } else {
+            Node::Merge(items)
+        }
+    }
+
     /// The statements or the items among `parts`; what only separates or
     /// encloses them is left out.
     fn crystal_items(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
         let mut items = Vec::new();
         for part in parts.iter().copied() {
-            match self.kind(part) {
-                "newline" | ";" | "," | "bare_comma" | "then" | "end" | "annotation_use" | "block_parameters" => {}
-                // `class A ... end if b`
-                "modifier_clause" => {
-                    let inner = self.children(part);
-                    if let Some(before) = items.pop().filter(|_| inner.len() > 1) {
-                        let test = self.crystal_condition(&inner[1..], depth);
-                        items.push(Expr::modified(before, self.text(inner[0]), test));
-                    }
-                }
-                "rescue_clause" | "elsif_clause" | "else_clause" | "ensure_clause" | "when_clause" | "chosen_tag" => {}
-                "string_field" | "interpolation" => items.append(&mut self.crystal_items(&self.children(part), depth)),
-                "macro_tag" | "choice_tag" => items.push(self.crystal_tag(part, depth)),
-                "expression_statement" => {
-                    let first = self.node(part).first_child;
-                    if first != NONE {
-                        items.push(self.crystal_nested(first, depth));
-                    }
-                }
-                _ if self.crystal_is_token(part) => {}
-                _ => items.push(self.crystal_nested(part, depth)),
-            }
+            self.crystal_push_item(part, depth, &mut items);
         }
         items
     }
 
     /// True for a bracket, a keyword and the text of a string.
+    #[inline]
     fn crystal_is_token(&self, id: u32) -> bool {
         self.node(id).first_child == NONE
             && !matches!(
                 self.kind(id),
-                "identifier" | "constant" | "number" | "instance_variable" | "class_variable" | "symbol" | "string"
+                "identifier"
+                    | "constant"
+                    | "number"
+                    | "instance_variable"
+                    | "class_variable"
+                    | "symbol"
+                    | "string"
                     | "omitted_label"
-                    | "regex" | "return_statement" | "break_statement" | "next_statement"
+                    | "regex"
+                    | "return_statement"
+                    | "break_statement"
+                    | "next_statement"
             )
     }
 
-    fn crystal_body(&self, parts: &[u32], line: u32, end: u32, depth: u32) -> Expr {
-        Expr::new(Node::Body(self.crystal_items(parts, depth)), line, end)
+    fn crystal_body_of(&self, parent: u32, skip: usize, line: u32, end: u32, depth: u32) -> Expr {
+        Expr::new(Node::Body(self.crystal_children_items(parent, skip, depth)), line, end)
     }
 
     /// Statements, and what happens when one of them raises.
-    fn crystal_attempt(&self, parts: &[u32], line: u32, end: u32, depth: u32) -> Expr {
-        let body = self.crystal_body(parts, line, end, depth);
-        let mut found = Try { body, handlers: Vec::new(), other: None, last: None };
-        for part in parts.iter().copied() {
-            let inner = self.children(part);
-            let (at, to) = (self.line(part), self.end_line(part));
+    fn crystal_attempt_of(&self, parent: u32, skip: usize, line: u32, end: u32, depth: u32) -> Expr {
+        let body = self.crystal_body_of(parent, skip, line, end, depth);
+        let mut handlers = Vec::new();
+        let mut other = None;
+        let mut last = None;
+        let mut part = self.node(parent).first_child;
+        let mut skipped = 0;
+        while part != NONE && skipped < skip {
+            part = self.node(part).next_sibling;
+            skipped += 1;
+        }
+        while part != NONE {
             match self.kind(part) {
                 "rescue_clause" => {
                     let of = inner.get(1).filter(|of| self.kind(**of) == "expression_statement").copied();
