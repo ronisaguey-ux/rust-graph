@@ -252,8 +252,13 @@ impl<'a> Reader<'a> {
                 }
                 Class::Typed if TYPED >= least => {
                     self.bump();
-                    self.expression(TYPED + 1);
-                    self.expr(Node::Typed(Box::new(left)), line)
+                    let typed = self.expression(TYPED + 1);
+                    let decl = self.expr(Node::Typed(Box::new(left)), line);
+                    // getter value : Int32 { ... }: the brace block is the macro's block.
+                    match typed.node {
+                        Node::Block(_, params, body) => Expr::block(decl, params, *body, self.line),
+                        _ => decl,
+                    }
                 }
                 Class::Question if TERNARY >= least => {
                     self.bump();
@@ -445,7 +450,7 @@ impl<'a> Reader<'a> {
                 Node::Assign(Box::new(target), Box::new(Expr::nothing(line, line)), false)
             }
             Class::Prefix => Expr::prefixed(text, self.expression(PREFIX)),
-            Class::Symbol if self.ruby => symbol(text),
+            Class::Symbol => symbol(text),
             Class::Omitted => omitted(text, line),
             Class::Not => Node::Merge(vec![self.nested(Self::value)]),
             Class::Label => Node::Label(label(text), Box::new(self.expression(ARGUMENT))),

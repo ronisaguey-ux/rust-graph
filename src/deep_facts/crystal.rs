@@ -148,7 +148,13 @@ impl Walker<'_> {
             "member" if has_more => {
                 return Expr::member(left, self.crystal_field(last, depth), self.text(second) == b"::");
             }
-            "declaration" => Node::Typed(Box::new(left)),
+            "declaration" => {
+                let typed = Expr::new(Node::Typed(Box::new(left)), line, end);
+                return match self.crystal_nested(last, depth).node {
+                    Node::Block(_, params, body) => Expr::block(typed, params, *body, end),
+                    _ => typed,
+                };
+            }
             "conditional" => {
                 let inner = self.children(last);
                 let other = inner.iter().position(|part| self.kind(*part) == "ternary_colon").unwrap_or(inner.len());
@@ -441,8 +447,7 @@ impl Walker<'_> {
             "symbol" => {
                 let line = self.line(id);
                 let end = self.end_line(id);
-                let node = if self.is_ruby() { symbol(self.text(id)) } else { Node::Constant };
-                return Expr::new(node, line, end);
+                return Expr::new(symbol(self.text(id)), line, end);
             }
             "regex" => {
                 return Expr::nothing(self.line(id), self.end_line(id));
