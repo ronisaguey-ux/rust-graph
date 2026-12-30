@@ -12,13 +12,14 @@ impl Walker<'_> {
     pub(crate) fn run_vbnet(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let items = self.vb_lines(&self.children(self.stack[0].node), 0);
+            let items = self.vb_lines_of(self.stack[0].node, 0);
             Writer::write(self, &Expr::body(items, 1, line));
         }
         self.facts.lines = line;
         self.facts.symbols[0].end_line = line;
     }
 
+    #[inline]
     fn vb_is_value(&self, id: u32) -> bool {
         matches!(
             self.kind(id),
@@ -28,167 +29,280 @@ impl Walker<'_> {
         )
     }
 
+    #[inline]
+    fn vb_is_chain(&self, id: u32) -> bool {
+        matches!(
+            self.kind(id),
+            "assignment" | "named_argument" | "typed" | "binary" | "type_test" | "nullable" | "member" | "call" | "generic"
+                | "array_type" | "command_call"
+        )
+    }
+
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a sum may have any length.
     fn vb_expression(&self, id: u32, depth: u32) -> Expr {
         if depth >= MAX_DEPTH {
             return Expr::nothing(self.line(id), self.end_line(id));
         }
-        let mut chain = Vec::new();
+        if !self.vb_is_chain(id) {
+            return self.vb_operand(id, depth);
+        }
+        let mut chain = Vec::with_capacity(4);
         let mut at = id;
-        while matches!(
-            self.kind(at),
-            "assignment" | "named_argument" | "typed" | "binary" | "type_test" | "nullable" | "member" | "call" | "generic"
-                | "array_type" | "command_call"
-        ) {
-            let children = self.children(at);
-            let Some(first) = children.first().copied() else { break };
-            chain.push((at, children));
+        while self.vb_is_chain(at) {
+            let first = self.node(at).first_child;
+            if first == NONE {
+                break;
+            }
+            chain.push(at);
             at = first;
         }
         let mut left = self.vb_operand(at, depth);
-        for (at, children) in chain.into_iter().rev() {
-            left = self.vb_step(left, at, &children[1..], depth);
+        for at in chain.into_iter().rev() {
+            left = self.vb_step(left, at, depth);
         }
         left
     }
 
     /// `left` and what an operator or a bracket after it adds.
-    fn vb_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
+    fn vb_step(&self, left: Expr, id: u32, depth: u32) -> Expr {
         let (line, end) = (left.line, self.end_line(id));
-        let Some(last) = rest.last().copied() else { return left };
+        let first = self.node(id).first_child;
+        if first == NONE {
+            return left;
+        }
+        let second = self.node(first).next_sibling;
+        if second == NONE {
+            return left;
+        }
+        let mut last = second;
+        let mut rest_len = 1u32;
+        let mut cur = self.node(second).next_sibling;
+        while cur != NONE {
+            last = cur;
+            rest_len += 1;
+            cur = self.node(cur).next_sibling;
+        }
         let right = || self.vb_expression(last, depth + 1);
         match self.kind(id) {
-            "assignment" if rest.len() > 1 => Expr::assign(left, right(), self.kind(rest[0]) == "update_operator"),
-            "named_argument" if rest.len() > 1 => Expr::new(Node::Named(Box::new(left), Box::new(right())), line, end),
-            "binary" if rest.len() > 1 => Expr::infix(left, right()),
+            "assignment" if rest_len > 1 => Expr::assign(left, right(), self.kind(second) == "update_operator"),
+            "named_argument" if rest_len > 1 => Expr::new(Node::Named(Box::new(left), Box::new(right())), line, end),
+            "binary" if rest_len > 1 => Expr::infix(left, right()),
             "typed" => Expr::typed(left, self.vb_declared(last, depth)),
             "member" => self.vb_member(left, last),
-            "call" | "command_call" => Expr::call(left, self.vb_values(&self.children(last), depth), end),
-            "array_type" => Expr::new(Node::Array(Box::new(left), self.vb_values(&self.children(last), depth)), line, end),
+            "call" | "command_call" => Expr::call(left, self.vb_values_of(last, depth), end),
+            "array_type" => Expr::new(Node::Array(Box::new(left), self.vb_values_of(last, depth)), line, end),
             _ => left,
         }
     }
 
     /// `left` and the `.a` at `id`.
     fn vb_member(&self, left: Expr, id: u32) -> Expr {
-        match self.children(id).get(1) {
-            Some(field) => Expr::member(left, name(self.text(*field)), self.line(*field)),
-            None => left,
+        let first = self.node(id).first_child;
+        let field = if first != NONE { self.node(first).next_sibling } else { NONE };
+        if field != NONE {
+            Expr::member(left, name(self.text(field)), self.line(field))
+        } else {
+            left
         }
     }
 
-    fn vb_values(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        let values = parts.iter().filter(|part| self.vb_is_value(**part));
-        values.map(|part| self.vb_expression(*part, depth + 1)).collect()
+    fn vb_values_of(&self, id: u32, depth: u32) -> Vec<Expr> {
+        let mut out = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.vb_is_value(child) {
+                out.push(self.vb_expression(child, depth + 1));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
     }
 
-    /// The first value among `parts`.
-    fn vb_value(&self, parts: &[u32], depth: u32) -> Option<Expr> {
-        let found = parts.iter().find(|part| self.vb_is_value(**part));
-        found.map(|part| self.vb_expression(*part, depth + 1))
+    /// The first value among children of `id`.
+    fn vb_value_of(&self, id: u32, depth: u32) -> Option<Expr> {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.vb_is_value(child) {
+                return Some(self.vb_expression(child, depth + 1));
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
     }
 
     /// The value of a statement that must have one.
-    fn vb_given(&self, parts: &[u32], depth: u32) -> Expr {
-        let line = parts.last().map_or(1, |last| self.end_line(*last));
-        self.vb_value(parts, depth).unwrap_or_else(|| Expr::nothing(line, line))
+    fn vb_given_of(&self, id: u32, depth: u32) -> Expr {
+        let mut child = self.node(id).first_child;
+        let mut last = NONE;
+        while child != NONE {
+            if self.vb_is_value(child) {
+                return self.vb_expression(child, depth + 1);
+            }
+            last = child;
+            child = self.node(child).next_sibling;
+        }
+        let line = if last != NONE { self.end_line(last) } else { 1 };
+        Expr::nothing(line, line)
+    }
+
+    /// The value among siblings starting at `start` up to (excluding) `stop`.
+    fn vb_given_range(&self, start: u32, stop: u32, depth: u32) -> Expr {
+        let mut child = start;
+        let mut last = NONE;
+        while child != stop && child != NONE {
+            if self.vb_is_value(child) {
+                return self.vb_expression(child, depth + 1);
+            }
+            last = child;
+            child = self.node(child).next_sibling;
+        }
+        let line = if last != NONE { self.end_line(last) } else { 1 };
+        Expr::nothing(line, line)
     }
 
     /// The type of an `as_clause`.
     fn vb_declared(&self, id: u32, depth: u32) -> Expr {
-        self.vb_given(&self.children(id), depth)
+        self.vb_given_of(id, depth)
     }
 
-    fn vb_find(&self, parts: &[u32], kind: &str) -> Option<Vec<u32>> {
-        parts.iter().find(|part| self.kind(**part) == kind).map(|part| self.children(*part))
+    /// The statements of the body child of `id`.
+    fn vb_block_of(&self, id: u32, depth: u32) -> Option<Vec<Expr>> {
+        self.child_of_kind(id, "body").map(|body| self.vb_lines_of(body, depth))
     }
 
-    /// The statements of the body among `parts`.
-    fn vb_block(&self, parts: &[u32], depth: u32) -> Option<Vec<Expr>> {
-        self.vb_find(parts, "body").map(|body| self.vb_lines(&body, depth))
+    fn vb_body_of(&self, id: u32, line: u32, end: u32, depth: u32) -> Expr {
+        Expr::body(self.vb_block_of(id, depth).unwrap_or_default(), line, end)
     }
 
-    fn vb_body(&self, parts: &[u32], line: u32, end: u32, depth: u32) -> Expr {
-        Expr::body(self.vb_block(parts, depth).unwrap_or_default(), line, end)
-    }
-
-    fn vb_lines(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
+    fn vb_lines_of(&self, id: u32, depth: u32) -> Vec<Expr> {
         if depth >= MAX_DEPTH {
             return Vec::new();
         }
-        parts.iter().filter_map(|part| self.vb_statement(*part, depth + 1)).collect()
+        let mut out = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if let Some(stmt) = self.vb_statement(child, depth + 1) {
+                out.push(stmt);
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
     }
 
     fn vb_statement(&self, id: u32, depth: u32) -> Option<Expr> {
         let (line, end) = (self.line(id), self.end_line(id));
-        let parts = self.children(id);
-        let given = || Box::new(self.vb_given(&parts, depth));
-        let body = || Box::new(self.vb_body(&parts, line, end, depth));
-        let values = || self.vb_values(&parts, depth);
+        let given = || Box::new(self.vb_given_of(id, depth));
+        let body = || Box::new(self.vb_body_of(id, line, end, depth));
+        let values = || self.vb_values_of(id, depth);
         let node = match self.kind(id) {
             "attribute_list" => Node::Body(values()),
             "expression_statement" => return Some(Expr::group(values(), line, end)),
             "declaration" => {
-                let split = parts.iter().position(|part| self.kind(*part) != "modifier").unwrap_or(parts.len());
-                let modifiers: Vec<&[u8]> = parts[..split].iter().map(|part| self.text(*part)).collect();
-                let items = match parts.get(split).filter(|part| self.kind(**part).ends_with("_definition")) {
-                    Some(part) => self.vb_statement(*part, depth).into_iter().collect(),
-                    None => values(),
+                let mut modifiers: Vec<&[u8]> = Vec::new();
+                let mut child = self.node(id).first_child;
+                while child != NONE && self.kind(child) == "modifier" {
+                    modifiers.push(self.text(child));
+                    child = self.node(child).next_sibling;
+                }
+                let items = if child != NONE && self.kind(child).ends_with("_definition") {
+                    self.vb_statement(child, depth).into_iter().collect()
+                } else {
+                    values()
                 };
                 return Some(Expr::declared(&modifiers, items, line, end));
             }
-            "routine_definition" => return Some(self.vb_routine(&parts, line, end, depth)),
+            "routine_definition" => return Some(self.vb_routine(id, line, end, depth)),
             "type_definition" => {
-                let word = parts.first().map_or_else(Vec::new, |word| self.text(*word).to_ascii_lowercase());
-                let named = parts.iter().rfind(|part| self.kind(**part) == "identifier");
-                let named = named.map_or_else(String::new, |named| name(self.text(*named)));
-                return Some(Expr::class(&word, named, self.vb_block(&parts, depth).unwrap_or_default(), line, end));
+                let first = self.node(id).first_child;
+                let word = if first != NONE { self.text(first) } else { b"" };
+                let mut named_id = NONE;
+                let mut cur = first;
+                while cur != NONE {
+                    if self.kind(cur) == "identifier" {
+                        named_id = cur;
+                    }
+                    cur = self.node(cur).next_sibling;
+                }
+                let named = if named_id != NONE { name(self.text(named_id)) } else { String::new() };
+                return Some(Expr::class(word, named, self.vb_block_of(id, depth).unwrap_or_default(), line, end));
             }
             "if_statement" => {
-                let items = self.vb_block(&parts, depth).unwrap_or_else(|| {
-                    let inline = |part: &u32| match self.kind(*part) {
-                        "inline_body" => self.vb_lines(&self.children(*part), depth),
-                        _ => self.vb_statement(*part, depth).filter(|_| self.kind(*part) == "else_clause").into_iter().collect(),
-                    };
-                    parts.iter().flat_map(inline).collect()
+                let items = self.vb_block_of(id, depth).unwrap_or_else(|| {
+                    let mut out = Vec::new();
+                    let mut child = self.node(id).first_child;
+                    while child != NONE {
+                        match self.kind(child) {
+                            "inline_body" => out.extend(self.vb_lines_of(child, depth)),
+                            "else_clause" => {
+                                if let Some(stmt) = self.vb_statement(child, depth) {
+                                    out.push(stmt);
+                                }
+                            }
+                            _ => {}
+                        }
+                        child = self.node(child).next_sibling;
+                    }
+                    out
                 });
                 return Some(Expr::conditional(*given(), items, line, end));
             }
             "elseif_clause" => Node::Clause(Clause::Arm, Some(given())),
             "else_clause" => Node::Clause(Clause::Else, None),
             "finally_clause" => Node::Clause(Clause::Finally, None),
-            "case_clause" if parts.iter().any(|part| self.kind(*part) == "else") => Node::Clause(Clause::Else, None),
+            "case_clause" if self.child_of_kind(id, "else").is_some() => Node::Clause(Clause::Else, None),
             "case_clause" => Node::Clause(Clause::Arm, Some(Box::new(Expr::new(Node::Merge(values()), line, end)))),
             "catch_clause" => {
-                let test = self.vb_find(&parts, "when_clause").map(|when| self.vb_given(&when, depth));
-                return Some(Expr::caught(self.vb_value(&parts, depth), test, line, end));
+                let test = self.child_of_kind(id, "when_clause").map(|when| self.vb_given_of(when, depth));
+                return Some(Expr::caught(self.vb_value_of(id, depth), test, line, end));
             }
             "for_statement" => {
-                let inner = parts.iter().position(|part| self.kind(*part) == "body").unwrap_or(parts.len());
-                let within = parts.iter().position(|part| self.kind(*part) == "in").unwrap_or(inner);
-                let mut head = self.vb_given(&parts[..within], depth);
-                if within < inner {
-                    head = Expr::assign(head, self.vb_given(&parts[within..inner], depth), false);
+                let first = self.node(id).first_child;
+                let inner = self.child_of_kind(id, "body").unwrap_or(NONE);
+                let mut within = inner;
+                let mut cur = first;
+                while cur != inner && cur != NONE {
+                    if self.kind(cur) == "in" {
+                        within = cur;
+                        break;
+                    }
+                    cur = self.node(cur).next_sibling;
+                }
+                let mut head = self.vb_given_range(first, within, depth);
+                if within != inner {
+                    head = Expr::assign(head, self.vb_given_range(within, inner, depth), false);
                 }
                 return Some(Expr::walked(head, *body(), line, end));
             }
             "do_statement" => {
-                let inner = parts.iter().position(|part| self.kind(*part) == "body").unwrap_or(parts.len());
-                let until = |parts: &[u32]| {
-                    let clause = parts.iter().find(|part| matches!(self.kind(**part), "while_clause" | "until_clause"));
-                    clause.map(|clause| Box::new(self.vb_given(&self.children(*clause), depth)))
-                };
-                match (until(&parts[..inner]), until(&parts[inner..])) {
+                let mut before = None;
+                let mut after = None;
+                let mut seen_body = false;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    match self.kind(child) {
+                        "body" => seen_body = true,
+                        "while_clause" | "until_clause" => {
+                            if !seen_body && before.is_none() {
+                                before = Some(Box::new(self.vb_given_of(child, depth)));
+                            } else if seen_body && after.is_none() {
+                                after = Some(Box::new(self.vb_given_of(child, depth)));
+                            }
+                        }
+                        _ => {}
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                match (before, after) {
                     (None, Some(after)) => Node::Repeat(body(), after),
                     (before, _) => Node::While(before.unwrap_or_else(|| Box::new(Expr::nothing(line, line))), body()),
                 }
             }
             "while_statement" => Node::While(given(), body()),
             "select_statement" => {
-                return Some(Expr::choice(*given(), self.vb_block(&parts, depth).unwrap_or_default(), line, end));
+                return Some(Expr::choice(*given(), self.vb_block_of(id, depth).unwrap_or_default(), line, end));
             }
-            "try_statement" => return Some(Expr::attempt(self.vb_block(&parts, depth).unwrap_or_default(), line, end)),
+            "try_statement" => return Some(Expr::attempt(self.vb_block_of(id, depth).unwrap_or_default(), line, end)),
             "with_statement" => Node::With(given(), body()),
             "using_statement" => {
                 return Some(Expr::headed(Expr::new(Node::Declare(values()), line, line), body().node, line, end));
@@ -196,12 +310,12 @@ impl Walker<'_> {
             "synclock_statement" => {
                 return Some(Expr::headed(Expr::new(Node::Merge(vec![*given()]), line, line), body().node, line, end));
             }
-            "return_statement" | "yield_statement" => Node::Return(self.vb_value(&parts, depth).map(Box::new)),
+            "return_statement" | "yield_statement" => Node::Return(self.vb_value_of(id, depth).map(Box::new)),
             "throw_statement" | "error_statement" | "erase_statement" | "remove_handler_statement" => Node::Merge(values()),
             "raise_event_statement" => return Some(*given()),
             "add_handler_statement" => return Some(Expr::handled(values(), line, end)),
             "redim_statement" => {
-                let preserve = parts.iter().any(|part| self.kind(*part) == "preserve");
+                let preserve = self.child_of_kind(id, "preserve").is_some();
                 return Some(Expr::resized(values(), preserve, line, end));
             }
             "imports_statement" => Expr::imported(&values()),
@@ -213,64 +327,71 @@ impl Walker<'_> {
         Some(Expr::new(node, line, end))
     }
 
-    fn vb_routine(&self, parts: &[u32], line: u32, end: u32, depth: u32) -> Expr {
-        let word = parts.first().map_or_else(Vec::new, |word| self.text(*word).to_ascii_lowercase());
-        let named = parts.get(1).filter(|part| self.kind(**part) == "identifier");
-        let found = |kind: &str| self.vb_find(parts, kind);
-        let value = found("initial_value").and_then(|value| self.vb_value(&value, depth));
+    fn vb_routine(&self, id: u32, line: u32, end: u32, depth: u32) -> Expr {
+        let first = self.node(id).first_child;
+        let word = if first != NONE { self.text(first) } else { b"" };
+        let second = if first != NONE { self.node(first).next_sibling } else { NONE };
+        let named = (second != NONE && self.kind(second) == "identifier").then_some(second);
+        let value = self.child_of_kind(id, "initial_value").and_then(|v| self.vb_value_of(v, depth));
         let routine = Routine {
-            name: Some(named.map_or_else(|| name(&word), |named| name(self.text(*named)))),
-            params: self.vb_values(&found("parameters").unwrap_or_default(), depth),
-            result: found("as_clause").map(|of| self.vb_given(&of, depth)),
-            body: self.vb_block(parts, depth).map(|items| Expr::body(items, line, end)),
+            name: Some(named.map_or_else(|| name(word), |named| name(self.text(named)))),
+            params: self.child_of_kind(id, "parameters").map(|p| self.vb_values_of(p, depth)).unwrap_or_default(),
+            result: self.child_of_kind(id, "as_clause").map(|of| self.vb_given_of(of, depth)),
+            body: self.vb_block_of(id, depth).map(|items| Expr::body(items, line, end)),
+            handles: self.child_of_kind(id, "handles_clause").map(|h| self.vb_values_of(h, depth)).unwrap_or_default(),
             ..Routine::default()
         };
-        Expr::routine(&word, routine, value, line, end)
+        Expr::routine(word, routine, value, line, end)
     }
 
     fn vb_operand(&self, id: u32, depth: u32) -> Expr {
         let (line, end) = (self.line(id), self.end_line(id));
-        let parts = self.children(id);
         let node = match self.kind(id) {
             "identifier" => Node::Name(name(self.text(id))),
             "string" => holes(self.text(id), line, depth),
-            "unary" => return Expr::prefixed(self.vb_given(&parts, depth), line),
+            "unary" => return Expr::prefixed(self.vb_given_of(id, depth), line),
             "with_member" => {
+                let first = self.node(id).first_child;
+                if first == NONE {
+                    return Expr::nothing(line, end);
+                }
                 let subject = Expr::new(Node::Subject, line, line);
-                return parts.first().map_or_else(|| Expr::nothing(line, end), |access| self.vb_member(subject, *access));
+                return self.vb_member(subject, first);
             }
-            "parenthesized_expression" => return Expr::group(self.vb_values(&parts, depth), line, end),
-            "array" | "members" => Node::List(self.vb_values(&parts, depth)),
-            "new_expression" => return self.vb_creation(&parts, line, end, depth),
+            "parenthesized_expression" => return Expr::group(self.vb_values_of(id, depth), line, end),
+            "array" | "members" => Node::List(self.vb_values_of(id, depth)),
+            "new_expression" => return self.vb_creation(id, line, end, depth),
             "lambda" => {
-                let result = match self.vb_find(&parts, "lambda_branch") {
+                let result = match self.child_of_kind(id, "lambda_branch") {
                     Some(inner) => {
-                        let mut values = self.vb_values(&inner, depth).into_iter();
+                        let mut values = self.vb_values_of(inner, depth).into_iter();
                         let mut next = || values.next().unwrap_or_else(|| Expr::nothing(line, line));
                         let mut arms = vec![(Some(next()), next())];
-                        if inner.iter().any(|part| self.kind(*part) == "else") {
+                        if self.child_of_kind(inner, "else").is_some() {
                             arms.push((None, next()));
                         }
                         Some(Expr::new(Node::Branch(arms), line, end))
                     }
-                    None => self.vb_block(&parts, depth).map(|items| Expr::body(items, line, end)),
+                    None => self.vb_block_of(id, depth).map(|items| Expr::body(items, line, end)),
                 };
                 Node::Routine(Box::new(Routine {
-                    params: self.vb_values(&self.vb_find(&parts, "parameters").unwrap_or_default(), depth),
-                    body: result.or_else(|| self.vb_value(&parts, depth)),
+                    params: self.child_of_kind(id, "parameters").map(|p| self.vb_values_of(p, depth)).unwrap_or_default(),
+                    body: result.or_else(|| self.vb_value_of(id, depth)),
                     ..Routine::default()
                 }))
             }
             "query" => {
                 let mut items = Vec::new();
-                for part in parts.iter().copied() {
+                let mut part = self.node(id).first_child;
+                while part != NONE {
                     if self.kind(part) == "query_source" {
-                        let list = self.vb_given(&self.children(part), depth);
+                        let list = self.vb_given_of(part, depth);
                         let target = items.pop();
                         items.push(Expr::drawn(target, list));
                     } else if self.vb_is_value(part) {
                         items.push(self.vb_expression(part, depth + 1));
                     }
+                    part = self.node(part).next_sibling;
                 }
                 Node::Query(items)
             }
@@ -279,21 +400,36 @@ impl Walker<'_> {
         Expr::new(node, line, end)
     }
 
-    fn vb_creation(&self, parts: &[u32], line: u32, end: u32, depth: u32) -> Expr {
+    fn vb_creation(&self, id: u32, line: u32, end: u32, depth: u32) -> Expr {
         let mut class: Option<Expr> = None;
-        for part in self.vb_find(parts, "type_name").unwrap_or_default() {
-            class = match (self.kind(part), class) {
-                ("identifier", _) => Some(Expr::new(Node::Name(name(self.text(part))), line, self.line(part))),
-                ("member_access", Some(class)) => Some(self.vb_member(class, part)),
-                (_, class) => class,
-            };
+        if let Some(tn) = self.child_of_kind(id, "type_name") {
+            let mut part = self.node(tn).first_child;
+            while part != NONE {
+                class = match (self.kind(part), class) {
+                    ("identifier", _) => Some(Expr::new(Node::Name(name(self.text(part))), line, self.line(part))),
+                    ("member_access", Some(class)) => Some(self.vb_member(class, part)),
+                    (_, class) => class,
+                };
+                part = self.node(part).next_sibling;
+            }
         }
-        let array = parts.iter().any(|part| self.kind(*part) == "bounds");
-        let given = parts.iter().filter(|part| matches!(self.kind(**part), "call_arguments" | "bounds"));
-        let args = given.flat_map(|part| self.vb_values(&self.children(*part), depth)).collect();
-        let filled = self.vb_find(parts, "initializer");
-        let held = filled.as_deref().unwrap_or(parts);
-        let values = self.vb_find(held, "members").or_else(|| self.vb_find(held, "array")).unwrap_or_default();
-        Expr::made_by(class, args, array, self.vb_values(&values, depth), line, end)
+        let mut array = false;
+        let mut args = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            match self.kind(child) {
+                "bounds" => {
+                    array = true;
+                    args.extend(self.vb_values_of(child, depth));
+                }
+                "call_arguments" => args.extend(self.vb_values_of(child, depth)),
+                _ => {}
+            }
+            child = self.node(child).next_sibling;
+        }
+        let held = self.child_of_kind(id, "initializer").unwrap_or(id);
+        let values_node = self.child_of_kind(held, "members").or_else(|| self.child_of_kind(held, "array"));
+        let values = values_node.map(|n| self.vb_values_of(n, depth)).unwrap_or_default();
+        Expr::made_by(class, args, array, values, line, end)
     }
 }
