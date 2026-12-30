@@ -10,6 +10,7 @@
 //! is not a function.
 //!
 //! Run with `cargo test --features "deep parser" --test facts_c_refs`.
+#![cfg(all(feature = "deep", feature = "parser"))]
 
 use std::fs;
 use std::path::PathBuf;

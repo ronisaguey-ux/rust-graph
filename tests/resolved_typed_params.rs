@@ -6,6 +6,7 @@
 //! CORONER-UNUSED-002 reported it as never called.
 //!
 //! Run with `cargo test --features "deep parser" --test resolved_typed_params`.
+#![cfg(all(feature = "deep", feature = "parser"))]
 
 use std::fs;
 use std::path::PathBuf;

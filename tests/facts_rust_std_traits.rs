@@ -13,6 +13,7 @@
 //! normal member: only a trait impl is framework-invoked.
 //!
 //! Run with `cargo test --features "deep parser" --test facts_rust_std_traits`.
+#![cfg(all(feature = "deep", feature = "parser"))]
 
 use std::fs;
 use std::path::PathBuf;
