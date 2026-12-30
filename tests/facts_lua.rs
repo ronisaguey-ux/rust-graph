@@ -192,3 +192,31 @@ fn damage_costs_only_what_it_stands_in() {
         }
     }
 }
+
+#[test]
+fn global_and_goto_as_names_keep_following_calls() {
+    let body = r##"local function bar(global, goto)
+  local x = global
+  foo(x)
+  local y = goto
+  baz(y)
+  local z = global < x
+  return global
+end
+global <const> G = 1
+global function top()
+  if G then goto done end
+  ::done::
+  return G
+end
+"##;
+    let facts = [
+        r#""name":"bar","owner":"","file":"a.lua","line":1,"end_line":8,"kind":"function","lang":"LUA","params":["global","goto"]}"#,
+        r#"["foo",3,null,null,0]"#,
+        r#"["baz",5,null,null,0]"#,
+        r#"["a",2,["x"],["n","global"],0]"#,
+        r#"["a",4,["y"],["n","goto"],0]"#,
+        r#""name":"top","owner":"","file":"a.lua","line":10,"end_line":14,"kind":"function","lang":"LUA","params":[],"visibility":"public"}"#,
+    ];
+    both("global_goto_names", body, &facts, &[r#""name":"foo""#, r#""name":"baz""#, "done"]);
+}

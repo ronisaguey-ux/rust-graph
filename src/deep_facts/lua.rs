@@ -12,7 +12,7 @@ impl Walker<'_> {
     pub(crate) fn run_lua(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let items = self.lua_items(&self.children(self.stack[0].node), 0);
+            let items = self.lua_items_of(self.stack[0].node, 0);
             Writer::write(self, &Expr::body(items, 1, line));
         }
         self.facts.lines = line;
@@ -25,32 +25,46 @@ impl Walker<'_> {
         let mut chain = Vec::new();
         let mut at = id;
         while matches!(self.kind(at), "binary" | "member" | "call" | "element_reference") {
-            let children = self.children(at);
-            let Some(first) = children.first().copied() else { break };
-            chain.push((at, children));
+            let first = self.node(at).first_child;
+            if first == NONE {
+                break;
+            }
+            chain.push(at);
             at = first;
         }
         let mut left = self.lua_operand(at, depth);
-        for (at, children) in chain.into_iter().rev() {
-            left = self.lua_step(left, at, &children[1..], depth);
+        for at in chain.into_iter().rev() {
+            left = self.lua_step(left, at, depth);
         }
         left
     }
 
     /// `left` and what an operator or a bracket after it adds.
-    fn lua_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
+    fn lua_step(&self, left: Expr, id: u32, depth: u32) -> Expr {
+        let first = self.node(id).first_child;
+        let mut child = if first != NONE { self.node(first).next_sibling } else { NONE };
+        if child == NONE {
+            return left;
+        }
+        let mut rest_len = 0usize;
+        let mut last = child;
+        while child != NONE {
+            rest_len += 1;
+            last = child;
+            child = self.node(child).next_sibling;
+        }
         let end = self.end_line(id);
-        let Some(last) = rest.last().copied() else { return left };
-        let inner = || self.lua_items(&self.children(last), depth);
         match self.kind(id) {
-            "binary" if rest.len() > 1 => Expr::infix(left, self.lua_nested(last, depth)),
-            "member" if rest.len() > 1 => Expr::member(left, self.text(last), self.line(last)),
+            "binary" if rest_len > 1 => Expr::infix(left, self.lua_nested(last, depth)),
+            "member" if rest_len > 1 => Expr::member(left, self.text(last), self.line(last)),
             "call" => match self.kind(last) {
                 "string_argument" => call(left, vec![Expr::new(text(self.text(last)), self.line(last), self.end_line(last))], end),
-                "table_argument" => call(left, vec![Expr::new(table(inner()), self.line(last), self.end_line(last))], end),
-                _ => call(left, inner(), end),
+                "table_argument" => {
+                    call(left, vec![Expr::new(table(self.lua_items_of(last, depth)), self.line(last), self.end_line(last))], end)
+                }
+                _ => call(left, self.lua_items_of(last, depth), end),
             },
-            "element_reference" => index(left, inner(), end),
+            "element_reference" => index(left, self.lua_items_of(last, depth), end),
             _ => left,
         }
     }
@@ -62,100 +76,147 @@ impl Walker<'_> {
         self.lua_expression(id, depth + 1)
     }
 
-    /// The values and the statements among `parts`, without what separates or
-    /// encloses them.
-    fn lua_items(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        parts.iter().filter(|part| self.lua_is_value(**part)).map(|part| self.lua_nested(*part, depth)).collect()
+    /// The values and the statements among sibling chain starting at `child`,
+    /// without what separates or encloses them.
+    fn lua_items_from(&self, mut child: u32, depth: u32) -> Vec<Expr> {
+        let mut out = Vec::new();
+        while child != NONE {
+            if self.lua_is_value(child) {
+                out.push(self.lua_nested(child, depth));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
+    }
+
+    fn lua_items_of(&self, id: u32, depth: u32) -> Vec<Expr> {
+        self.lua_items_from(self.node(id).first_child, depth)
     }
 
     /// True for all but the words, the operators and the brackets of a shape.
+    #[inline]
     fn lua_is_value(&self, id: u32) -> bool {
         match self.kind(id) {
             "identifier" | "constant" | "string" | "bad_string" | "declared_name" | "table" | "function_expression" => true,
             "block" | "parameters" | "elseif_clause" | "else_clause" => false,
-            _ => !self.children(id).is_empty(),
+            _ => self.node(id).first_child != NONE,
         }
     }
 
-    fn lua_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
-        parts.iter().find(|part| self.kind(**part) == kind).copied()
+    fn lua_block_of(&self, id: u32, depth: u32) -> Expr {
+        let first = self.node(id).first_child;
+        let line = if first != NONE { self.line(first) } else { 1 };
+        self.child_of_kind(id, "block").map_or_else(
+            || Expr::nothing(line, line),
+            |block| Expr::body(self.lua_items_of(block, depth), line, self.end_line(block)),
+        )
     }
 
-    fn lua_block(&self, parts: &[u32], depth: u32) -> Expr {
-        let block = self.lua_find(parts, "block");
-        let line = parts.first().map_or(1, |first| self.line(*first));
-        block.map_or_else(|| Expr::nothing(line, line), |block| Expr::body(self.lua_items(&self.children(block), depth), line, self.end_line(block)))
-    }
-
-    /// The value that stands among `parts`, or nothing.
-    fn lua_valued(&self, parts: &[u32], depth: u32) -> Expr {
-        self.lua_items(parts, depth).into_iter().next().unwrap_or_else(|| Expr::nothing(1, 1))
+    /// The first value among children of `id`, or nothing.
+    fn lua_valued_of(&self, id: u32, depth: u32) -> Expr {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.lua_is_value(child) {
+                return self.lua_nested(child, depth);
+            }
+            child = self.node(child).next_sibling;
+        }
+        Expr::nothing(1, 1)
     }
 
     /// `targets = values`
-    fn lua_stored(&self, id: u32, parts: &[u32], depth: u32) -> Expr {
-        let split = parts.iter().position(|part| self.kind(*part) == "=").unwrap_or(parts.len());
-        let (targets, values) = parts.split_at(split);
-        stored(self.lua_items(targets, depth), self.lua_items(values, depth), self.line(id), self.end_line(id))
+    fn lua_stored_of(&self, id: u32, depth: u32) -> Expr {
+        let mut targets = Vec::new();
+        let mut values = Vec::new();
+        let mut after_eq = false;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if !after_eq && self.kind(child) == "=" {
+                after_eq = true;
+            } else if self.lua_is_value(child) {
+                let expr = self.lua_nested(child, depth);
+                if after_eq {
+                    values.push(expr);
+                } else {
+                    targets.push(expr);
+                }
+            }
+            child = self.node(child).next_sibling;
+        }
+        stored(targets, values, self.line(id), self.end_line(id))
     }
 
-    fn lua_routine(&self, id: u32, parts: &[u32], depth: u32) -> Expr {
-        let word = parts.first().map_or(&b""[..], |word| self.text(*word));
-        let name = self.lua_find(parts, "routine_name").map(|name| self.text(name));
-        let params = self.lua_find(parts, "parameters").map_or_else(Vec::new, |params| self.lua_items(&self.children(params), depth));
-        routine(word, name, params, self.lua_block(parts, depth), self.line(id), self.end_line(id))
+    fn lua_routine_of(&self, id: u32, depth: u32) -> Expr {
+        let first = self.node(id).first_child;
+        let word = if first != NONE { self.text(first) } else { b"" };
+        let name = self.child_of_kind(id, "routine_name").map(|name| self.text(name));
+        let params = self.child_of_kind(id, "parameters").map_or_else(Vec::new, |params| self.lua_items_of(params, depth));
+        routine(word, name, params, self.lua_block_of(id, depth), self.line(id), self.end_line(id))
     }
 
     fn lua_operand(&self, id: u32, depth: u32) -> Expr {
         let (line, end) = (self.line(id), self.end_line(id));
-        let parts = self.children(id);
-        let items = || self.lua_items(&parts, depth);
         let node = match self.kind(id) {
             "identifier" => Node::Name(String::from_utf8_lossy(self.text(id)).into_owned()),
             "declared_name" => return Expr::declared(self.text(id), line),
             "string" => text(self.text(id)),
             "unary" => {
-                let inner = items().pop().unwrap_or_else(|| Expr::nothing(line, line));
+                let inner = self.lua_items_of(id, depth).pop().unwrap_or_else(|| Expr::nothing(line, line));
                 return inner.marked(b"-", line, end);
             }
-            "parenthesized_expression" => return Expr::list(items(), false, line, end),
-            "table" => table(items()),
+            "parenthesized_expression" => return Expr::list(self.lua_items_of(id, depth), false, line, end),
+            "table" => table(self.lua_items_of(id, depth)),
             "named_field" => {
-                let key = Expr::declared(parts.first().map_or(&b""[..], |key| self.text(*key)), line);
-                return field(vec![key], self.lua_items(&parts[1..], depth).pop(), line, end);
+                let first = self.node(id).first_child;
+                let key_bytes = if first != NONE { self.text(first) } else { b"" };
+                let key = Expr::declared(key_bytes, line);
+                let next = if first != NONE { self.node(first).next_sibling } else { NONE };
+                return field(vec![key], self.lua_items_from(next, depth).pop(), line, end);
             }
             "keyed_field" => {
-                let key = parts.first().map_or_else(Vec::new, |key| self.children(*key));
-                return field(self.lua_items(&key, depth), self.lua_items(&parts[1..], depth).pop(), line, end);
+                let first = self.node(id).first_child;
+                let key = if first != NONE { self.lua_items_of(first, depth) } else { Vec::new() };
+                let next = if first != NONE { self.node(first).next_sibling } else { NONE };
+                return field(key, self.lua_items_from(next, depth).pop(), line, end);
             }
-            "local_function" | "function_declaration" | "function_expression" => return self.lua_routine(id, &parts, depth),
-            "local_declaration" | "expression_statement" => return self.lua_stored(id, &parts, depth),
+            "local_function" | "function_declaration" | "function_expression" => return self.lua_routine_of(id, depth),
+            "local_declaration" | "expression_statement" => return self.lua_stored_of(id, depth),
             "if_statement" => {
-                let mut arms = vec![(Some(self.lua_valued(&parts, depth)), self.lua_block(&parts, depth))];
-                for part in parts.iter().copied() {
-                    let inner = || self.children(part);
-                    match self.kind(part) {
-                        "elseif_clause" => arms.push((Some(self.lua_valued(&inner(), depth)), self.lua_block(&inner(), depth))),
-                        "else_clause" => arms.push((None, self.lua_block(&inner(), depth))),
+                let mut arms = vec![(Some(self.lua_valued_of(id, depth)), self.lua_block_of(id, depth))];
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    match self.kind(child) {
+                        "elseif_clause" => arms.push((Some(self.lua_valued_of(child, depth)), self.lua_block_of(child, depth))),
+                        "else_clause" => arms.push((None, self.lua_block_of(child, depth))),
                         _ => {}
                     }
+                    child = self.node(child).next_sibling;
                 }
                 Node::Branch(arms)
             }
-            "while_statement" => Node::While(Box::new(self.lua_valued(&parts, depth)), Box::new(self.lua_block(&parts, depth))),
+            "while_statement" => Node::While(Box::new(self.lua_valued_of(id, depth)), Box::new(self.lua_block_of(id, depth))),
             "for_statement" => {
-                let head = items();
-                let names = parts.iter().filter(|part| self.kind(**part) == "declared_name").count();
-                Expr::walked(head, names, self.lua_block(&parts, depth), line)
+                let head = self.lua_items_of(id, depth);
+                let mut names = 0usize;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if self.kind(child) == "declared_name" {
+                        names += 1;
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                Expr::walked(head, names, self.lua_block_of(id, depth), line)
             }
             "repeat_statement" => {
-                let test = self.lua_find(&parts, "until").map(|_| self.lua_valued(&parts, depth));
-                Expr::repeated(self.lua_block(&parts, depth), test, line)
+                let test = self.child_of_kind(id, "until").map(|_| self.lua_valued_of(id, depth));
+                Expr::repeated(self.lua_block_of(id, depth), test, line)
             }
-            "do_statement" => return self.lua_block(&parts, depth),
+            "do_statement" => return self.lua_block_of(id, depth),
             "return_statement" => {
-                let values = items();
-                let at = parts.get(1).map_or(line, |first| self.line(*first));
+                let values = self.lua_items_of(id, depth);
+                let first = self.node(id).first_child;
+                let second = if first != NONE { self.node(first).next_sibling } else { NONE };
+                let at = if second != NONE { self.line(second) } else { line };
                 Node::Return((!values.is_empty()).then(|| Box::new(Expr::list(values, false, at, end))))
             }
             _ => Node::Constant,
