@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and musl target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+      - name: Cache target
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            release-${{ runner.os }}-
+      - name: Build release binaries (musl)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --features "deep parser" --target x86_64-unknown-linux-musl 2>&1 | tee build.log
+          cd target/x86_64-unknown-linux-musl/release
+          for b in rust-graph rust-graph-deep-scan rust-graph-deep-bench; do test -x "$b"; done
+          stat -c '%s %n' rust-graph rust-graph-deep-scan rust-graph-deep-bench | tee "$GITHUB_WORKSPACE/sizes.txt"
+          sha256sum rust-graph rust-graph-deep-scan rust-graph-deep-bench > "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+          cat "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+      - name: Record sizes
+        run: |
+          {
+            echo "## Release ${{ github.ref_name }} binary sizes"
+            echo '```'
+            cat sizes.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          DIR=target/x86_64-unknown-linux-musl/release
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DIR/rust-graph" "$DIR/rust-graph-deep-scan" "$DIR/rust-graph-deep-bench" SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$DIR/rust-graph" "$DIR/rust-graph-deep-scan" "$DIR/rust-graph-deep-bench" SHA256SUMS.txt --title "$TAG" --generate-notes
+          fi
+      - name: Report failures
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Release build failed"
+            if [ -s build.log ]; then echo '```'; grep -nE '^error|-->|error:' build.log | head -80 || true; tail -20 build.log; echo '```'; fi
+            echo "What to fix: the build error above; full log attached as artifact release-build-log."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-log
+          path: build.log
+          retention-days: 14
