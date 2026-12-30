@@ -161,146 +161,173 @@ impl<'a> Walker<'a> {
             } else {
                 break;
             }
-            let trimmed_start = raw_line.trim_start();
-            if bc_depth == 0 && trimmed_start.starts_with('(') {
-                if let Some(ref pid) = prev_trailing_id {
-                    let mut mcands: Vec<String> = vec![pid.clone()];
-                    if let Some((_, last_seg)) = pid.rsplit_once('.') {
-                        if !last_seg.is_empty() { mcands.push(last_seg.to_string()); }
-                    }
-                    for cand in mcands {
-                        for &si in &target_syms {
-                            if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
-                                self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: ln32 });
-                            }
-                        }
-                    }
-                }
+        }
+        let Some(lhs) = found_lhs else {
+            return false;
+        };
+        if rhs_nodes.is_empty() {
+            return false;
+        }
+        rhs_nodes.reverse();
+        let lhs_path = self.path_of(lhs);
+        let target = if !lhs_path.is_empty() && !lhs_path.starts_with('.') {
+            lhs_path
+        } else {
+            let raw = self.text_string(lhs);
+            let t = raw.trim();
+            if t.is_empty() {
+                return false;
             }
-            if bc_depth == 0 && !trimmed_start.is_empty() && !trimmed_start.starts_with("//") {
-                let code_no_c = raw_line.split("//").next().unwrap_or(raw_line).trim_end();
-                let cb_t = code_no_c.as_bytes();
-                let mut ti = cb_t.len();
-                while ti > 0 && (is_id_cont(cb_t[ti - 1]) || cb_t[ti - 1] == b'.') { ti -= 1; }
-                let tail = code_no_c[ti..].trim_matches('.');
-                if !tail.is_empty() && is_id_start(tail.as_bytes()[0]) {
-                    prev_trailing_id = Some(tail.to_string());
-                } else {
-                    prev_trailing_id = None;
-                }
-            }
-            let mut i = 0usize;
-            while i < bytes.len() {
-                if bc_depth > 0 {
-                    if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' && bytes.get(i + 2) != Some(&b')') { bc_depth += 1; i += 2; }
-                    else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b')' { bc_depth -= 1; i += 2; }
-                    else { i += 1; }
-                    continue;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' { break; }
-                if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' && bytes.get(i + 2) != Some(&b')') { bc_depth += 1; i += 2; continue; }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != b'"' {
-                        if bytes[i] == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
-                        i += 1;
-                    }
-                    if i < bytes.len() { i += 1; }
-                    continue;
-                }
-                if bytes[i] == b'#' && i + 1 < bytes.len() && is_id_start(bytes[i + 1]) {
-                    let st = i + 1;
-                    i += 2;
-                    while i < bytes.len() && is_id_cont(bytes[i]) { i += 1; }
-                    let dir = &raw_line[st..i];
-                    for &si in &target_syms {
-                        if si < n_syms && existing_calls[si].insert((dir.to_string(), ln32)) {
-                            self.facts.symbols[si].calls.push(Call { path: dir.to_string(), line: ln32 });
-                        }
-                    }
-                    continue;
-                }
-                if is_id_start(bytes[i]) {
-                    let st = i;
-                    i += 1;
-                    let mut extra_cands: Vec<String> = Vec::new();
-                    while i < bytes.len() {
-                        if is_id_cont(bytes[i]) { i += 1; }
-                        else if bytes[i] == b'.' && i + 1 < bytes.len() && is_id_start(bytes[i + 1]) { i += 1; }
-                        else if bytes[i] == b'(' && i + 2 < bytes.len() && bytes[i + 1] == b')' && bytes[i + 2] == b'.' && i + 3 < bytes.len() && is_id_start(bytes[i + 3]) {
-                            extra_cands.push(raw_line[st..i].to_string());
-                            i += 3;
-                        }
-                        else { break; }
-                    }
-                    let raw_id = &raw_line[st..i];
-                    let mut k = i;
-                    while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') { k += 1; }
-                    // Handle `lhs -> rhs` (lexer treats `->` like member access)
-                    if k + 1 < bytes.len() && bytes[k] == b'-' && bytes[k + 1] == b'>' {
-                        let mut kr = k + 2;
-                        while kr < bytes.len() && (bytes[kr] == b' ' || bytes[kr] == b'\t') { kr += 1; }
-                        if kr < bytes.len() && is_id_start(bytes[kr]) {
-                            let rst = kr;
-                            while kr < bytes.len() && is_id_cont(bytes[kr]) { kr += 1; }
-                            let rhs_id = &raw_line[rst..kr];
-                            extra_cands.push(format!("{raw_id}.{rhs_id}"));
-                        }
-                    }
-                    let is_call = if k < bytes.len() {
-                        bytes[k] == b'(' || bytes[k] == b'['
-                            || (k > i && (is_id_start(bytes[k]) || bytes[k].is_ascii_digit() || matches!(bytes[k], b'"' | b'[' | b'{' | b'\'' | b'$')))
-                    } else {
-                        false
-                    };
-                    let mut cands: Vec<String> = extra_cands;
-                    if is_call {
-                        cands.push(raw_id.to_string());
-                        if let Some((_, last_seg)) = raw_id.rsplit_once('.') {
-                            if !last_seg.is_empty() {
-                                cands.push(last_seg.to_string());
-                            }
-                        }
-                    }
-                    for cand in cands {
-                        if cand.is_empty() { continue; }
-                        for &si in &target_syms {
-                            if si < n_syms && existing_calls[si].insert((cand.clone(), ln32)) {
-                                self.facts.symbols[si].calls.push(Call { path: cand.clone(), line: ln32 });
-                            }
-                        }
-                    }
-                    continue;
-                }
-                i += 1;
-            }
+            t.to_string()
+        };
+        let value = if rhs_nodes.len() == 1 {
+            self.form(rhs_nodes[0])
+        } else {
+            self.merge_form(&rhs_nodes)
+        };
+        let line = self.line(id);
+        let mut ev = String::with_capacity(24 + target.len() + value.len());
+        let _ = write!(ev, "[\"a\",{line},[");
+        push_string(&mut ev, &target);
+        ev.push_str("],");
+        ev.push_str(&value);
+        ev.push(']');
+        self.event(&ev);
+        true
+    }
 
-            // F# var bindings: `let|use [mutable|private|internal|public] name = [new] [Mod.]UpperType...`
-            if bc_depth == 0 {
-                let code_part = raw_line.split("//").next().unwrap_or(raw_line).trim();
-                let assign_op = code_part.find("<-").map(|p| (p, 2usize)).or_else(|| code_part.find('=').map(|p| (p, 1usize)));
-                if let Some((ep, op_len)) = assign_op {
-                    let prev_b = if ep > 0 { code_part.as_bytes()[ep - 1] } else { 0 };
-                    let next_b = code_part.as_bytes().get(ep + op_len).copied().unwrap_or(0);
-                    if op_len == 2 || (next_b != b'=' && next_b != b'>' && !matches!(prev_b, b'=' | b'!' | b'<' | b'>' | b':')) {
-                        let lhs_toks: Vec<&str> = code_part[..ep].split_whitespace().collect();
-                        let mut rhs_s = code_part[ep + op_len..].trim_start();
-                        if rhs_s.is_empty() && idx + 1 < n_lines {
-                            rhs_s = lines[idx + 1].split("//").next().unwrap_or(lines[idx + 1]).trim();
-                        }
-                        let rhs_s = rhs_s.trim_start_matches('(').trim_start();
-                        let rhs_s = rhs_s.strip_prefix("new ").unwrap_or(rhs_s).trim_start();
-                        let var_nm = lhs_toks.last().copied().unwrap_or("").trim_matches(|c: char| matches!(c, '(' | ')' | ':'));
-                        let rhs_id: String = rhs_s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
-                        if !var_nm.is_empty() && is_id_start(var_nm.as_bytes()[0]) {
-                            for seg in [rhs_id.split('.').next().unwrap_or(""), rhs_id.rsplit('.').next().unwrap_or("")] {
-                                if !seg.is_empty() && seg.as_bytes()[0].is_ascii_uppercase() {
-                                    self.facts.vars.push((var_nm.to_string(), seg.to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
+    /// F#-specific expression form reader.
+    ///
+    /// Models F#'s `application` (both parenthesized `f(a, b)` / `obj.M(a, b)`
+    /// and curried `f a b`), `unary` (`new T(...)`, `not x`, `-x`), and
+    /// expression-valued control/collection forms (`if_expression`,
+    /// `match_expression`, `try_expression`, `function_expression`,
+    /// `lazy_expression`, `begin_expression`, `list_literal`, `array_literal`,
+    /// `record_expression`, `anon_record`).
+    pub(crate) fn fsharp_form(&mut self, id: u32) -> Option<String> {
+        match self.kind(id) {
+            "application" => Some(self.fsharp_application_form(id)),
+            "unary" => {
+                let ch = self.children(id);
+                let operand = ch.iter().rev().copied().find(|&c| {
+                    !self.is_layout(c)
+                        && !matches!(self.kind(c), "-" | "+" | "prefix_operator" | "new" | "struct")
+                });
+                Some(operand.map_or_else(|| "0".to_string(), |op| self.form(op)))
+            }
+            "if_expression" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| {
+                        !self.is_layout(c)
+                            && !matches!(self.kind(c), "if" | "then" | "elif" | "else" | "newline")
+                    })
+                    .collect();
+                Some(if items.is_empty() {
+                    "0".to_string()
+                } else if items.len() == 1 {
+                    self.form(items[0])
+                } else {
+                    self.merge_form(&items)
+                })
+            }
+            "lambda" => {
+                let ch = self.children(id);
+                let body = ch
+                    .iter()
+                    .position(|&c| self.kind(c) == "->")
+                    .and_then(|arrow| ch[arrow + 1..].iter().copied().find(|&c| !self.is_layout(c) && self.kind(c) != "newline"));
+                Some(body.map_or_else(|| "0".to_string(), |b| self.form(b)))
+            }
+            "for_expression" | "while_expression" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| {
+                        !self.is_layout(c)
+                            && !matches!(self.kind(c), "for" | "while" | "in" | "to" | "downto" | "do" | "done" | "newline")
+                    })
+                    .collect();
+                Some(if items.is_empty() {
+                    "0".to_string()
+                } else if items.len() == 1 {
+                    self.form(items[0])
+                } else {
+                    self.merge_form(&items)
+                })
+            }
+            "lazy_expression" | "begin_expression" => {
+                let inner = self.children(id).into_iter().find(|&c| {
+                    !self.is_layout(c) && !matches!(self.kind(c), "lazy" | "begin" | "end" | "newline")
+                });
+                Some(inner.map_or_else(|| "0".to_string(), |n| self.form(n)))
+            }
+            "match_expression" | "try_expression" | "function_expression" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| {
+                        !self.is_layout(c)
+                            && !matches!(
+                                self.kind(c),
+                                "match" | "try" | "with" | "finally" | "function" | "newline"
+                            )
+                    })
+                    .collect();
+                Some(if items.is_empty() {
+                    "0".to_string()
+                } else if items.len() == 1 {
+                    self.form(items[0])
+                } else {
+                    self.merge_form(&items)
+                })
+            }
+            "indented_match_block" | "flat_match_block" | "match_clause" | "bar_clause" | "clause_body" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| {
+                        !self.is_layout(c)
+                            && !matches!(self.kind(c), "|" | "->" | "when" | "of" | "newline" | "indent" | "dedent")
+                    })
+                    .collect();
+                Some(if items.is_empty() {
+                    "0".to_string()
+                } else if items.len() == 1 {
+                    self.form(items[0])
+                } else {
+                    self.merge_form(&items)
+                })
+            }
+            "list_literal" | "array_literal" | "record_expression" | "anon_record" => {
+                let items: Vec<u32> = self
+                    .children(id)
+                    .into_iter()
+                    .filter(|&c| {
+                        !self.is_layout(c)
+                            && !matches!(
+                                self.kind(c),
+                                "[" | "]" | "[|" | "|]" | "{" | "}" | "{|" | "|}" | ";" | "newline"
+                            )
+                    })
+                    .collect();
+                Some(if items.is_empty() {
+                    "0".to_string()
+                } else if items.len() == 1 {
+                    self.form(items[0])
+                } else {
+                    self.merge_form(&items)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn fsharp_application_form(&mut self, id: u32) -> String {
+        if let Some(cached) = self.call_texts.get(&id) {
+            if !cached.is_empty() {
+                return cached.clone();
             }
         }
 
