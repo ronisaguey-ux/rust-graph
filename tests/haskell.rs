@@ -155,3 +155,58 @@ fn modules_hand_on_what_they_export() {
     );
     assert!(!record.contains(":hidden\",\"line\":10"), "a name that is not handed on is bound:\n{record}");
 }
+
+#[test]
+fn cpp_split_module_header_after_import_has_no_fallback() {
+    let iconv_like = r##"{-# LANGUAGE CPP #-}
+module GHC.IO.Encoding.Iconv
+#if !defined(mingw32_HOST_OS)
+    (iconvEncoding,
+     mkIconvEncoding
+     ) where
+
+import GHC.Internal.IO.Encoding.Iconv
+
+#else
+    ( ) where
+
+#endif
+"##;
+    let explicit_list = r##"{-# LANGUAGE CPP #-}
+module Demo.Split
+#if !defined(WIN32)
+    (run) where
+
+import Data.List (intersperse)
+
+#else
+    ( ) where
+
+#endif
+run = intersperse
+"##;
+    holds(
+        &record(&[("Iconv.hs", iconv_like), ("Split.hs", explicit_list)]),
+        &[
+            r#""module":"GHC.Internal.IO.Encoding.Iconv""#,
+            r#""module":"Data.List","name":"intersperse""#,
+            r#"Split.hs:run""#,
+        ],
+    );
+
+    let dir = std::env::temp_dir().join(format!("rg-hs-cpp-auto-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("Iconv.hs"), iconv_like).expect("Iconv.hs is written");
+    std::fs::write(dir.join("Split.hs"), explicit_list).expect("Split.hs is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .env("RG_AUDIT", "1")
+        .env("RG_LOSSES", "1")
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "auto ends with {}", out.status);
+    let stderr = String::from_utf8(out.stderr).expect("UTF-8 stderr");
+    assert!(stderr.contains("2 deep, 0 lexer, 0 fallbacks"), "expected 0 fallbacks, got:
+{stderr}");
+}

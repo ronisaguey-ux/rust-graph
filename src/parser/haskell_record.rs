@@ -13,12 +13,7 @@ use super::haskell_tree::{is_variable, Arm, Clause, Constructor, Expr, Imported,
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 
-/// The operators of the language, which combine their sides or hand one to the
-/// other, and the marks in a type.
-const PLAIN: &[&str] = &[
-    "+", "-", "*", "/", "^", "^^", "**", "==", "/=", "<", ">", "<=", ">=", "&&", "||", ":", "++", "<>", "!!", "%", "<|>", ">>",
-    ">>=", "=<<", ">=>", "<=<", "$", "$!", "&", "<$>", "<$!>", "<&>", "<*>", "<$", "$>", "<*", "*>", "->", "=>", "::", "forall",
-];
+
 /// How many steps of `f $ g $ x` are followed.
 const MAX_STEPS: usize = 64;
 
@@ -88,7 +83,13 @@ fn without_fields(name: &str) -> &str {
 /// True for an operator that no function of a program stands behind. The dots of
 /// a path are all that finds a function, so one with a dot in it cannot be found.
 fn is_plain(name: &str) -> bool {
-    PLAIN.contains(&bare(name)) || bare(name).contains('.') && !name.ends_with(char::is_alphanumeric)
+    let op = bare(name);
+    matches!(
+        op,
+        "+" | "-" | "*" | "/" | "^" | "^^" | "**" | "==" | "/=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | ":" | "++" | "<>"
+            | "!!" | "%" | "<|>" | ">>" | ">>=" | "=<<" | ">=>" | "<=<" | "$" | "$!" | "&" | "<$>" | "<$!>" | "<&>" | "<*>"
+            | "<$" | "$>" | "<*" | "*>" | "->" | "=>" | "::" | "forall"
+    ) || op.contains('.') && !name.ends_with(char::is_alphanumeric)
 }
 
 /// The parts between the operators that `splits` holds for, and those.
@@ -162,15 +163,19 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             self.bind(&names);
         }
-        let defined: HashSet<&str> = items.iter().filter_map(|item| Some(item.clause()?.head.as_ref()?.defines()?.0)).collect();
+        let defined: HashSet<&str> = if matches!(place, Place::Class(_)) {
+            items.iter().filter_map(|item| Some(item.clause()?.head.as_ref()?.defines()?.0)).collect()
+        } else {
+            HashSet::new()
+        };
         let mut at = 0;
         while at < items.len() {
             let item = &items[at];
             at += 1;
-            let named = |item: &Expr| {
+            fn named(item: &Expr) -> Option<(&str, usize)> {
                 let found = item.clause()?.head.as_ref()?.defines()?;
-                Some((found.0.to_string(), found.1.len()))
-            };
+                Some((found.0, found.1.len()))
+            }
             let Some((name, params)) = named(item) else {
                 self.declaration(item, &defined, place);
                 continue;
@@ -184,7 +189,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                 continue;
             }
             let clauses: Vec<&Clause> = items[from..at].iter().filter_map(Expr::clause).collect();
-            self.function(&name, &clauses, place, item.line, items[at - 1].end);
+            self.function(name, &clauses, place, item.line, items[at - 1].end);
         }
     }
 
@@ -649,52 +654,78 @@ impl<'s, S: Sink> Writer<'s, S> {
         if items.len() < 2 {
             return items.iter().for_each(|item| self.one(item, std::mem::take(&mut given), atoms));
         }
-        if !items.iter().any(|item| matches!(item.node, Node::Operator(_))) {
+        const APPLY_R: u8 = 1 << 0;
+        const BIND_L: u8 = 1 << 1;
+        const OTHER: u8 = 1 << 2;
+        const NON_DOT: u8 = 1 << 3;
+        let mut tiers = 0u8;
+        let mut has_op = false;
+        for item in items {
+            if let Some(name) = operator(item) {
+                has_op = true;
+                match bare(name) {
+                    "$" | "$!" | "=<<" => tiers |= APPLY_R | NON_DOT,
+                    ">>=" | "&" | "<&>" | ">>" => tiers |= BIND_L | OTHER | NON_DOT,
+                    "." => {}
+                    "<$>" | "<$!>" | "<*>" | "<$" | "$>" | "<*" | "*>" => tiers |= NON_DOT,
+                    _ => tiers |= OTHER | NON_DOT,
+                }
+            }
+        }
+        if !has_op {
             let args = items[1..].iter().map(|item| Part { items: item.items(), given: Vec::new() });
             return self.one(&items[0], args.chain(given).collect(), atoms);
         }
         // `f $ g $ x`
-        let (parts, operators) = split(items, |name| matches!(name, "$" | "$!" | "=<<"));
-        if !operators.is_empty() && operators.len() <= MAX_STEPS {
-            return self.handed_on(&parts, given, atoms);
+        if tiers & APPLY_R != 0 {
+            let (parts, operators) = split(items, |name| matches!(name, "$" | "$!" | "=<<"));
+            if operators.len() <= MAX_STEPS {
+                return self.handed_on(&parts, given, atoms);
+            }
         }
         // `x >>= f >>= g`
-        let (parts, operators) = split(items, |name| matches!(name, ">>=" | "&" | "<&>" | ">>"));
-        if !operators.is_empty() && operators.len() <= MAX_STEPS {
-            let mut last = Part { items: parts[0], given: Vec::new() };
-            for (items, by) in parts[1..].iter().zip(&operators) {
-                let hands = operator(by).is_some_and(|name| bare(name) != ">>");
-                let before = std::mem::replace(&mut last, Part { items, given: Vec::new() });
-                match hands {
-                    true => last.given.push(before),
-                    false => self.hand(vec![before], atoms),
+        if tiers & BIND_L != 0 {
+            let (parts, operators) = split(items, |name| matches!(name, ">>=" | "&" | "<&>" | ">>"));
+            if operators.len() <= MAX_STEPS {
+                let mut last = Part { items: parts[0], given: Vec::new() };
+                for (items, by) in parts[1..].iter().zip(&operators) {
+                    let hands = operator(by).is_some_and(|name| bare(name) != ">>");
+                    let before = std::mem::replace(&mut last, Part { items, given: Vec::new() });
+                    match hands {
+                        true => last.given.push(before),
+                        false => self.hand(vec![before], atoms),
+                    }
                 }
+                given.insert(0, last);
+                return self.hand(given, atoms);
             }
-            given.insert(0, last);
-            return self.hand(given, atoms);
         }
-        let (parts, operators) =
-            split(items, |name| !matches!(name, "." | "<$>" | "<$!>" | "<*>" | "<$" | "$>" | "<*" | "*>" | "$" | "$!" | "=<<"));
-        if !operators.is_empty() {
-            return self.combined(&parts, &operators, given, atoms);
+        if tiers & OTHER != 0 {
+            let (parts, operators) =
+                split(items, |name| !matches!(name, "." | "<$>" | "<$!>" | "<*>" | "<$" | "$>" | "<*" | "*>" | "$" | "$!" | "=<<"));
+            if !operators.is_empty() {
+                return self.combined(&parts, &operators, given, atoms);
+            }
         }
         // `f <$> a <*> b`
-        let (parts, operators) = split(items, |name| name != ".");
-        if !operators.is_empty() {
-            let maps = |by: &&Expr| operator(by).is_some_and(|name| matches!(bare(name), "<$>" | "<$!>"));
-            let function = operators.iter().position(maps).unwrap_or(parts.len());
-            for (at, items) in parts.iter().enumerate().filter(|part| part.0 != function) {
-                let handed = at > function && operator(operators[at - 1]).is_some_and(|name| !matches!(bare(name), "<*" | "*>"));
-                let part = Part { items, given: Vec::new() };
-                match handed {
-                    true => given.push(part),
-                    false => self.hand(vec![part], atoms),
+        if tiers & NON_DOT != 0 {
+            let (parts, operators) = split(items, |name| name != ".");
+            if !operators.is_empty() {
+                let maps = |by: &&Expr| operator(by).is_some_and(|name| matches!(bare(name), "<$>" | "<$!>"));
+                let function = operators.iter().position(maps).unwrap_or(parts.len());
+                for (at, items) in parts.iter().enumerate().filter(|part| part.0 != function) {
+                    let handed = at > function && operator(operators[at - 1]).is_some_and(|name| !matches!(bare(name), "<*" | "*>"));
+                    let part = Part { items, given: Vec::new() };
+                    match handed {
+                        true => given.push(part),
+                        false => self.hand(vec![part], atoms),
+                    }
                 }
+                return match parts.get(function) {
+                    Some(part) => self.applied(part, given, atoms),
+                    None => self.hand(given, atoms),
+                };
             }
-            return match parts.get(function) {
-                Some(part) => self.applied(part, given, atoms),
-                None => self.hand(given, atoms),
-            };
         }
         // `f . g`
         let (parts, operators) = split(items, |_| true);
