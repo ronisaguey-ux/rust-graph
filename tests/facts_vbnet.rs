@@ -221,3 +221,164 @@ End Class
     ];
     both("enum_members", body, &facts, &[]);
 }
+
+fn build_many(name: &str, files: &[(&str, &str)], reader: Option<&str>) -> String {
+    let folder = format!("rg-vbnet-{}-{name}{}", std::process::id(), reader.unwrap_or("--both"));
+    let dir = std::env::temp_dir().join(folder);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (rel, body) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("a parent directory");
+        }
+        std::fs::write(&path, body).expect("the sample is written");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .args(reader)
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+#[track_caller]
+fn both_many(name: &str, files: &[(&str, &str)], facts: &[&str], absent: &[&str]) {
+    let audited = build_many(name, files, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "{name} falls back:\n{audited}");
+    for reader in ["--lexer", "--deep"] {
+        let graph = build_many(name, files, Some(reader));
+        for fact in facts {
+            assert!(graph.contains(fact), "{reader} writes no {fact} in:\n{graph}");
+        }
+        for fact in absent {
+            assert!(!graph.contains(fact), "{reader} writes {fact} in:\n{graph}");
+        }
+    }
+}
+
+#[test]
+fn handles_clause_binds_events_to_handler() {
+    let body = "Class Form1
+    Private WithEvents btn As Button
+    Private Sub OnClick(sender As Object, e As EventArgs) Handles btn.Click, Me.Load
+        Run()
+    End Sub
+End Class
+";
+    let facts = [
+        r#"["a",3,["btn.click"],["n","onclick"],1],["a",3,["self.load"],["n","onclick"],1]"#,
+        r#""a.vb:form1.onclick","events":[["x",4,["c",0,0,[]]]]"#,
+    ];
+    both("handles", body, &facts, &[]);
+}
+
+#[test]
+fn partial_classes_resolve_calls_across_files() {
+    let files = [
+        (
+            "a.vb",
+            "Partial Public Class Ops
+    Public Sub Run()
+        Helper()
+        Me.Helper()
+    End Sub
+End Class
+",
+        ),
+        (
+            "b.vb",
+            "Partial Public Class Ops
+    Public Sub Helper()
+    End Sub
+End Class
+",
+        ),
+    ];
+    let facts = [
+        r#"["helper",3,"b.vb:ops.helper",null,0]"#,
+        r#"["self.helper",4,"b.vb:ops.helper",null,0]"#,
+    ];
+    both_many("partial", &files, &facts, &[]);
+}
+
+#[test]
+fn cross_file_inheritance_mybase_and_type_calls_resolve() {
+    let files = [
+        (
+            "base.vb",
+            "Public Class BaseFile
+    Public Sub New(x As Integer)
+    End Sub
+    Public Sub WriteData()
+    End Sub
+End Class
+",
+        ),
+        (
+            "helper.vb",
+            "Public Class Helper
+    Public Shared Function Format(x As Integer) As String
+        Return \"\"
+    End Function
+End Class
+",
+        ),
+        (
+            "child.vb",
+            "Public Class ChildFile
+    Inherits BaseFile
+    Public Sub New(x As Integer)
+        MyBase.New(x)
+    End Sub
+    Public Sub Work(other As BaseFile)
+        WriteData()
+        other.WriteData()
+        Helper.Format(1)
+    End Sub
+End Class
+",
+        ),
+    ];
+    let facts = [
+        r#"["mybase.new",4,"base.vb:basefile.new",null,1]"#,
+        r#"["writedata",7,"base.vb:basefile.writedata",null,0]"#,
+        r#"["other.writedata",8,"base.vb:basefile.writedata",null,0]"#,
+        r#"["helper.format",9,"helper.vb:helper.format",null,0]"#,
+    ];
+    both_many("inherit_and_type", &files, &facts, &[]);
+}
+
+#[test]
+fn ambiguous_cross_file_vb_type_stays_unresolved() {
+    let files = [
+        (
+            "dir1/dup.vb",
+            "Public Class Dup
+    Public Shared Sub Run()
+    End Sub
+End Class
+",
+        ),
+        (
+            "dir2/dup.vb",
+            "Public Class Dup
+    Public Shared Sub Run()
+    End Sub
+End Class
+",
+        ),
+        (
+            "caller.vb",
+            "Public Class Caller
+    Public Sub Go()
+        Dup.Run()
+    End Sub
+End Class
+",
+        ),
+    ];
+    both_many("ambiguous_vb", &files, &[r#"["dup.run",3,null,null,0]"#], &[]);
+}
