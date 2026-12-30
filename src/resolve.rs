@@ -1876,6 +1876,15 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 return Some((row, "typed-variable"));
             }
         }
+        // An open D import makes the types of the module visible by their bare
+        // name, so a variable declared with one of them reaches its methods.
+        if facts.tag == "D" {
+            for import in facts.imports.iter().filter(|import| import.kind == IMPORT_STAR) {
+                if let Some((row, _)) = self.through(import, &[class, name], file, 0) {
+                    return Some((row, "typed-variable"));
+                }
+            }
+        }
         // In Groovy, a variable's type may live in the same package or behind a
         // star import that no explicit import row names.
         if facts.tag == "GROOVY" {

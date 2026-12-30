@@ -206,6 +206,22 @@ void run() {
 }
 
 #[test]
+fn an_open_import_reaches_a_typed_variable_and_its_methods() {
+    let bx = "module box;\nstruct Box { int volume(int k) { return k; } }\n";
+    let main = r##"import box;
+void param(Box b) { b.volume(2); }
+void local() { Box c; c.volume(3); }
+void made() { auto d = new Box(); d.volume(4); }
+"##;
+    let bound = record(&[("box.d", bx), ("main.d", main)]);
+    holds(&bound, &[
+        r#""caller":"main.d:param","callee":"box.d:Box.volume""#,
+        r#""caller":"main.d:local","callee":"box.d:Box.volume""#,
+        r#""caller":"main.d:made","callee":"box.d:Box.volume""#,
+    ]);
+}
+
+#[test]
 fn default_typed_params_and_qualified_constructors_bind_methods() {
     let body = r##"struct Box { int volume(int k) { return k; } }
 void defaulted(Box b = Box.init) { b.volume(2); }
