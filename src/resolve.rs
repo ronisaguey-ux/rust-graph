@@ -333,6 +333,8 @@ pub struct Links {
     php: RefCell<HashMap<String, Rc<[Row]>>>,
     /// Per class-name hash, the sorted deduplicated Swift files declaring that type or extension.
     swift_types: RefCell<HashMap<u64, Rc<[u32]>>>,
+    /// Per class-name hash, the sorted deduplicated Visual Basic files declaring that type or partial part.
+    vb_types: RefCell<HashMap<u64, Rc<[u32]>>>,
 }
 
 /// One of the steps a search starts with: the file, the names it looks for as
@@ -1199,6 +1201,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 return (row, true);
             }
         }
+        if self.index.families[file as usize] == family("VB") {
+            if let Some(row) = self.vb_member(file, owner, hash("new")) {
+                return (row, true);
+            }
+        }
         (class, true)
     }
 
@@ -1287,14 +1294,105 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
     }
 
+    /// The sorted deduplicated Visual Basic files that declare `class_hash`
+    /// (including `Partial` classes split across files).
+    fn vb_type_files(&self, class_hash: u64) -> Option<Rc<[u32]>> {
+        if let Some(files) = self.links.vb_types.borrow().get(&class_hash) {
+            return (!files.is_empty()).then(|| files.clone());
+        }
+        let named = self.index.named(class_hash);
+        if named.is_empty() {
+            return None;
+        }
+        let vb = family("VB");
+        let mut files: Vec<u32> = named
+            .into_iter()
+            .filter(|row| row.kind == KIND_CLASS && self.index.families[row.file as usize] == vb)
+            .map(|row| row.file)
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        let rc: Rc<[u32]> = files.into();
+        let non_empty = !rc.is_empty();
+        self.links.vb_types.borrow_mut().insert(class_hash, rc.clone());
+        non_empty.then_some(rc)
+    }
+
+    /// A member `name_hash` of Visual Basic type `class_hash` declared in
+    /// another VB file (`Partial` part, `Module`, or sibling class). Prefers a
+    /// unique match in the same directory, then a unique match across VB files;
+    /// returns `None` when ambiguous.
+    fn vb_member(&self, file: u32, class_hash: u64, name_hash: u64) -> Option<Row> {
+        let files = self.vb_type_files(class_hash)?;
+        let dir = parent(&self.index.paths[file as usize]);
+        let mut near_hit: Option<Row> = None;
+        let mut near_count = 0u32;
+        let mut any_hit: Option<Row> = None;
+        let mut any_count = 0u32;
+        for &owner_file in files.iter() {
+            if owner_file == file {
+                continue;
+            }
+            let Some(row) = self.index.member(owner_file, class_hash, name_hash) else {
+                continue;
+            };
+            any_count += 1;
+            if any_count == 1 {
+                any_hit = Some(row);
+            }
+            if parent(&self.index.paths[owner_file as usize]) == dir {
+                near_count += 1;
+                if near_count == 1 {
+                    near_hit = Some(row);
+                }
+            }
+        }
+        if near_count == 1 {
+            return near_hit;
+        }
+        if near_count == 0 && any_count == 1 {
+            return any_hit;
+        }
+        None
+    }
+
+    /// Cross-file bare name lookup for Visual Basic: resolves unique types
+    /// (binding `New` via `construct` when present) and unique `New` when a
+    /// `Partial` class is split across sibling files.
+    fn vb_global(&self, file: u32, name: &str) -> Outcome {
+        match self.global(file, name, true) {
+            Outcome::Bound(mut bound) => {
+                if bound.row.kind == KIND_CLASS {
+                    let (row, constructor) = self.construct(bound.row, bound.row.file, name);
+                    bound.row = row;
+                    bound.constructor = constructor;
+                }
+                Outcome::Bound(bound)
+            }
+            Outcome::Ambiguous => {
+                if let Some(row) = self.vb_member(file, hash(name), hash("new")) {
+                    return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy: "vb-type", constructor: true });
+                }
+                Outcome::Ambiguous
+            }
+            other => other,
+        }
+    }
+
     fn method(&mut self, file: u32, class: &str, name: &str, depth: usize) -> Option<Row> {
         let key = (file, hash(class), hash(name));
         if let Some(row) = self.index.member(file, key.1, key.2) {
             return Some(row);
         }
-        let is_swift = self.index.families[file as usize] == family("SWIFT");
+        let fam = self.index.families[file as usize];
+        let is_swift = fam == family("SWIFT");
+        let is_vb = fam == family("VB");
         if is_swift {
             if let Some(row) = self.swift_member(file, key.1, key.2) {
+                return Some(row);
+            }
+        } else if is_vb {
+            if let Some(row) = self.vb_member(file, key.1, key.2) {
                 return Some(row);
             }
         }
@@ -1330,13 +1428,28 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     }
                 }
             }
+        } else if is_vb {
+            if let Some(files) = self.vb_type_files(key.1) {
+                if files.len() <= 16 {
+                    for &owner_file in files.iter() {
+                        if owner_file == file {
+                            continue;
+                        }
+                        for base in self.source.bases_of(owner_file, class) {
+                            if !bases.contains(&base) {
+                                bases.push(base);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if bases.is_empty() {
             self.dead_methods.record(key, depth);
             return None;
         }
         for base in bases {
-            if self.index.class_in(file, hash(&base)) || is_swift {
+            if self.index.class_in(file, hash(&base)) || is_swift || is_vb {
                 if let Some(row) = self.method(file, &base, name, depth + 1) {
                     return Some(row);
                 }
@@ -1721,6 +1834,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if facts.tag == "SWIFT" {
             return self.method(file, class, name, 0).map(|row| (row, "typed-variable"));
+        }
+        if facts.tag == "VB" {
+            if self.vb_type_files(hash(class)).is_some() {
+                return self.method(file, class, name, 0).map(|row| (row, "typed-variable"));
+            }
+            return None;
         }
         // The classes of MATLAB are visible in every file.
         if facts.tag == "M" {
@@ -2474,6 +2593,29 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             let found = parts.get(1).filter(|_| parts.len() == 2).and_then(|name| self.overridden(file, class, name));
             return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Extracted, "super", false));
         }
+        if parts[0] == "mybase" && facts.tag == "VB" && parts.len() == 2 && !class.is_empty() {
+            let mut bases = self.source.bases_of(file, class);
+            if let Some(files) = self.vb_type_files(hash(class)) {
+                if files.len() <= 16 {
+                    for &owner_file in files.iter() {
+                        if owner_file != file {
+                            for base in self.source.bases_of(owner_file, class) {
+                                if !bases.contains(&base) {
+                                    bases.push(base);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for base in bases {
+                if let Some(row) = self.method(file, &base, parts[1], 0) {
+                    let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-class") } else { (Tag::Inferred, "vb-type") };
+                    return bound(row, tag, strategy, parts[1] == "new");
+                }
+            }
+            return Outcome::Unknown;
+        }
         if facts.tag == "ZIG" && parts.len() > 1 {
             let own = parts[0] == "self";
             if let Some(row) = self.zig(&parts, file, class, facts) {
@@ -2487,7 +2629,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if parts[0] == "self" && facts.tag != "NIM" {
             if parts.len() == 2 && !class.is_empty() {
                 if let Some(row) = self.method(file, class, parts[1], 0) {
-                    let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-class") } else { (Tag::Inferred, "swift-type") };
+                    let (tag, strategy) = if row.file == file {
+                        (Tag::Extracted, "same-class")
+                    } else if facts.tag == "VB" {
+                        (Tag::Inferred, "vb-type")
+                    } else {
+                        (Tag::Inferred, "swift-type")
+                    };
                     return bound(row, tag, strategy, false);
                 }
                 // `this.constructor` is the class itself, not a method of it.
@@ -2515,7 +2663,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if parts.len() == 1 && scope.members && !class.is_empty() {
             if let Some(row) = self.method(file, class, parts[0], 0) {
-                let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-class") } else { (Tag::Inferred, "swift-type") };
+                let (tag, strategy) = if row.file == file {
+                    (Tag::Extracted, "same-class")
+                } else if facts.tag == "VB" {
+                    (Tag::Inferred, "vb-type")
+                } else {
+                    (Tag::Inferred, "swift-type")
+                };
                 return bound(row, tag, strategy, false);
             }
         }
@@ -2600,12 +2754,24 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             if self.index.class_in(file, hash(parts[0])) {
                 if let Some(row) = self.method(file, parts[0], parts[1], 0) {
-                    let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-file") } else { (Tag::Inferred, "swift-type") };
+                    let (tag, strategy) = if row.file == file {
+                        (Tag::Extracted, "same-file")
+                    } else if facts.tag == "VB" {
+                        (Tag::Inferred, "vb-type")
+                    } else {
+                        (Tag::Inferred, "swift-type")
+                    };
                     return self.accessor(file, row, tag, strategy, false);
                 }
             } else if facts.tag == "SWIFT" {
                 if let Some(row) = self.method(file, parts[0], parts[1], 0) {
                     return self.accessor(file, row, Tag::Inferred, "swift-type", false);
+                }
+            } else if facts.tag == "VB" {
+                if self.vb_type_files(hash(parts[0])).is_some() {
+                    if let Some(row) = self.method(file, parts[0], parts[1], 0) {
+                        return self.accessor(file, row, Tag::Inferred, "vb-type", parts[1] == "new");
+                    }
                 }
             }
             if self.index.families[file as usize] == family("JAVA") {
@@ -2692,6 +2858,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if parts.len() == 1 && scope.globals {
             if facts.tag == "SWIFT" {
                 return self.swift_global(file, parts[0]);
+            }
+            if facts.tag == "VB" {
+                return self.vb_global(file, parts[0]);
             }
             return self.global(file, parts[0], facts.tag == "M");
         }
