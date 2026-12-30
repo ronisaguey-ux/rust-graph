@@ -2,6 +2,7 @@
 //! assignment and value helpers here are shared with Java.
 
 use super::*;
+use crate::deep_integration::FLAG_MISSING;
 
 impl<'a> Walker<'a> {
     // -- Go and Java --------------------------------------------------------
@@ -2484,6 +2485,38 @@ impl<'a> Walker<'a> {
         self.statement_node(id, child);
     }
 
+    /// A malformed Kotlin assignment whose right side starts with `<...>`:
+    /// `x = <value>`. The parser wraps the assignment with a missing right-hand
+    /// side inside one or more `binary_expression` nodes for the `<`/`>` tokens.
+    /// Returns the assignment node and the value token that follows it, only
+    /// for that exact left-nested shape so valid comparisons and generics are
+    /// left alone.
+    fn kt_placeholder_assignment(&self, id: u32) -> Option<(u32, u32)> {
+        if !self.is_kotlin() || self.kind(id) != "binary_expression" {
+            return None;
+        }
+        let mut node = id;
+        loop {
+            let operands: Vec<u32> = self
+                .children(node)
+                .into_iter()
+                .filter(|&child| self.binary_operand(child))
+                .collect();
+            match operands.as_slice() {
+                [only] if self.kind(*only) == "binary_expression" => node = *only,
+                [assignment, value] if self.kind(*assignment) == "assignment_expression" => {
+                    let children = self.children(*assignment);
+                    let (&lhs, &rhs) = (children.first()?, children.last()?);
+                    if lhs == rhs || self.kind(rhs) != "ERROR" || self.node(rhs).flags & FLAG_MISSING == 0 {
+                        return None;
+                    }
+                    return Some((*assignment, *value));
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// One expression of a statement, dispatched by its kind.
     pub(crate) fn statement_node(&mut self, id: u32, mut child: u32) {
         // `@Suppress("DEPRECATION") coreLibrariesVersion = ...`: Kotlin's
@@ -2501,6 +2534,23 @@ impl<'a> Walker<'a> {
                     return;
                 };
                 child = inner;
+            }
+            // `isStatic = <is_static>`: the grammar cannot start an expression
+            // at `<`, so it records a missing right-hand side for the
+            // assignment and then folds the stray `<`/`>` comparison tokens
+            // around it. The lexer reads the same line as an assignment whose
+            // value is the name inside the angle brackets. Recover that event
+            // from the wrapper instead of losing it behind a generic `x`.
+            if let Some((assignment, value)) = self.kt_placeholder_assignment(child) {
+                if let Some(&lhs) = self.children(assignment).first() {
+                    let _ = self.form(lhs);
+                    let targets = self.assignment_targets(lhs);
+                    if !targets.is_empty() {
+                        let line = self.line(assignment);
+                        self.assignment_parts(targets, value, line, false);
+                        return;
+                    }
+                }
             }
         }
         if let Some((lhs, module)) = self.require_assignment(child) {

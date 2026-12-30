@@ -116,7 +116,11 @@ impl Line {
         self.annotation = kind == AT || annotation && (is_name(kind) && last != IDENT || matches!(kind, DOT | COLON));
         self.type_end = false;
         match kind {
-            LT if is_name(last) || last == KW_FUN => self.angles += 1,
+            // A `<...>` where an operand is expected is a placeholder or
+            // malformed type argument list: `isStatic = <is_static>`. Opening
+            // the angle here lets the matching `>` mark the end of a type, so
+            // the newline after it still separates the next statement.
+            LT if is_name(last) || last == KW_FUN || !operand => self.angles += 1,
             GT | GT_JOINED if self.angles > 0 => {
                 self.angles -= 1;
                 self.type_end = true;
