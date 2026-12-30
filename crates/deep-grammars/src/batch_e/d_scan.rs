@@ -47,10 +47,42 @@ pub struct Raw {
     pub end: usize,
 }
 
-const OPERATORS: &[&[u8]] = &[
-    b">>>=", b"^^=", b"...", b">>>", b"<<=", b">>=", b"=>", b"==", b"!=", b"<=", b">=", b"&&", b"||", b"++", b"--", b"+=", b"-=",
-    b"*=", b"/=", b"%=", b"&=", b"|=", b"^=", b"~=", b"<<", b">>", b"^^", b"..",
-];
+/// Length of the longest D operator starting at `start` (always >= 1).
+#[inline]
+fn op_len(src: &[u8], start: usize) -> usize {
+    let b0 = src[start];
+    let b1 = at(src, start + 1);
+    match b0 {
+        b'>' => match b1 {
+            b'>' => match at(src, start + 2) {
+                b'>' => if at(src, start + 3) == b'=' { 4 } else { 3 },
+                b'=' => 3,
+                _ => 2,
+            },
+            b'=' => 2,
+            _ => 1,
+        },
+        b'<' => match b1 {
+            b'<' => if at(src, start + 2) == b'=' { 3 } else { 2 },
+            b'=' => 2,
+            _ => 1,
+        },
+        b'^' => match b1 {
+            b'^' => if at(src, start + 2) == b'=' { 3 } else { 2 },
+            b'=' => 2,
+            _ => 1,
+        },
+        b'.' => if b1 == b'.' { if at(src, start + 2) == b'.' { 3 } else { 2 } } else { 1 },
+        b'=' => if matches!(b1, b'>' | b'=') { 2 } else { 1 },
+        b'!' => if b1 == b'=' { 2 } else { 1 },
+        b'&' => if matches!(b1, b'&' | b'=') { 2 } else { 1 },
+        b'|' => if matches!(b1, b'|' | b'=') { 2 } else { 1 },
+        b'+' => if matches!(b1, b'+' | b'=') { 2 } else { 1 },
+        b'-' => if matches!(b1, b'-' | b'=') { 2 } else { 1 },
+        b'*' | b'/' | b'%' | b'~' => if b1 == b'=' { 2 } else { 1 },
+        _ => 1,
+    }
+}
 
 /// The longest character: `'\U0001F600'`, or an entity such as `'\&hellip;'`.
 const CHARACTER: usize = 16;
@@ -247,8 +279,7 @@ pub fn next(src: &[u8], start: usize) -> Raw {
                 if &src[start..end] == b"__EOF__" { cut(Sort::Comment, src.len()) } else { cut(Sort::Word, end) }
             }
             None if byte.is_ascii_punctuation() && byte != b'\\' => {
-                let known = OPERATORS.iter().find(|op| src[start..].starts_with(op));
-                cut(Sort::Operator, start + known.map_or(1, |op| op.len()))
+                cut(Sort::Operator, start + op_len(src, start))
             }
             None => cut(Sort::Other, start + 1),
         },
@@ -259,7 +290,7 @@ pub fn next(src: &[u8], start: usize) -> Raw {
 /// that has none is its own.
 pub fn pairs(src: &[u8], code: &[Raw]) -> Vec<usize> {
     let mut mates: Vec<usize> = (0..code.len()).collect();
-    let mut open: Vec<usize> = Vec::new();
+    let mut open: Vec<usize> = Vec::with_capacity(64);
     for (index, token) in code.iter().enumerate().filter(|(_, token)| token.sort == Sort::Operator) {
         let opener = match src[token.start] {
             b'(' | b'[' | b'{' => {

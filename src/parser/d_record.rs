@@ -256,16 +256,20 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.sink.open_in(name, owner, names, expr.line);
         self.expose();
         for param in &routine.params {
-            if let Node::Declared(of, name) = &param.node {
-                self.typed(name, of.as_deref().and_then(Expr::path));
-            }
-            if let Node::Assign(target, value, _) = &param.node {
-                let value = self.merge(value);
-                let mut names = Vec::new();
-                target.names(&mut names);
-                if value != "0" {
-                    self.bind(&names, &value, param.line, true);
+            match &param.node {
+                Node::Declared(of, name) => self.typed(name, of.as_deref().and_then(Expr::path)),
+                Node::Assign(target, value, _) => {
+                    if let Node::Declared(of, name) = &target.node {
+                        self.typed(name, of.as_deref().and_then(Expr::path));
+                    }
+                    let value = self.merge(value);
+                    let mut names = Vec::new();
+                    target.names(&mut names);
+                    if value != "0" {
+                        self.bind(&names, &value, param.line, true);
+                    }
                 }
+                _ => {}
             }
         }
         routine.body.iter().for_each(|item| self.statement(item));
@@ -325,7 +329,9 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn assign(&mut self, line: u32, target: &Expr, value: &Expr, reads: bool) {
         // `a = new A(b)`, `a = A(b)`: only a type has a capital letter.
         let made = match &value.node {
-            Node::Call(callee, _) => callee.path().filter(|path| path.starts_with(|first: char| first.is_uppercase())),
+            Node::Call(callee, _) => callee.path().filter(|path| {
+                path.rsplit('.').next().is_some_and(|last| last.starts_with(char::is_uppercase))
+            }),
             _ => None,
         };
         let value = self.merge(value);

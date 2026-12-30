@@ -186,3 +186,34 @@ void four() { auto b = find(); }
         assert!(!bound.contains(&format!("\"caller\":\"typed.d:{name}\",")), "`c` has two types:\n{bound}");
     }
 }
+
+#[test]
+fn a_static_import_requires_qualification() {
+    let helper = "module util.math;\nint cube(int n) { return n * n * n; }\n";
+    let main = r##"static import util.math;
+void run() {
+    util.math.cube(2);
+    cube(3);
+}
+"##;
+    let bound = record(&[("main.d", main), ("util/math.d", helper)]);
+    holds(&bound, &[
+        r#""module":"util.math","name":"","alias":"util.math","star":false"#,
+        r#""caller":"main.d:run","callee":"util/math.d:cube","line":3"#,
+    ]);
+    assert!(!bound.contains(r#""module":"util.math","name":"","alias":"util.math","star":true"#), "static import must not emit a star import:\n{bound}");
+    assert!(!bound.contains(r#""caller":"main.d:run","callee":"util/math.d:cube","line":4"#), "unqualified call must not bind through static import:\n{bound}");
+}
+
+#[test]
+fn default_typed_params_and_qualified_constructors_bind_methods() {
+    let body = r##"struct Box { int volume(int k) { return k; } }
+void defaulted(Box b = Box.init) { b.volume(2); }
+void qualified() { auto q = new pkg.Box(1); q.volume(3); }
+"##;
+    let bound = record(&[("defaults.d", body)]);
+    holds(&bound, &[
+        r#""caller":"defaults.d:defaulted","callee":"defaults.d:Box.volume""#,
+        r#""caller":"defaults.d:qualified","callee":"defaults.d:Box.volume""#,
+    ]);
+}

@@ -10,7 +10,7 @@ use super::d_tree::{imported, name, routine_name, values, Expr, Node, Routine, T
 use super::fortran::MAX_DEPTH;
 use super::Parser;
 use crate::lexer::d_scan::Level;
-use crate::lexer::d_tokens::{cut, Bracket, Class, Token};
+use crate::lexer::d_tokens::{cut_code, Bracket, Class, Token};
 
 /// How tightly what is no infix operator holds, among the levels of `power`.
 const ANY: u8 = 0;
@@ -39,7 +39,7 @@ fn power(level: Level) -> u8 {
 
 struct Reader<'a> {
     src: &'a [u8],
-    toks: Vec<(Token, u32)>,
+    toks: Vec<(Token, u32, u32)>,
     at: usize,
     depth: u32,
     /// The last line read.
@@ -48,13 +48,17 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_d(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
-        for token in cut(self.src) {
-            if !matches!(token.class, Class::Blank | Class::Comment) {
-                toks.push((token, line));
-            }
+        let raw = cut_code(self.src);
+        let mut toks = Vec::with_capacity(raw.len());
+        let (mut line, mut pos) = (1u32, 0usize);
+        for token in raw {
+            line += self.src[pos..token.start].iter().filter(|byte| **byte == b'\n').count() as u32;
+            let start_line = line;
             line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            toks.push((token, start_line, line));
+            pos = token.end;
         }
+        line += self.src[pos..].iter().filter(|byte| **byte == b'\n').count() as u32;
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
         while reader.at < reader.toks.len() {
@@ -69,23 +73,24 @@ impl Parser<'_> {
 
 impl<'a> Reader<'a> {
     fn class(&self) -> Option<Class> {
-        self.toks.get(self.at).map(|(token, _)| token.class)
+        self.toks.get(self.at).map(|(token, _, _)| token.class)
     }
 
     fn text(&self) -> &'a [u8] {
-        self.toks.get(self.at).map_or(b"", |(token, _)| &self.src[token.start..token.end])
+        self.toks.get(self.at).map_or(b"", |(token, _, _)| &self.src[token.start..token.end])
     }
 
     fn here(&self) -> u32 {
-        self.toks.get(self.at).map_or(self.line, |(_, line)| *line)
+        self.toks.get(self.at).map_or(self.line, |(_, line, _)| *line)
     }
 
     fn bump(&mut self) -> &'a [u8] {
-        let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
-            self.at += 1;
-        }
+        let Some((token, _, end_line)) = self.toks.get(self.at) else {
+            return b"";
+        };
+        let text = &self.src[token.start..token.end];
+        self.line = *end_line;
+        self.at += 1;
         text
     }
 
