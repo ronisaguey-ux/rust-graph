@@ -367,20 +367,32 @@ impl Walker<'_> {
         while part != NONE {
             match self.kind(part) {
                 "rescue_clause" => {
-                    let of = inner.get(1).filter(|of| self.kind(**of) == "expression_statement").copied();
-                    let name = of.and_then(|of| self.crystal_items(&[of], depth).first()?.rescued());
-                    let rest = &inner[1 + usize::from(of.is_some())..];
-                    found.handlers.push((name, self.crystal_body(rest, at, to, depth)));
+                    let (at, to) = (self.line(part), self.end_line(part));
+                    let first = self.node(part).first_child;
+                    let second = if first != NONE { self.node(first).next_sibling } else { NONE };
+                    let of = (second != NONE && self.kind(second) == "expression_statement").then_some(second);
+                    let name = of.and_then(|of| {
+                        let inner_first = self.node(of).first_child;
+                        (inner_first != NONE).then(|| self.crystal_nested(inner_first, depth)).and_then(|e| e.rescued())
+                    });
+                    handlers.push((name, self.crystal_body_of(part, 1 + usize::from(of.is_some()), at, to, depth)));
                 }
-                "else_clause" => found.other = Some(self.crystal_body(&inner, at, to, depth)),
-                "ensure_clause" => found.last = Some(self.crystal_body(&inner, at, to, depth)),
+                "else_clause" => {
+                    let (at, to) = (self.line(part), self.end_line(part));
+                    other = Some(self.crystal_body_of(part, 0, at, to, depth));
+                }
+                "ensure_clause" => {
+                    let (at, to) = (self.line(part), self.end_line(part));
+                    last = Some(self.crystal_body_of(part, 0, at, to, depth));
+                }
                 _ => {}
             }
+            part = self.node(part).next_sibling;
         }
-        if found.handlers.is_empty() && found.other.is_none() && found.last.is_none() {
-            return found.body;
+        if handlers.is_empty() && other.is_none() && last.is_none() {
+            return body;
         }
-        Expr::new(Node::Try(Box::new(found)), line, end)
+        Expr::new(Node::Try(Box::new(Try { body, handlers, other, last })), line, end)
     }
 
     /// `{% if a %}`: what it does, and the code in it.
@@ -397,105 +409,163 @@ impl Walker<'_> {
     fn crystal_field(&self, id: u32, depth: u32) -> Expr {
         match self.kind(id) {
             "index_arguments" => {
-                Expr::new(Node::Merge(self.crystal_items(&self.children(id), depth)), self.line(id), self.end_line(id))
+                Expr::new(Node::Merge(self.crystal_children_items(id, 0, depth)), self.line(id), self.end_line(id))
             }
             _ => self.crystal_nested(id, depth),
         }
     }
 
     fn crystal_operand(&self, id: u32, depth: u32) -> Expr {
+        let kind = self.kind(id);
+        // Fast paths for single-line leaf tokens: no children walk and one line lookup.
+        match kind {
+            "identifier" => {
+                let line = self.line(id);
+                return Expr::new(Node::Name(String::from_utf8_lossy(self.text(id)).into_owned()), line, line);
+            }
+            "instance_variable" | "class_variable" => {
+                let line = self.line(id);
+                return Expr::new(field(self.text(id)), line, line);
+            }
+            "number" | "constant" => {
+                let line = self.line(id);
+                return Expr::nothing(line, line);
+            }
+            "omitted_label" => {
+                let line = self.line(id);
+                return Expr::new(omitted(self.text(id), line), line, line);
+            }
+            "string" => {
+                return Expr::new(unquoted(self.text(id)), self.line(id), self.end_line(id));
+            }
+            "symbol" => {
+                let line = self.line(id);
+                let end = self.end_line(id);
+                let node = if self.is_ruby() { symbol(self.text(id)) } else { Node::Constant };
+                return Expr::new(node, line, end);
+            }
+            "regex" => {
+                return Expr::nothing(self.line(id), self.end_line(id));
+            }
+            _ => {}
+        }
+
         let (line, end) = (self.line(id), self.end_line(id));
-        let (kind, parts) = (self.kind(id), self.children(id));
-        let text = || String::from_utf8_lossy(self.text(id)).into_owned();
-        let second = || parts.get(1).map_or_else(|| Expr::nothing(line, line), |part| self.crystal_nested(*part, depth));
-        let rest = |from: usize| parts.get(from..).unwrap_or_default();
+        let second = || {
+            self.crystal_child_at(id, 1)
+                .map_or_else(|| Expr::nothing(line, line), |part| self.crystal_nested(part, depth))
+        };
         let node = match kind {
-            "identifier" => Node::Name(text()),
-            "instance_variable" | "class_variable" => field(self.text(id)),
-            "string" => unquoted(self.text(id)),
-            "symbol" if self.is_ruby() => symbol(self.text(id)),
-            "omitted_label" => omitted(self.text(id), line),
-            "not_expression" => Node::Merge(vec![self.crystal_value(rest(1), depth)]),
-            "label_argument" => Node::Label(label(self.text(parts[0])), Box::new(second())),
+            "not_expression" => {
+                let parts = self.children(id);
+                Node::Merge(vec![self.crystal_value(parts.get(1..).unwrap_or_default(), depth)])
+            }
+            "label_argument" => {
+                let first = self.node(id).first_child;
+                Node::Label(label(self.text(first)), Box::new(second()))
+            }
             // `f(out x)` stores into `x`.
-            "unary" if self.text(parts[0]) == b"out" => {
+            "unary" if self.text(self.node(id).first_child) == b"out" => {
                 Node::Assign(Box::new(second()), Box::new(Expr::nothing(line, line)), false)
             }
-            "unary" => Expr::prefixed(self.text(parts[0]), second()),
-            "parenthesized_expression" => return Expr::group(self.crystal_items(&parts, depth), line, end),
+            "unary" => Expr::prefixed(self.text(self.node(id).first_child), second()),
+            "parenthesized_expression" => return Expr::group(self.crystal_children_items(id, 0, depth), line, end),
             "leaded_value" => {
-                let mut items = self.crystal_items(&self.children(parts[0]), depth);
+                let first = self.node(id).first_child;
+                let mut items = self.crystal_children_items(first, 0, depth);
                 items.push(second());
                 Node::Merge(items)
             }
-            "array" | "tuple" | "hash" | "interpolated_string" | "heredoc_body" => Node::Merge(self.crystal_items(&parts, depth)),
-            "macro_choice" => Node::Choice(self.crystal_items(&parts, depth)),
+            "array" | "tuple" | "hash" => self.crystal_merge_children(id, depth),
+            "interpolated_string" | "heredoc_body" => Node::Merge(self.crystal_children_items(id, 0, depth)),
+            "macro_choice" => Node::Choice(self.crystal_children_items(id, 0, depth)),
             "tagged_value" => return second(),
             "macro_expression" => {
-                let items = self.crystal_items(&parts, depth);
+                let items = self.crystal_children_items(id, 0, depth);
                 Node::Written(hole(&items), items)
             }
-            "written_name" => return self.crystal_written(&parts, depth),
+            "written_name" => return self.crystal_written_of(id, depth),
             "implicit_call" => {
-                let field = parts.get(1).map_or_else(|| Expr::nothing(line, line), |part| self.crystal_field(*part, depth));
+                let field = self
+                    .crystal_child_at(id, 1)
+                    .map_or_else(|| Expr::nothing(line, line), |part| self.crystal_field(part, depth));
                 return Expr::member(Expr::nothing(line, line), field, false);
             }
             "global_name" => return second(),
             "proc_literal" => {
-                let params = parts.get(1).map_or_else(Vec::new, |given| match self.kind(*given) {
-                    "parenthesized_expression" => self.crystal_items(&self.children(*given), depth),
-                    "proc_parameters" => match self.children(*given)[..] {
-                        [group] if self.kind(group) == "parenthesized_expression" => self.crystal_items(&self.children(group), depth),
-                        ref given => self.crystal_parameters(given, depth),
-                    },
+                let params = self.crystal_child_at(id, 1).map_or_else(Vec::new, |given| match self.kind(given) {
+                    "parenthesized_expression" => self.crystal_children_items(given, 0, depth),
+                    "proc_parameters" => {
+                        let first = self.node(given).first_child;
+                        if first != NONE && self.node(first).next_sibling == NONE && self.kind(first) == "parenthesized_expression" {
+                            self.crystal_children_items(first, 0, depth)
+                        } else {
+                            let inner = self.children(given);
+                            self.crystal_parameters(&inner, depth)
+                        }
+                    }
                     _ => Vec::new(),
                 });
-                let body = parts.last().map_or_else(Vec::new, |body| self.children(*body));
-                Node::Proc(params, Box::new(self.crystal_attempt(&body, line, end, depth)))
+                let body = self
+                    .crystal_last_child(id)
+                    .map_or_else(|| Expr::new(Node::Body(Vec::new()), line, end), |body| self.crystal_attempt_of(body, 0, line, end, depth));
+                Node::Proc(params, Box::new(body))
             }
-            "return_statement" => Node::Return((parts.len() > 1).then(|| Box::new(second()))),
-            "break_statement" | "next_statement" if parts.len() > 1 => Node::Merge(vec![second()]),
-            "with_expression" => Node::Merge(self.crystal_items(&parts, depth)),
+            "return_statement" => Node::Return(self.crystal_child_at(id, 1).map(|part| Box::new(self.crystal_nested(part, depth)))),
+            "break_statement" | "next_statement" => match self.crystal_child_at(id, 1) {
+                Some(part) => Node::Merge(vec![self.crystal_nested(part, depth)]),
+                None => Node::Constant,
+            },
+            "with_expression" => Node::Merge(self.crystal_children_items(id, 0, depth)),
             "if_statement" | "unless_statement" => {
-                let mut arms = vec![(Some(second()), self.crystal_body(rest(2), line, end, depth))];
-                self.crystal_arms(&parts, &mut arms, depth);
+                let mut arms = vec![(Some(second()), self.crystal_body_of(id, 2, line, end, depth))];
+                self.crystal_arms_of(id, &mut arms, depth);
                 Node::Branch(arms)
             }
             "while_statement" | "until_statement" => {
-                Node::While(Box::new(second()), Box::new(self.crystal_body(rest(2), line, end, depth)))
+                Node::While(Box::new(second()), Box::new(self.crystal_body_of(id, 2, line, end, depth)))
             }
             "case_statement" | "select_statement" => {
                 let mut arms = Vec::new();
-                self.crystal_arms(&parts, &mut arms, depth);
-                let mut items = self.crystal_items(&parts, depth);
+                self.crystal_arms_of(id, &mut arms, depth);
+                let mut items = self.crystal_children_items(id, 0, depth);
                 items.push(Expr::new(Node::Branch(arms), line, end));
                 Node::Body(items)
             }
             "for_statement" => {
-                let list = parts.get(3).map_or_else(|| Expr::nothing(line, line), |list| self.crystal_nested(*list, depth));
-                Expr::walked(second(), list, self.crystal_body(rest(4), line, end, depth))
+                let list = self
+                    .crystal_child_at(id, 3)
+                    .map_or_else(|| Expr::nothing(line, line), |list| self.crystal_nested(list, depth));
+                Expr::walked(second(), list, self.crystal_body_of(id, 4, line, end, depth))
             }
-            "begin_statement" => return self.crystal_attempt(rest(1), line, end, depth),
+            "begin_statement" => return self.crystal_attempt_of(id, 1, line, end, depth),
             "require_statement" => match second().node {
                 Node::Text(module) => Node::Require(module),
                 _ => Node::Constant,
             },
             "module_definition" | "class_definition" | "struct_definition" | "union_definition" | "enum_definition"
             | "lib_definition" | "annotation_definition" => {
-                Expr::opened(second(), self.crystal_attempt(rest(2), line, end, depth))
+                Expr::opened(second(), self.crystal_attempt_of(id, 2, line, end, depth))
             }
             "alias_declaration" if self.is_ruby() => {
-                let of = parts.get(2).map_or_else(|| Expr::nothing(line, line), |of| self.crystal_nested(*of, depth));
+                let of = self
+                    .crystal_child_at(id, 2)
+                    .map_or_else(|| Expr::nothing(line, line), |of| self.crystal_nested(of, depth));
                 Expr::alias(second(), of)
             }
             "alias_declaration" | "type_declaration" | "visible_definition" => return second(),
-            "method_declaration" if parts.len() > 3 => {
-                Node::Method(Box::new(second()), Box::new(self.crystal_value(rest(3), depth)))
+            "method_declaration" => {
+                if self.crystal_child_at(id, 3).is_some() {
+                    let parts = self.children(id);
+                    Node::Method(Box::new(second()), Box::new(self.crystal_value(&parts[3..], depth)))
+                } else {
+                    Node::Method(Box::new(second()), Box::new(Expr::nothing(line, line)))
+                }
             }
-            "method_declaration" | "fun_declaration" => Node::Method(Box::new(second()), Box::new(Expr::nothing(line, line))),
+            "fun_declaration" => Node::Method(Box::new(second()), Box::new(Expr::nothing(line, line))),
             "method_definition" | "fun_definition" | "macro_definition" => {
-                let body = rest(if parts.get(2).is_some_and(|part| self.kind(*part) == "bounds") { 3 } else { 2 });
-                let body = Box::new(self.crystal_attempt(body, line, end, depth));
+                let skip = if self.crystal_child_at(id, 2).is_some_and(|part| self.kind(part) == "bounds") { 3 } else { 2 };
+                let body = Box::new(self.crystal_attempt_of(id, skip, line, end, depth));
                 if kind == "macro_definition" {
                     Node::Macro(Box::new(second()), body)
                 } else {
@@ -508,39 +578,53 @@ impl Walker<'_> {
     }
 
     /// A name that a macro writes: `get_{{name}}_id`.
-    fn crystal_written(&self, parts: &[u32], depth: u32) -> Expr {
-        let Some((first, more)) = parts.split_first() else { return Expr::nothing(1, 1) };
-        let mut name = match self.kind(*first) {
+    fn crystal_written_of(&self, id: u32, depth: u32) -> Expr {
+        let first = self.node(id).first_child;
+        if first == NONE {
+            return Expr::nothing(1, 1);
+        }
+        let mut name = match self.kind(first) {
             "name_stem" => {
-                let text = String::from_utf8_lossy(self.text(*first)).into_owned();
-                Expr::new(Node::Written(text, Vec::new()), self.line(*first), self.end_line(*first))
+                let text = String::from_utf8_lossy(self.text(first)).into_owned();
+                let line = self.line(first);
+                Expr::new(Node::Written(text, Vec::new()), line, line)
             }
-            _ => self.crystal_nested(*first, depth),
+            _ => self.crystal_nested(first, depth),
         };
-        for part in more.iter().copied() {
+        let mut part = self.node(first).next_sibling;
+        while part != NONE {
             name = if self.kind(part) == "glued_expression" {
-                let items = self.crystal_items(&self.children(part), depth);
+                let items = self.crystal_children_items(part, 0, depth);
                 Expr::glued(name, &hole(&items), items, self.end_line(part))
             } else {
                 Expr::glued(name, &String::from_utf8_lossy(self.text(part)), Vec::new(), self.end_line(part))
             };
+            part = self.node(part).next_sibling;
         }
         name
     }
 
-    fn crystal_arms(&self, parts: &[u32], arms: &mut Vec<(Option<Expr>, Expr)>, depth: u32) {
-        for part in parts.iter().copied() {
-            let inner = self.children(part);
-            let (line, end) = (self.line(part), self.end_line(part));
+    fn crystal_arms_of(&self, parent: u32, arms: &mut Vec<(Option<Expr>, Expr)>, depth: u32) {
+        let mut part = self.node(parent).first_child;
+        while part != NONE {
             match self.kind(part) {
-                "elsif_clause" | "when_clause" if inner.len() > 1 => {
-                    let test = self.crystal_nested(inner[1], depth);
-                    let test = if self.is_ruby() && self.kind(inner[0]) == "in" { test.pattern() } else { test };
-                    arms.push((Some(test), self.crystal_body(&inner[2..], line, end, depth)));
+                "elsif_clause" | "when_clause" => {
+                    let first = self.node(part).first_child;
+                    let second = if first != NONE { self.node(first).next_sibling } else { NONE };
+                    if second != NONE {
+                        let (line, end) = (self.line(part), self.end_line(part));
+                        let test = self.crystal_nested(second, depth);
+                        let test = if self.is_ruby() && self.kind(first) == "in" { test.pattern() } else { test };
+                        arms.push((Some(test), self.crystal_body_of(part, 2, line, end, depth)));
+                    }
                 }
-                "else_clause" => arms.push((None, self.crystal_body(&inner, line, end, depth))),
+                "else_clause" => {
+                    let (line, end) = (self.line(part), self.end_line(part));
+                    arms.push((None, self.crystal_body_of(part, 0, line, end, depth)));
+                }
                 _ => {}
             }
+            part = self.node(part).next_sibling;
         }
     }
 }
