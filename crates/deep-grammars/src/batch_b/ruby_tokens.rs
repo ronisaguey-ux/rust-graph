@@ -40,8 +40,18 @@ struct Frame {
     declares: bool,
     /// What the state was before a heredoc.
     before: State,
-    /// The names of the method around this one.
-    outer: Option<HashSet<Vec<u8>>>,
+    /// `(locals_base, locals_len)` saved when this frame opened.
+    outer: Option<(usize, usize)>,
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// What the last token asks of the next one.
@@ -96,8 +106,10 @@ pub struct Cutter {
     declares: bool,
     /// The names an `=` would store into.
     targets: Vec<(usize, usize)>,
-    /// The local variables of the method.
-    locals: HashSet<Vec<u8>>,
+    /// The local variables of the active scope stack as `(hash, start, end)` spans in `src`.
+    locals: Vec<(u64, usize, usize)>,
+    /// Start index in `locals` for the current `def`/`class`/`module` barrier.
+    locals_base: usize,
     /// Heredocs that begin on the next line.
     waiting: VecDeque<Quotes>,
     /// The names of heredocs that no later line ends.
@@ -115,7 +127,8 @@ impl Default for Cutter {
             defines: false,
             declares: false,
             targets: Vec::new(),
-            locals: HashSet::new(),
+            locals: Vec::new(),
+            locals_base: 0,
             waiting: VecDeque::new(),
             endless: HashSet::new(),
             broken: 0,
@@ -134,10 +147,32 @@ impl Cutter {
         self.state = match (state, class) {
             (Some(state), _) => state,
             (None, Class::Blank | Class::Comment) => before,
-            (None, _) => self.follow(class, &src[start..end]),
+            (None, _) => self.follow(src, class, &src[start..end]),
         };
         self.spaced = matches!(class, Class::Blank | Class::Comment | Class::Newline | Class::Argument);
         (class, end)
+    }
+
+    #[inline]
+    fn has_local(&self, src: &[u8], word: &[u8]) -> bool {
+        let h = hash_bytes(word);
+        let len = word.len();
+        self.locals[self.locals_base..]
+            .iter()
+            .any(|&(lh, ls, le)| lh == h && (le - ls) == len && &src[ls..le] == word)
+    }
+
+    #[inline]
+    fn add_local(&mut self, src: &[u8], start: usize, end: usize) {
+        let word = &src[start..end];
+        let h = hash_bytes(word);
+        let len = word.len();
+        if !self.locals[self.locals_base..]
+            .iter()
+            .any(|&(lh, ls, le)| lh == h && (le - ls) == len && &src[ls..le] == word)
+        {
+            self.locals.push((h, start, end));
+        }
     }
 
     /// Remembers the names that become variables.
@@ -146,17 +181,19 @@ impl Cutter {
         match class {
             Class::Name if !operand && after != After::Dot && after != After::Def => {
                 if self.declares || self.top().declares || self.top().proc {
-                    self.locals.insert(src[start..end].to_vec());
+                    self.add_local(src, start, end);
                 }
                 self.targets.push((start, end));
             }
             Class::Label | Class::Omitted if self.top().declares || self.declares => {
-                self.locals.insert(src[start..end - 1].to_vec());
+                self.add_local(src, start, end - 1);
             }
             Class::Infix(Level::Assign) => {
-                for (start, end) in std::mem::take(&mut self.targets) {
-                    self.locals.insert(src[start..end].to_vec());
+                for i in 0..self.targets.len() {
+                    let (s, e) = self.targets[i];
+                    self.add_local(src, s, e);
                 }
+                self.targets.clear();
             }
             Class::Blank | Class::Comment | Class::Comma | Class::BareComma | Class::Prefix | Class::Postfix => {}
             Class::Open(Bracket::Group) | Class::Close(Bracket::Group) => {}
@@ -165,7 +202,7 @@ impl Cutter {
     }
 
     /// The state after a token.
-    fn follow(&mut self, class: Class, word: &[u8]) -> State {
+    fn follow(&mut self, src: &[u8], class: Class, word: &[u8]) -> State {
         let value = |callable: bool, after: After| State { operand: true, callable, start: false, after };
         let begins = |start: bool, after: After| State { operand: false, callable: false, start, after };
         match class {
@@ -173,7 +210,7 @@ impl Cutter {
             Class::Name if matches!(self.state.after, After::Def | After::Undef) => value(false, After::Nothing),
             Class::Name if word[0].is_ascii_uppercase() => value(true, After::Constant),
             Class::Name => {
-                let known = word[0] == b'$' || word == b"self" || self.locals.contains(word);
+                let known = word[0] == b'$' || word == b"self" || self.has_local(src, word);
                 value(!known || self.state.after == After::Dot, After::Nothing)
             }
             Class::StringClose => value(false, After::Text),
@@ -238,7 +275,7 @@ impl Cutter {
         self.defines &= bracket != Bracket::Call;
         self.push(Scope::Bracket(bracket));
         if matches!(bracket, Bracket::Block | Bracket::Body) {
-            self.top().outer = Some(self.locals.clone());
+            self.top().outer = Some((self.locals_base, self.locals.len()));
         }
         self.top().declares = declares;
         (Class::Open(bracket), end)
@@ -253,8 +290,9 @@ impl Cutter {
     fn end(&mut self) {
         let block = self.frames.iter().rposition(|frame| frame.scope == Scope::Block);
         if let Some(at) = block.filter(|at| *at > 0) {
-            if let Some(outer) = self.frames.drain(at..).find_map(|frame| frame.outer) {
-                self.locals = outer;
+            if let Some((base, len)) = self.frames.drain(at..).find_map(|frame| frame.outer) {
+                self.locals.truncate(len);
+                self.locals_base = base;
             }
         }
     }
@@ -462,13 +500,17 @@ impl Cutter {
             }
             b"class" | b"module" => {
                 let class = self.block();
-                self.top().outer = Some(std::mem::take(&mut self.locals));
+                let saved = (self.locals_base, self.locals.len());
+                self.top().outer = Some(saved);
+                self.locals_base = saved.1;
                 class
             }
             b"def" if is_endless(src, end) => Class::Declare,
             b"def" => {
                 let class = self.block();
-                self.top().outer = Some(std::mem::take(&mut self.locals));
+                let saved = (self.locals_base, self.locals.len());
+                self.top().outer = Some(saved);
+                self.locals_base = saved.1;
                 class
             }
             b"do" if self.top().loops => {
@@ -478,7 +520,7 @@ impl Cutter {
             b"do" => {
                 self.settle();
                 let class = self.block();
-                self.top().outer = Some(self.locals.clone());
+                self.top().outer = Some((self.locals_base, self.locals.len()));
                 class
             }
             b"end" => {
@@ -590,8 +632,9 @@ impl Cutter {
     fn close(&mut self, start: usize) -> (Class, usize) {
         match self.frames.pop() {
             Some(Frame { scope: Scope::Bracket(bracket), outer, .. }) => {
-                if let Some(outer) = outer {
-                    self.locals = outer;
+                if let Some((base, len)) = outer {
+                    self.locals.truncate(len);
+                    self.locals_base = base;
                 }
                 (Class::Close(bracket), start + 1)
             }

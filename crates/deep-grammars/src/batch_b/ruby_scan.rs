@@ -3,64 +3,83 @@
 
 use super::crystal_scan::{at, blanks_end, is_blank, line_end, mark_end, part_end, starts_word, Level, Quotes};
 
-/// The operators that stand between two values, the longer ones first.
-const INFIX: [(&[u8], Level); 38] = [
-    (b"<=>", Level::Equal),
-    (b"===", Level::Equal),
-    (b"**=", Level::Assign),
-    (b"<<=", Level::Assign),
-    (b">>=", Level::Assign),
-    (b"&&=", Level::Assign),
-    (b"||=", Level::Assign),
-    (b"==", Level::Equal),
-    (b"!=", Level::Equal),
-    (b"=~", Level::Equal),
-    (b"!~", Level::Equal),
-    (b"<=", Level::Compare),
-    (b">=", Level::Compare),
-    (b"&&", Level::And),
-    (b"||", Level::Or),
-    (b"**", Level::Power),
-    (b"<<", Level::Shift),
-    (b">>", Level::Shift),
-    (b"=>", Level::Pair),
-    (b"+=", Level::Assign),
-    (b"-=", Level::Assign),
-    (b"*=", Level::Assign),
-    (b"/=", Level::Assign),
-    (b"%=", Level::Assign),
-    (b"&=", Level::Assign),
-    (b"|=", Level::Assign),
-    (b"^=", Level::Assign),
-    (b"=", Level::Assign),
-    (b"<", Level::Compare),
-    (b">", Level::Compare),
-    (b"+", Level::Plus),
-    (b"-", Level::Plus),
-    (b"*", Level::Times),
-    (b"/", Level::Times),
-    (b"%", Level::Times),
-    (b"&", Level::Both),
-    (b"|", Level::Either),
-    (b"^", Level::Either),
-];
-
+#[inline]
 pub fn infix(src: &[u8], start: usize) -> Option<(Level, usize)> {
-    let rest = src.get(start..)?;
-    INFIX.iter().find(|(text, _)| rest.starts_with(text)).map(|(text, level)| (*level, start + text.len()))
+    let b0 = *src.get(start)?;
+    let b1 = at(src, start + 1);
+    let b2 = at(src, start + 2);
+    let (level, len) = match b0 {
+        b'=' => match b1 {
+            b'=' => (Level::Equal, if b2 == b'=' { 3 } else { 2 }),
+            b'~' => (Level::Equal, 2),
+            b'>' => (Level::Pair, 2),
+            _ => (Level::Assign, 1),
+        },
+        b'<' => match b1 {
+            b'=' => if b2 == b'>' { (Level::Equal, 3) } else { (Level::Compare, 2) },
+            b'<' => if b2 == b'=' { (Level::Assign, 3) } else { (Level::Shift, 2) },
+            _ => (Level::Compare, 1),
+        },
+        b'>' => match b1 {
+            b'=' => (Level::Compare, 2),
+            b'>' => if b2 == b'=' { (Level::Assign, 3) } else { (Level::Shift, 2) },
+            _ => (Level::Compare, 1),
+        },
+        b'!' => match b1 {
+            b'=' | b'~' => (Level::Equal, 2),
+            _ => return None,
+        },
+        b'&' => match b1 {
+            b'&' => if b2 == b'=' { (Level::Assign, 3) } else { (Level::And, 2) },
+            b'=' => (Level::Assign, 2),
+            _ => (Level::Both, 1),
+        },
+        b'|' => match b1 {
+            b'|' => if b2 == b'=' { (Level::Assign, 3) } else { (Level::Or, 2) },
+            b'=' => (Level::Assign, 2),
+            _ => (Level::Either, 1),
+        },
+        b'*' => match b1 {
+            b'*' => if b2 == b'=' { (Level::Assign, 3) } else { (Level::Power, 2) },
+            b'=' => (Level::Assign, 2),
+            _ => (Level::Times, 1),
+        },
+        b'+' | b'-' => if b1 == b'=' { (Level::Assign, 2) } else { (Level::Plus, 1) },
+        b'/' | b'%' => if b1 == b'=' { (Level::Assign, 2) } else { (Level::Times, 1) },
+        b'^' => if b1 == b'=' { (Level::Assign, 2) } else { (Level::Either, 1) },
+        _ => return None,
+    };
+    Some((level, start + len))
 }
 
 /// One past the operator a method may be named: `def []=(key, value)`, `:<=>`.
+#[inline]
 pub fn operator_name(src: &[u8], start: usize) -> Option<usize> {
-    const NAMES: [&[u8]; 29] = [
-        b"[]", b"<=>", b"===", b"==", b"=~", b"!=", b"!~", b"!@", b"~@", b"+@", b"-@", b"**", b"<<", b">>", b"<=", b">=", b"<",
-        b">", b"!", b"~", b"+", b"-", b"*", b"/", b"%", b"&", b"|", b"^", b"`",
-    ];
-    let rest = src.get(start..)?;
-    if rest.starts_with(b"[]=") && !matches!(at(rest, 3), b'>' | b'=' | b'~') {
-        return Some(start + 3);
-    }
-    NAMES.iter().find(|name| rest.starts_with(name)).map(|name| start + name.len())
+    let b0 = *src.get(start)?;
+    let b1 = at(src, start + 1);
+    let b2 = at(src, start + 2);
+    let len = match b0 {
+        b'[' if b1 == b']' => {
+            if b2 == b'=' && !matches!(at(src, start + 3), b'>' | b'=' | b'~') { 3 } else { 2 }
+        }
+        b'<' => match b1 {
+            b'=' => if b2 == b'>' { 3 } else { 2 },
+            b'<' => 2,
+            _ => 1,
+        },
+        b'=' => match b1 {
+            b'=' => if b2 == b'=' { 3 } else { 2 },
+            b'~' => 2,
+            _ => return None,
+        },
+        b'!' => if matches!(b1, b'=' | b'~' | b'@') { 2 } else { 1 },
+        b'~' | b'+' | b'-' => if b1 == b'@' { 2 } else { 1 },
+        b'*' => if b1 == b'*' { 2 } else { 1 },
+        b'>' => if matches!(b1, b'>' | b'=') { 2 } else { 1 },
+        b'/' | b'%' | b'&' | b'|' | b'^' | b'`' => 1,
+        _ => return None,
+    };
+    Some(start + len)
 }
 
 /// One past the `=` that belongs to the name of a setter, which ends at `end`

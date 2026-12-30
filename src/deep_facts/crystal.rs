@@ -54,10 +54,13 @@ impl Walker<'_> {
     fn crystal_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
         let (line, end) = (left.line, self.end_line(id));
         let Some(last) = rest.last().copied() else { return left };
-        let inner = self.children(last);
         let node = match self.kind(id) {
-            "modified" if inner.len() > 1 => {
-                return Expr::modified(left, self.text(inner[0]), self.crystal_condition(&inner[1..], depth));
+            "modified" => {
+                let inner = self.children(last);
+                if inner.len() > 1 {
+                    return Expr::modified(left, self.text(inner[0]), self.crystal_condition(&inner[1..], depth));
+                }
+                return left;
             }
             "assignment" | "key_value" | "proc_type" | "binary" if rest.len() > 1 => {
                 return Expr::infix(self.text(rest[0]), left, self.crystal_nested(last, depth));
@@ -65,6 +68,7 @@ impl Walker<'_> {
             "sequence" if rest.len() > 1 => return Expr::comma(left, self.crystal_nested(last, depth)),
             "named_argument" if rest.len() > 1 => return Expr::named(left, self.crystal_nested(last, depth)),
             "member" if self.is_ruby() && self.kind(last) == "parenthesized_expression" => {
+                let inner = self.children(last);
                 let name = Expr::new(Node::Name("call".to_string()), self.line(last), self.line(last));
                 return Expr::call(Expr::member(left, name, false), self.crystal_items(&inner, depth), end);
             }
@@ -73,6 +77,7 @@ impl Walker<'_> {
             }
             "declaration" => Node::Typed(Box::new(left)),
             "conditional" => {
+                let inner = self.children(last);
                 let other = inner.iter().position(|part| self.kind(*part) == "ternary_colon").unwrap_or(inner.len());
                 let mut sides = vec![left];
                 for arm in [inner.get(1..other), inner.get(other + 1..)] {
@@ -80,19 +85,31 @@ impl Walker<'_> {
                 }
                 Node::Merge(sides)
             }
-            "call" => return Expr::call(left, self.crystal_items(&inner, depth), end),
-            "command_call" => return Expr::call(left, self.crystal_parameters(&inner[1..], depth), end),
-            "element_reference" => Node::Index(Box::new(left), self.crystal_items(&inner, depth)),
+            "call" => {
+                let inner = self.children(last);
+                return Expr::call(left, self.crystal_items(&inner, depth), end);
+            }
+            "command_call" => {
+                let inner = self.children(last);
+                return Expr::call(left, self.crystal_parameters(&inner[1..], depth), end);
+            }
+            "element_reference" => {
+                let inner = self.children(last);
+                Node::Index(Box::new(left), self.crystal_items(&inner, depth))
+            }
             "do_call" | "call_with_block" => {
+                let inner = self.children(last);
                 let given = inner.iter().find(|part| self.kind(**part) == "block_parameters");
                 let params = given.map_or_else(Vec::new, |given| self.crystal_items(&self.children(*given), depth));
                 return Expr::block(left, params, self.crystal_attempt(&inner, line, end, depth), end);
             }
             "joined" if self.kind(last) == "glued_expression" => {
+                let inner = self.children(last);
                 let items = self.crystal_items(&inner, depth);
                 return Expr::glued(left, &hole(&items), items, end);
             }
             "joined" | "typed_literal" if matches!(self.kind(last), "interpolated_string" | "heredoc_body" | "tuple") => {
+                let inner = self.children(last);
                 let mut items = vec![left];
                 items.append(&mut self.crystal_items(&inner, depth));
                 Node::Merge(items)
@@ -154,7 +171,10 @@ impl Walker<'_> {
                 "string_field" | "interpolation" => items.append(&mut self.crystal_items(&self.children(part), depth)),
                 "macro_tag" | "choice_tag" => items.push(self.crystal_tag(part, depth)),
                 "expression_statement" => {
-                    items.extend(self.children(part).first().map(|inner| self.crystal_nested(*inner, depth)));
+                    let first = self.node(part).first_child;
+                    if first != NONE {
+                        items.push(self.crystal_nested(first, depth));
+                    }
                 }
                 _ if self.crystal_is_token(part) => {}
                 _ => items.push(self.crystal_nested(part, depth)),
@@ -165,7 +185,7 @@ impl Walker<'_> {
 
     /// True for a bracket, a keyword and the text of a string.
     fn crystal_is_token(&self, id: u32) -> bool {
-        self.children(id).is_empty()
+        self.node(id).first_child == NONE
             && !matches!(
                 self.kind(id),
                 "identifier" | "constant" | "number" | "instance_variable" | "class_variable" | "symbol" | "string"

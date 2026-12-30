@@ -181,8 +181,13 @@ impl<S: Sink> Writer<'_, S> {
     /// In the body of a type a bare name is called on the type: `register(a)` is
     /// `Type.register(a)`.
     pub(super) fn on_self(&self, name: &str) -> Option<String> {
-        let path = format!("{}.{name}", self.sink.owner());
-        self.script.as_ref().is_some_and(|script| script.members.contains(&path)).then_some(path)
+        let script = self.script.as_ref().filter(|script| !script.members.is_empty())?;
+        let owner = self.sink.owner();
+        if owner.is_empty() {
+            return None;
+        }
+        let path = format!("{owner}.{name}");
+        script.members.contains(&path).then_some(path)
     }
 
     /// The method a symbol names, when the file has one.
@@ -201,16 +206,33 @@ impl<S: Sink> Writer<'_, S> {
         }
     }
 
-    /// `require "a/b"` and `require_relative "b"`.
+    /// `require "a/b"`, `require_relative "b"`, `load "c"`, and `autoload :Const, "a/b"`.
     pub(super) fn imports(&mut self, callee: &Expr, args: &[Expr]) -> bool {
-        let (Node::Name(name), [Expr { node: Node::Text(module), .. }]) = (&callee.node, args) else { return false };
-        if self.script.is_none() || !matches!(name.as_str(), "require" | "require_relative" | "load") {
+        let Node::Name(name) = &callee.node else { return false };
+        if self.script.is_none() {
             return false;
         }
-        let alias = module.rsplit('/').next().unwrap_or(module).trim_end_matches(".rb").to_string();
-        let import = Import { line: callee.line, module: module.clone(), alias, kind: IMPORT_STAR, ..Import::default() };
-        self.sink.facts().imports.push(import);
-        true
+        match (name.as_str(), args) {
+            ("require" | "require_relative" | "load", [Expr { node: Node::Text(module), .. }]) => {
+                let alias = module.rsplit('/').next().unwrap_or(module).trim_end_matches(".rb").to_string();
+                let import = Import { line: callee.line, module: module.clone(), alias, kind: IMPORT_STAR, ..Import::default() };
+                self.sink.facts().imports.push(import);
+                true
+            }
+            ("autoload", [first, Expr { node: Node::Text(module), .. }]) => {
+                let Some(const_name) = literal(first) else { return false };
+                let import = Import {
+                    line: callee.line,
+                    module: module.clone(),
+                    name: const_name.to_string(),
+                    alias: const_name.to_string(),
+                    ..Import::default()
+                };
+                self.sink.facts().imports.push(import);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// What a call does beyond being made: it writes methods, mixes a module in

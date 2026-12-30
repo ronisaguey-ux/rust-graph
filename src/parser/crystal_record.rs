@@ -71,14 +71,22 @@ fn paired(items: &[Expr]) -> Vec<bool> {
     paired
 }
 
-/// The modules the body of a type includes: their methods are its own.
-fn included(body: &Expr) -> Vec<String> {
+/// The modules the body of a type mixes in: their methods are its own.
+fn included(body: &Expr, ruby: bool) -> Vec<String> {
     let Node::Body(items) = &body.node else { return Vec::new() };
-    let of = |item: &Expr| match &item.node {
-        Node::Call(callee, args) if callee.path().as_deref() == Some("include") => args.first().and_then(head),
-        _ => None,
-    };
-    items.iter().filter_map(of).collect()
+    let mut out = Vec::new();
+    for item in items {
+        let Node::Call(callee, args) = &item.node else { continue };
+        let path = callee.path();
+        if ruby {
+            if matches!(path.as_deref(), Some("include" | "prepend" | "extend")) {
+                out.extend(args.iter().filter_map(head));
+            }
+        } else if path.as_deref() == Some("include") {
+            out.extend(args.first().and_then(head));
+        }
+    }
+    out
 }
 
 impl<'s, S: Sink> Writer<'s, S> {
@@ -138,6 +146,12 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     /// Statements, and the macro tags that choose among them.
     fn items(&mut self, items: &[Expr]) {
+        if self.script.is_some() || !items.iter().any(|item| matches!(item.node, Node::Tag(..))) {
+            for item in items {
+                self.statement(item);
+            }
+            return;
+        }
         for (item, paired) in items.iter().zip(paired(items)) {
             self.statement(item);
             match item.node {
@@ -206,7 +220,11 @@ impl<'s, S: Sink> Writer<'s, S> {
         };
         let built = sides.first().filter(|_| self.script.is_some()).and_then(built);
         let mut bases = built.as_ref().map_or_else(|| sides.iter().filter_map(head).collect(), |built| built.bases.clone());
-        bases.extend(included(body));
+        for mixin in included(body, self.script.is_some()) {
+            if !bases.contains(&mixin) {
+                bases.push(mixin);
+            }
+        }
         let named = name.map(|name| self.sink.contain_in(name, String::new(), bases, expr.line)).is_some();
         let known = self.known.as_ref().map(|_| HashSet::new());
         let known = std::mem::replace(&mut self.known, known);

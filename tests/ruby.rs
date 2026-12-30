@@ -265,3 +265,37 @@ fn deep_nesting_does_not_run_out_of_stack() {
         }
     }
 }
+
+/// Multi-argument `include`, `prepend`, and `extend` all contribute deduplicated
+/// bases, and `autoload :Const, "path"` records a named module import.
+#[test]
+fn mixins_and_autoload_record_bases_and_imports() {
+    let body = r##"autoload :Arel, "arel"
+autoload "ConnectionAdapters", "active_record/connection_adapters"
+module M1; def m1; end; end
+module M2; def m2; end; end
+module M3; def m3; end; end
+module M4; def m4; end; end
+class Demo
+  include M1, M2
+  prepend M3
+  extend M4
+  extend M1
+  def run
+    m1
+    m2
+    m3
+    m4
+  end
+end
+"##;
+    holds(&record("mixins_autoload.rb", body), &[
+        r#""module":"arel","name":"Arel","alias":"Arel","star":false"#,
+        r#""module":"active_record/connection_adapters","name":"ConnectionAdapters","alias":"ConnectionAdapters","star":false"#,
+        r#""name":"Demo","owner":"","file":"mixins_autoload.rb","line":7,"end_line":18,"kind":"class","lang":"RB","params":[],"bases":["M1","M2","M3","M4"]"#,
+        r#""caller":"mixins_autoload.rb:Demo.run","callee":"mixins_autoload.rb:M1.m1""#,
+        r#""caller":"mixins_autoload.rb:Demo.run","callee":"mixins_autoload.rb:M2.m2""#,
+        r#""caller":"mixins_autoload.rb:Demo.run","callee":"mixins_autoload.rb:M3.m3""#,
+        r#""caller":"mixins_autoload.rb:Demo.run","callee":"mixins_autoload.rb:M4.m4""#,
+    ]);
+}
