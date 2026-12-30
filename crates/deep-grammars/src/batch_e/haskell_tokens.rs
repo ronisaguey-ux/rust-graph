@@ -15,8 +15,9 @@
 use std::collections::VecDeque;
 
 use super::haskell_scan::{
-    at, character, character_end, column_after, extends, is_symbol, number_end, operator_end, quoted_end, starts_constructor,
-    starts_word, string_end, style, trivia_end, word_end, Style,
+    at, character, character_end, column_after, is_symbol, number_end, operator_end, quoted_end, scan_extensions,
+    starts_constructor, starts_word, string_end, style, trivia_end, word_end, Style, EXT_ARROWS, EXT_LABELS, EXT_QUOTES,
+    EXT_RECURSIVE, EXT_SPLICES, EXT_UNBOXED,
 };
 
 /// What a token is.
@@ -227,14 +228,14 @@ impl Cutter {
 
     fn begin(&mut self, src: &[u8]) {
         self.style = style(src);
-        let templates = extends(src, b"TemplateHaskell") || extends(src, b"TemplateHaskellQuotes");
+        let mask = scan_extensions(src);
         self.extensions = Extensions {
-            splices: extends(src, b"TemplateHaskell"),
-            quotes: templates || extends(src, b"QuasiQuotes"),
-            unboxed: extends(src, b"UnboxedTuples") || extends(src, b"UnboxedSums"),
-            recursive: extends(src, b"RecursiveDo") || extends(src, b"Arrows"),
-            arrows: extends(src, b"Arrows"),
-            labels: extends(src, b"OverloadedLabels"),
+            splices: mask & EXT_SPLICES != 0,
+            quotes: mask & EXT_QUOTES != 0,
+            unboxed: mask & EXT_UNBOXED != 0,
+            recursive: mask & EXT_RECURSIVE != 0,
+            arrows: mask & EXT_ARROWS != 0,
+            labels: mask & EXT_LABELS != 0,
         };
     }
 

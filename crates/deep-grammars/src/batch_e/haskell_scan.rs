@@ -282,22 +282,41 @@ pub fn style(src: &[u8]) -> Style {
     Style::Plain
 }
 
-/// True if the head of the file turns the extension `name` on.
-pub fn extends(src: &[u8], name: &[u8]) -> bool {
+pub const EXT_SPLICES: u8 = 1 << 0;
+pub const EXT_QUOTES: u8 = 1 << 1;
+pub const EXT_UNBOXED: u8 = 1 << 2;
+pub const EXT_RECURSIVE: u8 = 1 << 3;
+pub const EXT_ARROWS: u8 = 1 << 4;
+pub const EXT_LABELS: u8 = 1 << 5;
+
+/// Bitmask of the extensions turned on in `LANGUAGE` pragmas in the head of the file, in one pass.
+pub fn scan_extensions(src: &[u8]) -> u8 {
+    let mut mask = 0u8;
     let mut rest = &src[..src.len().min(1 << 16)];
-    while let Some(start) = rest.windows(3).position(|text| text == b"{-#") {
-        rest = &rest[start..];
-        let end = rest.windows(3).position(|text| text == b"#-}").unwrap_or(rest.len());
-        let pragma = rest[..end].get(3..).unwrap_or_default().trim_ascii_start();
+    while let Some(pos) = rest.iter().position(|&b| b == b'{') {
+        rest = &rest[pos..];
+        if !rest.starts_with(b"{-#") {
+            rest = &rest[1..];
+            continue;
+        }
+        let end = rest[3..].windows(3).position(|text| text == b"#-}").map_or(rest.len(), |i| i + 3);
+        let pragma = rest[3..end].trim_ascii_start();
         if pragma.get(..8).is_some_and(|word| word.eq_ignore_ascii_case(b"language")) {
-            let mut words = pragma[8..].split(|byte| *byte == b',').map(<[u8]>::trim_ascii);
-            if words.any(|word| word == name) {
-                return true;
+            for word in pragma[8..].split(|&byte| byte == b',').map(<[u8]>::trim_ascii) {
+                match word {
+                    b"TemplateHaskell" => mask |= EXT_SPLICES | EXT_QUOTES,
+                    b"TemplateHaskellQuotes" | b"QuasiQuotes" => mask |= EXT_QUOTES,
+                    b"UnboxedTuples" | b"UnboxedSums" => mask |= EXT_UNBOXED,
+                    b"RecursiveDo" => mask |= EXT_RECURSIVE,
+                    b"Arrows" => mask |= EXT_ARROWS | EXT_RECURSIVE,
+                    b"OverloadedLabels" => mask |= EXT_LABELS,
+                    _ => {}
+                }
             }
         }
-        rest = &rest[end.max(3).min(rest.len())..];
+        rest = &rest[(end + 3).min(rest.len())..];
     }
-    false
+    mask
 }
 
 /// The column after `text`, which starts at `column`. The first one is 1.
