@@ -12,11 +12,16 @@ impl Walker<'_> {
     pub(crate) fn run_awk(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let items = self.awk_items(&self.children(self.stack[0].node), 0);
+            let items = self.awk_children_items(self.stack[0].node, 0);
             Writer::write(self, &program(items, line));
         }
         self.facts.lines = line;
         self.facts.symbols[0].end_line = line;
+    }
+
+    #[inline]
+    fn awk_has_children(&self, id: u32) -> bool {
+        self.node(id).first_child != NONE
     }
 
     /// The operator chain that starts at `id` is walked and not recursed into:
@@ -44,7 +49,6 @@ impl Walker<'_> {
     fn awk_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
         let (line, end) = (left.line, self.end_line(id));
         let Some(last) = rest.last().copied() else { return left };
-        let inner = || self.awk_items(&self.children(last), depth);
         match self.kind(id) {
             "assignment" if rest.len() > 1 => Expr::assign(self.text(rest[0]), left, self.awk_nested(last, depth)),
             "conditional" => match self.awk_items(rest, depth) {
@@ -58,8 +62,8 @@ impl Walker<'_> {
             "concatenation" => Expr::infix(left, self.awk_nested(last, depth)),
             "pipe_getline" => self.awk_read(last, Some(left), depth),
             "update" => left.marked(self.text(last), line, end),
-            "call" => Expr::call(left, inner(), end),
-            "index" => Expr::new(Node::Index(Box::new(left), inner()), line, end),
+            "call" => Expr::call(left, self.awk_children_items(last, depth), end),
+            "index" => Expr::new(Node::Index(Box::new(left), self.awk_children_items(last, depth)), line, end),
             _ => left,
         }
     }
@@ -77,10 +81,25 @@ impl Walker<'_> {
         parts.iter().filter(|part| self.awk_is_value(**part)).map(|part| self.awk_nested(*part, depth)).collect()
     }
 
+    /// The values and statements directly under `id`, without allocating an
+    /// intermediate child-id buffer.
+    fn awk_children_items(&self, id: u32, depth: u32) -> Vec<Expr> {
+        let mut out = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.awk_is_value(child) {
+                out.push(self.awk_nested(child, depth));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
+    }
+
     /// True for all but the words, the operators and the brackets of a shape.
+    #[inline]
     fn awk_is_value(&self, id: u32) -> bool {
         matches!(self.kind(id), "identifier" | "bare_call" | "constant" | "bad_string" | "declared_name" | "directive")
-            || !self.children(id).is_empty()
+            || self.awk_has_children(id)
     }
 
     fn awk_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
@@ -89,7 +108,7 @@ impl Walker<'_> {
 
     /// The items of the bracket `kind` among `parts`.
     fn awk_inside(&self, parts: &[u32], kind: &str, depth: u32) -> Vec<Expr> {
-        self.awk_find(parts, kind).map_or_else(Vec::new, |found| self.awk_items(&self.children(found), depth))
+        self.awk_find(parts, kind).map_or_else(Vec::new, |found| self.awk_children_items(found, depth))
     }
 
     fn awk_block(&self, parts: &[u32], depth: u32) -> Option<Expr> {
@@ -98,14 +117,15 @@ impl Walker<'_> {
 
     /// What an `if` or its like tests.
     fn awk_test(&self, parts: &[u32], depth: u32) -> Expr {
-        let line = |id: Option<u32>| id.map_or((1, 1), |id| (self.line(id), self.end_line(id)));
-        let (line, end) = line(self.awk_find(parts, "head"));
-        Expr::list(self.awk_inside(parts, "head", depth), false, line, end)
+        match self.awk_find(parts, "head") {
+            Some(head) => Expr::list(self.awk_children_items(head, depth), false, self.line(head), self.end_line(head)),
+            None => Expr::list(Vec::new(), false, 1, 1),
+        }
     }
 
     /// The statement that a clause holds, or nothing.
     fn awk_body(&self, parts: &[u32], depth: u32) -> Expr {
-        let is_body = |part: &&u32| !matches!(self.kind(**part), "head" | "each_head" | "else_clause") && !self.children(**part).is_empty();
+        let is_body = |part: &&u32| !matches!(self.kind(**part), "head" | "each_head" | "else_clause") && self.awk_has_children(**part);
         let line = parts.first().map_or(1, |first| self.line(*first));
         let found = parts.iter().skip(1).find(is_body);
         found.map_or_else(|| Expr::nothing(line, line), |body| self.awk_nested(*body, depth))
@@ -140,50 +160,73 @@ impl Walker<'_> {
 
     fn awk_operand(&self, id: u32, depth: u32) -> Expr {
         let (line, end) = (self.line(id), self.end_line(id));
-        let parts = self.children(id);
-        let word = || parts.first().map_or(&b""[..], |word| self.text(*word));
-        let items = || self.awk_items(&parts, depth);
-        let node = match self.kind(id) {
+        match self.kind(id) {
             "identifier" => return named(self.text(id), line),
             "bare_call" => return bare(self.text(id), line),
             "declared_name" => return Expr::declared(self.text(id), line),
-            "directive" => directive(self.text(id)),
+            "directive" => return Expr::new(directive(self.text(id)), line, end),
             "getline_expression" => return self.awk_read(id, None, depth),
-            "unary" => return prefixed(word(), items().pop().unwrap_or_else(|| Expr::nothing(end, end)), line, end),
+            "if_statement" => return Expr::new(self.awk_branches(id, depth), line, end),
+            "parenthesized_expression" => return Expr::list(self.awk_children_items(id, depth), false, line, end),
+            "expression_statement" => return Expr::list(self.awk_children_items(id, depth), true, line, end),
+            "exit_statement" => return exit(self.awk_children_items(id, depth).pop(), line, end),
+            "return_statement" => return Expr::new(Node::Return(self.awk_children_items(id, depth).pop().map(Box::new)), line, end),
+            "delete_statement" => return Expr::new(Node::Merge(self.awk_children_items(id, depth)), line, end),
+            "case_label" => return Expr::new(Node::Case(self.awk_children_items(id, depth)), line, end),
+            "block" | "begin_block" | "end_block" | "beginfile_block" | "endfile_block" => {
+                return Expr::new(Node::Body(self.awk_children_items(id, depth)), line, end);
+            }
+            "constant" | "bad_string" => return Expr::nothing(line, end),
+            _ => {}
+        }
+        let parts = self.children(id);
+        let word = || parts.first().map_or(&b""[..], |word| self.text(*word));
+        let node = match self.kind(id) {
+            "unary" => return prefixed(word(), self.awk_items(&parts, depth).pop().unwrap_or_else(|| Expr::nothing(end, end)), line, end),
             "field_expression" => {
                 let whole = parts.last().is_some_and(|last| self.text(*last) == b"0");
-                return field(items().pop().unwrap_or_else(|| Expr::nothing(end, end)), whole, line, end);
+                return field(self.awk_items(&parts, depth).pop().unwrap_or_else(|| Expr::nothing(end, end)), whole, line, end);
             }
-            "parenthesized_expression" => return Expr::list(items(), false, line, end),
-            "expression_statement" => return Expr::list(items(), true, line, end),
             "pattern_rule" => {
                 let body = self.awk_block(&parts, depth);
-                let tests: Vec<u32> = parts.iter().copied().filter(|part| self.kind(*part) != "block").collect();
-                return rule(self.awk_items(&tests, depth), body, line, end);
+                let tests = parts
+                    .iter()
+                    .copied()
+                    .filter(|&part| self.kind(part) != "block" && self.awk_is_value(part))
+                    .map(|part| self.awk_nested(part, depth))
+                    .collect();
+                return rule(tests, body, line, end);
             }
             "function_definition" => {
                 let name = self.awk_find(&parts, "routine_name").map(|name| self.text(name));
                 return routine(name, self.awk_inside(&parts, "parameters", depth), self.awk_block(&parts, depth), line, end);
             }
             "print_statement" => {
-                let is_target = |part: &u32| self.kind(*part) == "redirection";
-                let (to, values): (Vec<u32>, Vec<u32>) = parts.iter().copied().partition(is_target);
-                let to = to.iter().flat_map(|to| self.awk_items(&self.children(*to), depth)).collect();
-                let values = match self.awk_find(&values, "call_arguments") {
-                    Some(_) => self.awk_inside(&values, "call_arguments", depth),
-                    None => self.awk_items(&values, depth),
+                let mut to = Vec::new();
+                let mut call_args = None;
+                for &part in &parts {
+                    match self.kind(part) {
+                        "redirection" => to.extend(self.awk_children_items(part, depth)),
+                        "call_arguments" if call_args.is_none() => call_args = Some(part),
+                        _ => {}
+                    }
+                }
+                let values = match call_args {
+                    Some(args) => self.awk_children_items(args, depth),
+                    None => parts
+                        .iter()
+                        .copied()
+                        .filter(|&part| self.kind(part) != "redirection" && self.awk_is_value(part))
+                        .map(|part| self.awk_nested(part, depth))
+                        .collect(),
                 };
                 return printed(word(), values, to, line, end);
             }
-            "exit_statement" => return exit(items().pop(), line, end),
-            "return_statement" => Node::Return(items().pop().map(Box::new)),
-            "delete_statement" => Node::Merge(items()),
-            "case_label" => Node::Case(items()),
-            "block" | "begin_block" | "end_block" | "beginfile_block" | "endfile_block" => Node::Body(items()),
-            "if_statement" => self.awk_branches(id, depth),
             "while_statement" => Node::While(Box::new(self.awk_test(&parts, depth)), Box::new(self.awk_body(&parts, depth))),
             "do_statement" => {
-                let test = self.awk_find(&parts, "head").map(|_| self.awk_test(&parts, depth));
+                let test = self
+                    .awk_find(&parts, "head")
+                    .map(|head| Expr::list(self.awk_children_items(head, depth), false, self.line(head), self.end_line(head)));
                 Expr::repeated(self.awk_body(&parts, depth), test, line)
             }
             "for_statement" => self.awk_loop(&parts, line, depth),
@@ -199,13 +242,13 @@ impl Walker<'_> {
     /// `for (a; b; c) d`, `for (a in b) c`
     fn awk_loop(&self, parts: &[u32], line: u32, depth: u32) -> Node {
         let body = self.awk_body(parts, depth);
-        let head = |kind: &str| self.awk_find(parts, kind).map_or_else(Vec::new, |head| self.children(head));
-        let each = head("each_head");
-        if !each.is_empty() {
+        if let Some(each_id) = self.awk_find(parts, "each_head") {
+            let each = self.children(each_id);
             let at = each.iter().position(|part| self.kind(*part) == "in").unwrap_or(each.len());
-            return Expr::walked(self.awk_items(&each, depth), self.awk_items(&each[..at], depth).len(), body, line);
+            let lhs_count = each[..at].iter().filter(|part| self.awk_is_value(**part)).count();
+            return Expr::walked(self.awk_items(&each, depth), lhs_count, body, line);
         }
-        let head = head("head");
+        let head = self.awk_find(parts, "head").map_or_else(Vec::new, |head| self.children(head));
         let head = head.split(|part| self.kind(*part) == "statement_end").map(|part| self.awk_items(part, depth)).collect();
         Expr::counted(head, body, line)
     }

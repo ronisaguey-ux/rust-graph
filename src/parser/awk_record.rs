@@ -21,19 +21,29 @@ fn place(expr: &Expr) -> Option<(String, bool)> {
 }
 
 /// What the function `name` stores into, and whether some of what it held
-/// stays.
-fn stored(name: &str, args: &[Expr]) -> Option<(String, bool)> {
+/// stays. `split` and `patsplit` may also bind a 4th `seps` array.
+fn stored(name: &str, args: &[Expr]) -> Option<((String, bool), Option<(String, bool)>)> {
     let (at, keeps) = match name {
-        "split" | "patsplit" => (1, false),
+        "split" | "patsplit" => {
+            let first = args.get(1).and_then(place);
+            let second = args.get(3).and_then(place);
+            return match (first, second) {
+                (Some((p1, w1)), Some((p2, w2))) if p1 == p2 => Some(((p1, w1 || w2), None)),
+                (Some(first), second) => Some((first, second)),
+                (None, Some(second)) => Some((second, None)),
+                (None, None) => None,
+            };
+        }
         "match" => (2, false),
         "asort" | "asorti" => (usize::from(args.len() > 1), args.len() < 2),
         "sub" | "gsub" => (2, true),
         _ => return None,
     };
-    match args.get(at) {
+    let target = match args.get(at) {
         Some(arg) => place(arg).map(|(path, part)| (path, keeps || part)),
         None => (keeps && at == 2).then(|| ("$0".to_string(), true)),
-    }
+    };
+    target.map(|first| (first, None))
 }
 
 impl<'s, S: Sink> Writer<'s, S> {
@@ -72,7 +82,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             // As a statement the call is all there is to it.
             Node::Call(callee, args) => {
                 let mut atoms = Vec::new();
-                if !self.store(expr, callee, args) {
+                if self.store(expr, callee, args).is_none() {
                     self.called(callee, args, &mut atoms);
                 }
                 self.effect(&merged(atoms), expr.line);
@@ -111,9 +121,11 @@ impl<'s, S: Sink> Writer<'s, S> {
                 None => self.value(base, atoms),
             },
             Node::Call(callee, args) => {
-                if self.store(expr, callee, args) {
-                    let place = callee.path().and_then(|name| stored(&name, args));
-                    atoms.extend(place.map(|(place, _)| atom(&place)));
+                if let Some((first, second)) = self.store(expr, callee, args) {
+                    atoms.push(atom(&first));
+                    if let Some(second) = second {
+                        atoms.push(atom(&second));
+                    }
                 } else {
                     self.called(callee, args, atoms);
                 }
@@ -191,16 +203,29 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.sink.close(expr.end);
     }
 
-    /// Binds what the function that is called stores into. False if it does not
-    /// store.
-    fn store(&mut self, expr: &Expr, callee: &Expr, args: &[Expr]) -> bool {
-        let place = callee.path().and_then(|name| stored(&name, args));
-        let Some((place, keeps)) = place else { return false };
+    /// Binds what the function that is called stores into, returning the target
+    /// names when it stores.
+    fn store(&mut self, expr: &Expr, callee: &Expr, args: &[Expr]) -> Option<(String, Option<String>)> {
+        let ((first, keeps1), second) = callee.path().and_then(|name| stored(&name, args))?;
         let mut atoms = Vec::new();
         self.called(callee, args, &mut atoms);
         let (line, value) = (expr.line, merged(atoms));
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", quoted(&place), u8::from(keeps)));
-        true
+        let second_name = match second {
+            Some((second, keeps2)) if keeps1 == keeps2 => {
+                self.sink.event(&format!("[\"a\",{line},[{},{}],{value},{}]", quoted(&first), quoted(&second), u8::from(keeps1)));
+                Some(second)
+            }
+            Some((second, keeps2)) => {
+                self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", quoted(&first), u8::from(keeps1)));
+                self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", quoted(&second), u8::from(keeps2)));
+                Some(second)
+            }
+            None => {
+                self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", quoted(&first), u8::from(keeps1)));
+                None
+            }
+        };
+        Some((first, second_name))
     }
 
     /// `callee(args)`

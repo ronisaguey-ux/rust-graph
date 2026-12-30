@@ -21,12 +21,16 @@ fn applied(name: &[u8], args: Vec<Expr>, line: u32, end: u32) -> Expr {
 
 /// `a`, and `a::b` in the namespace `a`. What all files share is in `awk`.
 pub(crate) fn named(name: &[u8], line: u32) -> Expr {
-    let of = |name: &str| Expr::new(Node::Name(name.to_string()), line, line);
-    match text(name).split_once("::") {
-        Some(("awk", name)) => of(name),
-        Some((space, name)) => Expr::member(of(space), name.as_bytes(), line),
-        None => of(&text(name)),
+    if let Some(pos) = name.iter().position(|&byte| byte == b':') {
+        if name.get(pos + 1) == Some(&b':') {
+            let (space, rest) = (&name[..pos], &name[pos + 2..]);
+            if space == b"awk" {
+                return Expr::new(Node::Name(text(rest)), line, line);
+            }
+            return Expr::member(Expr::new(Node::Name(text(space)), line, line), rest, line);
+        }
     }
+    Expr::new(Node::Name(text(name)), line, line)
 }
 
 /// `$n`: a field of the line, and with `$0` all of it.
@@ -47,7 +51,7 @@ pub(crate) fn prefixed(op: &[u8], inner: Expr, line: u32, end: u32) -> Expr {
 
 /// `length`
 pub(crate) fn bare(name: &[u8], line: u32) -> Expr {
-    applied(name, vec![record(line)], line, line)
+    Expr::call(named(name, line), vec![record(line)], line)
 }
 
 /// `print a, b > c`: without a value it prints the line.

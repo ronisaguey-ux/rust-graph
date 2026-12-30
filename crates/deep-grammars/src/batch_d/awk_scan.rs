@@ -48,9 +48,22 @@ pub struct Raw {
     pub end: usize,
 }
 
-const OPERATORS: &[&[u8]] = &[
-    b"**=", b"**", b"^=", b"|&", b"||", b"&&", b"==", b"!=", b"<=", b">=", b">>", b"!~", b"++", b"--", b"+=", b"-=", b"*=", b"/=", b"%=",
-];
+/// Length of the operator starting at `start`, if one stands there.
+#[inline]
+fn operator_len(src: &[u8], start: usize, byte: u8, second: u8) -> usize {
+    match (byte, second) {
+        (b'*', b'*') => if at(src, start + 2) == b'=' { 3 } else { 2 },
+        (b'^' | b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%', b'=')
+        | (b'|', b'&' | b'|')
+        | (b'&', b'&')
+        | (b'>', b'>')
+        | (b'!', b'~')
+        | (b'+', b'+')
+        | (b'-', b'-') => 2,
+        (b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';' | b'=' | b'!' | b'<' | b'>' | b'~' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'|' | b'?' | b':' | b'$' | b'&', _) => 1,
+        _ => 0,
+    }
+}
 
 /// The level of an operator that stands between two values.
 pub fn level(op: &[u8]) -> Option<Level> {
@@ -231,32 +244,34 @@ impl Before {
         }
         match (src[start], at(src, start + 1)) {
             (b'\\', _) if line_end(src, start + 1).is_some() => cut(Sort::Blank, escaped(src, start)),
-            (byte, _) if is_blank(byte) => cut(Sort::Blank, start + 1),
+            (byte, _) if is_blank(byte) => cut(Sort::Blank, past(src, start + 1, |b| is_blank(b) && b != b'\r')),
             (b'#', _) => cut(Sort::Comment, line()),
             (b'"', _) => closed(Sort::Text, quoted(src, start)),
             (b'@', b'/') => closed(Sort::Pattern, pattern(src, start + 1)),
             (b'@', _) => directive_end(src, start).map_or_else(|| cut(Sort::Operator, start + 1), |end| cut(Sort::Directive, end)),
             (b'/', _) if !self.value => closed(Sort::Pattern, pattern(src, start)),
             // `a b /= c/`
-            (b'/', b'=') if self.joined && pattern(src, start).is_some() => closed(Sort::Pattern, pattern(src, start)),
+            (b'/', b'=') if self.joined => match pattern(src, start) {
+                Some(end) => cut(Sort::Pattern, end),
+                None => cut(Sort::Operator, start + 2),
+            },
             (byte, second) if byte.is_ascii_digit() || byte == b'.' && second.is_ascii_digit() => cut(Sort::Number, number_end(src, start)),
             (byte, _) if starts_word(byte) => {
                 let end = past(src, start, in_word);
                 let named = src[end..].starts_with(b"::") && starts_word(at(src, end + 2));
                 cut(Sort::Word, if named { past(src, end + 2, in_word) } else { end })
             }
-            (byte, _) if b"(){}[],;=!<>~+-*/%^|?:$&".contains(&byte) => {
-                let known = OPERATORS.iter().find(|op| src[start..].starts_with(op));
-                cut(Sort::Operator, start + known.map_or(1, |op| op.len()))
-            }
-            _ => cut(Sort::Other, start + 1),
+            (byte, second) => match operator_len(src, start, byte, second) {
+                0 => cut(Sort::Other, start + 1),
+                len => cut(Sort::Operator, start + len),
+            },
         }
     }
 }
 
 /// All tokens of `src`, one after the other and without gaps.
 pub fn scan(src: &[u8]) -> Vec<Raw> {
-    let (mut found, mut before, mut start) = (Vec::new(), Before::default(), 0);
+    let (mut found, mut before, mut start) = (Vec::with_capacity(src.len() / 4), Before::default(), 0);
     while start < src.len() {
         let token = before.token(src, start);
         before.next(src, token);
@@ -270,7 +285,7 @@ pub fn scan(src: &[u8]) -> Vec<Raw> {
 /// that has none is its own.
 pub fn pairs(src: &[u8], code: &[Raw]) -> Vec<usize> {
     let mut mates: Vec<usize> = (0..code.len()).collect();
-    let mut open: Vec<usize> = Vec::new();
+    let mut open: Vec<usize> = Vec::with_capacity(16);
     for (index, token) in code.iter().enumerate().filter(|(_, token)| token.sort == Sort::Operator) {
         let opener = match src[token.start] {
             byte @ (b'(' | b'[' | b'{') => {
@@ -351,5 +366,37 @@ mod tests {
         let src = b"if (a { b[1) }";
         let code: Vec<_> = scan(src).into_iter().filter(|token| token.sort != Sort::Blank).collect();
         assert_eq!(pairs(src, &code), [0, 1, 2, 8, 4, 5, 6, 7, 3]);
+    }
+
+    #[test]
+    fn blanks_coalesce_without_swallowing_crlf() {
+        let src = b"a   \t  b \r\nc\t\t\n";
+        let tokens = scan(src);
+        assert_eq!(tokens.first().map(|t| t.start), Some(0));
+        assert_eq!(tokens.last().map(|t| t.end), Some(src.len()));
+        assert!(tokens.windows(2).all(|p| p[0].end == p[1].start));
+        // Consecutive horizontal blanks merge into a single Blank token, and `\r\n` stays Line.
+        let kinds: Vec<(Sort, &[u8])> = tokens.iter().map(|t| (t.sort, &src[t.start..t.end])).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (Sort::Word, &b"a"[..]),
+                (Sort::Blank, &b"   \t  "[..]),
+                (Sort::Word, &b"b"[..]),
+                (Sort::Blank, &b" "[..]),
+                (Sort::Line, &b"\r\n"[..]),
+                (Sort::Word, &b"c"[..]),
+                (Sort::Blank, &b"\t\t"[..]),
+                (Sort::Line, &b"\n"[..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_byte_operators_scan_whole() {
+        assert_eq!(
+            cut("a **= b ** c ^= d |& e || f && g == h != i <= j >= k >> l !~ m ++ -- += -= *= n /= o %= p"),
+            "a ~ **= ~ b ~ ** ~ c ~ ^= ~ d ~ |& ~ e ~ || ~ f ~ && ~ g ~ == ~ h ~ != ~ i ~ <= ~ j ~ >= ~ k ~ >> ~ l ~ !~ ~ m ~ ++ ~ -- ~ += ~ -= ~ *= ~ n ~ /= ~ o ~ %= ~ p"
+        );
     }
 }

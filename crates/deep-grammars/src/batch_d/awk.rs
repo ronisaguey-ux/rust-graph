@@ -19,7 +19,7 @@
 use std::cell::RefCell;
 
 use super::awk_scan::Level;
-use super::awk_tokens::{cut, Bracket, Class, Token};
+use super::awk_tokens::{cut_into, Bracket, Class, Token};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
@@ -191,7 +191,8 @@ pub fn lex_awk(c: &mut Cursor) -> Kind {
     let token = TOKENS.with(|tokens| {
         let (tokens, at) = &mut *tokens.borrow_mut();
         if c.pos() == 0 {
-            (*tokens, *at) = (cut(c.source()), 0);
+            cut_into(c.source(), tokens);
+            *at = 0;
         }
         *at += 1;
         tokens.get(*at - 1).copied()

@@ -125,16 +125,30 @@ struct Cutter<'a> {
 
 /// All tokens of `src`, one after the other and without gaps.
 pub fn cut(src: &[u8]) -> Vec<Token> {
+    let mut all = Vec::new();
+    cut_into(src, &mut all);
+    all
+}
+
+/// Fills `all` with all tokens of `src`, reusing its capacity across files.
+pub fn cut_into(src: &[u8], all: &mut Vec<Token>) {
+    all.clear();
     let raw = scan(src);
-    let is_gap = |token: &Raw| matches!(token.sort, Sort::Blank | Sort::Comment);
-    let code: Vec<Raw> = raw.iter().copied().filter(|token| !is_gap(token)).collect();
+    let mut code = Vec::with_capacity(raw.len());
+    for &token in &raw {
+        if !matches!(token.sort, Sort::Blank | Sort::Comment) {
+            code.push(token);
+        }
+    }
     let mates = pairs(src, &code);
     let text = |token: &Raw| &src[token.start..token.end];
-    let routines = code.windows(2).filter(|pair| matches!(text(&pair[0]), b"function" | b"func") && pair[1].sort == Sort::Word);
+    let routines = code.windows(2).filter(|pair| pair[1].sort == Sort::Word && matches!(text(&pair[0]), b"function" | b"func"));
     let routines = routines.map(|pair| text(&pair[1])).collect();
-    let frames = vec![Frame::new(Bracket::Block, usize::MAX, false)];
+    let mut frames = Vec::with_capacity(16);
+    frames.push(Frame::new(Bracket::Block, usize::MAX, false));
     let mut cutter = Cutter { src, code, mates, routines, frames, last: Class::End, operand: false, head: None, cases: false };
-    let (mut index, mut all) = (0, Vec::with_capacity(raw.len()));
+    let mut index = 0;
+    all.reserve(raw.len());
     for token in raw {
         let class = match token.sort {
             Sort::Blank => Class::Blank,
@@ -148,11 +162,11 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
         };
         all.push(Token { class, start: token.start, end: token.end });
     }
-    all
 }
 
 /// The functions that may stand apart from their arguments: `length (a)`.
 fn is_builtin(word: &[u8]) -> bool {
+    let word = word.strip_prefix(b"awk::").unwrap_or(word);
     matches!(
         word,
         b"and" | b"asort" | b"asorti" | b"atan2" | b"bindtextdomain" | b"close" | b"compl" | b"cos" | b"dcgettext" | b"dcngettext"
@@ -249,7 +263,7 @@ impl<'a> Cutter<'a> {
                 Class::Keyword
             }
             _ if is_reserved(word) => Class::Keyword,
-            b"length" if after != b"(" => Class::Bare,
+            b"length" | b"awk::length" if after != b"(" => Class::Bare,
             _ => Class::Name,
         }
     }
@@ -463,5 +477,11 @@ mod tests {
         let src = "func a::f(b, c) { print b }";
         assert_eq!(only(src, &[Class::Routine, Class::Declared]), ["a::f", "b", "c"]);
         assert!(cut(src.as_bytes()).iter().any(|token| token.class == Class::Close(Bracket::Params)));
+    }
+
+    #[test]
+    fn awk_namespace_builtins_keep_builtin_classification() {
+        assert_eq!(opened("{ awk::split (s, a); awk::length (x) }"), "Block Call Call");
+        assert_eq!(only("{ awk::length; awk::length(x) }", &[Class::Bare]), ["awk::length"]);
     }
 }

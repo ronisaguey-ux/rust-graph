@@ -50,12 +50,15 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_awk(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
-        for token in cut(self.src) {
+        let raw = cut(self.src);
+        let (mut toks, mut line) = (Vec::with_capacity(raw.len()), 1u32);
+        for token in raw {
             if !matches!(token.class, Class::Blank | Class::Comment) {
                 toks.push((token, line));
             }
-            line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            if matches!(token.class, Class::Blank | Class::End | Class::Constant | Class::Broken | Class::Directive) {
+                line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            }
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
@@ -86,12 +89,18 @@ impl<'a> Reader<'a> {
     }
 
     fn bump(&mut self) -> &'a [u8] {
-        let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        if let Some(&(token, line)) = self.toks.get(self.at) {
+            let text = &self.src[token.start..token.end];
+            self.line = if matches!(token.class, Class::End | Class::Constant | Class::Broken | Class::Directive) {
+                line + text.iter().filter(|byte| **byte == b'\n').count() as u32
+            } else {
+                line
+            };
             self.at += 1;
+            text
+        } else {
+            b""
         }
-        text
     }
 
     fn accept(&mut self, class: Class) -> bool {

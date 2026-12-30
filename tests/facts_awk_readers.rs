@@ -221,3 +221,32 @@ function f(a,
     ];
     both("text", body, &facts, &[r#"["not_called""#, r#"["one",6"#, r#"["m",14"#]);
 }
+
+#[test]
+fn split_and_patsplit_bind_fourth_seps_array_and_awk_builtins() {
+    let body = r#"BEGIN {
+  n = split(line, parts, /:/, seps)
+  patsplit(line, fields, /[a-z]+/, gaps)
+  split(line, table[1], ",", raw_seps)
+  split(line, same, ",", same)
+  m = awk::length
+  awk::split (line, qparts, ":", qseps)
+}
+"#;
+    let facts = [
+        // 4-arg split binds both parts and seps in one assignment and exposes both to `n`.
+        r#"["a",2,["parts","seps"],["c",0,0,[["n","line"],["n","parts"],0,["n","seps"]]],0],["a",2,["n"],["m",[["n","parts"],["n","seps"]]],0]"#,
+        // 4-arg patsplit as statement binds both fields and gaps.
+        r#"["a",3,["fields","gaps"],["c",1,0,[["n","line"],["n","fields"],0,["n","gaps"]]],0]"#,
+        // Mixed weakness (indexed target + whole target) emits separate weak/strong bindings.
+        r#"["a",4,["table"],["c",2,0,[["n","line"],["n","table"],0,["n","raw_seps"]]],1],["a",4,["raw_seps"],["c",2,0,[["n","line"],["n","table"],0,["n","raw_seps"]]],0]"#,
+        // Duplicate target in args 1 and 3 deduplicates to a single binding.
+        r#"["a",5,["same"],["c",3,0,[["n","line"],["n","same"],0,["n","same"]]],0]"#,
+        // Bare `awk::length` resolves to `length($0)` without `awk::` prefix.
+        r#"["length",6,null,null,0]"#,
+        r#"["a",6,["m"],["c",4,0,[["n","$0"]]],0]"#,
+        // `awk::split (line, qparts, ":", qseps)` with whitespace before `(` is a call binding both arrays.
+        r#"["a",7,["qparts","qseps"],["c",5,0,[["n","line"],["n","qparts"],0,["n","qseps"]]],0]"#,
+    ];
+    both("split_seps_and_awk_builtins", body, &facts, &[r#"["awk::length""#, r#"["awk::split""#]);
+}
