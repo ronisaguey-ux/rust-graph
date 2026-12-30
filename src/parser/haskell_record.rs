@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use super::fortran::merged;
 use super::haskell_tree::{is_variable, Arm, Clause, Constructor, Expr, Imported, Node};
 use super::r_record::{atom, quoted, Sink};
-use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
+use crate::facts::{Import, IMPORT_HIDE, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 
 
 /// How many steps of `f $ g $ x` are followed.
@@ -250,7 +250,8 @@ impl<'s, S: Sink> Writer<'s, S> {
             kind,
         };
         let alias = import.alias.as_ref().unwrap_or(module);
-        let mut imports = vec![made("", alias, IMPORT_MODULE)];
+        let mut imports = Vec::with_capacity(4);
+        imports.push(made("", alias, IMPORT_MODULE));
         let mut open = !import.qualified;
         if let (Some(names), false) = (&import.names, import.hiding) {
             open = false;
@@ -261,6 +262,12 @@ impl<'s, S: Sink> Writer<'s, S> {
                 self.brought.extend(name.iter().filter(|_| all).map(|name| (module.clone(), name.clone())));
                 imports.extend(name.iter().chain(&inner).map(|name| made(name, name, IMPORT_MODULE)));
                 self.declared.extend(name.into_iter().chain(inner));
+            }
+        }
+        if let (Some(names), true) = (&import.names, import.hiding) {
+            let items = if let Node::Items(items) = &names.node { &items[..] } else { &[] };
+            for (name, inner, _) in items.iter().map(listed) {
+                imports.extend(name.iter().chain(&inner).map(|name| made(name, alias, IMPORT_HIDE)));
             }
         }
         if open {

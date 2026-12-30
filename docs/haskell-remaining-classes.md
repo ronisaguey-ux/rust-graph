@@ -33,8 +33,6 @@ one writer records it.
 - How tightly an operator holds is known for those of the language only. All others are
   between them.
 - A bare name never leads to a method of an instance: the types choose it.
-- The names in `hiding (...)` are not recorded, so a name that two open imports bring is
-  left open even if one of them hides it.
 - The fields of a record are parameters of its constructor, not functions. A field that
   is read is a call without a target.
 - The names `T{..}` brings are not known, so each is a call.
@@ -43,5 +41,5 @@ one writer records it.
 
 ## Where the next attempt should start
 
-At `hiding`. The import would have to say which names it leaves out, and
-`Resolver::through` would skip it for those.
+At the fields of a record. A field that is read is a call without a target, so the
+constructor's fields would have to be recorded to become one.
