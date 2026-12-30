@@ -48,15 +48,6 @@ impl<'a> Walker<'a> {
             "if_statement" | "expression_switch_statement" | "type_switch_statement" | "switch_statement"
             | "select_statement" => self.go_header(id),
             "expression_case" | "default_case" | "type_case" | "communication_case" => self.go_case(id),
-            "method_elem" => {
-                if let Some(first) = self.children(id).into_iter().find(|&c| !self.is_layout(c)) {
-                    let name = self.text_string(first);
-                    if !name.is_empty() {
-                        let line = self.line(first);
-                        self.push_call(name, line);
-                    }
-                }
-            }
             "field_declaration" => {
                 let ch = self.children(id);
                 if ch.iter().any(|&c| self.kind(c) == "parenthesized_type") {
@@ -112,13 +103,13 @@ impl<'a> Walker<'a> {
         // top-level entries of a source file are declarations, which the walk
         // reads through `go_enter`, so the fallback is the block's alone.
         let statement_block = self.kind(block) == "block";
-        for child in self.children(block) {
-            if self.go_statement(child) {
-                continue;
-            }
-            if statement_block {
+        let mut child = self.node(block).first_child;
+        while child != NONE {
+            let next = self.node(child).next_sibling;
+            if !self.go_statement(child) && statement_block {
                 self.go_expression_statement(child);
             }
+            child = next;
         }
     }
 
@@ -698,17 +689,22 @@ impl<'a> Walker<'a> {
         let children = self.children(id);
         let split = children.iter().position(|&child| {
             self.node(child).first_child == NONE
-                && matches!(self.text_string(child).as_str(), "=" | ":=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "&^=")
+                && matches!(
+                    self.text(child),
+                    b"=" | b":=" | b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"&=" | b"|=" | b"^=" | b"<<=" | b">>=" | b"&^="
+                )
         });
         let Some(at) = split else { return };
-        let operator = self.text_string(children[at]);
+        let operator = self.text(children[at]);
+        let is_define = operator == b":=";
+        let weak = !matches!(operator, b"=" | b":=");
         let targets: Vec<String> = children[..at]
             .iter()
             .filter(|&&child| !self.is_layout(child))
             .filter_map(|&child| self.decl_target(child))
             .collect();
         // `x := f()` binds x: a later `g(x)` passes the local, not a function x.
-        if operator == ":=" && self.language.name == "go" {
+        if is_define && self.language.name == "go" {
             for target in &targets {
                 self.note_local(target);
             }
@@ -784,10 +780,74 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        let value = self.decl_values(&children[at + 1..]);
         let line = self.line(id);
-        let weak = !matches!(operator.as_str(), "=" | ":=");
-        self.lexer_event(b'a', line, &targets, &value, weak);
+        if self.language.name == "go" {
+            let mut value_parts: Vec<String> = Vec::new();
+            let mut trailing_rhs: Vec<(u32, String)> = Vec::new();
+            let mut prev_end_line = 0u32;
+            let mut rhs_index = 0usize;
+            for &c in &children[at + 1..] {
+                if self.kind(c) == "," {
+                    continue;
+                }
+                if self.kind(c) == "expression_list" {
+                    let mut ec = self.node(c).first_child;
+                    while ec != NONE {
+                        let next = self.node(ec).next_sibling;
+                        if self.kind(ec) != "," {
+                            let v = self.decl_value(ec);
+                            if !v.is_empty() {
+                                if rhs_index > 0 && v != "0" {
+                                    let rhs_line = self.line(ec);
+                                    if rhs_line != line {
+                                        let tv = if prev_end_line == rhs_line {
+                                            format!("[\"t\",[0,{v}]]")
+                                        } else {
+                                            v.clone()
+                                        };
+                                        trailing_rhs.push((rhs_line, tv));
+                                    }
+                                }
+                                prev_end_line = self.end_line(ec);
+                                value_parts.push(v);
+                                rhs_index += 1;
+                            }
+                        }
+                        ec = next;
+                    }
+                } else {
+                    let v = self.decl_value(c);
+                    if !v.is_empty() {
+                        if rhs_index > 0 && v != "0" {
+                            let rhs_line = self.line(c);
+                            if rhs_line != line {
+                                let tv = if prev_end_line == rhs_line {
+                                    format!("[\"t\",[0,{v}]]")
+                                } else {
+                                    v.clone()
+                                };
+                                trailing_rhs.push((rhs_line, tv));
+                            }
+                        }
+                        prev_end_line = self.end_line(c);
+                        value_parts.push(v);
+                        rhs_index += 1;
+                    }
+                }
+            }
+            let value = match value_parts.len() {
+                0 => "0".to_string(),
+                1 => value_parts.pop().unwrap_or_else(|| "0".to_string()),
+                _ => format!("[\"t\",[{}]]", value_parts.join(",")),
+            };
+            self.lexer_event(b'a', line, &targets, &value, weak);
+            for (rhs_line, rhs_val) in trailing_rhs {
+                self.lexer_event(b'x', rhs_line, &[], &rhs_val, false);
+            }
+        } else {
+            let value = self.decl_values(&children[at + 1..]);
+            self.lexer_event(b'a', line, &targets, &value, weak);
+        }
     }
 
 
@@ -832,9 +892,30 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn go_return(&mut self, id: u32) {
-        let children = self.children(id);
-        let rest: Vec<u32> = children.into_iter().skip(1).collect();
-        let value = self.decl_values(&rest);
+        let first = self.node(id).first_child;
+        let mut child = if first != NONE { self.node(first).next_sibling } else { NONE };
+        let mut single: Option<String> = None;
+        let mut parts: Vec<String> = Vec::new();
+        while child != NONE {
+            let next = self.node(child).next_sibling;
+            let v = self.decl_value(child);
+            if !v.is_empty() {
+                if !parts.is_empty() {
+                    parts.push(v);
+                } else if let Some(prev) = single.take() {
+                    parts.push(prev);
+                    parts.push(v);
+                } else {
+                    single = Some(v);
+                }
+            }
+            child = next;
+        }
+        let value = if !parts.is_empty() {
+            format!("[\"t\",[{}]]", parts.join(","))
+        } else {
+            single.unwrap_or_else(|| "0".to_string())
+        };
         let line = self.line(id);
         self.lexer_event(b'r', line, &[], &value, false);
     }
@@ -861,19 +942,24 @@ impl<'a> Walker<'a> {
         // exactly that shape. The CST writes no call for it, so every such
         // file loses one (types testdata, 2 rows). The call is added, not the
         // event: the value is unchanged.
-        let raw = self.text_string(spec);
+        let raw = self.text(spec);
+        let trimmed = raw
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(&[][..], |i| &raw[i..]);
         // Only a spec that OPENS with the blank name: a blank name further
         // inside the text is a string literal or a nested call, and rewriting
         // that spec's event lost the table assignment it belonged to
         // (types2/api_test.go).
-        if let Some(inner) = raw.trim_start().strip_prefix("_ (") {
+        if let Some(inner) = trimmed.strip_prefix(b"_ (") {
             // The statement is the call alone: the lexer wrote the call atom
             // for a blank name followed by a parenthesised type, dropping the
             // var keyword, the name and whatever follows the group, and naming
             // the first word in the group as the argument.
             let line = self.line(spec);
             let index = self.push_call("_".to_string(), line);
-            let name: String = inner
+            let name: String = std::str::from_utf8(inner)
+                .unwrap_or("")
                 .trim_start()
                 .chars()
                 .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
@@ -892,8 +978,58 @@ impl<'a> Walker<'a> {
         let Some(equal) = parts.iter().position(|&child| self.kind(child) == "=") else {
             return self.decl_statement(id);
         };
-        let value = self.decl_values(&parts[equal + 1..]);
         let line = self.line(id);
+        // Flatten RHS expressions once so we compute each value once, reuse the
+        // list for constructed-class tracking, and emit a separate `x` event for
+        // any subsequent RHS initializer that starts on a later line (e.g. after
+        // a multi-line `func` literal closes its block).
+        let mut rhs_nodes: Vec<u32> = Vec::new();
+        for &part in &parts[equal + 1..] {
+            if self.kind(part) == "," {
+                continue;
+            }
+            if self.kind(part) == "expression_list" {
+                let mut child = self.node(part).first_child;
+                while child != NONE {
+                    let next = self.node(child).next_sibling;
+                    if self.kind(child) != "," {
+                        rhs_nodes.push(child);
+                    }
+                    child = next;
+                }
+            } else {
+                rhs_nodes.push(part);
+            }
+        }
+        let mut value_parts: Vec<String> = Vec::with_capacity(rhs_nodes.len());
+        let mut trailing_rhs: Vec<(u32, String)> = Vec::new();
+        let is_go = self.language.name == "go";
+        let mut prev_end_line = 0u32;
+        let mut rhs_index = 0usize;
+        for &rhs in &rhs_nodes {
+            let v = self.decl_value(rhs);
+            if !v.is_empty() {
+                if is_go && rhs_index > 0 && v != "0" {
+                    let rhs_line = self.line(rhs);
+                    if rhs_line != line {
+                        let tv = if prev_end_line == rhs_line {
+                            format!("[\"t\",[0,{v}]]")
+                        } else {
+                            v.clone()
+                        };
+                        trailing_rhs.push((rhs_line, tv));
+                    }
+                }
+                prev_end_line = self.end_line(rhs);
+                value_parts.push(v);
+                rhs_index += 1;
+            }
+        }
+        let value = match value_parts.len() {
+            0 => "0".to_string(),
+            1 => value_parts.pop().unwrap_or_else(|| "0".to_string()),
+            _ => format!("[\"t\",[{}]]", value_parts.join(",")),
+        };
         // `var a, b int = 1, 2` binds two names, and the lexer writes one event
         // per declarator; reading the first name alone left every later binder
         // with no counterpart and the file fell back. A name is the identifier
@@ -922,6 +1058,9 @@ impl<'a> Walker<'a> {
         if declared.is_empty() {
             let target = parts.first().and_then(|&name| self.decl_target(name)).into_iter().collect::<Vec<_>>();
             self.lexer_event(b'a', line, &target, &value, false);
+            for (rhs_line, rhs_val) in trailing_rhs {
+                self.lexer_event(b'x', rhs_line, &[], &rhs_val, false);
+            }
             return;
         }
         if declared.len() == 1 {
@@ -930,28 +1069,13 @@ impl<'a> Walker<'a> {
             }
             // `var emptyJSON = JSONText("{}")` binds the name to the class it
             // converts to, as `emptyJSON := JSONText("{}")` does in `go_assign`.
-            // The value is the spec's one expression, possibly in a list.
-            let values: Vec<u32> = parts[equal + 1..]
-                .iter()
-                .flat_map(|&part| match self.kind(part) {
-                    "expression_list" => self.children(part).into_iter().filter(|&child| !self.is_layout(child)).collect(),
-                    _ => vec![part],
-                })
-                .collect();
-            if let [value] = values[..] {
-                if let Some(class) = self.constructed(value).or_else(|| self.constructed_class(value)) {
+            if let [rhs] = rhs_nodes[..] {
+                if let Some(class) = self.constructed(rhs).or_else(|| self.constructed_class(rhs)) {
                     self.facts.vars.push((declared[0].clone(), class));
                 }
             }
-        } else if declared.len() > 1 {
-            let values: Vec<u32> = parts[equal + 1..]
-                .iter()
-                .flat_map(|&part| match self.kind(part) {
-                    "expression_list" => self.children(part).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != ",").collect(),
-                    _ => vec![part],
-                })
-                .collect();
-            for (t, &v) in declared.iter().zip(values.iter()) {
+        } else {
+            for (t, &v) in declared.iter().zip(rhs_nodes.iter()) {
                 if let Some(class) = self.constructed(v).or_else(|| self.constructed_class(v)) {
                     self.facts.vars.push((t.clone(), class));
                 }
@@ -959,6 +1083,9 @@ impl<'a> Walker<'a> {
         }
         for name in declared {
             self.lexer_event(b'a', line, std::slice::from_ref(&name), &value, false);
+        }
+        for (rhs_line, rhs_val) in trailing_rhs {
+            self.lexer_event(b'x', rhs_line, &[], &rhs_val, false);
         }
     }
 
@@ -970,20 +1097,24 @@ impl<'a> Walker<'a> {
     /// declares one: 425 corpus files made this their only loss.
     pub(crate) fn go_decl_block(&mut self, id: u32, list: u32) {
         let mut parts: Vec<String> = Vec::new();
-        for spec in self.children(list) {
-            if !matches!(self.kind(spec), "var_spec" | "const_spec") {
-                continue;
-            }
-            for child in self.children(spec) {
-                let kind = self.kind(child);
-                if self.is_layout(child) || matches!(kind, "," | "=" | "(" | ")") {
-                    continue;
+        let mut spec = self.node(list).first_child;
+        while spec != NONE {
+            let next_spec = self.node(spec).next_sibling;
+            if matches!(self.kind(spec), "var_spec" | "const_spec") {
+                let mut child = self.node(spec).first_child;
+                while child != NONE {
+                    let next_child = self.node(child).next_sibling;
+                    let kind = self.kind(child);
+                    if !self.is_layout(child) && !matches!(kind, "," | "=" | "(" | ")") {
+                        let value = self.decl_value(child);
+                        if !value.is_empty() {
+                            parts.push(value);
+                        }
+                    }
+                    child = next_child;
                 }
-                let value = self.decl_value(child);
-                if !value.is_empty() {
-                    parts.push(value);
-                }
             }
+            spec = next_spec;
         }
         let line = self.line(id);
         let value = match parts.len() {
@@ -1002,7 +1133,7 @@ impl<'a> Walker<'a> {
         let children = self.children(id);
         let Some(arrow) = children
             .iter()
-            .position(|&child| self.kind(child) == "<-" || self.text_string(child) == "<-")
+            .position(|&child| self.kind(child) == "<-" || self.text(child) == b"<-")
         else {
             return self.decl_statement(id);
         };
@@ -2149,21 +2280,27 @@ impl<'a> Walker<'a> {
 
     /// One flow event, written the way `crate::expr` documents it.
     pub(crate) fn lexer_event(&mut self, tag: u8, line: u32, targets: &[String], value: &str, weak: bool) {
-        let text = match tag {
+        use std::fmt::Write as _;
+        match tag {
             b'a' => {
-                let mut text = format!("[\"a\",{line},[");
+                let cap = 16 + targets.iter().map(|t| t.len() + 3).sum::<usize>() + value.len();
+                let mut text = String::with_capacity(cap);
+                let _ = write!(text, "[\"a\",{line},[");
                 for (index, name) in targets.iter().enumerate() {
                     if index > 0 {
                         text.push(',');
                     }
                     push_string(&mut text, name);
                 }
-                text.push_str(&format!("],{value},{}]", u8::from(weak)));
-                text
+                let _ = write!(text, "],{value},{}]", u8::from(weak));
+                self.event(&text);
             }
-            _ => format!("[\"{}\",{line},{value}]", tag as char),
-        };
-        self.event(&text);
+            _ => {
+                let mut text = String::with_capacity(12 + value.len());
+                let _ = write!(text, "[\"{}\",{line},{value}]", tag as char);
+                self.event(&text);
+            }
+        }
     }
 
     /// `func (c *Cache[K, V]) Get`: the receiver's own name and its type's.

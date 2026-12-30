@@ -242,3 +242,45 @@ fn a_nested_empty_literal_keeps_its_merge_shape() {
     let body = "func f(req *Request) {\n\treq.MultipartForm.File[\"x\"] = {{}}\n}\n";
     both("nested_literal", body, &[r#"["a",3,["req.MultipartForm.File"],["m",[0]]"#]);
 }
+
+#[test]
+fn multiline_var_and_assign_keep_trailing_rhs_on_later_line() {
+    let body = r#"var first, second [2]int = func() [2]int {
+	var out [2]int
+	out[0] = 1
+	return out
+}(), [unsafe.Sizeof(func() {
+	if flag := 1; flag > 0 {
+		_ = flag
+	}
+})]int{0: 2}
+func f() {
+	a, b := func() int {
+		return helper()
+	}(), compute(first, second)
+	use(a, b)
+}
+"#;
+    both(
+        "multiline_rhs",
+        body,
+        &[
+            r#"["unsafe.Sizeof",6"#,
+            r#"["helper",13"#,
+            r#"["compute",14"#,
+            r#"["use",15"#,
+        ],
+    );
+}
+
+#[test]
+fn untyped_composite_literal_in_binary_and_paren_expressions() {
+    let body = r#"func f(s [1]int, items [][1]int) {
+	_ = s == {1}
+	_ = {1} == s
+	_ = ({1}) == s
+	_ = append(items, {1})
+}
+"#;
+    both("untyped_lit_expr", body, &[r#"["append",6"#]);
+}

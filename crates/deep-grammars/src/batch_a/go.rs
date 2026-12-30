@@ -24,8 +24,8 @@
 //! **Not modelled.** A bare `T{...}` composite literal is not accepted where
 //! a control-flow header is being parsed (Go's own grammar has the same
 //! restriction: `if x {` must not read `x{...}`). A literal without a type is
-//! no operand (`{1} == s`): a statement may start with one, and so may a
-//! block. The grammar has no
+//! accepted as an expression operand (`{1} == s`, `({1})`), while a `{` at
+//! statement start always opens a block. The grammar has no
 //! general "type names from this package" knowledge. Struct field tags are
 //! kept as string tokens. Comments are trivia and are not attached to nodes.
 //! `//go:build` lines are ordinary comments. Semantic things — package
@@ -224,6 +224,7 @@ rust_graph_deep::grammar! { GO {
     _statement:
         _declaration
         | &(_name ":") labeled_statement
+        | block
         | _simple
         | go_statement
         | defer_statement
@@ -232,7 +233,6 @@ rust_graph_deep::grammar! { GO {
         | continue_statement
         | goto_statement
         | fallthrough_statement
-        | block
         | if_statement
         | for_statement
         | switch_statement
@@ -342,8 +342,23 @@ rust_graph_deep::grammar! { GO {
         | channel_type
         | struct_type
         | interface_type,
+    _value_primary:
+        _name
+        | INT
+        | FLOAT
+        | IMAGINARY
+        | RUNE
+        | _string
+        | func_literal
+        | parenthesized_expression
+        | literal_value
+        | array_type
+        | map_type
+        | channel_type
+        | struct_type
+        | interface_type,
     func_literal: "func" parameter_list [_result] [block],
-    parenthesized_expression: "(" _expression ")",
+    parenthesized_expression: "(" _value ")",
     arguments: "(" (_argument %? ",") ")",
     _argument: _value ["..."],
     index: "[" (_value %? ",") (":" [_expression])* "]",
@@ -353,8 +368,20 @@ rust_graph_deep::grammar! { GO {
         postfix ":" _value => keyed_element,
     },
     /// An expression, or a literal whose type is known from where it stands:
-    /// `[]T{{1}, {2}}`, `var p T = {1, 2}`, `f(x, {1, 2})`.
-    _value: _expression | literal_value,
+    /// `[]T{{1}, {2}}`, `var p T = {1, 2}`, `f(x, {1, 2})`, `_ = {1} == s`.
+    _value: precedence _value_primary {
+        or_v: left "||" => binary_expression,
+        and_v: left "&&" => binary_expression,
+        cmp_v: left "==" | "!=" | "<" | "<=" | ">" | ">=" => binary_expression,
+        add_v: left "+" | "-" | "|" | "^" => binary_expression,
+        mul_v: left "*" | "/" | "%" | "<<" | ">>" | "&" | "&^" => binary_expression,
+        prefix "+" | "-" | "!" | "^" | "~" | "*" | "&" | "<-" => unary_expression,
+        postfix arguments => call_expression,
+        postfix index => index_expression,
+        postfix "." _name => selector_expression,
+        postfix "." asserted_type => type_assertion_expression,
+        postfix literal_value => composite_literal,
+    },
 
     _name: IDENT,
 } }
@@ -380,13 +407,14 @@ pub fn lex(c: &mut Cursor) -> Kind {
         }
         b'/' if c.peek_at(1) == b'*' => {
             // A general comment with a line break acts like a line break.
-            let start = c.pos();
             c.bump_n(2);
+            let mut has_nl = false;
             while !c.at_end() && !c.starts_with(b"*/") {
+                has_nl |= c.peek() == b'\n';
                 c.bump();
             }
             c.bump_n(2);
-            if c.since(start).contains(&b'\n') && ends_line(c.previous()) { SEMI } else { COMMENT }
+            if has_nl && ends_line(c.previous()) { SEMI } else { COMMENT }
         }
         b'"' => {
             c.bump();
@@ -413,6 +441,7 @@ pub fn lex(c: &mut Cursor) -> Kind {
 }
 
 /// Whether a line break after a token of this kind inserts a semicolon.
+#[inline]
 fn ends_line(kind: Kind) -> bool {
     matches!(
         kind,
@@ -430,7 +459,11 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
+#[inline]
 fn keyword(text: &[u8]) -> Kind {
+    if text.len() < 2 || text.len() > 11 {
+        return IDENT;
+    }
     match text {
         b"break" => KW_BREAK,
         b"case" => KW_CASE,
@@ -606,10 +639,23 @@ mod tests {
 
     #[test]
     fn go_literals_without_a_type_are_values() {
-        for value in ["p = {1, 2}", "p := {}", "f(x, {1: {2}})", "c <- {1}", "m[{1, 2}] = {3}", "return {1}, nil", "var p, q T = {1}, {2}"] {
+        for value in [
+            "p = {1, 2}",
+            "p := {}",
+            "f(x, {1: {2}})",
+            "c <- {1}",
+            "m[{1, 2}] = {3}",
+            "return {1}, nil",
+            "var p, q T = {1}, {2}",
+            "_ = a == {1}",
+            "_ = {1} == a",
+            "_ = ({1}) == a",
+            "_ = ({1, 2})",
+        ] {
             assert!(fixtures::clean(&GO, &format!("package p\nfunc f() {{\n\t{value}\n}}\n")), "{value}");
         }
         assert!(fixtures::clean(&GO, "package p\nfunc f() {\n\tswitch s {\n\tcase {1}, {2}:\n\t}\n}\n"));
+        assert!(fixtures::clean(&GO, "package p\nfunc f() {\n\t{ x := 1; _ = x }\n\tif x { y() }\n}\n"));
         assert!(!fixtures::clean(&GO, "package p\nfunc f() { x = {1 }\n"));
     }
 
