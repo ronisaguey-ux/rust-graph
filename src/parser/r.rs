@@ -215,10 +215,20 @@ impl<'a> Reader<'_, 'a> {
             Kind::Ident => {
                 self.bump();
                 match text {
-                    b"function" => self.function(),
-                    b"if" => self.branch(),
-                    b"for" => self.for_loop(),
+                    b"function" => {
+                        self.newlines();
+                        self.function()
+                    }
+                    b"if" => {
+                        self.newlines();
+                        self.branch()
+                    }
+                    b"for" => {
+                        self.newlines();
+                        self.for_loop()
+                    }
                     b"while" => {
+                        self.newlines();
                         let test = self.parens();
                         Node::While(Some(Box::new(test)), Box::new(self.expression(0)))
                     }
@@ -242,6 +252,7 @@ impl<'a> Reader<'_, 'a> {
                     b"{" => self.block(),
                     b"\\" => {
                         self.bump();
+                        self.newlines();
                         self.function()
                     }
                     // A closing bracket or a comma belongs to what is around.
@@ -298,10 +309,14 @@ impl<'a> Reader<'_, 'a> {
         self.bump();
         let out = read(self);
         for _ in 0..closers {
-            while !matches!(self.peek(), b")" | b"]" | b"") && (self.blocks == 0 || self.peek() != b"}") {
+            let next = loop {
+                let next = self.peek();
+                if matches!(next, b")" | b"]" | b"") || (self.blocks != 0 && next == b"}") {
+                    break next;
+                }
                 self.bump();
-            }
-            if matches!(self.peek(), b")" | b"]") {
+            };
+            if matches!(next, b")" | b"]") {
                 self.bump();
             }
         }
@@ -338,8 +353,11 @@ impl<'a> Reader<'_, 'a> {
         let text = self.peek();
         let mut name = None;
         if matches!(self.kind(), Kind::Ident | Kind::Str) {
-            let next = (self.at + 1..self.toks.len()).find(|at| self.toks[*at].kind != Kind::Newline);
-            if let Some(next) = next.filter(|next| self.raw(*next) == b"=") {
+            let mut next = self.at + 1;
+            while self.toks.get(next).is_some_and(|token| token.kind == Kind::Newline) {
+                next += 1;
+            }
+            if self.raw(next) == b"=" {
                 name = Some(unquote(text));
                 self.at = next + 1;
             }

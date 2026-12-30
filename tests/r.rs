@@ -55,6 +55,40 @@ else h(2)
 }
 
 #[test]
+fn keyword_newlines_still_open_the_parenthesis() {
+    let body = "\
+f <- function
+(x, y = 1) x + y
+g <- \\
+(x) x
+h <- if
+(a) b else c
+k <- for
+(i in xs) i
+j <- while
+(a) b
+for
+(i in xs) print(i)
+if
+(a) b else c
+while
+(a) b
+";
+    let rec = record("keywords.R", body);
+    holds(&rec, &[
+        r#""name":"f","owner":"","file":"keywords.R","line":1,"end_line":2,"kind":"function","lang":"R","params":["x","y"]"#,
+        r#""name":"g","owner":"","file":"keywords.R","line":3,"end_line":4,"kind":"function","lang":"R","params":["x"]"#,
+        r#"["x",2,["m",[["n","x"],["n","y"]]]]"#,
+        r#"["a",5,["h"],["m",[["n","b"],["n","c"]]],0]"#,
+        r#"["a",7,["k"],0,0]"#,
+        r#"["a",9,["j"],0,0]"#,
+        r#"["a",11,["i"],["n","xs"],0]"#,
+        r#""calls":[["print",12,null,null,0]]"#,
+        r#"["x",16,["n","a"]],["b"],["x",16,["n","b"]]"#,
+    ]);
+}
+
+#[test]
 fn a_function_is_named_by_what_it_is_assigned_to() {
     let body = "\
 area <- function(w, h = side(w), ...) w * h
