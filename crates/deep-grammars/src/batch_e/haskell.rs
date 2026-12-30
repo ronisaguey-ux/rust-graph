@@ -111,7 +111,8 @@ rust_graph_deep::grammar! { HASKELL {
     declarations: INDENT _lines DEDENT,
 
     module_header: "module" [CONSTRUCTOR] [group] ["where" [declarations]],
-    import_declaration: "import" ("safe" | "qualified" | "as" | "hiding" | CONSTRUCTOR | CONSTANT | NAME)* [group],
+    /// The branches of an `#if` can place an alternate import list or a `module` header's `() where` after an `import`.
+    import_declaration: "import" ("safe" | "qualified" | "as" | "hiding" | CONSTRUCTOR | CONSTANT | NAME)* group* [where_clause],
 
     data_declaration: "data" ["instance"] [type] [_constructors] [where_clause] deriving_clause*,
     newtype_declaration: "newtype" ["instance"] [type] [_constructors] [where_clause] deriving_clause*,
