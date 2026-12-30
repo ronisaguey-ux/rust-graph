@@ -822,7 +822,8 @@ impl Cutter {
             return Some((Class::Name, end));
         }
         let within = self.top();
-        let follows = starts_word(src, next) && level(&lower(src, next).0[..lower(src, next).1]).is_none();
+        let (next_text, next_length) = lower(src, next);
+        let follows = starts_word(src, next) && level(&next_text[..next_length]).is_none();
         let now = &mut self.now;
         let class = match word {
             _ if modifies(word) || may_modify(word) && follows => {
@@ -890,6 +891,8 @@ impl Cutter {
             b"yield" if !begins(src, next) && at(src, next) != b'(' => return None,
             // They say nothing that the rest of the statement does not.
             b"call" | b"let" | b"set" if follows => return Some((Class::Blank, end)),
+            // `Line Input #1, s`: `Line` modifies the statement `Input`.
+            b"line" if is(src, next, b"input") => return Some((Class::Blank, end)),
             _ if label => {
                 self.keep = true;
                 return Some((Class::Label, end + 1));

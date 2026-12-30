@@ -352,6 +352,21 @@ End Class
 }
 
 #[test]
+fn line_input_is_read_as_input_and_not_a_call_to_its_variable() {
+    let body = "Sub Run()
+    Dim s As String
+    Line Input #1, s
+    Line Input #handle, s
+End Sub
+";
+    let facts = [
+        r#"["x",3,["c",0,0,[0,["n","s"]]]],["x",4,["c",1,0,[["n","handle"],["n","s"]]]]"#,
+        r#""calls":[["input",3,null,null,0],["input",4,null,null,0]]"#,
+    ];
+    both("line_input", body, &facts, &[r#"["calls":[["line""#, r#"["calls":[["s""#]);
+}
+
+#[test]
 fn ambiguous_cross_file_vb_type_stays_unresolved() {
     let files = [
         (
