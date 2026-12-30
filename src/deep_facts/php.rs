@@ -76,7 +76,16 @@ impl Walker<'_> {
     fn php_key(&self, id: u32, depth: u32) -> Option<Key<'_>> {
         let (mut at, mut computed) = (id, 0);
         while self.kind(at) == "variable_key" {
-            at = self.children(at).last().copied()?;
+            let mut last = NONE;
+            let mut child = self.node(at).first_child;
+            while child != NONE {
+                last = child;
+                child = self.node(child).next_sibling;
+            }
+            if last == NONE {
+                return None;
+            }
+            at = last;
             computed += 1;
         }
         let key = match self.kind(at) {
@@ -97,13 +106,21 @@ impl Walker<'_> {
     /// The values and the statements among `parts`, without what separates or
     /// encloses them. The words before a function say who can use it.
     fn php_items(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
+        self.php_items_inner(parts, depth, false)
+    }
+
+    fn php_items_inner(&self, parts: &[u32], depth: u32, skip_attrs: bool) -> Vec<Expr> {
         let (mut items, mut modifiers) = (Vec::new(), Vec::new());
         for part in parts.iter().copied() {
-            match self.kind(part) {
+            let kind = self.kind(part);
+            if skip_attrs && kind == "attributes" {
+                continue;
+            }
+            match kind {
                 "modifier" => modifiers.push(self.text(part)),
                 _ if self.php_is_value(part) => {
                     let mut item = self.php_nested(part, depth);
-                    item.shown |= self.kind(part) == "function_declaration" && is_shown(&modifiers);
+                    item.shown |= kind == "function_declaration" && is_shown(&modifiers);
                     items.push(item);
                     modifiers.clear();
                 }
@@ -114,17 +131,17 @@ impl Walker<'_> {
     }
 
     /// True for all but the words, the operators and the brackets of a shape.
+    #[inline]
     fn php_is_value(&self, id: u32) -> bool {
         match self.kind(id) {
             "name" | "variable_name" | "constant" | "string" | "declared_name" => true,
-            _ => !self.children(id).is_empty(),
+            _ => self.node(id).first_child != NONE,
         }
     }
 
     /// The items of a bracket, where attributes say nothing that runs.
     fn php_plain(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        let parts: Vec<u32> = parts.iter().copied().filter(|part| self.kind(*part) != "attributes").collect();
-        self.php_items(&parts, depth)
+        self.php_items_inner(parts, depth, true)
     }
 
     fn php_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
@@ -143,14 +160,21 @@ impl Walker<'_> {
 
     /// The last of `parts` if it is a value.
     fn php_last(&self, parts: &[u32], depth: u32) -> Option<Expr> {
-        self.php_plain(parts, depth).pop()
+        parts
+            .iter()
+            .rev()
+            .copied()
+            .find(|&part| self.kind(part) != "attributes" && self.php_is_value(part))
+            .map(|part| self.php_nested(part, depth))
     }
 
     /// What an `if` or its like tests.
     fn php_test(&self, parts: &[u32], depth: u32) -> Expr {
-        let head = self.php_find(parts, "head");
-        let (line, end) = head.map_or((1, 1), |head| (self.line(head), self.end_line(head)));
-        Expr::list(self.php_inside(parts, "head", depth).unwrap_or_default(), false, line, end)
+        let Some(head) = self.php_find(parts, "head") else {
+            return Expr::list(Vec::new(), false, 1, 1);
+        };
+        let (line, end) = (self.line(head), self.end_line(head));
+        Expr::list(self.php_plain(&self.children(head), depth), false, line, end)
     }
 
     /// The parts of the head of a loop, between each `;` or `as`.
@@ -177,10 +201,15 @@ impl Walker<'_> {
     fn php_branches(&self, parts: &[u32], depth: u32) -> Node {
         let mut arms = vec![(Some(self.php_test(parts, depth)), self.php_body(parts, depth))];
         for part in parts.iter().copied() {
-            let inner = self.children(part);
             match self.kind(part) {
-                "elseif_clause" => arms.push((Some(self.php_test(&inner, depth)), self.php_body(&inner, depth))),
-                "else_clause" => arms.push((None, self.php_body(&inner, depth))),
+                "elseif_clause" => {
+                    let inner = self.children(part);
+                    arms.push((Some(self.php_test(&inner, depth)), self.php_body(&inner, depth)));
+                }
+                "else_clause" => {
+                    let inner = self.children(part);
+                    arms.push((None, self.php_body(&inner, depth)));
+                }
                 _ => {}
             }
         }
@@ -230,21 +259,39 @@ impl Walker<'_> {
 
     /// `extends A implements B, C`
     fn php_bases(&self, parts: &[u32]) -> Vec<Expr> {
-        let bases = parts.iter().filter(|part| self.kind(**part) == "bases").flat_map(|bases| self.children(*bases));
-        bases.filter(|base| self.kind(*base) == "type").map(|base| name(self.text(base), self.line(base))).collect()
+        let mut out = Vec::new();
+        for &part in parts {
+            if self.kind(part) == "bases" {
+                let mut child = self.node(part).first_child;
+                while child != NONE {
+                    if self.kind(child) == "type" {
+                        out.push(name(self.text(child), self.line(child)));
+                    }
+                    child = self.node(child).next_sibling;
+                }
+            }
+        }
+        out
     }
 
     fn php_operand(&self, id: u32, depth: u32) -> Expr {
         let (line, end) = (self.line(id), self.end_line(id));
+        let kind = self.kind(id);
+        match kind {
+            "name" | "variable_name" => return name(self.text(id), line),
+            "declared_name" => return declared(self.text(id), line),
+            "string" => return Expr::new(string(self.text(id)), line, end),
+            "constant" => return Expr::new(Node::Constant, line, end),
+            "use_declaration" => return Expr::new(imported(self.text(id)), line, end),
+            "trait_use" => return Expr::new(traits(self.text(id)), line, end),
+            _ => {}
+        }
         let parts = self.children(id);
         let items = || self.php_plain(&parts, depth);
         let inside = |kind: &str| self.php_inside(&parts, kind, depth);
         let word = |kind: &str| self.php_find(&parts, kind).map(|word| self.text(word));
         let first = parts.first().map_or(&b""[..], |first| self.text(*first));
-        let node = match self.kind(id) {
-            "name" | "variable_name" => return name(self.text(id), line),
-            "declared_name" => return declared(self.text(id), line),
-            "string" => string(self.text(id)),
+        let node = match kind {
             "gstring" => Node::Merge(self.php_pieces(&parts, depth)),
             "unary" => {
                 let inner = self.php_last(&parts[1..], depth).unwrap_or_else(|| Expr::nothing(line, end));
@@ -265,9 +312,12 @@ impl Walker<'_> {
             "echo_statement" | "static_statement" | "const_declaration" => return Expr::list(items(), true, line, end),
             "expression_statement" | "property_declaration" => {
                 let hooks = self.php_find(&parts, "hooks");
-                let values: Vec<u32> = parts.iter().copied().filter(|part| Some(*part) != hooks).collect();
-                let hooks = hooks.map_or_else(Vec::new, |hooks| self.php_hooks(hooks, depth));
-                return property(self.php_plain(&values, depth), hooks, line, end);
+                if let Some(hooks_id) = hooks {
+                    let values: Vec<u32> = parts.iter().copied().filter(|part| *part != hooks_id).collect();
+                    let hooks = self.php_hooks(hooks_id, depth);
+                    return property(self.php_plain(&values, depth), hooks, line, end);
+                }
+                return property(self.php_plain(&parts, depth), Vec::new(), line, end);
             }
             "unset_statement" => return Expr::call(name(b"unset", line), inside("call_arguments").unwrap_or_default(), end),
             "list" | "yield_expression" => Node::Merge(items()),
@@ -275,8 +325,7 @@ impl Walker<'_> {
                 let of = std::iter::once(namespace(first, line));
                 return Expr::body(of.chain(self.php_block(&parts, "block", depth).unwrap_or_default()).collect(), line, end);
             }
-            "use_declaration" => imported(self.text(id)),
-            "trait_use" => traits(self.text(id)),
+            "use_declaration" | "trait_use" => unreachable!(),
             "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" => {
                 header(word("declared_name"), self.php_bases(&parts), self.php_block(&parts, "class_body", depth).unwrap_or_default())
             }
@@ -363,13 +412,16 @@ impl Walker<'_> {
     fn php_attempt(&self, parts: &[u32], depth: u32) -> Node {
         let mut found = Try { body: self.php_braced(parts, depth), handlers: Vec::new(), last: None };
         for part in parts.iter().copied() {
-            let inner = self.children(part);
             match self.kind(part) {
                 "catch_clause" => {
+                    let inner = self.children(part);
                     let head = self.php_inside(&inner, "head", depth).unwrap_or_default();
                     found.handlers.push(handler(head, self.php_braced(&inner, depth)));
                 }
-                "finally_clause" => found.last = Some(self.php_braced(&inner, depth)),
+                "finally_clause" => {
+                    let inner = self.children(part);
+                    found.last = Some(self.php_braced(&inner, depth));
+                }
                 _ => {}
             }
         }

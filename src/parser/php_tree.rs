@@ -42,6 +42,9 @@ pub(crate) fn keyword(text: &[u8]) -> Vec<u8> {
 /// `A.B` for `\A\B` and `namespace\A\B`.
 fn dotted(path: &str) -> String {
     let path = path.trim();
+    if !path.contains('\\') {
+        return path.to_string();
+    }
     let path = path.get(..10).filter(|word| word.eq_ignore_ascii_case("namespace\\")).map_or(path, |_| &path[10..]);
     path.trim_matches('\\').replace('\\', ".")
 }
@@ -145,7 +148,7 @@ fn stored(target: Expr) -> Expr {
 /// The class a type names, if it is one: `A` for `?A`, `A|null`, and unions
 /// that name one class alongside basic types such as `A|array|string`.
 fn class_of(of: &[u8]) -> Option<String> {
-    let of = text(of);
+    let of = String::from_utf8_lossy(of);
     let mut parts = of
         .split('|')
         .map(|part| part.trim().trim_start_matches('?'))
@@ -271,7 +274,10 @@ pub(crate) fn made(callee: Expr, args: Vec<Expr>, line: u32, end: u32) -> Expr {
 
 /// `source` without its comments.
 fn bare(source: &[u8]) -> String {
-    let (source, mut found, mut at) = (text(source), String::new(), 0);
+    if !source.contains(&b'/') && !source.contains(&b'#') {
+        return text(source);
+    }
+    let (source, mut found, mut at) = (text(source), String::with_capacity(source.len()), 0);
     while let Some(first) = source[at..].chars().next() {
         let rest = &source[at..];
         at += match first {
@@ -322,12 +328,14 @@ fn opened(path: String) -> Module {
     Module { path, open: true, ..Module::default() }
 }
 
-/// `namespace A\B`: what else is declared in it goes by its own name. It has an
-/// alias, as a file that is included has not.
+/// `namespace A\B` or `namespace { ... }`: what else is declared in it goes by
+/// its own name. It has an alias, as a file that is included has not; a global
+/// `namespace {` block resets the namespace to `""` with alias `"\\"`.
 pub(crate) fn namespace(source: &[u8], line: u32) -> Expr {
-    let source = text(source);
+    let source = String::from_utf8_lossy(source);
     let path = source.split_once(char::is_whitespace).map(|(_, path)| dotted(path)).unwrap_or_default();
-    Expr::new(Node::Import(vec![Module { alias: path.clone(), ..opened(path) }].into_iter().filter(|module| !module.path.is_empty()).collect()), line, line)
+    let alias = if path.is_empty() { "\\".to_string() } else { path.clone() };
+    Expr::new(Node::Import(vec![Module { alias, ..opened(path) }]), line, line)
 }
 
 /// `use A, B { ... }` in a type.

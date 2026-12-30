@@ -68,7 +68,7 @@ impl<S: ImportSource> Resolver<'_, S> {
             let names = imported.map(|of| if rest.is_empty() { of } else { format!("{of}.{rest}") });
             return (names.collect(), true);
         }
-        let spaces = imports.iter().filter_map(namespace).map(|space| format!("{space}.{name}"));
+        let spaces = imports.iter().filter_map(namespace).filter(|space| !space.is_empty()).map(|space| format!("{space}.{name}"));
         (spaces.chain([name.to_string()]).collect(), false)
     }
 
