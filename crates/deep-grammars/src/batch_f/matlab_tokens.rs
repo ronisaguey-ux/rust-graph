@@ -226,9 +226,17 @@ struct Cutter<'a> {
 
 /// All tokens of `src`, one after the other and without gaps.
 pub fn cut(src: &[u8]) -> Vec<Token> {
+    let mut all = Vec::new();
+    cut_into(src, &mut all);
+    all
+}
+
+/// Fills `all` with all tokens of `src`, reusing its buffer across files.
+pub fn cut_into(src: &[u8], all: &mut Vec<Token>) {
     let found = scan(src);
     let blocks = Blocks::find(src, &found.code, &found.mates);
-    let mut all = Vec::with_capacity(found.code.len() + found.gaps.len());
+    all.clear();
+    all.reserve(found.code.len() + found.gaps.len());
     let mut cutter = Cutter { src, code: found.code, blocks, around: Vec::new(), head: Head::Nothing, last: Class::Newline, value: false };
     let (mut index, mut gaps) = (0, found.gaps.into_iter().peekable());
     while index < cutter.code.len() {
@@ -245,7 +253,6 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
         index += count;
     }
     all.extend(gaps.map(trivia));
-    all
 }
 
 fn trivia(gap: Raw) -> Token {
@@ -545,5 +552,13 @@ mod tests {
     fn a_word_that_closes_nothing_is_other() {
         assert_eq!(only("if a\n endwhile\n end\n end\n else", |class| class == Class::Other), ["endwhile", "end", "else"]);
         assert_eq!(only("do\n a++;\nuntil a > 3\nglobal b c = 1, d", |class| class == Class::Other), [""; 0]);
+    }
+
+    #[test]
+    fn do_and_until_work_as_matlab_identifiers() {
+        assert_eq!(only("[dz; dn; dv; do]", |class| class == Class::Other), [""; 0]);
+        assert_eq!(only("[dz; dn; dv; do]", |class| class == Class::Name), ["dz", "dn", "dv", "do"]);
+        assert_eq!(only("do = 1; until = f(do); y = [do, until];", |class| class == Class::Other), [""; 0]);
+        assert_eq!(only("do = 1; until = f(do);", |class| class == Class::Name), ["do", "until", "f", "do"]);
     }
 }
