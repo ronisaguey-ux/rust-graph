@@ -1,0 +1,104 @@
+name: Conformance
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '15 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
+  CARGO_TERM_COLOR: always
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Cache target
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: conformance-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            conformance-${{ runner.os }}-
+      - name: Build tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --features "deep parser" 2>&1 | tee build.log
+          cargo build --release -p deep-conformance --features deep-grammars 2>&1 | tee -a build.log
+          cargo build -p deep-fuzz 2>&1 | tee -a build.log
+      - name: Fuzz fixtures corpus
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/x86_64-unknown-linux-gnu/debug/deep-fuzz corpus --dir crates/deep-grammars/fixtures 2>&1 | tee fuzz-corpus.log
+      - name: Deep conformance scan over Python stdlib
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_STDLIB=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')
+          echo "Scanning $PY_STDLIB"
+          target/x86_64-unknown-linux-gnu/release/deep-conformance scan --root "$PY_STDLIB" --out report.json 2>&1 | tee scan.log
+          target/x86_64-unknown-linux-gnu/release/deep-conformance summary --report report.json 2>&1 | tee summary.log
+          target/x86_64-unknown-linux-gnu/release/deep-conformance gates --report report.json 2>&1 | tee gates.log
+      - name: Self-audit (src, RG_AUDIT + RG_LOSSES)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RG_AUDIT=1 RG_LOSSES=1 target/x86_64-unknown-linux-gnu/release/rust-graph build src --no-cache --stdout > /dev/null 2> audit.err
+          cat audit.err
+          grep -q '0 fallbacks' audit.err
+          if grep -q '^loss' audit.err; then
+            echo 'Self-audit found loss rows:'
+            grep '^loss' audit.err | head -40
+            exit 1
+          fi
+          echo 'Self-audit clean: 0 fallbacks, 0 loss rows.'
+      - name: Report failures
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Conformance failure"
+            for f in build.log fuzz-corpus.log scan.log summary.log gates.log audit.err; do
+              if [ -s "$f" ]; then
+                echo "### $f"
+                echo '```'
+                grep -nE 'error|fail|FAIL|panic|fallback|loss|gate|regress|not ok|unreachable' "$f" | head -60 || true
+                if [ "$(grep -cE 'error|fail|FAIL|panic|fallback|loss|gate|regress|not ok|unreachable' "$f")" = "0" ]; then
+                  tail -40 "$f"
+                fi
+                echo '```'
+              fi
+            done
+            echo "What to fix: the failing gate/log above; full logs + report.json are attached as artifact conformance-report."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-report
+          path: |
+            report.json
+            build.log
+            fuzz-corpus.log
+            scan.log
+            summary.log
+            gates.log
+            audit.err
+          retention-days: 14

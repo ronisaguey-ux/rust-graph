@@ -1,0 +1,89 @@
+name: Fuzz nightly
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Cache target
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: fuzz-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            fuzz-${{ runner.os }}-
+      - name: Build deep-fuzz
+        shell: bash
+        run: cargo build -p deep-fuzz 2>&1 | tee build.log
+      - name: Fuzz shard ${{ matrix.shard }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          BIN=target/x86_64-unknown-linux-gnu/debug/deep-fuzz
+          "$BIN" languages | cut -f1 > langs.txt
+          awk -v s="${{ matrix.shard }}" 'NR % 8 == s' langs.txt > shard-langs.txt
+          echo "Shard ${{ matrix.shard }} languages: $(tr '\n' ' ' < shard-langs.txt)"
+          rc=0
+          while IFS= read -r lang; do
+            [ -z "$lang" ] && continue
+            echo "=== fuzzing $lang ==="
+            "$BIN" fuzz --lang "$lang" --seconds 30 --seed 20261108 --crash-dir crashes 2>&1 | tee -a fuzz.log || rc=1
+          done < shard-langs.txt
+          if [ "${{ matrix.shard }}" = "0" ]; then
+            echo "=== fixtures corpus ==="
+            "$BIN" corpus --dir crates/deep-grammars/fixtures 2>&1 | tee -a fuzz.log || rc=1
+          fi
+          exit $rc
+      - name: Report failures
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Fuzz failures (shard ${{ matrix.shard }})"
+            if [ -s build.log ]; then echo '### build.log'; echo '```'; tail -40 build.log; echo '```'; fi
+            if [ -s fuzz.log ]; then
+              echo '### failing lines'
+              echo '```'
+              grep -nE 'FAIL|panic|hang|memory|unreachable|error|timeout|crash' fuzz.log | head -80 || true
+              echo '```'
+            fi
+            echo "What to fix: the failing language/input above. Repro: target/x86_64-unknown-linux-gnu/debug/deep-fuzz shrink --input <crash-file>. Crash artifacts attached as fuzz-crashes-shard-${{ matrix.shard }}."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-shard-${{ matrix.shard }}
+          path: |
+            fuzz.log
+            crashes/
+          retention-days: 14
+          if-no-files-found: ignore
