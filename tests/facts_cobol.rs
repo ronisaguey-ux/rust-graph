@@ -170,6 +170,17 @@ EXEC CICS RETURN TRANSID(H-T) END-EXEC.",
 }
 
 #[test]
+fn an_unclosed_quote_in_sql_does_not_break_the_statements_after_it() {
+    let body = program("EXEC SQL\n  SELECT REPLACE('sometext, ',', '.')\nEND-EXEC.\nMOVE 1 TO A.");
+    let facts = [
+        r#""name":"p""#,
+        r#""name":"last-one""#,
+        r#"["a",7,["a"],0,0]"#,
+    ];
+    both("sql-quote", &body, &facts, &[]);
+}
+
+#[test]
 fn columns_and_continued_lines_are_no_code() {
     let text = format!("{:<72}", "000400     MOVE \"A TEXT (NOT A CALL)");
     let body = format!(
