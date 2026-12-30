@@ -41,7 +41,7 @@ fn single(body: &Expr) -> Option<&Expr> {
 fn exported(item: &Expr) -> Option<(String, usize)> {
     match &item.node {
         Node::Merge(sides) => match (&sides[0].node, &sides.get(1)?.node) {
-            (Node::Atom(name), Node::Number(arity)) => Some((name.clone(), *arity)),
+            (Node::Atom(name) | Node::Macro(name), Node::Number(arity)) => Some((name.clone(), *arity)),
             _ => None,
         },
         _ => None,
@@ -148,7 +148,8 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn function(&mut self, clauses: &[Clause], expr: &Expr) {
-        match clauses[0].name().filter(|_| clauses[0].body.is_some()) {
+        let named = clauses.iter().find_map(|clause| clause.body.as_ref().and_then(|_| clause.name()));
+        match named {
             Some(name) => self.define(name.to_string(), clauses, expr),
             None => clauses.iter().flat_map(|clause| clause.head.iter().chain(&clause.body)).for_each(|part| self.statement(part)),
         }

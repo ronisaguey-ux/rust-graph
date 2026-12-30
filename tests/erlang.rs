@@ -229,3 +229,37 @@ fn template_placeholders_do_not_turn_following_attributes_into_calls() {
     ]);
     assert!(!parsed.contains(r#"["export""#), "an attribute after a placeholder is no call:\n{parsed}");
 }
+
+#[test]
+fn a_macro_clause_joins_the_named_function_that_follows() {
+    let body = r##"-module(macro_first).
+-export([name/1]).
+-define(REC(Name), name(Name) -> Name).
+
+?REC(one);
+?REC(two);
+name(N) -> h(N).
+other(X) -> name(X).
+"##;
+    let parsed = record("macro_first.erl", body);
+    holds(&parsed, &[
+        r#""name":"name","owner":"","file":"macro_first.erl","line":5,"end_line":7,"kind":"function","lang":"ERL","params":["N"],"visibility":"public""#,
+        r#"["r",7,["c",0,0,[["n","N"]]]]"#,
+        r#"["h",7"#,
+    ]);
+    assert!(!parsed.contains(r#"["REC""#), "macro clauses are not calls:\n{parsed}");
+}
+
+#[test]
+fn a_macro_export_names_the_matching_function() {
+    let body = r##"-module(exported_macro).
+-export([?MODULE/0, run/1]).
+?MODULE() -> ok.
+run(X) -> X.
+"##;
+    let parsed = record("exported_macro.erl", body);
+    holds(&parsed, &[
+        r#""name":"MODULE","owner":"","file":"exported_macro.erl","line":3,"end_line":3,"kind":"function","lang":"ERL","params":[],"visibility":"public""#,
+        r#""name":"run","owner":"","file":"exported_macro.erl","line":4,"end_line":4,"kind":"function","lang":"ERL","params":["X"],"visibility":"public""#,
+    ]);
+}

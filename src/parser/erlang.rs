@@ -39,6 +39,7 @@ struct Token {
     start: usize,
     end: usize,
     line: u32,
+    end_line: u32,
 }
 
 struct Reader<'a> {
@@ -56,10 +57,11 @@ impl Parser<'_> {
         let (mut start, mut line) = (0, 1);
         while start < self.src.len() {
             let (class, end) = cutter.next(self.src, start);
+            let end_line = line + self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
             if !matches!(class, Class::Blank | Class::Comment) {
-                toks.push(Token { class, start, end, line });
+                toks.push(Token { class, start, end, line, end_line });
             }
-            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            line = end_line;
             start = end;
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
@@ -92,7 +94,7 @@ impl<'a> Reader<'a> {
     fn bump(&mut self) -> &'a [u8] {
         let text = self.text();
         if let Some(token) = self.toks.get(self.at) {
-            self.line = token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+            self.line = token.end_line;
             self.at += 1;
         }
         text
