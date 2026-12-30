@@ -330,241 +330,99 @@ impl<'a> Walker<'a> {
                 return cached.clone();
             }
         }
-
-        // 3. General F# a/r/x event augmentation pass
-        let mut per_line_code: Vec<String> = vec![String::new(); n_lines + 1];
-        let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
-        let mut per_line_tokens: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
-        let mut in_bc2 = false;
-        for (idx, raw_line) in lines.iter().enumerate() {
-            let ln = idx + 1;
-            let bytes = raw_line.as_bytes();
-            let mut stripped_code = String::with_capacity(raw_line.len());
-            let mut i = 0usize;
-            let mut q: u8 = 0;
-            let mut pdelta = 0i32;
-            while i < bytes.len() {
-                if in_bc2 {
-                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b')' {
-                        in_bc2 = false;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if q != 0 {
-                    let b = bytes[i];
-                    let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                    stripped_code.push(ch);
-                    if b == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                        let ch2 = raw_line[i..].chars().next().unwrap_or(' ');
-                        stripped_code.push(ch2);
-                        i += ch2.len_utf8();
-                        continue;
-                    }
-                    if b == q { q = 0; }
-                    i += ch.len_utf8();
-                    continue;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                    break;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' && bytes.get(i + 2) != Some(&b')') {
-                    in_bc2 = true;
-                    i += 2;
-                    continue;
-                }
-                let b = bytes[i];
-                if b == b'"' {
-                    q = b;
-                } else if b == b'(' || b == b'[' || b == b'{' {
-                    pdelta += 1;
-                } else if b == b')' || b == b']' || b == b'}' {
-                    pdelta -= 1;
-                }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                stripped_code.push(ch);
-                i += ch.len_utf8();
+        // Flatten left-recursive curried applications `((f a) b)` into
+        // root callee `f` and ordered argument nodes `[a, b]`.
+        let mut arg_nodes: Vec<u32> = Vec::new();
+        let mut inner_apps: Vec<u32> = Vec::new();
+        let mut cur = id;
+        while self.kind(cur) == "application" {
+            let ch = self.children(cur);
+            if ch.len() < 2 {
+                break;
             }
-            let code = stripped_code.trim();
-            if code.is_empty() {
-                continue;
+            let callee_child = ch[0];
+            for &a in &ch[1..] {
+                if !self.is_layout(a) {
+                    arg_nodes.push(a);
+                }
             }
-            per_line_code[ln] = code.to_string();
-            per_line_pdelta[ln] = pdelta;
-
-            let cb = code.as_bytes();
-            let mut toks: Vec<String> = Vec::new();
-            let mut j = 0usize;
-            while j < cb.len() {
-                if cb[j].is_ascii_digit() {
-                    while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_' || cb[j] == b'.') {
-                        j += 1;
-                    }
-                    toks.push("0".to_string());
-                    continue;
-                }
-                if cb[j] == b'"' {
-                    j += 1;
-                    while j < cb.len() && cb[j] != b'"' {
-                        if cb[j] == b'\\' && j + 1 < cb.len() { j += 2; continue; }
-                        j += 1;
-                    }
-                    if j < cb.len() { j += 1; }
-                    toks.push("0".to_string());
-                    continue;
-                }
-                if is_id_start(cb[j]) {
-                    let st = j;
-                    j += 1;
-                    while j < cb.len() {
-                        if is_id_cont(cb[j]) { j += 1; }
-                        else if cb[j] == b'.' && j + 1 < cb.len() && is_id_start(cb[j + 1]) { j += 1; }
-                        else { break; }
-                    }
-                    let raw_norm = &code[st..j];
-                    let norm_owned = raw_norm.replace("this.", "self.");
-                    let norm_owned = if norm_owned == "this" { "self".to_string() } else { norm_owned };
-                    let norm = norm_owned.as_str();
-                    let mut kf = j;
-                    while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
-                    if kf < cb.len() && cb[kf] == b'=' && (kf + 1 >= cb.len() || cb[kf + 1] != b'=') {
-                        let mut k_out = r#"["k","#.to_string();
-                        push_string(&mut k_out, norm);
-                        k_out.push_str(",0]");
-                        toks.push(k_out);
-                    }
-                    let is_c = if kf < cb.len() {
-                        cb[kf] == b'('
-                            || (kf > j && (is_id_start(cb[kf]) || cb[kf].is_ascii_digit() || matches!(cb[kf], b'"' | b'[' | b'{')))
-                    } else {
-                        false
-                    };
-                    if is_c {
-                        let recv = if let Some((h, _)) = norm.rsplit_once('.') {
-                            let mut r = r#"["n","#.to_string();
-                            push_string(&mut r, h);
-                            r.push(']');
-                            r
-                        } else {
-                            "0".to_string()
-                        };
-                        let args_s = if kf < cb.len() && cb[kf] == b'(' && kf + 1 < cb.len() && cb[kf + 1] == b')' { "[]" } else { "[0]" };
-                        toks.push(format!(r#"["c",0,{recv},{args_s}]"#));
-                    }
-                    let mut n_out = r#"["n","#.to_string();
-                    push_string(&mut n_out, norm);
-                    n_out.push(']');
-                    toks.push(n_out);
-                    if raw_norm != norm {
-                        let mut nr = r#"["n","#.to_string();
-                        push_string(&mut nr, raw_norm);
-                        nr.push(']');
-                        toks.push(nr);
-                    }
-                    if let Some((head, last_seg)) = norm.rsplit_once('.') {
-                        if !head.is_empty() {
-                            let mut nh = r#"["n","#.to_string();
-                            push_string(&mut nh, head);
-                            nh.push(']');
-                            toks.push(nh);
-                        }
-                        if !last_seg.is_empty() {
-                            let mut n2 = r#"["n","#.to_string();
-                            push_string(&mut n2, last_seg);
-                            n2.push(']');
-                            toks.push(n2);
-                        }
-                    }
-                    continue;
-                }
-                j += 1;
+            if cur != id {
+                inner_apps.push(cur);
             }
-            per_line_tokens[ln] = toks;
+            cur = callee_child;
+        }
+        arg_nodes.reverse();
+        for inner in inner_apps {
+            self.call_texts.insert(inner, String::new());
         }
 
-        let is_safe_callee = |path: &str| -> bool {
-            if path.is_empty() || path.starts_with('.') || path.ends_with('.') || path.contains("().") {
-                return false;
-            }
-            !matches!(
-                path,
-                "assert" | "return" | "yield" | "await" | "throw" | "raise" | "del" | "delete"
-                    | "new" | "sizeof" | "defined" | "if" | "elif" | "else" | "for" | "foreach"
-                    | "while" | "until" | "unless" | "switch" | "try" | "except" | "finally"
-                    | "with" | "do" | "match" | "let" | "in" | "then" | "and" | "or" | "not"
-            )
-        };
-        let safe_call_idx: Vec<usize> = self
-            .facts
-            .symbols
-            .iter()
-            .map(|sym| sym.calls.iter().position(|c| is_safe_callee(&c.path)).unwrap_or(0))
-            .collect();
-        let mut extra_events: Vec<Vec<String>> = vec![Vec::new(); n_syms];
-
-        for ln in 1..=n_lines {
-            let code = per_line_code[ln].as_str();
-            if code.is_empty() {
-                continue;
-            }
-            let ln32 = ln as u32;
-            let mut inner_sym = 0usize;
-            let mut orig_inner_sym = 0usize;
-            for &(st, en, si) in &sym_spans {
-                if st > ln32 { break; }
-                if ln32 <= en {
-                    inner_sym = si;
-                    if si < orig_n_syms { orig_inner_sym = si; }
+        let callee = cur;
+        let mut receiver_call = None;
+        if self.kind(callee) == "member_access" {
+            if let Some(&object) = self.children(callee).first() {
+                if self.kind(object) == "application" {
+                    receiver_call = Some(self.fsharp_application_form(object));
+                } else {
+                    let object_path = self.path_of(object);
+                    if object_path.is_empty() || object_path.starts_with('.') {
+                        receiver_call = Some(self.form(object));
+                    }
                 }
             }
-            let mut target_syms: Vec<usize> = vec![0];
-            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(&(_, _, last_si)) = sym_spans.iter().rev().find(|&&(st, _, _)| st <= ln32) {
-                if !target_syms.contains(&last_si) {
-                    target_syms.push(last_si);
-                }
+        } else if callee != id && !matches!(self.kind(callee), "identifier" | "qualified_name") {
+            let value = self.form(callee);
+            let path = self.path_of(callee);
+            if path.is_empty() || path.starts_with('.') {
+                receiver_call = Some(value);
             }
+        }
 
-            let is_big_assign = code.contains('=')
-                && (per_line_pdelta[ln] > 0 || code.ends_with('=') || (ln < n_lines && per_line_pdelta[ln + 1] > 0));
-            let (z_cap, c_cap, max_span) = if is_big_assign {
-                (4096usize, 1024usize, 3000usize)
+        let (path, receiver) = self.call_target(callee, receiver_call);
+        let line = self.call_line(callee, id);
+        let index = self.push_call(path, line);
+
+        let mut arg_forms: Vec<String> = Vec::with_capacity(arg_nodes.len());
+        self.delim_depth += 1;
+        for arg in arg_nodes {
+            self.fsharp_push_call_arg(arg, &mut arg_forms);
+        }
+        self.delim_depth -= 1;
+
+        let mut out = String::with_capacity(24 + receiver.len() + arg_forms.len() * 8);
+        let _ = write!(out, "[\"c\",{index},{receiver},[");
+        for (i, a) in arg_forms.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(a);
+        }
+        out.push_str("]]");
+        self.call_texts.insert(id, out.clone());
+        out
+    }
+
+    fn fsharp_push_call_arg(&mut self, arg: u32, out: &mut Vec<String>) {
+        if self.kind(arg) == "parenthesized_expression" {
+            let inner: Vec<u32> = self
+                .children(arg)
+                .into_iter()
+                .filter(|&c| !self.is_layout(c) && !matches!(self.kind(c), "(" | ")"))
+                .collect();
+            if inner.is_empty() {
+                // Unit argument `()` -> empty argument list `[]`.
+                return;
+            }
+            if inner.len() == 1 {
+                self.fsharp_flatten_comma_args(inner[0], out);
             } else {
-                (256usize, 128usize, 60usize)
-            };
-            let mut vals: Vec<String> = vec!["0".to_string()];
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut zc = 1usize;
-            let mut cc = 0usize;
-            let mut pdepth = per_line_pdelta[ln];
-            for t in &per_line_tokens[ln] {
-                if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
-                else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
-                else if seen.insert(t.clone()) { vals.push(t.clone()); }
-            }
-            let mut cur = ln + 1;
-            let max_cur = (ln + max_span).min(n_lines);
-            while cur <= max_cur {
-                if pdepth <= 0 && cur > ln + 4 && !code.ends_with('=') { break; }
-                if pdepth <= 0 && cur > ln + 30 { break; }
-                for t in &per_line_tokens[cur] {
-                    if t == "0" { if zc < z_cap { vals.push("0".to_string()); zc += 1; } }
-                    else if t.starts_with(r#"["c","#) { if cc < c_cap { vals.push(t.clone()); cc += 1; } }
-                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                for node in inner {
+                    self.fsharp_flatten_comma_args(node, out);
                 }
-                pdepth += per_line_pdelta[cur];
-                cur += 1;
             }
-            let mut val_json = String::from(r#"["m",["#);
-            for (ti, tok) in vals.iter().enumerate() {
-                if ti > 0 { val_json.push(','); }
-                val_json.push_str(tok);
-            }
-            val_json.push_str("]]");
+        } else {
+            out.push(self.form(arg));
+        }
+    }
 
             // Assignment `a` for `let x = ...`, `let a, b = ...`, `x <- ...`, and multiline paren-assign
             let mut cand_targets: Vec<Vec<String>> = Vec::new();
