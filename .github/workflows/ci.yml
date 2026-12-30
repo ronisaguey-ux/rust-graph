@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            args: ""
+          - name: deep-parser
+            args: '--features "deep parser"'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Cache target
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ci-${{ matrix.name }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ci-${{ matrix.name }}-${{ runner.os }}-
+      - name: Test (${{ matrix.name }})
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace ${{ matrix.args }} 2>&1 | tee test.log
+      - name: Report failures
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Test failures (mode: ${{ matrix.name }})"
+            echo '```'
+            grep -nE '^error(\[E[0-9]+\])?:|^---- .* stdout ----|panicked at|^test .* FAILED|FAILED$|assertion' test.log | head -120 || true
+            echo '```'
+            echo "What to fix: the failing tests/compile errors above. Full log is attached as artifact ci-test-${{ matrix.name }}."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-test-${{ matrix.name }}
+          path: test.log
+          retention-days: 14
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Cache target
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ci-build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ci-build-${{ runner.os }}-
+      - name: Release build (deep + parser)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --features "deep parser" 2>&1 | tee build.log
+          target/x86_64-unknown-linux-gnu/release/rust-graph --version
+      - name: Report failures
+        if: failure()
+        run: |
+          {
+            echo "## Release build failed"
+            echo '```'
+            grep -nE '^error(\[E[0-9]+\])?:|-->|warning: unused|aborting' build.log | head -120 || true
+            echo '```'
+            echo "What to fix: the compiler errors above. Full log attached as artifact ci-build-log."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-build-log
+          path: build.log
+          retention-days: 14
+
+  lint:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - name: Cache target
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ci-lint-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ci-lint-${{ runner.os }}-
+      - name: Cargo clippy
+        shell: bash
+        run: |
+          cargo clippy --workspace --all-targets --features "deep parser" 2>&1 | tee clippy.log || true
+      - name: Cargo fmt check
+        shell: bash
+        run: cargo fmt --all --check > fmt.log 2>&1 || true
+      - name: Write lint report
+        shell: bash
+        run: |
+          {
+            echo "## Clippy report (informational until tree is clean)"
+            echo ""
+            echo "Clippy warnings: $(grep -c '^warning' clippy.log || true)"
+            echo '```'
+            grep -nE '^(warning|error)(\[|:)|^  --> ' clippy.log | head -120 || true
+            echo '```'
+            echo "Run locally: cargo clippy --workspace --all-targets --features \"deep parser\""
+            echo ""
+            echo "## Format check"
+            if [ -s fmt.log ]; then
+              echo '```'
+              head -60 fmt.log
+              echo '```'
+              echo "What to fix: run cargo fmt --all"
+            else
+              echo "cargo fmt --all --check is clean."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload lint logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-lint-logs
+          path: |
+            clippy.log
+            fmt.log
+          retention-days: 14
