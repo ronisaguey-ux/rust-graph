@@ -16,6 +16,22 @@ use crate::lexer::lua_tokens::{cut, Bracket, Class, Token};
 /// How tightly an operator before a value holds, among the levels of `power`.
 const PREFIX: u8 = 11;
 
+/// Token classes that may span multiple lines (contain `\n`).
+#[inline]
+fn may_span_lines(class: Class) -> bool {
+    matches!(
+        class,
+        Class::Blank
+            | Class::Comment
+            | Class::Text
+            | Class::Argument
+            | Class::Keyword
+            | Class::Routine
+            | Class::Jump
+            | Class::Attribute
+    )
+}
+
 /// How tightly an operator holds its sides.
 fn power(level: Level) -> u8 {
     match level {
@@ -44,12 +60,15 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_lua(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
-        for token in cut(self.src) {
+        let tokens = cut(self.src);
+        let (mut toks, mut line) = (Vec::with_capacity(tokens.len() / 2 + 1), 1u32);
+        for token in tokens {
             if !matches!(token.class, Class::Blank | Class::Comment) {
                 toks.push((token, line));
             }
-            line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            if may_span_lines(token.class) {
+                line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            }
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
@@ -78,8 +97,12 @@ impl<'a> Reader<'a> {
 
     fn bump(&mut self) -> &'a [u8] {
         let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        if let Some((token, line)) = self.toks.get(self.at) {
+            self.line = if may_span_lines(token.class) {
+                line + text.iter().filter(|byte| **byte == b'\n').count() as u32
+            } else {
+                *line
+            };
             self.at += 1;
         }
         text
