@@ -221,3 +221,31 @@ struct Wrapper {
         ],
     );
 }
+
+/// Parenthesized macro-suppression calls (`(std::numeric_limits<T>::max)()`,
+/// `(std::max)(a, b)`, `(min)(a, b)`) and unparenthesized templated qualified
+/// calls (`std::numeric_limits<T>::max() - base`) keep their scope, template
+/// argument, and callee names without falling back.
+#[test]
+fn parenthesized_and_templated_qualified_calls_keep_scope_names() {
+    let body = r##"constexpr std::size_t sat =
+    ((std::numeric_limits<std::size_t>::max)() - base) / (rate == 0 ? 1 : rate);
+constexpr std::size_t plain = std::numeric_limits<std::size_t>::max() - base;
+int clamped(int a, int b) {
+    return (std::max)(a, b) + (min)(a, b);
+}
+"##;
+    both(
+        "paren_template_call.hpp",
+        body,
+        &[
+            r#"["a",1,["sat"]"#,
+            r#"["a",3,["plain"]"#,
+            r#"["n","std.numeric_limits"]"#,
+            r#"["n","std.size_t"]"#,
+            r#"["n","max"]"#,
+            r#"["n","std.max"]"#,
+            r#"["n","min"]"#,
+        ],
+    );
+}
