@@ -268,8 +268,12 @@ pub fn lex_d(c: &mut Cursor) -> Kind {
         if c.pos() == 0 {
             (*tokens, *at) = (cut(c.source()), 0);
         }
+        let next = tokens.get(*at).copied();
         *at += 1;
-        tokens.get(*at - 1).copied()
+        if *at >= tokens.len() && tokens.capacity() > 8192 {
+            *tokens = Vec::new();
+        }
+        next
     });
     let Some(Token { class, start, end }) = token else { return UNKNOWN };
     let text = &c.source()[start..end];

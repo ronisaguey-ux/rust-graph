@@ -330,9 +330,10 @@ impl Expr {
 }
 
 /// `import a.b, c = d : e, f = g;`: the names after the `:` are of the last
-/// module. `word` is `import` or `public import`.
+/// module. `word` is `import`, `public import`, `static import`, or both.
 pub(crate) fn imported(word: &[u8], modules: &[Expr], names: Option<&[Expr]>) -> Node {
-    let shown = word.starts_with(b"public");
+    let shown = word.starts_with(b"public") || word.windows(6).any(|w| w == b"public");
+    let qualified = word.starts_with(b"static") || word.windows(6).any(|w| w == b"static");
     let bound = |item: &Expr| match &item.node {
         Node::Assign(alias, of, _) => Some((alias.path()?, of.path()?, true)),
         _ => item.path().map(|path| (path.clone(), path, false)),
@@ -342,7 +343,7 @@ pub(crate) fn imported(word: &[u8], modules: &[Expr], names: Option<&[Expr]>) ->
         let Some((alias, path, renamed)) = bound(module) else { continue };
         let only = names.filter(|_| index + 1 == modules.len());
         if only.is_none() || renamed {
-            found.push(Module { path: path.clone(), alias, name: String::new(), open: !renamed, shown });
+            found.push(Module { path: path.clone(), alias, name: String::new(), open: !renamed && !qualified, shown });
         }
         for (alias, name, _) in only.unwrap_or_default().iter().filter_map(&bound) {
             found.push(Module { path: path.clone(), alias, name, open: false, shown });
