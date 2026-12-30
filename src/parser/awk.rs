@@ -6,7 +6,7 @@
 //! `src/deep_facts/awk.rs` builds the same tree off the CST.
 
 use super::awk_record::Writer;
-use super::awk_tree::{bare, directive, exit, field, got, named, prefixed, printed, program, routine, rule};
+use super::awk_tree::{bare, directive, exit, field, got, named, prefixed, printed, program, routine, rule, string_text};
 use super::d_tree::{Expr, Node};
 use super::fortran::MAX_DEPTH;
 use super::Parser;
@@ -453,7 +453,14 @@ impl<'a> Reader<'a> {
                 let items = self.items(Bracket::Group);
                 Expr::list(items, false, line, self.line)
             }
-            Some(Class::Constant | Class::Broken) => {
+            Some(Class::Constant) => {
+                let raw = self.bump();
+                match string_text(raw) {
+                    Some(text) => Expr::new(Node::Text(text), line, self.line),
+                    None => Expr::nothing(line, self.line),
+                }
+            }
+            Some(Class::Broken) => {
                 self.bump();
                 Expr::nothing(line, self.line)
             }

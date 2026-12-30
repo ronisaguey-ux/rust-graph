@@ -142,6 +142,17 @@ END {
         "missing namespace receiver on foo::bar(): {}",
         deep.symbols[0].events
     );
+    // An indirect call through a known string binding resolves to the function.
+    assert!(
+        deep.symbols[0].calls.iter().any(|call| call.path == "check" && call.line == 15),
+        "missing resolved indirect call to check at line 15: {:?}",
+        deep.symbols[0].calls
+    );
+    assert!(
+        lex.symbols[0].calls.iter().any(|call| call.path == "check" && call.line == 15),
+        "lexer dropped resolved indirect call to check at line 15: {:?}",
+        lex.symbols[0].calls
+    );
     // Guard reports zero differential losses between lexer and CST records.
     let verdict = pipeline::loses_in(&lex, &deep, source);
     assert!(
