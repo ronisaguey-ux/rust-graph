@@ -104,7 +104,8 @@ impl Walker<'_> {
     }
 
     /// The values and the statements among `parts`, without what separates or
-    /// encloses them. The words before a function say who can use it.
+    /// encloses them. The words before a function say who can use it; an
+    /// attribute declares it and does not run.
     fn php_items(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
         self.php_items_inner(parts, depth, false)
     }
@@ -118,6 +119,7 @@ impl Walker<'_> {
             }
             match kind {
                 "modifier" => modifiers.push(self.text(part)),
+                "attributes" => {}
                 _ if self.php_is_value(part) => {
                     let mut item = self.php_nested(part, depth);
                     item.shown |= kind == "function_declaration" && is_shown(&modifiers);
@@ -308,7 +310,8 @@ impl Walker<'_> {
             "throw_expression" => return thrown(self.php_last(&parts, depth), line, end),
             "include_expression" => return included(self.php_last(&parts, depth), line, end),
             "new_expression" => return self.php_instance(&parts, line, end, depth),
-            "attributes" | "parenthesized_expression" => return Expr::list(items(), false, line, end),
+            "attributes" => return Expr::nothing(line, end),
+            "parenthesized_expression" => return Expr::list(items(), false, line, end),
             "echo_statement" | "static_statement" | "const_declaration" => return Expr::list(items(), true, line, end),
             "expression_statement" | "property_declaration" => {
                 let hooks = self.php_find(&parts, "hooks");

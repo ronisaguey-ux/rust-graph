@@ -200,12 +200,12 @@ impl<'a> Reader<'a> {
         Some(self.expr(Node::Case(values), line))
     }
 
-    /// `#[A(b)]`
+    /// `#[A(b)]`: what declares a declaration, not what runs.
     fn attributes(&mut self) -> Option<Expr> {
         let line = self.here();
         self.opens(Bracket::Attribute).then(|| {
-            let items = self.items(Bracket::Attribute);
-            Expr::list(items, false, line, self.line)
+            let _ = self.items(Bracket::Attribute);
+            Expr::nothing(line, self.line)
         })
     }
 
