@@ -196,3 +196,34 @@ enum Suit: string { case Hearts = 'h'; public function color() { return self::He
     ];
     both("members", body, &facts, &[]);
 }
+
+#[test]
+fn a_global_namespace_block_resets_a_preceding_named_namespace() {
+    let stub = r##"<?php
+namespace Openssl {
+  final class Psk {}
+  function encrypt($x) { return $x; }
+}
+namespace {
+  function openssl_encrypt($data, $cipher) { return $data; }
+  final class OpenSSLCertificate {}
+}
+"##;
+    let caller = r##"<?php
+namespace App\Encryption;
+use Openssl\Psk;
+class Encrypter {
+  public function encrypt($value) {
+    $psk = new Psk();
+    $cert = new \OpenSSLCertificate();
+    return openssl_encrypt($value, 'aes-256-cbc');
+  }
+}
+"##;
+    let facts = [
+        r#"["Psk",6,"openssl.stub.php:Psk",null,1]"#,
+        r#"["OpenSSLCertificate",7,"openssl.stub.php:OpenSSLCertificate",null,1]"#,
+        r#"["openssl_encrypt",8,"openssl.stub.php:openssl_encrypt",null,0]"#,
+    ];
+    all("global_ns_reset", &[("openssl.stub.php", stub), ("Encrypter.php", caller)], &facts, &[]);
+}

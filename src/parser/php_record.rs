@@ -104,11 +104,14 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn bind(&mut self, names: &[String], value: &str, line: u32, weak: bool) {
-        if names.is_empty() {
-            return self.effect(value, line);
+        match names {
+            [] => self.effect(value, line),
+            [only] => self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", quoted(only), u8::from(weak))),
+            _ => {
+                let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+                self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+            }
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -166,6 +169,9 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        if matches!(expr.node, Node::Constant | Node::Text(_) | Node::Case(_) | Node::Name(_) | Node::Declared(..)) {
+            return;
+        }
         let mut inner = Vec::new();
         self.value(expr, &mut inner);
         atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
@@ -318,8 +324,12 @@ impl<'s, S: Sink> Writer<'s, S> {
             return;
         }
         let index = self.sink.call(path, line);
-        let values: Vec<String> = args.iter().map(|arg| self.argument(arg)).collect();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        if args.is_empty() {
+            atoms.push(format!("[\"c\",{index},{receiver},[]]"));
+        } else {
+            let values: Vec<String> = args.iter().map(|arg| self.argument(arg)).collect();
+            atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        }
     }
 
     /// `value`, `name: value`
