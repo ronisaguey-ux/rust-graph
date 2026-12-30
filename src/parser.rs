@@ -5262,8 +5262,13 @@ impl<'a> Parser<'a> {
             return false;
         }
         let name = |token: &Token| token.kind == Kind::Ident;
+        let declared_type = |word: &str| {
+            crate::expr::c_declaration_word(word)
+                || (self.lang.tag == "OBJC"
+                    && matches!(word, "id" | "SEL" | "Class" | "BOOL" | "IMP" | "instancetype"))
+        };
         self.top_commas(&stmt[open + 1..stmt.len() - 1]).iter().any(|part| match part {
-            [first, ..] if crate::expr::c_declaration_word(&self.text(first)) => true,
+            [first, ..] if declared_type(&self.text(first)) => true,
             [first, second] => name(first) && (name(second) || self.is_op(second, b"*")),
             [first, star, last] => name(first) && self.is_op(star, b"*") && name(last),
             _ => false,
