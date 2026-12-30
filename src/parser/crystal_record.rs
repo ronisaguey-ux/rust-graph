@@ -6,7 +6,9 @@
 //! named before it, as in the parsers of both languages. What only Ruby has is
 //! in `ruby_record.rs`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write;
 
 use super::crystal_tree::{declared, definition, head, parameter, Control, Expr, Node, Try};
 use super::fortran::merged;
@@ -52,6 +54,21 @@ fn single(body: &Expr) -> Option<&Expr> {
     }
 }
 
+fn merge_atoms(mut atoms: Vec<String>) -> String {
+    match atoms.len() {
+        0 => "0".to_string(),
+        1 => atoms.pop().unwrap(),
+        2 => {
+            if atoms[0] == atoms[1] {
+                atoms.pop().unwrap()
+            } else {
+                format!("[\"m\",[{}]]", atoms.join(","))
+            }
+        }
+        _ => merged(atoms),
+    }
+}
+
 /// True for each tag whose partners stand in the same list: together they make
 /// a branch. A tag may also close what another list has opened.
 fn paired(items: &[Expr]) -> Vec<bool> {
@@ -84,8 +101,8 @@ fn included(body: &Expr, ruby: bool) -> Vec<String> {
                 // it mixes no other module in.
                 out.extend(args.iter().filter_map(head).filter(|module| module != "self"));
             }
-        } else if path.as_deref() == Some("include") {
-            out.extend(args.first().and_then(head));
+        } else if matches!(path.as_deref(), Some("include" | "extend")) {
+            out.extend(args.first().and_then(head).filter(|module| module != "self"));
         }
     }
     out
@@ -239,6 +256,9 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn plain(&mut self, expr: &Expr) {
+        if matches!(expr.node, Node::Constant | Node::Text(_) | Node::Symbol(_)) {
+            return;
+        }
         let value = self.merge(expr);
         self.effect(&value, expr.line);
     }
@@ -258,9 +278,42 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     pub(super) fn merge(&mut self, expr: &Expr) -> String {
-        let mut atoms = Vec::new();
+        match &expr.node {
+            Node::Constant | Node::Text(_) | Node::Symbol(_) => return "0".to_string(),
+            Node::Name(name) if matches!(name.as_str(), "_" | "yield") => return "0".to_string(),
+            Node::Name(name) if self.script.is_some() && is_silent(name) => return "0".to_string(),
+            Node::Name(name) if !self.calls(expr) => return atom(name),
+            _ => {}
+        }
+        let mut atoms = Vec::with_capacity(1);
         self.value(expr, &mut atoms);
-        merged(atoms)
+        merge_atoms(atoms)
+    }
+
+    fn merge_into(&mut self, expr: &Expr, out: &mut String) {
+        match &expr.node {
+            Node::Constant | Node::Text(_) | Node::Symbol(_) => out.push('0'),
+            Node::Name(name) if matches!(name.as_str(), "_" | "yield") => out.push('0'),
+            Node::Name(name) if self.script.is_some() && is_silent(name) => out.push('0'),
+            Node::Name(name) if !self.calls(expr) => out.push_str(&atom(name)),
+            _ => {
+                let mut atoms = Vec::with_capacity(1);
+                self.value(expr, &mut atoms);
+                match atoms.len() {
+                    0 => out.push('0'),
+                    1 => out.push_str(&atoms[0]),
+                    2 if atoms[0] == atoms[1] => out.push_str(&atoms[0]),
+                    2 => {
+                        out.push_str("[\"m\",[");
+                        out.push_str(&atoms[0]);
+                        out.push(',');
+                        out.push_str(&atoms[1]);
+                        out.push_str("]]");
+                    }
+                    _ => out.push_str(&merged(atoms)),
+                }
+            }
+        }
     }
 
     /// Reads an expression for its value: what it names, in order. What it does
@@ -484,7 +537,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Written(..) => {
                 let mut calls = Vec::new();
                 self.calls_in(param, &mut calls);
-                self.effect(&merged(calls), param.line);
+                self.effect(&merge_atoms(calls), param.line);
             }
             _ => {}
         }
@@ -504,10 +557,10 @@ impl<'s, S: Sink> Writer<'s, S> {
                 return;
             }
             Node::Name(_) if self.imports(callee, args) => return,
-            Node::Name(name) => (self.on_self(name).unwrap_or_else(|| name.clone()), "0".to_string(), callee.line),
+            Node::Name(name) => (self.on_self(name).unwrap_or_else(|| name.clone()), Cow::Borrowed("0"), callee.line),
             Node::Member(base, name, line) => match callee.path() {
-                Some(path) => (path, self.merge(base), *line),
-                None => (format!(".{name}"), self.merge(base), *line),
+                Some(path) => (path, Cow::Owned(self.merge(base)), *line),
+                None => (format!(".{name}"), Cow::Owned(self.merge(base)), *line),
             },
             // `{{name}}(a)`, `f(x)(y)`: what is called has no name to follow.
             _ => {
@@ -517,27 +570,43 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
         };
         let index = self.sink.call(path, line);
-        let mut values = self.arguments(args);
-        values.extend(result.map(|result| self.merge(result)));
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
-        if self.script.is_some() {
-            self.meant(callee, args, line, atoms);
-        }
-    }
-
-    fn arguments(&mut self, args: &[Expr]) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out = String::with_capacity(24 + args.len() * 8);
+        let _ = write!(out, "[\"c\",{index},{receiver},[");
+        let mut first = true;
         for arg in args {
             match &arg.node {
                 Node::Tag(..) => self.statement(arg),
                 Node::Label(name, value) => {
-                    let value = self.merge(value);
-                    out.push(format!("[\"k\",{},{value}]", quoted(name)));
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    out.push_str("[\"k\",");
+                    out.push_str(&quoted(name));
+                    out.push(',');
+                    self.merge_into(value, &mut out);
+                    out.push(']');
                 }
-                _ => out.push(self.merge(arg)),
+                _ => {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    self.merge_into(arg, &mut out);
+                }
             }
         }
-        out
+        if let Some(result) = result {
+            if !first {
+                out.push(',');
+            }
+            self.merge_into(result, &mut out);
+        }
+        out.push_str("]]");
+        atoms.push(out);
+        if self.script.is_some() {
+            self.meant(callee, args, line, atoms);
+        }
     }
 
     fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {
@@ -550,7 +619,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         let value = self.merge(value);
         let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
         self.targets(target, &mut names, &mut calls, &mut weak);
-        self.effect(&merged(calls), expr.line);
+        self.effect(&merge_atoms(calls), expr.line);
         self.learn(target);
         self.bind(&names, &value, expr.line, weak);
     }
