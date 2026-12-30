@@ -298,3 +298,165 @@ end
 {graph}"
     );
 }
+
+
+#[test]
+fn accessor_macros_declare_methods_without_macro_calls() {
+    let body = r##"class Sample
+  getter name : String
+  getter? ready : Bool
+  getter! value : Int32
+  setter total : Int32
+  property flag : Bool = make(1)
+  property? active = other(2)
+  property! count : Int32
+  class_getter shared : Int32
+  class_setter shared_count : Int32
+  class_property? enabled = default_enabled?(STDOUT, STDERR)
+  class_property size : Int32
+  class_getter? empty : Bool
+  private getter hidden : Int32
+  getter :key
+end
+"##;
+    let graph = record("accessors.cr", body);
+    holds(&graph, &[
+        r#""name":"name","owner":"Sample","file":"accessors.cr","line":2,"end_line":2"#,
+        r#""name":"ready?","owner":"Sample","file":"accessors.cr","line":3,"end_line":3"#,
+        r#""name":"value?","owner":"Sample","file":"accessors.cr","line":4,"end_line":4"#,
+        r#""name":"value","owner":"Sample","file":"accessors.cr","line":4,"end_line":4"#,
+        r#""name":"total","owner":"Sample","file":"accessors.cr","line":5,"end_line":5"#,
+        r#""name":"flag","owner":"Sample","file":"accessors.cr","line":6,"end_line":6"#,
+        r#""name":"active?","owner":"Sample","file":"accessors.cr","line":7,"end_line":7"#,
+        r#""name":"active","owner":"Sample","file":"accessors.cr","line":7,"end_line":7"#,
+        r#""name":"count?","owner":"Sample","file":"accessors.cr","line":8,"end_line":8"#,
+        r#""name":"count","owner":"Sample","file":"accessors.cr","line":8,"end_line":8"#,
+        r#""name":"shared","owner":"Sample","file":"accessors.cr","line":9,"end_line":9"#,
+        r#""name":"shared_count","owner":"Sample","file":"accessors.cr","line":10,"end_line":10"#,
+        r#""name":"enabled?","owner":"Sample","file":"accessors.cr","line":11,"end_line":11"#,
+        r#""name":"enabled","owner":"Sample","file":"accessors.cr","line":11,"end_line":11"#,
+        r#""name":"size","owner":"Sample","file":"accessors.cr","line":12,"end_line":12"#,
+        r#""name":"empty?","owner":"Sample","file":"accessors.cr","line":13,"end_line":13"#,
+        r#""name":"hidden","owner":"Sample","file":"accessors.cr","line":14,"end_line":14"#,
+        r#""name":"key","owner":"Sample","file":"accessors.cr","line":15,"end_line":15"#,
+        r#"["x",6,["c",0,0,[0]]],["x",7,["c",1,0,[0]]],["x",11,["c",2,0,[["n","STDOUT"],["n","STDERR"]]]]"#,
+    ]);
+    assert_eq!(graph.matches(r#""name":"flag","owner":"Sample""#).count(), 1, "{graph}");
+    assert_eq!(graph.matches(r#""name":"total","owner":"Sample""#).count(), 1, "{graph}");
+    for word in [
+        "getter", "getter?", "getter!", "setter", "property", "property?", "property!", "class_getter", "class_getter?",
+        "class_setter", "class_property", "class_property?",
+    ] {
+        assert!(!graph.contains(&format!(r#"["{word}","#)), "{word} is still a call in:
+{graph}");
+    }
+    for (bound, line) in [("flag", 6), ("active", 7), ("enabled", 11)] {
+        assert!(!graph.contains(&format!(r#""a",{line},["{bound}"]"#)), "{bound} is bound in:
+{graph}");
+    }
+}
+
+#[test]
+fn accessor_blocks_become_getter_bodies() {
+    let body = r##"class Lazy
+  getter value : Int32 { make(1) }
+  property? active : Bool do
+    init(2)
+    check(3)
+  end
+  private class_getter names : Array(String) do
+    load(4)
+  end
+end
+"##;
+    let graph = record("lazy.cr", body);
+    holds(&graph, &[
+        r#""name":"value","owner":"Lazy","file":"lazy.cr","line":2,"end_line":2"#,
+        r#""name":"active?","owner":"Lazy","file":"lazy.cr","line":3,"end_line":6"#,
+        r#""name":"active","owner":"Lazy","file":"lazy.cr","line":3,"end_line":3"#,
+        r#""name":"names","owner":"Lazy","file":"lazy.cr","line":7,"end_line":9"#,
+        r#"{"symbol":"lazy.cr:Lazy.value","events":[["x",2,"#,
+        r#"{"symbol":"lazy.cr:Lazy.active?","events":[["x",4,["c",0,0,[0]]],["x",5,["c",1,0,[0]]]]"#,
+        r#"{"symbol":"lazy.cr:Lazy.names","events":[["x",8,["c",0,0,[0]]]]"#,
+    ]);
+    assert!(!graph.contains(r#"["b"]"#), "the macro block is a branch:
+{graph}");
+    assert!(!graph.contains(r#"["j"]"#), "the macro block closes as a branch:
+{graph}");
+    for word in ["getter", "property?", "class_getter"] {
+        assert!(!graph.contains(&format!(r#"["{word}","#)), "{word} is still a call in:
+{graph}");
+    }
+}
+
+#[test]
+fn record_declares_a_struct_and_its_getters() {
+    let body = r##"record Point, x : Int32, y : Int32 = init(1) do
+  include Mixin
+  def sum
+    add(x, y)
+  end
+end
+record Empty
+"##;
+    let graph = record("records.cr", body);
+    holds(&graph, &[
+        r#""name":"Point","owner":"","file":"records.cr","line":1,"end_line":6,"kind":"class","lang":"CR","params":[],"bases":["Mixin"]"#,
+        r#""name":"x","owner":"Point","file":"records.cr","line":1,"end_line":1"#,
+        r#""name":"y","owner":"Point","file":"records.cr","line":1,"end_line":1"#,
+        r#""name":"Empty","owner":"","file":"records.cr","line":7,"end_line":7,"kind":"class""#,
+        r#""name":"sum","owner":"Point","file":"records.cr","line":3,"end_line":5"#,
+        r#"["x",1,["c",0,0,[0]]]"#,
+        r#""symbol":"records.cr:Point.sum""#,
+        r#"["add",4"#,
+    ]);
+    assert!(!graph.contains(r#"["record","#), "record is still a call:
+{graph}");
+    assert!(!graph.contains(r#""a",1,["y"]"#), "the field is bound like a local:
+{graph}");
+}
+
+#[test]
+fn delegate_declares_methods_before_its_target() {
+    let body = r##"class Proxy
+  delegate size, :peek, :pos=, :<=, :[]=, to: @items
+  private delegate depth, defs,
+    splat_index, to: @other
+end
+"##;
+    let graph = record("delegate.cr", body);
+    holds(&graph, &[
+        r#""name":"size","owner":"Proxy","file":"delegate.cr","line":2,"end_line":2"#,
+        r#""name":"peek","owner":"Proxy","file":"delegate.cr","line":2,"end_line":2"#,
+        r#""name":"pos","owner":"Proxy","file":"delegate.cr","line":2,"end_line":2"#,
+        r#""name":"<=","owner":"Proxy","file":"delegate.cr","line":2,"end_line":2"#,
+        r#""name":"[]=","owner":"Proxy","file":"delegate.cr","line":2,"end_line":2"#,
+        r#""name":"depth","owner":"Proxy","file":"delegate.cr","line":3,"end_line":3"#,
+        r#""name":"defs","owner":"Proxy","file":"delegate.cr","line":3,"end_line":3"#,
+        r#""name":"splat_index","owner":"Proxy","file":"delegate.cr","line":3,"end_line":3"#,
+    ]);
+    assert!(!graph.contains(r#"["delegate","#), "delegate is still a call:
+{graph}");
+    assert!(!graph.contains(r#""name":"to","owner":"Proxy""#), "the target is a method:
+{graph}");
+}
+
+#[test]
+fn dynamic_accessor_and_record_names_in_macro_bodies_declare_nothing() {
+    let body = r##"macro build
+  getter {{name}}
+  record {{name}}, x : Int32
+  delegate {{method_name}}, to: @target
+end
+"##;
+    let graph = record("guards.cr", body);
+    assert!(!graph.contains(r#""kind":"class""#), "a dynamic record became a class:
+{graph}");
+    assert!(!graph.contains(r#""name":"{{name}}""#), "a dynamic getter became a method:
+{graph}");
+    assert!(!graph.contains(r#""name":"{{method_name}}""#), "a dynamic delegate became a method:
+{graph}");
+    assert!(!graph.contains(r#""name":"x","owner""#), "a dynamic record field became a method:
+{graph}");
+    holds(&graph, &[r#""name":"build""#]);
+}

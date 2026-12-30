@@ -54,6 +54,77 @@ fn single(body: &Expr) -> Option<&Expr> {
     }
 }
 
+/// A setter shares the name of its getter: `def a=(value)`.
+fn method_name(name: String) -> String {
+    match name.strip_suffix('=') {
+        Some(base) if base.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '}')) => base.to_string(),
+        _ => name,
+    }
+}
+
+/// True for the macros that write accessor methods.
+fn accessor(word: &str) -> bool {
+    matches!(
+        word,
+        "getter"
+            | "getter?"
+            | "getter!"
+            | "setter"
+            | "property"
+            | "property?"
+            | "property!"
+            | "class_getter"
+            | "class_getter?"
+            | "class_getter!"
+            | "class_setter"
+            | "class_property"
+            | "class_property?"
+            | "class_property!"
+    )
+}
+
+/// The methods an accessor macro writes for one property, and whether the
+/// macro's block is their body.
+fn accessor_methods(word: &str, name: &str) -> Vec<(String, bool)> {
+    let query = format!("{name}?");
+    let setter = format!("{name}=");
+    let getter = name.to_string();
+    let methods = match word {
+        "getter" | "class_getter" => vec![(getter, true)],
+        "getter?" | "class_getter?" => vec![(query, true)],
+        "getter!" | "class_getter!" => vec![(query, false), (getter, false)],
+        "setter" | "class_setter" => vec![(setter, false)],
+        "property" | "class_property" => vec![(getter, true), (setter, false)],
+        "property?" | "class_property?" => vec![(query, true), (setter, false)],
+        "property!" | "class_property!" => vec![(query, false), (getter, false), (setter, false)],
+        _ => Vec::new(),
+    };
+    methods.into_iter().map(|(name, body)| (method_name(name), body)).collect()
+}
+
+/// True for the macros whose block is the body of their getter.
+fn accessor_block(word: &str) -> bool {
+    matches!(
+        word,
+        "getter" | "getter?" | "property" | "property?" | "class_getter" | "class_getter?" | "class_property" | "class_property?"
+    )
+}
+
+/// The name a declaration hands out: `foo`, `:foo`, `foo : T`, `foo = value`.
+fn declaration(expr: &Expr) -> Option<(String, Option<&Expr>)> {
+    match &expr.node {
+        Node::Name(name) | Node::Symbol(name) if !name.is_empty() => Some((name.clone(), None)),
+        Node::Typed(inner) => declaration(inner).map(|(name, _)| (name, None)),
+        Node::Assign(target, value, _) => declaration(target).map(|(name, _)| (name, Some(&**value))),
+        _ => None,
+    }
+}
+
+/// The name of a property a macro writes, without a type or default.
+fn declared_name(expr: &Expr) -> Option<String> {
+    declaration(expr).map(|(name, _)| name)
+}
+
 fn merge_atoms(mut atoms: Vec<String>) -> String {
     match atoms.len() {
         0 => "0".to_string(),
@@ -124,12 +195,24 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Body(items) => self.items(items),
             Node::Branch(arms) => self.branch(arms, None),
             Node::Try(parts) => self.attempt(parts, None),
-            Node::Block(call, params, body) if single(body).is_none() => {
+            Node::Block(call, params, body) => {
                 if self.writes_method(expr) {
                     return;
                 }
-                self.statement(call);
-                self.block(call, params, body);
+                if self.crystal_declaration(expr, call, Some(body)) {
+                    return;
+                }
+                if single(body).is_none() {
+                    self.statement(call);
+                    self.block(call, params, body);
+                } else {
+                    self.plain(expr);
+                }
+            }
+            Node::Call(..) => {
+                if !self.crystal_declaration(expr, expr, None) {
+                    self.plain(expr);
+                }
             }
             Node::While(test, body) => {
                 self.plain(test);
@@ -253,6 +336,117 @@ impl<'s, S: Sink> Writer<'s, S> {
         if named {
             self.sink.close(expr.end);
         }
+    }
+
+    /// `getter`, `property`, `record`, `delegate`: what they declare, not calls.
+    fn crystal_declaration(&mut self, expr: &Expr, call: &Expr, block: Option<&Expr>) -> bool {
+        if self.script.is_some() {
+            return false;
+        }
+        let Node::Call(callee, args) = &call.node else { return false };
+        let Node::Name(word) = &callee.node else { return false };
+        match word.as_str() {
+            "record" => self.crystal_record(expr, args, block),
+            "delegate" if block.is_none() => self.crystal_delegate(expr, args),
+            _ if accessor(word) => self.crystal_accessor(expr, word, args, block),
+            _ => false,
+        }
+    }
+
+    fn crystal_accessor(&mut self, expr: &Expr, word: &str, args: &[Expr], block: Option<&Expr>) -> bool {
+        let owner = self.sink.owner();
+        let arg_block = args.iter().find_map(|arg| match &arg.node {
+            Node::Block(call, _, body) if declaration(call).is_some() => Some(&**body),
+            _ => None,
+        });
+        let block = block.or(arg_block);
+        if owner.is_empty() || (block.is_some() && !accessor_block(word)) {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut methods = Vec::new();
+        for arg in args {
+            let inner = match &arg.node {
+                Node::Block(call, _, _) => &**call,
+                _ => arg,
+            };
+            let Some((name, value)) = declaration(inner) else { continue };
+            if let Some(value) = value {
+                self.plain(value);
+            }
+            for (method, body) in accessor_methods(word, &name) {
+                if seen.insert(method.clone()) {
+                    methods.push((method, body));
+                }
+            }
+        }
+        if methods.is_empty() {
+            return false;
+        }
+        for (name, body) in methods {
+            if let (Some(body), true) = (block, body) {
+                self.define((name, owner.clone()), &[], body, (expr.line, expr.end), Some(HashSet::new()));
+            } else {
+                self.sink.open_in(name, owner.clone(), Vec::new(), expr.line);
+                self.sink.close(expr.line);
+            }
+        }
+        true
+    }
+
+    fn crystal_record(&mut self, expr: &Expr, args: &[Expr], block: Option<&Expr>) -> bool {
+        let Some(name) = args.first().and_then(head).filter(|name| name.starts_with(|first: char| first.is_ascii_uppercase())) else {
+            return false;
+        };
+        let known = self.known.as_ref().map(|_| HashSet::new());
+        let known = std::mem::replace(&mut self.known, known);
+        let bases = block.map_or_else(Vec::new, |body| included(body, false));
+        self.sink.contain_in(name.clone(), String::new(), bases, expr.line);
+        let mut seen = HashSet::new();
+        for arg in &args[1..] {
+            let Some((field, value)) = declaration(arg) else { continue };
+            if let Some(value) = value {
+                self.plain(value);
+            }
+            let field = method_name(field);
+            if seen.insert(field.clone()) {
+                self.sink.open_in(field, name.clone(), Vec::new(), arg.line);
+                self.sink.close(arg.line);
+            }
+        }
+        if let Some(body) = block {
+            self.statement(body);
+        }
+        self.known = known;
+        self.sink.close(expr.end);
+        true
+    }
+
+    fn crystal_delegate(&mut self, expr: &Expr, args: &[Expr]) -> bool {
+        let owner = self.sink.owner();
+        if owner.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+        for arg in args {
+            if matches!(&arg.node, Node::Label(name, _) if name == "to") {
+                break;
+            }
+            let Some(name) = declared_name(arg) else { continue };
+            let name = method_name(name);
+            if seen.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return false;
+        }
+        for name in names {
+            self.sink.open_in(name, owner.clone(), Vec::new(), expr.line);
+            self.sink.close(expr.line);
+        }
+        true
     }
 
     fn plain(&mut self, expr: &Expr) {
@@ -482,12 +676,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             self.exposes(&owner, &defined.name, expr.line);
             return self.define((defined.name, owner), defined.params, body, (expr.line, expr.end), Some(HashSet::new()));
         }
-        // A setter shares the name of its getter: `def a=(value)`.
-        let name = match defined.name.strip_suffix('=') {
-            Some(name) if name.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '}')) => name.to_string(),
-            _ => defined.name,
-        };
-        self.define((name, owner), defined.params, body, (expr.line, expr.end), Some(HashSet::new()));
+        self.define((method_name(defined.name), owner), defined.params, body, (expr.line, expr.end), Some(HashSet::new()));
     }
 
     pub(super) fn define(
