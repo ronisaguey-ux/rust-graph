@@ -191,3 +191,77 @@ and h(3
     let record = record("note.Rmd", body);
     holds(&record, &[r#""calls":[["g",6,null,null,0]]"#]);
 }
+
+#[test]
+fn r6_and_s4_classes_and_methods_are_named() {
+    let body = "\
+DataMask <- R6::R6Class(
+  \"DataMask\",
+  inherit = BaseMask,
+  public = list(
+    initialize = function(data, by) {
+      self$data <- data
+    },
+    eval_all = function(quo) eval(quo)
+  ),
+  private = list(
+    reset = function() {
+      NULL
+    }
+  )
+)
+setClass(\"ExpClass\", slots = c(x = \"numeric\"), contains = c(\"BaseA\", \"BaseB\"))
+setClassUnion(\"NumOrChar\", members = c(\"numeric\", \"character\"))
+setRefClass(\"RefBox\", contains = \"BaseRef\", methods = list(
+  peek = function() {
+    .self$val
+  }
+))
+setGeneric(\"describe\", function(x, ...) standardGeneric(\"describe\"))
+setMethod(\"describe\", \"ExpClass\", function(x) {
+  print(x@x)
+})
+setReplaceMethod(\"label\", \"ExpClass\", function(x, value) {
+  x@label <- value
+  x
+})
+assign(\"helper_fn\", function(a) a + 1)
+";
+    let rec = record("classes.R", body);
+    holds(&rec, &[
+        r#""name":"DataMask","owner":"","file":"classes.R","line":1,"end_line":13,"kind":"class","lang":"R","params":[],"bases":["BaseMask"]"#,
+        r#""name":"initialize","owner":"DataMask","file":"classes.R","line":5,"end_line":7,"kind":"function","lang":"R","params":["data","by"]"#,
+        r#""name":"eval_all","owner":"DataMask","file":"classes.R","line":8,"end_line":8,"kind":"function","lang":"R","params":["quo"]"#,
+        r#""name":"reset","owner":"DataMask","file":"classes.R","line":11,"end_line":13,"kind":"function","lang":"R","params":[]"#,
+        r#""name":"ExpClass","owner":"","file":"classes.R","line":16,"end_line":16,"kind":"class","lang":"R","params":[],"bases":["BaseA","BaseB"]"#,
+        r#""name":"NumOrChar","owner":"","file":"classes.R","line":17,"end_line":17,"kind":"class","lang":"R","params":[],"bases":["numeric","character"]"#,
+        r#""name":"RefBox","owner":"","file":"classes.R","line":18,"end_line":21,"kind":"class","lang":"R","params":[],"bases":["BaseRef"]"#,
+        r#""name":"peek","owner":"RefBox","file":"classes.R","line":19,"end_line":21,"kind":"function","lang":"R","params":[]"#,
+        r#""name":"describe","owner":"","file":"classes.R","line":23,"end_line":23,"kind":"function","lang":"R","params":["x","..."]"#,
+        r#""name":"describe","owner":"ExpClass","file":"classes.R","line":24,"end_line":26,"kind":"function","lang":"R","params":["x"]"#,
+        r#""name":"label<-","owner":"ExpClass","file":"classes.R","line":27,"end_line":30,"kind":"function","lang":"R","params":["x","value"]"#,
+        r#""name":"helper_fn","owner":"","file":"classes.R","line":31,"end_line":31,"kind":"function","lang":"R","params":["a"]"#,
+    ]);
+    assert!(!rec.contains("<anonymous>@"), "unexpected anonymous symbol in:\n{rec}");
+}
+
+#[test]
+fn namespace_and_sys_source_imports_are_recorded() {
+    let body = "\
+if (requireNamespace(\"dbplyr\", quietly = TRUE)) {
+  loadNamespace(\"rlang\")
+}
+base::attachNamespace(\"methods\")
+sys.source(\"helpers.R\", envir = env)
+requireNamespace(dynamic_pkg)
+";
+    let rec = record("ns_imports.R", body);
+    holds(&rec, &[
+        r#""line":1,"module":"dbplyr","name":"","alias":"dbplyr","star":true"#,
+        r#""line":2,"module":"rlang""#,
+        r#""line":4,"module":"methods""#,
+        r#""line":5,"module":"helpers.R""#,
+        r#"["requireNamespace",6,"#,
+    ]);
+    assert!(!rec.contains(r#""module":"dynamic_pkg""#), "{rec}");
+}

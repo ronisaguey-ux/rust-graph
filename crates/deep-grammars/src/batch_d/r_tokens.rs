@@ -22,26 +22,61 @@ pub enum Class {
     Other,
 }
 
-/// Longest first, so a prefix of an operator is not read for it.
-const OPERATORS: &[&[u8]] = &[
-    b"<<-", b"->>", b":::", b"<-", b"->", b"<=", b">=", b"==", b"!=", b"&&", b"||", b"|>", b"=>", b":=", b"::", b"**",
-    b"[[", b"(", b")", b"[", b"]", b"{", b"}", b",", b";", b"=", b"<", b">", b"+", b"-", b"*", b"/", b"^", b"!", b"&",
-    b"|", b"~", b"?", b":", b"$", b"@", b"\\", b"%",
-];
-
 /// The byte order mark an editor may leave at the start.
 const MARK: &[u8] = b"\xef\xbb\xbf";
 
+#[inline]
 fn at(src: &[u8], index: usize) -> u8 {
     src.get(index).copied().unwrap_or(0)
 }
 
+#[inline]
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_') || byte >= 0x80
 }
 
+#[inline]
 fn line_end(src: &[u8], start: usize) -> usize {
-    src[start..].iter().position(|byte| *byte == b'\n').map_or(src.len(), |found| start + found)
+    let mut i = start;
+    while i < src.len() {
+        if src[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    src.len()
+}
+
+/// Length of an R operator starting at `start`, longest match first, in O(1).
+#[inline]
+fn operator_len(src: &[u8], start: usize) -> usize {
+    let b0 = at(src, start);
+    let b1 = at(src, start + 1);
+    match b0 {
+        b'(' | b')' | b']' | b'{' | b'}' | b',' | b';' | b'+' | b'/' | b'^' | b'~' | b'?' | b'$' | b'@' | b'\\' => 1,
+        b'[' => if b1 == b'[' { 2 } else { 1 },
+        b'<' => match b1 {
+            b'<' if at(src, start + 2) == b'-' => 3,
+            b'-' | b'=' => 2,
+            _ => 1,
+        },
+        b'-' => match b1 {
+            b'>' if at(src, start + 2) == b'>' => 3,
+            b'>' => 2,
+            _ => 1,
+        },
+        b':' => match b1 {
+            b':' if at(src, start + 2) == b':' => 3,
+            b':' | b'=' => 2,
+            _ => 1,
+        },
+        b'>' | b'!' => if b1 == b'=' { 2 } else { 1 },
+        b'=' => if matches!(b1, b'=' | b'>') { 2 } else { 1 },
+        b'&' => if b1 == b'&' { 2 } else { 1 },
+        b'|' => if matches!(b1, b'|' | b'>') { 2 } else { 1 },
+        b'*' => if b1 == b'*' { 2 } else { 1 },
+        _ => 0,
+    }
 }
 
 /// The token at `start`: what it is and where it ends.
@@ -49,9 +84,14 @@ pub fn scan(src: &[u8], start: usize) -> (Class, usize) {
     if let Some(end) = prose_end(src, start) {
         return (Class::Comment, end);
     }
-    let run = |accept: fn(u8) -> bool| start + src[start..].iter().take_while(|byte| accept(**byte)).count();
     match at(src, start) {
-        b' ' | b'\t' | b'\r' | 0x0c => (Class::Blank, run(|byte| matches!(byte, b' ' | b'\t' | b'\r' | 0x0c))),
+        b' ' | b'\t' | b'\r' | 0x0c => {
+            let mut end = start + 1;
+            while end < src.len() && matches!(src[end], b' ' | b'\t' | b'\r' | 0x0c) {
+                end += 1;
+            }
+            (Class::Blank, end)
+        }
         b'\n' => (Class::Newline, start + 1),
         b'#' => (Class::Comment, line_end(src, start)),
         b'"' | b'\'' => match quote_end(src, start) {
@@ -70,12 +110,22 @@ pub fn scan(src: &[u8], start: usize) -> (Class, usize) {
         b'0'..=b'9' => (Class::Number, number_end(src, start)),
         b'.' if at(src, start + 1).is_ascii_digit() => (Class::Number, number_end(src, start)),
         _ if start == 0 && src.starts_with(MARK) => (Class::Blank, MARK.len()),
-        byte if is_word(byte) => (Class::Word, run(is_word)),
+        byte if is_word(byte) => {
+            let mut end = start + 1;
+            while end < src.len() && is_word(src[end]) {
+                end += 1;
+            }
+            (Class::Word, end)
+        }
         b'%' => (Class::Operator, percent_end(src, start)),
-        _ => match OPERATORS.iter().find(|operator| src[start..].starts_with(operator)) {
-            Some(operator) => (Class::Operator, start + operator.len()),
-            None => (Class::Other, start + 1),
-        },
+        _ => {
+            let len = operator_len(src, start);
+            if len > 0 {
+                (Class::Operator, start + len)
+            } else {
+                (Class::Other, start + 1)
+            }
+        }
     }
 }
 
@@ -107,18 +157,29 @@ pub fn else_follows(src: &[u8], start: usize) -> bool {
 
 /// `%in%`, `%>%`: closed on its own line, or a lone `%`.
 fn percent_end(src: &[u8], start: usize) -> usize {
-    let rest = &src[start + 1..line_end(src, start)];
-    rest.iter().position(|byte| *byte == b'%').map_or(start + 1, |found| start + found + 2)
+    let end = line_end(src, start);
+    let mut i = start + 1;
+    while i < end {
+        if src[i] == b'%' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    start + 1
 }
 
 /// One past the quote that closes the one at `open`. The text may span lines.
 fn quote_end(src: &[u8], open: usize) -> Option<usize> {
+    let delim = src[open];
     let mut next = open + 1;
     while next < src.len() {
-        match src[next] {
-            b'\\' => next += 2,
-            byte if byte == src[open] => return Some(next + 1),
-            _ => next += 1,
+        let byte = src[next];
+        if byte == b'\\' {
+            next += 2;
+        } else if byte == delim {
+            return Some(next + 1);
+        } else {
+            next += 1;
         }
     }
     None
@@ -129,7 +190,10 @@ fn raw_open(src: &[u8], start: usize) -> Option<usize> {
     if !matches!(at(src, start + 1), b'"' | b'\'') {
         return None;
     }
-    let open = start + 2 + src[start + 2..].iter().take_while(|byte| **byte == b'-').count();
+    let mut open = start + 2;
+    while open < src.len() && src[open] == b'-' {
+        open += 1;
+    }
     matches!(at(src, open), b'(' | b'[' | b'{').then_some(open)
 }
 
@@ -144,26 +208,56 @@ fn raw_end(src: &[u8], start: usize) -> Option<usize> {
         b'[' => b']',
         _ => b'}',
     };
-    let mut tail = vec![close];
-    tail.resize(1 + dashes, b'-');
-    tail.push(quote);
-    src[open..].windows(tail.len()).position(|window| window == tail).map(|found| open + found + tail.len())
+    let tail_len = 2 + dashes;
+    if src.len() < open + tail_len {
+        return None;
+    }
+    let limit = src.len() - tail_len;
+    let mut i = open;
+    while i <= limit {
+        if src[i] == close && src[i + 1 + dashes] == quote {
+            let mut ok = true;
+            let mut d = 0;
+            while d < dashes {
+                if src[i + 1 + d] != b'-' {
+                    ok = false;
+                    break;
+                }
+                d += 1;
+            }
+            if ok {
+                return Some(i + tail_len);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// `1`, `1.`, `.5e-3`, `0x1Fp2`, and the `L` or `i` that types it.
 fn number_end(src: &[u8], start: usize) -> usize {
-    let run = |from: usize, accept: fn(u8) -> bool| from + src[from..].iter().take_while(|byte| accept(**byte)).count();
     let hexadecimal = at(src, start) == b'0' && matches!(at(src, start + 1), b'x' | b'X');
     let mut end = if hexadecimal {
-        run(start + 2, |byte| byte.is_ascii_hexdigit() || byte == b'.')
+        let mut i = start + 2;
+        while i < src.len() && (src[i].is_ascii_hexdigit() || src[i] == b'.') {
+            i += 1;
+        }
+        i
     } else {
-        run(start, |byte| byte.is_ascii_digit() || byte == b'.')
+        let mut i = start;
+        while i < src.len() && (src[i].is_ascii_digit() || src[i] == b'.') {
+            i += 1;
+        }
+        i
     };
     let exponent = if hexadecimal { b'p' } else { b'e' };
     if at(src, end).to_ascii_lowercase() == exponent {
         let digits = end + 1 + usize::from(matches!(at(src, end + 1), b'+' | b'-'));
         if at(src, digits).is_ascii_digit() {
-            end = run(digits, |byte| byte.is_ascii_digit());
+            end = digits;
+            while end < src.len() && src[end].is_ascii_digit() {
+                end += 1;
+            }
         }
     }
     end + usize::from(matches!(at(src, end), b'L' | b'i'))
@@ -172,9 +266,14 @@ fn number_end(src: &[u8], start: usize) -> usize {
 /// The prose of an R Markdown notebook that starts at `start`: from the front
 /// matter or the text at the top to the first ```` ```{r} ```` line, and from
 /// the fence that closes a chunk to the next one. `None` where code stands.
+#[inline]
 fn prose_end(src: &[u8], start: usize) -> Option<usize> {
-    let fence = src[start..].starts_with(b"```") && (start == 0 || src[start - 1] == b'\n');
-    let top = start == 0 && (src.starts_with(b"---") || src.starts_with(b"<"));
+    let first = at(src, start);
+    if start > 0 && first != b'`' {
+        return None;
+    }
+    let fence = first == b'`' && src[start..].starts_with(b"```") && (start == 0 || src[start - 1] == b'\n');
+    let top = start == 0 && (src.starts_with(b"---") || first == b'<');
     if !top && !fence {
         return None;
     }

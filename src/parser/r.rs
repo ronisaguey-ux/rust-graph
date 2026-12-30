@@ -112,7 +112,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn run_r(&mut self) {
-        let mut toks = Vec::new();
+        let mut toks = Vec::with_capacity((self.src.len() / 4).max(16));
         loop {
             let token = self.next_token();
             if token.kind == Kind::Eof {
@@ -129,14 +129,17 @@ impl Parser<'_> {
 }
 
 impl<'a> Reader<'_, 'a> {
+    #[inline]
     fn raw(&self, at: usize) -> &'a [u8] {
         self.toks.get(at).map_or(b"", |token| &self.src[token.start as usize..token.end as usize])
     }
 
+    #[inline]
     fn kind(&self) -> Kind {
         self.toks.get(self.at).map_or(Kind::Eof, |token| token.kind)
     }
 
+    #[inline]
     fn newlines(&mut self) {
         while self.kind() == Kind::Newline {
             self.at += 1;
@@ -144,6 +147,7 @@ impl<'a> Reader<'_, 'a> {
     }
 
     /// The text of the next token: empty where nothing more can be read.
+    #[inline]
     fn peek(&mut self) -> &'a [u8] {
         if self.group {
             self.newlines();
@@ -151,10 +155,16 @@ impl<'a> Reader<'_, 'a> {
         self.raw(self.at)
     }
 
+    #[inline]
     fn bump(&mut self) -> &'a [u8] {
         let text = self.raw(self.at);
         if let Some(token) = self.toks.get(self.at) {
-            self.line = token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+            let extra = match token.kind {
+                Kind::Newline => 1,
+                Kind::Str | Kind::Ident => text.iter().filter(|byte| **byte == b'\n').count() as u32,
+                _ => 0,
+            };
+            self.line = token.line + extra;
             self.at += 1;
         }
         text

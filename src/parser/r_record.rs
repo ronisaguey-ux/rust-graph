@@ -4,6 +4,8 @@
 //! from the CST. R has no statements, only expressions, so an `Expr` is read
 //! in one of two ways: for its events, or for the value it hands on.
 
+use std::fmt::Write as _;
+
 use super::fortran::{merged, MAX_DEPTH};
 use crate::facts::{Facts, Import, IMPORT_STAR};
 use crate::json::push_string;
@@ -125,11 +127,33 @@ impl Expr {
         }
     }
 
+    /// Appends `a`, `a$b`, `pkg::a` into `out` without intermediate allocations.
+    fn write_path(&self, out: &mut String) -> bool {
+        match &self.node {
+            Node::Name(name) => {
+                out.push_str(name);
+                true
+            }
+            Node::Member(base, field, _) => {
+                if !base.write_path(out) {
+                    return false;
+                }
+                out.push('.');
+                out.push_str(field);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `a`, `a$b`, `pkg::a`: the dotted path the other languages write.
     fn path(&self) -> Option<String> {
         match &self.node {
             Node::Name(name) => Some(name.clone()),
-            Node::Member(base, field, _) => Some(format!("{}.{field}", base.path()?)),
+            Node::Member(..) => {
+                let mut out = String::new();
+                self.write_path(&mut out).then_some(out)
+            }
             _ => None,
         }
     }
@@ -139,6 +163,16 @@ impl Expr {
         match &self.node {
             Node::Text(name) => Some(name.clone()),
             _ => self.path(),
+        }
+    }
+
+    /// True when evaluating this expression produces no calls or side effects
+    /// (so `subscripts` can skip it without allocating/discarding atoms).
+    fn is_effect_free(&self) -> bool {
+        match &self.node {
+            Node::Constant | Node::Text(_) | Node::Name(_) => true,
+            Node::Member(base, ..) => base.is_effect_free(),
+            _ => false,
         }
     }
 
@@ -175,7 +209,68 @@ pub(crate) fn quoted(text: &str) -> String {
 }
 
 pub(crate) fn atom(path: &str) -> String {
-    format!("[\"n\",{}]", quoted(path))
+    let mut out = String::with_capacity(path.len() + 8);
+    out.push_str("[\"n\",");
+    push_string(&mut out, path);
+    out.push(']');
+    out
+}
+
+/// Finds an argument by keyword name first, falling back to positional index
+/// among unnamed arguments.
+fn find_arg<'a>(args: &'a [Arg], keyword: &str, pos: usize) -> Option<(usize, &'a Expr)> {
+    if let Some((idx, arg)) = args.iter().enumerate().find(|(_, a)| a.name.as_deref() == Some(keyword)) {
+        return arg.value.as_ref().map(|v| (idx, v));
+    }
+    let mut unnamed = 0usize;
+    for (idx, arg) in args.iter().enumerate() {
+        if arg.name.is_none() {
+            if unnamed == pos {
+                return arg.value.as_ref().map(|v| (idx, v));
+            }
+            unnamed += 1;
+        }
+    }
+    None
+}
+
+/// Extracts string literals from `"Base"` or `c("Base1", "Base2")`.
+fn string_list(expr: &Expr) -> Vec<String> {
+    match &expr.node {
+        Node::Text(s) if !s.is_empty() => vec![s.clone()],
+        Node::Call(callee, args) if callee.named().as_deref() == Some("c") => args
+            .iter()
+            .filter_map(|a| match a.value.as_ref().map(|v| &v.node) {
+                Some(Node::Text(s)) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Extracts a single owner class name from an S4 `setMethod` signature.
+fn signature_owner(expr: &Expr) -> String {
+    let usable = |s: &str| !s.is_empty() && !matches!(s, "ANY" | "missing");
+    match &expr.node {
+        Node::Text(s) if usable(s) => s.clone(),
+        Node::Call(callee, args) if matches!(callee.named().as_deref(), Some("c" | "signature")) => {
+            let mut found: Option<&str> = None;
+            for arg in args {
+                if let Some(Expr { node: Node::Text(s), .. }) = &arg.value {
+                    if !usable(s) {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return String::new();
+                    }
+                    found = Some(s.as_str());
+                }
+            }
+            found.unwrap_or("").to_string()
+        }
+        _ => String::new(),
+    }
 }
 
 pub(crate) struct Writer<'s, S: Sink>(pub &'s mut S);
@@ -189,7 +284,11 @@ impl<S: Sink> Writer<'_, S> {
             Node::For(name, over, body) => {
                 self.0.event("[\"b\"]");
                 let over = self.merge(over);
-                self.0.event(&format!("[\"a\",{},[{}],{over},0]", expr.line, quoted(name)));
+                let mut buf = String::with_capacity(name.len() + over.len() + 24);
+                let _ = write!(buf, "[\"a\",{},[", expr.line);
+                push_string(&mut buf, name);
+                let _ = write!(buf, "],{over},0]");
+                self.0.event(&buf);
                 self.statement(body);
                 self.0.event("[\"j\"]");
             }
@@ -213,7 +312,9 @@ impl<S: Sink> Writer<'_, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.0.event(&format!("[\"x\",{line},{value}]"));
+            let mut buf = String::with_capacity(value.len() + 16);
+            let _ = write!(buf, "[\"x\",{line},{value}]");
+            self.0.event(&buf);
         }
     }
 
@@ -309,24 +410,211 @@ impl<S: Sink> Writer<'_, S> {
 
     fn subscripts(&mut self, args: &[Arg], atoms: &mut Vec<String>) {
         let mut inner = Vec::new();
-        args.iter().filter_map(|arg| arg.value.as_ref()).for_each(|value| self.value(value, &mut inner));
+        for arg in args {
+            if let Some(value) = &arg.value {
+                if !value.is_effect_free() {
+                    self.value(value, &mut inner);
+                }
+            }
+        }
         atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
     }
 
     fn function(&mut self, name: String, function: &Function, line: u32) {
+        self.function_in(name, String::new(), function, line);
+    }
+
+    fn function_in(&mut self, name: String, owner: String, function: &Function, line: u32) {
         let params = function.params.iter().filter_map(|param| param.name.clone()).collect();
-        self.0.open(name, params, line);
+        if owner.is_empty() {
+            self.0.open(name, params, line);
+        } else {
+            self.0.open_in(name, owner, params, line);
+        }
         for param in &function.params {
             // A default is what the parameter holds when nothing is passed.
             if let (Some(name), Some(default)) = (&param.name, &param.value) {
                 let value = self.merge(default);
                 if value != "0" {
-                    self.0.event(&format!("[\"a\",{},[{}],{value},1]", default.line, quoted(name)));
+                    let mut buf = String::with_capacity(name.len() + value.len() + 24);
+                    let _ = write!(buf, "[\"a\",{},[", default.line);
+                    push_string(&mut buf, name);
+                    let _ = write!(buf, "],{value},1]");
+                    self.0.event(&buf);
                 }
             }
         }
         self.statement(&function.body);
         self.0.close(function.end);
+    }
+
+    /// Emits named methods from a `list(m = function(...) ...)` argument inside
+    /// an R6 or Reference Class definition, returning the highest `end_line`.
+    fn class_member_list(&mut self, expr: &Expr, owner: &str, mut end: u32) -> u32 {
+        let Node::Call(list_callee, list_args) = &expr.node else { return end };
+        if list_callee.named().as_deref() != Some("list") {
+            return end;
+        }
+        for member in list_args {
+            if let (Some(mname), Some(mval)) = (&member.name, &member.value) {
+                if let Node::Function(func) = &mval.node {
+                    if !mname.is_empty() {
+                        end = end.max(func.end);
+                        self.function_in(mname.clone(), owner.to_string(), func, mval.line);
+                        continue;
+                    }
+                }
+            }
+            if let Some(mval) = &member.value {
+                if !mval.is_effect_free() {
+                    self.plain(mval);
+                }
+            }
+        }
+        end
+    }
+
+    /// Handles R6, S4, Reference Class, and `assign` definition calls.
+    /// Returns a bitmask of argument indices already handled (so their function
+    /// literals are not re-emitted as `<anonymous>@line`).
+    fn define_call(&mut self, word: &str, callee: &Expr, args: &[Arg]) -> u64 {
+        match word {
+            "R6Class" | "R6.R6Class" => {
+                let Some((_, Expr { node: Node::Text(class_name), .. })) = find_arg(args, "classname", 0) else {
+                    return 0;
+                };
+                if class_name.is_empty() {
+                    return 0;
+                }
+                let mut bases = Vec::new();
+                if let Some((_, inherit)) = find_arg(args, "inherit", 6) {
+                    if let Some(path) = inherit.path() {
+                        if let Some(base) = path.rsplit('.').next() {
+                            if !base.is_empty() {
+                                bases.push(base.to_string());
+                            }
+                        }
+                    }
+                }
+                self.0.contain(class_name.clone(), bases, callee.line);
+                let mut end = callee.line;
+                let mut skip = 0u64;
+                for (kw, pos) in [("public", 1), ("private", 2), ("active", 3)] {
+                    if let Some((idx, expr)) = find_arg(args, kw, pos) {
+                        if matches!(&expr.node, Node::Call(c, _) if c.named().as_deref() == Some("list")) {
+                            end = self.class_member_list(expr, class_name, end);
+                            if idx < 64 {
+                                skip |= 1u64 << idx;
+                            }
+                        }
+                    }
+                }
+                self.0.close(end);
+                skip
+            }
+            "setClass" | "methods.setClass" => {
+                if let Some((_, Expr { node: Node::Text(class_name), .. })) = find_arg(args, "Class", 0) {
+                    if !class_name.is_empty() {
+                        let bases = find_arg(args, "contains", 4).map_or_else(Vec::new, |(_, e)| string_list(e));
+                        self.0.contain(class_name.clone(), bases, callee.line);
+                        self.0.close(callee.line);
+                    }
+                }
+                0
+            }
+            "setClassUnion" | "methods.setClassUnion" => {
+                if let Some((_, Expr { node: Node::Text(class_name), .. })) = find_arg(args, "name", 0) {
+                    if !class_name.is_empty() {
+                        let bases = find_arg(args, "members", 1).map_or_else(Vec::new, |(_, e)| string_list(e));
+                        self.0.contain(class_name.clone(), bases, callee.line);
+                        self.0.close(callee.line);
+                    }
+                }
+                0
+            }
+            "setRefClass" | "methods.setRefClass" => {
+                let Some((_, Expr { node: Node::Text(class_name), .. })) = find_arg(args, "Class", 0) else {
+                    return 0;
+                };
+                if class_name.is_empty() {
+                    return 0;
+                }
+                let bases = find_arg(args, "contains", 2).map_or_else(Vec::new, |(_, e)| string_list(e));
+                self.0.contain(class_name.clone(), bases, callee.line);
+                let mut end = callee.line;
+                let mut skip = 0u64;
+                if let Some((idx, expr)) = find_arg(args, "methods", 3) {
+                    if matches!(&expr.node, Node::Call(c, _) if c.named().as_deref() == Some("list")) {
+                        end = self.class_member_list(expr, class_name, end);
+                        if idx < 64 {
+                            skip |= 1u64 << idx;
+                        }
+                    }
+                }
+                self.0.close(end);
+                skip
+            }
+            "setMethod" | "methods.setMethod" | "setReplaceMethod" | "methods.setReplaceMethod" => {
+                let Some((_, Expr { node: Node::Text(method_name), .. })) = find_arg(args, "f", 0) else {
+                    return 0;
+                };
+                if method_name.is_empty() {
+                    return 0;
+                }
+                let owner = find_arg(args, "signature", 1).map_or_else(String::new, |(_, e)| signature_owner(e));
+                let Some((idx, def_expr)) = find_arg(args, "definition", 2) else {
+                    return 0;
+                };
+                if let Node::Function(func) = &def_expr.node {
+                    let is_replace = matches!(word, "setReplaceMethod" | "methods.setReplaceMethod");
+                    let name = if is_replace && !method_name.ends_with("<-") {
+                        format!("{method_name}<-")
+                    } else {
+                        method_name.clone()
+                    };
+                    self.function_in(name, owner, func, def_expr.line);
+                    if idx < 64 {
+                        return 1u64 << idx;
+                    }
+                }
+                0
+            }
+            "setGeneric" | "methods.setGeneric" => {
+                let Some((_, Expr { node: Node::Text(name), .. })) = find_arg(args, "name", 0) else {
+                    return 0;
+                };
+                if name.is_empty() {
+                    return 0;
+                }
+                if let Some((idx, def_expr)) = find_arg(args, "def", 1) {
+                    if let Node::Function(func) = &def_expr.node {
+                        self.function_in(name.clone(), String::new(), func, def_expr.line);
+                        if idx < 64 {
+                            return 1u64 << idx;
+                        }
+                    }
+                }
+                0
+            }
+            "assign" | "base.assign" | "delayedAssign" | "base.delayedAssign" => {
+                let Some((_, Expr { node: Node::Text(name), .. })) = find_arg(args, "x", 0) else {
+                    return 0;
+                };
+                if name.is_empty() {
+                    return 0;
+                }
+                if let Some((idx, val_expr)) = find_arg(args, "value", 1) {
+                    if let Node::Function(func) = &val_expr.node {
+                        self.function_in(name.clone(), String::new(), func, val_expr.line);
+                        if idx < 64 {
+                            return 1u64 << idx;
+                        }
+                    }
+                }
+                0
+            }
+            _ => 0,
+        }
     }
 
     fn called(&mut self, callee: &Expr, input: Option<String>, args: &[Arg], atoms: &mut Vec<String>) {
@@ -335,13 +623,33 @@ impl<S: Sink> Writer<'_, S> {
             Some("return") => {
                 let value = args.first().and_then(|arg| arg.value.as_ref()).map(|value| self.merge(value));
                 let value = value.or(input).unwrap_or_else(|| "0".to_string());
-                return self.0.event(&format!("[\"r\",{},{value}]", callee.line));
+                let mut buf = String::with_capacity(value.len() + 16);
+                let _ = write!(buf, "[\"r\",{},{value}]", callee.line);
+                return self.0.event(&buf);
             }
-            Some(word @ ("library" | "require" | "source")) if self.attached(word, args, callee.line) => return,
+            Some(
+                word @ (
+                    "library"
+                    | "base.library"
+                    | "require"
+                    | "base.require"
+                    | "source"
+                    | "base.source"
+                    | "sys.source"
+                    | "base.sys.source"
+                    | "requireNamespace"
+                    | "base.requireNamespace"
+                    | "loadNamespace"
+                    | "base.loadNamespace"
+                    | "attachNamespace"
+                    | "base.attachNamespace"
+                ),
+            ) if self.attached(word, args, callee.line) => return,
             _ => {}
         }
+        let skip = name.as_deref().map_or(0, |word| self.define_call(word, callee, args));
         let (path, receiver, line) = match (&callee.node, name) {
-            (Node::Member(base, _, line), Some(path)) => (path, base.path().map_or("0".to_string(), |base| atom(&base)), *line),
+            (Node::Member(base, _, line), Some(path)) => (path, base.path().map_or_else(|| "0".to_string(), |base| atom(&base)), *line),
             (Node::Member(base, field, line), None) => (format!(".{field}"), self.merge(base), *line),
             (_, Some(path)) => (path, "0".to_string(), callee.line),
             // `f(x)(y)`: what is called has no name.
@@ -352,23 +660,49 @@ impl<S: Sink> Writer<'_, S> {
             }
         };
         let index = self.0.call(path, line);
-        let args = self.arguments(args, input);
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", args.join(",")));
+        let args = self.arguments_skip(args, input, skip);
+        let mut buf = String::with_capacity(receiver.len() + args.iter().map(|a| a.len() + 1).sum::<usize>() + 24);
+        let _ = write!(buf, "[\"c\",{index},{receiver},[");
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str(a);
+        }
+        buf.push_str("]]");
+        atoms.push(buf);
     }
 
     /// The arguments of a call. A piped value is the first one, or stands where
     /// its placeholder does: `.` for `%>%`, `_` for `|>`.
-    fn arguments(&mut self, args: &[Arg], mut input: Option<String>) -> Vec<String> {
-        let mut out = Vec::with_capacity(args.len() + 1);
-        for arg in args {
-            let placeholder = matches!(&arg.value, Some(Expr { node: Node::Name(name), .. }) if name == "." || name == "_");
-            let value = match (&arg.value, input.take_if(|_| placeholder)) {
-                (_, Some(input)) => input,
-                (Some(value), None) => self.merge(value),
-                (None, None) => "0".to_string(),
+    fn arguments(&mut self, args: &[Arg], input: Option<String>) -> Vec<String> {
+        self.arguments_skip(args, input, 0)
+    }
+
+    fn arguments_skip(&mut self, args: &[Arg], mut input: Option<String>, skip: u64) -> Vec<String> {
+        let mut out = Vec::with_capacity(args.len() + usize::from(input.is_some()));
+        for (idx, arg) in args.iter().enumerate() {
+            let skipped = idx < 64 && (skip & (1u64 << idx)) != 0;
+            let placeholder = !skipped && matches!(&arg.value, Some(Expr { node: Node::Name(name), .. }) if name == "." || name == "_");
+            let value = if skipped {
+                "0".to_string()
+            } else {
+                match (&arg.value, input.take_if(|_| placeholder)) {
+                    (_, Some(input)) => input,
+                    (Some(value), None) => self.merge(value),
+                    (None, None) => "0".to_string(),
+                }
             };
             out.push(match &arg.name {
-                Some(name) => format!("[\"k\",{},{value}]", quoted(name)),
+                Some(name) => {
+                    let mut buf = String::with_capacity(name.len() + value.len() + 12);
+                    buf.push_str("[\"k\",");
+                    push_string(&mut buf, name);
+                    buf.push(',');
+                    buf.push_str(&value);
+                    buf.push(']');
+                    buf
+                }
                 None => value,
             });
         }
@@ -378,16 +712,18 @@ impl<S: Sink> Writer<'_, S> {
         out
     }
 
-    /// `library(dplyr)`, `require("dplyr")`, `source("util.R")`: false when the
-    /// name is computed.
+    /// `library(dplyr)`, `require("tidyr")`, `requireNamespace("pkg")`,
+    /// `loadNamespace("pkg")`, `source("util.R")`: false when the name is computed.
     fn attached(&mut self, word: &str, args: &[Arg], line: u32) -> bool {
+        let word = word.strip_prefix("base.").unwrap_or(word);
         if args.iter().any(|arg| arg.name.as_deref() == Some("character.only")) {
             return false;
         }
-        let first = args.first().filter(|arg| matches!(arg.name.as_deref(), None | Some("package" | "file")));
+        let first = args.first().filter(|arg| matches!(arg.name.as_deref(), None | Some("package" | "ns" | "file")));
+        let allows_bare_name = matches!(word, "library" | "require");
         let module = match first.and_then(|arg| arg.value.as_ref()).map(|value| &value.node) {
-            Some(Node::Text(module)) => module.clone(),
-            Some(Node::Name(module)) if word != "source" => module.clone(),
+            Some(Node::Text(module)) if !module.is_empty() => module.clone(),
+            Some(Node::Name(module)) if allows_bare_name && !module.is_empty() => module.clone(),
             _ => return false,
         };
         let alias = module.clone();
@@ -423,7 +759,7 @@ impl<S: Sink> Writer<'_, S> {
                     let first = args.first().and_then(|arg| arg.value.as_ref());
                     let (Some(name), Some(first)) = (callee.named(), first) else { return self.effect(&value, line) };
                     let index = self.0.call(format!("{name}<-"), callee.line);
-                    let mut passed = vec![first.path().map_or("0".to_string(), |path| atom(&path))];
+                    let mut passed = vec![first.path().map_or_else(|| "0".to_string(), |path| atom(&path))];
                     passed.append(&mut self.arguments(&args[1..], None));
                     passed.push(value);
                     value = format!("[\"c\",{index},0,[{}]]", passed.join(","));
@@ -435,7 +771,11 @@ impl<S: Sink> Writer<'_, S> {
         };
         let calls = merged(calls);
         self.effect(&calls, line);
-        self.0.event(&format!("[\"a\",{line},[{}],{value},{weak}]", quoted(&path)));
+        let mut buf = String::with_capacity(path.len() + value.len() + 24);
+        let _ = write!(buf, "[\"a\",{line},[");
+        push_string(&mut buf, &path);
+        let _ = write!(buf, "],{value},{weak}]");
+        self.0.event(&buf);
         if let Some(class) = class.filter(|_| weak == 0) {
             self.0.facts().vars.push((path, class));
         }
