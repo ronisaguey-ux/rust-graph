@@ -80,6 +80,18 @@ static int one(int a) { return a; }
 }
 
 #[test]
+fn function_pointer_declarations_with_objc_types() {
+    let body = r##"#import <Foundation/Foundation.h>
+static int go(int a) { return a; }
+void install(void) {
+    Result (*imp)(id, SEL, id);
+    go(1);
+}
+"##;
+    both("a.m", body, &["go", "install"], &[("install", "go")], &["Result", "imp"]);
+}
+
+#[test]
 fn statements_and_macros() {
     let body = r##"#import <Foundation/Foundation.h>
 static int run(int a) { return a; }
