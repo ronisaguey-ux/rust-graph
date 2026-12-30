@@ -20,6 +20,11 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # Release test binaries would otherwise each link with the fat LTO the
+      # release profile sets; tests do not need it.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
     strategy:
       fail-fast: false
       matrix:
@@ -27,7 +32,9 @@ jobs:
           - name: default
             args: ""
           - name: deep-parser
-            args: '--features "deep parser"'
+            # The deep parser's stress tests parse 100k-token inputs; they are
+            # hours slow in a debug build and seconds in release.
+            args: '--release --features "deep parser"'
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
