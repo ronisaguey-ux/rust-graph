@@ -220,3 +220,32 @@ end
     ];
     both("global_goto_names", body, &facts, &[r#""name":"foo""#, r#""name":"baz""#, "done"]);
 }
+
+#[test]
+fn a_function_that_returns_an_object_types_its_result() {
+    let body = r##"local Q = {}
+Q.__index = Q
+function Q:push(x) end
+local mt = { __index = Q }
+local function connect()
+  return setmetatable({}, mt)
+end
+local function wrap()
+  local q = setmetatable({}, Q)
+  return q
+end
+local a = connect()
+a:push(1)
+local b = wrap()
+b:push(2)
+local c = setmetatable({}, { __index = Q })
+c:push(3)
+return Q
+"##;
+    let facts = [
+        r#"["a.push",13,"a.lua:Q.push",null,0]"#,
+        r#"["b.push",15,"a.lua:Q.push",null,0]"#,
+        r#"["c.push",17,"a.lua:Q.push",null,0]"#,
+    ];
+    both("returned_object", body, &facts, &[]);
+}
