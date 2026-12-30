@@ -253,3 +253,59 @@ end
     ];
     both("do_until", body, &facts, &[]);
 }
+
+#[test]
+fn package_folders_resolve_classes_functions_and_their_methods() {
+    let map = r##"classdef Map
+  methods (Static)
+    function out = keys (m)
+      out = m;
+    end
+  end
+  methods
+    function out = values (self)
+      out = self;
+    end
+  end
+end
+"##;
+    let names = "function out = makeUniqueStrings (in)\n  out = in;\nend\n";
+    let base = r##"classdef Base
+  methods
+    function r = grow (self, by)
+      r = by;
+    end
+  end
+end
+"##;
+    let child = r##"classdef Child < shapes.Base
+  methods
+    function r = step (self, by)
+      r = self.grow (by);
+    end
+  end
+end
+"##;
+    let run = r##"function use (x)
+  m = containers.Map ();
+  k = containers.Map.keys (m);
+  v = m.values ();
+  s = matlab.lang.makeUniqueStrings (x);
+end
+"##;
+    let files = [
+        ("+containers/Map.m", map),
+        ("+matlab/+lang/makeUniqueStrings.m", names),
+        ("+shapes/Base.m", base),
+        ("Child.m", child),
+        ("run.m", run),
+    ];
+    let facts = [
+        r#"{"caller":"run.m:use","callee":"+containers/Map.m:Map","line":2,"kind":"call","tag":"INFERRED","strategy":"package"}"#,
+        r#"{"caller":"run.m:use","callee":"+containers/Map.m:Map.keys","line":3,"kind":"call","tag":"INFERRED","strategy":"package"}"#,
+        r#"{"caller":"run.m:use","callee":"+containers/Map.m:Map.values","line":4,"kind":"call","tag":"INFERRED","strategy":"typed-variable"}"#,
+        r#"{"caller":"run.m:use","callee":"+matlab/+lang/makeUniqueStrings.m:makeUniqueStrings","line":5,"kind":"call","tag":"INFERRED","strategy":"package"}"#,
+        r#""caller":"Child.m:Child.step","callee":"+shapes/Base.m:Base.grow""#,
+    ];
+    all("package", &files, &facts, &[]);
+}
