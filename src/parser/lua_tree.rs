@@ -90,7 +90,7 @@ pub(crate) fn routine(word: &[u8], name: Option<&[u8]>, params: Vec<Expr>, body:
 
 /// `targets = values`. Each name that is declared gets its own value, the last
 /// value gives all that it results in to the names that are left.
-pub(crate) fn stored(mut targets: Vec<Expr>, mut values: Vec<Expr>, line: u32, end: u32) -> Expr {
+pub(crate) fn stored(targets: Vec<Expr>, values: Vec<Expr>, line: u32, end: u32) -> Expr {
     let declares = targets.iter().all(|target| matches!(target.node, Node::Declared(..)));
     let bind = |targets: Vec<Expr>, values: Vec<Expr>| {
         let target = Expr::list(targets, false, line, line);
@@ -103,10 +103,13 @@ pub(crate) fn stored(mut targets: Vec<Expr>, mut values: Vec<Expr>, line: u32, e
     if !declares || values.len() < 2 {
         return bind(targets, values);
     }
-    let mut items = Vec::new();
-    while targets.len() > 1 && values.len() > 1 {
-        items.push(bind(vec![targets.remove(0)], vec![values.remove(0)]));
+    let pairs = (targets.len().min(values.len())).saturating_sub(1);
+    let mut items = Vec::with_capacity(pairs + 1);
+    let mut t_iter = targets.into_iter();
+    let mut v_iter = values.into_iter();
+    for _ in 0..pairs {
+        items.push(bind(vec![t_iter.next().unwrap()], vec![v_iter.next().unwrap()]));
     }
-    items.push(bind(targets, values));
+    items.push(bind(t_iter.collect(), v_iter.collect()));
     Expr::body(items, line, end)
 }

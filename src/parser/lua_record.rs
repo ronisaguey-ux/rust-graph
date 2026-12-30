@@ -560,8 +560,12 @@ impl<'s, S: Sink> Writer<'s, S> {
         };
         let index = self.sink.call(path, line);
         // A function is given what is passed along with it.
-        let from: Vec<String> = args.iter().filter_map(self::path).map(|path| atom(&path)).collect();
-        let from = merged(from);
+        let from = if args.iter().any(|arg| matches!(arg.node, Node::Routine(_))) {
+            let parts: Vec<String> = args.iter().filter_map(self::path).map(|path| atom(&path)).collect();
+            merged(parts)
+        } else {
+            String::new()
+        };
         let values = args.iter().map(|arg| match &arg.node {
             Node::Routine(routine) => {
                 let mut atoms = Vec::new();
