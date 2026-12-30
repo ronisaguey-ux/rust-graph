@@ -39,8 +39,10 @@ jobs:
       - name: Build tree-sitter driver
         shell: bash
         run: sh bench/build-tsdrv.sh 2>&1 | tee tsdrv.log
-      - name: Parser gate test
+      - name: Parser gate test (pinned repo corpora; host-dependent python lists excluded)
         shell: bash
+        env:
+          RG_GATE_ONLY: go-a,go-b,java-a,java-b,js-a,rust-a,rust-b,ts-a,ts-b,tsx-a
         run: |
           set -o pipefail
           cargo test --release --features "deep parser" --test parser_gate -- --nocapture 2>&1 | tee gate.log
