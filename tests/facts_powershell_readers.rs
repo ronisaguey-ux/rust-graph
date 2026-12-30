@@ -144,6 +144,43 @@ $after = 1
 }
 
 #[test]
+fn new_object_type_parameter_abbreviations_make_a_constructor_call() {
+    let body = r##"function F {
+  $a = New-Object -Type Foo.Bar
+  $b = New-Object -Typ Foo.Baz -ArgumentList $x
+  $c = New-Object -TypeName Foo.Quux
+  $d = New-Object Foo.Pos
+  $e = New-Object -ComObject WScript.Shell
+}
+"##;
+    let facts = [
+        r#"["foo.bar",2,null,null,0]"#,
+        r#"["foo.baz",3,null,null,0]"#,
+        r#"["foo.quux",4,null,null,0]"#,
+        r#"["foo.pos",5,null,null,0]"#,
+        r#"["new-object",6,null,null,0]"#,
+        r#"["a",2,["a"],["c",0,0,[]],0]"#,
+        r#"["a",3,["b"],["c",1,0,[["k","argumentlist",["n","x"]]]],0]"#,
+        r#"["a",6,["e"],["c",4,0,[["k","comobject",0]]],0]"#,
+    ];
+    both(
+        "new-object-type",
+        body,
+        &facts,
+        &[
+            r#"["new-object",2,"#,
+            r#"["new-object",3,"#,
+            r#"["new-object",4,"#,
+            r#"["new-object",5,"#,
+            r#"["k","type","#,
+            r#"["k","typ","#,
+            r#"["k","typename""#,
+            r#"["wscript"#,
+        ],
+    );
+}
+
+#[test]
 fn a_statement_binds_branches_and_returns() {
     let body = r##"function Get-It($a, $list) {
   $x, $script:y = Split-It $a

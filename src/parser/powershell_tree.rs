@@ -267,6 +267,12 @@ impl Mixed {
     }
 }
 
+/// True for a parameter key that is `name` or a non-empty beginning of it,
+/// as PowerShell binds `-Type` to `-TypeName` when it is unambiguous.
+fn names_parameter(key: &str, name: &str) -> bool {
+    !key.is_empty() && name.starts_with(key)
+}
+
 /// The parameters that never take a value, of all commands.
 fn is_switch(name: &str) -> bool {
     matches!(
@@ -316,6 +322,14 @@ impl Command {
     fn given(&self, name: &str) -> Option<&Expr> {
         self.args.iter().find_map(|arg| match &arg.node {
             Node::Pair(key, value) if matches!(&key.node, Node::Text(key) if key == name) => Some(&**value),
+            _ => None,
+        })
+    }
+
+    /// What the parameter `name`, or a beginning of it, is given.
+    fn abbreviated(&self, name: &str) -> Option<&Expr> {
+        self.args.iter().find_map(|arg| match &arg.node {
+            Node::Pair(key, value) if matches!(&key.node, Node::Text(key) if names_parameter(key, name)) => Some(&**value),
             _ => None,
         })
     }
@@ -372,11 +386,11 @@ impl Command {
             }
             _ => None,
         };
-        if let Some(found) = self.given("typename").and_then(of) {
-            self.args.retain(|arg| !matches!(&arg.node, Node::Pair(key, _) if matches!(&key.node, Node::Text(key) if key == "typename")));
+        if let Some(found) = self.abbreviated("typename").and_then(of) {
+            self.args.retain(|arg| !matches!(&arg.node, Node::Pair(key, _) if matches!(&key.node, Node::Text(key) if names_parameter(key, "typename"))));
             return Some(found);
         }
-        let at = self.first().filter(|_| self.given("comobject").is_none())?;
+        let at = self.first().filter(|_| self.abbreviated("comobject").is_none())?;
         let found = of(&self.args[at])?;
         self.args.remove(at);
         Some(found)
