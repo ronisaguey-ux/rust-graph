@@ -21,7 +21,7 @@ pub(crate) struct Expr {
 pub(crate) enum Node {
     /// A number, a string, a basic type, `null`: names nothing.
     Constant,
-    /// What a text says, where it may name something. Only Perl and PowerShell keep it.
+    /// What a text says, where it may name something. Perl, PowerShell and Awk keep it.
     Text(String),
     Name(String),
     /// A name that is declared, and its type if there is one.
@@ -31,7 +31,7 @@ pub(crate) enum Node {
     Merge(Vec<Expr>),
     /// `a.b`, and the line of `b`.
     Member(Box<Expr>, String, u32),
-    /// `a!(b)`
+    /// `a!(b)`, and Awk's `@f(b)`.
     Instance(Box<Expr>, Vec<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Index(Box<Expr>, Vec<Expr>),

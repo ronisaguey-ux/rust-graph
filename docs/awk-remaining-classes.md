@@ -59,6 +59,6 @@ that of a plain build is 4.4 MB, 4.2 MB before.
 
 ## What the facts leave out
 
-- `@f(x)`, a call of the function that `f` names, leads to no function.
+- `@f(x)` resolves only when `f` is bound to a string literal; a dynamic function name leads to no function.
 - What `system()` runs, or a command behind `|`, is a text.
 - A name of an `-i` or `-f` option on the command line is not looked for.

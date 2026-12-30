@@ -176,10 +176,45 @@ fn a_statement_branches_and_repeats() {
         r#"["x",2,["n","kind"]],["b"],["a",4,["n"],["c",0,0,[]],0],["e"],["a",8,["n"],["c",1,0,[]],0],["e"],["f"],["a",10,["n"],["c",2,0,[]],0],["j"]"#,
         r#"["a",12,["i"],0,0],["x",12,["m",[["n","i"],["c",3,0,[["n","n"]]]]]],["b"],["x",12,["c",4,0,[["n","i"]]]]"#,
         r#"["a",13,["k"],["n","table"],0],["b"],["x",13,["c",5,0,[["n","k"],["n","table"]]]],["j"]"#,
-        r#"["x",17,["m",[["n","fn"],["n","n"],["c",7,0,[]]]]]"#,
-        r#"["r",18,["m",[["n","n"],["c",8,0,[["n","n"]]],["c",9,0,[["n","n"]]]]]]"#,
+        r#"["one",17,null,null,0]"#,
+        r#"["x",17,["c",7,0,[["n","n"],["c",8,0,[]]]]]"#,
+        r#"["r",18,["m",[["n","n"],["c",9,0,[["n","n"]]],["c",10,0,[["n","n"]]]]]]"#,
     ];
     both("statements", body, &facts, &[r#"["fn",17"#, r#"["switch""#, r#"["while""#]);
+}
+
+#[test]
+fn indirect_calls_follow_known_string_bindings() {
+    let body = r##"function one(x) { return x }
+BEGIN {
+  f = "one"
+  @f(1)
+  f = "awk::length"
+  n = @f("abc")
+  g = "one"
+  if (c) g = "two"
+  @g(n)
+  f = "one"
+  f = unknown
+  @f(n)
+}
+"##;
+    let facts = [
+        r#"["one",4,"a.awk:one",null,0]"#,
+        r#"["x",4,["c",0,0,[0]]]"#,
+        r#"["length",6,null,null,0]"#,
+        r#"["a",6,["n"],["c",1,0,[0]],0]"#,
+        r#"["x",9,["m",[["n","g"],["n","n"]]]]"#,
+        r#"["x",12,["m",[["n","f"],["n","n"]]]]"#,
+    ];
+    let absent = [
+        r#"["x",4,["m""#,
+        r#"["x",6,["m""#,
+        r#"["one",9"#,
+        r#"["two",9"#,
+        r#"["one",12"#,
+    ];
+    both("indirect", body, &facts, &absent);
 }
 
 #[test]

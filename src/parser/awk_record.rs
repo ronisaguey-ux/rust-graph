@@ -3,6 +3,8 @@
 //! The line that is being read is `$0`, and its fields are what is in it. Some
 //! functions store into what they are given: `split(a, b)` binds `b`.
 
+use std::collections::HashMap;
+
 use super::d_tree::{Expr, Node, Routine, Type};
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
@@ -10,6 +12,8 @@ use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
+    /// Names whose current value is known to be a string literal, for `@f()`.
+    strings: HashMap<String, String>,
 }
 
 /// What an expression stores into, and whether that is only a part of it.
@@ -46,9 +50,19 @@ fn stored(name: &str, args: &[Expr]) -> Option<((String, bool), Option<(String, 
     target.map(|first| (first, None))
 }
 
+/// The call path and receiver of a function named by a string, as `named`
+/// builds them for a written call.
+fn target_name(target: &str) -> (String, String) {
+    match target.split_once("::") {
+        Some(("awk", name)) => (name.to_string(), "0".to_string()),
+        Some((space, name)) => (format!("{space}.{name}"), atom(space)),
+        None => (target.to_string(), "0".to_string()),
+    }
+}
+
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        Writer { sink }.statement(program);
+        Writer { sink, strings: HashMap::new() }.statement(program);
     }
 
     /// Reads an expression for its events.
@@ -57,10 +71,12 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Body(items) => items.iter().for_each(|item| self.statement(item)),
             Node::Branch(arms) => self.branch(arms),
             Node::While(test, body) => {
+                let before = self.strings.clone();
                 self.plain(test);
                 self.sink.event("[\"b\"]");
                 self.statement(body);
                 self.sink.event("[\"j\"]");
+                self.keep_unchanged(&before);
             }
             Node::Return(value) => {
                 let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
@@ -113,7 +129,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// on the way there is written first.
     fn value(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
         match &expr.node {
-            Node::Constant | Node::Case(_) => {}
+            Node::Constant | Node::Text(_) | Node::Case(_) => {}
             Node::Name(name) => atoms.push(atom(name)),
             Node::Merge(items) => items.iter().for_each(|item| self.value(item, atoms)),
             Node::Member(base, ..) => match expr.path() {
@@ -130,6 +146,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                     self.called(callee, args, atoms);
                 }
             }
+            Node::Instance(callee, args) => self.indirect(callee, args, atoms),
             // A subscript picks an element, so it is not the value read; the
             // calls in it still run.
             Node::Index(base, inner) => {
@@ -153,6 +170,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn branch(&mut self, arms: &[(Option<Expr>, Expr)]) {
+        let before = self.strings.clone();
         for (at, (test, arm)) in arms.iter().enumerate() {
             if at > 0 {
                 self.sink.event("[\"e\"]");
@@ -170,6 +188,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         if !arms.is_empty() {
             self.sink.event("[\"j\"]");
         }
+        self.keep_unchanged(&before);
     }
 
     /// A namespace holds its functions; what else runs in it belongs around it.
@@ -197,10 +216,12 @@ impl<'s, S: Sink> Writer<'s, S> {
             Some((space, name)) => (space.to_string(), name),
             None => (self.sink.owner(), name),
         };
+        let outer = std::mem::take(&mut self.strings);
         self.sink.open_in(name.to_string(), owner, names, expr.line);
         self.expose();
         routine.body.iter().for_each(|item| self.statement(item));
         self.sink.close(expr.end);
+        self.strings = outer;
     }
 
     /// Binds what the function that is called stores into, returning the target
@@ -240,14 +261,72 @@ impl<'s, S: Sink> Writer<'s, S> {
                 return;
             }
         };
-        let index = self.sink.call(path, callee.line);
+        self.push_call(path, receiver, callee.line, args, atoms);
+    }
+
+    /// `@callee(args)`: a call to the function whose name a known string holds.
+    fn indirect(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
+        let target = match &callee.node {
+            Node::Name(name) => self.strings.get(name).cloned(),
+            Node::Text(text) => Some(text.clone()),
+            _ => None,
+        };
+        let Some(target) = target.filter(|target| !target.is_empty()) else {
+            self.value(callee, atoms);
+            args.iter().for_each(|arg| self.value(arg, atoms));
+            return;
+        };
+        let (path, receiver) = target_name(&target);
+        self.push_call(path, receiver, callee.line, args, atoms);
+    }
+
+    fn push_call(&mut self, path: String, receiver: String, line: u32, args: &[Expr], atoms: &mut Vec<String>) {
+        let index = self.sink.call(path, line);
         let values: Vec<String> = args.iter().map(|arg| self.merge(arg)).collect();
         atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
     }
 
     fn assign(&mut self, line: u32, target: &Expr, value: &Expr, reads: bool) {
-        let value = self.merge(value);
-        self.bind(target, &value, line, reads);
+        let rendered = self.merge(value);
+        let literal = (!reads).then(|| self.literal(value)).flatten();
+        self.bind(target, &rendered, line, reads);
+        if let Node::Name(name) = &target.node {
+            match literal.filter(|text| !text.is_empty()) {
+                Some(text) => {
+                    self.strings.insert(name.clone(), text);
+                }
+                None => {
+                    self.strings.remove(name);
+                }
+            }
+        } else {
+            self.unbind(target);
+        }
+    }
+
+    /// Forgets bindings a non-scalar target such as a `for (f in a)` head sets.
+    fn unbind(&mut self, target: &Expr) {
+        match &target.node {
+            Node::Name(name) => {
+                self.strings.remove(name);
+            }
+            Node::Merge(items) => items.iter().for_each(|item| self.unbind(item)),
+            _ => {}
+        }
+    }
+
+    /// The string a value is known to hold: a literal or a name bound to one.
+    fn literal(&self, expr: &Expr) -> Option<String> {
+        match &expr.node {
+            Node::Text(text) => Some(text.clone()),
+            Node::Name(name) => self.strings.get(name).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Keeps only bindings that no path through a branch or a loop changed.
+    fn keep_unchanged(&mut self, before: &HashMap<String, String>) {
+        self.strings.retain(|name, value| before.get(name).is_some_and(|old| old == &*value));
     }
 
     /// `target = value`. It is weak when what was held before is still in it.
