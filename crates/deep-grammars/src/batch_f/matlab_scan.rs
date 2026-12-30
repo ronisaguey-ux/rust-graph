@@ -65,10 +65,20 @@ pub struct Scan {
     pub mates: Vec<usize>,
 }
 
-const OPERATORS: &[&[u8]] = &[
-    b".**", b".*=", b"./=", b".\\=", b".^=", b"==", b"~=", b"!=", b"<=", b">=", b"&&", b"||", b"++", b"--", b"+=", b"-=", b"*=", b"/=",
-    b"\\=", b"^=", b"|=", b"&=", b".*", b"./", b".\\", b".^", b".'", b"**",
-];
+/// Length in bytes of the operator starting at `start` (1, 2, or 3).
+fn operator_len(src: &[u8], start: usize) -> usize {
+    match (src[start], at(src, start + 1), at(src, start + 2)) {
+        (b'.', b'*', b'*' | b'=') | (b'.', b'/' | b'\\' | b'^', b'=') => 3,
+        (b'.', b'*' | b'/' | b'\\' | b'^' | b'\'', _)
+        | (b'=' | b'~' | b'!' | b'<' | b'>' | b'/' | b'\\' | b'^', b'=', _)
+        | (b'&', b'&' | b'=', _)
+        | (b'|', b'|' | b'=', _)
+        | (b'+', b'+' | b'=', _)
+        | (b'-', b'-' | b'=', _)
+        | (b'*', b'*' | b'=', _) => 2,
+        _ => 1,
+    }
+}
 
 /// The level of an operator that stands between two values.
 pub fn level(op: &[u8]) -> Option<Level> {
@@ -176,6 +186,10 @@ fn number_end(src: &[u8], start: usize) -> usize {
 /// The end of the comment at `start`. `%{` and `%}` alone on their lines hold a
 /// comment of many lines, which may hold others.
 fn comment_end(src: &[u8], start: usize) -> usize {
+    let mut end = line_end(src, start);
+    if at(src, start + 1) != b'{' {
+        return end;
+    }
     // What stands alone on the line around `at`: `{` or `}` after the mark.
     let mark = |line: usize| {
         let first = past(src, line, is_blank);
@@ -183,7 +197,6 @@ fn comment_end(src: &[u8], start: usize) -> usize {
         if alone { at(src, first + 1) } else { 0 }
     };
     let line = src[..start].iter().rposition(|byte| *byte == b'\n').map_or(0, |newline| newline + 1);
-    let mut end = line_end(src, start);
     if mark(line) != b'{' || past(src, line, is_blank) != start {
         return end;
     }
@@ -220,12 +233,25 @@ struct Scanner<'a> {
     value: bool,
     /// The lines declare fields: `name size type = value`.
     fields: bool,
+    /// `classdef` or `function` has already been seen in `code`.
+    has_classdef: bool,
+    has_function: bool,
 }
 
 /// Cuts all of `src`.
 pub fn scan(src: &[u8]) -> Scan {
-    let found = Scan { code: Vec::new(), gaps: Vec::new(), mates: Vec::new() };
-    let mut scanner = Scanner { src, at: 0, found, open: Vec::new(), value: false, fields: false };
+    let cap = src.len() / 4;
+    let found = Scan { code: Vec::with_capacity(cap), gaps: Vec::with_capacity(cap), mates: Vec::with_capacity(cap) };
+    let mut scanner = Scanner {
+        src,
+        at: 0,
+        found,
+        open: Vec::new(),
+        value: false,
+        fields: false,
+        has_classdef: false,
+        has_function: false,
+    };
     if src.starts_with(b"\xef\xbb\xbf") {
         scanner.gap(Sort::Blank, 3);
     }
@@ -337,8 +363,29 @@ impl Scanner<'_> {
         let (src, start) = (self.src, self.at);
         let end = past(src, start, in_word);
         let word = &src[start..end];
+        if word == b"classdef" {
+            self.has_classdef = true;
+        } else if word == b"function" {
+            self.has_function = true;
+        }
+        // `do` and `until` are Octave-only control words; in MATLAB they are ordinary identifiers.
+        let octave_name = match word {
+            b"do" => {
+                !self.open.is_empty()
+                    || !self.begins()
+                    || self.fields
+                    || matches!(at(src, past(src, end, is_blank)), b'=' | b'(' | b'{' | b'.' | b'\'')
+            }
+            b"until" => {
+                !self.open.is_empty()
+                    || !self.begins()
+                    || self.fields
+                    || matches!(at(src, past(src, end, is_blank)), b'=' | b'{' | b'.' | b'\'')
+            }
+            _ => false,
+        };
         // A class may have a function `end`, which is called for `a(end)`.
-        let named = word == b"end" && (self.before(1) == b"function" || self.open.is_empty() && self.before(1) == b"=");
+        let named = octave_name || word == b"end" && (self.before(1) == b"function" || self.open.is_empty() && self.before(1) == b"=");
         if self.last() == Some(Sort::Operator) && self.before(1) == b"." || named || !is_reserved(word) {
             if self.open.is_empty() && self.begins() {
                 self.declare(word, end);
@@ -356,10 +403,16 @@ impl Scanner<'_> {
         }
         // No bracket holds a statement, so one that is open was never closed. An
         // `end` alone on its line is no index either.
-        let line = src[..start].iter().rposition(|byte| *byte == b'\n').map_or(0, |newline| newline + 1);
-        let alone = past(src, line, is_blank) == start && matches!(at(src, past(src, end, is_blank)), b'\n' | b';' | 0);
-        if word != b"end" || alone {
-            self.open.clear();
+        if !self.open.is_empty() {
+            let clear = if word != b"end" {
+                true
+            } else {
+                let line = src[..start].iter().rposition(|byte| *byte == b'\n').map_or(0, |newline| newline + 1);
+                past(src, line, is_blank) == start && matches!(at(src, past(src, end, is_blank)), b'\n' | b';' | 0)
+            };
+            if clear {
+                self.open.clear();
+            }
         }
         let last = !self.open.is_empty();
         self.fields &= last || !is_end(word);
@@ -385,10 +438,16 @@ impl Scanner<'_> {
 
     /// `properties` and `arguments` alone on a line begin a list of fields.
     fn declare(&mut self, word: &[u8], end: usize) {
+        let within = match word {
+            b"properties" => self.has_classdef,
+            b"arguments" => self.has_function,
+            _ => return,
+        };
+        if !within {
+            return;
+        }
         let next = at(self.src, past(self.src, end, is_blank));
-        let heads = matches!(word, b"properties" | b"arguments") && matches!(next, b'\n' | b'(' | b'%' | b'#');
-        let within: &[u8] = if word == b"properties" { b"classdef" } else { b"function" };
-        self.fields |= heads && self.found.code.iter().rev().any(|token| &self.src[token.start..token.end] == within);
+        self.fields |= matches!(next, b'\n' | b'(' | b'%' | b'#');
     }
 
     /// Where the argument of `hold on` stands, if a word that ends at `end` is
@@ -438,7 +497,7 @@ impl Scanner<'_> {
     fn operator(&mut self) {
         let (src, start) = (self.src, self.at);
         let index = self.found.code.len();
-        let length = OPERATORS.iter().find(|op| src[start..].starts_with(op)).map_or(1, |op| op.len());
+        let length = operator_len(src, start);
         let follows = at(src, past(src, start + length, is_blank));
         let value = match &src[start..start + length] {
             opener @ (b"(" | b"[" | b"{") => {
@@ -547,5 +606,18 @@ mod tests {
         assert_eq!(cut("a(b(end)\nend\nx.end(1:end)"), "a ( b ( end ) end | x . end ( 1 : end )");
         let found = scan(b"a(b(1]\nif c)");
         assert!(found.mates.iter().enumerate().all(|(index, mate)| index == *mate));
+    }
+
+    #[test]
+    fn do_and_until_are_names_in_expressions_and_brackets() {
+        let matrix = scan(b"[dz; dn; dv; do]");
+        assert_eq!(matrix.mates[0], matrix.code.len() - 1);
+        assert_eq!(matrix.code[matrix.code.len() - 2].sort, Sort::Word);
+
+        assert_eq!(cut("do = 1; until = f(do, until); x = do';"), "do = 1 ; until = f ( do , until ) ; x = do ' ;");
+
+        let oct = scan(b"do\n a++;\nuntil (a > 3)");
+        assert_eq!(oct.code[0].sort, Sort::Keyword);
+        assert!(oct.code.iter().any(|t| t.sort == Sort::Keyword && &b"do\n a++;\nuntil (a > 3)"[t.start..t.end] == b"until"));
     }
 }
