@@ -107,7 +107,14 @@ pub(super) fn in_order<S, T: Send>(
         Ok(())
     };
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(run)).collect();
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(64 << 20)
+                    .spawn_scoped(scope, run)
+                    .expect("cannot start a worker thread")
+            })
+            .collect();
         let result = collect();
         // One that panicked has been reported above: joined, it does not take
         // this thread with it.

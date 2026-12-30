@@ -181,6 +181,13 @@ pub struct Lexer<'a> {
     /// How many interpolated strings are open: `"#{"#{…}"}"` nests the
     /// scanner once per level, so it is bounded.
     interp_depth: usize,
+    /// How many `{` tokens Tcl has open. A Tcl `#` comment inside a braced
+    /// word still ends where that word's `}` closes it.
+    tcl_brace_depth: usize,
+    /// `{` seen inside a Tcl comment while a braced word is open. Tcl's brace
+    /// scanner counts them, so a later comment `}` may only close one of these
+    /// and not the braced word itself.
+    tcl_hidden_braces: usize,
 }
 
 /// The word of a directive line and the condition behind it, without the
@@ -209,6 +216,8 @@ impl<'a> Lexer<'a> {
             at_line_start: true,
             heredocs: Vec::new(),
             interp_depth: 0,
+            tcl_brace_depth: 0,
+            tcl_hidden_braces: 0,
         };
         if src.starts_with(b"#!") {
             lexer.skip_to_newline();
@@ -304,6 +313,62 @@ impl<'a> Lexer<'a> {
     fn skip_to_newline(&mut self) {
         while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
             self.pos += 1;
+        }
+    }
+
+    /// Tcl `#` starts a comment that runs to the line end, but inside a
+    /// braced word `}` still closes that word: `[namespace code {Set… ;#}]`
+    /// ends its braced script at the `}`, not at the newline. Skipping both
+    /// the `}` and `]` left the bracket open, so every following line folded
+    /// into one statement and expression parsing recursed until the stack
+    /// overflowed on `tcllibrary/tcltest/tcltest.tcl`.
+    fn skip_tcl_comment(&mut self) {
+        self.pos += 1;
+        if self.tcl_brace_depth == 0 && self.tcl_hidden_braces == 0 {
+            self.skip_to_newline();
+            return;
+        }
+        while self.pos < self.src.len() {
+            match self.src[self.pos] {
+                b'\n' => return,
+                b'\\' => {
+                    // A brace behind a backslash belongs to the word. A
+                    // backslash-newline continues the comment on the next
+                    // line, as Tcl folds it to a space before parsing.
+                    if self.peek(1) == b'\r' && self.peek(2) == b'\n' {
+                        self.pos += 2;
+                        self.newline();
+                    } else if self.peek(1) == b'\n' {
+                        self.pos += 1;
+                        self.newline();
+                    } else if self.pos + 1 >= self.src.len() {
+                        self.pos += 1;
+                    } else {
+                        self.pos += 2;
+                    }
+                }
+                b'{' => {
+                    // Tcl's braced-word scan counts braces even inside what
+                    // is a comment to the script reader. Keep them so a later
+                    // `}` that balances this one is not mistaken for the end
+                    // of the enclosing braced word.
+                    self.tcl_hidden_braces += 1;
+                    self.pos += 1;
+                }
+                b'}' => {
+                    if self.tcl_hidden_braces > 0 {
+                        self.tcl_hidden_braces -= 1;
+                        self.pos += 1;
+                    } else if self.tcl_brace_depth > 0 {
+                        // This `}` closes a braced word the parser has open:
+                        // emit it instead of hiding it in the comment.
+                        return;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                _ => self.pos += 1,
+            }
         }
     }
 
@@ -426,7 +491,11 @@ impl<'a> Lexer<'a> {
                 }
             }
             if self.lang.line_comments.iter().any(|comment| rest.starts_with(comment.as_bytes())) {
-                self.skip_to_newline();
+                if self.lang.tag == "TCL" {
+                    self.skip_tcl_comment();
+                } else {
+                    self.skip_to_newline();
+                }
                 continue;
             }
             return;
@@ -434,6 +503,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn token(&mut self, kind: Kind, start: usize, line: u32, col: u32) -> Token {
+        if self.lang.tag == "TCL" && kind == Kind::Op {
+            match &self.src[start..self.pos] {
+                b"{" => self.tcl_brace_depth += 1,
+                b"}" => self.tcl_brace_depth = self.tcl_brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
         self.after_value = match kind {
             Kind::Ident | Kind::Num | Kind::Str => true,
             Kind::Op => matches!(self.src[self.pos - 1], b')' | b']' | b'}'),
@@ -705,6 +781,7 @@ impl<'a> Lexer<'a> {
     /// `named_escapes` is set for a Python f-string that is not raw: there
     /// `\N{NAME}` names a character and its braces open no field.
     fn scan_interpolated(&mut self, close: &[u8], interp: Interp, multi_line: bool, named_escapes: bool, braces: usize) -> Vec<(u32, u32)> {
+        let open_line = self.line;
         let mut parts = Vec::new();
         while self.pos < self.src.len() {
             let rest = &self.src[self.pos..];
@@ -794,6 +871,29 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     parts.push(self.balanced_expr(b'{', b'}'));
                 }
+                b'[' if self.lang.tag == "TCL" && interp == Interp::Dollar && self.line == open_line => {
+                    // `[Cat "(? " $eexpr]`: inside a Tcl quoted word a
+                    // `[...]` command substitution is parsed as its own
+                    // script, so a quote in it closes there and not the
+                    // surrounding string. Read as plain text, the inner `"`
+                    // ended the token and left an unmatched `(` that folded
+                    // every following statement into this line. Only a
+                    // substitution completed on the opening line is trusted:
+                    // the shared lexer often enters string mode inside a
+                    // braced word, where a multi-line scan would swallow code.
+                    let at = self.pos;
+                    let (line, line_start, at_line_start) = (self.line, self.line_start, self.at_line_start);
+                    let kept = parts.len();
+                    self.pos += 1;
+                    if !self.scan_tcl_bracket(&mut parts) {
+                        self.pos = at;
+                        self.line = line;
+                        self.line_start = line_start;
+                        self.at_line_start = at_line_start;
+                        parts.truncate(kept);
+                        self.pos += 1;
+                    }
+                }
                 b'$' if interp == Interp::Dollar && self.lang.tag == "SH" && self.peek(1) == b'(' => {
                     // `"$(cmd "arg")"`: the substitution is code of its own, so a
                     // quote inside it closes there and not the string around it.
@@ -851,6 +951,229 @@ impl<'a> Lexer<'a> {
             }
         }
         parts
+    }
+
+    /// Scan a single-line Tcl `[...]` command substitution inside a quoted
+    /// word, from just after its `[` through its matching `]`. Inner quotes and
+    /// braces protect `]` and nested `[...]` nests. The scanner gives up at the
+    /// first newline: the shared lexer often enters string mode inside a braced
+    /// word, where accepting a multi-line substitution would swallow code.
+    /// Variables substituted along the way are added to `parts`.
+    fn scan_tcl_bracket(&mut self, parts: &mut Vec<(u32, u32)>) -> bool {
+        // Frame kinds: `[` command script (bool: a command may start here),
+        // `"` quoted word, `{` braced word.
+        let mut stack: Vec<(u8, bool)> = vec![(b'[', true)];
+        while self.pos < self.src.len() {
+            let top = *stack.last().unwrap();
+            let byte = self.src[self.pos];
+            if top.0 == b'{' {
+                match byte {
+                    b'\\' => {
+                        if self.tcl_escape() {
+                            return false;
+                        }
+                    }
+                    b'{' => {
+                        stack.push((b'{', false));
+                        self.pos += 1;
+                    }
+                    b'}' => {
+                        stack.pop();
+                        self.pos += 1;
+                        if let Some(parent) = stack.last_mut() {
+                            if parent.0 == b'[' {
+                                parent.1 = false;
+                            }
+                        }
+                    }
+                    b'\n' => return false,
+                    _ => self.pos += 1,
+                }
+                continue;
+            }
+            if top.0 == b'"' {
+                match byte {
+                    b'\\' => {
+                        if self.tcl_escape() {
+                            return false;
+                        }
+                    }
+                    b'"' => {
+                        stack.pop();
+                        self.pos += 1;
+                        if let Some(parent) = stack.last_mut() {
+                            if parent.0 == b'[' {
+                                parent.1 = false;
+                            }
+                        }
+                    }
+                    b'[' => {
+                        stack.push((b'[', true));
+                        self.pos += 1;
+                    }
+                    b'$' => {
+                        if !self.tcl_string_dollar(parts) {
+                            return false;
+                        }
+                    }
+                    b'\n' => return false,
+                    _ => self.pos += 1,
+                }
+                continue;
+            }
+            match byte {
+                b'\\' => {
+                    if self.tcl_escape() {
+                        return false;
+                    }
+                    if let Some(frame) = stack.last_mut() {
+                        frame.1 = false;
+                    }
+                }
+                b'\n' => return false,
+                b' ' | b'\t' | b'\r' => self.pos += 1,
+                b'#' if top.1 => {
+                    // A comment runs to the end of the line and hides quotes,
+                    // braces and `]`; reaching that line end aborts the scan.
+                    self.pos += 1;
+                    while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                        if self.src[self.pos] == b'\\' {
+                            if self.tcl_escape() {
+                                return false;
+                            }
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                }
+                b';' => {
+                    self.pos += 1;
+                    if let Some(frame) = stack.last_mut() {
+                        frame.1 = true;
+                    }
+                }
+                b'"' if top.1 => {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.1 = false;
+                    }
+                    stack.push((b'"', false));
+                    self.pos += 1;
+                }
+                b'{' if top.1 => {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.1 = false;
+                    }
+                    stack.push((b'{', false));
+                    self.pos += 1;
+                }
+                b'[' => {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.1 = false;
+                    }
+                    stack.push((b'[', true));
+                    self.pos += 1;
+                }
+                b']' => {
+                    stack.pop();
+                    self.pos += 1;
+                    if stack.is_empty() {
+                        return true;
+                    }
+                    if let Some(parent) = stack.last_mut() {
+                        if parent.0 == b'[' {
+                            parent.1 = false;
+                        }
+                    }
+                }
+                b'$' => {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.1 = false;
+                    }
+                    if !self.tcl_string_dollar(parts) {
+                        return false;
+                    }
+                }
+                _ => {
+                    self.pos += 1;
+                    if let Some(frame) = stack.last_mut() {
+                        frame.1 = false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Skip a Tcl backslash escape. Returns whether it was a line continuation
+    /// (`\` before newline), which is whitespace rather than the start of a
+    /// word.
+    fn tcl_escape(&mut self) -> bool {
+        self.pos += 1;
+        if self.pos >= self.src.len() {
+            return false;
+        }
+        match self.src[self.pos] {
+            b'\r' if self.src.get(self.pos + 1) == Some(&b'\n') => {
+                self.pos += 1;
+                self.newline();
+                true
+            }
+            b'\n' => {
+                self.newline();
+                true
+            }
+            _ => {
+                self.pos += 1;
+                false
+            }
+        }
+    }
+
+    /// A single-line Tcl `$` substitution inside a command substitution.
+    /// Its name is recorded in `parts`, and the scanner advances past it.
+    /// Returns false when the substitution would cross a newline.
+    fn tcl_string_dollar(&mut self, parts: &mut Vec<(u32, u32)>) -> bool {
+        if self.peek(1) == b'{' {
+            self.pos += 2;
+            let body = self.pos;
+            let mut depth = 1usize;
+            while self.pos < self.src.len() {
+                match self.src[self.pos] {
+                    b'\\' => {
+                        if self.tcl_escape() {
+                            return false;
+                        }
+                    }
+                    b'{' => {
+                        depth += 1;
+                        self.pos += 1;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        self.pos += 1;
+                        if depth == 0 {
+                            parts.push((body as u32, (self.pos - 1) as u32));
+                            return true;
+                        }
+                    }
+                    b'\n' => return false,
+                    _ => self.pos += 1,
+                }
+            }
+            return true;
+        } else if is_ident_start(self.peek(1)) || self.peek(1).is_ascii_digit() {
+            self.pos += 1;
+            let start = self.pos;
+            while self.is_ident(self.peek(0)) {
+                self.pos += 1;
+            }
+            if !self.src[start..self.pos].iter().all(|b| b.is_ascii_digit()) {
+                parts.push((start as u32, self.pos as u32));
+            }
+        } else {
+            self.pos += 1;
+        }
+        true
     }
 
     /// Closing `}` of a Shell `${...}` parameter expansion starting right after
