@@ -458,7 +458,8 @@ impl<'a> Walker<'a> {
     /// recorded before its symbol opens.
     pub(crate) fn python_header_calls(&mut self, id: u32) {
         let mut calls = Vec::new();
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
             match self.kind(child) {
                 ":" => break,
                 // `case Point(x=0) if near(p):` calls `near`; the pattern calls nothing.
@@ -468,6 +469,7 @@ impl<'a> Walker<'a> {
                 "call" => calls.push(child),
                 _ => self.python_calls_in(child, &mut calls),
             }
+            child = self.node(child).next_sibling;
         }
         for call in calls {
             self.form(call);
@@ -476,11 +478,14 @@ impl<'a> Walker<'a> {
 
     /// The outermost calls under a node.
     fn python_calls_in(&self, id: u32, out: &mut Vec<u32>) {
-        for child in self.children(id) {
-            match self.kind(child) {
-                "call" => out.push(child),
-                _ => self.python_calls_in(child, out),
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.kind(child) == "call" {
+                out.push(child);
+            } else if self.node(child).first_child != NONE {
+                self.python_calls_in(child, out);
             }
+            child = self.node(child).next_sibling;
         }
     }
 
@@ -3295,43 +3300,120 @@ impl<'a> Walker<'a> {
     /// the name argument of `getattr`, or the key of `globals()["f"]`.
     /// Nothing else is read, so an unrelated string of the same text is not a
     /// reference.
+    fn python_callee_tail(&self, callee: u32) -> Option<&[u8]> {
+        if self.node(callee).first_child == NONE {
+            return Some(self.text(callee));
+        }
+        if self.kind(callee) == "attribute" {
+            let mut last = None;
+            let mut child = self.node(callee).first_child;
+            while child != NONE {
+                if self.node(child).first_child == NONE && !self.is_layout(child) && self.kind(child) != "." {
+                    last = Some(self.text(child));
+                }
+                child = self.node(child).next_sibling;
+            }
+            return last;
+        }
+        None
+    }
+
     pub(crate) fn python_string_refs(&mut self, id: u32) {
         match self.kind(id) {
             "dictionary" => {
-                for item in self.children(id) {
-                    if self.kind(item) != "pair" {
-                        continue;
+                let mut item = self.node(id).first_child;
+                while item != NONE {
+                    if self.kind(item) == "pair" {
+                        let mut value = None;
+                        let mut child = self.node(item).first_child;
+                        while child != NONE {
+                            if !self.is_layout(child) && self.kind(child) != ":" {
+                                value = Some(child);
+                            }
+                            child = self.node(child).next_sibling;
+                        }
+                        if let Some(value) = value {
+                            self.string_reference(value);
+                        }
                     }
-                    let value = self
-                        .children(item)
-                        .into_iter()
-                        .filter(|&child| !self.is_layout(child) && self.kind(child) != ":")
-                        .next_back();
-                    if let Some(value) = value {
-                        self.string_reference(value);
-                    }
+                    item = self.node(item).next_sibling;
                 }
             }
             "call" => {
-                let parts: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&child| !self.is_layout(child) && self.kind(child) != "(" && self.kind(child) != ")")
-                    .collect();
-                let Some(&callee) = parts.first() else { return };
+                let mut callee = None;
+                let mut args = None;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    let k = self.kind(child);
+                    if !self.is_layout(child) && k != "(" && k != ")" {
+                        if callee.is_none() {
+                            callee = Some(child);
+                        }
+                        if args.is_none() && matches!(k, "argument_list" | "arguments") {
+                            args = Some(child);
+                        }
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                let (Some(callee), Some(args)) = (callee, args) else { return };
+                // Fast zero-allocation pre-check: >99% of Python calls are not
+                // one of the framework/reflection hooks below.
+                if let Some(tail) = self.python_callee_tail(callee) {
+                    if !matches!(
+                        tail,
+                        b"import_module"
+                            | b"Depends"
+                            | b"path"
+                            | b"re_path"
+                            | b"url"
+                            | b"relationship"
+                            | b"ForeignKey"
+                            | b"ManyToManyField"
+                            | b"OneToOneField"
+                            | b"Column"
+                            | b"Field"
+                            | b"getattr"
+                            | b"setattr"
+                            | b"hasattr"
+                            | b"delattr"
+                    ) {
+                        return;
+                    }
+                }
                 let name = self.path_of(callee);
-                let Some(&args) = parts.iter().find(|&&child| matches!(self.kind(child), "argument_list" | "arguments")) else {
+                let tail = name.rsplit('.').next().unwrap_or("");
+                if !matches!(
+                    tail,
+                    "import_module"
+                        | "Depends"
+                        | "path"
+                        | "re_path"
+                        | "url"
+                        | "relationship"
+                        | "ForeignKey"
+                        | "ManyToManyField"
+                        | "OneToOneField"
+                        | "Column"
+                        | "Field"
+                        | "getattr"
+                        | "setattr"
+                        | "hasattr"
+                        | "delattr"
+                ) {
                     return;
-                };
-                let values: Vec<u32> = self
-                    .children(args)
-                    .into_iter()
-                    .filter(|&child| !self.is_layout(child) && self.kind(child) != ",")
-                    .collect();
+                }
+                let mut values = Vec::new();
+                let mut arg_child = self.node(args).first_child;
+                while arg_child != NONE {
+                    if !self.is_layout(arg_child) && self.kind(arg_child) != "," {
+                        values.push(arg_child);
+                    }
+                    arg_child = self.node(arg_child).next_sibling;
+                }
                 // `importlib.import_module("a.b")`: the string is the module
                 // the code loads, so it is an import even though no import
                 // statement is written.
-                if name.rsplit('.').next() == Some("import_module") {
+                if tail == "import_module" {
                     if let Some(text) = values.first().and_then(|&value| self.quoted_name(value)) {
                         let line = self.line(id);
                         if !self.facts.imports.iter().any(|import| import.module == text && import.line == line) {
@@ -3343,7 +3425,7 @@ impl<'a> Walker<'a> {
                 // Frameworks take their roots as arguments: a dependency, a
                 // view, a relationship target, a column default. The names are
                 // data in the table, the rule is the argument position.
-                match name.rsplit('.').next().unwrap_or("") {
+                match tail {
                     "Depends" => {
                         if let Some(&arg) = values.first() {
                             self.reference_expr(arg);
@@ -3366,13 +3448,24 @@ impl<'a> Walker<'a> {
                             if self.kind(arg) != "keyword_argument" {
                                 continue;
                             }
-                            let parts: Vec<u32> =
-                                self.children(arg).into_iter().filter(|&child| !self.is_layout(child)).collect();
-                            let (key, value) = match parts.as_slice() {
-                                [key, value] | [key, _, value] => (*key, *value),
+                            let mut parts = [NONE; 3];
+                            let mut count = 0usize;
+                            let mut kc = self.node(arg).first_child;
+                            while kc != NONE {
+                                if !self.is_layout(kc) {
+                                    if count < 3 {
+                                        parts[count] = kc;
+                                    }
+                                    count += 1;
+                                }
+                                kc = self.node(kc).next_sibling;
+                            }
+                            let (key, value) = match count {
+                                2 => (parts[0], parts[1]),
+                                3 => (parts[0], parts[2]),
                                 _ => continue,
                             };
-                            if matches!(self.text_string(key).as_str(), "default" | "onupdate") {
+                            if matches!(self.text(key), b"default" | b"onupdate") {
                                 self.reference_expr(value);
                             }
                         }
@@ -3402,23 +3495,53 @@ impl<'a> Walker<'a> {
                 self.push_call_once(path, line);
             }
             "subscript" => {
-                let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
-                let (Some(&value), Some(&index)) = (parts.first(), parts.get(1)) else { return };
-                let base = self.path_of(value);
-                let base = if base.is_empty() {
-                    self.text_string(value).split('(').next().unwrap_or("").to_string()
-                } else {
-                    base
-                };
-                if !matches!(base.as_str(), "globals" | "locals" | "vars") {
+                let mut value = None;
+                let mut index = None;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if !self.is_layout(child) {
+                        if value.is_none() {
+                            value = Some(child);
+                        } else {
+                            index = Some(child);
+                            break;
+                        }
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                let (Some(value), Some(index)) = (value, index) else { return };
+                let raw = self.text(value);
+                let prefix = raw.split(|&b| b == b'(').next().unwrap_or(b"");
+                if !matches!(prefix, b"globals" | b"locals" | b"vars") {
                     return;
                 }
-                for child in self.children(index) {
-                    self.string_reference(child);
+                let mut idx_child = self.node(index).first_child;
+                while idx_child != NONE {
+                    self.string_reference(idx_child);
+                    idx_child = self.node(idx_child).next_sibling;
                 }
             }
             _ => {}
         }
+    }
+
+    #[inline]
+    fn python_attribute_parts(&self, id: u32) -> Option<(u32, u32)> {
+        let mut object = None;
+        let mut name = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if !self.is_layout(child) {
+                if object.is_none() {
+                    object = Some(child);
+                }
+                if self.kind(child) == "identifier" {
+                    name = Some(child);
+                }
+            }
+            child = self.node(child).next_sibling;
+        }
+        Some((object?, name?))
     }
 
     /// Python member accesses, kept as facts because only the declared
@@ -3428,14 +3551,13 @@ impl<'a> Walker<'a> {
     pub(crate) fn python_property_refs(&mut self, id: u32) {
         match self.kind(id) {
             "attribute" => {
-                let parts: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
-                let (Some(&object), Some(&name)) = (parts.first(), parts.iter().rev().find(|&&child| self.kind(child) == "identifier")) else {
+                let Some((object, name_id)) = self.python_attribute_parts(id) else {
                     return;
                 };
-                let name = self.text_string(name);
-                if name.is_empty() {
+                if self.text(name_id).is_empty() {
                     return;
                 }
+                let name = self.text_string(name_id);
                 let owner = self.python_object_owner(object);
                 let line = self.line(id);
                 self.push_attr(owner, name, ATTR_READ, line);
@@ -3444,20 +3566,20 @@ impl<'a> Walker<'a> {
                 let mut walk = vec![id];
                 while let Some(node) = walk.pop() {
                     if self.kind(node) == "attribute" {
-                        let parts: Vec<u32> =
-                            self.children(node).into_iter().filter(|&child| !self.is_layout(child)).collect();
-                        if let (Some(&object), Some(&name)) =
-                            (parts.first(), parts.iter().rev().find(|&&child| self.kind(child) == "identifier"))
-                        {
-                            let name = self.text_string(name);
-                            if !name.is_empty() {
+                        if let Some((object, name_id)) = self.python_attribute_parts(node) {
+                            if !self.text(name_id).is_empty() {
+                                let name = self.text_string(name_id);
                                 let owner = self.python_object_owner(object);
                                 let line = self.line(node);
                                 self.push_attr(owner, name, ATTR_DELETE, line);
                             }
                         }
                     } else {
-                        walk.extend(self.children(node));
+                        let mut child = self.node(node).first_child;
+                        while child != NONE {
+                            walk.push(child);
+                            child = self.node(child).next_sibling;
+                        }
                     }
                 }
             }
@@ -3471,6 +3593,15 @@ impl<'a> Walker<'a> {
     }
 
     fn python_object_owner(&mut self, object: u32) -> String {
+        if self.node(object).first_child == NONE {
+            let raw = self.text(object);
+            if raw == b"self" {
+                return self.frame().class.clone();
+            }
+            if let Ok(name) = std::str::from_utf8(raw) {
+                return self.python_owner_of_path(name);
+            }
+        }
         let path = self.path_of(object);
         self.python_owner_of_path(&path)
     }
@@ -7717,8 +7848,8 @@ fn dotted_piece(text: &str) -> bool {
             // `xs[1:min(len(xs), n)]`, `for x in a, b`: a slice or an
             // expression list is a run of expressions and every one of them
             // can carry a call. Reading only the first would drop the bound.
-            "slice" | "open_slice" | "subscript_list" | "expression_list" => {
-                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child)).collect();
+            "slice" | "open_slice" | "subscript_list" | "expression_list" | "repr_expression" => {
+                let items: Vec<u32> = self.children(id).into_iter().filter(|&child| !self.is_layout(child) && self.kind(child) != "`").collect();
                 match items.len() {
                     0 => "0".to_string(),
                     1 => self.form(items[0]),
