@@ -489,6 +489,25 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Calls in the target of a Python `with ... as <target>`: the value
+    /// before `as` is formed by the statement, but the target after `as` is
+    /// still an expression whose calls are facts. `with cm() as list(fs())[0]:`
+    /// calls `list` and `fs`, and skipping the whole `as_pattern` dropped them.
+    pub(crate) fn python_as_target_calls(&mut self, id: u32) {
+        if self.facts.tag != "PY" || self.kind(id) != "as_pattern" {
+            return;
+        }
+        let inner = self.children(id);
+        let Some(at) = inner.iter().position(|&child| self.kind(child) == "as") else {
+            return;
+        };
+        for &child in &inner[at + 1..] {
+            if !self.is_layout(child) {
+                let _ = self.form(child);
+            }
+        }
+    }
+
     /// `var Constructor = CreateParameterizedConstructor(t);`: the lexer files
     /// a binding whose value is a capitalised call as an instance of that name,
     /// so a `var` initialised from a factory lost its record (233 rows of one

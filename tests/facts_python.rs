@@ -85,6 +85,26 @@ fn a_with_item_binds_the_name_behind_as() {
 }
 
 #[test]
+fn a_with_target_calls_are_facts() {
+    let body = "def run(cm, f, targets):
+    with cm() as list(targets.values())[0]:
+        pass
+    with cm() as item(f()).attr:
+        pass
+    with cm() as (first(f())[0], second(targets.values())[1]):
+        pass
+";
+    tree(
+        "with-target-calls",
+        body,
+        &[
+            r#"["cm",2"#, r#"["list",2"#, r#"["targets.values",2"#, r#"["item",4"#, r#"["f",4"#,
+            r#"["first",6"#, r#"["f",6"#, r#"["second",6"#, r#"["targets.values",6"#,
+        ],
+    );
+}
+
+#[test]
 fn a_header_calls_from_where_the_function_is_defined() {
     let body = "def outer():
     def inner(a=default(), b: note(1) = 2) -> result():

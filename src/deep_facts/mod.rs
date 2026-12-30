@@ -4990,9 +4990,16 @@ impl<'a> Walker<'a> {
                 if let Some((targets, value)) = bound {
                     self.assignment_event(targets, value, self.line(id), false);
                     for child in self.with_items(id) {
-                        // Python's item is the whole `f() as g`.
+                        // Python's item is the whole `f() as g`. The bound
+                        // value was formed by `assignment_event`; a complex
+                        // target after `as` still carries calls of its own.
+                        if self.kind(child) == "as_pattern" {
+                            self.python_as_target_calls(child);
+                            if self.children(child).first().copied() == bound_value {
+                                continue;
+                            }
+                        }
                         if Some(child) == bound_value
-                            || (self.kind(child) == "as_pattern" && self.children(child).first().copied() == bound_value)
                             || self.is_layout(child)
                             || matches!(self.kind(child), "block" | "statement_block")
                         {
