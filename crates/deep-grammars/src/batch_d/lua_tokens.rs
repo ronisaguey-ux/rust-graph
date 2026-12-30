@@ -94,15 +94,27 @@ struct Cutter<'a> {
 
 /// All tokens of `src`, one after the other and without gaps.
 pub fn cut(src: &[u8]) -> Vec<Token> {
-    let (mut code, mut gaps, mut start) = (Vec::new(), Vec::new(), 0);
+    let mut code = Vec::with_capacity(src.len() / 4 + 8);
+    let mut gaps = Vec::with_capacity(src.len() / 6 + 8);
+    let mut start = 0;
     while start < src.len() {
         let token = next(src, start);
         start = token.end;
         if matches!(token.sort, Sort::Blank | Sort::Comment) { gaps.push(token) } else { code.push(token) }
     }
     let mates = pairs(src, &code);
-    let mut cutter = Cutter { src, code, mates, around: Vec::new(), last: Class::Semicolon, value: false, called: false, declares: false };
-    let (mut index, mut all, mut gaps) = (0, Vec::new(), gaps.into_iter().peekable());
+    let mut all = Vec::with_capacity(code.len() + gaps.len());
+    let mut cutter = Cutter {
+        src,
+        code,
+        mates,
+        around: Vec::with_capacity(32),
+        last: Class::Semicolon,
+        value: false,
+        called: false,
+        declares: false,
+    };
+    let (mut index, mut gaps) = (0, gaps.into_iter().peekable());
     while index < cutter.code.len() {
         let (class, count) = cutter.class(index);
         cutter.follow(class, index);
@@ -149,6 +161,16 @@ impl<'a> Cutter<'a> {
             && matches!(self.last, Class::Comma | Class::Open(Bracket::Table | Bracket::Fields))
     }
 
+    /// A new statement may begin at `index` (inside a block, not expecting an
+    /// expression operand).
+    fn starts_statement(&self, index: usize) -> bool {
+        matches!(self.around.last(), None | Some(None))
+            && (self.value
+                || matches!(self.last, Class::Semicolon | Class::Jump | Class::Declared | Class::Attribute)
+                || (self.last == Class::Keyword
+                    && matches!(self.text(index - 1), b"then" | b"else" | b"do" | b"repeat" | b"end")))
+    }
+
     /// What the tokens from `index` on are, and how many of them are one.
     fn class(&mut self, index: usize) -> (Class, usize) {
         match self.code[index].sort {
@@ -170,9 +192,11 @@ impl<'a> Cutter<'a> {
         }
         match word {
             b"local" if after == b"function" => (Class::Keyword, 2),
-            // Lua 5.5 declares global names too.
-            b"global" if after == b"function" && self.is_name(index + 2) => (Class::Keyword, 2),
-            b"global" if self.is_name(index + 1) || after == b"<" && self.text(index + 3) == b">" && !self.value => (Class::Keyword, 1),
+            // Lua 5.5 declares global names too; outside statement start, `global` is a name.
+            b"global" if self.starts_statement(index) && after == b"function" && self.is_name(index + 2) => (Class::Keyword, 2),
+            b"global" if self.starts_statement(index) && (self.is_name(index + 1) || after == b"<" && self.text(index + 3) == b">") => {
+                (Class::Keyword, 1)
+            }
             b"local" | b"for" | b"in" | b"return" | b"if" | b"while" | b"repeat" => (Class::Keyword, 1),
             b"function" if self.is_name(index + 1) => (Class::Keyword, 1),
             b"function" => (Class::Closure, 1),
@@ -182,7 +206,7 @@ impl<'a> Cutter<'a> {
             b"not" => (Class::Prefix, 1),
             b"and" | b"or" => (level(word).map_or(Class::Other, Class::Infix), 1),
             b"break" => (Class::Jump, 1),
-            b"goto" if self.is_name(index + 1) => (Class::Jump, 2),
+            b"goto" if self.starts_statement(index) && self.is_name(index + 1) => (Class::Jump, 2),
             _ if self.last == Class::Keyword && self.text(index - 1) == b"function" => {
                 let mut end = index + 1;
                 while matches!(self.text(end), b"." | b":") && self.is_name(end + 1) {
@@ -325,6 +349,19 @@ mod tests {
         assert_eq!(only("end a = 1 ) then until b ( c", &[Class::Other]), ["end", ")", "then", "until", "("]);
         assert_eq!(only("goto a ::a:: goto = 1 break global b", &[Class::Jump]), ["goto a", "::a::", "break"]);
         assert_eq!(only("global b; global = 1", &[Class::Declared, Class::Name]), ["b", "global"]);
+    }
+
+    #[test]
+    fn global_and_goto_in_expression_position_stay_names() {
+        let src = "local x = global\nfoo()\nlocal y = goto\nbar()\nlocal z = global < b > c\n";
+        assert_eq!(only(src, &[Class::Name]), ["global", "foo", "goto", "bar", "global", "b", "c"]);
+        assert_eq!(only(src, &[Class::Jump]), [""; 0]);
+        assert_eq!(only(src, &[Class::Attribute]), [""; 0]);
+        let stmt = "global <const> a = 1\nglobal function f() if a then goto done end end\n";
+        assert_eq!(only(stmt, &[Class::Attribute]), ["<const>"]);
+        assert_eq!(only(stmt, &[Class::Declared]), ["a"]);
+        assert_eq!(only(stmt, &[Class::Routine]), ["f"]);
+        assert_eq!(only(stmt, &[Class::Jump]), ["goto done"]);
     }
 
     #[test]

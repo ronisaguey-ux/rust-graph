@@ -39,8 +39,6 @@ pub struct Raw {
     pub end: usize,
 }
 
-const OPERATORS: &[&[u8]] = &[b"...", b"..", b"==", b"~=", b"<=", b">=", b"<<", b">>", b"//", b"::"];
-
 /// The level of an operator that stands between two values.
 pub fn level(op: &[u8]) -> Option<Level> {
     Some(match op {
@@ -59,22 +57,27 @@ pub fn level(op: &[u8]) -> Option<Level> {
     })
 }
 
+#[inline]
 fn at(src: &[u8], index: usize) -> u8 {
     src.get(index).copied().unwrap_or(0)
 }
 
+#[inline]
 fn is_blank(byte: u8) -> bool {
     byte.is_ascii_whitespace() || matches!(byte, 0x0b | 0x00)
 }
 
+#[inline]
 fn starts_word(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
 }
 
+#[inline]
 fn in_word(byte: u8) -> bool {
     starts_word(byte) || byte.is_ascii_digit()
 }
 
+#[inline]
 fn past(src: &[u8], start: usize, holds: impl Fn(u8) -> bool) -> usize {
     src[start..].iter().position(|byte| !holds(*byte)).map_or(src.len(), |length| start + length)
 }
@@ -136,6 +139,24 @@ fn number_end(src: &[u8], start: usize) -> usize {
     }
 }
 
+/// Length of the multi-byte operator starting at `start`, or 1 for a single byte.
+#[inline]
+fn operator_len(src: &[u8], start: usize, first: u8, second: u8) -> usize {
+    match (first, second) {
+        (b'.', b'.') if at(src, start + 2) == b'.' => 3,
+        (b'.', b'.')
+        | (b'=', b'=')
+        | (b'~', b'=')
+        | (b'<', b'=')
+        | (b'>', b'=')
+        | (b'<', b'<')
+        | (b'>', b'>')
+        | (b'/', b'/')
+        | (b':', b':') => 2,
+        _ => 1,
+    }
+}
+
 /// The token at `start`.
 pub fn next(src: &[u8], start: usize) -> Raw {
     let cut = |sort: Sort, end: usize| Raw { sort, start, end: end.clamp(start + 1, src.len()) };
@@ -161,9 +182,8 @@ pub fn next(src: &[u8], start: usize) -> Raw {
             cut(Sort::Number, number_end(src, start))
         }
         (byte, _) if starts_word(byte) => cut(Sort::Word, past(src, start, in_word)),
-        (byte, _) if byte.is_ascii_punctuation() && !matches!(byte, b'\\' | b'!' | b'$' | b'?' | b'@' | b'`') => {
-            let known = OPERATORS.iter().find(|op| src[start..].starts_with(op));
-            cut(Sort::Operator, start + known.map_or(1, |op| op.len()))
+        (byte, second) if byte.is_ascii_punctuation() && !matches!(byte, b'\\' | b'!' | b'$' | b'?' | b'@' | b'`') => {
+            cut(Sort::Operator, start + operator_len(src, start, byte, second))
         }
         _ => cut(Sort::Other, start + 1),
     }
@@ -176,10 +196,10 @@ pub fn next(src: &[u8], start: usize) -> Raw {
 pub fn pairs(src: &[u8], code: &[Raw]) -> Vec<usize> {
     let text = |index: usize| &src[code[index].start..code[index].end];
     let mut mates: Vec<usize> = (0..code.len()).collect();
-    let mut open: Vec<usize> = Vec::new();
+    let mut open: Vec<usize> = Vec::with_capacity(32);
     // Where in `open` each block stands, and whether its `do` or its `then` is
     // still to come.
-    let mut blocks: Vec<(usize, bool)> = Vec::new();
+    let mut blocks: Vec<(usize, bool)> = Vec::with_capacity(16);
     for index in 0..code.len() {
         if code[index].sort == Sort::Operator {
             let opener: &[u8] = match text(index) {
