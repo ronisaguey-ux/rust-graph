@@ -242,3 +242,38 @@ x::T
         r#"["x",5,["c",9,0,[["n","xs"],["k","key",["n","val"]],["n","other"]]]],["x",6,["n","a"]],["x",7,["n","x"]]"#,
     ]);
 }
+
+#[test]
+fn colon_operator_and_where_clause_callables_are_named() {
+    let body = r##"import .Base: +, (:)
+(:)(a::Real, b::Real) = range(a, b)
+function (:)(start::T, step::T, stop::T) where T
+  StepRange(start, step, stop)
+end
+(Array{T, N} where T)(x) = copy(x)
+(PT::Type{Ptr{T}} where T)(x) = bitcast(PT, x)
+"##;
+    let rec = record("callables.jl", body);
+    holds(&rec, &[
+        r#""module":".Base.:","name":"","alias":":""#,
+        r#""name":":","owner":"","file":"callables.jl","line":2,"end_line":2,"kind":"function""#,
+        r#""name":":","owner":"","file":"callables.jl","line":3,"end_line":5,"kind":"function""#,
+        r#""name":"Array","owner":"","file":"callables.jl","line":6,"end_line":6,"kind":"function""#,
+        r#""name":"(::Type)","owner":"","file":"callables.jl","line":7,"end_line":7,"kind":"function""#,
+    ]);
+    assert!(!rec.contains("<anonymous>"), "unexpected anonymous symbol in:
+{rec}");
+}
+
+#[test]
+fn qualified_and_two_arg_include_record_imports() {
+    let body = r##"Base.include("Base.jl")
+include(Core, "optimized_generics.jl")
+Base.include(BaseDocs, "intrinsicsdocs.jl")
+"##;
+    holds(&record("includes.jl", body), &[
+        r#""module":"Base.jl","name":"","alias":"Base.jl","star":true"#,
+        r#""module":"optimized_generics.jl","name":"","alias":"optimized_generics.jl","star":true"#,
+        r#""module":"intrinsicsdocs.jl","name":"","alias":"intrinsicsdocs.jl","star":true"#,
+    ]);
+}

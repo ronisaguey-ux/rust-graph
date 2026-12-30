@@ -3,10 +3,84 @@
 //! Everything in Julia is an expression, so a tree is read in one of two ways:
 //! for its events, or for the value it hands on.
 
-use super::fortran::merged;
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
 use super::julia_tree::{declared, definition, head, signature, Definition, Expr, Node, Path, Try};
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR};
+use crate::json::push_string;
+
+/// Deduplicate and wrap `atoms` without allocating a `HashSet` for small lists.
+fn merged(mut atoms: Vec<String>) -> String {
+    match atoms.len() {
+        0 => "0".to_string(),
+        1 => atoms.swap_remove(0),
+        n if n <= 16 => {
+            let mut kept: Vec<&str> = Vec::with_capacity(n);
+            let mut total = 7usize;
+            for a in &atoms {
+                let s = a.as_str();
+                if !kept.contains(&s) {
+                    kept.push(s);
+                    total += s.len() + 1;
+                }
+            }
+            if kept.len() == 1 {
+                return kept[0].to_string();
+            }
+            let mut out = String::with_capacity(total);
+            out.push_str("[\"m\",[");
+            for (i, s) in kept.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(s);
+            }
+            out.push_str("]]");
+            out
+        }
+        n => {
+            let mut seen = HashSet::with_capacity(n);
+            let mut kept: Vec<&str> = Vec::with_capacity(n);
+            let mut total = 7usize;
+            for a in &atoms {
+                let s = a.as_str();
+                if seen.insert(s) {
+                    kept.push(s);
+                    total += s.len() + 1;
+                }
+            }
+            if kept.len() == 1 {
+                return kept[0].to_string();
+            }
+            let mut out = String::with_capacity(total);
+            out.push_str("[\"m\",[");
+            for (i, s) in kept.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(s);
+            }
+            out.push_str("]]");
+            out
+        }
+    }
+}
+
+fn call_json(index: usize, receiver: &str, args: &[String]) -> String {
+    let args_len: usize = args.iter().map(|a| a.len() + 1).sum();
+    let mut out = String::with_capacity(16 + receiver.len() + args_len);
+    let _ = write!(out, "[\"c\",{index},{receiver},[");
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(arg);
+    }
+    out.push_str("]]");
+    out
+}
 
 pub(crate) struct Writer<'s, S: Sink>(pub &'s mut S);
 
@@ -30,9 +104,20 @@ impl<S: Sink> Writer<'_, S> {
             Node::Try(parts) => self.attempt(parts, None),
             Node::Macro(name, args) if args.iter().any(structured) => {
                 let index = self.0.call(name.clone(), expr.line);
-                let plain: Vec<String> =
-                    args.iter().map(|arg| if structured(arg) { "0".to_string() } else { self.merge(arg) }).collect();
-                self.0.event(&format!("[\"x\",{},[\"c\",{index},0,[{}]]]", expr.line, plain.join(",")));
+                let mut buf = String::with_capacity(32 + args.len() * 8);
+                let _ = write!(buf, "[\"x\",{},[\"c\",{index},0,[", expr.line);
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        buf.push(',');
+                    }
+                    if structured(arg) {
+                        buf.push('0');
+                    } else {
+                        buf.push_str(&self.merge(arg));
+                    }
+                }
+                buf.push_str("]]]");
+                self.0.event(&buf);
                 args.iter().filter(|arg| structured(arg)).for_each(|arg| self.statement(arg));
             }
             Node::Do(call, body) => {
@@ -119,7 +204,9 @@ impl<S: Sink> Writer<'_, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.0.event(&format!("[\"x\",{line},{value}]"));
+            let mut buf = String::with_capacity(14 + value.len());
+            let _ = write!(buf, "[\"x\",{line},{value}]");
+            self.0.event(&buf);
         }
     }
 
@@ -127,8 +214,17 @@ impl<S: Sink> Writer<'_, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.0.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        let names_len: usize = names.iter().map(|n| n.len() + 3).sum();
+        let mut buf = String::with_capacity(20 + names_len + value.len());
+        let _ = write!(buf, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            push_string(&mut buf, name);
+        }
+        let _ = write!(buf, "],{value},{}]", u8::from(weak));
+        self.0.event(&buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -163,7 +259,7 @@ impl<S: Sink> Writer<'_, S> {
             Node::Macro(name, args) => {
                 let index = self.0.call(name.clone(), expr.line);
                 let args = self.arguments(args, None);
-                atoms.push(format!("[\"c\",{index},0,[{}]]", args.join(",")));
+                atoms.push(call_json(index, "0", &args));
             }
             Node::Pipe(left, right) => {
                 let input = self.merge(left);
@@ -323,10 +419,16 @@ impl<S: Sink> Writer<'_, S> {
 
     fn called(&mut self, callee: &Expr, input: Option<String>, args: &[Expr], atoms: &mut Vec<String>) {
         let callee = callee.bare();
-        if let ([Expr { node: Node::Text(file), .. }], Some("include")) = (args, callee.path().as_deref()) {
-            let (module, alias) = (file.clone(), file.clone());
-            let import = Import { line: callee.line, module, alias, kind: IMPORT_STAR, ..Import::default() };
-            return self.0.facts().imports.push(import);
+        if callee.path().as_deref().is_some_and(|path| path == "include" || path.ends_with(".include")) {
+            let file = match args {
+                [Expr { node: Node::Text(file), .. }] | [_, Expr { node: Node::Text(file), .. }] => Some(file),
+                _ => None,
+            };
+            if let Some(file) = file {
+                let (module, alias) = (file.clone(), file.clone());
+                let import = Import { line: callee.line, module, alias, kind: IMPORT_STAR, ..Import::default() };
+                return self.0.facts().imports.push(import);
+            }
         }
         let (path, receiver, line) = match &callee.node {
             Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
@@ -347,7 +449,7 @@ impl<S: Sink> Writer<'_, S> {
         };
         let index = self.0.call(path, line);
         let args = self.arguments(args, input);
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", args.join(",")));
+        atoms.push(call_json(index, &receiver, &args));
     }
 
     fn arguments(&mut self, args: &[Expr], input: Option<String>) -> Vec<String> {
