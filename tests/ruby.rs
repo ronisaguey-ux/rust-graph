@@ -299,3 +299,20 @@ end
         r#""caller":"mixins_autoload.rb:Demo.run","callee":"mixins_autoload.rb:M4.m4""#,
     ]);
 }
+
+/// `extend self` and `include self` add no basis: a module does not mix itself in.
+#[test]
+fn self_mixins_are_not_bases() {
+    let body = r#"module Utils
+  extend self
+  include self
+  prepend self
+  def help; end
+end
+"#;
+    let json = record("self_mixin.rb", body);
+    holds(&json, &[
+        r#""name":"Utils","owner":"","file":"self_mixin.rb","line":1,"end_line":6,"kind":"class","lang":"RB","params":[]"#,
+    ]);
+    assert!(!json.contains(r#""bases""#), "self was recorded as a base: {json}");
+}
