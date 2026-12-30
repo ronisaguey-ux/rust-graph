@@ -274,6 +274,96 @@ func f() {
 }
 
 #[test]
+fn a_switch_case_guard_calls_are_read() {
+    let body = r#"func Main(x int) {
+	switch {
+	case isWebhookRef(x):
+	}
+	switch x {
+	case compareSVM(x):
+	}
+}
+func isWebhookRef(x int) bool { return x > 0 }
+func compareSVM(x int) bool { return x > 0 }
+"#;
+    both(
+        "case_guards",
+        body,
+        &[r#"["isWebhookRef",4"#, r#"["compareSVM",7"#],
+    );
+}
+
+#[test]
+fn a_function_value_in_a_literal_or_assignment_is_a_reference() {
+    let body = r#"func Main() {
+	register(rankMemory)
+	arr := []func(){rankMemory, rankPID}
+	m := map[string]func(){key: rankOther}
+	fn := rankBare
+	_ = arr
+	_ = m
+	_ = fn
+}
+func register(f func()) {}
+func rankMemory() {}
+func rankPID() {}
+func rankOther() {}
+func rankBare() {}
+"#;
+    both(
+        "function_values",
+        body,
+        &[
+            r#"["register",3"#,
+            r#"["rankMemory",3"#,
+            r#"["rankPID",4"#,
+            r#"["rankOther",5"#,
+            r#"["rankBare",6"#,
+        ],
+    );
+    for reader in ["--lexer", "--deep"] {
+        let graph = build("function_values", body, Some(reader));
+        assert!(!graph.contains(r#"["key",5"#), "{reader} records a literal key as a call:\n{graph}");
+    }
+}
+
+#[test]
+fn a_call_in_an_index_assignment_target_is_read() {
+    let body = r#"var target = map[int]int{}
+func Main(x int) {
+	target[helper(x)] = other()
+}
+func helper(x int) int { return x }
+func other() int { return 1 }
+"#;
+    both(
+        "index_target",
+        body,
+        &[r#"["helper",4"#, r#"["other",4"#],
+    );
+    for reader in ["--lexer", "--deep"] {
+        let graph = build("index_target", body, Some(reader));
+        assert!(!graph.contains(r#"["target",4"#), "{reader} records the target as a call:\n{graph}");
+    }
+}
+
+#[test]
+fn a_call_value_in_a_map_literal_is_a_call() {
+    let body = r#"func Main() {
+	m := map[string]bool{"a": shouldHaveOrphanFinalizer(1), "b": other(2)}
+	_ = m
+}
+func shouldHaveOrphanFinalizer(x int) bool { return true }
+func other(x int) bool { return true }
+"#;
+    both(
+        "map_call_values",
+        body,
+        &[r#"["shouldHaveOrphanFinalizer",3"#, r#"["other",3"#],
+    );
+}
+
+#[test]
 fn untyped_composite_literal_in_binary_and_paren_expressions() {
     let body = r#"func f(s [1]int, items [][1]int) {
 	_ = s == {1}

@@ -690,6 +690,52 @@ impl<'a> Walker<'a> {
         self.event("[\"b\"]");
     }
 
+    /// Calls and value references inside a Go assignment target's index
+    /// expressions (and parenthesised/selector wrappers around them). The
+    /// target's own name is a binding, not a reference.
+    fn go_target_refs(&mut self, id: u32) {
+        if self.is_layout(id) {
+            return;
+        }
+        match self.kind(id) {
+            "expression_list" | "parenthesized_expression" => {
+                for child in self.children(id) {
+                    if !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | "," | ":") {
+                        self.go_target_refs(child);
+                    }
+                }
+            }
+            "index_expression" | "index_list_expression" => {
+                let children = self.children(id);
+                if let Some(&object) = children.first() {
+                    self.go_target_refs(object);
+                }
+                for &child in children.iter().skip(1) {
+                    if self.kind(child) == "index" {
+                        for inner in self.children(child) {
+                            if self.is_layout(inner) || matches!(self.kind(inner), "[" | "]" | ":" | ",") {
+                                continue;
+                            }
+                            self.decl_value(inner);
+                            self.note_value_refs(inner);
+                        }
+                    }
+                }
+            }
+            "selector_expression" => {
+                if let Some(&object) = self.children(id).first() {
+                    self.go_target_refs(object);
+                }
+            }
+            "unary_expression" => {
+                for child in self.children(id) {
+                    self.go_target_refs(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// `a, b := f()`, `x = y`, `xs[i] += 1`.
     pub(crate) fn go_assign(&mut self, id: u32) {
         let children = self.children(id);
@@ -701,6 +747,11 @@ impl<'a> Walker<'a> {
                 )
         });
         let Some(at) = split else { return };
+        for &child in &children[..at] {
+            if !self.is_layout(child) && self.kind(child) != "," {
+                self.go_target_refs(child);
+            }
+        }
         let operator = self.text(children[at]);
         let is_define = operator == b":=";
         let weak = !matches!(operator, b"=" | b":=");
@@ -802,6 +853,7 @@ impl<'a> Walker<'a> {
                         let next = self.node(ec).next_sibling;
                         if self.kind(ec) != "," {
                             let v = self.decl_value(ec);
+                            self.note_value_refs(ec);
                             if !v.is_empty() {
                                 if rhs_index > 0 && v != "0" {
                                     let rhs_line = self.line(ec);
@@ -823,6 +875,7 @@ impl<'a> Walker<'a> {
                     }
                 } else {
                     let v = self.decl_value(c);
+                    self.note_value_refs(c);
                     if !v.is_empty() {
                         if rhs_index > 0 && v != "0" {
                             let rhs_line = self.line(c);
@@ -1014,6 +1067,9 @@ impl<'a> Walker<'a> {
         let mut rhs_index = 0usize;
         for &rhs in &rhs_nodes {
             let v = self.decl_value(rhs);
+            if is_go {
+                self.note_value_refs(rhs);
+            }
             if !v.is_empty() {
                 if is_go && rhs_index > 0 && v != "0" {
                     let rhs_line = self.line(rhs);
@@ -1409,6 +1465,11 @@ impl<'a> Walker<'a> {
             return String::new();
         }
         let kind = self.kind(id);
+        // A composite or map literal names the functions stored in its elements,
+        // wherever the literal stands (assignment, return, argument, header).
+        if self.language.name == "go" && matches!(kind, "composite_literal" | "literal_value") {
+            self.note_value_refs(id);
+        }
         // A call is a call in the flow form the lexer writes: the index into
         // the symbol's call table, with the names and arguments beside it.
         // A call is the whole value: the lexer writes `["c",index,recv,args]`
@@ -9219,6 +9280,32 @@ fn dotted_piece(text: &str) -> bool {
             self.note_comprehension_locals(id);
         }
         match kind {
+            // A composite literal's type is not a value: only its elements are.
+            "composite_literal" if self.language.name == "go" => {
+                for child in self.children(id) {
+                    if self.kind(child) == "literal_value" {
+                        self.note_value_refs(child);
+                    }
+                }
+            }
+            // `{ key: value }`: the key names a field or a map key, the value
+            // is the expression that may hold a function value.
+            "keyed_element" if self.language.name == "go" => {
+                let children = self.children(id);
+                let colon = children
+                    .iter()
+                    .position(|&child| self.kind(child) == ":" || self.text_string(child) == ":");
+                if let Some(colon) = colon {
+                    for &child in &children[colon + 1..] {
+                        if !self.is_layout(child) {
+                            self.note_value_refs(child);
+                        }
+                    }
+                }
+            }
+            // A function literal's parameter names are bindings, not references;
+            // its body is read as its own symbol.
+            "func_literal" if self.language.name == "go" => {}
             "identifier" | "simple_identifier" | "variable_name" | "name" | "shorthand_property_identifier" => {
                 let text = self.leaf_name(id).unwrap_or_else(|| self.text_string(id));
                 let name = text.trim_start_matches('$');
@@ -9227,7 +9314,10 @@ fn dotted_piece(text: &str) -> bool {
                 }
             }
             _ if self.language.name == "objc" && self.objc_scope_refs(id) => {}
-            _ if self.kinds.calls.contains(&kind) || kind == "method_invocation" => {
+            _ if self.kinds.calls.contains(&kind)
+                || kind == "method_invocation"
+                || (self.language.name == "go" && kind == "call_expression") =>
+            {
                 // The callee is a call; only the arguments are values.
                 for child in self.children(id) {
                     if matches!(self.kind(child), "arguments" | "argument_list" | "call_arguments" | "value_arguments") {
