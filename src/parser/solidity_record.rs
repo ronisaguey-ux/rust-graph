@@ -35,10 +35,13 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn typed(&mut self, name: &str, of: Option<&Expr>) {
         let class = of.and_then(Expr::path);
-        let class = class.as_deref().and_then(|class| class.rsplit('.').next()).map(str::to_string);
-        let known = self.types.entry(name.to_string()).or_insert_with(|| class.clone());
-        if *known != class {
-            *known = None;
+        let class = class.as_deref().and_then(|class| class.rsplit('.').next());
+        if let Some(known) = self.types.get_mut(name) {
+            if known.as_deref() != class {
+                *known = None;
+            }
+        } else {
+            self.types.insert(name.to_string(), class.map(str::to_string));
         }
     }
 
@@ -92,8 +95,17 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        use std::fmt::Write;
+        let mut out = String::with_capacity(24 + value.len() + names.len() * 12);
+        let _ = write!(out, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&quoted(name));
+        }
+        let _ = write!(out, "],{value},{}]", u8::from(weak));
+        self.sink.event(&out);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -230,8 +242,17 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
         };
         let index = self.sink.call(path, line);
-        let values: Vec<String> = args.iter().map(|arg| self.argument(arg)).collect();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        use std::fmt::Write;
+        let mut out = String::with_capacity(16 + receiver.len() + args.len() * 12);
+        let _ = write!(out, "[\"c\",{index},{receiver},[");
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&self.argument(arg));
+        }
+        out.push_str("]]");
+        atoms.push(out);
     }
 
     /// `value`, `name: value`

@@ -206,3 +206,41 @@ fn a_base_that_others_share_is_asked_after_them() {
     ];
     all("diamond", &files, &facts, &[]);
 }
+
+#[test]
+fn self_parameter_resolves_attached_library_calls() {
+    let files = [
+        (
+            "lib.sol",
+            "library Arrays { function unsafeAccess(uint256[] storage arr, uint256 pos) internal pure returns (uint256) { return pos; } }
+library Bytes { function slice(bytes memory data, uint256 start) internal pure returns (bytes memory) { return data; } }
+",
+        ),
+        (
+            "heap.sol",
+            "import {Arrays, Bytes} from \"./lib.sol\";
+library Heap {
+    using Arrays for *;
+    using Bytes for bytes;
+    struct Tree { uint256[] tree; }
+    function own() internal pure {}
+    function pop(Tree storage self, bytes memory raw) internal pure {
+        self.tree.unsafeAccess(0);
+        raw.slice(1);
+    }
+    function trim(bytes memory self) internal pure {
+        self.slice(1);
+        this.own();
+    }
+}
+",
+        ),
+    ];
+    let facts = [
+        r#"["self.tree.unsafeAccess",8,"lib.sol:Arrays.unsafeAccess",null,0]"#,
+        r#"["raw.slice",9,"lib.sol:Bytes.slice",null,0]"#,
+        r#"["self.slice",12,"lib.sol:Bytes.slice",null,0]"#,
+        r#"["self.own",13,"heap.sol:Heap.own",null,0]"#,
+    ];
+    all("self_using_for", &files, &facts, &[r#"["self.tree.unsafeAccess",8,null"#, r#"["self.slice",12,null"#]);
+}
