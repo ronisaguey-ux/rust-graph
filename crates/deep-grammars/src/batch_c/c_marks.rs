@@ -738,10 +738,12 @@ impl Shaper {
             next = self.mates[next] + 1;
         }
         let declares = |kind: Kind| kind == IDENT || is_type_word(kind) || is_specifier(kind);
-        matches!(self.kind(at + 1), IDENT | KW_CASE | KW_DEFAULT)
+        let c23 = self.kind(at + 1) == LBRACKET && self.mates[at + 1] + 1 == self.mates[at] && self.kind(at + 2) == IDENT;
+        (matches!(self.kind(at + 1), IDENT | KW_CASE | KW_DEFAULT) || c23)
             && declares(self.kind(next))
             && match self.before(at, 1) {
                 KW_TYPEDEF => true,
+                STR if self.before(at, 2) == KW_EXTERN => true,
                 LPAREN | COMMA => around == LPAREN,
                 EOF | SEMI | LBRACE | RBRACE | RBRACKET => around != LPAREN,
                 _ => false,
