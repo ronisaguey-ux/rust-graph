@@ -11,23 +11,28 @@
 //! of later slices and by the tests here.
 #![allow(dead_code)]
 
-// The C, C++ and Objective-C grammars, included by path for the same reason as
-// Python and JavaScript: `deep-grammars` compiles the one copy, and a second
-// copy here would be a fork. Their `batch_c` helpers are reached through
-// `super`, so the files keep working in either crate.
+// When the `deep` feature is enabled, `deep-grammars` is already compiled as a
+// separate crate against the same `deep-rt` runtime; re-exporting its modules
+// avoids compiling every grammar a second time inside `rust-graph`. When only
+// `parser` is enabled (`rust-graph-deep-scan`), include them by path.
+#[cfg(feature = "deep")]
+pub use deep_grammars::{batch_a, batch_b, batch_c, batch_d, batch_e, batch_f, javascript, python};
+#[cfg(not(feature = "deep"))]
 #[path = "../../crates/deep-grammars/src/batch_a/mod.rs"]
 pub mod batch_a;
+#[cfg(not(feature = "deep"))]
 #[path = "../../crates/deep-grammars/src/batch_b/mod.rs"]
 pub mod batch_b;
+#[cfg(not(feature = "deep"))]
 #[path = "../../crates/deep-grammars/src/batch_c/mod.rs"]
 pub mod batch_c;
-// The scripting and table grammars: every language the lexer knows and this
-// package has a grammar for takes the CST path. Written once, in
-// `deep-grammars`, and compiled here by path like the C family.
+#[cfg(not(feature = "deep"))]
 #[path = "../../crates/deep-grammars/src/batch_d/mod.rs"]
 pub mod batch_d;
+#[cfg(not(feature = "deep"))]
 #[path = "../../crates/deep-grammars/src/batch_e/mod.rs"]
 pub mod batch_e;
+#[cfg(not(feature = "deep"))]
 #[path = "../../crates/deep-grammars/src/batch_f/mod.rs"]
 pub mod batch_f;
 // The runtime lives once, in `crates/deep-rt`: one lexer, one pair pass, one
@@ -46,6 +51,7 @@ mod java_tests;
 // The one JavaScript grammar: the same file `deep-grammars` compiles against
 // its runtime shim, so the two paths can never drift apart again. Its own
 // tests are in `javascript_tests`, beside this include.
+#[cfg(not(feature = "deep"))]
 #[path = "../../crates/deep-grammars/src/javascript.rs"]
 pub mod javascript;
 #[cfg(test)]
@@ -54,6 +60,7 @@ pub mod json;
 pub mod json_grammar;
 // The one Python grammar: the same file `deep-grammars` compiles against
 // its runtime shim, so the two paths can never drift apart again.
+#[cfg(not(feature = "deep"))]
 #[path = "../../crates/deep-grammars/src/python.rs"]
 pub mod python;
 pub mod rust;
