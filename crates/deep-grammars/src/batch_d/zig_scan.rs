@@ -58,15 +58,21 @@ fn quoted(src: &[u8], start: usize) -> (Sort, usize) {
     (Sort::Broken, end.min(src.len()))
 }
 
-/// Lines of `\\` text that follow each other are one text.
+/// Lines of `\\` text that follow each other (including across `//` comments)
+/// are one text.
 fn lines(src: &[u8], start: usize) -> usize {
     let mut end = line(src, start);
+    let mut at = end;
     loop {
-        let next = past(src, end, is_blank);
-        if !src[next..].starts_with(b"\\\\") {
+        let next = past(src, at, is_blank);
+        if src[next..].starts_with(b"\\\\") {
+            end = line(src, next);
+            at = end;
+        } else if src[next..].starts_with(b"//") {
+            at = line(src, next);
+        } else {
             return end;
         }
-        end = line(src, next);
     }
 }
 
@@ -161,6 +167,10 @@ mod tests {
         assert_eq!(words("\"a\nb"), [(Sort::Broken, "\"a"), (Sort::Word, "b")]);
         assert_eq!(words("@\"a b\".c")[0], (Sort::Word, "@\"a b\""));
         assert_eq!(words("\\\\a \"\n  \\\\b\n;"), [(Sort::Text, "\\\\a \"\n  \\\\b"), (Sort::Sign, ";")]);
+        assert_eq!(
+            words("\\\\a\n  // mid\n  \\\\b\n  // after\n;"),
+            [(Sort::Text, "\\\\a\n  // mid\n  \\\\b"), (Sort::Comment, "// after"), (Sort::Sign, ";")]
+        );
     }
 
     #[test]

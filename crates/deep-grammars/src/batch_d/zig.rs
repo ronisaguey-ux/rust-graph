@@ -164,7 +164,7 @@ rust_graph_deep::grammar! { ZIG {
     callconv_clause: "callconv" paren_expression,
     parameters: "(" [(parameter %? ",")] ")",
     parameter: ["comptime"] ["noalias"] (_name_and_type | "...") ["..."],
-    _name_and_type: FIELD_NAME _expression | _expression,
+    _name_and_type: &(FIELD_NAME | LABEL_NAME) (FIELD_NAME | LABEL_NAME) _expression | _expression,
 
     container_declaration: ["packed" | "bitpack" | "extern"] ("struct" | "union" | "opaque") [paren_expression] container_body | "enum" [paren_expression] [container_body],
     container_body: "{" _container_item* "}",
@@ -342,7 +342,7 @@ pub fn lex_zig(c: &mut Cursor) -> Kind {
                 kind => kind,
             };
             // `[a.len: 0]` names no field.
-            if kind != IDENT || c.peek() != b':' || c.previous() == DOT {
+            if !matches!(kind, IDENT | KW_NULL | KW_TRUE | KW_FALSE | KW_UNDEFINED) || c.peek() != b':' || c.previous() == DOT {
                 return kind;
             }
             c.bump();
