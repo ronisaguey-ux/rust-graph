@@ -8,13 +8,15 @@ use super::d_tree::{Expr, Module, Node, Routine, Try, Type};
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
     /// The type of each name that is declared with one: none if it is not the
     /// same in all of the file.
     types: BTreeMap<String, Option<String>>,
+    /// Declared field names of the enclosing class, for `this.f` <-> `f` symmetry.
+    fields: BTreeSet<String>,
     /// What the `return`s of the closure being read have handed on. None in a
     /// method.
     handed: Option<Vec<String>>,
@@ -26,7 +28,7 @@ fn is_value(body: &[Expr]) -> bool {
         [] => true,
         [only] => matches!(
             only.node,
-            Node::Constant | Node::Name(_) | Node::Merge(_) | Node::Member(..) | Node::Call(..) | Node::Index(..) | Node::Pair(..)
+            Node::Constant | Node::Name(_) | Node::Merge(_) | Node::Member(..) | Node::Call(..) | Node::Index(..) | Node::Pair(..) | Node::Instance(..)
         ),
         _ => false,
     }
@@ -46,7 +48,10 @@ fn reads_it(items: &[Expr]) -> bool {
 }
 
 /// The function that `def f = { ... }` or `ext.f = { ... }` declares.
-fn defined<'e>(target: &Expr, value: &'e Expr) -> Option<(String, &'e Routine)> {
+fn defined<'e>(target: &Expr, mut value: &'e Expr) -> Option<(String, &'e Routine)> {
+    while let Node::Instance(inner, _) = &value.node {
+        value = inner;
+    }
     let Node::Routine(routine) = &value.node else { return None };
     let name = match &target.node {
         Node::Declared(_, name) => name.clone(),
@@ -56,12 +61,49 @@ fn defined<'e>(target: &Expr, value: &'e Expr) -> Option<(String, &'e Routine)> 
     routine.name.is_none().then_some((name, routine))
 }
 
-/// The type of what `new A(b)` makes: only a type has a capital letter.
-fn made(value: &Expr) -> Option<String> {
-    let Node::Call(callee, _) = &value.node else { return None };
-    let path = callee.path()?;
+/// True when `path`'s leaf name looks like a JVM type (starts with uppercase).
+fn is_type_path(path: &str) -> bool {
     let last = path.rsplit('.').next().unwrap_or_default();
-    last.starts_with(|first: char| first.is_uppercase()).then_some(path)
+    last.starts_with(|first: char| first.is_uppercase())
+}
+
+/// Extract a type path from a class-argument expression (`Foo`, `a.b.Foo`, or `Foo.class`).
+fn type_arg(arg: &Expr) -> Option<String> {
+    let path = arg.path()?;
+    let path = path.strip_suffix(".class").unwrap_or(&path);
+    is_type_path(path).then(|| path.to_string())
+}
+
+/// The type of `new A(b)`, `(A) x`, `x as A`, or Spock `Mock(A)` / `Stub(A)` / `Spy(A)`.
+fn made(value: &Expr) -> Option<String> {
+    match &value.node {
+        Node::Instance(_, args) => args.first().and_then(Expr::path),
+        Node::Call(callee, args) => {
+            let path = callee.path()?;
+            if is_type_path(&path) {
+                if matches!(path.as_str(), "Mock" | "Stub" | "Spy") {
+                    for arg in args {
+                        match &arg.node {
+                            Node::Pair(k, v) if matches!(&k.node, Node::Declared(_, name) if name == "type") => {
+                                if let Some(ty) = type_arg(v) {
+                                    return Some(ty);
+                                }
+                            }
+                            _ => {
+                                if let Some(ty) = type_arg(arg) {
+                                    return Some(ty);
+                                }
+                            }
+                        }
+                    }
+                    return None;
+                }
+                return Some(path);
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// The path that the calls before a dot start from: `a` for `a.b().c(d)`.
@@ -81,7 +123,7 @@ fn origin(callee: &Expr) -> String {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: BTreeMap::new(), handed: None };
+        let mut writer = Writer { sink, types: BTreeMap::new(), fields: BTreeSet::new(), handed: None };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
         writer.sink.facts().vars.extend(known);
@@ -154,7 +196,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             Node::Branch(arms) => self.branch(arms, |writer, arm| writer.last(arm)),
             Node::Try(parts) => self.attempt(parts, |writer, body| writer.last(body)),
-            Node::Name(_) | Node::Merge(_) | Node::Member(..) | Node::Call(..) | Node::Index(..) | Node::Pair(..) => {
+            Node::Name(_) | Node::Merge(_) | Node::Member(..) | Node::Call(..) | Node::Index(..) | Node::Pair(..) | Node::Instance(..) => {
                 self.hand_on(Some(expr), expr.line);
             }
             Node::Routine(routine) if routine.name.is_none() => self.hand_on(Some(expr), expr.line),
@@ -227,7 +269,8 @@ impl<'s, S: Sink> Writer<'s, S> {
                 self.last(expr);
                 atoms.extend(std::mem::replace(&mut self.handed, around).unwrap_or_default());
             }
-            Node::Instance(..) | Node::Routine(_) | Node::Type(_) => self.statement(expr),
+            Node::Instance(inner, _) => self.value(inner, atoms),
+            Node::Routine(_) | Node::Type(_) => self.statement(expr),
             Node::While(..) | Node::Return(_) | Node::Import(_) => self.statement(expr),
         }
     }
@@ -286,9 +329,19 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn contain(&mut self, of: &Type, expr: &Expr) {
         let bases = of.bases.iter().filter_map(Expr::path).collect();
         let around = self.handed.take();
+        let prev_fields = std::mem::take(&mut self.fields);
         if let Some(name) = &of.name {
             self.sink.contain(name.clone(), bases, expr.line);
             self.expose();
+        }
+        for item in &of.body {
+            let field = match &item.node {
+                Node::Assign(field, _, _) => &**field,
+                _ => item,
+            };
+            if let Node::Declared(_, name) = &field.node {
+                self.fields.insert(name.clone());
+            }
         }
         for item in &of.body {
             self.statement(item);
@@ -304,6 +357,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         if of.name.is_some() {
             self.sink.close(expr.end);
         }
+        self.fields = prev_fields;
         self.handed = around;
     }
 
@@ -390,7 +444,18 @@ impl<'s, S: Sink> Writer<'s, S> {
             // `this(a)` in a constructor calls another one.
             Node::Name(name) if name == "self" => ("this".to_string(), "0".to_string(), callee.line),
             Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
-            Node::Member(base, name, line) => (callee.path().unwrap_or_else(|| format!(".{name}")), self.merge(base), *line),
+            Node::Member(base, name, line) => {
+                let path = match &base.node {
+                    Node::Instance(_, ty_args) => ty_args
+                        .first()
+                        .and_then(Expr::path)
+                        .map(|ty| format!("{ty}.{name}"))
+                        .or_else(|| callee.path())
+                        .unwrap_or_else(|| format!(".{name}")),
+                    _ => callee.path().unwrap_or_else(|| format!(".{name}")),
+                };
+                (path, self.merge(base), *line)
+            }
             // `f(x)(y)`: what is called has no name to follow.
             _ => {
                 self.value(callee, atoms);
@@ -435,11 +500,26 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.bind(&names, &value, expr.line, weak);
         match &target.node {
             Node::Declared(None, name) => self.typed(name, made),
-            Node::Name(name) if !self.types.contains_key(name) => self.typed(name, made),
+            Node::Name(name) => {
+                if !self.types.contains_key(name) {
+                    self.typed(name, made.clone());
+                }
+                if self.fields.contains(name) {
+                    let self_name = format!("self.{name}");
+                    if !self.types.contains_key(&self_name) {
+                        self.typed(&self_name, made);
+                    }
+                }
+            }
             Node::Member(..) => {
                 if let Some(path) = target.path().filter(|path| path.starts_with("self.") && path.matches('.').count() == 1) {
                     if !self.types.contains_key(&path) {
-                        self.typed(&path, made);
+                        self.typed(&path, made.clone());
+                    }
+                    if let Some(bare) = path.strip_prefix("self.") {
+                        if self.fields.contains(bare) && !self.types.contains_key(bare) {
+                            self.typed(bare, made);
+                        }
                     }
                 }
             }
