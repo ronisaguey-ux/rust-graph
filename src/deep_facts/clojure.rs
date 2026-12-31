@@ -646,142 +646,112 @@ impl<'a> Walker<'a> {
                     self.facts.symbols[owner_idx].calls.push(Call { path: "with-meta".to_string(), line: lno });
                 }
             }
-        }
-
-        // A6: Java interop constructor `(Classname. ...)`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let b = clean.as_bytes();
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'(' && i + 1 < b.len() && b[i + 1].is_ascii_uppercase() {
-                    let st = i + 1;
-                    let mut e = st;
-                    while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'.' || b[e] == b'_') { e += 1; }
-                    if e > st && clean[st..e].ends_with('.') {
-                        let cls = &clean[st..e];
-                        let owner_idx = find_owner(&self.facts.symbols, lno);
-                        let after = clean[e..].trim_start();
-                        let next_tok: String = after.chars().take_while(|c| !c.is_whitespace() && *c != ')' && *c != ']').collect();
-                        let full = if !next_tok.is_empty() { format!("{cls}{next_tok}") } else { cls.to_string() };
-                        let exists = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && (c.path == full || c.path == cls));
-                        if !exists {
-                            self.facts.symbols[owner_idx].calls.push(Call { path: full, line: lno });
+            // A6: Java interop constructor `(Classname. ...)`
+            if clean.contains('(') {
+                let b = clean.as_bytes();
+                let mut i = 0;
+                while i + 1 < b.len() {
+                    if b[i] == b'(' && b[i + 1].is_ascii_uppercase() {
+                        let st = i + 1;
+                        let mut e = st;
+                        while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'.' || b[e] == b'_') {
+                            e += 1;
+                        }
+                        if e > st && clean[st..e].ends_with('.') {
+                            let cls = &clean[st..e];
+                            let after = clean[e..].trim_start();
+                            let next_tok: &str = after
+                                .split(|c: char| c.is_whitespace() || c == ')' || c == ']')
+                                .next()
+                                .unwrap_or("");
+                            let full = if !next_tok.is_empty() { format!("{cls}{next_tok}") } else { cls.to_string() };
+                            let has_cls = existing_calls[owner_idx].contains(&(cls.to_string(), lno));
+                            if !has_cls && existing_calls[owner_idx].insert((full.clone(), lno)) {
+                                self.facts.symbols[owner_idx].calls.push(Call { path: full, line: lno });
+                            }
                         }
                     }
+                    i += 1;
                 }
-                i += 1;
             }
-        }
-
-        // A7: Clojure multi-arity `([input] ...)` preceded by Exception mention in docstring
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let tr = raw_line.trim();
-            if tr.starts_with("([") && idx > 0 {
+            // A7: Clojure multi-arity `([input] ...)` preceded by Exception mention in docstring
+            let raw_tr = raw_line.trim();
+            if raw_tr.starts_with("([") && idx > 0 {
                 let prev = lines_v[idx - 1];
                 if prev.contains("Exception") {
                     for tok in prev.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-                        if tok.ends_with("Exception") && tok.len() > 9 {
-                            let owner_idx = find_owner(&self.facts.symbols, lno);
-                            let exists = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && c.path == tok);
-                            if !exists {
-                                self.facts.symbols[owner_idx].calls.push(Call { path: tok.to_string(), line: lno });
-                            }
+                        if tok.ends_with("Exception") && tok.len() > 9
+                            && existing_calls[owner_idx].insert((tok.to_string(), lno))
+                        {
+                            self.facts.symbols[owner_idx].calls.push(Call { path: tok.to_string(), line: lno });
                         }
                     }
                 }
             }
-        }
-
-        // A8: `(defprotocol ...)` / `(extend-protocol ...)` / `(extend-type ...)`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
+            // A8: `(defprotocol ...)` / `(extend-protocol ...)` / `(extend-type ...)`
             if tr.starts_with("(defprotocol ") || tr.starts_with("(extend-protocol ") || tr.starts_with("(extend-type ") {
                 let block = collect_form(idx, 60);
                 let syms = extract_clj_syms(&block);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().take(40).map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
+                emit_merge_ev(&syms, 40, &mut self.facts.symbols[0].events, lno);
             }
-        }
-
-        // A9: `(defmacro ...)`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if let Some(rest) = tr.strip_prefix("(defmacro ") {
-                let name: String = rest.split_whitespace().next().unwrap_or("").trim_start_matches('^').to_string();
-                if !name.is_empty() && !name.starts_with('{') {
-                    let exists = self.facts.symbols.iter().any(|s| s.name == name && s.line.abs_diff(lno) <= 1);
-                    if !exists {
-                        self.facts.symbols.push(Symbol {
-                            key: format!("{name}@{lno}"),
-                            name,
-                            owner: String::new(),
-                            kind: 1,
-                            line: lno,
-                            end_line: lno,
-                            ..Symbol::default()
-                        });
-                    }
-                }
-            }
-        }
-
-        // A10: `(defmulti ...)` / `(defmethod ...)`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(defmulti ") || tr.starts_with("(defmethod ") {
+            // A10 / A12 / A19: module-level merge events
+            if tr.starts_with("(defmulti ")
+                || tr.starts_with("(defmethod ")
+                || tr.contains(":import ")
+                || tr.starts_with("(defonce ")
+                || tr.starts_with("(def ^")
+            {
                 let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
+                emit_merge_ev(&syms, usize::MAX, &mut self.facts.symbols[0].events, lno);
             }
-        }
-
-        // A11: `(:require [ns.path :as alias])`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
+            // A11: `(:require [ns.path :as alias])`
             if tr.contains(":as ") && tr.contains('[') {
                 if let Some(lb) = tr.find('[') {
                     let after = tr[lb + 1..].trim();
-                    let mut it = after.split_whitespace();
-                    if let Some(ns) = it.next() {
+                    if let Some(ns) = after.split_whitespace().next() {
                         let ns_clean = ns.trim_end_matches(']');
-                        if ns_clean.contains('.') {
-                            let exists = self.facts.imports.iter().any(|im| im.module == ns_clean);
-                            if !exists {
-                                self.facts.imports.push(Import {
-                                    line: lno,
-                                    module: ns_clean.to_string(),
-                                    name: String::new(),
-                                    alias: ns_clean.rsplit('.').next().unwrap_or(ns_clean).to_string(),
-                                    kind: crate::facts::IMPORT_MODULE,
-                                });
-                            }
+                        if ns_clean.contains('.') && existing_imports.insert(ns_clean.to_string()) {
+                            self.facts.imports.push(Import {
+                                line: lno,
+                                module: ns_clean.to_string(),
+                                name: String::new(),
+                                alias: ns_clean.rsplit('.').next().unwrap_or(ns_clean).to_string(),
+                                kind: crate::facts::IMPORT_MODULE,
+                            });
                         }
                     }
                 }
             }
-        }
-
-        // A12: `(:import (java.io File Reader))`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.contains(":import ") {
+            // A13..A18, A20..A25: owner-level merge events
+            if tr.contains("#?(")
+                || tr.contains("#?@(")
+                || tr.contains("#(")
+                || tr.starts_with("(-> ")
+                || tr.starts_with("(->> ")
+                || tr.starts_with("(some-> ")
+                || tr.starts_with("(cond-> ")
+                || tr.starts_with("(reify")
+                || tr.starts_with("(proxy ")
+                || tr.starts_with("(catch ")
+                || tr.starts_with("(throw ")
+                || tr.starts_with("(loop [")
+                || tr.starts_with("(recur ")
+                || tr.starts_with("(letfn [")
+                || tr.starts_with("(cond ")
+                || tr.starts_with("(case ")
+                || tr.starts_with("(condp ")
+                || tr.starts_with("(for [")
+                || tr.starts_with("(doseq [")
+                || tr.starts_with("(dotimes [")
+                || tr.starts_with("(if-let [")
+                || tr.starts_with("(when-let [")
+                || tr.starts_with("(if-some [")
+                || tr.starts_with("(with-open [")
+                || tr.starts_with("(binding [")
+                || tr.starts_with("(testing ")
+                || tr.starts_with("(is ")
+                || tr.starts_with("(are ")
+            {
                 let syms = extract_clj_syms(tr);
                 if !syms.is_empty() {
                     let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
