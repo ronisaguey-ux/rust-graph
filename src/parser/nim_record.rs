@@ -20,6 +20,8 @@ pub(crate) struct Writer<'s, S: Sink> {
     params: HashSet<String>,
     /// The routine being read stores into `result`.
     results: bool,
+    /// Top-level local names exposed by an `export` statement.
+    exported: HashSet<String>,
 }
 
 /// True for what a statement reads part by part instead of as one value.
@@ -45,7 +47,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
         let mut defined = HashSet::new();
         program.defines(&mut defined);
-        Writer { sink, defined, params: HashSet::new(), results: false }.statement(program);
+        Writer { sink, defined, params: HashSet::new(), results: false, exported: HashSet::new() }.statement(program);
     }
 
     /// Reads an expression for its events.
@@ -106,7 +108,8 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     /// `export a` hands on what the module `a` offers, `export a.b` one name of
-    /// it. An import without an alias is one that goes on to who imports this.
+    /// it, and `export x` a name imported with `from` or defined in this module.
+    /// An import without an alias is one that goes on to who imports this.
     fn export(&mut self, name: &Expr, line: u32) {
         let Some(path) = name.path() else { return };
         let imports = &mut self.sink.facts().imports;
@@ -117,15 +120,34 @@ impl<'s, S: Sink> Writer<'s, S> {
                 Some(module) => Import { line, module: module.module.clone(), name: name.to_string(), alias: name.to_string(), kind: IMPORT_MODULE },
                 None => return,
             },
-            _ => return,
+            (None, None) => match imports.iter().find(|import| import.alias == path && !import.name.is_empty()) {
+                Some(named) => Import {
+                    line,
+                    module: named.module.clone(),
+                    name: named.name.clone(),
+                    alias: named.alias.clone(),
+                    kind: IMPORT_MODULE,
+                },
+                None => {
+                    for symbol in &mut self.sink.facts().symbols {
+                        if symbol.owner.is_empty() && symbol.name == path {
+                            symbol.visibility = VIS_PUBLIC;
+                        }
+                    }
+                    self.exported.insert(path);
+                    return;
+                }
+            },
         };
         imports.push(handed);
     }
 
     /// Whether other modules can use what was just opened.
     fn expose(&mut self, exported: bool) {
-        if let Some(symbol) = self.sink.facts().symbols.last_mut().filter(|_| exported) {
-            symbol.visibility = VIS_PUBLIC;
+        if let Some(symbol) = self.sink.facts().symbols.last_mut() {
+            if exported || (symbol.owner.is_empty() && self.exported.contains(&symbol.name)) {
+                symbol.visibility = VIS_PUBLIC;
+            }
         }
     }
 
@@ -188,6 +210,11 @@ impl<'s, S: Sink> Writer<'s, S> {
             return self.effect(value, line);
         }
         self.results |= names.iter().any(|name| name == "result" || name.starts_with("result."));
+        if names.len() == 1 {
+            let one = quoted(&names[0]);
+            self.sink.event(&format!("[\"a\",{line},[{one}],{value},{}]", u8::from(weak)));
+            return;
+        }
         let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
         self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
     }
@@ -329,8 +356,12 @@ impl<'s, S: Sink> Writer<'s, S> {
         let mut names = Vec::new();
         routine.params.iter().for_each(|param| param.declared(&mut names));
         // A routine in another one sees what that one is handed.
-        let within = self.params.iter().chain(&names).cloned().collect();
-        let params = std::mem::replace(&mut self.params, within);
+        let params = if names.is_empty() && self.params.is_empty() {
+            HashSet::new()
+        } else {
+            let within = self.params.iter().chain(&names).cloned().collect();
+            std::mem::replace(&mut self.params, within)
+        };
         let results = std::mem::replace(&mut self.results, false);
         self.sink.open_in(name, String::new(), names, expr.line);
         self.expose(routine.exported);

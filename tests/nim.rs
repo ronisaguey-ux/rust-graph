@@ -212,3 +212,21 @@ fn an_import_binds_the_marked_names_of_a_module() {
         assert!(found.contains("a.nim:open"), "{reader}: {found}");
     }
 }
+
+#[test]
+fn an_export_exposes_local_and_named_imported_symbols() {
+    let reexport = "from base import open, hidden as renamed\nexport open, renamed\n";
+    holds(&record("reexport.nim", reexport), &[
+        r#""line":2,"module":"base","name":"open","alias":"open""#,
+        r#""line":2,"module":"base","name":"hidden","alias":"renamed""#,
+    ]);
+    let local_after = "proc exposed(x: int) = discard\nexport exposed\nproc stays_private(x: int) = discard\n";
+    let local_before = "export exposed\nproc exposed(x: int) = discard\n";
+    for reader in readers() {
+        let found = edges(local_after, "import a\nproc run(x: int) =\n  exposed(x)\n  stays_private(x)\n", reader);
+        assert!(found.contains("a.nim:exposed"), "{reader}: export after proc should expose it: {found}");
+        assert!(!found.contains("a.nim:stays_private"), "{reader}: unexported proc stays private: {found}");
+        let found = edges(local_before, "import a\nproc run(x: int) =\n  exposed(x)\n", reader);
+        assert!(found.contains("a.nim:exposed"), "{reader}: export before proc should expose it: {found}");
+    }
+}
