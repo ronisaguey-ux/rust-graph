@@ -588,12 +588,17 @@ fn declared(names: Vec<Expr>) -> Vec<Expr> {
     names.iter().filter_map(|name| Some(Expr::declared(name.path()?.as_bytes(), name.line))).collect()
 }
 
-/// The finished COBOL program tree and its constant string initializers.
+/// The finished COBOL program tree, its constant string initializers and the
+/// named descendants of each data group.
 pub(crate) struct CobolProgram {
     pub body: Expr,
     /// `(value, decl_line)` for each data item with a string `VALUE`, so Data
     /// Division structural links at `decl_line` do not invalidate `CALL` targets.
     pub fixed: HashMap<String, (String, u32)>,
+    /// Each data item's named subordinate items, in declaration order.
+    pub groups: HashMap<String, Vec<String>>,
+    /// Data Division hierarchy links, which are declarations, not moves.
+    pub links: HashMap<u32, Vec<String>>,
 }
 
 /// Expands `PERFORM a THRU b` ranges into intermediate paragraphs and links
@@ -707,6 +712,10 @@ pub(crate) struct Items {
     last: u32,
     /// The text each data item starts with, and its declaration line.
     pub fixed: HashMap<String, (String, u32)>,
+    /// Each data group's named descendants, in declaration order.
+    pub groups: HashMap<String, Vec<String>>,
+    /// The names of each Data Division hierarchy link, by line.
+    links: HashMap<u32, Vec<String>>,
     /// Active Data Division group hierarchy (`01`..`49`).
     levels: Vec<(u8, String)>,
     /// Immediately preceding non-88/non-66 data item (parent of level `88`).
@@ -875,6 +884,14 @@ impl Items {
         }
     }
 
+    /// A Data Division hierarchy link: declares a relation, is not a move.
+    fn link(&mut self, at: At, named: Vec<Expr>, value: Vec<Expr>) {
+        for name in named.iter().filter_map(Expr::path) {
+            self.links.entry(at.line).or_default().push(name);
+        }
+        self.push(at.assign(named, value, false));
+    }
+
     /// `05 a REDEFINES b PIC X VALUE 'c'.`
     pub(crate) fn data(&mut self, level: u8, mut parts: Vec<Part>, at: At) {
         copies(&mut parts).into_iter().for_each(|copy| self.push(copy));
@@ -893,21 +910,24 @@ impl Items {
                     self.fixed.insert(name.clone(), (text.clone(), at.line));
                 }
                 if !other.is_empty() {
-                    self.push(at.assign(named, other, false));
+                    self.link(at, named, other);
                 } else if let Some(parent) = parent {
-                    self.push(at.assign(named, vec![at.expr(Node::Name(parent))], false));
+                    self.link(at, named, vec![at.expr(Node::Name(parent))]);
                 } else if level == 1 {
                     if let Some(file) = self.current_file.clone() {
                         self.record_file_link(name.clone(), file.clone());
-                        self.push(at.assign(named, vec![at.expr(Node::Name(file))], false));
+                        self.link(at, named, vec![at.expr(Node::Name(file))]);
                     }
+                }
+                for (_, ancestor) in &self.levels {
+                    self.groups.entry(ancestor.clone()).or_default().push(name.clone());
                 }
                 self.levels.push((level, name.clone()));
                 self.last_data = Some(name);
             }
             88 => {
                 if let (Some(_), Some(parent)) = (name, self.last_data.clone()) {
-                    self.push(at.assign(named, vec![at.expr(Node::Name(parent))], false));
+                    self.link(at, named, vec![at.expr(Node::Name(parent))]);
                 }
             }
             77 => {
@@ -917,7 +937,7 @@ impl Items {
                     self.fixed.insert(name.clone(), (text.clone(), at.line));
                 }
                 if !other.is_empty() {
-                    self.push(at.assign(named, other, false));
+                    self.link(at, named, other);
                 }
                 self.last_data = Some(name);
             }
@@ -927,7 +947,7 @@ impl Items {
                     self.fixed.insert(name, (text.clone(), at.line));
                 }
                 if !other.is_empty() {
-                    self.push(at.assign(named, other, false));
+                    self.link(at, named, other);
                 }
             }
         }
@@ -946,6 +966,6 @@ impl Items {
         for item in &mut self.done {
             resolve_expr(item, &self.top_units, &self.top_record_files);
         }
-        CobolProgram { body: Expr::body(self.done, 1, end), fixed: self.fixed }
+        CobolProgram { body: Expr::body(self.done, 1, end), fixed: self.fixed, groups: self.groups, links: self.links }
     }
 }
