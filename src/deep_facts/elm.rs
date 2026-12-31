@@ -21,7 +21,7 @@ impl Walker<'_> {
 
     /// The lines of a block, without what separates or encloses them.
     fn elm_lines(&self, id: u32, depth: u32) -> Vec<Expr> {
-        let lines = self.children(id).into_iter().filter(|part| !self.children(*part).is_empty());
+        let lines = self.children(id).into_iter().filter(|part| self.node(*part).first_child != NONE);
         lines.map(|part| self.elm_declaration(part, depth)).collect()
     }
 
@@ -36,13 +36,16 @@ impl Walker<'_> {
 
     /// The bracket after the `exposing` among `parts`.
     fn elm_exposing(&self, parts: &[u32], depth: u32) -> Option<Expr> {
-        let inner = self.children(self.elm_find(parts, "exposing")?);
-        self.elm_find(&inner, "group").map(|names| self.elm_bracket(names, depth))
+        let exposing = self.elm_find(parts, "exposing")?;
+        self.child_of_kind(exposing, "group").map(|names| self.elm_bracket(names, depth))
     }
 
     fn elm_declaration(&self, id: u32, depth: u32) -> Expr {
         let (parts, line, end) = (self.children(id), self.line(id), self.end_line(id));
-        let assigned = || self.elm_value(&self.children(self.elm_find(&parts, "assigned")?), depth);
+        let assigned = || {
+            let node = self.elm_find(&parts, "assigned")?;
+            self.child_of_kind(node, "expression").map(|value| self.elm_expression(value, depth))
+        };
         let node = match self.kind(id) {
             "module_header" => module(self.elm_exposing(&parts, depth)),
             "import_declaration" => {

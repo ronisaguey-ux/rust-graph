@@ -108,9 +108,11 @@ pub struct Cutter {
 
 impl Default for Cutter {
     fn default() -> Self {
+        let mut frames = Vec::with_capacity(16);
+        frames.push(Frame::new(Bracket::Block, 0));
         Cutter {
-            frames: vec![Frame::new(Bracket::Block, 0)],
-            queue: VecDeque::new(),
+            frames,
+            queue: VecDeque::with_capacity(8),
             opening: false,
             header: false,
             other: false,
@@ -119,6 +121,22 @@ impl Default for Cutter {
             spaced: true,
             column: 1,
         }
+    }
+}
+
+impl Cutter {
+    /// Resets state for a new file while reusing existing heap buffers.
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.frames.push(Frame::new(Bracket::Block, 0));
+        self.queue.clear();
+        self.opening = false;
+        self.header = false;
+        self.other = false;
+        self.operand = false;
+        self.closed = false;
+        self.spaced = true;
+        self.column = 1;
     }
 }
 
