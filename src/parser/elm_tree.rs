@@ -28,16 +28,21 @@ pub(crate) enum Item {
     Other,
 }
 
+/// The operator of Haskell that does the same, when spelled differently.
+fn mapped(name: &str) -> Option<&'static str> {
+    match name {
+        "|>" => Some("&"),
+        "<|" => Some("$"),
+        "<<" => Some("."),
+        "::" => Some(":"),
+        "//" => Some("/"),
+        _ => None,
+    }
+}
+
 /// The operator of Haskell that does the same.
 fn known(name: &str) -> &str {
-    match name {
-        "|>" => "&",
-        "<|" => "$",
-        "<<" => ".",
-        "::" => ":",
-        "//" => "/",
-        _ => name,
-    }
+    mapped(name).unwrap_or(name)
 }
 
 fn operator(name: &str, line: u32) -> Expr {
@@ -55,11 +60,22 @@ fn composed(parts: &mut Vec<Vec<Expr>>, items: &mut Vec<Expr>) {
     }
 }
 
-fn chain(values: Vec<Expr>, line: u32, end: u32) -> Expr {
+fn chain(mut values: Vec<Expr>, line: u32, end: u32) -> Expr {
     if values.len() < 2 {
         return values.into_iter().next().unwrap_or_else(|| Expr::nothing(line, end));
     }
-    let (mut items, mut parts) = (Vec::new(), vec![Vec::new()]);
+    if !values.iter().any(|value| matches!(&value.node, Node::Operator(name) if name == ">>")) {
+        for value in &mut values {
+            if let Node::Operator(name) = &mut value.node {
+                if let Some(replacement) = mapped(name) {
+                    name.clear();
+                    name.push_str(replacement);
+                }
+            }
+        }
+        return Expr::new(Node::Chain(values), line, end);
+    }
+    let (mut items, mut parts) = (Vec::with_capacity(values.len()), vec![Vec::new()]);
     for value in values {
         let Node::Operator(name) = &value.node else {
             parts.last_mut().expect("one part is always open").push(value);
@@ -99,54 +115,49 @@ pub(crate) fn expression(pieces: Vec<Piece>, line: u32, end: u32) -> Expr {
     chain(values, line, end)
 }
 
-/// What stands between two commas of `items`.
-fn parts(items: Vec<Item>) -> Vec<Vec<Item>> {
-    let mut parts = vec![Vec::new()];
-    for item in items {
-        match item {
-            Item::Comma => parts.push(Vec::new()),
-            item => parts.last_mut().expect("one part is always open").push(item),
-        }
-    }
-    parts
-}
-
 /// `(a, b)`, `[a, b]`
 pub(crate) fn group(items: Vec<Item>) -> Node {
-    let part = |part: Vec<Item>| {
-        let mut values = part.into_iter().filter_map(|item| match item {
-            Item::Value(value) => Some(value),
-            Item::All(line) => Some(Expr::new(Node::All, line, line)),
-            _ => None,
-        });
-        let first = values.next()?;
-        let rest: Vec<Expr> = values.collect();
-        if rest.is_empty() {
-            return Some(first);
+    let mut out = Vec::new();
+    let mut values: Vec<Expr> = Vec::new();
+    let flush = |values: &mut Vec<Expr>, out: &mut Vec<Expr>| match values.len() {
+        0 => {}
+        1 => out.push(values.pop().expect("one value")),
+        _ => {
+            let (line, end) = (values[0].line, values[values.len() - 1].end);
+            out.push(Expr::new(Node::Items(std::mem::take(values)), line, end));
         }
-        let (line, end) = (first.line, rest[rest.len() - 1].end);
-        Some(Expr::new(Node::Items([first].into_iter().chain(rest).collect()), line, end))
     };
-    Node::Items(parts(items).into_iter().filter_map(part).collect())
+    for item in items {
+        match item {
+            Item::Comma => flush(&mut values, &mut out),
+            Item::Value(value) => values.push(value),
+            Item::All(line) => values.push(Expr::new(Node::All, line, line)),
+            _ => {}
+        }
+    }
+    flush(&mut values, &mut out);
+    Node::Items(out)
 }
 
 /// `{a = 1}`, `{r | a = 1}`, `{a, b}`
 pub(crate) fn record(items: Vec<Item>, line: u32) -> Node {
     let (mut base, mut fields) = (None, Vec::new());
-    for part in parts(items) {
-        let mut values = Vec::new();
-        for item in part {
-            match item {
-                Item::Bar if fields.is_empty() && base.is_none() => base = values.pop(),
-                Item::Value(value) => values.push(value),
-                _ => {}
-            }
+    let mut values: Vec<Expr> = Vec::new();
+    let flush = |values: &mut Vec<Expr>, fields: &mut Vec<(String, Option<Expr>)>| {
+        let mut iter = values.drain(..);
+        if let Some(Expr { node: Node::Name(name), .. }) = iter.next() {
+            fields.push((name, iter.next()));
         }
-        let mut values = values.into_iter();
-        if let Some(Expr { node: Node::Name(name), .. }) = values.next() {
-            fields.push((name, values.next()));
+    };
+    for item in items {
+        match item {
+            Item::Comma => flush(&mut values, &mut fields),
+            Item::Bar if fields.is_empty() && base.is_none() => base = values.pop(),
+            Item::Value(value) => values.push(value),
+            _ => {}
         }
     }
+    flush(&mut values, &mut fields);
     Node::Record(Box::new(base.unwrap_or_else(|| Expr::nothing(line, line))), fields)
 }
 

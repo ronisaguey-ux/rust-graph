@@ -165,3 +165,124 @@ wrap n u = u
     ];
     all("imports", &files, &facts, &[]);
 }
+
+#[test]
+fn default_imports_resolve_without_explicit_import() {
+    let files = [
+        (
+            "src/Main.elm",
+            "module Main exposing (main)
+main x =
+    let
+        a = List.map identity x
+        b = String.fromInt (Tuple.first ( 1, 2 ))
+        c = Maybe.withDefault 0 (Just 1)
+        d = Ok (Err Nothing)
+        e = Cmd.none
+        f = Platform.Sub.batch []
+        g = not True
+        h = secret 1
+    in
+    ( a, b, c, d, e, f, g, h )
+",
+        ),
+        (
+            "src/Shadow.elm",
+            "module Shadow exposing (run)
+import Custom as String
+not x = x
+run x = String.fromInt (not x)
+",
+        ),
+        (
+            "src/Custom.elm",
+            "module Custom exposing (fromInt)
+fromInt x = x
+",
+        ),
+        (
+            "src/Basics.elm",
+            "module Basics exposing (identity, not)
+identity x = x
+not b = b
+secret x = x
+",
+        ),
+        (
+            "src/List.elm",
+            "module List exposing (List, map)
+type List a = List a
+map f xs = xs
+",
+        ),
+        (
+            "src/Maybe.elm",
+            "module Maybe exposing (Maybe(..), withDefault)
+type Maybe a = Just a | Nothing
+withDefault d m = d
+",
+        ),
+        (
+            "src/Result.elm",
+            "module Result exposing (Result(..))
+type Result e v = Ok v | Err e
+",
+        ),
+        (
+            "src/String.elm",
+            "module String exposing (String, fromInt)
+type String = String
+fromInt n = n
+",
+        ),
+        (
+            "src/Tuple.elm",
+            "module Tuple exposing (first)
+first p = p
+",
+        ),
+        (
+            "src/Platform/Cmd.elm",
+            "module Platform.Cmd exposing (Cmd, none)
+type Cmd msg = Cmd
+none = Cmd
+",
+        ),
+        (
+            "src/Platform/Sub.elm",
+            "module Platform.Sub exposing (Sub, batch)
+type Sub msg = Sub
+batch xs = xs
+",
+        ),
+    ];
+    let facts = [
+        r#"["List.map",4,"src/List.elm:map",null,0]"#,
+        r#"["identity",4,"src/Basics.elm:identity",null,0]"#,
+        r#"["String.fromInt",5,"src/String.elm:fromInt",null,0]"#,
+        r#"["Tuple.first",5,"src/Tuple.elm:first",null,0]"#,
+        r#"["Maybe.withDefault",6,"src/Maybe.elm:withDefault",null,0]"#,
+        r#"["Just",6,"src/Maybe.elm:Just",null,0]"#,
+        r#"["Ok",7,"src/Result.elm:Ok",null,0]"#,
+        r#"["Err",7,"src/Result.elm:Err",null,0]"#,
+        r#"["Nothing",7,"src/Maybe.elm:Nothing",null,0]"#,
+        r#"["Cmd.none",8,"src/Platform/Cmd.elm:none",null,0]"#,
+        r#"["Platform.Sub.batch",9,"src/Platform/Sub.elm:batch",null,0]"#,
+        r#"["not",10,"src/Basics.elm:not",null,0]"#,
+        r#"["secret",11,null,null,0]"#,
+        // Explicit import and local definition shadow default imports.
+        r#"["String.fromInt",4,"src/Custom.elm:fromInt",null,0]"#,
+        r#"["not",4,"src/Shadow.elm:not",null,0]"#,
+    ];
+    all("default_imports", &files, &facts, &[]);
+}
+
+#[test]
+fn elm_parameter_names_like_fn_and_func_are_not_keyword_calls() {
+    let body = "module A exposing (apply)
+apply fn func x = fn (func x)
+";
+    let audited = build("keyword_calls", &[("a.elm", body)], None);
+    assert!(audited.contains(r#""fallbacks":0"#), "unexpected fallback:\n{audited}");
+    assert!(audited.contains(r#""keyword_call":0"#), "unexpected keyword_call:\n{audited}");
+}
