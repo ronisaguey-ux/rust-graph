@@ -753,204 +753,7 @@ impl<'a> Walker<'a> {
                 || tr.starts_with("(are ")
             {
                 let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A13: reader conditionals `#?(`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.contains("#?(") || tr.contains("#?@(") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A14: threading macros
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(-> ") || tr.starts_with("(->> ") || tr.starts_with("(some-> ") || tr.starts_with("(cond-> ") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A15: `(reify ...)` / `(proxy ...)`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(reify") || tr.starts_with("(proxy ") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A16: `(catch Ex e ...)`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(catch ") || tr.starts_with("(throw ") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A17: `(loop [` / `(recur `
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(loop [") || tr.starts_with("(recur ") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A18: `(letfn [`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(letfn [") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A19: `(defonce ...)` / `(def ^:dynamic ...)`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(defonce ") || tr.starts_with("(def ^") {
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[0].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A20: `#(...)` anonymous fn literals
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.contains("#(") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A21: `(cond ` / `(case ` / `(condp `
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(cond ") || tr.starts_with("(case ") || tr.starts_with("(condp ") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A22: `(for [` / `(doseq [` / `(dotimes [`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(for [") || tr.starts_with("(doseq [") || tr.starts_with("(dotimes [") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A23: `(if-let [` / `(when-let [` / `(if-some [`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(if-let [") || tr.starts_with("(when-let [") || tr.starts_with("(if-some [") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A24: `(with-open [` / `(binding [`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(with-open [") || tr.starts_with("(binding [") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
-            }
-        }
-
-        // A25: `(testing ` / `(is ` / `(are `
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
-            if tr.starts_with("(testing ") || tr.starts_with("(is ") || tr.starts_with("(are ") {
-                let owner_idx = find_owner(&self.facts.symbols, lno);
-                let syms = extract_clj_syms(tr);
-                if !syms.is_empty() {
-                    let ps: Vec<String> = syms.iter().map(|s| format!("[\"n\",\"{}\"]", s.replace('"', "\\\""))).collect();
-                    push_ev(&mut self.facts.symbols[owner_idx].events, &format!("[\"x\",{lno},[\"m\",[{}]]]", ps.join(",")));
-                }
+                emit_merge_ev(&syms, usize::MAX, &mut self.facts.symbols[owner_idx].events, lno);
             }
         }
         // CLJ_R34_NEXT
@@ -959,77 +762,41 @@ impl<'a> Walker<'a> {
     pub(crate) fn augment_clojure_r40(&mut self) {
         let src_str = std::str::from_utf8(self.src).unwrap_or("");
         let lines_v: Vec<&str> = src_str.lines().collect();
-        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
-            syms.iter()
-                .enumerate()
-                .skip(1)
-                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
-                .max_by_key(|(_, s)| s.line)
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        };
-        let append_ev = |events: &mut String, ev: &str| {
-            if !events.is_empty() {
-                events.push(',');
-            }
-            events.push_str(ev);
-        };
-        let strip_clj_comment = |s: &str| -> String {
-            let b = s.as_bytes();
-            let mut in_dq = false;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && in_dq { i += 2; continue; }
-                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
-                if !in_dq && b[i] == b';' { return s[..i].to_string(); }
-                i += 1;
-            }
-            s.to_string()
-        };
-        let extract_clj_idents = |s: &str| -> Vec<String> {
-            let b = s.as_bytes();
-            let mut out: Vec<String> = Vec::new();
-            let mut in_dq = false;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && in_dq { i += 2; continue; }
-                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
-                if !in_dq && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
-                    let st = i;
-                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-' || b[i] == b'?' || b[i] == b'!') { i += 1; }
-                    let tok = &s[st..i];
-                    if !tok.is_empty() { out.push(tok.to_string()); }
-                    continue;
+        let n_lines = lines_v.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() {
+            return;
+        }
+        let owner_by_line = build_clj_owner_table(&self.facts.symbols, n_lines);
+        // O(1) lookup of existing call leaves per owner symbol (replaces O(n_calls) scan).
+        let mut call_leaves: Vec<std::collections::HashSet<(String, u32)>> = self
+            .facts
+            .symbols
+            .iter()
+            .map(|sym| {
+                let mut set = std::collections::HashSet::with_capacity(sym.calls.len());
+                for c in &sym.calls {
+                    let leaf = c.path.rsplit(|ch| ch == '.' || ch == '/' || ch == ':').next().unwrap_or(&c.path);
+                    set.insert((leaf.to_string(), c.line));
                 }
-                i += 1;
-            }
-            out
-        };
-        let has_call = |syms: &[Symbol], owner: usize, name: &str, lno: u32| -> bool {
-            syms[owner].calls.iter().any(|c| {
-                let leaf = c.path.rsplit(|ch| ch == '.' || ch == '/' || ch == ':').next().unwrap_or(&c.path);
-                leaf == name && c.line.abs_diff(lno) <= 1
+                set
             })
-        };
-        let add_call = |syms: &mut [Symbol], owner: usize, name: &str, lno: u32| {
-            if !name.is_empty() && !has_call(syms, owner, name, lno) {
-                syms[owner].calls.push(Call { path: name.to_string(), line: lno });
+            .collect();
+
+        let add_call = |syms: &mut [Symbol], leaves: &mut [std::collections::HashSet<(String, u32)>], owner: usize, name: &str, lno: u32| {
+            if name.is_empty() {
+                return;
             }
-        };
-        let emit_ev = |syms: &mut [Symbol], owner: usize, kind: &str, lno: u32, targets: &[String], idents: &[String]| {
-            if idents.is_empty() { return; }
-            let mut parts: Vec<String> = Vec::new();
-            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for id in idents {
-                if seen.insert(id.as_str()) {
-                    parts.push(format!("[\"n\",\"{id}\"]"));
-                }
+            let set = &mut leaves[owner];
+            let key_same = (name.to_string(), lno);
+            if set.contains(&key_same)
+                || (lno > 0 && set.contains(&(name.to_string(), lno - 1)))
+                || set.contains(&(name.to_string(), lno + 1))
+            {
+                return;
             }
-            let t_json: Vec<String> = targets.iter().map(|t| format!("\"{t}\"")).collect();
-            let ev = format!("{{\"k\":\"{kind}\",\"l\":{lno},\"t\":[{}],\"v\":[\"m\",[{}]]}}", t_json.join(","), parts.join(","));
-            append_ev(&mut syms[owner].events, &ev);
+            set.insert(key_same);
+            syms[owner].calls.push(Call { path: name.to_string(), line: lno });
         };
-        let _ = (&extract_clj_idents, &emit_ev, &add_call, &strip_clj_comment, &find_owner, &lines_v);
 
         // A1: defprotocol / extend-protocol / extend-type
         for (idx, raw_line) in lines_v.iter().enumerate() {
