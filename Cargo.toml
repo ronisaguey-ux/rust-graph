@@ -553,6 +553,11 @@ path = "tests/facts_rust_break_tuple.rs"
 required-features = ["deep", "parser"]
 
 [[test]]
+name = "facts_rust_chains_and_paths"
+path = "tests/facts_rust_chains_and_paths.rs"
+required-features = ["deep", "parser"]
+
+[[test]]
 name = "facts_rust_cfg_twins"
 path = "tests/facts_rust_cfg_twins.rs"
 required-features = ["deep", "parser"]
