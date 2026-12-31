@@ -202,6 +202,52 @@ void call(void *p) {
     std::fs::remove_dir_all(&dir).expect("the directory is removed");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(!report.contains("cst errors="), "unexpected CST errors:
-{report}");
+    assert!(!report.contains("cst errors="), "unexpected CST errors:\n{report}");
+}
+
+#[test]
+fn macro_wrapped_prototypes_and_split_inline_asm_parse_cleanly() {
+    let body = r##"NORETURN(void *dln_load(const char *));
+NOINLINE(struct ctx *current_ctx(void));
+
+void flush_windows(void) {
+    __asm__
+#ifdef __GNUC__
+    __volatile__
+#endif
+#if defined(__sparcv9)
+    ("flushw" : : : "%o7")
+#else
+    ("ta 0x03")
+#endif
+    ;
+}
+
+void *dln_load(const char *file) {
+    report_err(file);
+    return NULL;
+}
+"##;
+    both("proto_asm.c", body, &[r#""name":"flush_windows""#, r#""name":"dln_load""#, r#"["report_err",18"#]);
+}
+
+#[test]
+fn compound_literal_assignment_and_inline_union_param_agree() {
+    let body = r##"typedef struct { void *pc; void *iseq; void *stack_map; } frame_t;
+const frame_t c_frame = (frame_t) {
+    .pc = 0,
+    .iseq = 0,
+    .stack_map = NULL,
+};
+
+typedef union {
+    int (*f00)(int);
+    int (*fm1)(int, union { int *x; const int *y; } __attribute__((__transparent_union__)), int);
+} __attribute__((__transparent_union__)) cfunc_type;
+
+int use_frame(void) {
+    return inspect(&c_frame);
+}
+"##;
+    both("compound_union.c", body, &[r#"["a",2,["c_frame"]"#, r#""name":"use_frame""#, r#"["inspect",14"#]);
 }

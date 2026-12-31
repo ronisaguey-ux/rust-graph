@@ -108,6 +108,12 @@ const COVERAGE: &[(&str, &str, Lang, &str)] = &[
         Lang::Cpp,
         "#ifndef ENGINE_H\n#define ENGINE_H\n\nclass Engine {\npublic:\n    int size_;\n#ifdef DEBUG\n    int trace_;\n#endif\n    int size() const {\n        return size_;\n    }\n};\n\n#endif\n",
     ),
+    (
+        "disabled #if 0 prose block before active code and #else",
+        "c",
+        Lang::C,
+        "#if 0\nDate: Wed, 24 Apr 91\nHi Arnold, this is not C code!\n#ifdef NESTED\nstill disabled\n#endif\n#else\nstatic int active_branch(int x) {\n    return compute(x);\n}\n#endif\nstatic char *items[] = { \"a\", (char *) NULL };\n",
+    ),
 ];
 
 /// Shapes that still disagree, with the exact disagreement. A row here must
