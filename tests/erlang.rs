@@ -342,6 +342,23 @@ helper(Y) -> Y.
 }
 
 #[test]
+fn erlang_calls_bind_to_their_arity() {
+    let body = r##"-module(ar).
+-export([f/0, f/1, run/2]).
+f() -> zero.
+f(X) -> X.
+run(A, B) -> {f(), f(A), ar:f(B)}.
+"##;
+    let parsed = record("ar.erl", body);
+    holds(&parsed, &[
+        r#""id":"ar.erl:f","name":"f""#,
+        r#""id":"ar.erl:f@4","name":"f""#,
+    ]);
+    assert_eq!(parsed.matches(r#""caller":"ar.erl:run","callee":"ar.erl:f""#).count(), 1, "f/0:\n{parsed}");
+    assert_eq!(parsed.matches(r#""caller":"ar.erl:run","callee":"ar.erl:f@4""#).count(), 2, "f/1:\n{parsed}");
+}
+
+#[test]
 fn native_record_defaults_record_calls() {
     let body = r##"-module(native_rec).
 -record #vec{x = init(1), y = step(2)}.

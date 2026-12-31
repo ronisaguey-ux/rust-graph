@@ -219,6 +219,39 @@ fn collect_receivers(value: &form::Value, out: &mut Vec<Option<u32>>) {
     }
 }
 
+/// For each call a symbol records, how many arguments the call hands over.
+/// Erlang names a function by name and arity, so a bare `f` may be `f/0` or
+/// `f/1`, and the call site says which one.
+pub fn call_arities(events: &str) -> Vec<Option<u16>> {
+    let mut out: Vec<Option<u16>> = Vec::new();
+    if events.is_empty() {
+        return out;
+    }
+    if let Some(value) = form::parse(events) {
+        collect_arities(&value, &mut out);
+    }
+    out
+}
+
+fn collect_arities(value: &form::Value, out: &mut Vec<Option<u16>>) {
+    let form::Value::List(items) = value else { return };
+    if matches!(items.first(), Some(form::Value::Str(Some('c')))) {
+        if let (Some(form::Value::Num(index)), Some(form::Value::List(args))) = (items.get(1), items.get(3)) {
+            let index = *index as usize;
+            if out.len() <= index {
+                out.resize(index + 1, None);
+            }
+            let arity = args.len().min(u16::MAX as usize) as u16;
+            if out[index].is_none() {
+                out[index] = Some(arity);
+            }
+        }
+    }
+    for item in items {
+        collect_arities(item, out);
+    }
+}
+
 /// The value of each `return`, as the call index it is, or `None` when the
 /// return is not a call at all (a bare `return`, a name, a literal).
 ///
@@ -2239,6 +2272,21 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         facts: &Facts,
         scope: Scope,
     ) -> Outcome {
+        self.call_arity_at(path, symbol, position, file, facts, scope, None)
+    }
+
+    /// `call_at`, taking the argument count the source gives the call where a
+    /// language makes arity part of the name (Erlang).
+    pub fn call_arity_at(
+        &mut self,
+        path: &str,
+        symbol: &Symbol,
+        position: usize,
+        file: u32,
+        facts: &Facts,
+        scope: Scope,
+        arity: Option<u16>,
+    ) -> Outcome {
         // A dot is a letter of an R name: `.helper()` and `is.whole()` each name
         // one function, and only `$`, `@` and `::` write a path.
         if facts.tag == "R" && path.contains('.') && self.receiver_call(file, symbol, position).is_none() {
@@ -2308,7 +2356,29 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let outcome = self.call(path, file, Self::class_around(symbol, facts), facts, scope);
         self.in_function = false;
         self.prefer_setter = saved;
-        outcome
+        match outcome {
+            Outcome::Bound(bound) if facts.tag == "ERL" => match arity {
+                Some(arity) => {
+                    let row = self.erlang_arity(bound.row, arity);
+                    Outcome::Bound(Bound { row, ..bound })
+                }
+                None => Outcome::Bound(bound),
+            },
+            other => other,
+        }
+    }
+
+    /// Erlang distinguishes `f/0` from `f/1`; when the resolved row is another
+    /// arity of the same name, the row the call's own argument count names.
+    fn erlang_arity(&self, row: Row, arity: u16) -> Row {
+        if row.kind != KIND_FUNCTION || row.arity == arity {
+            return row;
+        }
+        self.index
+            .named_in(row.file, row.name)
+            .find(|other| other.owner == row.owner && other.kind == KIND_FUNCTION && other.arity == arity)
+            .copied()
+            .unwrap_or(row)
     }
 
     /// The tie-breaks for languages whose names are visible without an import.
@@ -3321,6 +3391,9 @@ mod tests {
         let events = r#"["e",3,["c",1,["c",0]]], ["r",4,["c",1,["c",0]]]"#;
         assert_eq!(receiver_calls(events), [None, Some(0)]);
         assert_eq!(returns_of(events), [Some(1)]);
+        let calls = r#"["e",3,["c",1,0,[["n","A"]]]],["c",0,0,[]]"#;
+        assert_eq!(call_arities(calls), [Some(0), Some(1)]);
+        assert!(call_arities("").is_empty());
         assert_eq!(receiver_calls(r#"["\u0063",1,["c",0]]"#), [None, Some(0)], "an escaped tag");
         assert_eq!(receiver_calls(r#"["cc",1,["c",0]],["",2],["ç",3]"#), [None], "other strings are no tags");
         for broken in ["", " ", "1,", "1]", r#"["c",1"#, r#"["c",1]]"#, r#"["c",1.5]"#, r#"["c",-1]"#, r#"["c",1,"a"#, "[,]"] {
