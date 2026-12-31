@@ -222,6 +222,45 @@ End Class
     both("enum_members", body, &facts, &[]);
 }
 
+#[test]
+fn partial_class_fields_resolve_across_files() {
+    let files = [
+        (
+            "MyButton.vb",
+            "Class MyButton
+    Sub PerformClick()
+    End Sub
+End Class
+",
+        ),
+        (
+            "Form1.Designer.vb",
+            "Partial Class Form1
+    Friend WithEvents Button1 As MyButton
+    Private Sub InitializeComponent()
+        Me.Button1 = New MyButton()
+    End Sub
+End Class
+",
+        ),
+        (
+            "Form1.vb",
+            "Partial Class Form1
+    Sub Handler()
+        Me.Button1.PerformClick()
+        Button1.PerformClick()
+    End Sub
+End Class
+",
+        ),
+    ];
+    let facts = [
+        r#"["self.button1.performclick",3,"MyButton.vb:mybutton.performclick",null,0]"#,
+        r#"["button1.performclick",4,"MyButton.vb:mybutton.performclick",null,0]"#,
+    ];
+    both_many("partial_field", &files, &facts, &[]);
+}
+
 fn build_many(name: &str, files: &[(&str, &str)], reader: Option<&str>) -> String {
     let folder = format!("rg-vbnet-{}-{name}{}", std::process::id(), reader.unwrap_or("--both"));
     let dir = std::env::temp_dir().join(folder);

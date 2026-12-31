@@ -273,6 +273,7 @@ struct PackReader<'a> {
     entries: &'a [Entry],
     imports: Cached<Vec<Import>>,
     classes: Cached<Vec<(String, Vec<String>)>>,
+    vars: Cached<Vec<(String, String)>>,
     barrels: Cached<Barrel>,
     links: Rc<Links>,
     buffer: Vec<u8>,
@@ -292,6 +293,7 @@ impl<'a> PackReader<'a> {
             entries,
             imports: Cached::new(256),
             classes: Cached::new(256),
+            vars: Cached::new(256),
             barrels: Cached::new(MAX_BARRELS),
             links: Rc::default(),
             buffer: Vec::new(),
@@ -336,6 +338,14 @@ impl ImportSource for PackReader<'_> {
 
     fn links(&self) -> Rc<Links> {
         self.links.clone()
+    }
+
+    fn vars_of(&mut self, file: u32) -> Rc<Vec<(String, String)>> {
+        if let Some(found) = self.vars.entries.get(&file) {
+            return found.clone();
+        }
+        let vars = self.facts(file).map(|facts| facts.vars).unwrap_or_default();
+        self.vars.get_or(file, || vars)
     }
 
     fn bases_of(&mut self, file: u32, class: &str) -> Vec<String> {
