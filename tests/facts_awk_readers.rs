@@ -82,6 +82,34 @@ function rate() { return 2 }
 }
 
 #[test]
+fn a_namespaced_awk_function_shadows_a_gawk_builtin_only_in_its_namespace() {
+    let body = r##"BEGIN { t = systime() }
+@namespace "testing"
+function strftime(mesg) { return mesg }
+function systime() { return 1 }
+BEGIN { s = strftime("x"); q = testing::systime() }
+@namespace "awk"
+BEGIN { v = strftime("%H"); w = systime(); st = "systime"; u = @st() }
+function foofoo::xxx() { return 1 }
+BEGIN { z = foofoo::xxx() }
+"##;
+    let facts = [
+        r#"["systime",1,null,null,0]"#,
+        r#"["strftime",5,"a.awk:testing.strftime",null,0]"#,
+        r#"["testing.systime",5,"a.awk:testing.systime",null,0]"#,
+        r#"["strftime",7,null,null,0]"#,
+        r#"["systime",7,null,null,0]"#,
+        r#"["foofoo.xxx",9,"a.awk:foofoo.xxx",null,0]"#,
+    ];
+    let absent = [
+        r#"["systime",1,"a.awk:testing.systime""#,
+        r#"["systime",7,"a.awk:testing.systime""#,
+        r#"["strftime",7,"a.awk:testing.strftime""#,
+    ];
+    both("namespaces_builtins", body, &facts, &absent);
+}
+
+#[test]
 fn what_a_call_stores_into_is_bound() {
     let body = r##"function parse(line, i,   n, parts) {
   n = split(line, parts, /[(){}"\/]/)

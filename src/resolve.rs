@@ -602,11 +602,38 @@ fn join(dir: &str, relative: &str) -> Option<String> {
 /// The functions of every Awk. A program that defines one of them does not run,
 /// so a call always means the function of the language.
 fn is_awk_function(name: &str) -> bool {
+    is_awk_posix_function(name) || is_awk_gawk_function(name)
+}
+
+/// The built-in functions of POSIX Awk.
+fn is_awk_posix_function(name: &str) -> bool {
     matches!(
         name,
         "atan2" | "close" | "cos" | "exp" | "gsub" | "index" | "int" | "length" | "log" | "match" | "rand" | "sin" | "split"
             | "sprintf" | "sqrt" | "srand" | "sub" | "substr" | "system" | "tolower" | "toupper"
     )
+}
+
+/// The built-in functions gawk adds. In a namespace other than `awk` an
+/// unqualified name does not reach them: gawk qualifies it to that namespace,
+/// where a function of the same name may stand.
+fn is_awk_gawk_function(name: &str) -> bool {
+    matches!(
+        name,
+        "and" | "asort" | "asorti" | "bindtextdomain" | "compl" | "dcgettext" | "dcngettext" | "fflush" | "gensub" | "isarray"
+            | "lshift" | "mkbool" | "mktime" | "or" | "patsplit" | "rshift" | "strftime" | "strtonum" | "systime" | "typeof" | "xor"
+    )
+}
+
+/// The namespace that a line of an Awk source is in, from the `@namespace`
+/// class the extractor records around it. `None` is the `awk` namespace.
+fn awk_namespace(facts: &Facts, line: u32) -> Option<&str> {
+    facts
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind == KIND_CLASS && symbol.owner.is_empty() && symbol.line <= line && line <= symbol.end_line)
+        .max_by_key(|symbol| symbol.line)
+        .map(|symbol| symbol.name.as_str())
 }
 
 impl<'a, S: ImportSource> Resolver<'a, S> {
@@ -2294,8 +2321,17 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 return Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "same-file", constructor: false });
             }
         }
-        if facts.tag == "AWK" && is_awk_function(path) {
-            return Outcome::Unknown;
+        if facts.tag == "AWK" {
+            if is_awk_gawk_function(path) {
+                let line = symbol.calls.get(position).map_or(0, |call| call.line);
+                if let Some(space) = awk_namespace(facts, line) {
+                    let qualified = format!("{space}.{path}");
+                    return self.call(&qualified, file, space, facts, scope);
+                }
+            }
+            if is_awk_function(path) {
+                return Outcome::Unknown;
+            }
         }
         if let Some(name) = path.strip_prefix('$').filter(|_| facts.tag == "PHP") {
             return self.php_held(name, symbol, file, facts);
@@ -3069,7 +3105,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if let Some((row, strategy)) = self.typed_method(file, facts, class, parts[0], parts[1]) {
                 return self.accessor(file, row, Tag::Inferred, strategy, false);
             }
-            if self.index.class_in(file, hash(parts[0])) {
+            if self.index.class_in(file, hash(parts[0])) || facts.tag == "AWK" {
                 if let Some(row) = self.method(file, parts[0], parts[1], 0) {
                     let (tag, strategy) = if row.file == file {
                         (Tag::Extracted, "same-file")
