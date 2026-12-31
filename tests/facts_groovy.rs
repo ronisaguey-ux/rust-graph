@@ -207,3 +207,49 @@ fn groovy_typed_variable_resolves_cross_file_without_explicit_import() {
         "expected typed-variable strategy:\n{graph}"
     );
 }
+
+#[test]
+fn casts_spock_mocks_and_field_symmetry_resolve_calls() {
+    let body = "class Helper {
+    void work() {}
+}
+class Service {
+    def bareField
+    def thisField
+    Service() {
+        this.bareField = new Helper()
+        thisField = new Helper()
+    }
+    void run(obj) {
+        def fromAs = obj as Helper
+        def fromCast = (Helper) obj
+        def mocked = Mock(Helper)
+        def stubbed = Stub(Helper) { work() >> null }
+        def spied = Spy(type: Helper)
+        fromAs.work()
+        fromCast.work()
+        mocked.work()
+        stubbed.work()
+        spied.work()
+        bareField.work()
+        this.thisField.work()
+        ((Helper) obj).work()
+        (obj as Helper).work()
+        def action = { obj } as Runnable
+    }
+}
+";
+    let facts = [
+        r#"["fromAs.work",17,"a.groovy:Helper.work",null,0]"#,
+        r#"["fromCast.work",18,"a.groovy:Helper.work",null,0]"#,
+        r#"["mocked.work",19,"a.groovy:Helper.work",null,0]"#,
+        r#"["stubbed.work",20,"a.groovy:Helper.work",null,0]"#,
+        r#"["spied.work",21,"a.groovy:Helper.work",null,0]"#,
+        r#"["bareField.work",22,"a.groovy:Helper.work",null,0]"#,
+        r#"["self.thisField.work",23,"a.groovy:Helper.work",null,0]"#,
+        r#"["Helper.work",24,"a.groovy:Helper.work",null,0]"#,
+        r#"["Helper.work",25,"a.groovy:Helper.work",null,0]"#,
+        r#""id":"a.groovy:action""#,
+    ];
+    both("casts_mocks_fields", body, &facts, &[]);
+}

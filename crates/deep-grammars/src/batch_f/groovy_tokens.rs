@@ -212,8 +212,15 @@ struct Cutter<'a> {
 
 /// All tokens of `src`, one after the other and without gaps.
 pub fn cut(src: &[u8]) -> Vec<Token> {
-    let (mut code, mut gaps, mut fresh, mut line) = (Vec::new(), Vec::new(), Vec::new(), true);
-    for token in scan(src) {
+    let raw = scan(src);
+    let half = raw.len() / 2 + 1;
+    let (mut code, mut gaps, mut fresh, mut line) = (
+        Vec::with_capacity(half),
+        Vec::with_capacity(half),
+        Vec::with_capacity(half),
+        true,
+    );
+    for token in raw {
         if matches!(token.sort, Sort::Blank | Sort::Comment) {
             line |= token.sort == Sort::Blank && src[token.start..token.end].contains(&b'\n');
             gaps.push(token);
@@ -222,6 +229,7 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
             fresh.push(std::mem::take(&mut line));
         }
     }
+    let code_len = code.len();
     let mates = pairs(src, &code);
     let mut cutter = Cutter {
         src,
@@ -236,10 +244,10 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
         head: None,
         nested: None,
         untils: Vec::new(),
-        found: Vec::new(),
+        found: Vec::with_capacity(code_len),
     };
     cutter.pair_generics();
-    let (mut index, mut ends) = (0, Vec::new());
+    let (mut index, mut ends) = (0, Vec::with_capacity(code_len / 8 + 4));
     while index < cutter.code.len() {
         if cutter.breaks(index) {
             ends.push(cutter.code[index].start);
@@ -260,7 +268,7 @@ pub fn cut(src: &[u8]) -> Vec<Token> {
 /// The tokens with what stands between them. `ends` are the tokens before which
 /// a line ends the statement.
 fn join(src: &[u8], found: Vec<Token>, gaps: Vec<Raw>, ends: Vec<usize>) -> Vec<Token> {
-    let (mut all, mut gaps, mut ends) = (Vec::new(), gaps.into_iter().peekable(), ends.into_iter().peekable());
+    let (mut all, mut gaps, mut ends) = (Vec::with_capacity(found.len() + gaps.len()), gaps.into_iter().peekable(), ends.into_iter().peekable());
     for token in found {
         let mut ended = ends.next_if_eq(&token.start).is_none();
         while let Some(gap) = gaps.next_if(|gap| gap.start < token.end) {
