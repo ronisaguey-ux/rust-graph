@@ -144,7 +144,7 @@ pub fn lex_elm(c: &mut Cursor) -> Kind {
     let (class, end, owes) = CUTTER.with(|cutter| {
         let mut cutter = cutter.borrow_mut();
         if c.pos() == 0 {
-            *cutter = Cutter::default();
+            cutter.reset();
         }
         let (class, end) = cutter.next(c.source(), c.pos());
         (class, end, cutter.owes())

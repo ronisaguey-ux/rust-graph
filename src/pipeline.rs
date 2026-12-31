@@ -6427,7 +6427,7 @@ fn is_keyword_callee(tag: &str, name: &str) -> bool {
         // names the tree's identifiers, does not. No value is called `struct`.
         "RS" => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def", "struct"],
         // Both readers build one tree, and `fn` or `def` is a name like any other.
-        "DART" | "PHP" => &[],
+        "DART" | "PHP" | "ELM" => &[],
         _ => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def"],
     };
     keywords.contains(&name)
