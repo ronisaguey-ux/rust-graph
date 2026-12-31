@@ -1,6 +1,7 @@
 //! rust-graph: a code knowledge graph. See README.md.
 
 mod alloc;
+mod banner;
 mod expr;
 mod facts;
 mod index;
@@ -88,9 +89,13 @@ fn parse_file(args: impl Iterator<Item = String>) -> Result<(), String> {
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
-        Some("build") => options(args).and_then(|options| pipeline::build(&options).map_err(|error| error.to_string())),
+        Some("build") => {
+            banner::print_banner();
+            options(args).and_then(|options| pipeline::build(&options).map_err(|error| error.to_string()))
+        }
         Some("parse-file") => parse_file(args),
         Some("languages") => {
+            banner::print_banner();
             for (suffix, tag, name) in langs::all_suffixes() {
                 println!(".{suffix}\t{tag}\t{name}");
             }
