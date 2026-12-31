@@ -798,188 +798,163 @@ impl<'a> Walker<'a> {
             syms[owner].calls.push(Call { path: name.to_string(), line: lno });
         };
 
-        // A1: defprotocol / extend-protocol / extend-type
+        const PREFIX_FORMS: &[(&str, &str)] = &[
+            ("(defprotocol ", "defprotocol"),
+            ("(extend-protocol ", "extend-protocol"),
+            ("(extend-type ", "extend-type"),
+            ("(deftype ", "deftype"),
+            ("(defrecord ", "defrecord"),
+            ("(reify ", "reify"),
+            ("(defmulti ", "defmulti"),
+            ("(defmethod ", "defmethod"),
+            ("(defmacro ", "defmacro"),
+            ("(defonce ", "defonce"),
+            ("(declare ", "declare"),
+        ];
+
+        const CONTAINS_FORMS: &[(&str, &str)] = &[
+            ("(-> ", "->"),
+            ("(->> ", "->>"),
+            ("(some-> ", "some->"),
+            ("(some->> ", "some->>"),
+            ("(cond-> ", "cond->"),
+            ("(as-> ", "as->"),
+            ("(loop ", "loop"),
+            ("(recur ", "recur"),
+            ("(letfn ", "letfn"),
+            ("(if-let ", "if-let"),
+            ("(when-let ", "when-let"),
+            ("(if-some ", "if-some"),
+            ("(when-some ", "when-some"),
+            ("(cond ", "cond"),
+            ("(condp ", "condp"),
+            ("(case ", "case"),
+            ("(try ", "try"),
+            ("(catch ", "catch"),
+            ("(finally ", "finally"),
+            ("(throw ", "throw"),
+            ("(atom ", "atom"),
+            ("(swap! ", "swap!"),
+            ("(reset! ", "reset!"),
+            ("(deref ", "deref"),
+            ("(assoc ", "assoc"),
+            ("(assoc-in ", "assoc-in"),
+            ("(update ", "update"),
+            ("(update-in ", "update-in"),
+            ("(dissoc ", "dissoc"),
+            ("(mapv ", "mapv"),
+            ("(filterv ", "filterv"),
+            ("(reduce ", "reduce"),
+            ("(transduce ", "transduce"),
+            ("(into ", "into"),
+            ("(doseq ", "doseq"),
+            ("(dotimes ", "dotimes"),
+            ("(for ", "for"),
+            ("(with-open ", "with-open"),
+            ("(with-redefs ", "with-redefs"),
+            ("(binding ", "binding"),
+            ("(deftest ", "deftest"),
+            ("(testing ", "testing"),
+            ("(is ", "is"),
+            ("(are ", "are"),
+            ("(s/def ", "def"),
+            ("(s/fdef ", "fdef"),
+            ("(s/valid? ", "valid?"),
+            ("(s/conform ", "conform"),
+            ("(apply ", "apply"),
+            ("(partial ", "partial"),
+            ("(comp ", "comp"),
+            ("(juxt ", "juxt"),
+            ("(ex-info ", "ex-info"),
+            ("(ex-data ", "ex-data"),
+            ("(ex-message ", "ex-message"),
+            ("(future ", "future"),
+            ("(promise)", "promise"),
+            ("(deliver ", "deliver"),
+            ("(delay ", "delay"),
+            ("(dosync ", "dosync"),
+            ("(alter ", "alter"),
+            ("(ref-set ", "ref-set"),
+            ("(commute ", "commute"),
+            ("(doto ", "doto"),
+            ("(proxy ", "proxy"),
+            ("(gen-class ", "gen-class"),
+            ("(lazy-seq ", "lazy-seq"),
+            ("(lazy-cat ", "lazy-cat"),
+            ("(doall ", "doall"),
+            ("(dorun ", "dorun"),
+            ("(with-meta ", "with-meta"),
+            ("(vary-meta ", "vary-meta"),
+            ("(meta ", "meta"),
+            ("(require ", "require"),
+            ("(refer ", "refer"),
+            ("(in-ns ", "in-ns"),
+            ("(alias ", "alias"),
+        ];
+
         for (idx, raw_line) in lines_v.iter().enumerate() {
+            let mut in_dq = false;
+            let clean = strip_clj_comment_slice(raw_line, &mut in_dq);
+            if !clean.contains('(') {
+                continue;
+            }
             let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
+            let owner = owner_by_line[idx + 1];
             let tr = clean.trim();
-            for kw in ["(defprotocol ", "(extend-protocol ", "(extend-type "] {
-                if tr.starts_with(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
+
+            for &(pat, name) in PREFIX_FORMS {
+                if tr.starts_with(pat) {
+                    add_call(&mut self.facts.symbols, &mut call_leaves, owner, name, lno);
+                }
+            }
+            for &(pat, name) in CONTAINS_FORMS {
+                if clean.contains(pat) {
+                    add_call(&mut self.facts.symbols, &mut call_leaves, owner, name, lno);
+                }
+            }
+
+            // A17: reader conditionals
+            if clean.contains("#?(") || clean.contains("#?@(") {
+                let b = clean.as_bytes();
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                let mut in_s = false;
+                let mut i = 0;
+                while i < b.len() {
+                    if b[i] == b'\\' && in_s { i += 2; continue; }
+                    if b[i] == b'"' { in_s = !in_s; i += 1; continue; }
+                    if !in_s && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                        let st = i;
+                        while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'?' | b'!')) {
+                            i += 1;
+                        }
+                        let tok = &clean[st..i];
+                        if !tok.is_empty() && seen.insert(tok) {
+                            parts.push(format!("[\"n\",\"{tok}\"]"));
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                if !parts.is_empty() {
+                    let ev = format!("{{\"k\":\"x\",\"l\":{lno},\"t\":[],\"v\":[\"m\",[{}]]}}", parts.join(","));
+                    let events = &mut self.facts.symbols[owner].events;
+                    if !events.is_empty() {
+                        events.push(',');
+                    }
+                    events.push_str(&ev);
                 }
             }
         }
+    }
+}
 
-        // A2: deftype / defrecord / reify
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            let tr = clean.trim();
-            for kw in ["(deftype ", "(defrecord ", "(reify "] {
-                if tr.starts_with(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A3: defmulti / defmethod
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            let tr = clean.trim();
-            for kw in ["(defmulti ", "(defmethod "] {
-                if tr.starts_with(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A4: defmacro / defonce / declare
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            let tr = clean.trim();
-            for kw in ["(defmacro ", "(defonce ", "(declare "] {
-                if tr.starts_with(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A5: threading macros
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(-> ", "(->> ", "(some-> ", "(some->> ", "(cond-> ", "(as-> "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A6: loop / recur
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(loop ", "(recur "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A7: letfn / if-let / when-let / if-some / when-some
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(letfn ", "(if-let ", "(when-let ", "(if-some ", "(when-some "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A8: cond / condp / case
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(cond ", "(condp ", "(case "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A9: try / catch / finally / throw
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(try ", "(catch ", "(finally ", "(throw "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A10: atom / swap! / reset! / deref
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(atom ", "(swap! ", "(reset! ", "(deref "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A11: assoc / update / dissoc
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(assoc ", "(assoc-in ", "(update ", "(update-in ", "(dissoc "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A12: map / filter / reduce / transduce
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(mapv ", "(filterv ", "(reduce ", "(transduce ", "(into "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A13: doseq / dotimes / for
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(doseq ", "(dotimes ", "(for "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A14: with-open / with-redefs / binding
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(with-open ", "(with-redefs ", "(binding "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A15: deftest / testing / is / are
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(deftest ", "(testing ", "(is ", "(are "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
+/// Skip one or more leading Clojure metadata annotations (`^:no-doc`, `^String`, `^{...}`).
+fn skip_clj_meta(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with('^') {
+            return s;
         }
 
         // A16: clojure.spec forms
