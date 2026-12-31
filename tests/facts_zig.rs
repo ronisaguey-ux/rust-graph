@@ -263,3 +263,56 @@ fn a_field_whose_type_is_a_switch_reads_its_calls() {
     ];
     both("switch_field", body, &facts, &[]);
 }
+
+#[test]
+fn a_parameter_whose_type_is_a_switch_keeps_its_name() {
+    let body = r##"pub fn isAtLeast(
+    os: Os,
+    comptime tag: Tag,
+    ver: switch (tag.versionRangeTag()) {
+        .semver => SemanticVersion,
+        .windows => WindowsVersion,
+    },
+) ?bool {
+    _ = os;
+    return check(ver);
+}
+"##;
+    let facts = [
+        r#""name":"isAtLeast","owner":"","file":"a.zig","line":1,"end_line":11,"kind":"function","lang":"ZIG","params":["os","tag","ver"],"visibility":"public""#,
+        r#"["tag.versionRangeTag",4,"#,
+        r#"["check",10,"#,
+    ];
+    both("switch_param", body, &facts, &[]);
+}
+
+#[test]
+fn builtin_identifier_fields_and_commented_multiline_strings_parse_cleanly() {
+    let body = r##"pub const StreamFlags = bitpack struct(u16) {
+    null: u8 = 0,
+    check: Check,
+    reserved: u4 = 0,
+};
+pub fn boot(tag: Tag, true: bool) void {
+    _ = switch (tag) {
+        .a => if (true)
+            \\ move $fp, $zero
+            // middle comment inside multiline string
+            \\ jr $t9
+        else
+            \\ nop
+            // another middle comment
+            \\ ret
+        ,
+    };
+    after();
+}
+"##;
+    let facts = [
+        r#""name":"StreamFlags","owner":"","file":"a.zig","line":1,"end_line":5,"kind":"class""#,
+        r#"["a",2,["null"],0,0]"#,
+        r#""name":"boot","owner":"","file":"a.zig","line":6,"end_line":19,"kind":"function","lang":"ZIG","params":["tag","true"],"visibility":"public""#,
+        r#"["after",18,"#,
+    ];
+    both("builtin_field_and_multiline_str", body, &facts, &[]);
+}
