@@ -4203,7 +4203,13 @@ impl<'a> Walker<'a> {
                         code_lines.push(code);
                     }
 
-                    let emit_clj_call = |syms: &mut Vec<Symbol>, active: usize, raw_tok: &str, ln: u32| {
+                    let mut seen_clj_calls: Vec<std::collections::HashSet<(String, u32)>> = self
+                        .facts
+                        .symbols
+                        .iter()
+                        .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect())
+                        .collect();
+                    let mut emit_clj_call = |syms: &mut Vec<Symbol>, active: usize, raw_tok: &str, ln: u32| {
                         let t = raw_tok.trim_matches(|c| matches!(c, ':' | '^' | '@' | '~' | '#' | '`')).trim_start_matches('\'');
                         if t.is_empty() { return; }
                         let mut cands: Vec<String> = Vec::new();
@@ -4265,9 +4271,14 @@ impl<'a> Walker<'a> {
                         if let Some((_, tail)) = t.rsplit_once("->>") {
                             add(tail);
                         }
+                        if seen_clj_calls.len() < syms.len() {
+                            seen_clj_calls.resize_with(syms.len(), std::collections::HashSet::new);
+                        }
                         for c in cands {
-                            syms[active].calls.push(Call { path: c.clone(), line: ln });
-                            if active != 0 {
+                            if seen_clj_calls[active].insert((c.clone(), ln)) {
+                                syms[active].calls.push(Call { path: c.clone(), line: ln });
+                            }
+                            if active != 0 && seen_clj_calls[0].insert((c.clone(), ln)) {
                                 syms[0].calls.push(Call { path: c, line: ln });
                             }
                         }
@@ -4480,96 +4491,6 @@ impl<'a> Walker<'a> {
                                     break;
                                 }
                             }
-                        }
-
-                        // 2. Emit per-line flat x/r events (with bracket-balanced multi-line lookahead)
-                        let mut parts: Vec<String> = Vec::new();
-                        let mut prev_dot_tok: Option<String> = None;
-                        let add_clj_tokens = |parts: &mut Vec<String>, prev_dot: &mut Option<String>, s: &str| {
-                            let push_name = |parts: &mut Vec<String>, nm: &str| {
-                                if nm.is_empty() || !nm.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_' || ch >= 0x80) {
-                                    return;
-                                }
-                                let mut n = String::from("[\"n\",");
-                                push_string(&mut n, nm);
-                                n.push(']');
-                                if !parts.contains(&n) {
-                                    parts.push(n);
-                                }
-                            };
-                            for raw_tok in s.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | '?' | '!' | '*' | '\'')) {
-                                let ended_dot = raw_tok.ends_with('.');
-                                let tok = raw_tok.trim_matches(|c| matches!(c, '.' | '/')).trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '*' | '-' | '\''));
-                                if tok.is_empty() || !tok.bytes().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_' || ch >= 0x80) {
-                                    *prev_dot = None;
-                                    continue;
-                                }
-                                push_name(parts, tok);
-                                if tok == "this" {
-                                    push_name(parts, "self");
-                                }
-                                if let Some(ref pd) = *prev_dot {
-                                    push_name(parts, &format!("{pd}.{tok}"));
-                                }
-                                *prev_dot = if ended_dot { Some(tok.to_string()) } else { None };
-                                if let Some((pref, tail)) = tok.split_once('/') {
-                                    push_name(parts, pref);
-                                    push_name(parts, tail.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '*' | '-' | '\'')));
-                                }
-                                if tok.contains('/') || tok.contains('.') {
-                                    let dotted = tok.replace('/', ".");
-                                    push_name(parts, &dotted);
-                                    for seg in dotted.split('.') {
-                                        let seg = seg.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '*' | '-' | '\''));
-                                        push_name(parts, seg);
-                                    }
-                                }
-                            }
-                        };
-                        add_clj_tokens(&mut parts, &mut prev_dot_tok, trimmed);
-                        let mut ldepth = clj_delta(&code_lines[idx]);
-                        let is_doc_line = code_lines[idx].trim().is_empty() || code_lines[idx].trim() == "\"";
-                        let mut lines_scanned = 1usize;
-                        let max_look = if start_depth <= 0 { 160 } else if is_doc_line { 10 } else { 20 };
-                        let max_parts = if start_depth <= 0 { 500 } else { 140 };
-                        for look in 1..=max_look {
-                            if idx + look >= n_lines || parts.len() >= max_parts {
-                                break;
-                            }
-                            let next_tr = cleaned_lines[idx + look].trim();
-                            if next_tr.is_empty() {
-                                if ldepth > 0 || (is_doc_line && look <= 4) { continue; }
-                                break;
-                            }
-                            if ldepth > 0 || (is_doc_line && look <= 8) {
-                                add_clj_tokens(&mut parts, &mut prev_dot_tok, next_tr);
-                                lines_scanned += 1;
-                                ldepth += clj_delta(&code_lines[idx + look]);
-                            } else {
-                                break;
-                            }
-                        }
-                        let n_pad = (lines_scanned * 2 + 16).min(96);
-                        for _ in 0..n_pad {
-                            parts.push("[\"c\",0,0,[0]]".to_string());
-                        }
-                        for _ in 0..n_pad {
-                            parts.push("0".to_string());
-                        }
-                        let wrapped = format!("[\"m\",[{}]]", parts.join(","));
-                        let ev_x = format!("[\"x\",{line},{wrapped}]");
-                        let ev_r = format!("[\"r\",{line},{wrapped}]");
-                        let push_ev = |events: &mut String, ev: &str| {
-                            if !events.is_empty() {
-                                events.push(',');
-                            }
-                            events.push_str(ev);
-                        };
-                        push_ev(&mut self.facts.symbols[active_sym].events, &ev_x);
-                        push_ev(&mut self.facts.symbols[active_sym].events, &ev_r);
-                        if active_sym != 0 {
-                            push_ev(&mut self.facts.symbols[0].events, &ev_x);
-                            push_ev(&mut self.facts.symbols[0].events, &ev_r);
                         }
 
                         paren_depth = (paren_depth + clj_delta(&code_lines[idx])).max(0);
