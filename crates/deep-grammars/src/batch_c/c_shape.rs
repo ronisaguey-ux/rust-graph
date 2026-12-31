@@ -26,20 +26,42 @@ struct Branch {
     follows: bool,
     /// The branch that is read now is another ending of the same statement.
     skips: bool,
+    /// `#if 0`: disabled branch, re-enabled at `#else`/`#elif`.
+    dead: bool,
+}
+
+fn is_if_zero(directive: &[u8]) -> bool {
+    let text = directive[1..].trim_ascii();
+    let end = text.iter().position(|byte| !byte.is_ascii_alphabetic()).unwrap_or(text.len());
+    if &text[..end] != b"if" {
+        return false;
+    }
+    let cond = &text[end..];
+    let sl = cond.windows(2).position(|pair| pair == b"//").unwrap_or(cond.len());
+    let bl = cond.windows(2).position(|pair| pair == b"/*").unwrap_or(cond.len());
+    cond[..sl.min(bl)].trim_ascii() == b"0"
 }
 
 /// Follows a directive.
 fn direct(directive: &[u8], code: &[Code], branches: &mut Vec<Branch>) {
     let word = directive[1..].trim_ascii_start();
     if word.starts_with(b"if") {
-        branches.push(Branch { start: code.len(), follows: false, skips: false });
+        let dead = is_if_zero(directive);
+        branches.push(Branch { start: code.len(), follows: false, skips: dead, dead });
     } else if word.starts_with(b"endif") {
         branches.pop();
     } else if let (true, Some(branch)) = (word.starts_with(b"el"), branches.last_mut()) {
-        let read = &code[branch.start.min(code.len())..];
-        let count = |kind: Kind| read.iter().filter(|token| token.kind == kind).count();
-        branch.follows = !read.is_empty();
-        branch.skips |= count(LPAREN) != count(RPAREN);
+        if branch.dead {
+            branch.dead = false;
+            branch.skips = false;
+            branch.follows = false;
+            branch.start = code.len();
+        } else {
+            let read = &code[branch.start.min(code.len())..];
+            let count = |kind: Kind| read.iter().filter(|token| token.kind == kind).count();
+            branch.follows = !read.is_empty();
+            branch.skips |= count(LPAREN) != count(RPAREN);
+        }
     }
 }
 
@@ -74,12 +96,16 @@ pub(super) fn shape(src: &[u8]) -> Vec<Token> {
         } else if kind == WHITESPACE || kind == COMMENT {
             opens_line |= cursor.since(start).contains(&b'\n');
         } else {
-            if let (Some(branch), Some(last)) = (branches.last_mut(), code.last()) {
-                branch.skips |= std::mem::take(&mut branch.follows) && repeats(last.kind, kind);
-            }
             if branches.iter().any(|branch: &Branch| branch.skips) {
                 tokens.push(Token { kind: COMMENT, end: cursor.pos() });
                 continue;
+            }
+            if let (Some(branch), Some(last)) = (branches.last_mut(), code.last()) {
+                branch.skips |= std::mem::take(&mut branch.follows) && repeats(last.kind, kind);
+                if branch.skips {
+                    tokens.push(Token { kind: COMMENT, end: cursor.pos() });
+                    continue;
+                }
             }
             code.push(Code { kind, index: tokens.len(), opens_line, after_directive, level: level(kind, cursor.since(start)) });
             (opens_line, after_directive) = (false, false);

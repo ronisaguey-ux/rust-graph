@@ -196,8 +196,9 @@ fn directive_words(line: &[u8]) -> (&[u8], &[u8]) {
     let text = line[1..].trim_ascii();
     let end = text.iter().position(|byte| !byte.is_ascii_alphabetic()).unwrap_or(text.len());
     let condition = &text[end..];
-    let comment = condition.windows(2).position(|pair| pair == b"//").unwrap_or(condition.len());
-    (&text[..end], condition[..comment].trim_ascii())
+    let sl = condition.windows(2).position(|pair| pair == b"//").unwrap_or(condition.len());
+    let bl = condition.windows(2).position(|pair| pair == b"/*").unwrap_or(condition.len());
+    (&text[..end], condition[..sl.min(bl)].trim_ascii())
 }
 
 fn is_ident_start(byte: u8) -> bool {
@@ -422,7 +423,7 @@ impl<'a> Lexer<'a> {
             let line = self.src[self.pos..end].trim_ascii();
             if line.starts_with(b"#") {
                 match directive_words(line).0 {
-                    b"if" => depth += 1,
+                    b"if" | b"ifdef" | b"ifndef" => depth += 1,
                     b"else" | b"elif" | b"endif" if depth == 0 => return,
                     b"endif" => depth -= 1,
                     _ => {}
@@ -1862,8 +1863,12 @@ impl<'a> Lexer<'a> {
             && (self.lang.imports == Imports::Include || self.lang.tag == "CS")
         {
             self.skip_directive();
-            // `#if false`: no build compiles the lines up to the next branch.
-            if self.lang.tag == "CS" && directive_words(&self.src[start..self.pos]) == (b"if", b"false") {
+            // `#if false` (C#) and `#if 0` (C): no build compiles the lines up
+            // to the next branch.
+            let words = directive_words(&self.src[start..self.pos]);
+            if (self.lang.tag == "CS" && words == (b"if", b"false"))
+                || (self.lang.tag == "C" && words == (b"if", b"0"))
+            {
                 self.skip_branch();
             }
             return self.token(Kind::Directive, start, line, col);
