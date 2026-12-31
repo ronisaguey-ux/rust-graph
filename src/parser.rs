@@ -1250,7 +1250,7 @@ impl<'a> Parser<'a> {
                 && !elixir_non_cont
                 && !scala_member_op
                 && !matches!(self.raw(last), b")" | b"]" | b"}" | b":" | b"++" | b"--" | b"=" | b"!" | b"?");
-            let trailing_equal = last.kind == Kind::Op && self.raw(last) == b"=" && self.lang.blocks != Blocks::Indent;
+            let trailing_equal = self.lang.blocks != Blocks::Indent && self.lang.tag != "SH" && last.kind == Kind::Op && self.raw(last) == b"=";
             let trailing_nullish = self.stmt.len() >= 2
                 && self.is_op(&self.stmt[self.stmt.len() - 1], b"?")
                 && self.is_op(&self.stmt[self.stmt.len() - 2], b"?");
@@ -8642,6 +8642,14 @@ impl<'a> Parser<'a> {
                 && self.is_op(&stmt[2], b":")
             {
                 &stmt[3..]
+            } else if self.lang.tag == "SH"
+                && stmt.len() > 2
+                && stmt[0].kind == Kind::Ident
+                && self.raw(&stmt[0]) == b"elif"
+                && self.is_op(&stmt[1], b"[")
+                && stmt.last().is_some_and(|last| last.line == stmt[0].line && self.is_op(last, b"]"))
+            {
+                &stmt[1..]
             } else {
                 stmt
             };

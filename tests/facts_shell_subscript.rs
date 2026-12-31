@@ -70,3 +70,20 @@ fn a_part_of_a_word_is_no_command() {
     no_loss("f() {\n  for package in a b; do\n    test -f lib$package && x=lib\"$package\"\n  done\n}\n");
     no_loss("name=lib$package\n");
 }
+
+#[test]
+fn empty_assignment_does_not_swallow_next_line_keyword() {
+    no_loss("f() {\n  x=\n  if [ \"$a\" = \"$b\" ]; then\n    echo ok\n  fi\n}\n");
+}
+
+#[test]
+fn elif_condition_strips_control_keyword() {
+    no_loss("f() {\n  if [ \"$a\" = 1 ]; then\n    echo one\n  elif [ \"$a\" = 2 ]; then\n    echo two\n  fi\n}\n");
+}
+
+#[test]
+fn elif_unclosed_bracket_with_hash_does_not_regress() {
+    // main-highlighter.zsh:1530 shape: `#` inside `[-#*@?]` is treated as a
+    // comment by the one-pass lexer, leaving `[[` unclosed across later lines.
+    no_loss("f() {\n  if [[ $arg[i+1] == '$' ]]; then\n    (( k += 1 ))\n  elif [[ $arg[i+1] == [-#*@?] ]]; then\n    (( k += 1 ))\n    (( i += 1 ))\n  elif [[ $arg[i+1] == $'\\x28' ]]; then\n    saved_reply=($reply)\n  fi\n}\n");
+}
