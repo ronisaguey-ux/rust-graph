@@ -14,8 +14,9 @@
 //! blocks, only the first is read.
 
 use super::visual_basic_scan::{
-    at, attribute_end, blanks_end, branches_end, break_end, code, continuation, directive, ends_branch, ends_line, group_end, interpolated, is,
-    is_break, line_end, lower, number_end, rank_end, starts_branch, starts_word, string_end, word_end, xml_end,
+    at, attribute_end, blanks_end, block_comment_end, branches_end, break_end, code, continuation, directive, directive_end, ends_branch,
+    ends_line, escaped_string_end, group_end, interpolated, is, is_break, line_end, lower, number_end, rank_end, starts_branch, starts_word,
+    string_end, word_end, xml_end,
 };
 
 /// What a token is.
@@ -84,6 +85,8 @@ pub enum Bracket {
     Call,
     /// `Byte()`, `New Byte(4) {}`
     Bounds,
+    /// `a[i]`
+    Index,
     /// `(Of T)`
     Types,
     Params,
@@ -469,6 +472,7 @@ impl Cutter {
         match byte {
             b'\n' | b'\r' => return self.line(src, start),
             b'\'' => return (Class::Comment, line_end(src, start)),
+            b'/' if next == b'\'' => return (Class::Comment, block_comment_end(src, start)),
             _ => {}
         }
         if self.now.place().lambda == Lambda::Body {
@@ -482,6 +486,12 @@ impl Cutter {
             let width = src[start..line_end(src, start)].iter().position(|byte| *byte == b'>').map_or(1, |close| close + 1);
             return (Class::Name, if byte == b'@' { word_end(src, one) } else { start + width });
         }
+        if self.operand && byte == b'[' {
+            return self.open(src, start);
+        }
+        if byte == b']' && self.now.place().bracket == Bracket::Index {
+            return (self.close(src, byte, one), one);
+        }
         if starts_word(src, start) {
             return self.word(src, start, starting);
         }
@@ -492,8 +502,17 @@ impl Cutter {
         }
         let assigns = self.now.place().assigns;
         match byte {
+            b'"' if self.last == Class::Text => match self.text(src, start, start) {
+                (Class::Text, end) => (Class::Blank, end),
+                other => other,
+            },
             b'"' => self.text(src, start, start),
             b'$' if next == b'"' => self.text(src, start, one),
+            b'!' if self.last == Class::Text && next == b'"' => match self.escaped_text(src, start) {
+                (Class::Text, end) => (Class::Blank, end),
+                other => other,
+            },
+            b'!' if !self.operand && next == b'"' => self.escaped_text(src, start),
             b'0'..=b'9' => {
                 let end = number_end(src, start);
                 let label = self.first && self.now.fresh && !self.now.modified;
@@ -503,7 +522,13 @@ impl Cutter {
             b'.' if !self.operand && next.is_ascii_digit() => (Class::Constant, number_end(src, start)),
             b'.' if src[start..].starts_with(b"...") => (Class::Dot, start + 3),
             b'.' => (Class::Dot, one),
+            b'-' if self.operand && next == b'>' => (Class::Dot, start + 2),
             b'!' if self.operand && starts_word(src, one) => (Class::Dot, one),
+            b'?' if self.now.fresh && self.now.brackets.is_empty() => {
+                self.now.starts(Mode::Plain, None);
+                self.now.fresh = false;
+                (Class::Blank, one)
+            }
             b'?' if self.operand && next == b'.' => (Class::Dot, start + 2),
             b'?' if self.operand && next == b'(' => self.open(src, one),
             b'?' if self.operand => (Class::Nullable, one),
@@ -516,6 +541,9 @@ impl Cutter {
             }
             b'<' if !self.operand && (next.is_ascii_alphabetic() || matches!(next, b'!' | b'?')) => self.xml(src, start),
             b'>' if self.now.place().bracket == Bracket::Attribute => (self.close(src, byte, one), one),
+            // Trailing `;` or command `,` at end of line on `Print` never continues.
+            b';' if ends_line(src, one) => (Class::Blank, one),
+            b',' if self.now.commanded && ends_line(src, one) => (Class::Blank, one),
             // `Print a; b` divides what it prints.
             b',' | b';' => (self.comma(), one),
             b':' if next == b'=' => (Class::Named, start + 2),
@@ -536,6 +564,18 @@ impl Cutter {
     fn text(&mut self, src: &[u8], start: usize, quote: usize) -> (Class, usize) {
         let src = if self.broken { &src[..line_end(src, start)] } else { src };
         match if quote > start { interpolated(src, start).0 } else { string_end(src, start) } {
+            Ok(end) => (Class::Text, end),
+            Err(end) => {
+                self.broken = true;
+                (Class::Broken, end)
+            }
+        }
+    }
+
+    /// A `!"..."` escaped string literal.
+    fn escaped_text(&mut self, src: &[u8], start: usize) -> (Class, usize) {
+        let src = if self.broken { &src[..line_end(src, start)] } else { src };
+        match escaped_string_end(src, start) {
             Ok(end) => (Class::Text, end),
             Err(end) => {
                 self.broken = true;
@@ -566,14 +606,16 @@ impl Cutter {
             } else if starts_branch(src, word) && self.branches.last().is_some_and(|open| *open != self.frames.len()) {
                 return (Class::Comment, branches_end(src, start));
             }
-            return (Class::Comment, line);
+            return (Class::Comment, directive_end(src, start));
         }
         let text = &src[start + 1..line];
         let width = text.iter().position(|byte| !byte.is_ascii_alphanumeric() && !b"/-: ".contains(byte)).unwrap_or(0);
         match text.get(width) {
             Some(b'#') if !self.operand => (Class::Constant, start + width + 2),
-            // The number of a file: `Print #1, a`.
-            _ if !self.operand && at(src, start + 1).is_ascii_alphanumeric() => (Class::Prefix, start + 1),
+            // The number of a file: `Print #1, a`, `Open(..., as #f)`.
+            _ if (!self.operand || self.now.place().bracket == Bracket::Call) && at(src, start + 1).is_ascii_alphanumeric() => {
+                (Class::Prefix, start + 1)
+            }
             _ => (Class::Other, start + 1),
         }
     }
@@ -646,6 +688,7 @@ impl Cutter {
             None if !self.now.queried => return false,
             Some(Bracket::Array | Bracket::Members) => b'}',
             Some(Bracket::Attribute) => b'>',
+            Some(Bracket::Index) => b']',
             _ => b')',
         };
         let next = code(src, end).0;
@@ -701,6 +744,7 @@ impl Cutter {
         let bracket = match at(src, start) {
             b'{' if members => Bracket::Members,
             b'{' => Bracket::Array,
+            b'[' => Bracket::Index,
             _ if (operand || last == Class::Routine) && is(src, next, b"of") => Bracket::Types,
             _ if last == Class::Lambda || head => Bracket::Params,
             _ if !operand => Bracket::Group,
@@ -723,6 +767,7 @@ impl Cutter {
         let closer = match place.bracket {
             Bracket::Array | Bracket::Members => b'}',
             Bracket::Attribute => b'>',
+            Bracket::Index => b']',
             _ => b')',
         };
         if byte != closer {
@@ -774,10 +819,17 @@ impl Cutter {
         let next = blanks_end(src, end);
         let named = at(src, next) == b':' && at(src, next + 1) == b'=';
         if std::mem::take(&mut self.now.naming) || self.last == Class::Dot || named {
+            if self.last == Class::Dot && self.now.mode == Mode::Head && !self.now.headed && self.now.opens == Some(Block::Property) {
+                self.now.custom = true;
+            }
             return (Class::Name, end);
         }
         if word == b"rem" {
             return (Class::Comment, line_end(src, start));
+        }
+        // `Print Using "###"; x, y`
+        if word == b"using" && self.last == Class::Argument && self.now.brackets.is_empty() {
+            return (Class::Blank, end);
         }
         if self.now.fresh && self.now.brackets.is_empty() {
             if let Some(found) = self.statement(src, start, word, end) {
@@ -786,6 +838,19 @@ impl Cutter {
         } else if self.now.mode == Mode::Words {
             return (Class::Name, end);
         } else if self.now.brackets.is_empty() {
+            if self.now.mode == Mode::Head
+                && ((!self.now.headed
+                    && matches!(word, b"cdecl" | b"stdcall" | b"pascal" | b"overload" | b"abstract" | b"virtual" | b"override"))
+                    || (self.now.headed
+                        && (!self.now.place().typing || self.operand)
+                        && matches!(
+                            word,
+                            b"export" | b"static" | b"constructor" | b"destructor" | b"const" | b"naked" | b"overload" | b"override" | b"virtual"
+                                | b"abstract"
+                        )))
+            {
+                return (Class::Blank, end);
+            }
             if let Some(class) = self.clause(src, word, next) {
                 return (class, end);
             }
@@ -802,19 +867,30 @@ impl Cutter {
                 _ => {}
             }
         }
+        if self.operand
+            && at(src, next) == b'='
+            && self.now.place().assigns
+            && matches!(word, b"or" | b"and" | b"xor" | b"mod" | b"shl" | b"shr" | b"imp" | b"eqv")
+        {
+            self.now.place().assigns = false;
+            return (Class::Update, next + 1);
+        }
         (self.operand(src, word, next), end)
     }
 
     /// The word that starts a statement, unless it is the first of an
     /// expression.
     fn statement(&mut self, src: &[u8], start: usize, word: &[u8], end: usize) -> Option<(Class, usize)> {
-        if let Some((blocks, end)) = closer(src, start) {
+        if let Some((blocks, close_end)) = closer(src, start) {
             if self.above(blocks) != Some(0) {
+                if close_end == end && self.above(blocks).is_none() && self.top() == Some(Block::Type) {
+                    return Some((Class::Name, end));
+                }
                 self.now.mode = Mode::Words;
-                return Some((Class::Other, end));
+                return Some((Class::Other, close_end));
             }
             self.leave();
-            return Some((Class::Close(Bracket::Block), end));
+            return Some((Class::Close(Bracket::Block), close_end));
         }
         let next = blanks_end(src, end);
         let label = self.first && at(src, end) == b':' && !self.now.modified && !self.now.inline;
@@ -846,7 +922,9 @@ impl Cutter {
                 now.naming = true;
                 return Some((Class::Routine, next + 3));
             }
-            b"sub" | b"function" | b"operator" | b"property" | b"event" if word == b"operator" || starts_word(src, next) => {
+            b"sub" | b"function" | b"operator" | b"property" | b"event"
+                if (word == b"operator" && !(within == Some(Block::Routine) && at(src, next) == b'=')) || starts_word(src, next) =>
+            {
                 let block = match word {
                     _ if now.bare || within == Some(Block::Interface) => None,
                     b"property" => Some(Block::Property),
@@ -863,6 +941,12 @@ impl Cutter {
                 now.starts(Mode::Head, Some(Block::Accessor));
                 Class::Routine
             }
+            b"constructor" | b"destructor" if now.bare || starts_word(src, next) || at(src, code(src, next).0) == b'(' => {
+                let block = (!now.bare && within != Some(Block::Interface)).then_some(Block::Routine);
+                now.starts(Mode::Head, block);
+                now.naming = starts_word(src, next);
+                Class::Routine
+            }
             b"class" | b"module" | b"structure" | b"interface" | b"enum" | b"namespace" => {
                 let block = match word {
                     b"interface" => Block::Interface,
@@ -874,10 +958,24 @@ impl Cutter {
                 (now.naming, now.headed) = (true, true);
                 Class::Type
             }
-            b"type" if follows && ends_line(src, word_end(src, next)) => {
-                now.starts(Mode::Head, Some(Block::Type));
-                (now.naming, now.headed) = (true, true);
-                Class::Type
+            b"type" if follows => {
+                let after_name = blanks_end(src, word_end(src, next));
+                if is(src, after_name, b"as") {
+                    now.starts(Mode::Head, None);
+                    (now.naming, now.headed) = (true, false);
+                    Class::Type
+                } else if ends_line(src, after_name) || is(src, after_name, b"field") || is(src, after_name, b"extends") {
+                    now.starts(Mode::Head, Some(Block::Type));
+                    (now.naming, now.headed) = (true, true);
+                    Class::Type
+                } else {
+                    return None;
+                }
+            }
+            b"as" if within == Some(Block::Type) && !now.modified && follows => {
+                now.starts(Mode::Names, None);
+                now.base.typing = true;
+                Class::Keyword
             }
             _ if now.modified => return None,
             b"else" if within == Some(Block::If) && !now.inline && is(src, next, b"if") => {
@@ -904,7 +1002,19 @@ impl Cutter {
                 match mode {
                     Mode::Words => Class::Jump,
                     _ if word == b"elseif" => Class::ElseIf,
-                    _ if word == b"select" && is(src, next, b"case") => return Some((Class::Keyword, next + 4)),
+                    _ if word == b"select" && is(src, next, b"case") => {
+                        let mut stop = next + 4;
+                        let after = blanks_end(src, stop);
+                        if is(src, after, b"as") {
+                            let kind = blanks_end(src, after + 2);
+                            if is(src, kind, b"const") {
+                                stop = kind + 5;
+                            } else if is(src, kind, b"temp") {
+                                stop = kind + 4;
+                            }
+                        }
+                        return Some((Class::Keyword, stop));
+                    }
                     _ => Class::Keyword,
                 }
             }
@@ -968,13 +1078,19 @@ impl Cutter {
                 place.typing = true;
                 return Class::TypeTest;
             }
+            if !operand && matches!(word, b"xor" | b"or" | b"and") {
+                return Class::Name;
+            }
             return if is && !operand { Class::Prefix } else { Class::Infix(level) };
         }
         match word {
-            b"as" if operand || matches!(last, Class::Close(_)) => {
+            b"as" if operand || matches!(last, Class::Close(_) | Class::Modifier) => {
                 place.typing = true;
                 Class::Keyword
             }
+            b"ptr" | b"pointer" if operand => Class::Nullable,
+            b"shl" | b"shr" if operand => Class::Infix(Level::Shift),
+            b"const" if place.typing && !operand => Class::Blank,
             b"with" if operand || last == Class::Keyword => {
                 self.now.members = true;
                 Class::Keyword
@@ -983,7 +1099,10 @@ impl Cutter {
                 self.now.holds = true;
                 Class::Keyword
             }
-            _ if operand => Class::Name,
+            _ if operand => {
+                place.typing = false;
+                Class::Name
+            }
             b"from" | b"aggregate" if starts_word(src, next) => {
                 let word = blanks_end(src, word_end(src, next));
                 if !is(src, word, b"in") && !is(src, word, b"as") {
@@ -1004,7 +1123,7 @@ impl Cutter {
             b"await" if begins(src, next) || after == b'(' => Class::Prefix,
             b"not" => Class::Not,
             b"true" | b"false" | b"nothing" => Class::Constant,
-            b"sub" | b"function" if after == b'(' => {
+            b"sub" | b"function" if !place.typing && after == b'(' => {
                 (place.lambda, place.procedure) = (Lambda::Head, word == b"sub");
                 Class::Lambda
             }
@@ -1034,7 +1153,7 @@ impl Cutter {
         }
         self.now.fresh = false;
         if self.now.brackets.is_empty() {
-            self.now.path &= matches!(class, Class::Name | Class::Dot | Class::Close(Bracket::Call));
+            self.now.path &= matches!(class, Class::Name | Class::Dot | Class::Close(Bracket::Call | Bracket::Index));
         }
         let place = self.now.place();
         match class {
@@ -1071,7 +1190,7 @@ fn closer(src: &[u8], start: usize) -> Option<(&'static [Block], usize)> {
                 b"using" => &[Block::Using],
                 b"synclock" => &[Block::SyncLock],
                 b"sub" | b"function" => &[Block::Lambda, Block::Routine],
-                b"operator" => &[Block::Routine],
+                b"operator" | b"constructor" | b"destructor" => &[Block::Routine],
                 b"get" | b"set" | b"addhandler" | b"removehandler" | b"raiseevent" => &[Block::Accessor],
                 b"property" => &[Block::Property, Block::Routine],
                 b"event" => &[Block::Event],
@@ -1129,7 +1248,7 @@ fn exposes(word: &[u8]) -> bool {
 
 /// True for a word that modifies only when another word follows.
 fn may_modify(word: &[u8]) -> bool {
-    matches!(word, b"async" | b"iterator" | b"custom" | b"partial" | b"delegate" | b"declare" | b"global")
+    matches!(word, b"async" | b"iterator" | b"custom" | b"partial" | b"delegate" | b"declare" | b"global" | b"var")
 }
 
 /// The first word at or after `start` that is no modifier and stands in no
@@ -1164,8 +1283,8 @@ fn declares(src: &[u8], start: usize) -> bool {
     let (text, length) = lower(src, word);
     match &text[..length] {
         b"get" | b"set" => false,
-        b"sub" | b"function" | b"property" | b"operator" | b"class" | b"module" | b"structure" | b"interface" | b"enum"
-        | b"namespace" => starts_word(src, blanks_end(src, word + length)),
+        b"sub" | b"function" | b"property" | b"operator" | b"constructor" | b"destructor" | b"class" | b"module" | b"structure"
+        | b"interface" | b"enum" | b"namespace" => starts_word(src, blanks_end(src, word + length)),
         _ => exposed,
     }
 }
@@ -1178,7 +1297,8 @@ fn begins(src: &[u8], start: usize) -> bool {
         // `Locate , 2` leaves out the first.
         b',' => true,
         b'#' => next.is_ascii_alphanumeric(),
-        b'$' => next == b'"',
+        b'$' | b'!' => next == b'"',
+        b'@' => !is_break(next) && next != 0,
         b'&' => matches!(next, b'h' | b'H' | b'o' | b'O'),
         b'-' => !is_break(next) && next != b'=' && blanks_end(src, start + 1) == start + 1,
         _ if continuation(src, start).is_some() => false,

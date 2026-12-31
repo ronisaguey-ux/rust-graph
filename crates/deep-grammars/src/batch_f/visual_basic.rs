@@ -38,6 +38,8 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         CALL_CLOSE = "call_close" close calls,
         BOUNDS_OPEN = "bounds_open" open bounds,
         BOUNDS_CLOSE = "bounds_close" close bounds,
+        INDEX_OPEN = "[" open indices,
+        INDEX_CLOSE = "]" close indices,
         TYPES_OPEN = "types_open" open types,
         TYPES_CLOSE = "types_close" close types,
         PARAMS_OPEN = "params_open" open params,
@@ -141,6 +143,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         attribute_list
         | label_statement
         | declaration
+        | typed_declaration
         | routine_definition
         | type_definition
         | if_statement
@@ -173,16 +176,17 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     label_statement: LABEL,
     expression_statement: _list,
 
-    /// `Private a, b As C = d`, `Public Sub e()`
-    declaration: MODIFIER+ [routine_definition | type_definition | _list],
-    routine_definition: ROUTINE [IDENT] _header* [body],
+    /// `Private a, b As C = d`, `Public Sub e()`, `Dim As T a, b`
+    declaration: MODIFIER+ [routine_definition | type_definition | as_clause [_list] | _list],
+    typed_declaration: as_clause [_list],
+    routine_definition: ROUTINE [IDENT (DOT IDENT)*] _header* [body],
     _header: type_arguments | parameters | as_clause | initial_value | library | handles_clause | implements_clause,
-    parameters: PARAMS_OPEN (_expression | "," | MODIFIER | attribute_list)* PARAMS_CLOSE,
+    parameters: PARAMS_OPEN (_expression | as_clause | "," | MODIFIER | attribute_list)* PARAMS_CLOSE,
     initial_value: ASSIGN [_expression],
     library: ("lib" | "alias") [_expression],
     handles_clause: "handles" [_list],
     implements_clause: "implements" [_list],
-    type_definition: TYPE (IDENT | DOT | type_arguments | as_clause)* [body],
+    type_definition: TYPE (IDENT | DOT | type_arguments | parameters | as_clause | ASSIGN | CONSTANT)* [body],
     as_clause: "as" attribute_list* [_expression@type],
 
     /// `If a Then` and its lines, or what stands on the same line.
@@ -247,6 +251,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
         postfix call_arguments => call,
         postfix type_arguments => generic,
         postfix bounds => array_type,
+        postfix index_arguments => array_type,
         postfix command_arguments => command_call,
     },
 
@@ -254,6 +259,7 @@ rust_graph_deep::grammar! { VISUAL_BASIC {
     call_arguments: CALL_OPEN _items CALL_CLOSE,
     type_arguments: TYPES_OPEN (_expression | "," | MODIFIER)* TYPES_CLOSE,
     bounds: BOUNDS_OPEN _items BOUNDS_CLOSE,
+    index_arguments: INDEX_OPEN _items INDEX_CLOSE,
     command_arguments: ARGUMENT [_expression] (ARGUMENT_COMMA [_expression])*,
     _items: (_expression | ",")*,
 
@@ -344,6 +350,7 @@ fn pair(bracket: Bracket) -> (Kind, Kind) {
         Bracket::Group => (LPAREN, RPAREN),
         Bracket::Call => (CALL_OPEN, CALL_CLOSE),
         Bracket::Bounds => (BOUNDS_OPEN, BOUNDS_CLOSE),
+        Bracket::Index => (INDEX_OPEN, INDEX_CLOSE),
         Bracket::Types => (TYPES_OPEN, TYPES_CLOSE),
         Bracket::Params => (PARAMS_OPEN, PARAMS_CLOSE),
         Bracket::Array => (LBRACE, RBRACE),
@@ -519,5 +526,50 @@ mod tests {
         assert_eq!(breaks("f(a,\n  b\n)\n"), 1);
         assert_eq!(breaks("a = b _\n  + c\n"), 1);
         assert_eq!(breaks("a = b\nc = d\n"), 2);
+    }
+
+    #[test]
+    fn basic_dialect_constructs_parse_cleanly() {
+        let src = br####"
+namespace fb.demo
+    type TNode field=1
+        as TNode ptr prev, _
+            next
+    end type
+    type handler_t as sub cdecl (byval sig as integer)
+    #define MK(a) ( (a) _
+                    shl 8 )
+    declare function strcasecmp cdecl alias "strcasecmp" (byval as const zstring ptr) as long
+    private sub Init() constructor
+        dim as TNode ptr node = @this
+        var x = node->next[0]
+        x or= 1
+        x or = 2
+        /' nested /' block '/ comment '/
+        select case as const x
+        case 1
+            print "ok";
+            print #h,
+            print using "###"; x, !"a\nb""c"
+            ?"done"
+        end select
+        if open(f, for input, as #h) = 0 then
+            put (0, 0), img, xor
+        end if
+    end sub
+    public property TNode.Id() as integer
+        property = 1
+    end property
+    operator TNode.cast() as string
+        operator = "x"
+    end operator
+    function TNode.Work(byval p as any ptr ptr) as integer static
+        return cast(integer, *p)
+    end function
+end namespace
+"####;
+        let result = harness::parse(&VISUAL_BASIC, src);
+        assert!(result.complete);
+        assert_eq!((result.root, result.errors, result.nested_errors), ("module", 0, 0));
     }
 }
