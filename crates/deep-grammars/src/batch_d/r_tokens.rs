@@ -30,9 +30,24 @@ fn at(src: &[u8], index: usize) -> u8 {
     src.get(index).copied().unwrap_or(0)
 }
 
+const WORD_TABLE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i >= b'a' as usize && i <= b'z' as usize)
+            || (i >= b'A' as usize && i <= b'Z' as usize)
+            || (i >= b'0' as usize && i <= b'9' as usize)
+            || i == b'.' as usize
+            || i == b'_' as usize
+            || i >= 0x80;
+        i += 1;
+    }
+    table
+};
+
 #[inline]
 fn is_word(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_') || byte >= 0x80
+    WORD_TABLE[byte as usize]
 }
 
 #[inline]
@@ -81,10 +96,13 @@ fn operator_len(src: &[u8], start: usize) -> usize {
 
 /// The token at `start`: what it is and where it ends.
 pub fn scan(src: &[u8], start: usize) -> (Class, usize) {
-    if let Some(end) = prose_end(src, start) {
-        return (Class::Comment, end);
+    let b0 = at(src, start);
+    if b0 == b'`' || start == 0 {
+        if let Some(end) = prose_end(src, start) {
+            return (Class::Comment, end);
+        }
     }
-    match at(src, start) {
+    match b0 {
         b' ' | b'\t' | b'\r' | 0x0c => {
             let mut end = start + 1;
             while end < src.len() && matches!(src[end], b' ' | b'\t' | b'\r' | 0x0c) {
@@ -140,9 +158,20 @@ pub fn constant(word: &[u8]) -> bool {
 /// Where the code after a newline starts: blanks, comments and more newlines
 /// are passed.
 pub fn next_code(src: &[u8], mut start: usize) -> usize {
-    while start < src.len() {
-        match scan(src, start) {
-            (Class::Blank | Class::Newline | Class::Comment, end) => start = end,
+    let len = src.len();
+    while start < len {
+        match src[start] {
+            b' ' | b'\t' | b'\r' | 0x0c | b'\n' => start += 1,
+            b'#' => start = line_end(src, start),
+            b'`' if start == 0 || src[start - 1] == b'\n' => match prose_end(src, start) {
+                Some(end) => start = end,
+                None => break,
+            },
+            0xef if start == 0 && src.starts_with(MARK) => start += MARK.len(),
+            b'-' | b'<' if start == 0 => match prose_end(src, start) {
+                Some(end) => start = end,
+                None => break,
+            },
             _ => break,
         }
     }
@@ -213,7 +242,7 @@ fn raw_end(src: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     let limit = src.len() - tail_len;
-    let mut i = open;
+    let mut i = open + 1;
     while i <= limit {
         if src[i] == close && src[i + 1 + dashes] == quote {
             let mut ok = true;

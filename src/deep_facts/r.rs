@@ -53,11 +53,13 @@ impl Sink for Walker<'_> {
 impl Walker<'_> {
     pub(crate) fn run_r(&mut self) {
         if !self.nodes.is_empty() {
+            let mut chain = Vec::new();
+            let mut buf = String::new();
             let mut child = self.node(self.stack[0].node).first_child;
             while child != NONE {
                 if !matches!(self.kind(child), "newline" | ";") {
-                    let statement = self.r_expression(child, 0);
-                    Writer(self).statement(&statement);
+                    let statement = self.r_expression(child, 0, &mut chain);
+                    Writer::new(self, &mut buf).statement(&statement);
                 }
                 child = self.node(child).next_sibling;
             }
@@ -88,8 +90,8 @@ impl Walker<'_> {
 
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a sum may have any length.
-    fn r_expression(&self, id: u32, depth: u32) -> Expr {
-        let mut chain = Vec::new();
+    fn r_expression(&self, id: u32, depth: u32, chain: &mut Vec<u32>) -> Expr {
+        let base = chain.len();
         let mut at = id;
         while matches!(self.kind(at), "binary" | "assignment" | "right_assignment" | "pipe" | "member" | "call" | "index") {
             let first = self.node(at).first_child;
@@ -99,15 +101,16 @@ impl Walker<'_> {
             chain.push(first);
             at = first;
         }
-        let mut left = self.r_operand(at, depth);
-        for first in chain.into_iter().rev() {
-            left = self.r_step(left, self.node(first).next_sibling, depth);
+        let mut left = self.r_operand(at, depth, chain);
+        while chain.len() > base {
+            let first = chain.pop().unwrap();
+            left = self.r_step(left, self.node(first).next_sibling, depth, chain);
         }
         left
     }
 
     /// `left` and what an operator or a bracket after it adds.
-    fn r_step(&self, left: Expr, second: u32, depth: u32) -> Expr {
+    fn r_step(&self, left: Expr, second: u32, depth: u32, chain: &mut Vec<u32>) -> Expr {
         if second == NONE {
             return left;
         }
@@ -115,63 +118,85 @@ impl Walker<'_> {
         let third = self.node(second).next_sibling;
         let node = if third == NONE {
             if self.kind(second) == "call_arguments" {
-                Node::Call(Box::new(left), self.r_arguments(second, depth))
+                Node::Call(Box::new(left), self.r_arguments(second, depth, chain))
             } else {
-                Node::Index(Box::new(left), self.r_arguments(second, depth))
+                Node::Index(Box::new(left), self.r_arguments(second, depth, chain))
             }
         } else if matches!(self.kind(second), "$" | "@" | "::" | ":::") {
             if self.kind(third) == "paren_expression" {
-                let field = Arg { name: None, value: Some(self.r_nested(third, depth)) };
+                let field = Arg { name: None, value: Some(self.r_nested(third, depth, chain)) };
                 Node::Index(Box::new(left), vec![field])
             } else {
                 Node::Member(Box::new(left), unquote(self.text(third)), self.line(third))
             }
         } else {
-            return Expr::binary(self.text(second), left, self.r_nested(third, depth));
+            return Expr::binary(self.text(second), left, self.r_nested(third, depth, chain));
         };
         Expr::new(node, line)
     }
 
-    fn r_nested(&self, id: u32, depth: u32) -> Expr {
+    fn r_nested(&self, id: u32, depth: u32, chain: &mut Vec<u32>) -> Expr {
         if depth >= MAX_DEPTH {
             return Expr::new(Node::Constant, self.line(id));
         }
-        self.r_expression(id, depth + 1)
+        self.r_expression(id, depth + 1, chain)
     }
 
-    fn r_operand(&self, id: u32, depth: u32) -> Expr {
+    fn r_operand(&self, id: u32, depth: u32, chain: &mut Vec<u32>) -> Expr {
         let line = self.line(id);
-        let last = |back: usize| match self.r_child_from_end(id, back) {
-            Some(child) => self.r_nested(child, depth),
-            None => Expr::new(Node::Constant, line),
-        };
-        let test = || self.child_of_kind(id, "paren_expression").map(|test| Box::new(self.r_nested(test, depth)));
         let node = match self.kind(id) {
             "identifier" => Node::Name(unquote(self.text(id))),
             "string" => Node::Text(unquote(self.text(id))),
-            "expression_statement" | "else_clause" => return last(1),
-            "paren_expression" => return last(2),
-            "unary" => Node::Merge(vec![last(1)]),
+            "expression_statement" | "else_clause" => {
+                return match self.r_child_from_end(id, 1) {
+                    Some(child) => self.r_nested(child, depth, chain),
+                    None => Expr::new(Node::Constant, line),
+                };
+            }
+            "paren_expression" => {
+                return match self.r_child_from_end(id, 2) {
+                    Some(child) => self.r_nested(child, depth, chain),
+                    None => Expr::new(Node::Constant, line),
+                };
+            }
+            "unary" => {
+                let child = match self.r_child_from_end(id, 1) {
+                    Some(child) => self.r_nested(child, depth, chain),
+                    None => Expr::new(Node::Constant, line),
+                };
+                Node::Merge(vec![child])
+            }
             "block" => {
                 let mut items = Vec::new();
                 let mut child = self.node(id).first_child;
                 while child != NONE {
                     if !matches!(self.kind(child), "newline" | ";" | "{" | "}") {
-                        items.push(self.r_nested(child, depth));
+                        items.push(self.r_nested(child, depth, chain));
                     }
                     child = self.node(child).next_sibling;
                 }
                 Node::Block(items)
             }
             "function_literal" => {
-                let params = self.child_of_kind(id, "parameters").map_or_else(Vec::new, |list| self.r_arguments(list, depth));
-                Node::Function(Box::new(Function { params, body: last(1), end: self.end_line(id) }))
+                let params = self
+                    .child_of_kind(id, "parameters")
+                    .map_or_else(Vec::new, |list| self.r_arguments(list, depth, chain));
+                let body = match self.r_child_from_end(id, 1) {
+                    Some(child) => self.r_nested(child, depth, chain),
+                    None => Expr::new(Node::Constant, line),
+                };
+                Node::Function(Box::new(Function { params, body, end: self.end_line(id) }))
             }
             "if_expression" => {
                 let other = self.child_of_kind(id, "else_clause");
-                let test = test().unwrap_or_else(|| Box::new(Expr::new(Node::Constant, line)));
-                let then = Box::new(last(1 + usize::from(other.is_some())));
-                Node::If(test, then, other.map(|other| Box::new(self.r_nested(other, depth))))
+                let test = self
+                    .child_of_kind(id, "paren_expression")
+                    .map_or_else(|| Box::new(Expr::new(Node::Constant, line)), |t| Box::new(self.r_nested(t, depth, chain)));
+                let then = Box::new(match self.r_child_from_end(id, 1 + usize::from(other.is_some())) {
+                    Some(child) => self.r_nested(child, depth, chain),
+                    None => Expr::new(Node::Constant, line),
+                });
+                Node::If(test, then, other.map(|other| Box::new(self.r_nested(other, depth, chain))))
             }
             "for_expression" => {
                 let mut name = String::new();
@@ -185,22 +210,40 @@ impl Walker<'_> {
                         name = unquote(self.text(c1));
                     }
                     if c3 != NONE {
-                        over = Some(self.r_nested(c3, depth));
+                        over = Some(self.r_nested(c3, depth, chain));
                     }
                 }
                 let over = over.unwrap_or_else(|| Expr::new(Node::Constant, line));
-                Node::For(name, Box::new(over), Box::new(last(1)))
+                let body = match self.r_child_from_end(id, 1) {
+                    Some(child) => self.r_nested(child, depth, chain),
+                    None => Expr::new(Node::Constant, line),
+                };
+                Node::For(name, Box::new(over), Box::new(body))
             }
-            "while_expression" => Node::While(test(), Box::new(last(1))),
-            "repeat_expression" => Node::While(None, Box::new(last(1))),
+            "while_expression" => {
+                let test = self.child_of_kind(id, "paren_expression").map(|t| Box::new(self.r_nested(t, depth, chain)));
+                let body = match self.r_child_from_end(id, 1) {
+                    Some(child) => self.r_nested(child, depth, chain),
+                    None => Expr::new(Node::Constant, line),
+                };
+                Node::While(test, Box::new(body))
+            }
+            "repeat_expression" => {
+                let body = match self.r_child_from_end(id, 1) {
+                    Some(child) => self.r_nested(child, depth, chain),
+                    None => Expr::new(Node::Constant, line),
+                };
+                Node::While(None, Box::new(body))
+            }
             _ => Node::Constant,
         };
         Expr::new(node, line)
     }
 
     /// The items of a list between its commas. `x[, 1]` has two and `f()` none.
-    fn r_arguments(&self, list: u32, depth: u32) -> Vec<Arg> {
-        let mut args = vec![Arg { name: None, value: None }];
+    fn r_arguments(&self, list: u32, depth: u32, chain: &mut Vec<u32>) -> Vec<Arg> {
+        let mut args = Vec::new();
+        let mut pending = false;
         let mut child = self.node(list).first_child;
         while child != NONE {
             let arg = match self.kind(child) {
@@ -209,7 +252,11 @@ impl Walker<'_> {
                     continue;
                 }
                 "," => {
+                    if !pending && args.is_empty() {
+                        args.push(Arg { name: None, value: None });
+                    }
                     args.push(Arg { name: None, value: None });
+                    pending = true;
                     child = self.node(child).next_sibling;
                     continue;
                 }
@@ -218,18 +265,20 @@ impl Walker<'_> {
                     let p1 = if p0 != NONE { self.node(p0).next_sibling } else { NONE };
                     let p2 = if p1 != NONE { self.node(p1).next_sibling } else { NONE };
                     let name = (p0 != NONE).then(|| unquote(self.text(p0)));
-                    let value = (p2 != NONE).then(|| self.r_nested(p2, depth));
+                    let value = (p2 != NONE).then(|| self.r_nested(p2, depth, chain));
                     Arg { name, value }
                 }
-                _ => Arg { name: None, value: Some(self.r_nested(child, depth)) },
+                _ => Arg { name: None, value: Some(self.r_nested(child, depth, chain)) },
             };
-            if let Some(last) = args.last_mut() {
-                *last = arg;
+            if pending {
+                if let Some(last) = args.last_mut() {
+                    *last = arg;
+                }
+                pending = false;
+            } else {
+                args.push(arg);
             }
             child = self.node(child).next_sibling;
-        }
-        if matches!(args[..], [Arg { name: None, value: None }]) {
-            args.clear();
         }
         args
     }
