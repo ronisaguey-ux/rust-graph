@@ -125,6 +125,13 @@ impl<'a> Shaper<'a> {
                 self.code.past(index)
             }
             ATTRIBUTE_OPEN => self.code.past(index),
+            KW_ATTRIBUTE | KW_DECLSPEC
+                if matches!(self.kind(self.code.attribute(index)), KW_NAMESPACE | KW_TEMPLATE | KW_USING)
+                    || self.kind(self.code.attribute(index)) == KW_EXTERN
+                        && matches!(self.kind(self.code.attribute(index) + 1), STR | KW_TEMPLATE) =>
+            {
+                self.code.attribute(index)
+            }
             KW_INLINE if self.kind(next) == KW_NAMESPACE => next,
             KW_NAMESPACE => self.namespace(index, to),
             KW_USING => self.using(index, to),
@@ -383,7 +390,7 @@ impl<'a> Shaper<'a> {
         let mark = match next {
             SEMI if called && place != Place::Block => MACRO_CALL,
             SEMI if called || place == Place::Block => return None,
-            LBRACE if called || !matches!(self.kind(self.code.past(end)), SEMI | COMMA | DOT | LPAREN) => BLOCK_MACRO,
+            LBRACE if called || self.code.is_block(end) || !matches!(self.kind(self.code.past(end)), SEMI | COMMA | DOT | LPAREN) => BLOCK_MACRO,
             // `STDMETHOD_(int, Read)(int size) = 0;`
             LPAREN if called && place != Place::Block => match self.kind(self.code.tail(self.code.past(end))) {
                 LBRACE => BLOCK_MACRO,
@@ -470,7 +477,12 @@ impl<'a> Shaper<'a> {
         let last = match after {
             LPAREN if block => self.kind(self.code.past(end)),
             LPAREN => match self.code.tail(self.code.past(self.code.header(end))) {
-                tail if self.kind(tail) == ASSIGN && !matches!(self.kind(tail + 1), KW_DEFAULT | KW_DELETE | NUMBER) => EOF,
+                tail if self.kind(tail) == ASSIGN
+                    && !matches!(self.kind(tail + 1), KW_DEFAULT | KW_DELETE | NUMBER)
+                    && self.code.level(self.code.last_word(end)) < 2 =>
+                {
+                    EOF
+                }
                 tail => self.kind(tail),
             },
             // `END_NAMESPACE BEGIN_NAMESPACE {`
@@ -487,7 +499,9 @@ impl<'a> Shaper<'a> {
             // `int (*f)(int)`, `Foo (*table[])(int)`; `int(x)` converts.
             LPAREN => {
                 let inner = self.code.pointers(at + 1);
-                let pointer = inner > at + 1 && self.kind(at + 1) != KW_CONST || matches!(self.kind(at + 1), IDENT) && self.kind(at + 2) == STAR;
+                let pointer = inner > at + 1 && self.kind(at + 1) != KW_CONST
+                    || matches!(self.kind(at + 1), IDENT) && self.kind(at + 2) == STAR
+                    || self.code.member_pointer(at + 1).is_some();
                 matches!(after, LPAREN | LBRACKET) && (pointer || !block && self.code.declared(inner) + 1 == end) || pointer && types.specified
             }
             LBRACKET => types.built_in,

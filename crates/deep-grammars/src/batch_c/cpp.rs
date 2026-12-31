@@ -237,6 +237,8 @@ rust_graph_deep::grammar! { CPP {
         MEMBERS = "marks members",
         /// A macro that stands for `struct`.
         INTERFACE = "marks interface",
+        /// A macro that stands for `enum` with an enumerator body.
+        ENUM_MACRO = "marks enum macro",
         BLOCK_MACRO = "marks macro block",
         /// A loop over a range.
         RANGE = "marks range",
@@ -351,7 +353,7 @@ rust_graph_deep::grammar! { CPP {
     trailing_return: "->" _type_id,
     _cv_qualifier: "const" | "volatile",
     /// What may stand between the name of a type and what it declares.
-    _type_qualifier: _cv_qualifier | "constexpr" | "auto" | SPECIFIER macro_specifier,
+    _type_qualifier: _cv_qualifier | "constexpr" | "auto" | "static" | "inline" | "extern" | attribute | standard_attribute | SPECIFIER macro_specifier,
 
     // ---- declarations ----
 
@@ -428,7 +430,9 @@ rust_graph_deep::grammar! { CPP {
         | "signed" | "unsigned" | "bool",
     decltype_arguments: "(" (TYPE _type_id | "auto" | _comma_expression) ")",
 
-    enum_specifier: "enum" ["class" | "struct"] _class_qualifier* [_class_name] [":" _type_id] [enum_body],
+    enum_specifier:
+        "enum" ["class" | "struct"] _class_qualifier* [_class_name] [":" _type_id] [enum_body]
+        | ENUM_MACRO macro_specifier enum_body,
     enum_body: "{" (_enumerator %? ",") "}",
     _enumerator: IDENT [arguments] _class_qualifier* ["=" _expression@assign],
 
@@ -478,8 +482,9 @@ rust_graph_deep::grammar! { CPP {
     class_body: "{" _item* "}",
     access_specifier: ("public" | "private" | "protected") [IDENT] ":",
     macro_access_specifier: IDENT ":",
-    /// `[[nodiscard]] class X {}`: the attribute decorates the item after it.
-    attributed_item: standard_attribute+ _item,
+    /// `[[nodiscard]] class X {}` or `__attribute__((weak)) extern "C" ...`:
+    /// the attribute decorates the item after it.
+    attributed_item: (standard_attribute | attribute)+ _item,
     /// `operator+`, `operator()`, `operator new[]`, `operator bool`: the name a
     /// declarator can be built on.
     operator_name: "operator" _operator_suffix,
