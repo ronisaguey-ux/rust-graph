@@ -316,3 +316,18 @@ pub fn boot(tag: Tag, true: bool) void {
     ];
     both("builtin_field_and_multiline_str", body, &facts, &[]);
 }
+
+#[test]
+fn switch_arms_bind_all_captured_names() {
+    let body = function(
+        "switch (job.kind) {
+    .a, .b => |_, tag| run(tag),
+    inline else => |payload, method| dispatch(method, payload),
+}",
+    );
+    let facts = [
+        r#"["a",3,["tag"],["n","job.kind"],0],["x",3,["c",0,0,[["n","tag"]]]]"#,
+        r#"["a",4,["payload","method"],["n","job.kind"],0],["x",4,["c",1,0,[["n","method"],["n","payload"]]]]"#,
+    ];
+    both("switch_multi_capture", &body, &facts, &[]);
+}
