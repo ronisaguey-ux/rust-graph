@@ -6,6 +6,7 @@
 //! does.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use super::fortran::merged;
 use super::ocaml_tree::{Arg, Arm, Binding, Class, Expr, Module, Node, Pattern};
@@ -214,9 +215,11 @@ impl<'s, S: Sink> Writer<'s, S> {
             let value = self.merge(default);
             self.assign(&[name.clone()], &value, param.line, 1);
         }
-        let names: Vec<String> = param.names.iter().filter(|other| **other != name).cloned().collect();
-        let value = if name == "_" { "0".to_string() } else { atom(&name) };
-        self.bind(&names, &value, param.line);
+        if param.names.iter().any(|other| *other != name) {
+            let names: Vec<String> = param.names.iter().filter(|other| **other != name).cloned().collect();
+            let value = if name == "_" { "0".to_string() } else { atom(&name) };
+            self.bind(&names, &value, param.line);
+        }
     }
 
     /// `x = value`, `a, b = value` for the lines that follow.
@@ -231,8 +234,20 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn assign(&mut self, names: &[String], value: &str, line: u32, weak: u8) {
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{weak}]", names.join(",")));
+        if names.len() == 1 {
+            self.sink.event(&format!("[\"a\",{line},[{}],{value},{weak}]", quoted(&names[0])));
+            return;
+        }
+        let mut buf = String::with_capacity(24 + value.len());
+        let _ = write!(buf, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str(&quoted(name));
+        }
+        let _ = write!(buf, "],{value},{weak}]");
+        self.sink.event(&buf);
     }
 
     fn bind(&mut self, names: &[String], value: &str, line: u32) {
@@ -390,15 +405,24 @@ impl<'s, S: Sink> Writer<'s, S> {
         };
         // A call comes before those in what it is given.
         let index = self.sink.call(path, head.line);
-        let mut given = Vec::new();
+        let mut buf = String::with_capacity(24 + receiver.len());
+        let _ = write!(buf, "[\"c\",{index},{receiver},[");
+        let mut first = true;
         for arg in args.iter().filter(|arg| !matches!(arg.value.node, Node::Unit)) {
+            if !first {
+                buf.push(',');
+            }
+            first = false;
             let value = self.merge(&arg.value);
-            given.push(match &arg.name {
-                Some(name) => format!("[\"k\",{},{value}]", quoted(name)),
-                None => value,
-            });
+            match &arg.name {
+                Some(name) => {
+                    let _ = write!(buf, "[\"k\",{},{value}]", quoted(name));
+                }
+                None => buf.push_str(&value),
+            }
         }
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", given.join(",")));
+        buf.push_str("]]");
+        atoms.push(buf);
     }
 
     /// A function without a name that is given `values`: its body stands here.

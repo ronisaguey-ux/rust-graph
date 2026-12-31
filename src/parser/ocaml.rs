@@ -19,6 +19,7 @@ struct Token {
     start: usize,
     end: usize,
     line: u32,
+    end_line: u32,
 }
 
 struct Reader<'s> {
@@ -32,14 +33,20 @@ struct Reader<'s> {
 
 impl Parser<'_> {
     pub(super) fn run_ocaml(&mut self) {
-        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::with_capacity(self.src.len() / 6));
         let (mut start, mut line) = (0, 1);
         while start < self.src.len() {
             let (class, end) = cutter.next(self.src, start);
+            let next_line = match class {
+                Class::Blank | Class::Comment | Class::Attribute | Class::Text | Class::Broken => {
+                    line + self.src[start..end].iter().filter(|&&byte| byte == b'\n').count() as u32
+                }
+                _ => line,
+            };
             if !matches!(class, Class::Blank | Class::Comment | Class::Attribute) {
-                toks.push(Token { class, start, end, line });
+                toks.push(Token { class, start, end, line, end_line: next_line });
             }
-            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            line = next_line;
             start = end;
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
@@ -79,9 +86,10 @@ impl<'s> Reader<'s> {
         self.toks.get(self.at).map_or(self.line, |token| token.line)
     }
 
+    #[inline]
     fn bump(&mut self) {
         if let Some(token) = self.toks.get(self.at) {
-            self.line = token.line + self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            self.line = token.end_line;
             self.at += 1;
         }
     }
@@ -103,7 +111,11 @@ impl<'s> Reader<'s> {
         match self.toks.get(at).map(|token| token.class) {
             Some(Class::Keyword) => {
                 let text = self.text_at(at);
-                &text[..text.iter().position(|byte| !byte.is_ascii_lowercase()).unwrap_or(text.len())]
+                if text.last().is_some_and(u8::is_ascii_lowercase) {
+                    text
+                } else {
+                    &text[..text.iter().position(|byte| !byte.is_ascii_lowercase()).unwrap_or(text.len())]
+                }
             }
             _ => &[],
         }
@@ -431,6 +443,11 @@ impl<'s> Reader<'s> {
         while let Some(class) = self.class() {
             match class {
                 Class::Bar | Class::Semicolon | Class::Prefix => self.bump(),
+                Class::Operator if self.is_operator(b"=") => {
+                    self.bump();
+                    self.accept_word(b"private");
+                    self.accept_word(b"external");
+                }
                 Class::Operator if !self.is_operator(b"<") => self.bump(),
                 Class::Keyword if matches!(self.word(), b"private" | b"constraint" | b"nonrec" | b"and") => self.bump(),
                 _ if !self.type_piece() => return,
